@@ -225,7 +225,7 @@ class TestAuditClosureH(unittest.TestCase):
 
 class TestBrainSessionInstrumentation(unittest.IsolatedAsyncioTestCase):
     async def test_session_starts_empty_and_records_real_boundaries_and_failures(self) -> None:
-        session = BrainSession(providers=[parse_provider_spec("fake:demo")], mode=ExecutionMode.DRIVE, drive_consent=True)
+        session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
         # Empty initial state: zero invented providers or timings
         self.assertEqual(session.telemetry.summary()["count"], 0)
         self.assertEqual(session.telemetry.summary()["providers"], [])
@@ -273,12 +273,14 @@ class TestBrainSessionInstrumentation(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(s1.cold_start)
 
     async def test_dry_run_planner_records_first_model_output(self) -> None:
-        session = BrainSession(providers=[parse_provider_spec("fake:demo")], mode=ExecutionMode.DRY_RUN)
+        session = BrainSession(providers=[parse_provider_spec("ollama:fixture")], mode=ExecutionMode.DRY_RUN)
+        from planner_fixture import FakeAdapter
+        session.router.adapters[0] = FakeAdapter(session.router.specs[0])
         outcome = await session.run_task("Highlight the search bar and guide me")
         self.assertEqual(outcome["route"], "planner")
         self.assertGreaterEqual(len(session.telemetry.samples), 1)
         s = session.telemetry.samples[0]
-        self.assertEqual(s.route, "planner:fake:demo")
+        self.assertEqual(s.route, "planner:ollama:fixture")
         self.assertIn("first_model_output", s.boundaries_ns)
         self.assertIn("proposal_completion", s.boundaries_ns)
         self.assertIsNone(s.spans_ms.get("observed_effect_ms"))

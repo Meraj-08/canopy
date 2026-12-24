@@ -161,17 +161,38 @@ struct LiveSessionRuntimeTests {
         #expect(!session.isLiveStreaming && session.draft.text.isEmpty)
     }
 
-    @Test func demoReflectsSelectedPlannerWithoutPromotingTheMode() {
+    @Test func retainedOnlineChoiceWaitsForConfirmation() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set("gemini:fixture,ollama:local", forKey: "canopy.providerChain")
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.setHUDVisible(true)
+        let saved = session.preferences.value.providerChain
+        #expect(saved == "gemini:fixture,ollama:local")
+        #expect(session.needsOnlineConfirmation && !session.writtenHintsAllowed)
+        #expect(session.permittedChain(saved).isEmpty)
+        #expect(session.permittedChain("ollama:local,gemini:fixture") == "ollama:local")
+        session.writtenHints.presented = true
+        session.writtenHints.question = "Help with this window"
+        session.writtenHints.send(toGoogleWithConsent: session)
+        #expect(session.writtenHints.request == nil)
+        #expect(session.preferences.update { $0.localOnly = false })
+        let reopened = LiveSessionController(defaults: defaults, foreground: { nil })
+        #expect(!reopened.needsOnlineConfirmation)
+        #expect(reopened.permittedChain(saved) == saved)
+    }
+
+    @Test func noModelReflectsSelectionWithoutPromotingTheMode() {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }
         defaults.set("fake:demo", forKey: "canopy.providerChain")
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
-        #expect(session.usesDemoPlanner)
+        #expect(!session.hasPlannerModel)
         session.selectPlannerModel(PlannerModelSelection(providerSpec: "ollama:local"))
-        #expect(!session.usesDemoPlanner)
+        #expect(session.hasPlannerModel)
         #expect(session.activeMode == .dryRun)
         session.selectPlannerModel(nil)
-        #expect(session.usesDemoPlanner)
+        #expect(!session.hasPlannerModel)
         #expect(!session.liveEnabled && !session.isRunning)
     }
 
@@ -184,7 +205,8 @@ struct LiveSessionRuntimeTests {
         session.sendCommand("Open Calculator", mode: .drive)
         #expect(session.statusLine.contains("consent"))
         #expect(HUDActivity.resolve(companion: session.companion) == .blocked)
-        defaults.set(true, forKey: "canopy.driveConsent")
+        #expect(!session.preferences.effective.driveConsent)
+        #expect(session.preferences.update { $0.driveConsent = true })
         for mode in [BrainExecutionMode.drive, .guide, .background] {
             session.sendCommand("Open Calculator", mode: mode)
             #expect(session.statusLine.contains("outside Canopy"))
@@ -237,24 +259,90 @@ struct LiveSessionRuntimeTests {
         #expect(submitted != DesktopTarget(pid: 101, bundle: "other.app", window: a))
     }
 
+    @Test func typedRefusalKeepsSecretsOutOfTaskAndHistory() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let text = "my password is blue horse 42"
+        session.draft.text = text
+        #expect(!session.submitDraft())
+        #expect(session.blocker == .secretInRequest)
+        #expect(session.taskView.request.isEmpty && session.draft.text == text)
+        #expect(session.activeEntryID == nil && session.connectionState == .disconnected)
+    }
+
+    @Test func activeFallbackRetainsEveryConnectedRecipient() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.recordConnectedProviders(["openai:first", "anthropic:second", "gemini:third"])
+        let active = try #require(PlannerModelSelection(providerSpec: "anthropic:second"))
+        for _ in 0..<2 {
+            await session.handleServerEvent(.plannerModelActive(active))
+            #expect(session.connectedProviders == ["anthropic:second", "openai:first", "gemini:third"])
+        }
+        session.detachSession()
+        #expect(session.connectedProviders.isEmpty)
+    }
+
+    @Test func typedStateUsesReceiptsInsteadOfDisplayText() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        #expect(session.taskState == .idle)
+        session.pendingApproval = "Review"
+        #expect(session.taskState == .asking)
+        session.pendingApproval = nil
+        #expect(session.taskState == .working)
+        session.isRunning = true
+        await session.handleServerEvent(.taskUpdated(status: "completed", summary: "Done"))
+        #expect(session.taskState == .ended(.reply("Done")))
+        session.isRunning = true
+        let event = try #require(BrainServerEvent.parse(jsonString:
+            #"{"type":"task.updated","data":{"route":"planner","provider_error":"no_model","task":{"status":"blocked"}}}"#))
+        await session.handleServerEvent(event)
+        #expect(session.blocker == .noModel && !session.taskView.usedModel)
+        session.endTask(.completed, summary: "Done", unresolved: true)
+        #expect(session.taskState == .ended(.mayHaveChanged))
+    }
+
+    @Test func progressDoesNotShowFutureStepsAsWork() throws {
+        let raw = #"{"type":"task.progress","data":{"id":"\#(UUID())","steps":[{"request":"First","condition":"","state":"sent","done":false},{"request":"Second","condition":"","state":"pending","done":false},{"request":"Third","condition":"","state":"pending","done":false}]}}"#
+        guard case .taskProgress(_, let steps) = BrainServerEvent.parse(jsonString: raw) else {
+            Issue.record("Missing progress")
+            return
+        }
+        #expect(LiveSessionController.visibleSteps(steps, running: true).map(\.mark) == [.sent, .working])
+        #expect(LiveSessionController.visibleSteps(steps, running: false).map(\.mark) == [.sent])
+    }
+
     @Test func fakePlannerReceiptCannotMasqueradeAsVerifiedWork() {
         let fake = #"{"type":"task.updated","data":{"route":"planner","provider":"fake:demo","task":{"status":"completed","summary":"Sent!"}}}"#
         guard case .taskUpdated(let status, let summary) = BrainServerEvent.parse(jsonString: fake) else {
-            Issue.record("Missing demo preview")
+            Issue.record("Missing no-model refusal")
             return
         }
-        #expect(status == "preview" && summary.contains("Demo planner") && !summary.contains("Sent!"))
+        #expect(status == "no_model" && summary.contains("needs a model") && !summary.contains("Sent!"))
         let live = fake.replacingOccurrences(of: "fake:demo", with: "ollama:local")
-        #expect(BrainServerEvent.parse(jsonString: live) == .taskUpdated(status: "completed", summary: "Sent!"))
+        #expect(BrainServerEvent.parse(jsonString: live)?.lifecycleEvent == .taskUpdated(status: "completed", summary: "Sent!"))
     }
 
     // Opt in with an explicit Python 3.11+ venv containing the brain dependencies.
     // The real local server runs the worktree's sources. No AX, media or writer grant.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
     func authenticatedOfflineHUDRoundTrip() async throws {
+        try await exerciseHUD(directOnly: false)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil))
+    func authenticatedDirectOnlyRoundTrip() async throws {
+        try await exerciseHUD(directOnly: true)
+    }
+
+    private func exerciseHUD(directOnly: Bool) async throws {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }
-        defaults.set("fake:demo", forKey: "canopy.providerChain")
+        defaults.set(directOnly ? "fake:demo" : "ollama:hud-fixture", forKey: "canopy.providerChain")
         defaults.set(true, forKey: "canopy.localOnly")
         defaults.set(true, forKey: "canopy.autoStartBrain")
         let manager = BrainProcessManager()
@@ -286,18 +374,26 @@ struct LiveSessionRuntimeTests {
             #expect(samples >= 2)
             #expect(session.statusLine.contains("Target changed"))
             #expect(HUDActivity.resolve(companion: session.companion) == .blocked)
-            try await submit("Explain the structure of this example project")
-            #expect(session.statusLine.contains("Demo planner"))
-            #expect(HUDActivity.resolve(companion: session.companion) == .idle)
-            #expect(session.usesDemoPlanner)
+            if directOnly {
+                try #require(session.connectedProviders.isEmpty && !session.hasPlannerModel)
+                try await submit("Explain the structure of this example project")
+                #expect(session.blocker == .noModel)
+                #expect(!session.taskView.usedModel)
+            } else {
+                #expect(session.connectedProviders == ["ollama:hud-fixture"])
+            }
             try await submit("Open Calculator")
             #expect(session.statusLine.contains("Preview only"))
             #expect(HUDActivity.resolve(companion: session.companion) == .idle)
-            #expect(!session.statusLine.contains("Demo planner"))
+            #expect(session.blocker == nil)
             #expect(!session.liveEnabled)
             let entries = try #require(session.conversations.selectedConversation?.entries)
-            #expect(entries.map(\.status) == [.failed, .preview, .preview])
-            #expect(entries[1].reply?.contains("Demo planner") == true)
+            if directOnly {
+                #expect(entries.map(\.status) == [.failed, .blocked, .preview])
+                #expect(entries[1].reply?.contains("needs a model") == true)
+            } else {
+                #expect(entries.map(\.status) == [.failed, .preview])
+            }
             #expect(entries.last?.reply == session.statusLine)
             #expect(session.activeRequest == nil)
         } catch {
@@ -309,5 +405,189 @@ struct LiveSessionRuntimeTests {
         await manager.stop()
         #expect(session.connectionState == .stopped && session.companion.state == .stopped)
         #expect(await manager.isRunning == false)
+    }
+
+    @Test func onlineConfirmationNamesEverySavedCompanyAndBindsTheRoute() throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let store = session.preferences
+        #expect(store.update { $0.providerChain = "ollama:local,openai:gpt,gemini:backup,openai:other" })
+        let shown = try #require(session.onlineConfirmation)
+        #expect(shown.companies == ["OpenAI", "Google"])
+        #expect(store.update { $0.providerChain = "openai:new,unknown:other" })
+        #expect(!session.confirmOnline(shown))
+        let unknown = try #require(session.onlineConfirmation)
+        #expect(!session.confirmOnline(unknown) && store.value.localOnly)
+        #expect(store.update { $0.providerChain = "ollama:local,openai:gpt" })
+        let exact = try #require(session.onlineConfirmation)
+        #expect(exact.companies == ["OpenAI"])
+        #expect(session.confirmOnline(exact) && !session.plannerLocalOnly)
+    }
+
+    @Test func neutralResultsAndSafeError() async {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.emergencyStop()
+        #expect(session.taskState == .idle)
+        for status in ["preview", "response", "dispatched"] {
+            session.isRunning = true
+            await session.handleServerEvent(.taskUpdated(status: status, summary: "Result"))
+            #expect(session.taskState == .ended(status == "dispatched" ? .sentNotChecked : .reply("Result")))
+        }
+        session.isRunning = true
+        await session.handleServerEvent(.error("private diagnostic"))
+        #expect(!session.statusLine.contains("private diagnostic"))
+        #expect(session.taskState == .ended(.notPossible("Pip couldn’t finish this request. Please try again.")))
+    }
+
+    @Test func correctionRequiresAcceptance() async {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        for status in ["blocked", "disconnected", "completed"] {
+            let session = LiveSessionController(defaults: defaults, foreground: { nil })
+            let text = "Actually use Monday"
+            session.pendingCorrection = text
+            session.awaitingCorrection = true
+            session.isRunning = true
+            if status == "disconnected" { await session.handleServerEvent(.disconnected) }
+            else { await session.handleServerEvent(.taskUpdated(status: status, summary: "Result")) }
+            #expect(!session.awaitingCorrection && session.pendingCorrection == nil)
+            if status == "completed" { #expect(session.draft.text.isEmpty) }
+            else {
+                #expect(session.draft.text == text)
+                #expect(session.taskState == .ended(.needsWholeRequest(pending: text)))
+                #expect(!session.isRunning && session.pausedTask == nil)
+            }
+        }
+    }
+
+    @Test func loweringLimitStopsAndCarriesSpend() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        for state in ["idle", "running", "connecting"] {
+            defaults.removePersistentDomain(forName: domain)
+            let session = LiveSessionController(defaults: defaults, foreground: { nil })
+            session.spentUSD = 0.10
+            session.authority = LiveExecutionAuthority(mode: .dryRun)
+            session.connectionState = state == "connecting" ? .connecting : .connected
+            session.isRunning = state == "running"
+            if state == "connecting" { session.connectionAttempt = Task {} }
+            let attempt = session.connectionAttempt
+            #expect(session.preferences.update { $0.maxSpendUSD = 0.25 })
+            #expect(session.connectionState == (state == "idle" ? .disconnected : .stopped))
+            #expect(!session.isRunning && session.authority == nil)
+            #expect(attempt?.isCancelled != false && session.connectionAttempt == nil)
+            #expect(abs(session.remainingAllowance - 0.15) < 0.00001)
+            #expect(session.preferences.update { $0.maxSpendUSD = 3 })
+            #expect(session.maxUSD == 0.25 && session.previousSpendUSD == 0.10)
+            #expect(abs(session.remainingAllowance - 0.15) < 0.00001)
+        }
+    }
+
+    @Test func synchronousRevocationPreventsConnectionInstallation() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let gate = LiveExecutionAuthority(mode: .dryRun)
+        #expect(gate.admit(detector: nil))
+        session.authority = gate
+        session.connectionState = .connecting
+        #expect(session.canInstallConnection(gate))
+        #expect(session.preferences.update { $0.maxSpendUSD = 0.5 })
+        #expect(!session.canInstallConnection(gate))
+    }
+
+    @Test func pairedAndPersonalRoutesShareOneConfirmation() throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let store = session.preferences
+        #expect(store.update {
+            $0.preferredPlannerModel = "ollama:local"
+            $0.providerChain = "openai:gpt"
+        })
+        session.external = true
+        #expect(!session.canStart(.dryRun, target: nil))
+        #expect(session.statusLine.contains("Confirm"))
+        let shown = try #require(session.onlineConfirmation)
+        #expect(shown.companies == ["OpenAI"])
+        #expect(session.confirmOnline(shown))
+        #expect(session.canStart(.dryRun, target: nil))
+        #expect(session.plannerRoutes.route(pairedRequest: true) == ["openai:gpt"])
+        #expect(session.plannerRoutes.route(pairedRequest: false) == ["ollama:local"])
+        #expect(store.update { $0.preferredPlannerModel = "gemini:new" })
+        #expect(session.plannerLocalOnly && !session.canStart(.dryRun, target: nil))
+        let changed = try #require(session.onlineConfirmation)
+        #expect(changed.companies == ["Google", "OpenAI"])
+        #expect(session.confirmOnline(changed))
+        #expect(store.update { $0.providerChain = "unknown:other" })
+        let unknown = try #require(session.onlineConfirmation)
+        #expect(unknown.companies == nil && !session.confirmOnline(unknown))
+        #expect(!session.canStart(.dryRun, target: nil))
+    }
+
+    @Test func terminalWarningSurvivesStopAndHideAndTakeoverNeedsToken() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.endTask(.completed, summary: "", unresolved: true)
+        session.emergencyStop()
+        session.setHUDVisible(false)
+        session.emergencyStop(takeover: true)
+        #expect(session.taskState == .ended(.mayHaveChanged))
+        for token in [nil, UUID()] {
+            session.isRunning = true
+            session.taskStarted = true
+            session.progressID = token
+            session.emergencyStop(takeover: true)
+            #expect(session.pausedTask == token)
+            #expect(session.taskState == .ended(token == nil ? .stopped : .takenOver))
+        }
+        session.emergencyStop()
+        #expect(session.taskState == .ended(.stopped) && session.pausedTask == nil)
+    }
+
+    @Test func outstandingChargeSurvivesCancellationAndMissingReport() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        for boundary in ["inFlight", "result", "helperLost", "settled"] {
+            defaults.removePersistentDomain(forName: domain)
+            let session = LiveSessionController(defaults: defaults, foreground: { nil })
+            session.isRunning = true
+            session.spentUSD = 0.10
+            let event = try #require(BrainServerEvent.parse(jsonString:
+                #"{"type":"budget.reserve","data":{"request_id":"\#(UUID())","committed_usd":0.18}}"#))
+            await session.handleServerEvent(event)
+            if boundary == "result" {
+                await session.handleServerEvent(.taskUpdated(status: "response", summary: "Answer"))
+                session.emergencyStop()
+                #expect(session.taskState == .ended(.reply("Answer")))
+            } else if boundary == "helperLost" {
+                await session.handleServerEvent(.disconnected)
+            } else if boundary == "settled" {
+                let report = try #require(BrainServerEvent.parse(jsonString:
+                    #"{"type":"budget.update","data":{"calls":1,"input_tokens":1,"output_tokens":1,"spent_usd":0.12,"max_usd":2,"remaining_usd":1.88}}"#))
+                await session.handleServerEvent(report)
+            }
+            #expect(session.preferences.update { $0.maxSpendUSD = 0.25 })
+            let liability = boundary == "settled" ? 0.12 : 0.18
+            #expect(abs(session.previousSpendUSD - liability) < 0.00001)
+            #expect(abs(session.remainingAllowance - (0.25 - liability)) < 0.00001)
+            #expect(session.preferences.update { $0.maxSpendUSD = 0.20 })
+            #expect(abs(session.previousSpendUSD - liability) < 0.00001)
+            #expect(abs(session.remainingAllowance - (0.20 - liability)) < 0.00001)
+        }
+    }
+
+    @Test func missingReservationAmountStopsBeforeAcknowledgement() async {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.isRunning = true
+        await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: nil))
+        #expect(!session.isRunning && session.blocker == .chargesUnclear(canAccept: false))
+        #expect(session.statusLine.contains("cost"))
     }
 }

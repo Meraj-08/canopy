@@ -1,0 +1,350 @@
+import AppKit
+import Combine
+import CryptoKit
+import CanopyBrainClient
+import CanopyOverlay
+import CanopySpeech
+import Foundation
+import os
+import SwiftUI
+
+extension LiveSessionController {
+    func handleServerEvent(_ event: BrainServerEvent) async {
+        // The helper waits for this acknowledgement before sending any paid prompt.
+        // Record first, so even a Stop during the send retains the full liability.
+        if case .budgetReservation(let id, let amount) = event {
+            guard let amount, amount.isFinite, amount > 0,
+                  previousSpendUSD + amount + hintReservationsUSD <= min(maxUSD, preferences.effective.maxSpendUSD) else {
+                let message = "Pip couldn’t confirm the cost. No new paid request was sent."
+                emergencyStop(reason: message, interrupted: true)
+                taskView.blocker = .chargesUnclear(canAccept: false)
+                return
+            }
+            committedUSD = max(spentUSD, previousSpendUSD + amount)
+            unreportedReservation = true
+            guard let conn = connection else { return }
+            do { try await conn.acknowledgeReservation(id) }
+            catch {
+                if connection === conn { emergencyStop(reason: "Pip couldn’t confirm the cost.", interrupted: true) }
+            }
+            return
+        }
+        // Only a fresh, scoped read may follow an interrupted edit. The writer
+        // remains permanently revoked, even after a matching receipt.
+        if let edit = interruptedEdit {
+            switch event.lifecycleEvent {
+            case .taskUpdated("stopped", _), .voiceStopped, .liveState("stopped"), .voiceObservation:
+                // Stop and a replacement query can already be buffered. No new
+                // voice turn or AX upload is needed to finish this handoff.
+                return
+            case .editReadbackAcknowledged(let echo):
+                guard let conn = connection, let session = await conn.sessionID,
+                      connection === conn, interruptedEdit === edit,
+                      let command = edit.confirm(echo, session: session) else {
+                    if interruptedEdit === edit { emergencyStop(reason: "Could not confirm interrupted edit") }
+                    return
+                }
+                currentTurn?.confirmInterruptedEdit(command)
+                emergencyStop(reason: "Voice stopped. The previous edit was verified. No new action was sent.",
+                              interrupted: true)
+            case .error, .disconnected, .liveState, .voiceUnavailable, .observationHeld:
+                emergencyStop(reason: "Voice stopped")
+            default: break
+            }
+            return
+        }
+        if lesson != nil || lessonResume != nil {
+            switch event {
+            case .lesson, .sessionCreated, .plannerModelActive, .budgetUpdate, .privacyRedacted, .disconnected, .observationHeld,
+                 .voiceStopped, .liveState, .voiceUnavailable: break
+            case .execute(let command) where command.kind == "lesson_press" && lesson?.phase == .ready: break
+            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut, .voiceFeedback, .voiceDraftOffer: return
+            default:
+                return emergencyStop(reason: "Lesson interrupted. Check the target.")
+            }
+        }
+        switch event.lifecycleEvent {
+        case .lesson(let event):
+            await handleLesson(event)
+        case .editReadbackAcknowledged: return // No interrupted edit is pending.
+        case .sessionCreated(let sid):
+            statusLine = "Connected (\(sid.prefix(8)))"
+
+        case .plannerModelSwitch(let id, let status, let model, let code):
+            guard let pending = plannerSwitch.pending, pending.id == id else { return }
+            switch status {
+            case "applied":
+                guard model == pending.model else {
+                    plannerSwitch.finish(id: id, error: "Canopy Brain reported a different model.")
+                    return
+                }
+                plannerSwitch.finish(id: id)
+                recordConnectedProviders([pending.model, effectiveFallback(for: pending.model)].compactMap { $0?.providerSpec })
+                persistPlannerModel(pending.model, allowProviderManagedBilling: pendingProviderManagedBilling)
+            case "failed":
+                let message = switch code {
+                case "auth_required": "Sign in before switching to this model."
+                case "quota_exhausted": "The model’s included usage is exhausted."
+                case "privacy_blocked": "Your privacy settings block this model."
+                case "billing_unverified", "quota_unknown": "Included usage could not be verified."
+                case "unsupported": "Canopy Brain cannot switch to this model during a task."
+                case "cancelled": "The pending model switch was cancelled."
+                case "busy": "Canopy Brain is already switching models."
+                default: "Canopy Brain could not switch to this model."
+                }
+                plannerSwitch.finish(id: id, error: message)
+            default: break
+            }
+
+        case .plannerModelActive(let model):
+            plannerSwitch.confirmActive(model)
+            recordConnectedProviders([model.providerSpec] + connectedProviders.filter { $0 != model.providerSpec })
+
+        case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
+        case .assistantText(let text):
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            currentTurn?.receiveReply(text)
+            statusLine = text
+            companion.displayReply(text, listening: isLiveStreaming)
+            overlayController.update(annotations: annotationStore.items, companion: companion)
+
+        case .statusUpdate(let msg):
+            if !msg.isEmpty {
+                statusLine = msg
+                companion.transition(to: .thinking, text: msg)
+                overlayController.update(annotations: annotationStore.items, companion: companion)
+            }
+
+        case .drawElement(let revision, let ref, let kind):
+            guard taskStarted, activeMode == .guide, let shape = AnnotationKind(rawValue: kind),
+                  guidanceObservationIsCurrent(), let frame = executor?.guidanceFrame(ref: ref),
+                  let rect = overlayController.elementRect(frame, revision: revision) else { return }
+            annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect,
+                                                 elementRef: ref, targetRevision: revision))
+            companion.transition(to: .guiding, text: "Guiding")
+            overlayController.update(annotations: annotationStore.items, companion: companion)
+
+        case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):
+            guard taskStarted, activeMode == .guide else { return }
+            let unit = CGRect(x: x, y: y, width: w, height: h)
+            guard guidanceObservationIsCurrent(),
+                  let rect = overlayController.annotationRect(unit, revision: revision) else { return }
+            let mappedKind = AnnotationKind(rawValue: kind.lowercased()) ?? .circle
+            let ann = ScreenAnnotation(id: id, kind: mappedKind, rect: rect, label: label,
+                                       targetRevision: revision)
+            _ = annotationStore.add(ann)
+            annotationStore.pruneExpired(now: Date().timeIntervalSince1970)
+            companion.transition(to: .guiding, text: label ?? "Guiding")
+            overlayController.update(annotations: annotationStore.items, companion: companion)
+
+        case .clearOverlay(let revision):
+            overlayController.clearGuidance(revision: revision)
+
+        case .voiceObservation(let requestID):
+            discardVoiceDraft()
+            guard let conn = connection, micEnabled, isLiveStreaming, !taskStarted else { return }
+            do {
+                guard !isRunning, reserve(requestID, mode: activeMode) else {
+                    try await conn.replyToVoiceQuery(requestID, observation: nil)
+                    return
+                }
+                guard beginTurn(goal: "", target: boundTarget, mode: activeMode, liveVoice: true) else {
+                    release(stopped: true)
+                    try await conn.replyToVoiceQuery(requestID, observation: nil)
+                    return
+                }
+                isRunning = true
+                beginHandoffProgress(goal: "", mode: activeMode)
+                statusLine = "Checking voice target…"
+                companion.transition(to: .thinking, text: statusLine)
+                try await observeTarget(on: conn, target: boundTarget, voiceQuery: requestID)
+            } catch {
+                if connection === conn { emergencyStop(reason: "Could not refresh the voice target") }
+            }
+
+        case .review(let review):
+            guard authority?.isActive == true, validateVisualPlan() else { return }
+            guard taskStarted, boundTarget != nil, targetIsCurrent else {
+                noteTextEditFailure("review.original_target")
+                emergencyStop(reason: "Review target unavailable or changed")
+                return
+            }
+            presentReview(review)
+
+        case .execute(let action):
+            guard authority?.isActive == true else { return }
+            guard taskStarted, boundTarget != nil, targetIsCurrent else {
+                noteTextEditFailure("dispatch.original_target")
+                emergencyStop(reason: "Desktop action target unavailable or changed")
+                return
+            }
+            takeoverDetector?.setReviewWindow(nil)
+            editReviews.invalidate()
+            reviewPanel.dismiss()
+            await executeServerAction(action)
+
+        case .taskStarted(let mode, let target):
+            guard hudVisible != false, isRunning, !taskStarted, mode == activeMode,
+                  target == observedBundle, targetIsCurrent else {
+                emergencyStop(reason: "Execution mode or target changed")
+                return
+            }
+            taskStarted = true
+            taskView.state = .working
+            watchObservation()
+            if companion.state != .thinking {
+                companion.transition(to: .thinking, text: "Working…")
+                overlayController.update(annotations: annotationStore.items, companion: companion)
+            }
+            isRunning = true
+            statusLine = "Working…"
+
+        case .taskProgress(let id, let steps):
+            guard taskStarted, isRunning, activeMode == .drive, !external else { return }
+            drivePause.resumed()
+            settleCorrection(accepted: true)
+            progressID = id
+            taskSteps = steps
+            taskView.steps = Self.visibleSteps(steps, running: true)
+        case .taskUpdated(let status, let summary):
+            drivePause.resumed()
+            progressID = nil
+            let finalSteps = taskSteps
+            taskSteps = []
+            guard isRunning else {
+                if status == "stopped" { authority?.finishInterruption() }
+                return
+            }
+            let retainsGuide = activeMode == .guide && status == "preview" &&
+                !annotationStore.items.isEmpty && guidanceObservationIsCurrent()
+            taskStarted = false
+            if !retainsGuide { frameProbe = nil }
+            takeoverDetector?.setReviewWindow(nil)
+            observationWatch?.cancel()
+            observationWatch = nil
+            reviewPanel.dismiss()
+            executor?.clearReview()
+            executor?.clearNewDocumentBinding()
+            if status == "stopped" {
+                authority?.finishInterruption()
+                if authority?.hasUnresolvedWrite == true {
+                    emergencyStop(reason: "Interrupted", interrupted: true)
+                    return
+                }
+            }
+            if !external && !lastGoalText.isEmpty {
+                handoffSummary = handoffDetail(summary.isEmpty ? status : summary)
+                handoffTarget = observedBundle ?? handoffTarget
+            }
+            let unresolved = currentTurn?.uncertain == true || authority?.hasUnresolvedWrite == true
+            let outcome: ConversationEntry.Status = status == "stopped" && summary == "Interrupted"
+                ? .interrupted : status == "no_model" ? .blocked : ConversationTurn.status(status)
+            if !["completed", "preview", "response"].contains(status) {
+                noteTextEditFailure("brain.task_outcome")
+            }
+            let message = summary.isEmpty ? status : summary
+            finishTurn(outcome, summary: message, unresolved: unresolved)
+            applyResult(event, status: status, summary: message, unresolved: unresolved,
+                        hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" })
+            settleCorrection(accepted: ["completed", "verified", "response", "dispatched", "sent", "partial"].contains(status))
+            release(stopped: status == "stopped")
+            // A completed Guide preview is the marker's display interval.
+            // Keep the original expiry and revision. Late draws still require taskStarted.
+            let guided = retainsGuide && !annotationStore.items.isEmpty
+            if !guided { overlayController.clearGuidance() }
+            statusLine = unresolved ? "A desktop change may have occurred. Check the target before trying again." : message
+            isRunning = false
+            taskView.canUndo = canRequestUndo
+            if unresolved {
+                companion.finishTask(status: "unverified", text: statusLine, listening: isLiveStreaming)
+            } else if case .instantReply = event {
+                companion.displayReply(summary, listening: isLiveStreaming)
+            } else if guided {
+                companion.transition(to: .guiding, text: statusLine)
+            } else {
+                companion.finishTask(status: status, text: statusLine, listening: isLiveStreaming)
+            }
+            overlayController.update(annotations: annotationStore.items, companion: companion)
+
+        case .budgetReservation: return // Handled before task-specific filtering.
+        case .budgetUpdate(let report):
+            guard report.spentUSD.isFinite, report.remainingUSD.isFinite, report.maxUSD.isFinite,
+                  report.spentUSD >= 0, report.remainingUSD >= 0, report.remainingUSD <= report.maxUSD else {
+                emergencyStop(reason: "Pip couldn’t confirm the cost.", interrupted: true)
+                return
+            }
+            unreportedReservation = false
+            spentUSD = previousSpendUSD + report.spentUSD
+            committedUSD = previousSpendUSD + max(report.spentUSD, report.maxUSD - report.remainingUSD)
+            maxUSD = min(preferences.effective.maxSpendUSD, previousSpendUSD + report.maxUSD)
+            if report.remainingUSD <= 0 {
+                emergencyStop(reason: "You reached your spending limit.")
+                taskView.blocker = .spendingLimit(Decimal(maxUSD))
+            }
+
+        case .privacyRedacted(let count):
+            redactionCount += count
+
+        case .voiceReady(let route):
+            do {
+                try await beginCapture(route)
+            } catch {
+                emergencyStop(reason: "Could not start voice. Try again or keep typing.")
+            }
+
+        case .liveState("listening"):
+            emergencyStop(reason: "Brain did not confirm the selected voice model.")
+
+        case .voiceStopped(let message):
+            emergencyStop(reason: message)
+
+        case .liveState("stopped"):
+            emergencyStop(reason: "Live voice and screen stopped")
+
+        case .liveState:
+            emergencyStop(reason: "Unexpected live voice state.")
+
+        case .observationHeld:
+            revokeVoiceDraftRecovery()
+            overlayController.clearGuidance()
+            observationGeneration &+= 1
+            frameProbe = nil
+            executor?.holdCapture()
+            windowStream?.pause()
+
+        case .voiceUnavailable:
+            emergencyStop(reason: "Voice unavailable. Check the local model and launch settings or keep typing.")
+
+        case .voiceOut:
+            // Live replies are text only. PCM neither plays nor drives the face.
+            break
+
+        case .voiceFeedback(let message):
+            updateVoiceFeedback(message)
+
+        case .voiceDraftOffer(let recording, let command):
+            presentVoiceDraftOffer(command, recording: recording, currentRecording: confirmedVoice?.recording) {
+                self.currentVoiceDraftBinding()?.recording == recording
+            }
+
+        case .error:
+            if awaitingCorrection {
+                emergencyStop(reason: "Pip couldn’t resume this task.", interrupted: true)
+                return
+            }
+            overlayController.clearGuidance()
+            statusLine = "Pip couldn’t finish this request. Please try again."
+            companion.finishTask(status: "failed", text: statusLine, listening: isLiveStreaming)
+            // A rejected second command or bad packet does not finish the worker.
+            if !taskStarted {
+                finishTurn(.failed, summary: statusLine)
+                release(stopped: true)
+            }
+            isRunning = taskStarted
+
+        case .disconnected:
+            emergencyStop(reason: "Disconnected from Canopy Brain", interrupted: true)
+            connectionState = .disconnected
+        }
+    }
+}

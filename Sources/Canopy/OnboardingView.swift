@@ -24,7 +24,7 @@ struct OnboardingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @SetupState private var conflict = false
 
-    static func makeModel(autoResume: Bool = false) -> FirstRunSetupModel {
+    static func makeModel(autoResume: Bool = false, preferences: Preferences? = nil) -> FirstRunSetupModel {
         let deps = FirstRunDependencies(
             desktopPreflightProvider: {
                 let probeSteps: [Intent] = [
@@ -66,17 +66,17 @@ struct OnboardingView: View {
             }
         )
         let model = FirstRunSetupModel(checkStoredKeys: false, dependencies: deps)
-        model.beginSetup(autoResume: autoResume)
+        model.beginSetup(autoResume: autoResume, preferences: preferences)
         return model
     }
 
     private var copy: (title: String, subtitle: String) {
         switch model.page {
-        case .agent: ("Meet Pip, your Canopy guide", "Choose how Pip helps. You can practice a guided edit without giving access to your Mac.")
+        case .agent: ("Meet Pip, your Canopy guide", "Choose how Pip helps. You can connect a model later in Settings.")
         case .share: ("What gets shared", "Review who can receive your data. Continuing sends nothing.")
         case .permissions: ("Choose what to allow", "These permissions are optional. You can change them later.")
         case .voice: ("Type or speak", "Voice is optional input. Canopy replies in writing.")
-        case .practice: ("Practice with Pip", "Try a safe edit in this window, or save and finish to skip practice.")
+        case .practice: ("Ready to finish", "Save your choices, then give Pip a request.")
         }
     }
 
@@ -119,7 +119,10 @@ struct OnboardingView: View {
         case .share: SetupSharingPage(model: model)
         case .permissions: SetupPermissionsPage(model: model)
         case .voice: SetupVoicePage(model: model, choice: session.voiceChoice, supportedLocales: voiceLocales)
-        case .practice: SetupPracticePage(model: model)
+        case .practice:
+            Text(model.legacyProviderChainString.isEmpty
+                 ? "No model selected. Pip can follow direct commands. Connect a model in Settings for other requests."
+                 : "Your model choice will apply to your next request.")
         }
     }
 
@@ -145,7 +148,7 @@ struct OnboardingView: View {
     private var primary: String {
         switch model.page {
         case .share: "I understand"
-        case .practice: "Save & Finish"
+        case .practice: model.disclosureCovered ? "Save & Finish" : "Review sharing"
         default: "Continue"
         }
     }
@@ -168,7 +171,7 @@ struct OnboardingView: View {
                 Spacer()
                 if model.page.canSkip {
                     Button("Skip") { model.advance(skipping: true) }
-                        .accessibilityHint(model.page == .agent ? "Review sharing next" : "Go to optional practice")
+                        .accessibilityHint(model.page == .agent ? "Review sharing next" : "Review your choices")
                 }
                 Group {
                     if model.page == .practice && !model.practiceState.allMilestonesCompleted {
@@ -197,6 +200,7 @@ struct OnboardingView: View {
     }
 
     private func finish() {
+        guard model.disclosureCovered else { model.advance(); return }
         if !session.applySetup(model) { conflict = true } else { close() }
     }
 }
@@ -208,7 +212,7 @@ private extension SetupPage {
         case .share: "Sharing"
         case .permissions: "Access"
         case .voice: "Voice"
-        case .practice: "Practice"
+        case .practice: "Finish"
         }
     }
 }

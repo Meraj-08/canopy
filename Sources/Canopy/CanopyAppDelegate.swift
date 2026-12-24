@@ -6,7 +6,12 @@ import SwiftUI
 final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var setupModel: FirstRunSetupModel?
     // The same session backs the assistant, Workspace, Settings and menu extra.
-    private(set) lazy var liveSession = LiveSessionController()
+    private lazy var preferences: Preferences? = {
+        guard Bundle.main.executableURL?.lastPathComponent == "Canopy" else { return nil }
+        let prior = FileManager.default.fileExists(atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
+        return Preferences(defaults: .standard, hasPriorData: prior)
+    }()
+    private(set) lazy var liveSession = LiveSessionController(preferences: preferences)
     private let telemetry = TelemetryDashboardModel()
     private var workspaceWindow: NSWindow?
     private var setupWindow: NSWindow?
@@ -24,6 +29,10 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if preferences?.unreadable == true {
+            openSettings()
+            return
+        }
         let setup = startupWindow(
             defaults: .standard,
             hasPriorData: FileManager.default.fileExists(atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
@@ -117,18 +126,22 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func startupWindow(defaults: UserDefaults, hasPriorData: Bool,
-                       makeModel: () -> FirstRunSetupModel = { OnboardingView.makeModel(autoResume: true) }) -> NSWindow? {
-        guard FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: hasPriorData) else { return nil }
-        return setupWindowForPresentation(makeModel: makeModel)
+                       makeModel: (() -> FirstRunSetupModel)? = nil) -> NSWindow? {
+        if defaults === UserDefaults.standard, let preferences {
+            guard !preferences.unreadable, preferences.value.step != .finished else { return nil }
+        } else if !FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: hasPriorData) {
+            return nil
+        }
+        return setupWindowForPresentation { makeModel?() ?? OnboardingView.makeModel(autoResume: true, preferences: self.preferences) }
     }
 
     func openSetup() {
         present(setupWindowForPresentation())
     }
 
-    func setupWindowForPresentation(makeModel: () -> FirstRunSetupModel = { OnboardingView.makeModel() }) -> NSWindow {
+    func setupWindowForPresentation(makeModel: (() -> FirstRunSetupModel)? = nil) -> NSWindow {
         if let setupWindow { return setupWindow }
-        let model = makeModel()
+        let model = makeModel?() ?? OnboardingView.makeModel(preferences: preferences)
         setupModel = model
         let window = makeWindow("Canopy Setup", content: OnboardingView(model: model, session: liveSession) {
             [weak self] in self?.setupWindow?.close()

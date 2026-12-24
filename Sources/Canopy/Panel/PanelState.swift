@@ -285,6 +285,7 @@ extension PanelState {
             }
         case .ended(let end):
             switch end {
+            case .reply: return .idle
             case .checked: return .done
             // Never the finished face for something nobody checked.
             case .sentNotChecked, .question, .paused: return .waitingApproval

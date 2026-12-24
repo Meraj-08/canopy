@@ -4,7 +4,7 @@ import Foundation
 enum CanopyDiagnosticRecipient: String, Equatable, Sendable {
     case unavailable
     case external
-    case demo
+    case noModel
     case localRuntime = "local_runtime"
     case appleSpeech = "apple_speech"
     case localWhisper = "local_whisper"
@@ -21,7 +21,7 @@ enum CanopyDiagnosticRecipient: String, Equatable, Sendable {
         switch self {
         case .unavailable: "No recipient configured"
         case .external: "External agent · recipient not visible to Canopy"
-        case .demo: "Built-in offline simulation · no external recipient"
+        case .noModel: "No model · direct commands only"
         case .localRuntime: "This Mac · configured local runtime"
         case .appleSpeech: "This Mac · Apple Speech"
         case .localWhisper: "This Mac · Whisper"
@@ -40,7 +40,7 @@ enum CanopyDiagnosticRecipient: String, Equatable, Sendable {
         switch self {
         case .openAI, .googleGemini, .anthropic, .openRouter, .codex, .antigravity, .grok:
             true
-        case .unavailable, .external, .demo, .localRuntime, .localWhisper, .appleSpeech, .unknown:
+        case .unavailable, .external, .noModel, .localRuntime, .localWhisper, .appleSpeech, .unknown:
             false
         }
     }
@@ -104,7 +104,7 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .driveConsent:
             "Choose a non-Drive mode, or deliberately enable Drive mode in Settings before retrying. This setting is separate from Accessibility."
         case .plannerKey:
-            "Open Settings > API Keys and configure the credential required by the selected planner, or choose an available local or demo route. Keep credentials out of support reports."
+            "Open Settings > API Keys and configure the credential required by the selected planner, or choose an available local model. Keep credentials out of support reports."
         case .speechKey:
             "Check Voice in Settings or keep typing. Local speech requires no API key."
         case .plannerRoute:
@@ -260,7 +260,7 @@ struct CanopyDiagnosticInput {
         microphone: false,
         inputMonitoring: false
     )
-    var plannerRecipient = CanopyDiagnosticRecipient.demo
+    var plannerRecipient = CanopyDiagnosticRecipient.noModel
     var plannerFallbackRecipient: CanopyDiagnosticRecipient?
     var speechRecipient = CanopyDiagnosticRecipient.localWhisper
     var microphoneEnabled = false
@@ -290,12 +290,14 @@ enum CanopyDiagnosticsModel {
         let planner: CanopyDiagnosticRecipient
         if integration == .externalAgentUsesCanopy {
             planner = .external
+        } else if liveSession.connectionState == .connected && liveSession.connectedProviders.isEmpty {
+            planner = .noModel
         } else if let selected = liveSession.preferredPlannerModel {
             planner = recipient(routeID: selected.routeID, role: .planning)
         } else {
-            let chain = defaults.string(forKey: "canopy.providerChain") ?? "fake:demo"
+            let chain = defaults.string(forKey: "canopy.providerChain") ?? ""
             let first = chain.split(separator: ",").first.map(String.init) ?? ""
-            planner = PlannerModelSelection(providerSpec: first)
+            planner = first.isEmpty ? .noModel : PlannerModelSelection(providerSpec: first)
                 .map { recipient(routeID: $0.routeID, role: .planning) } ?? .unknown
         }
         let fallback = liveSession.plannerFallback.map {
@@ -319,7 +321,7 @@ enum CanopyDiagnosticsModel {
             microphoneStreaming: liveSession.isLiveStreaming || liveSession.reviewedVoice.activity == .listening,
             windowSharingEnabled: liveSession.screenCaptureEnabled,
             target: target,
-            localOnly: defaults.bool(forKey: "canopy.localOnly"),
+            localOnly: Preferences.localOnly(defaults),
             driveConsent: defaults.bool(forKey: "canopy.driveConsent"),
             shortcut: shortcut,
             unresolvedEffectCount: liveSession.unresolvedActions.count,
@@ -453,7 +455,7 @@ enum CanopyDiagnosticsModel {
         role: RouteRole
     ) -> CanopyDiagnosticRecipient {
         switch routeID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "fake": .demo
+        case "fake": .noModel
         case "local": role == .transcription ? .localWhisper : .localRuntime
         case "ollama", "lmstudio": .localRuntime
         case "openai": .openAI

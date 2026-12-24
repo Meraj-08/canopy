@@ -156,7 +156,7 @@ enum SetupRouteReadinessStatus: String, Equatable, Sendable {
 
     var badge: String {
         switch self {
-        case .readyOffline: "Ready offline"
+        case .readyOffline: "Direct commands only"
         case .localRuntimeInstalled: "Installed · unverified"
         case .localRuntimeMissing: "Runtime not found"
         case .keyStoredUnverified: "Key saved · unverified"
@@ -209,7 +209,7 @@ enum SetupModelRecommendationEngine {
         evidence: SetupLocalEvidence,
         options: [RoleRouteConfiguration] = RouteCatalog.options(for: .planning)
     ) -> SetupRecommendationResult {
-        let actionableOptions = options.filter { !$0.providerSpec.isEmpty }
+        let actionableOptions = options.filter { !$0.providerSpec.isEmpty || $0.ownership == .builtInOffline }
         let assessed = actionableOptions.map { route in
             assess(route: route, noRemoteSharing: noRemoteSharing, evidence: evidence)
         }
@@ -219,13 +219,13 @@ enum SetupModelRecommendationEngine {
         }
 
         let fallback = assess(
-            route: RouteCatalog.fakeDemo(for: .planning),
+            route: RouteCatalog.noModel(for: .planning),
             noRemoteSharing: noRemoteSharing,
             evidence: evidence
         )
         let primary = sorted.first ?? fallback
         let alternatives = Array(sorted.dropFirst())
-        let hasExplicitSavedChoice = !currentRoute.providerSpec.isEmpty && currentRoute.providerSpec != "fake:demo"
+        let hasExplicitSavedChoice = !currentRoute.providerSpec.isEmpty
 
         return SetupRecommendationResult(
             primary: primary,
@@ -244,9 +244,9 @@ enum SetupModelRecommendationEngine {
         let measurement = evidence.measurements[route.providerSpec]?.summary
         let memGB = evidence.physicalMemoryGB
 
-        // 1. Offline scripted baseline (always works with zero keys or network).
-        if provider == .fake {
-            var reasons = ["Runs scripted local responses immediately with no API key or network."]
+        // 1. No model selected.
+        if provider == .direct {
+            var reasons = ["Direct commands run on this Mac without a model."]
             if noRemoteSharing {
                 reasons.append("Matches your local-only privacy setting.")
             }
@@ -311,7 +311,7 @@ enum SetupModelRecommendationEngine {
                     status: .localRuntimeMissing,
                     score: 30,
                     reasons: reasons,
-                    guidance: "Install \(runtimeName) and load '\(route.modelID)', or choose Offline practice for now.",
+                    guidance: "Install \(runtimeName) and load '\(route.modelID)', or choose Direct commands for now.",
                     measuredSummary: measurement
                 )
             }
@@ -366,7 +366,7 @@ enum SetupModelRecommendationEngine {
                 status: .keyUnchecked,
                 score: 25,
                 reasons: ["Stored credential presence for \(keyName.isEmpty ? "this provider" : keyName) is not checked during setup."],
-                guidance: "Save an API key in your login Keychain below, or pick Offline practice / a local model.",
+                guidance: "Save an API key in your login Keychain below, or pick Direct commands / a local model.",
                 measuredSummary: measurement
             )
         }
@@ -377,7 +377,7 @@ enum SetupModelRecommendationEngine {
             status: .missingAPIKey,
             score: 20,
             reasons: ["No local Keychain entry found for \(keyName.isEmpty ? "this provider" : keyName)."],
-            guidance: "Save an API key in your login Keychain below, or pick Offline practice / a local model.",
+            guidance: "Save an API key in your login Keychain below, or pick Direct commands / a local model.",
             measuredSummary: measurement
         )
     }

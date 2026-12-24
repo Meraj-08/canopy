@@ -6,13 +6,13 @@ import Testing
 
 @MainActor
 struct SetupWindowTests {
-    private func makeModel(_ defaults: UserDefaults, secrets: InMemorySecretStore = InMemorySecretStore()) -> FirstRunSetupModel {
+    private func makeModel(_ defaults: UserDefaults, secrets: InMemorySecretStore = InMemorySecretStore(), preferences: Preferences? = nil) -> FirstRunSetupModel {
         let model = FirstRunSetupModel(defaults: defaults, secretStore: secrets, checkStoredKeys: false,
             dependencies: FirstRunDependencies(permissionProvider: {
                 PermissionSnapshot(screenRecording: false, accessibility: false, microphone: false,
                                    inputMonitoring: false, camera: false)
             }))
-        model.beginSetup()
+        model.beginSetup(preferences: preferences)
         return model
     }
 
@@ -56,7 +56,7 @@ struct SetupWindowTests {
         defaults.set("openai:previous", forKey: "canopy.plannerFallback")
         defaults.set("openai:previous", forKey: "canopy.providerManagedPlannerModel")
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
-        let model = makeModel(defaults)
+        let model = makeModel(defaults, preferences: session.preferences)
         model.applyPreset(.localOllama)
         model.maxSpendUSD = 3
         for _ in 0..<4 { model.advance() }
@@ -66,10 +66,10 @@ struct SetupWindowTests {
         #expect(!session.needsManagedLaunch(running: true, active: plan, requested: plan))
         session.isRunning = true
         #expect(!session.applySetup(model))
-        #expect(session.usesDemoPlanner)
+        #expect(!session.hasPlannerModel)
         session.isRunning = false
         #expect(session.applySetup(model))
-        #expect(!session.usesDemoPlanner)
+        #expect(session.hasPlannerModel)
         #expect(session.preferredPlannerModel == nil)
         #expect(session.plannerModelTitle == model.legacyProviderChainString)
         #expect(session.needsManagedLaunch(running: true, active: plan, requested: plan))
@@ -86,7 +86,7 @@ struct SetupWindowTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
-        let model = makeModel(defaults)
+        let model = makeModel(defaults, preferences: session.preferences)
         func render(_ name: String, height: CGFloat = 690) throws {
             let routes = model.roleRoutes
             let before = model.practiceState
@@ -158,7 +158,7 @@ struct SetupWindowTests {
         #expect(SetupModelChoice.selected(for: customPlanningRoute()) == nil)
         #expect(SetupModelChoice.selected(for: RouteCatalog.unconfigured(for: .planning)) == nil)
         let options = SetupModelChoice.allCases.flatMap { $0.options }
-        #expect(Set(options.map(\.providerSpec)) == Set(RouteCatalog.options(for: .planning).map(\.providerSpec).filter { !$0.isEmpty }))
+        #expect(Set(options.map(\.providerSpec)) == Set(RouteCatalog.options(for: .planning).map(\.providerSpec)))
         for choice in SetupModelChoice.allCases {
             for option in choice.options {
                 #expect(SetupModelChoice.selected(for: option) == choice)
@@ -168,7 +168,7 @@ struct SetupWindowTests {
         let cloud = RouteCatalog.geminiFlash(for: .planning)
         SetupModelChoice.choose(cloud, in: model)
         #expect(model.noRemoteSharing)
-        #expect(model.legacyProviderChainString == "fake:demo")
+        #expect(model.legacyProviderChainString == "")
         model.selectRoute(RouteCatalog.ollamaQwenVL(for: .verification), for: .verification)
         let routes = model.roleRoutes
         SetupModelChoice.choose(cloud, in: model)
@@ -220,7 +220,7 @@ struct SetupWindowTests {
         #expect(try secrets.getSecret(for: "OPENAI_API_KEY") == nil)
         #expect(model.noRemoteSharing)
         try press(.offline)
-        #expect(model.roleRoutes[.planning]?.providerSpec == "fake:demo")
+        #expect(model.roleRoutes[.planning]?.providerSpec == "")
     }
 
     @Test func shortWindowInteraction() throws {

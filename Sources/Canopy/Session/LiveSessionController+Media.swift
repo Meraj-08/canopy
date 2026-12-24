@@ -1,0 +1,216 @@
+import AppKit
+import Combine
+import CryptoKit
+import CanopyBrainClient
+import CanopyOverlay
+import CanopySpeech
+import Foundation
+import os
+import SwiftUI
+
+extension LiveSessionController {
+    func setMicrophoneEnabled(_ enabled: Bool) {
+        guard enabled != micEnabled else { return }
+        guard enabled else { return emergencyStop(reason: "Microphone stopped") }
+        guard hudVisible != false, !isRunning, !reviewedVoice.isActive else { return }
+        guard let route = voiceChoice.liveRoute() else {
+            statusLine = "Continuous listening requires a verified Whisper model. Choose Voice in Settings or keep typing."
+            return
+        }
+        let target = foreground()
+        guard canStart(activeMode, target: target) else { return }
+        discardPausedTask()
+        requestedVoice = route
+        micEnabled = true
+        statusLine = "Confirming local \(route.modelTitle)…"
+        voiceWatch = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            guard let self, self.requestedVoice == route else { return }
+            self.emergencyStop(reason: "Voice confirmation timed out. Try again or keep typing.")
+        }
+        let current = generation
+        let currentMedia = mediaGeneration
+        Task { @MainActor in
+            guard current == generation, currentMedia == mediaGeneration else { return }
+            do {
+                try await ensureConnected(mode: activeMode)
+                guard current == generation, currentMedia == mediaGeneration, let conn = connection else { return }
+                try await observeTarget(on: conn, target: target)
+                guard current == generation, currentMedia == mediaGeneration else { return }
+                let verifiedLocal = await conn.routeHandshake?.localOnly == true
+                guard current == generation, currentMedia == mediaGeneration, connection === conn else { return }
+                let reviewDraft = verifiedLocal && prepareVoiceDraftRecovery(route: route, target: boundTarget)
+                try await conn.setLive(true, route: route, reviewDraft: reviewDraft)
+            } catch {
+                guard current == generation, currentMedia == mediaGeneration else { return }
+                emergencyStop(reason: "Microphone unavailable. Check Voice settings or keep typing.")
+            }
+        }
+    }
+
+    func endSharing(revokeVoiceDraft: Bool = true) {
+        if screenCaptureEnabled && revokeVoiceDraft { revokeVoiceDraftRecovery() }
+        writtenHints.cancel()
+        windowStream?.close()
+        windowStream = nil
+        screenCaptureEnabled = false
+        screenGeneration &+= 1
+        observationGeneration &+= 1
+        frameProbe = nil
+    }
+
+    func setScreenCaptureEnabled(_ enabled: Bool) {
+        guard enabled != screenCaptureEnabled else { return }
+        guard enabled else {
+            if isRunning || nativeActionPending {
+                emergencyStop(reason: "Screen sharing revoked", interrupted: true)
+                return
+            }
+            overlayController.clearGuidance()
+            endSharing()
+            let gen = executor?.revokeCaptureScope() ?? 0
+            let activeConn = connection
+            let bundle = observedBundle
+            Task {
+                do { try await activeConn?.sendObservationHeld(generation: gen, reason: .scopeRevoked, scopeBundle: bundle) }
+                catch {
+                    if connection === activeConn { emergencyStop(reason: "Could not revoke screen sharing") }
+                }
+            }
+            if !micEnabled {
+                statusLine = "Screen sharing revoked"
+            }
+            return
+        }
+        guard hudVisible != false, !isRunning, !reviewedVoice.isActive else { return }
+        let target = foreground()
+        guard canStart(activeMode, target: target) else { return }
+        guard let target, target.window != nil else {
+            taskView.blocker = .noWindow
+            statusLine = "Focus an accessible window outside Canopy to share it"
+            return
+        }
+        guard PermissionManager.currentSnapshot().screenRecording else {
+            taskView.blocker = .noScreenRecording
+            statusLine = "Grant Screen Recording permission in Setup to share a window"
+            return
+        }
+        revokeVoiceDraftRecovery()
+        discardPausedTask()
+        windowStream = WindowFrameStream(target: target, authorized: { [weak self] in
+            guard let self, self.screenCaptureEnabled, self.hudVisible != false,
+                  self.authority?.isActive == true else { return false }
+            return self.activeMode == .background || self.foreground() == target
+        }, lostConsent: { [weak self] in
+            self?.emergencyStop(reason: "Shared window changed or became unavailable", interrupted: true)
+        })
+        screenCaptureEnabled = true
+        let current = generation
+        let currentScreen = screenGeneration
+        Task { @MainActor in
+            guard current == generation, currentScreen == screenGeneration else { return }
+            do {
+                try await ensureConnected(mode: activeMode)
+                guard current == generation, currentScreen == screenGeneration, let conn = connection else { return }
+                // A concurrent mic start or submission already requests a visual observation.
+                guard !isRunning, !micEnabled || isLiveStreaming else { return }
+                try await observeTarget(on: conn, target: target)
+            } catch {
+                guard current == generation, currentScreen == screenGeneration, !isRunning else { return }
+                endSharing()
+                statusLine = "Screen capture error: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func setLiveVoiceAndScreen(_ enabled: Bool) {
+        guard enabled else {
+            emergencyStop(reason: "Live voice and screen stopped")
+            return
+        }
+        setMicrophoneEnabled(true)
+        if micEnabled { setScreenCaptureEnabled(true) }
+    }
+
+    // The socket may outlive its capture to confirm an interrupted edit.
+    static func sendCapturedAudio(generation: Int, activeGeneration: () -> Int?,
+                                  send: () async throws -> Void, onFailure: () -> Void) async {
+        guard activeGeneration() == generation else { return }
+        do { try await send() }
+        catch {
+            guard activeGeneration() == generation else { return }
+            onFailure()
+        }
+    }
+
+    // A missing speech provider must never leave the microphone running.
+    func beginCapture(_ route: VoiceRoute) async throws {
+        guard micEnabled, !isLiveStreaming, requestedVoice == route,
+              voiceChoice.liveRoute(recording: route.recording) == route, let conn = connection else {
+            return emergencyStop(reason: "Voice confirmation changed. Microphone off.")
+        }
+        let current = mediaGeneration
+        companion.transition(to: .listening, text: "Local \(route.modelTitle) · Listening")
+        overlayController.show()
+        overlayController.update(annotations: [], companion: companion)
+
+        do {
+            try await observeTarget(on: conn, target: boundTarget)
+            guard connection === conn, current == mediaGeneration, micEnabled, !Task.isCancelled else { return }
+            guard authority?.isActive == true, voiceChoice.liveRoute(recording: route.recording) == route else {
+                return emergencyStop(reason: "Voice model no longer available.")
+            }
+            guard inputMonitor.start(onInterruption: { [weak self] in
+                guard let self, self.connection === conn, current == self.mediaGeneration else { return }
+                self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+            }) else {
+                throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.interruptionMessage)
+            }
+            isLiveStreaming = true
+            statusLine = "Listening · Local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8))"
+            voiceWatch?.cancel()
+            lastAudio = .now
+            voiceWatch = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                    guard let self, self.requestedVoice == route, current == self.mediaGeneration else { return }
+                    if self.voiceDraftBinding != nil && !self.voiceDraftPrivacyAllowed {
+                        self.revokeVoiceDraftRecovery()
+                    } else {
+                        self.expireVoiceDraft(now: .now)
+                    }
+                    guard self.lastAudio.duration(to: .now) < .seconds(3),
+                          self.voiceChoice.liveRoute(recording: route.recording) == route else {
+                        self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
+                        return
+                    }
+                }
+            }
+            try overlayController.startWhileListening {
+                try audio.startMicrophone { [weak self] pcm, seq, rms in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.connection === conn, self.isLiveStreaming,
+                              current == self.mediaGeneration else { return }
+                        guard self.inputMonitor.isCurrent else {
+                            self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+                            return
+                        }
+                        self.lastAudio = .now
+                        self.companion.updateAudioLevel(rms)
+                        self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
+                        await Self.sendCapturedAudio(generation: current, activeGeneration: {
+                            self.connection === conn && self.isLiveStreaming ? self.mediaGeneration : nil
+                        }, send: {
+                            try await conn.sendAudioPCM16(pcm, seq: seq)
+                        }, onFailure: {
+                            self.emergencyStop(reason: "Voice connection lost.")
+                        })
+                    }
+                }
+            }
+        } catch {
+            guard connection === conn, current == mediaGeneration else { return }
+            throw error
+        }
+    }
+}
