@@ -236,58 +236,96 @@ public struct WindowCaptureScope: Sendable, Equatable {
         package let description: String
     }
 
-    @MainActor package static func pairedTaskWindowRefusal(_ target: DesktopTarget) -> PairedObservationRefusal? {
-        guard let window = target.window else { return .privateWindow }
-        var refusal = PairedObservationRefusal.privateWindow
-        let scope = focused(pid: target.pid, bundle: target.bundle, observedWindow: window, inspect: { root in
-            var fragments = [String]()
-            let complete = safeTree(root, withheld: { refusal = $0 }) { _, _, fields in
-                fragments.append(contentsOf: fields.compactMap { $0 })
-            }
-            guard complete else { return false }
-            if !allowsObservationText(fragments) { refusal = .secretOnScreen; return false }
-            return true
-        })
-        return scope == nil ? refusal : nil
-    }
+    /// Retain the exact AX object while the worker makes read-only calls on it.
+    /// No actor transfers AppKit objects or a mutable AX tree.
+    private struct PairedAXWindow: @unchecked Sendable {
+        let element: AXUIElement
+        let pid: pid_t
+        let bundle: String
+        let displays: [DisplayGeometry]
 
-    @MainActor package static func pairedSnapshot(_ target: DesktopTarget) throws -> PairedSnapshot {
-        guard CGPreflightScreenCaptureAccess(), let window = target.window else {
-            throw PairedObservationRefusal.windowNotShared
-        }
-        var fragments = [String]()
-        var controls = [(AXUIElement, String, String)]()
-        var title = ""
-        var refusal = PairedObservationRefusal.privateWindow
-        guard let scope = focused(pid: target.pid, bundle: target.bundle, observedWindow: window, inspect: { root in
-            safeTree(root, withheld: { refusal = $0 }) { element, role, fields in
+        func inspect(includeDescription: Bool) throws -> PairedSnapshot? {
+            let app = AXUIElementCreateApplication(pid)
+            guard AXUIElementSetMessagingTimeout(app, 0.15) == .success,
+                  AXUIElementSetMessagingTimeout(element, 0.15) == .success,
+                  stillFocused(in: app) else { throw PairedObservationRefusal.windowNotShared }
+            let bounds = includeDescription ? AXTreeCrawler.frameAttribute(element) : nil
+            var fragments = [String]()
+            var controls = [(AXUIElement, String, String)]()
+            var title = ""
+            var refusal = PairedObservationRefusal.privateWindow
+            let complete = safeTree(element, withheld: { refusal = $0 }) { node, role, fields in
                 fragments.append(contentsOf: fields.compactMap { $0 })
-                if CFEqual(element, root) { title = fields[0] ?? "" }
+                guard includeDescription else { return }
+                if CFEqual(node, element) { title = fields[0] ?? "" }
                 if AXTreeCrawler.interactiveRoles.contains(role), controls.count < 12,
                    let label = fields.prefix(2).compactMap({ $0 }).first(where: { !$0.isEmpty }),
                    label.utf8.count <= 120 {
-                    controls.append((element, role, label))
+                    controls.append((node, role, label))
                 }
             }
-        }) else { throw refusal }
-        guard allowsObservationText(fragments) else { throw PairedObservationRefusal.secretOnScreen }
-        guard let resolved = VerifiedTarget.resolve(scope), !title.isEmpty, title.utf8.count <= 160 else {
+            guard complete else { throw refusal }
+            guard allowsObservationText(fragments) else { throw PairedObservationRefusal.secretOnScreen }
+            guard stillFocused(in: app) else { throw PairedObservationRefusal.windowNotShared }
+            guard includeDescription else { return nil }
+            guard let bounds, !bounds.isEmpty, !title.isEmpty, title.utf8.count <= 160 else {
+                throw PairedObservationRefusal.windowNotShared
+            }
+            let display = DisplayGeometry.containing(windowBounds: bounds, in: displays)
+            let scope = WindowCaptureScope(pid: pid, bundle: bundle, bounds: bounds, display: display)
+            guard let resolved = VerifiedTarget.resolve(scope) else { throw PairedObservationRefusal.windowNotShared }
+            let lines = controls.compactMap { element, role, label -> String? in
+                guard let frame = AXTreeCrawler.frameAttribute(element), !frame.isEmpty, resolved.bounds.contains(frame)
+                else { return nil }
+                switch role {
+                case "AXButton": return "Button " + label
+                case "AXCheckBox": return "Checkbox " + label
+                case "AXTextField": return "Field " + label
+                case "AXPopUpButton", "AXComboBox": return "Menu " + label
+                default: return "Control " + label
+                }
+            }
+            let description = lines.isEmpty ? "No named controls are visible." : lines.joined(separator: "\n")
+            guard stillFocused(in: app), AXTreeCrawler.frameAttribute(element) == bounds else {
+                throw PairedObservationRefusal.windowNotShared
+            }
+            guard allowsObservationText([description]) else { throw PairedObservationRefusal.secretOnScreen }
+            return PairedSnapshot(scope: resolved, name: title, description: description)
+        }
+
+        private func stillFocused(in app: AXUIElement) -> Bool {
+            var focused: CFTypeRef?
+            return !Task.isCancelled && element.bool(kAXMinimizedAttribute) == false &&
+                AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success &&
+                focused.map { CFEqual($0, element) } == true
+        }
+    }
+
+    @MainActor private static func pairedAXWindow(_ target: DesktopTarget, includeDescription: Bool) throws -> PairedAXWindow {
+        guard let window = target.window,
+              let app = NSRunningApplication(processIdentifier: target.pid),
+              !app.isTerminated, !app.isHidden, app.bundleIdentifier == target.bundle,
+              CapturePrivacyFilter().allowsWindow(bundleID: target.bundle) else {
+            throw PairedObservationRefusal.privateWindow
+        }
+        guard AXIsProcessTrusted(), !includeDescription || CGPreflightScreenCaptureAccess() else {
+            throw PairedObservationRefusal.notAllowed
+        }
+        return PairedAXWindow(element: window, pid: target.pid, bundle: target.bundle,
+                              displays: includeDescription ? WindowDisplay.currentDisplayGeometries() : [])
+    }
+
+    @MainActor package static func checkPairedTaskWindow(_ target: DesktopTarget) async throws {
+        let window = try pairedAXWindow(target, includeDescription: false)
+        _ = try await PairedObservationRead.run { try window.inspect(includeDescription: false) }
+    }
+
+    @MainActor package static func pairedSnapshot(_ target: DesktopTarget) async throws -> PairedSnapshot {
+        let window = try pairedAXWindow(target, includeDescription: true)
+        guard let snapshot = try await PairedObservationRead.run({ try window.inspect(includeDescription: true) }) else {
             throw PairedObservationRefusal.windowNotShared
         }
-        let lines = controls.compactMap { element, role, label -> String? in
-            guard let frame = AXTreeCrawler.frameAttribute(element), !frame.isEmpty, resolved.bounds.contains(frame)
-            else { return nil }
-            switch role {
-            case "AXButton": return "Button " + label
-            case "AXCheckBox": return "Checkbox " + label
-            case "AXTextField": return "Field " + label
-            case "AXPopUpButton", "AXComboBox": return "Menu " + label
-            default: return "Control " + label
-            }
-        }
-        let description = lines.isEmpty ? "No named controls are visible." : lines.joined(separator: "\n")
-        guard allowsObservationText([description]) else { throw PairedObservationRefusal.secretOnScreen }
-        return PairedSnapshot(scope: resolved, name: title, description: description)
+        return snapshot
     }
 
     static func allowsText(_ text: String, words: Bool = true) -> Bool {

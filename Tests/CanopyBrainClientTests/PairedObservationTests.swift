@@ -5,6 +5,26 @@ import Testing
 
 @MainActor
 struct PairedObservationTests {
+    private struct SlowScan: Sendable {
+        let start = AsyncStream<Void>.makeStream()
+        let resume = DispatchSemaphore(value: 0)
+
+        func read() async throws {
+            try await PairedObservationRead.run {
+                #expect(!Thread.isMainThread)
+                start.continuation.yield(())
+                start.continuation.finish()
+                guard resume.wait(timeout: .now() + .seconds(2)) == .success else {
+                    throw PairedObservationRefusal.notAllowed
+                }
+            }
+        }
+
+        func waitForStart() async {
+            for await _ in start.stream { return }
+        }
+    }
+
     @MainActor
     private final class Fixture {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -80,6 +100,23 @@ struct PairedObservationTests {
         #expect(consent.begin(caller: "paired", peer: peer, now: now + .seconds(1)) != nil)
     }
 
+    @Test func auditPairingLabelMatchesConsentAfterRestartInDifferentOrder() throws {
+        let peers = [PairedObservationPeer(auditIdentity: Data([1])), .init(auditIdentity: Data([2]))]
+        let callers = ["abcd1234abcdef", "abcd4321abcdef"]
+        func labels(order: [Int]) throws -> [String] {
+            let consent = PairedObservationConsent()
+            for index in order { consent.registerPeer(peers[index], caller: callers[index]) }
+            let displayed = consent.agents
+            for agent in displayed { consent.setAllowed(true, for: agent.id) }
+            return try callers.indices.map { index in
+                let permit = try #require(consent.begin(caller: callers[index], peer: peers[index], now: .now))
+                #expect(displayed.first { $0.id == permit.agentID }?.label == permit.agentLabel)
+                return permit.agentLabel
+            }
+        }
+        #expect(try labels(order: [0, 1]) == labels(order: [1, 0]))
+    }
+
     @Test func nativeWindowPolicyDistinguishesPrivateWindowsAndSecureFields() {
         #expect(WindowCaptureScope.pairedWindowRestriction(
             role: "AXWindow", subrole: "", title: "Private Browsing", description: ""
@@ -109,38 +146,54 @@ struct PairedObservationTests {
         #expect(result["steps"] == nil)
     }
 
-    @Test func revokeAndRestoreDuringReadInvalidatesOldPermit() async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func revokeAndRestoreDuringReadInvalidatesOldPermit(privateWindow: Bool) async throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let task = try fixture.submit()
         let id = try await fixture.allow()
+        let scan = SlowScan()
         fixture.port.prepareObservation = { _, rawID, _ in
-            await Task.yield()
-            fixture.port.observationConsent.setAllowed(false, for: id)
-            fixture.port.observationConsent.setAllowed(true, for: id)
+            try await scan.read()
+            if privateWindow { throw PairedObservationRefusal.privateWindow }
             return .init(payload: .init(taskID: rawID, description: "Never released"),
                          isCurrent: { true }, record: { _ in Issue.record("Unexpected audit"); return true })
         }
-        let outcome = try await fixture.observe(task, operation: "describe_window")
-        #expect(outcome["error_code"] as? String == "not_allowed")
-        #expect(outcome["description"] == nil)
+        let reading = Task {
+            let outcome = try await fixture.observe(task, operation: "describe_window")
+            return (outcome["error_code"] as? String, outcome["description"] == nil)
+        }
+        await scan.waitForStart()
+        fixture.port.observationConsent.setAllowed(false, for: id)
+        fixture.port.observationConsent.setAllowed(true, for: id)
+        scan.resume.signal()
+        let (code, withheld) = try await reading.value
+        #expect(code == "not_allowed")
+        #expect(withheld)
     }
 
-    @Test func lateReplyAfterStopHasNoAuditOrPayload() async throws {
+    @Test(.timeLimit(.minutes(1))) func lateReplyAfterStopHasNoAuditOrPayload() async throws {
         let fixture = try Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
         let task = try fixture.submit()
         _ = try await fixture.allow()
         let grant = try #require(fixture.grant)
+        let scan = SlowScan()
         fixture.port.prepareObservation = { _, rawID, _ in
-            await Task.yield()
-            fixture.owner.finish(grant, stopped: true)
+            try await scan.read()
             return .init(payload: .init(taskID: rawID, steps: []), isCurrent: { true },
                          record: { _ in Issue.record("Unexpected audit"); return true })
         }
-        let outcome = try await fixture.observe(task)
-        #expect(outcome["error_code"] as? String == "task_unavailable")
-        #expect(outcome["steps"] == nil)
+        let reading = Task {
+            let outcome = try await fixture.observe(task)
+            return (outcome["error_code"] as? String, outcome["steps"] == nil)
+        }
+        await scan.waitForStart()
+        fixture.owner.finish(grant, stopped: true)
+        scan.resume.signal()
+        let (code, withheld) = try await reading.value
+        #expect(code == "task_unavailable")
+        #expect(withheld)
     }
 
     @Test(arguments: [false, true])

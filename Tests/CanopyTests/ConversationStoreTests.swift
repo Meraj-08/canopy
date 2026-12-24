@@ -14,18 +14,20 @@ struct ConversationStoreTests {
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
         let store = ConversationStore(fileURL: url)
         let task = UUID()
-        #expect(store.recordPairedObservation(task: task, agentNumber: 1, view: .task))
-        #expect(store.recordPairedObservation(task: task, agentNumber: 1, view: .window))
+        let first = "Paired agent ABCD1234"
+        let second = "Paired agent ABCD4321"
+        #expect(store.recordPairedObservation(task: task, agentLabel: first, view: .task))
         let reopened = ConversationStore(fileURL: url)
+        #expect(reopened.recordPairedObservation(task: task, agentLabel: second, view: .window))
         let entry = try #require(reopened.conversations.first?.entries.first)
         #expect(entry.target == nil && entry.reply == nil && entry.receiptID == nil)
-        #expect(entry.steps.map(\.summary) == ["Allowed paired agent 1 to read task steps and results",
-                                               "Allowed paired agent 1 to read a shared window description"])
+        #expect(entry.steps.map(\.summary) == ["Paired agent ABCD1234 was allowed to read task steps and results",
+                                               "Paired agent ABCD4321 was allowed to read a shared window description"])
         reopened.delete(task)
         #expect(ConversationStore(fileURL: url).conversations.isEmpty)
         reopened.setPrivate(true)
-        #expect(!reopened.recordPairedObservation(task: task, agentNumber: 1, view: .task))
-        #expect(!ConversationStore(inMemory: true).recordPairedObservation(task: task, agentNumber: 1, view: .task))
+        #expect(!reopened.recordPairedObservation(task: task, agentLabel: first, view: .task))
+        #expect(!ConversationStore(inMemory: true).recordPairedObservation(task: task, agentLabel: first, view: .task))
     }
 
     @Test func persistsMinimalHistoryAndRecoversInterruptedTasks() throws {

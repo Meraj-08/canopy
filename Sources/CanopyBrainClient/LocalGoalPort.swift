@@ -169,11 +169,15 @@ public final class LocalGoalPort {
                   observationTask?.id == id, observationTask?.peer == peer else {
                 throw PairedObservationRefusal.taskUnavailable
             }
-            let prepared = try await prepareObservation(id, rawID, view)
+            let preparation: Result<PreparedPairedObservation, Error>
+            do { preparation = .success(try await prepareObservation(id, rawID, view)) }
+            catch { preparation = .failure(error) }
             guard observationConsent.isCurrent(permit), isPaired(caller) else {
                 throw PairedObservationRefusal.notAllowed
             }
-            guard owner.activeTaskID(caller: caller) == id, prepared.isCurrent() else {
+            guard owner.activeTaskID(caller: caller) == id else { throw PairedObservationRefusal.taskUnavailable }
+            let prepared = try preparation.get()
+            guard prepared.isCurrent() else {
                 throw PairedObservationRefusal.taskUnavailable
             }
             guard prepared.payload.view == view, prepared.payload.taskID == rawID else {
@@ -183,7 +187,7 @@ public final class LocalGoalPort {
                 throw view == .task ? PairedObservationRefusal.sensitiveTask : .secretOnScreen
             }
             let bytes = try JSONEncoder().encode(prepared.payload) + Data([10])
-            guard bytes.count <= 2_048, prepared.record(permit.agentNumber),
+            guard bytes.count <= 2_048, prepared.record(permit.agentLabel),
                   observationConsent.isCurrent(permit), owner.activeTaskID(caller: caller) == id,
                   prepared.isCurrent() else { throw PairedObservationRefusal.notAllowed }
             send(bytes, Delivery(task: id, caller: caller, agent: permit.agentID, view: view))

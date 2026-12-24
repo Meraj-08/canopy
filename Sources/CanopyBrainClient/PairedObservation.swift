@@ -16,6 +16,17 @@ package enum PairedObservationRefusal: String, Error {
     case sensitiveTask = "sensitive_task"
 }
 
+enum PairedObservationRead {
+    static func run<Value: Sendable>(_ scan: @escaping @Sendable () throws -> Value) async throws -> Value {
+        let reading = Task.detached(priority: .userInitiated) { try scan() }
+        return try await withTaskCancellationHandler {
+            try await reading.value
+        } onCancel: {
+            reading.cancel()
+        }
+    }
+}
+
 extension WindowCaptureScope {
     static func allowsObservationText(_ fragments: [String]) -> Bool {
         let text = fragments.joined(separator: "\n")
@@ -118,7 +129,6 @@ package final class PairedObservationConsent: ObservableObject {
     private struct Pair {
         var id = UUID()
         let peer: PairedObservationPeer
-        let number: Int
         let label: String
         var permission: UUID?
         var nextRead: ContinuousClock.Instant?
@@ -129,21 +139,18 @@ package final class PairedObservationConsent: ObservableObject {
         let peer: PairedObservationPeer
         let permission: UUID
         let agentID: UUID
-        let agentNumber: Int
+        let agentLabel: String
     }
 
     @Published package private(set) var agents: [Agent] = []
     private var pairs: [String: Pair] = [:]
-    private var nextNumber = 1
 
     package init() {}
 
     func registerPeer(_ peer: PairedObservationPeer, caller: String) {
         if let pair = pairs[caller], pair.peer == peer || pair.permission != nil { return }
-        let number = pairs[caller]?.number ?? nextNumber
-        if pairs[caller] == nil { nextNumber += 1 }
         let label = "Paired agent " + String(caller.prefix(8)).uppercased()
-        pairs[caller] = Pair(peer: peer, number: number, label: label)
+        pairs[caller] = Pair(peer: peer, label: label)
         refresh()
     }
 
@@ -163,7 +170,7 @@ package final class PairedObservationConsent: ObservableObject {
               pair.nextRead.map({ now >= $0 }) ?? true else { return nil }
         pairs[caller]?.nextRead = now + .seconds(1)
         return Permit(caller: caller, peer: peer, permission: permission,
-                      agentID: pair.id, agentNumber: pair.number)
+                      agentID: pair.id, agentLabel: pair.label)
     }
 
     func isCurrent(_ permit: Permit) -> Bool {
@@ -181,7 +188,7 @@ package final class PairedObservationConsent: ObservableObject {
     }
 
     private func refresh() {
-        agents = pairs.values.sorted(by: { $0.number < $1.number }).map {
+        agents = pairs.values.sorted(by: { $0.label < $1.label }).map {
             Agent(id: $0.id, label: $0.label, allowed: $0.permission != nil)
         }
     }
@@ -193,10 +200,10 @@ package final class PairedObservationConsent: ObservableObject {
 package struct PreparedPairedObservation {
     package let payload: PairedObservationPayload
     package let isCurrent: () -> Bool
-    package let record: (Int) -> Bool
+    package let record: (String) -> Bool
 
     package init(payload: PairedObservationPayload, isCurrent: @escaping () -> Bool,
-                 record: @escaping (Int) -> Bool) {
+                 record: @escaping (String) -> Bool) {
         self.payload = payload
         self.isCurrent = isCurrent
         self.record = record

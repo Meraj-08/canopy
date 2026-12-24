@@ -1,3 +1,4 @@
+import AppKit
 import CanopyBrainClient
 import Foundation
 
@@ -15,21 +16,19 @@ extension LiveSessionController {
         let observationRevision = observationGeneration
         let target = boundTarget
         if let target, target.window != nil {
-            guard targetIsCurrent else { throw PairedObservationRefusal.taskUnavailable }
-            if let refusal = WindowCaptureScope.pairedTaskWindowRefusal(target) { throw refusal }
+            guard pairedObservationTargetIsCurrent(target) else { throw PairedObservationRefusal.taskUnavailable }
+            try await WindowCaptureScope.checkPairedTaskWindow(target)
         }
         let payload = PairedObservationPayload(taskID: rawID, steps: pairedObservationSteps)
-        // Queued Stop, takeover or privacy changes can run before the final check.
-        await Task.yield()
         return PreparedPairedObservation(payload: payload, isCurrent: { [weak self] in
             guard let self, self.pairedObservationTaskIsCurrent(id),
                   self.generation == taskGeneration, self.observationGeneration == observationRevision,
                   self.boundTarget == target, !self.conversations.isPrivate, !self.progressPrivate,
                   !self.preferences.unreadable, !self.plannerLocalOnly else { return false }
             guard let target else { return true }
-            return self.targetIsCurrent && (target.window == nil || WindowCaptureScope.pairedTaskWindowRefusal(target) == nil)
+            return self.pairedObservationTargetIsCurrent(target)
         }, record: { [weak self] agent in
-            self?.conversations.recordPairedObservation(task: id, agentNumber: agent, view: view) == true
+            self?.conversations.recordPairedObservation(task: id, agentLabel: agent, view: view) == true
         })
     }
 
@@ -49,22 +48,24 @@ extension LiveSessionController {
     }
 
     /// Called by the app when presenting the local confirmation for a named window.
-    func pairedObservationWindowOffer() -> PairedObservationWindowOffer? {
+    func pairedObservationWindowOffer() async -> PairedObservationWindowOffer? {
         guard pairedWindowAfterReadGateAvailable, let id = grant?.id,
               let agent = pairedObservationAgent, let target = boundTarget,
               let consent = pairedObservationConsent.revision(for: agent.id),
-              let snapshot = try? WindowCaptureScope.pairedSnapshot(target) else { return nil }
+              let snapshot = try? await WindowCaptureScope.pairedSnapshot(target),
+              grant?.id == id, pairedObservationAgent == agent, boundTarget == target,
+              pairedObservationConsent.revision(for: agent.id) == consent else { return nil }
         return PairedObservationWindowOffer(task: id, agent: agent, target: target,
                                             scope: snapshot.scope, name: snapshot.name, consent: consent)
     }
 
     /// The visible app control confirms an offer. The socket has no access to this entry.
     @discardableResult
-    func sharePairedObservationWindow(_ offer: PairedObservationWindowOffer) -> Bool {
-        guard grant?.id == offer.task, pairedObservationAgent == offer.agent, boundTarget == offer.target,
-              pairedObservationConsent.revision(for: offer.agent.id) == offer.consent,
-              let snapshot = try? WindowCaptureScope.pairedSnapshot(offer.target),
-              snapshot.scope == offer.scope, snapshot.name == offer.name else { return false }
+    func sharePairedObservationWindow(_ offer: PairedObservationWindowOffer) async -> Bool {
+        guard pairedWindowAfterReadGateAvailable, windowOfferIsCurrent(offer),
+              let snapshot = try? await WindowCaptureScope.pairedSnapshot(offer.target),
+              snapshot.scope == offer.scope, snapshot.name == offer.name,
+              windowOfferIsCurrent(offer) else { return false }
         stopPairedObservationWindow()
         guard let share = PairedObservationWindow(offer: offer, revoke: { [weak self] in
             self?.stopPairedObservationWindow()
@@ -88,31 +89,41 @@ extension LiveSessionController {
               pairedWindowIsCurrent(share) else { throw PairedObservationRefusal.windowNotShared }
         let snapshot: WindowCaptureScope.PairedSnapshot
         do {
-            snapshot = try WindowCaptureScope.pairedSnapshot(share.offer.target)
+            snapshot = try await WindowCaptureScope.pairedSnapshot(share.offer.target)
         } catch {
-            stopPairedObservationWindow()
+            if pairedObservationWindow === share { stopPairedObservationWindow() }
             throw error
         }
+        guard pairedWindowIsCurrent(share) else { throw PairedObservationRefusal.windowNotShared }
         guard snapshot.scope == share.offer.scope, snapshot.name == share.offer.name else {
             stopPairedObservationWindow()
             throw PairedObservationRefusal.windowNotShared
         }
-        await Task.yield()
         return PreparedPairedObservation(payload: .init(taskID: rawID, description: snapshot.description),
                                          isCurrent: { [weak self] in
-            guard let self, self.pairedWindowIsCurrent(share),
-                  (try? WindowCaptureScope.pairedSnapshot(share.offer.target)) == snapshot else { return false }
-            return true
+            self?.pairedWindowIsCurrent(share) == true
         }, record: { [weak self] agent in
-            self?.conversations.recordPairedObservation(task: id, agentNumber: agent, view: .window) == true
+            self?.conversations.recordPairedObservation(task: id, agentLabel: agent, view: .window) == true
         })
     }
 
+    private func windowOfferIsCurrent(_ offer: PairedObservationWindowOffer) -> Bool {
+        grant?.id == offer.task && pairedObservationAgent == offer.agent && boundTarget == offer.target &&
+            pairedObservationConsent.revision(for: offer.agent.id) == offer.consent
+    }
+
     private func pairedWindowIsCurrent(_ share: PairedObservationWindow) -> Bool {
-        pairedObservationWindow === share && grant?.id == share.offer.task &&
-            pairedObservationAgent == share.offer.agent && boundTarget == share.offer.target &&
-            pairedObservationConsent.revision(for: share.offer.agent.id) == share.offer.consent &&
-            foreground() == share.offer.target
+        pairedObservationWindow === share && windowOfferIsCurrent(share.offer) &&
+            pairedObservationTargetIsCurrent(share.offer.target) &&
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == share.offer.target.pid
+    }
+
+    /// The worker verifies the exact AX window before and after its walk.
+    /// The owner only rechecks locally held state and the foreground process here.
+    private func pairedObservationTargetIsCurrent(_ target: DesktopTarget) -> Bool {
+        let background = activeMode == .background
+        let current = target.window == nil ? executor?.observedTarget : executor?.diagnosticObservation(background: background)
+        return current == target && (background || NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid)
     }
 
     private func pairedObservationTaskIsCurrent(_ id: UUID) -> Bool {

@@ -423,13 +423,13 @@ final class ConversationStore: ObservableObject {
 
     /// An observation is a local audit activity, independent of the task outcome.
     /// Use the existing History entry and step format so normal deletion covers it.
-    func recordPairedObservation(task: UUID, agentNumber: Int, view: PairedObservationView) -> Bool {
+    func recordPairedObservation(task: UUID, agentLabel: String, view: PairedObservationView) -> Bool {
         guard !isPrivate, file != nil, !unreadable else { return false }
         var next = saved
         let time = now()
         let shared = view == .task ? "task steps and results" : "a shared window description"
         let step = ConversationStep(id: UUID().uuidString,
-                                    summary: "Allowed paired agent \(agentNumber) to read \(shared)",
+                                    summary: "\(agentLabel) was allowed to read \(shared)",
                                     verification: .verified, timestamp: time)
         if let index = next.conversations.firstIndex(where: { $0.id == task }),
            next.conversations[index].entries.count == 1,
