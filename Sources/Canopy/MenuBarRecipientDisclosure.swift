@@ -109,11 +109,15 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
             statusText: "",
             plannerStatusText: ""
         )
-        return from(input: input, confirmedWindowHold: false)
+        let configured = liveSession.preferredPlannerModel.map { [$0.providerSpec] }
+            ?? providerChain.split(separator: ",").map(String.init)
+        let routes = liveSession.connectedProviders.isEmpty ? configured : liveSession.connectedProviders
+        return from(input: input, providers: routes)
     }
 
     static func from(
         input: CanopyDiagnosticInput,
+        providers: [String] = [],
         confirmedWindowHold: Bool = false
     ) -> MenuBarRecipientDisclosure {
         var sanitized = input
@@ -121,26 +125,32 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         sanitized.plannerStatusText = ""
         return from(
             snapshot: CanopyDiagnosticsModel.snapshot(input: sanitized),
+            providers: providers,
             confirmedWindowHold: confirmedWindowHold
         )
     }
 
     static func from(
         snapshot: CanopyDiagnosticSnapshot,
+        providers: [String] = [],
         confirmedWindowHold: Bool = false
     ) -> MenuBarRecipientDisclosure {
         let isExternal = snapshot.integrationMode == .externalAgentUsesCanopy
             || snapshot.plannerRecipient == .external
         let effectivePlannerRecipient: CanopyDiagnosticRecipient = isExternal ? .external : snapshot.plannerRecipient
         let planner = shortTitle(effectivePlannerRecipient)
-        let fallbackLabel: String? = if !isExternal,
-            let fallback = snapshot.plannerFallbackRecipient,
-            fallback != snapshot.plannerRecipient
-        {
-            "Fallback: \(shortTitle(fallback))"
-        } else {
-            nil
+        var others: [CanopyDiagnosticRecipient] = []
+        if !isExternal {
+            let recipients = providers.map { spec in
+                PlannerModelSelection(providerSpec: spec).map { recipient(routeID: $0.routeID, role: .planning) }
+                    ?? .unknown
+            }
+            for company in recipients + [snapshot.plannerFallbackRecipient].compactMap({ $0 })
+                where company != effectivePlannerRecipient && !others.contains(company) {
+                others.append(company)
+            }
         }
+        let fallbackLabel = others.isEmpty ? nil : "Fallback: " + others.map(shortTitle).joined(separator: ", ")
 
         // Treat `.held` as unverified unless a caller explicitly confirms the capture hold.
         let effectiveWindowCapture: CanopyDiagnosticCapture =
@@ -244,8 +254,8 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         case .anthropic: "Anthropic"
         case .openRouter: "OpenRouter (downstream host)"
         case .codex: "OpenAI Codex (local client)"
-        case .antigravity: "Antigravity (local client)"
-        case .grok: "Grok (local client)"
+        case .antigravity: "Google Antigravity (local client)"
+        case .grok: "xAI Grok (local client)"
         case .unknown: "Unknown / custom (unverified)"
         }
     }

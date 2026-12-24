@@ -60,7 +60,7 @@ extension LiveSessionController {
                     return
                 }
                 plannerSwitch.finish(id: id)
-                connectedProviders = [pending.model.providerSpec]
+                recordConnectedProviders([pending.model, effectiveFallback(for: pending.model)].compactMap { $0?.providerSpec })
                 persistPlannerModel(pending.model, allowProviderManagedBilling: pendingProviderManagedBilling)
             case "failed":
                 let message = switch code {
@@ -79,7 +79,7 @@ extension LiveSessionController {
 
         case .plannerModelActive(let model):
             plannerSwitch.confirmActive(model)
-            connectedProviders = [model.providerSpec]
+            recordConnectedProviders([model.providerSpec] + connectedProviders.filter { $0 != model.providerSpec })
 
         case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
         case .assistantText(let text):

@@ -124,6 +124,7 @@ struct AXWindowScan<Node: Hashable> {
     /// Controls that carry a sensitive word but take no text.
     private(set) var worded: Set<Node> = []
     private(set) var groups: [String: Group] = [:]
+    private(set) var privateWindow: DesktopObservation?
     private(set) var blocked = false
     private(set) var human = false
 
@@ -161,6 +162,16 @@ struct AXWindowScan<Node: Hashable> {
             guard AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role) else {
                 if !human { findings.append(.other(node)) }
                 continue
+            }
+            // The display name may end in the middle of a verification code.
+            for raw in [title, description] where !raw.isEmpty {
+                if !WindowCaptureScope.allowsText(raw, words: sensitivity != .word) {
+                    blocked = true
+                    privateWindow = DesktopObservation(bundleID: bundle, elements: [
+                        AXElementSnapshot(ref: 1, role: "CanopyPrivateWindow", label: "",
+                                          frame: [0, 0, 0, 0], enabled: false, secure: true)
+                    ], scanStatus: AXScanStatus.unavailable.rawValue)
+                }
             }
             controls.append(node)
             if sensitivity == .word { worded.insert(node) }

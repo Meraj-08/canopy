@@ -31,7 +31,7 @@ extension LiveSessionController {
         plannerSwitch.disconnect()
         plannerSwitchSupported = false
         connectedMode = nil
-        connectedProviders = []
+        recordConnectedProviders([])
         executor = nil
         boundTarget = nil
         inputDriver.removeEscapeMonitors()
@@ -197,7 +197,7 @@ extension LiveSessionController {
             throw CancellationError()
         }
         if let handshake {
-            connectedProviders = handshake.providers
+            recordConnectedProviders(handshake.providers)
             if let echoedCap = handshake.maxSpendUSD, echoedCap > 0 {
                 self.maxUSD = echoedCap
             }

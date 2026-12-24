@@ -58,6 +58,21 @@ struct MenuBarRecipientDisclosureTests {
         #expect(disclosure.footnote?.contains("Dry run") == true)
     }
 
+    @Test func everyPossibleRecipientIsNamedBeforeAndDuringFallback() {
+        let chain = ["openai:first", "anthropic:second", "gemini:third", "anthropic:fourth"]
+        var input = CanopyDiagnosticInput()
+        for active in [CanopyDiagnosticRecipient.openAI, .anthropic, .unknown] {
+            input.plannerRecipient = active
+            let disclosure = MenuBarRecipientDisclosure.from(input: input, providers: chain)
+            let labels = disclosure.plannerLabel + (disclosure.fallbackLabel ?? "")
+            for name in ["OpenAI", "Anthropic", "Google Gemini"] {
+                #expect(labels.components(separatedBy: name).count == 2)
+                #expect(disclosure.accessibilitySummary.contains(name))
+            }
+            #expect(!labels.contains("second"))
+        }
+    }
+
     @Test func identicalFallbackIsOmitted() {
         var input = CanopyDiagnosticInput()
         input.plannerRecipient = .openAI

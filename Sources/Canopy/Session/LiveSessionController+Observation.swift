@@ -180,8 +180,12 @@ extension LiveSessionController {
                 try? await conn.sendObservationHeld(generation: held, reason: reason, scopeBundle: observation.bundleID)
             }
             if connection === conn, observationID == observationGeneration {
-                emergencyStop(reason: "Window unavailable or unsafe to share. Check the window and share again.",
-                              interrupted: true)
+                let privateWindow = observation.elements.contains { $0.role == "CanopyPrivateWindow" }
+                let message = privateWindow
+                    ? "This window may contain a code or secret. Pip kept it private. Close it or move it out of view, then try again."
+                    : "Window unavailable or unsafe to share. Check the window and share again."
+                if privateWindow { taskView.blocker = .secretOnScreen }
+                emergencyStop(reason: message, interrupted: true)
             }
             throw CancellationError()
         }

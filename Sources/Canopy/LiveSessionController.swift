@@ -318,7 +318,11 @@ final class LiveSessionController: ObservableObject {
     var plannerFallback: PlannerModelSelection? {
         preferences.value.plannerFallback.flatMap(PlannerModelSelection.init(providerSpec:))
     }
-    @Published var connectedProviders: [String] = []
+    @Published private(set) var connectedProviders: [String] = []
+
+    func recordConnectedProviders(_ providers: [String]) {
+        connectedProviders = providers
+    }
 
     let preferences: Preferences
     var hasPlannerModel: Bool {

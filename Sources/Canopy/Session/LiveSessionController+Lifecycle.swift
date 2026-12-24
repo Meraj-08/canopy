@@ -81,7 +81,7 @@ extension LiveSessionController {
         connectionAttempt?.cancel()
         connectionAttempt = nil
         connectedMode = nil
-        connectedProviders = []
+        recordConnectedProviders([])
         reviewPanel.dismiss()
         executor?.revokeCaptureScope()
         executor = nil
