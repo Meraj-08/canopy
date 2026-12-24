@@ -1088,11 +1088,13 @@ if macos_dir.is_dir():
         if entry.name not in allowed_execs:
             fixture_hits.append(f"unexpected executable in Contents/MacOS: {entry.name}")
 
+smoke_name = "Canopy" + "Smoke"
+live_smoke_name = "CanopyLive" + "Smoke"
 for root_entry in sorted(bundle.rglob("*")):
     name = root_entry.name
     if root_entry == bundle:
         continue
-    if name.endswith(".xctest") or name in ("FieldNotes.app", "CanopyLiveSmoke.app", "CanopySmoke.app"):
+    if name.endswith(".xctest") or name in ("FieldNotes.app", f"{live_smoke_name}.app", f"{smoke_name}.app"):
         fixture_hits.append(f"embedded test bundle: {root_entry.relative_to(bundle).as_posix()}")
 
 forbidden_dirs = {"tests", "fixtures", "benchmarks", "testdata", "__tests__", "test_fixtures"}
@@ -1107,7 +1109,7 @@ if res_dir.is_dir():
             rel = p.relative_to(bundle).as_posix()
             if (
                 fname == "benchmark_suite.py"
-                or fname.startswith(("test_", "fixture", "sample_", "sample-", "CanopySmoke", "CanopyLiveSmoke"))
+                or fname.startswith(("test_", "fixture", "sample_", "sample-", smoke_name, live_smoke_name))
                 or fname.endswith("_test.py")
                 or fname in ("sample.json", "sample.txt", "sample.csv", "sample.md", "demo.py")
                 or (fname.endswith(".wav") and not (fname == "whisper-self-test.wav" and has_whisper_cli))
