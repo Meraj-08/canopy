@@ -182,7 +182,8 @@ class AppNotesTests(unittest.IsolatedAsyncioTestCase):
                 server = CanopyBrainServer(owner_token=token)
                 handler = asyncio.create_task(server.handle_connection(peer))
                 try:
-                    create = {"mode": "dry-run", "capabilities": ["task.started", APP_NOTES_CAPABILITY]}
+                    create = {"mode": "dry-run",
+                              "capabilities": ["task.started", APP_NOTES_CAPABILITY, "voice.observe", "lesson.v1"]}
                     if token:
                         create.update(owner_nonce="nonce", owner_proof=make_owner_proof(token, "nonce"))
                     peer.post("session.create", create)
@@ -231,8 +232,12 @@ class AppNotesTests(unittest.IsolatedAsyncioTestCase):
                             event = await peer.read()
                         self.assertNotIn("app_notes", self.prompt(-1)[0])
 
-                        reviewed = dict(self.payload, reviewed=True)
-                        for goal in ("type Hello", "Show me how to format this document"):
+                        textedit = "com.apple.TextEdit"
+                        peer.post("ax.elements", {"active_app": textedit, "scope_id": "2" * 36, "elements": []},
+                                  ack.session)
+                        reviewed = dict(self.payload, bundle=textedit, reviewed=True)
+                        lesson_goal = "Show me how to format this document"
+                        for goal in ("type Hello", lesson_goal):
                             with self.subTest(reviewed_goal=goal):
                                 peer.post("input.text.append", {"text": goal, "app_notes": reviewed}, ack.session)
                                 event = await peer.read()
@@ -243,6 +248,17 @@ class AppNotesTests(unittest.IsolatedAsyncioTestCase):
                                 self.assertEqual(self.prompt(-1)[0]["goal"], goal)
                                 self.assertEqual(self.prompt(-1)[0]["app_notes"], HINDI)
                                 self.assertFalse(self.session.tasks[event.data["task"]["task_id"]].resumable)
+
+                        request_count = len(self.requests)
+                        self.assertIn("lesson.v1", ack.data["capabilities"])
+                        peer.post("input.text.append", {"text": lesson_goal}, ack.session)
+                        event = await peer.read()
+                        while event.type == "budget.update":
+                            event = await peer.read()
+                        self.assertEqual(event.type, "task.updated")
+                        self.assertEqual(event.data["task"]["status"], "blocked")
+                        self.assertIn("I can’t verify that lesson", event.data["task"]["summary"])
+                        self.assertEqual(len(self.requests), request_count)
                 finally:
                     peer.incoming.put_nowait(None)
                     await asyncio.wait_for(handler, 1)
