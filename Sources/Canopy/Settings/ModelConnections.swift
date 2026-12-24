@@ -234,8 +234,10 @@ final class ModelConnections: ObservableObject {
                 self.states[id] = saved ? .working : before
                 if !saved { self.states[id] = .blocked(.busy); self.failed = id }
                 if saved, purpose == .main {
-                    self.droppedBackup = self.session.plannerFallback == nil
-                        ? backup.map(ModelIdentity.init).flatMap { $0.company == nil ? nil : $0.name } : nil
+                    self.droppedBackup = nil
+                    if let backup, !ModelIdentity.isLocal(backup), self.session.plannerFallback == nil {
+                        self.droppedBackup = ModelIdentity(backup).name
+                    }
                 }
                 self.session.applyModelChangeWhenIdle()
             case .failure(let error):
