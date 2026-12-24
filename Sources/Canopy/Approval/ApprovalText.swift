@@ -9,34 +9,85 @@ enum ApprovalText {
     /// Every character of a text, with line breaks kept. Characters that can't
     /// be seen are named instead of dropped, because they would be typed too.
     static func exact(_ text: String) -> String {
+        let scalars = Array(text.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars)
         var out = String.UnicodeScalarView()
-        var last: Unicode.Scalar?
-        for scalar in text.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars {
+        for (index, scalar) in scalars.enumerated() {
+            let last = index > 0 ? scalars[index - 1] : nil
+            let next = index + 1 < scalars.count ? scalars[index + 1] : nil
             switch scalar.value {
             case 0x0A, 0x09: out.append(scalar)
             case 0x0D, 0x85, 0x2028, 0x2029: out.append("\n")
-            case 0xFE00...0xFE0F: out.append(scalar)
-            // Hindi and joined emoji need these, one at a time and after something.
-            case 0x200C, 0x200D:
-                if let last, !last.properties.isWhitespace, !isInvisible(last) {
-                    out.append(scalar)
-                } else {
-                    out.append(contentsOf: hidden.unicodeScalars)
-                }
+            case 0xFE0F where styles(last, next), 0x200C where joins(last, next, emoji: false),
+                 0x200D where joins(last, next, emoji: true): out.append(scalar)
+            case 0xFE00...0xFE0F: out.append(contentsOf: hidden.unicodeScalars)
             default:
                 if isInvisible(scalar) { out.append(contentsOf: hidden.unicodeScalars) } else { out.append(scalar) }
             }
-            last = scalar
         }
         return String(out)
     }
 
-    /// One line, for names, addresses and people. Nil when there is nothing to read.
+    /// One line, for names, addresses and people. Only a single ordinary space
+    /// between two visible characters stays a space. Nil when it is empty.
     static func line(_ text: String?) -> String? {
-        guard let text else { return nil }
-        let line = exact(text).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return line.isEmpty ? nil : line
+        guard let text, !text.isEmpty else { return nil }
+        let scalars = Array(exact(text).unicodeScalars)
+        var out = ""
+        for (index, scalar) in scalars.enumerated() {
+            switch scalar {
+            case "\n": out += "[line break]"
+            case "\t": out += "[tab]"
+            case " ":
+                let isInside = index > 0 && index + 1 < scalars.count && !scalars[index - 1].properties.isWhitespace
+                out += isInside ? " " : "[space]"
+            default:
+                if scalar.properties.isWhitespace { out += "[unusual space]" } else { out.unicodeScalars.append(scalar) }
+            }
+        }
+        return out
     }
+
+    /// How two texts differ when a person could not see it. Nil when they are
+    /// the same, or when the difference is plain to see.
+    static func hiddenDifference(_ one: String, _ other: String) -> String? {
+        guard !one.unicodeScalars.elementsEqual(other.unicodeScalars) else { return nil }
+        guard line(one) == line(other) || plain(one) == plain(other) else { return nil }
+        func differ(_ part: (String) -> [Unicode.Scalar]) -> Bool { part(one) != part(other) }
+        var ways: [String] = []
+        if differ({ spaces($0) }) { ways.append("spaces or line breaks") }
+        if differ({ $0.unicodeScalars.filter(isUnseen) }) { ways.append("hidden characters") }
+        if differ({ letters($0.precomposedStringWithCompatibilityMapping) }) { ways.append("letters that look the same") }
+        // Only the stored form is left, such as é as one character or two.
+        return ways.isEmpty ? "how the same letters are stored" : ways.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+    }
+
+    /// Each space together with the letter it follows, so a moved one counts too.
+    private static func spaces(_ text: String) -> [Unicode.Scalar] {
+        var out: [Unicode.Scalar] = [], last: Unicode.Scalar = "^"
+        for scalar in text.precomposedStringWithCanonicalMapping.unicodeScalars where !isUnseen(scalar) {
+            if scalar.properties.isWhitespace { out += [twins[last] ?? last, scalar] }
+            last = scalar
+        }
+        return out
+    }
+
+    private static func letters(_ text: String) -> [Unicode.Scalar] {
+        text.unicodeScalars.filter { !$0.properties.isWhitespace && !isUnseen($0) }
+    }
+
+    private static func plain(_ text: String) -> [Unicode.Scalar] {
+        letters(text.precomposedStringWithCompatibilityMapping).map { twins[$0] ?? $0 }
+    }
+
+    /// Hidden characters, and the joiners and styles that `exact` keeps.
+    private static func isUnseen(_ scalar: Unicode.Scalar) -> Bool {
+        !scalar.properties.isWhitespace && isInvisible(scalar)
+    }
+
+    /// Cyrillic and Greek letters, and strokes, that look like a Latin letter.
+    private static let twins: [Unicode.Scalar: Unicode.Scalar] = Dictionary(uniqueKeysWithValues: zip(
+        "асеорхуіјѕһԁԛԝӏАВЕКМНОРСТХУІЈЅοναΑΒΕΖΗΙΚΜΝΟΡΤΥΧI|1".unicodeScalars,
+        "aceopxyijshdqwlABEKMHOPCTXYlJSovaABEZHlKMNOPTYXlll".unicodeScalars))
 
     static func isLong(_ line: String) -> Bool {
         line.count > nameLimit || line.unicodeScalars.count > nameLimit * 4
@@ -66,6 +117,22 @@ enum ApprovalText {
         // The empty Braille cell looks like a space and is not one.
         default: scalar.properties.isDefaultIgnorableCodePoint || scalar.value == 0x2800
         }
+    }
+
+    /// An emoji drawn in colour, or a digit in a key such as 1️⃣. After
+    /// anything else the character changes nothing that can be seen.
+    private static func styles(_ last: Unicode.Scalar?, _ next: Unicode.Scalar?) -> Bool {
+        guard let last, last.properties.isEmoji else { return false }
+        return last.isASCII ? next?.value == 0x20E3 : !last.properties.isEmojiPresentation
+    }
+
+    /// Hindi and its relatives use both joiners after a virama. Emoji use one
+    /// between two pictures.
+    private static func joins(_ last: Unicode.Scalar?, _ next: Unicode.Scalar?, emoji: Bool) -> Bool {
+        guard let last, let next else { return false }
+        if last.properties.canonicalCombiningClass == .virama { return next.properties.isAlphabetic }
+        guard emoji, !next.isASCII, next.properties.isEmoji else { return false }
+        return last.value == 0xFE0F || (!last.isASCII && last.properties.isEmoji)
     }
 
     private static func isRightToLeft(_ scalar: Unicode.Scalar) -> Bool {

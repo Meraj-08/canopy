@@ -36,6 +36,10 @@ extension ApprovalCard {
         }
     }
 
+    /// False when a count or a repeat took the title. The facts then name the
+    /// step and what it acts on.
+    private var titleNamesStep: Bool { press == nil && !mayHaveWorked }
+
     /// The step as a phrase, so a repeat can still say what it repeats.
     private var action: String {
         func named(_ text: String?, _ otherwise: String) -> String {
@@ -102,6 +106,17 @@ extension ApprovalCard {
         case .checkFirst: lines.append("An earlier task may have changed something there.")
         case .rename, .position, .request: break
         }
+        switch situation {
+        case .rename(let old?, let new):
+            if let way = ApprovalText.hiddenDifference(old, new) {
+                lines.append("The names look alike but are not the same. They differ in \(way).")
+            }
+        case .replace(let before?, let after):
+            if let way = ApprovalText.hiddenDifference(before, after) {
+                lines.append("The old and new text look alike but are not the same. They differ in \(way).")
+            }
+        default: break
+        }
         if mayHaveWorked { lines.append("It may already have worked.") }
         if press?.isRepeat == true { lines.append("The button may now belong to another item.") }
         if let control {
@@ -130,7 +145,11 @@ extension ApprovalCard {
         func addIfLong(_ name: String, _ value: String?) {
             if let line = ApprovalText.line(value), ApprovalText.isLong(line) { facts.append(Fact(name: name, value: line)) }
         }
-        if mayHaveWorked, press == nil, title == "Do this again?" { facts.append(Fact(name: "Step", value: action)) }
+        func addTarget(_ name: String, _ value: String?) { titleNamesStep ? addIfLong(name, value) : add(name, value) }
+        switch situation {
+        case .unclear where press != nil, .password, .request, .checkFirst: break
+        default: if !titleNamesStep { facts.append(Fact(name: "Step", value: action)) }
+        }
         var rest: [Detail] = []
         switch situation {
         case .send(let message):
@@ -144,13 +163,13 @@ extension ApprovalCard {
         case .replace(let before, let after):
             rest = [.text(before.map(ApprovalText.exact) ?? "Pip can’t read what is there now.", title: "Before"),
                     .text(ApprovalText.exact(after), title: "After")]
-        case .save(let file): addIfLong("File", file)
-        case .close(let name): addIfLong("Window", name)
+        case .save(let file): addTarget("File", file)
+        case .close(let name): addTarget("Window", name)
         case .type(let text, _): rest = [.text(ApprovalText.exact(text), title: nil)]
         case .steps(let list): rest = [.steps(list.steps)]
         case .rename(let old, let new):
-            addIfLong("Now", old)
-            addIfLong("New name", new)
+            add("Name now", old)
+            add("New name", new)
         case .position(let picture): rest = [.picture(picture)]
         case .request(let agent, let text, let mode):
             addIfLong("From", agent)

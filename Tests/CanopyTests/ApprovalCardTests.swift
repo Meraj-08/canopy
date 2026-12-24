@@ -76,6 +76,10 @@ private enum Sample {
             ("long-names", .init(situation: .rename(from: String(repeating: "old name ", count: 30), to: String(repeating: "new", count: 90)),
                                  app: String(repeating: "App ", count: 40), window: String(repeating: "Window ", count: 40),
                                  mayHaveWorked: true, reasons: [String(repeating: "A long reason. ", count: 30)])),
+            ("counted-save", .init(situation: .save(file: "plan.txt"), app: "TextEdit", window: "plan.txt",
+                                   control: .init(name: "Save", isOutlined: true), press: .init(index: 2, total: 3))),
+            ("look-alike", .init(situation: .rename(from: "plan final.txt", to: "plan  final.txt\u{200D}"),
+                                 app: "Finder", window: "Documents")),
             ("hindi", .init(situation: .send(.init(kind: .email, to: "mitra@example.com", subject: .some("रविवार की पिकनिक"),
                                                   text: "नमस्ते, क्या हम रविवार को मिलें?\nकृपया बताइए।")),
                             app: "Mail", window: "रविवार की पिकनिक", control: .init(name: "भेजें", isOutlined: true)))
@@ -177,13 +181,107 @@ struct ApprovalWordsTests {
         #expect(ApprovalText.exact("one\r\ntwo\u{2028}three\tfour") == "one\ntwo\nthree\tfour")
         #expect(ApprovalText.exact("क्\u{200D}ष 👩\u{200D}💻 ❤️") == "क्\u{200D}ष 👩\u{200D}💻 ❤️")
         #expect(ApprovalText.exact("\u{200D}\u{200D}") == "[hidden character][hidden character]")
-        #expect(ApprovalText.line(" a\n\n b ") == "a b")
-        #expect(ApprovalText.line(" \n ") == nil)
+        #expect(ApprovalText.line("") == nil)
         #expect(ApprovalText.quoted("שלום") == "“\u{2068}שלום\u{2069}”")
         // Our own words can't be imitated with a line break in a name.
         let card = ApprovalCard(situation: .close(name: "a”?\nPip can undo this"), app: "X\nY", window: "Z")
         #expect(!card.title.contains("\n"))
-        #expect(card.place == "X Y · Z")
+        #expect(card.place == "X[line break]Y · Z")
+    }
+
+    /// Two names and how they differ.
+    private static let twins: [(String, String, String)] = [
+        ("plan final.txt", "plan  final.txt", "spaces or line breaks"),
+        ("plan final.txt", " plan final.txt", "spaces or line breaks"),
+        ("plan final.txt", "plan final.txt ", "spaces or line breaks"),
+        ("plan final.txt", "plan\u{00A0}final.txt", "spaces or line breaks"),
+        ("plan final.txt", "plan\tfinal.txt", "spaces or line breaks"),
+        ("plan final.txt", "plan\nfinal.txt", "spaces or line breaks"),
+        ("plan final.txt", "plan\u{FE0F} final.txt", "hidden characters"),
+        ("plan final.txt", "plan\u{FE01} final.txt", "hidden characters"),
+        ("plan final.txt", "plan\u{200C} final.txt", "hidden characters"),
+        ("plan final.txt", "plan final.txt\u{200D}", "hidden characters"),
+        ("plan final.txt", "plan f\u{200B}inal.txt", "hidden characters"),
+        ("plan final.txt", "plan  final.txt\u{200D}", "spaces or line breaks and hidden characters")
+    ]
+
+    @Test func namesThatDifferNeverLookTheSame() {
+        for (one, other, way) in Self.twins {
+            let shown = ApprovalText.line(other) ?? ""
+            #expect(ApprovalText.line(one) == one)
+            #expect(shown != one)
+            #expect(shown.contains("["))
+            for (old, new) in [(one, other), (other, one)] {
+                let card = ApprovalCard(situation: .rename(from: old, to: new), app: "Finder", window: "Documents")
+                #expect(card.title == "Rename “\(old == one ? one : shown)” to “\(new == one ? one : shown)”?")
+                #expect(card.details == [.facts([.init(name: "Name now", value: ApprovalText.line(old)),
+                                                 .init(name: "New name", value: ApprovalText.line(new))])])
+                #expect(card.warnings.first == "The names look alike but are not the same. They differ in \(way).")
+            }
+            // The same holds for whoever or whatever a single name stands for.
+            let mail = { ApprovalCard(situation: .send(.init(to: $0))).details }
+            let save = { ApprovalCard(situation: .save(file: $0)).title }
+            let link = { ApprovalCard(situation: .unclear, address: .known($0)).details }
+            #expect(mail(one) != mail(other))
+            #expect(save(one) != save(other))
+            #expect(link(one) != link(other))
+        }
+    }
+
+    @Test func namesDrawnTheSameAreExplained() {
+        for (one, other, way) in [
+            ("café.txt", "cafe\u{0301}.txt", "how the same letters are stored"),
+            ("plan.txt", "pl\u{0430}n.txt", "letters that look the same"),
+            ("क्त", "क्\u{200D}त", "hidden characters"),
+            ("❤\u{FE0F}\u{200D}🔥", "❤\u{200D}🔥", "hidden characters")
+        ] {
+            #expect(ApprovalText.hiddenDifference(one, other) == way)
+            #expect(ApprovalText.hiddenDifference(other, one) == way)
+            #expect(ApprovalCard(situation: .rename(from: one, to: other)).warnings.first?.hasSuffix("They differ in \(way).") == true)
+        }
+        // Both read "a[space]" on the card.
+        #expect(ApprovalText.hiddenDifference("a[space]", "a ") != nil)
+        #expect(ApprovalText.hiddenDifference("a", "a") == nil)
+        #expect(ApprovalText.hiddenDifference("plan.txt", "trip.txt") == nil)
+        #expect(ApprovalCard(situation: .replace(before: "a b", after: "a  b")).warnings
+            .contains("The old and new text look alike but are not the same. They differ in spaces or line breaks."))
+    }
+
+    @Test func joinersStayOnlyWhereTheyBelong() {
+        for text in ["क्\u{200D}ष", "क्\u{200C}ष", "👩\u{200D}💻", "❤\u{FE0F}", "🏳\u{FE0F}\u{200D}🌈", "1\u{FE0F}\u{20E3}"] {
+            #expect(Array(ApprovalText.exact(text).unicodeScalars) == Array(text.unicodeScalars))
+        }
+        for text in ["a\u{200D}", "a\u{200D}b", "क\u{200D}ष", "क्\u{200D}", "👩\u{200D}", "👩\u{200D}a", "a\u{FE0F}", "1\u{FE0F}",
+                     "😀\u{FE0F}", "❤\u{FE0E}", "❤\u{FE0F}\u{FE0F}", "\u{FE0F}"] {
+            #expect(ApprovalText.exact(text).contains(ApprovalText.hidden), "\(text.unicodeScalars.map(\.value))")
+        }
+    }
+
+    @Test func aCountOrRepeatNeverHidesTheStepOrItsTarget() throws {
+        let targets: [(ApprovalCard.Situation, [ApprovalCard.Fact])] = [
+            (.save(file: "a.txt"), [.init(name: "Step", value: "Save changes to “a.txt”"), .init(name: "File", value: "a.txt")]),
+            (.close(name: "a.txt"), [.init(name: "Step", value: "Close “a.txt”"), .init(name: "Window", value: "a.txt")]),
+            (.rename(from: "a.txt", to: "b.txt"), [.init(name: "Step", value: "Rename “a.txt” to “b.txt”"),
+                                                   .init(name: "Name now", value: "a.txt"), .init(name: "New name", value: "b.txt")]),
+            (.delete(item: "a.txt"), [.init(name: "Step", value: "Delete this"), .init(name: "Item", value: "a.txt")]),
+            (.paste, [.init(name: "Step", value: "Paste here")]),
+            // A plain press: the title already says it, and the button follows.
+            (.unclear, [])
+        ]
+        for (situation, facts) in targets {
+            let plain = ApprovalCard(situation: situation, app: "TextEdit", window: "a.txt", control: .init(name: "OK", isOutlined: true))
+            for (count, repeated) in [(ApprovalCard.CountedPress(index: 2, total: 5), false), (.init(index: 1, total: 5), false),
+                                      (.init(index: nil, total: nil), true), (nil, true)] {
+                var card = plain
+                card.press = count
+                card.mayHaveWorked = repeated
+                let isPress = situation == .unclear && count == nil
+                #expect(card.details == [.facts((isPress ? [.init(name: "Step", value: "Press “OK”")] : facts)
+                                                + [.init(name: "Button", value: "OK")])])
+                if let count { #expect(card.title == "Press “OK”" + (count.isRepeat ? " again?" : "?") + (count.place.map { " (\($0))" } ?? "")) }
+                #expect(Set(plain.warnings.filter { !$0.contains("outlined") }).isSubset(of: card.warnings))
+            }
+        }
     }
 
     @Test func aShortenedNameIsGivenInFullBelow() throws {
@@ -191,7 +289,7 @@ struct ApprovalWordsTests {
         let card = ApprovalCard(situation: .rename(from: "a.txt", to: name), app: "Finder", window: "Documents")
         #expect(card.title.count < 100)
         #expect(card.title.contains(".command"))
-        #expect(card.details == [.facts([.init(name: "New name", value: name)])])
+        #expect(card.details == [.facts([.init(name: "Name now", value: "a.txt"), .init(name: "New name", value: name)])])
         let piled = "a" + String(repeating: "\u{0301}", count: 5000) + ".app"
         #expect(ApprovalText.short(piled).unicodeScalars.count < 60)
         #expect(ApprovalText.short(piled).hasSuffix(".app"))
