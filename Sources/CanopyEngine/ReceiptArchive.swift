@@ -163,6 +163,48 @@ public final class ReceiptArchive {
         }
     }
 
+    /// What is stored right now, read without touching the file: no quarantine, no rewrite.
+    /// `damagedLines` counts entries that could not be read; they are left where they are.
+    public struct ReadOnlySnapshot: Equatable, Sendable {
+        public let unresolved: [UnresolvedEffectRecord]
+        public let damagedLines: Int
+    }
+
+    public func readOnlySnapshot() throws -> ReadOnlySnapshot {
+        guard let dir = try folder(create: false) else { return ReadOnlySnapshot(unresolved: [], damagedLines: 0) }
+        defer { Darwin.close(dir) }
+        let loaded = try Self.readLoaded(dir)
+        return ReadOnlySnapshot(unresolved: loaded.effects.filter { !$0.reconciled }, damagedLines: loaded.badLines.count)
+    }
+
+    /// Keep the lock until the companion task file is removed. Restore the
+    /// original bytes on failure, and never quarantine a damaged record here.
+    public func clearHistory(removingTasks: () throws -> Void) throws -> Int {
+        guard let dir = try folder(create: false) else {
+            try removingTasks()
+            return 0
+        }
+        defer { Darwin.close(dir) }
+        return try withLock(dir) {
+            guard let raw = try Self.readRaw(dir) else {
+                try removingTasks()
+                return 0
+            }
+            let loaded = try Self.interpret(raw.data)
+            guard loaded.badLines.isEmpty else { throw Failure.corrupt }
+            let open = loaded.effects.filter { !$0.reconciled }
+            try Self.commit(Loaded(effects: open, original: raw.info), in: dir, force: true)
+            do {
+                try removingTasks()
+            } catch {
+                let current = try Self.readRaw(dir)?.info
+                try Self.replace(raw.data, in: dir, original: current)
+                throw error
+            }
+            return open.count
+        }
+    }
+
     public func exportJSON() throws -> Data {
         let loaded = try load()
         return LedgerExport.json(receipts: loaded.receipts, effects: loaded.effects)
