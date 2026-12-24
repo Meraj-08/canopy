@@ -69,7 +69,9 @@ extension LiveSessionController {
                 self.pendingApproval = "Review the marked target"
                 self.companion.transition(to: .confirming, text: "Review the marked target")
                 defer { if self.connection === conn { self.pendingApproval = nil } }
-                return await self.reviewPanel.confirmGesture(preview, detector: detector) {
+                return await self.reviewPanel.confirmGesture(preview, pointer: {
+                    self.approvalPointer(detector, window: $0)
+                }) {
                     executor.gestureConsent?() == true
                 }
             }

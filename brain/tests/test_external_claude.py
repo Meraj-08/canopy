@@ -566,7 +566,7 @@ class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
             replies = [json.loads(line) for line in output.splitlines()]
             self.assertEqual([r["id"] for r in replies], [1, 2])
             self.assertEqual({tool["name"] for tool in replies[1]["result"]["tools"]},
-                             {"canopy_run_task", "canopy_task_status", "canopy_stop"})
+                             {"canopy_run_task", "canopy_task_status", "canopy_stop", "canopy_observe"})
 
     async def test_malformed_handoff_and_unsafe_classification_rejected(self):
         for payload in ({"goal": None}, {"goal": "work", "verified_actions": [None]},
