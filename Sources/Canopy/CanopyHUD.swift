@@ -128,7 +128,7 @@ struct CanopyHUD: View {
     }
 
     var body: some View {
-        hudLayout
+        FittedPanel(maxSize: maximumExpandedSize) { hudLayout }
         .task(id: ComposerMotionRequest(expanded: expanded, reduceMotion: reduceMotion)) {
             let direction: HUDTransition.Direction = expanded ? .reveal : .dismiss
             guard composerPose != direction.end else { return }
