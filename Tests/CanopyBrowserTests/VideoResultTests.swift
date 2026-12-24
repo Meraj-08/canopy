@@ -63,6 +63,19 @@ struct VideoResultTests {
         "<a id='video' href='/watch?v=\(id)'>\(title)</a>"
     }
 
+    @Test func nearTitlesAloneNeverOfferAnOpen() async throws {
+        let page = try await fixture(results: """
+        <a href="/watch?v=12345678901">\(title) live</a>
+        <a href="/watch?v=\(id)">A + B's Hindi यात्रा!</a>
+        """)
+        defer { page.reset() }
+        let source = page.location
+        await page.checkVideo()
+        #expect(page.videoMatch == nil)
+        #expect(page.verifiedVideo == nil)
+        #expect(page.location == source)
+    }
+
     @Test func previewThenVerify() async throws {
         let page = try await fixture(results: """
         <div hidden>\(link)</div>
