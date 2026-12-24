@@ -67,6 +67,32 @@ struct PanelSessionFactsTests {
         #expect(!PanelPresentation(state: state, mode: .watch).showsComposer)
     }
 
+    @Test @MainActor func driveWatchDoesNotSubmitOrdinaryTextAndContinueKeepsTheDraft() {
+        let session = LiveSessionController(defaults: UserDefaults(suiteName: UUID().uuidString)!, foreground: { nil })
+        session.selectMode(.drive)
+        session.draft.text = "keep this correction"
+        let link = PanelConnection(session: session, stopPending: false, mode: .watch,
+                                   openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        _ = link.perform(.submit("rename the file on the desktop"))
+        _ = link.perform(.tryAgain)
+        #expect(session.activeMode == .drive)
+        #expect(!session.isRunning)
+        #expect(session.draft.text == "keep this correction")
+
+        let acting = PanelConnection(session: session, stopPending: false, mode: .act,
+                                     openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        _ = acting.perform(.continueTask)
+        #expect(session.draft.text == "keep this correction")
+        #expect(session.statusLine == "No paused Drive task in this conversation.")
+
+        session.drivePause.hold(UUID(), now: .now - .seconds(301))
+        let freshResume = session.drivePause.allowsResume(confirmed: false)
+        #expect(!freshResume)
+        #expect(session.drivePause.reviewing)
+        _ = acting.perform(.continueTask)
+        #expect(session.draft.text == "keep this correction")
+    }
+
     @Test func aSavedChainNamesTheCompanyWhenNoPreferredModelIsSet() {
         let route = PanelSessionFacts.savedRoute(preferred: nil, providerChain: " anthropic:claude , openai:gpt")
         #expect(route == "anthropic:claude")
