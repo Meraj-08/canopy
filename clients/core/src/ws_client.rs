@@ -271,8 +271,7 @@ impl LoopbackWsClient {
     ) -> io::Result<Self> {
         let parsed = parse_loopback_ws_url(url)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let addr = handshake_addr(&parsed)?;
-        let mut stream = connect_until_deadline(&addr, deadline, &cancel)?;
+        let mut stream = connect_loopback(&parsed, deadline, &cancel)?;
         stream.set_write_timeout(Some(slice_until(deadline, &cancel)?))?;
         let client_key = "dGhlIHNhbXBsZSBub25jZQ==";
         let req = format!(
@@ -343,17 +342,32 @@ impl LoopbackWsClient {
     }
 
     pub fn recv(&mut self) -> io::Result<WsMessage> {
-        // One blocking byte, then whatever else is already buffered. A timeout keeps
-        // `pending`, so the next poll continues the same header or payload.
+        // One poll interval, even when bytes keep arriving. Pending bytes stay for the next call
+        // so Stop and the request deadline can run between pieces of a slow frame.
+        let started = Instant::now();
+        let budget = self.read_timeout.unwrap_or(HANDSHAKE_DEADLINE);
         let mut byte = [0u8; 1];
         loop {
             if let Some((message, used)) = take_frame(&self.pending)? {
                 self.pending.drain(..used);
                 return Ok(message);
             }
-            self.stream.read_exact(&mut byte)?;
-            self.pending.push(byte[0]);
-            self.drain_ready()?;
+            let left = budget.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "read interval"));
+            }
+            self.stream.set_read_timeout(Some(left))?;
+            match self.stream.read_exact(&mut byte) {
+                Ok(()) => {
+                    self.pending.push(byte[0]);
+                    self.drain_ready()?;
+                }
+                Err(err) if read_timed_out(&err) => {
+                    let _ = self.stream.set_read_timeout(self.read_timeout);
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "read interval"));
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -392,13 +406,35 @@ impl LoopbackWsClient {
     }
 }
 
-fn handshake_addr(parsed: &ParsedWsUrl) -> io::Result<SocketAddr> {
-    let ip = if parsed.host == "::1" {
-        std::net::Ipv6Addr::LOCALHOST.into()
-    } else {
-        std::net::Ipv4Addr::LOCALHOST.into()
-    };
-    Ok(SocketAddr::new(ip, parsed.port))
+fn loopback_addrs(parsed: &ParsedWsUrl) -> Vec<SocketAddr> {
+    let v4 = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), parsed.port);
+    let v6 = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), parsed.port);
+    match parsed.host.as_str() {
+        "::1" => vec![v6],
+        "127.0.0.1" => vec![v4],
+        // `localhost` may be bound on either loopback address. Try both before the deadline.
+        _ => vec![v4, v6],
+    }
+}
+
+fn connect_loopback(
+    parsed: &ParsedWsUrl,
+    deadline: Instant,
+    cancel: &impl Fn() -> bool,
+) -> io::Result<TcpStream> {
+    let addrs = loopback_addrs(parsed);
+    let mut last = io::Error::new(io::ErrorKind::NotConnected, "no loopback address");
+    for addr in &addrs {
+        match connect_until_deadline(addr, deadline, cancel) {
+            Ok(stream) => return Ok(stream),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => return Err(err),
+            Err(err) if read_timed_out(&err) || err.kind() == io::ErrorKind::ConnectionRefused => {
+                last = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last)
 }
 
 fn slice_until(deadline: Instant, cancel: &impl Fn() -> bool) -> io::Result<Duration> {

@@ -311,6 +311,25 @@ fn standalone_jwt_is_not_sent() {
 }
 
 #[test]
+fn arabic_indic_card_is_not_sent() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let next = read_frame(&mut stream).unwrap();
+        match next {
+            WsMessage::Text(text) => panic!("card number crossed the socket: {text}"),
+            WsMessage::Close => {}
+            other => panic!("expected close, got {other:?}"),
+        }
+    });
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    // Visa 4111 1111 1111 1111 written with Arabic-Indic digits.
+    let card = "\u{0664}\u{0661}\u{0661}\u{0661} \u{0661}\u{0661}\u{0661}\u{0661} \u{0661}\u{0661}\u{0661}\u{0661} \u{0661}\u{0661}\u{0661}\u{0661}";
+    let refused = session.request_text(&format!("pay with {card}")).unwrap().unwrap();
+    assert_eq!(refused.text, SECRET_REFUSAL);
+    session.disconnect();
+}
+
+#[test]
 fn arabic_indic_verification_code_is_not_sent() {
     let url = serve(|mut stream| {
         accept_session(&mut stream, TOKEN);
@@ -458,6 +477,77 @@ fn half_upgrade_header_hits_the_same_deadline() {
     };
     assert!(started.elapsed() < Duration::from_secs(6), "waited {:?}", started.elapsed());
     assert!(err.contains("did not answer"), "{err}");
+}
+
+#[test]
+fn bytes_shorter_than_the_poll_still_yield() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let raw = unmasked_text(
+            r#"{"type":"assistant.text","id":"a","session":"sess-local-1","ts":2,"data":{"text":"Hi"}}"#,
+        );
+        for byte in &raw {
+            stream.write_all(&[*byte]).unwrap();
+            thread::sleep(Duration::from_millis(25));
+        }
+        let close = read_frame(&mut stream).unwrap();
+        assert!(matches!(close, WsMessage::Close), "{close:?}");
+    });
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    session.set_read_timeout(Duration::from_millis(80)).unwrap();
+    let mut pauses = 0;
+    let mut reply = None;
+    for _ in 0..80 {
+        match session.poll().unwrap() {
+            None => pauses += 1,
+            Some(notice) => {
+                reply = Some(notice);
+                break;
+            }
+        }
+    }
+    assert!(pauses >= 1, "a trickle of bytes held the poll");
+    assert_eq!(reply.unwrap().text, "Hi");
+    session.disconnect();
+}
+
+#[test]
+fn stop_after_a_blocked_poll_ignores_the_reply() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let _ = recv_text(&mut stream);
+        thread::sleep(Duration::from_millis(250));
+        send_text(
+            &mut stream,
+            r#"{"type":"task.updated","id":"t","session":"sess-local-1","ts":2,"data":{"task":{"status":"completed","summary":"Changed the note."}}}"#,
+        );
+        let stop = recv_text(&mut stream);
+        assert!(stop.contains("live.stop"), "{stop}");
+    });
+    let mut calls = 0;
+    let lines = run_text_session_with(text_run(url, "rename the note"), Duration::from_secs(2), || {
+        calls += 1;
+        calls >= 3
+    })
+    .unwrap();
+    let joined = lines.join("\n");
+    assert!(joined.contains("Stopped."), "{joined}");
+    assert!(joined.contains(LATE_AFTER_STOP), "{joined}");
+    assert!(!joined.contains("Changed the note."), "{joined}");
+}
+
+#[test]
+fn localhost_reaches_an_ipv6_only_brain() {
+    let listener = TcpListener::bind("[::1]:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut stream = stream;
+        accept_session(&mut stream, TOKEN);
+        let _ = read_frame(&mut stream);
+    });
+    let mut session = LiveSession::connect(config(format!("ws://localhost:{port}/ws"))).unwrap();
+    session.disconnect();
 }
 
 #[test]

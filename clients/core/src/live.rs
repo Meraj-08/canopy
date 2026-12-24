@@ -623,6 +623,13 @@ pub fn run_text_session_with(
                 }
                 match session.poll() {
                     Ok(Some(notice)) => {
+                        // Stop can arrive while poll is blocked. Do not record that reply.
+                        if stop_input() {
+                            lines.push(session.stop()?.text);
+                            lines.push(LATE_AFTER_STOP.into());
+                            drain(&mut session, &mut lines, 4);
+                            break;
+                        }
                         let done = notice.finishes_request;
                         let await_budget = notice.awaits_budget;
                         lines.push(notice.text);
