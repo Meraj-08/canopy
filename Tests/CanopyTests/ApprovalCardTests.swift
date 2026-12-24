@@ -240,6 +240,28 @@ struct ApprovalSessionTests {
         #expect(clock.answers == [.expired])
     }
 
+    @Test func onlyCardsThatAllowNothingWaitFiveMinutes() throws {
+        for (name, card) in try Sample.all() {
+            let waits = name == "password" || name == "check-first"
+            #expect(card.limit == (waits ? .seconds(300) : .seconds(30)), "\(name)")
+            #expect((card.yesAnswer == .allowed) == !waits, "\(name)")
+            let clock = Clock(), session = session(card, clock, deadline: clock.time + .seconds(9000))
+            clock.time += card.limit - .seconds(1)
+            #expect(session.tick() != nil, "\(name)")
+            clock.time += .seconds(1)
+            #expect(session.tick() == nil, "\(name)")
+            // Silence never counts as signed in or checked either.
+            #expect(clock.answers == [.expired], "\(name)")
+        }
+        #expect([300, 61, 60, 23.2, 0, -5].map(ApprovalCard.timeLeft) == ["5:00", "1:01", "60 s", "24 s", "0 s", "0 s"])
+    }
+
+    @Test func aRepeatOrACountGivesNoCardMoreTime() {
+        var card = ApprovalCard(situation: .paste, app: "Notes", window: "A", mayHaveWorked: true)
+        card.press = .init(index: 2, total: 5)
+        #expect(card.limit == .seconds(30))
+    }
+
     @Test func theRunningClockAnswersNoByItself() async throws {
         let clock = Clock()
         let session = ApprovalSession(paste, deadline: .now + .milliseconds(60)) { clock.answers.append($0) }
@@ -427,7 +449,7 @@ struct ApprovalRenderTests {
         for (name, card) in try Sample.all() {
             let now = ContinuousClock.now
             for look in RenderSupport.Look.both {
-                let session = ApprovalSession(card, deadline: now + .seconds(24), now: { now }) { _ in }
+                let session = ApprovalSession(card, deadline: now + (card.limit * 4) / 5, now: { now }) { _ in }
                 let view = ApprovalCardView(session: session).padding(20).background(.canopyCanvas)
                 let image = try RenderSupport.image(of: view, look: look, settle: 0.15)
                 try RenderSupport.save(image, "approval-\(name)-\(look.name)")

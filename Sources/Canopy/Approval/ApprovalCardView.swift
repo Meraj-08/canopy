@@ -70,7 +70,7 @@ struct ApprovalCardView: View {
                     .padding(.horizontal, Theme.Space.l)
                     .padding(.vertical, Theme.Space.m)
             }
-            CountdownBar(secondsLeft: session.secondsLeft, total: ApprovalSession.limit / .seconds(1))
+            CountdownBar(secondsLeft: session.secondsLeft, total: card.limit / .seconds(1))
             HStack(spacing: Theme.Space.s) {
                 Button(card.no) { session.sayNo() }
                 Spacer(minLength: Theme.Space.s)
@@ -80,7 +80,7 @@ struct ApprovalCardView: View {
                         Text("Scroll to see everything")
                             .font(.canopyCallout.weight(.medium)).foregroundStyle(.canopyAccentText)
                     }
-                    Text(verbatim: "\(Int(session.secondsLeft.rounded(.up))) s")
+                    Text(verbatim: ApprovalCard.timeLeft(session.secondsLeft))
                         .font(.canopyCaption).foregroundStyle(.canopyTextSecondary)
                         .accessibilityHidden(true)
                 }

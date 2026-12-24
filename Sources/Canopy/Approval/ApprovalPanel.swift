@@ -13,7 +13,7 @@ final class ApprovalPanel {
 
     /// - Parameters:
     ///   - mark: the outlined control, in screen points from the top left of the main screen.
-    ///   - deadline: may be sooner than 30 seconds, never later.
+    ///   - deadline: may be sooner than the card's own limit, never later.
     ///   - reply: called exactly once. Only `.allowed` allows the step.
     func present(_ card: ApprovalCard, near mark: CGRect? = nil, deadline: ContinuousClock.Instant? = nil,
                  reply: @escaping @MainActor (ApprovalAnswer) -> Void) {

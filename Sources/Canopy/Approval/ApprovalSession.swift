@@ -39,8 +39,6 @@ struct ApprovalReadGate: Equatable {
 /// buttons, so no way of pressing them gets around the clock or the text.
 @MainActor
 final class ApprovalSession: ObservableObject {
-    static let limit = Duration.seconds(30)
-
     let card: ApprovalCard
     let deadline: ContinuousClock.Instant
     @Published private(set) var secondsLeft: Double
@@ -50,10 +48,10 @@ final class ApprovalSession: ObservableObject {
     private let reply: (ApprovalAnswer) -> Void
     private var clock: Task<Void, Never>?
 
-    /// - Parameter deadline: may be sooner than 30 seconds, never later.
+    /// - Parameter deadline: may be sooner than the card's own limit, never later.
     init(_ card: ApprovalCard, deadline: ContinuousClock.Instant? = nil,
          now: @escaping () -> ContinuousClock.Instant = { .now }, reply: @escaping (ApprovalAnswer) -> Void) {
-        let latest = now() + Self.limit
+        let latest = now() + card.limit
         self.card = card
         self.deadline = min(deadline ?? latest, latest)
         self.now = now

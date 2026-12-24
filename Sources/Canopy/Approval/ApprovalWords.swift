@@ -197,6 +197,18 @@ extension ApprovalCard {
     }
 }
 
+extension ApprovalCard {
+    /// A card that can allow a step gives 30 seconds. The others allow nothing
+    /// by themselves, so the user gets time to sign in or look at an app.
+    var limit: Duration { yesAnswer == .allowed ? .seconds(30) : .seconds(300) }
+
+    /// "24 s", or "4:05" while there is more than a minute.
+    static func timeLeft(_ seconds: Double) -> String {
+        let whole = Int(max(0, seconds).rounded(.up))
+        return whole > 60 ? String(format: "%d:%02d", whole / 60, whole % 60) : "\(whole) s"
+    }
+}
+
 extension ApprovalCard.Step {
     var mayBeSeen: Bool { if case .type(_, _, _, isPrivate: false) = action { true } else { false } }
 
