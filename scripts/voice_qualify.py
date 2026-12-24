@@ -11,6 +11,8 @@ and time to Stop.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import importlib.util
 import json
 import os
@@ -28,6 +30,7 @@ DEFAULT_CORPUS = REPO_ROOT / "benchmarks" / "voice-trials-v13" / "corpus.json"
 DEFAULT_STORE = Path.home() / "Library" / "Application Support" / "Canopy" / "VoiceQualification"
 SCORER_PATH = Path(__file__).resolve().parent / "score-voice-trials.py"
 MARKER_NAME = ".canopy-voice-qualify.json"
+LOCK_NAME = ".canopy-voice-qualify.lock"
 MARKER_ID = "canopy.voice-qualify.v1"
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 CONSENT_STATEMENT = (
@@ -130,13 +133,31 @@ def _load_json_dict(path: Path, default: dict) -> dict:
 def _write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def _store_lock(store_dir: Path):
+    store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(store_dir, 0o700)
+    lock_path = store_dir / LOCK_NAME
+    if lock_path.is_symlink():
+        raise ValueError(f"Refusing symlink lock file: {lock_path}")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _load_corpus(corpus_path: Path) -> dict[str, dict]:
@@ -172,13 +193,14 @@ def cmd_consent(args: argparse.Namespace) -> int:
             print("Consent not granted. Nothing was stored.", file=sys.stderr)
             return 1
     _ensure_store_initialized(store_dir)
-    consent = _load_json_dict(_consent_path(store_dir), {"speakers": {}})
-    consent.setdefault("speakers", {})[speaker] = {
-        "agreed": True,
-        "agreed_at_utc": datetime.now(timezone.utc).isoformat(),
-        "statement": CONSENT_STATEMENT,
-    }
-    _write_json(_consent_path(store_dir), consent)
+    with _store_lock(store_dir):
+        consent = _load_json_dict(_consent_path(store_dir), {"speakers": {}})
+        consent.setdefault("speakers", {})[speaker] = {
+            "agreed": True,
+            "agreed_at_utc": datetime.now(timezone.utc).isoformat(),
+            "statement": CONSENT_STATEMENT,
+        }
+        _write_json(_consent_path(store_dir), consent)
     print(f"Consent recorded for {speaker} at {_consent_path(store_dir)}")
     return 0
 
@@ -247,58 +269,63 @@ def _record_audio(dest: Path, duration_s: int) -> None:
 
 
 def _register_staging(store_dir: Path, staged: Path) -> None:
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
-    staging = [p for p in manifest.get("staging", []) if p != str(staged)]
-    staging.append(str(staged))
-    manifest["staging"] = staging
-    _write_json(_manifest_path(store_dir), manifest)
+    with _store_lock(store_dir):
+        manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
+        staging = [p for p in manifest.get("staging", []) if p != str(staged)]
+        staging.append(str(staged))
+        manifest["staging"] = staging
+        _write_json(_manifest_path(store_dir), manifest)
 
 
 def _unregister_staging(store_dir: Path, staged: Path) -> None:
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
-    manifest["staging"] = [p for p in manifest.get("staging", []) if p != str(staged)]
-    _write_json(_manifest_path(store_dir), manifest)
+    with _store_lock(store_dir):
+        manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
+        manifest["staging"] = [p for p in manifest.get("staging", []) if p != str(staged)]
+        _write_json(_manifest_path(store_dir), manifest)
 
 
 def _register_pending_clip(store_dir: Path, dest: Path) -> None:
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
-    pending = [p for p in manifest.get("pending_clips", []) if p != str(dest)]
-    pending.append(str(dest))
-    manifest["pending_clips"] = pending
-    _write_json(_manifest_path(store_dir), manifest)
+    with _store_lock(store_dir):
+        manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
+        pending = [p for p in manifest.get("pending_clips", []) if p != str(dest)]
+        pending.append(str(dest))
+        manifest["pending_clips"] = pending
+        _write_json(_manifest_path(store_dir), manifest)
 
 
 def _unregister_pending_clip(store_dir: Path, dest: Path) -> None:
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
-    manifest["pending_clips"] = [p for p in manifest.get("pending_clips", []) if p != str(dest)]
-    _write_json(_manifest_path(store_dir), manifest)
+    with _store_lock(store_dir):
+        manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
+        manifest["pending_clips"] = [p for p in manifest.get("pending_clips", []) if p != str(dest)]
+        _write_json(_manifest_path(store_dir), manifest)
 
 
 def _register_clip(store_dir: Path, row: dict, args: argparse.Namespace, dest: Path, duration_s: float) -> None:
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
-    clips = [
-        clip for clip in manifest.get("clips", [])
-        if not (
-            clip.get("speaker_id") == args.speaker
-            and clip.get("speech_mode") == args.mode
-            and clip.get("acoustic_condition") == args.condition
-            and clip.get("request_id") == args.request_id
-        )
-    ]
-    clips.append({
-        "request_id": args.request_id,
-        "language": row["language"],
-        "kind": row["kind"],
-        "speaker_id": args.speaker,
-        "speech_mode": args.mode,
-        "acoustic_condition": args.condition,
-        "duration_s": duration_s,
-        "path": str(dest),
-        "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
-    })
-    manifest["clips"] = clips
-    manifest["pending_clips"] = [p for p in manifest.get("pending_clips", []) if p != str(dest)]
-    _write_json(_manifest_path(store_dir), manifest)
+    with _store_lock(store_dir):
+        manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": [], "pending_clips": []})
+        clips = [
+            clip for clip in manifest.get("clips", [])
+            if not (
+                clip.get("speaker_id") == args.speaker
+                and clip.get("speech_mode") == args.mode
+                and clip.get("acoustic_condition") == args.condition
+                and clip.get("request_id") == args.request_id
+            )
+        ]
+        clips.append({
+            "request_id": args.request_id,
+            "language": row["language"],
+            "kind": row["kind"],
+            "speaker_id": args.speaker,
+            "speech_mode": args.mode,
+            "acoustic_condition": args.condition,
+            "duration_s": duration_s,
+            "path": str(dest),
+            "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+        })
+        manifest["clips"] = clips
+        manifest["pending_clips"] = [p for p in manifest.get("pending_clips", []) if p != str(dest)]
+        _write_json(_manifest_path(store_dir), manifest)
 
 
 def cmd_record(args: argparse.Namespace) -> int:
@@ -485,15 +512,17 @@ def cmd_delete(args: argparse.Namespace) -> int:
 
     remaining: list[str] = list(unremoved_clips)
     marker = store_dir / MARKER_NAME
+    lock_file = store_dir / LOCK_NAME
     if store_dir.exists():
         for current, dirs, files in os.walk(store_dir, followlinks=False):
             for name in files:
                 candidate = Path(current) / name
-                if candidate != marker:
+                if candidate not in (marker, lock_file):
                     remaining.append(str(candidate))
         if not remaining:
-            if marker.is_file() and not marker.is_symlink():
-                marker.unlink()
+            for kit_meta in (marker, lock_file):
+                if kit_meta.is_file() and not kit_meta.is_symlink():
+                    kit_meta.unlink()
             try:
                 store_dir.rmdir()
             except OSError:

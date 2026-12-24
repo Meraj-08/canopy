@@ -10,6 +10,7 @@ import stat
 import tempfile
 import unittest
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -247,6 +248,33 @@ class VoiceQualifyKitTests(unittest.TestCase):
             self.assertFalse(dest.exists())
             self.assertTrue(source_in_staging.exists())
             source_in_staging.unlink()
+            self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+            self.assertFalse(store.exists())
+
+    def test_concurrent_imports_preserve_all_clips_in_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "voice-qual"
+            wav_src = Path(tmp) / "sample.wav"
+            _write_wav(wav_src, frames=1600)
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+
+            def import_one(req_id: str) -> int:
+                return self.mod.main([
+                    "import-clip", "--speaker", "speaker-a", "--request-id", req_id,
+                    "--condition", "quiet", "--wav", str(wav_src), "--store-dir", str(store),
+                ])
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(import_one, ["vt-en-001", "vt-en-002"]))
+            self.assertEqual(results, [0, 0])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(self.mod.main(["status", "--store-dir", str(store), "--format", "json"]), 0)
+            status = json.loads(buf.getvalue())
+            self.assertEqual(status["total_clips"], 2)
             self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
             self.assertFalse(store.exists())
 
