@@ -22,6 +22,7 @@ extension LiveSessionController {
     }
 
     var plannerModelStatus: String? {
+        if needsOnlineConfirmation { return "Confirm online access in Settings to use your saved model." }
         if let pending = plannerSwitch.pending { return "Switch pending: \(pending.model.providerSpec)" }
         if let error = plannerSelectionError ?? plannerSwitch.error { return error }
         if let active = plannerSwitch.active {
@@ -60,6 +61,25 @@ extension LiveSessionController {
     }
 
     var plannerLocalOnly: Bool { preferences.unreadable || Preferences.localOnly(defaults) }
+    // Keep in sync with the brain’s local egress allowlist.
+    private func isLocalProvider(_ spec: String) -> Bool {
+        guard let model = PlannerModelSelection(providerSpec: spec) else { return false }
+        return ["ollama", "lmstudio", "vllm"].contains(model.routeID)
+    }
+
+    var needsOnlineConfirmation: Bool {
+        guard plannerLocalOnly else { return false }
+        let saved = preferredPlannerModel?.providerSpec ?? preferences.value.providerChain
+        return saved.split(separator: ",").contains { !isLocalProvider(String($0)) }
+    }
+
+    func permittedChain(_ chain: String) -> String {
+        guard plannerLocalOnly else { return chain }
+        let providers = chain.components(separatedBy: ",")
+        guard let primary = providers.first, isLocalProvider(primary) else { return "" }
+        return providers.filter { isLocalProvider($0) }.joined(separator: ",")
+    }
+
     var plannerCloudConsent: Bool { defaults.bool(forKey: "canopy.subscriptionAllowCloud") }
 
     func refreshPlannerModels() async {
@@ -92,7 +112,7 @@ extension LiveSessionController {
     }
 
     func applySetup(_ model: FirstRunSetupModel) -> Bool {
-        guard canApplySetup, !preferences.unreadable, model.finishSetup(), preferences.acceptCompletedSetup() else { return false }
+        guard canApplySetup, !preferences.unreadable, model.finishSetup(using: preferences) else { return false }
         if connection != nil { detachSession() }
         requiresFreshSetupPlan = true
         plannerSwitch = PlannerSwitchState()

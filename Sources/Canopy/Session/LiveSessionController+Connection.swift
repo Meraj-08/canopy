@@ -74,8 +74,8 @@ extension LiveSessionController {
         let integrationRaw = defaults.string(forKey: "canopy.integrationMode") ?? ""
         let integrationMode = BrainIntegrationMode(rawValue: integrationRaw) ?? .canopyUsesPlanner
         let savedRouteDigest = defaults.string(forKey: "canopy.savedRouteDigest")
-        let expectedDigest = (savedRouteDigest?.isEmpty == false) ? savedRouteDigest : nil
-        let preferred = integrationMode == .canopyUsesPlanner && !external ? preferredPlannerModel : nil
+        let selection = integrationMode == .canopyUsesPlanner && !external ? preferredPlannerModel : nil
+        let preferred = selection.flatMap { permittedChain($0.providerSpec).isEmpty ? nil : $0 }
         let subscription = preferred.map(isSubscriptionModel) ?? false
         if let preferred, subscription, !isSupportedSubscriptionModel(preferred) {
             throw BrainProtocolError.invalidEnvelope("The selected subscription route is unavailable.")
@@ -85,7 +85,10 @@ extension LiveSessionController {
         }
         let fallback = preferred.flatMap(effectiveFallback(for:))
         let selectedProviders = preferred.map { [$0.providerSpec, fallback?.providerSpec].compactMap { $0 } }
-        let providerChain = selectedProviders?.joined(separator: ",") ?? legacyChain
+        let requested = selectedProviders?.joined(separator: ",") ?? selection?.providerSpec ?? legacyChain
+        let providerChain = permittedChain(requested)
+        let expectedDigest = !providerChain.isEmpty && providerChain == requested && savedRouteDigest?.isEmpty == false
+            ? savedRouteDigest : nil
         let driveConsent = defaults.bool(forKey: "canopy.driveConsent")
         let confirmations = defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
 

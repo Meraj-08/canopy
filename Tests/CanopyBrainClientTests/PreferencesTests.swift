@@ -202,4 +202,28 @@ struct PreferencesTests {
             #expect(!store.value.driveConsent)
         }
     }
+
+    @Test func missingAndExplicitPrivacyChoices() throws {
+        for value: Bool? in [nil, true, false] {
+            try isolated { defaults in
+                defaults.set(value, forKey: "canopy.localOnly")
+                #expect(Preferences.localOnly(defaults) == (value ?? true))
+                let store = Preferences(defaults: defaults)
+                #expect(store.value.localOnly == (value ?? true))
+                #expect(Preferences(defaults: defaults).value.localOnly == (value ?? true))
+            }
+        }
+    }
+
+    @Test func productionSourcesHaveOnePrivacyReaderAndNoDemoDefault() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appending(path: "Sources")
+        for path in try FileManager.default.subpathsOfDirectory(atPath: root.path) where path.hasSuffix(".swift") {
+            let source = try String(contentsOf: root.appending(path: path), encoding: .utf8)
+            #expect(!source.contains("fake:demo"), "Removed model in \(path)")
+            if path != "CanopyBrainClient/Preferences.swift" {
+                #expect(!source.contains("canopy.localOnly"), "Direct privacy read in \(path)")
+            }
+        }
+    }
 }

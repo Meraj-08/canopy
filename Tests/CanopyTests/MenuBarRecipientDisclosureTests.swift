@@ -184,7 +184,7 @@ struct MenuBarRecipientDisclosureTests {
             preferredPlannerModel: nil,
             providerChain: "fake:demo"
         )
-        #expect(idleConfigured == .demo)
+        #expect(idleConfigured == .noModel)
     }
 
     @Test func liveSpeechRecipientNeverDefaultsToLocalAndHonorsBrainMismatch() {
@@ -265,17 +265,17 @@ struct MenuBarRecipientDisclosureTests {
         #expect(disclosure.footnote?.contains("blocks this remote planner route") == true)
     }
 
-    @Test func demoSimulationDisclosesOfflineStatus() {
+    @Test func noModelDisclosesDirectCommands() {
         var idle = CanopyDiagnosticInput()
-        idle.plannerRecipient = .demo
+        idle.plannerRecipient = .noModel
         let idleDisclosure = MenuBarRecipientDisclosure.from(input: idle)
-        #expect(idleDisclosure.headline == "Offline · no external recipient")
+        #expect(idleDisclosure.headline == "No model · direct commands only")
         #expect(idleDisclosure.tone == .local)
 
         var running = idle
         running.isRunning = true
         let runningDisclosure = MenuBarRecipientDisclosure.from(input: running)
-        #expect(runningDisclosure.headline == "Offline simulation running")
+        #expect(runningDisclosure.headline == "Direct command running")
         #expect(runningDisclosure.tone == .local)
     }
 
@@ -345,6 +345,6 @@ struct MenuBarRecipientDisclosureTests {
         )
         disclosedView.onOpenDiagnostics?()
         #expect(diagnosticsOpened)
-        #expect(disclosedView.recipientDisclosure.headline == "Offline · no external recipient")
+        #expect(disclosedView.recipientDisclosure.headline == "No model · direct commands only")
     }
 }

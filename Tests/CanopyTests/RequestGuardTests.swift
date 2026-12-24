@@ -114,6 +114,7 @@ struct RequestGuardTests {
             defaults.removePersistentDomain(forName: domain)
             try? FileManager.default.removeItem(at: url)
         }
+        defaults.set("gemini:fixture", forKey: "canopy.providerChain")
         defaults.set(false, forKey: "canopy.localOnly")
         defaults.set(1.0, forKey: "canopy.maxSpendUSD")
         let session = LiveSessionController(defaults: defaults, foreground: { nil },

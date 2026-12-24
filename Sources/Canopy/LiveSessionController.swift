@@ -325,8 +325,6 @@ final class LiveSessionController: ObservableObject {
         preferredPlannerModel != nil || !preferences.value.providerChain.isEmpty
     }
 
-    // Kept for the old setup window until its no-model UI lands.
-    var usesDemoPlanner: Bool { !hasPlannerModel }
 
     @Published var plannerSwitch = PlannerSwitchState()
     @Published var plannerSelectionError: String?
@@ -464,7 +462,8 @@ final class LiveSessionController: ObservableObject {
          foreground: @escaping @MainActor () -> DesktopTarget? = DesktopTarget.foreground,
          processManager: BrainProcessManager = BrainProcessManager(),
          brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765,
-         conversations: ConversationStore? = nil, modelExists: @escaping (String) -> Bool = { _ in true }) {
+         conversations: ConversationStore? = nil, preferences: Preferences? = nil,
+         modelExists: @escaping (String) -> Bool = { _ in true }) {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
         let temporary = !production && defaults === UserDefaults.standard ? TemporarySettings() : nil
@@ -472,7 +471,7 @@ final class LiveSessionController: ObservableObject {
         let defaults = temporary.map { UserDefaults(suiteName: $0.name)! } ?? defaults
         let prior = production && FileManager.default.fileExists(
             atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
-        let store = Preferences(defaults: defaults, hasPriorData: prior, modelExists: modelExists)
+        let store = preferences ?? Preferences(defaults: defaults, hasPriorData: prior, modelExists: modelExists)
         self.preferences = store
         self.conversations = conversations ?? ConversationStore(inMemory: !production)
         self.appNotes = AppNotes(storage: production

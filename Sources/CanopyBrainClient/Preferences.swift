@@ -28,6 +28,12 @@ public final class Preferences: ObservableObject {
         public fileprivate(set) var revision = 0
         public var step: Step = .meet
         public var draft: Proposal?
+        // Exact progress for the legacy screens, never applied as runtime grants.
+        var setupProgress: Data?
+        var savedInputs: Data?
+        var savedRoutes: Data?
+        public var cursorSpeed: String?
+        public var autoStartBrain: Bool?
         public var localOnly = true
         public var driveConsent = false
         public var confirmations = true
@@ -103,6 +109,10 @@ public final class Preferences: ObservableObject {
         } else if hasPriorData || defaults.dictionaryRepresentation().keys.contains(where: { $0.hasPrefix("canopy.") }) {
             record.step = .finished
         }
+        record.autoStartBrain = defaults.object(forKey: "canopy.autoStartBrain") as? Bool
+        record.cursorSpeed = defaults.string(forKey: "canopy.cursorSpeed")
+        record.savedInputs = defaults.data(forKey: FirstRunSetupModel.inputPrefsDefaultsKey)
+        record.savedRoutes = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey)
         record.localOnly = Self.localOnly(defaults)
         record.driveConsent = defaults.bool(forKey: "canopy.driveConsent")
         record.confirmations = defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
@@ -119,13 +129,21 @@ public final class Preferences: ObservableObject {
     }
 
     private static func legacyTypesAreValid(_ defaults: UserDefaults) -> Bool {
-        for key in ["setup.completed", "driveConsent", "confirmations", "localOnly", "subscriptionAllowCloud"] {
+        for key in ["autoStartBrain", "setup.completed", "driveConsent", "confirmations", "localOnly", "subscriptionAllowCloud"] {
             if let value = defaults.object(forKey: "canopy." + key),
                CFGetTypeID(value as CFTypeRef) != CFBooleanGetTypeID() { return false }
         }
-        for key in ["providerChain", "preferredPlannerModel", "plannerFallback",
+        for key in ["cursorSpeed", "providerChain", "preferredPlannerModel", "plannerFallback",
                     "providerManagedPlannerModel", "savedRouteDigest", "integrationMode"] {
             if let value = defaults.object(forKey: "canopy." + key), !(value is String) { return false }
+        }
+        if let raw = defaults.object(forKey: FirstRunSetupModel.inputPrefsDefaultsKey) {
+            guard let data = raw as? Data,
+                  (try? JSONDecoder().decode(InputModalityPreferences.self, from: data)) != nil else { return false }
+        }
+        if let raw = defaults.object(forKey: FirstRunSetupModel.roleRoutesDefaultsKey) {
+            guard let data = raw as? Data,
+                  (try? JSONDecoder().decode([RouteRole: RoleRouteConfiguration].self, from: data)) != nil else { return false }
         }
         if let value = defaults.object(forKey: "canopy.maxSpendUSD") {
             guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
@@ -160,7 +178,7 @@ public final class Preferences: ObservableObject {
             record.plannerFallback = available(old.plannerFallback)
         }
         if old.providerChain != record.providerChain || old.preferredPlannerModel != record.preferredPlannerModel ||
-            old.plannerFallback != record.plannerFallback || primary.isEmpty {
+            old.plannerFallback != record.plannerFallback {
             record.savedRouteDigest = nil
         }
         if !record.subscriptionAllowCloud || record.providerManagedPlannerModel != record.preferredPlannerModel {
@@ -168,7 +186,7 @@ public final class Preferences: ObservableObject {
         }
     }
 
-    public static func localOnly(_ defaults: UserDefaults) -> Bool {
+    public nonisolated static func localOnly(_ defaults: UserDefaults) -> Bool {
         defaults.object(forKey: "canopy.localOnly") as? Bool ?? true
     }
 
@@ -202,27 +220,13 @@ public final class Preferences: ObservableObject {
         change(&next)
         if value.step == .finished || defaults.bool(forKey: Self.completedKey) { next.step = .finished }
         if next.step == .finished { next.draft = nil }
+        if next.providerChain != value.providerChain || next.preferredPlannerModel != value.preferredPlannerModel ||
+            next.localOnly != value.localOnly || next.maxSpendUSD != value.maxSpendUSD ||
+            next.integration != value.integration || next.subscriptionAllowCloud != value.subscriptionAllowCloud {
+            next.savedRouteDigest = nil
+        }
         if next.localOnly { next.subscriptionAllowCloud = false }
         return save(next)
-    }
-
-    /// Transitional handoff from a successful, explicit legacy setup commit.
-    @discardableResult
-    public func acceptCompletedSetup() -> Bool {
-        guard defaults.bool(forKey: Self.completedKey) else { return false }
-        return update { next in
-            next.step = .finished
-            next.localOnly = Self.localOnly(defaults)
-            next.driveConsent = defaults.bool(forKey: "canopy.driveConsent")
-            next.integration = defaults.string(forKey: "canopy.integrationMode") ?? next.integration
-            next.maxSpendUSD = defaults.double(forKey: "canopy.maxSpendUSD")
-            next.preferredPlannerModel = nil
-            next.plannerFallback = nil
-            next.providerManagedPlannerModel = nil
-            next.savedRouteDigest = nil
-            next.providerChain = defaults.string(forKey: "canopy.providerChain") ?? ""
-            next.retiredModel = nil
-        }
     }
 
     /// Only the explicit recovery button may replace an unknown record.
@@ -248,6 +252,10 @@ public final class Preferences: ObservableObject {
         if record.step == .finished { defaults.set(true, forKey: Self.completedKey) }
         defaults.removeObject(forKey: Self.draftKey)
         // Compatibility mirrors until the onboarding and Settings screens switch.
+        defaults.set(record.autoStartBrain, forKey: "canopy.autoStartBrain")
+        defaults.set(record.cursorSpeed, forKey: "canopy.cursorSpeed")
+        defaults.set(record.savedInputs, forKey: FirstRunSetupModel.inputPrefsDefaultsKey)
+        defaults.set(record.savedRoutes, forKey: FirstRunSetupModel.roleRoutesDefaultsKey)
         defaults.set(record.localOnly, forKey: "canopy.localOnly")
         defaults.set(record.driveConsent, forKey: "canopy.driveConsent")
         defaults.set(record.confirmations, forKey: "canopy.confirmations")

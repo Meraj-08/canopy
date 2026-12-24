@@ -180,7 +180,7 @@ struct FirstRunSetupTests {
         #expect(defaultVision.readiness.status == .unconfigured)
         #expect(defaultVision.readiness.disclosedVersion == "unknown")
 
-        // 2. degraded (default fake:demo planning route)
+        // 2. degraded (no planning route)
         let defaultPlanning = try #require(model.roleRoutes[.planning])
         #expect(defaultPlanning.readiness.status == .degraded)
         #expect(defaultPlanning.endpoint == "in-process://canopy-dry-run")
@@ -368,7 +368,7 @@ struct FirstRunSetupTests {
         // 5. Persist stores compatible preferences.
         model.persist(to: defaults)
         #expect(defaults.bool(forKey: "canopy.localOnly") == true)
-        #expect(defaults.string(forKey: "canopy.providerChain") == "fake:demo")
+        #expect(defaults.string(forKey: "canopy.providerChain") == "")
         #expect(defaults.bool(forKey: "canopy.driveConsent") == false)
 
         // Undo cannot run again when content is already restored.
@@ -437,7 +437,7 @@ struct FirstRunSetupTests {
         #expect(!FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: true))
         let model = Self.makeModel(defaults: defaults)
         model.beginSetup(autoResume: true)
-        #expect(defaults.persistentDomain(forName: suite)?.isEmpty != false)
+        #expect(defaults.data(forKey: Preferences.key) != nil)
         model.applyPreset(.localOllama)
         model.apiKeyInput = "unsaved-draft-marker"
         model.advance(skipping: true)
@@ -451,8 +451,8 @@ struct FirstRunSetupTests {
         #expect(model.page == .permissions)
         model.advance()
         #expect(model.page == .voice)
-        #expect(defaults.string(forKey: "canopy.providerChain") == nil)
-        let data = try #require(defaults.data(forKey: "canopy.setup.draft.v1"))
+        #expect(defaults.string(forKey: "canopy.providerChain") == "")
+        let data = try #require(defaults.data(forKey: Preferences.key))
         #expect(!String(decoding: data, as: UTF8.self).contains("unsaved-draft-marker"))
         #expect(FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: true))
 

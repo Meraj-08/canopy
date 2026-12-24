@@ -285,27 +285,27 @@ public enum RouteCatalog {
         )
     }
 
-    public static func fakeDemo(for role: RouteRole) -> RoleRouteConfiguration {
+    public static func noModel(for role: RouteRole) -> RoleRouteConfiguration {
         RoleRouteConfiguration(
             role: role,
-            displayName: "Built-in Offline Simulation (fake:demo)",
-            providerSpec: "fake:demo",
-            endpoint: "in-process://canopy-dry-run",
-            modelID: "fake:demo",
-            modelVersion: "builtin-v2",
+            displayName: "No model",
+            providerSpec: "",
+            endpoint: "",
+            modelID: "",
+            modelVersion: "",
             ownership: .builtInOffline,
-            expectedData: ["Typed request (local simulation only; never authorizes live actions)"],
-            costBasis: RouteCostDetail(basis: .zeroSimulation, summary: "$0.00 (offline simulation only)"),
+            expectedData: ["Direct commands on this Mac"],
+            costBasis: RouteCostDetail(basis: .zeroSimulation, summary: "$0.00"),
             fallbackDestinations: [],
             isRemoteDestination: false,
-            supportsText: role != .transcription,
+            supportsText: false,
             supportsVision: false,
             supportsTranscription: false,
-            supportsStructuredOutput: role != .transcription,
+            supportsStructuredOutput: false,
             readiness: RouteReadinessCheck(
                 status: .degraded,
-                reason: "Offline simulation only (fake:demo) — cannot authorize live actions.",
-                disclosedVersion: "builtin-v2"
+                reason: "No model. Direct commands only.",
+                disclosedVersion: ""
             )
         )
     }
@@ -549,7 +549,7 @@ public enum RouteCatalog {
         case .planning, .vision, .verification:
             [
                 unconfigured(for: role),
-                fakeDemo(for: role),
+                noModel(for: role),
                 ollamaQwenVL(for: role),
                 ollamaLlamaText(for: role),
                 lmStudioQwenVL(for: role),
@@ -565,9 +565,9 @@ public enum RouteCatalog {
     public static func defaultRoutes() -> [RouteRole: RoleRouteConfiguration] {
         [
             .transcription: localWhisper(),
-            .planning: fakeDemo(for: .planning),
+            .planning: noModel(for: .planning),
             .vision: unconfigured(for: .vision),
-            .verification: fakeDemo(for: .verification),
+            .verification: noModel(for: .verification),
         ]
     }
 }
@@ -647,7 +647,7 @@ public enum RouteReadinessEvaluator {
         if route.ownership == .builtInOffline {
             return stamp(
                 .degraded,
-                "Offline simulation only (\(route.providerSpec)) — cannot inspect live pixels or authorize live actions."
+                "No model. Connect one in Settings for other requests."
             )
         }
 

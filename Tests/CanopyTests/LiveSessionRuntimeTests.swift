@@ -161,6 +161,27 @@ struct LiveSessionRuntimeTests {
         #expect(!session.isLiveStreaming && session.draft.text.isEmpty)
     }
 
+    @Test func retainedOnlineChoiceWaitsForConfirmation() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set("gemini:fixture,ollama:local", forKey: "canopy.providerChain")
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.setHUDVisible(true)
+        let saved = session.preferences.value.providerChain
+        #expect(saved == "gemini:fixture,ollama:local")
+        #expect(session.needsOnlineConfirmation && !session.writtenHintsAllowed)
+        #expect(session.permittedChain(saved).isEmpty)
+        #expect(session.permittedChain("ollama:local,gemini:fixture") == "ollama:local")
+        session.writtenHints.presented = true
+        session.writtenHints.question = "Help with this window"
+        session.writtenHints.send(toGoogleWithConsent: session)
+        #expect(session.writtenHints.request == nil)
+        #expect(session.preferences.update { $0.localOnly = false })
+        let reopened = LiveSessionController(defaults: defaults, foreground: { nil })
+        #expect(!reopened.needsOnlineConfirmation)
+        #expect(reopened.permittedChain(saved) == saved)
+    }
+
     @Test func noModelReflectsSelectionWithoutPromotingTheMode() {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }

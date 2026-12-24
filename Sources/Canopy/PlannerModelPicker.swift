@@ -11,10 +11,10 @@ private final class PlannerPickerPresentation: ObservableObject {
 struct PlannerModelPicker: View {
     @ObservedObject var session: LiveSessionController
     @ObservedObject private var modelCatalog: PlannerModelCatalog
-    @AppStorage("canopy.providerChain") private var providerChain = "fake:demo"
-    @AppStorage("canopy.subscriptionAllowCloud") private var subscriptionCloud = false
-    @AppStorage("canopy.integrationMode") private var integrationMode = BrainIntegrationMode.canopyUsesPlanner.rawValue
-    @AppStorage("canopy.localOnly") private var localOnly = false
+    private var providerChain: String { session.preferences.value.providerChain }
+    private var subscriptionCloud: Bool { session.preferences.value.subscriptionAllowCloud }
+    private var integrationMode: String { session.preferences.value.integration }
+    private var localOnly: Bool { session.plannerLocalOnly }
     @StateObject private var presentation = PlannerPickerPresentation()
 
     init(session: LiveSessionController) {
@@ -58,6 +58,11 @@ struct PlannerModelPicker: View {
                 .accessibilityValue(session.plannerModelTitle)
                 .popover(isPresented: $presentation.isPresented, arrowEdge: .bottom) {
                     catalog
+                }
+                if !session.hasPlannerModel {
+                    Button("Connect a model in Settings") {
+                        (NSApp.delegate as? CanopyAppDelegate)?.openSettings()
+                    }
                 }
                 if let status = session.plannerModelStatus {
                     Text(status)

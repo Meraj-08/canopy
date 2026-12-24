@@ -45,7 +45,7 @@ final class WrittenHintController: ObservableObject {
 struct WrittenHintPanel: View {
     @ObservedObject var session: LiveSessionController
     @ObservedObject var hints: WrittenHintController
-    @AppStorage("canopy.localOnly") private var localOnly = false
+    private var localOnly: Bool { session.plannerLocalOnly }
 
     var body: some View {
         if session.writtenHintsAllowed && !localOnly {
