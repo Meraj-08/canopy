@@ -245,8 +245,6 @@ public final class LocalGoalPort {
                 if fd < 0 { if errno == EINTR { continue }; return }
                 _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
                 var timeout = timeval(tv_sec: 1, tv_usec: 0)
-                var one: Int32 = 1
-                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one)))
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
                 let client = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 var buffer = Data()

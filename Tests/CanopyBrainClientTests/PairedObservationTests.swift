@@ -21,8 +21,8 @@ struct PairedObservationTests {
             try #require(port.registerScopedToken(token))
         }
 
-        func submit() throws -> String {
-            let frame = try JSONEncoder().encode(["token": token, "operation": "submit", "requestID": "new",
+        func submit(requestID: String = "new") throws -> String {
+            let frame = try JSONEncoder().encode(["token": token, "operation": "submit", "requestID": requestID,
                                                   "text": "Open the editor"])
             let reply = port.handle(frame, peer: peer)
             return try #require(reply["task_id"])
@@ -177,13 +177,33 @@ struct PairedObservationTests {
         #expect(outcome["description"] == nil)
     }
 
+    @Test func handedOverWindowClosesTheGateForTheAgentsNextTask() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let first = try #require(UUID(uuidString: fixture.submit()))
+        let firstGrant = try #require(fixture.grant)
+        #expect(!fixture.port.agentMayHaveRead(first))
+        _ = try await fixture.allow()
+        fixture.port.prepareObservation = { _, rawID, _ in
+            .init(payload: .init(taskID: rawID, description: "Save button"),
+                  isCurrent: { true }, record: { _ in true })
+        }
+        let payload = try await fixture.observe(first.uuidString, operation: "describe_window")
+        #expect(payload["description"] as? String == "Save button")
+        fixture.owner.finish(firstGrant)
+        let next = try #require(UUID(uuidString: fixture.submit(requestID: "next")))
+        #expect(fixture.port.agentMayHaveRead(next))
+    }
+
     @Test func nonReadingSocketCannotBlockOwnerAndHasABoundedWrite() async throws {
         var descriptors = [Int32](repeating: -1, count: 2)
         let pair = descriptors.withUnsafeMutableBufferPointer { socketpair(AF_UNIX, SOCK_STREAM, 0, $0.baseAddress) }
         try #require(pair == 0)
         defer { close(descriptors[1]) }
         var buffer: Int32 = 1024
-        setsockopt(descriptors[0], SOL_SOCKET, SO_SNDBUF, &buffer, socklen_t(MemoryLayout.size(ofValue: buffer)))
+        let resized = setsockopt(descriptors[0], SOL_SOCKET, SO_SNDBUF, &buffer,
+                                socklen_t(MemoryLayout.size(ofValue: buffer)))
+        try #require(resized == 0)
         let reply = LocalGoalReply(FileHandle(fileDescriptor: descriptors[0], closeOnDealloc: true))
         let started = ContinuousClock.now
         await withCheckedContinuation { continuation in
