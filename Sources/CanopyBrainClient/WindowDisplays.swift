@@ -218,8 +218,9 @@ public enum DisplayCoordinateTransform {
         func snap(_ v: CGFloat) -> CGFloat { (v * s).rounded() / s }
         let localX = snap(axRect.minX - displayBounds.minX)
         let localY = snap(axRect.minY - displayBounds.minY)
-        let w = snap(axRect.width)
-        let h = snap(axRect.height)
+        // Adjacent tiles must share the same rounded edge on odd-sized work areas.
+        let w = snap(axRect.maxX - displayBounds.minX) - localX
+        let h = snap(axRect.maxY - displayBounds.minY) - localY
         return CGRect(x: displayBounds.minX + localX, y: displayBounds.minY + localY, width: w, height: h)
     }
 

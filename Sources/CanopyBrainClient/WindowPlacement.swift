@@ -127,14 +127,10 @@ public enum WindowPlacement {
             return .mismatch(actual: actual, reason: "Post-move frame does not resolve to an unambiguous display.")
         }
 
-        let sameDisplay: Bool
-        if targetDisplay.id != 0 && actualDisplay.id != 0 {
-            sameDisplay = actualDisplay.id == targetDisplay.id && actualDisplay.bounds == targetDisplay.bounds
-        } else {
-            sameDisplay = actualDisplay.bounds == targetDisplay.bounds
-        }
-
-        if !sameDisplay {
+        if actualDisplay != targetDisplay {
+            if actualDisplay.id == targetDisplay.id {
+                return .mismatch(actual: actual, reason: "The display setup changed during the move.")
+            }
             if matches(actual, original, tolerance: tolerance) {
                 return .mismatch(actual: actual, reason: "Window stayed at original frame instead of moving to target display.")
             }
@@ -186,6 +182,25 @@ public enum WindowPlacement {
         _ action: DesktopAction, to window: AXUIElement, bundle: String, history: WindowHistory,
         authority: LiveExecutionAuthority
     ) async -> DesktopResult {
+        await apply(action, to: window, bundle: bundle, history: history, authority: authority,
+                    sessionID: action.permit?.sessionID)
+    }
+
+    #if !SWIFT_PACKAGE
+    // Only the standalone native smoke executable uses a local history scope.
+    @MainActor static func applyToTemporaryDraft(
+        _ action: DesktopAction, window: AXUIElement, history: WindowHistory,
+        authority: LiveExecutionAuthority, draftID: UUID
+    ) async -> DesktopResult {
+        await apply(action, to: window, bundle: "com.apple.TextEdit", history: history,
+                    authority: authority, sessionID: draftID.uuidString)
+    }
+    #endif
+
+    @MainActor private static func apply(
+        _ action: DesktopAction, to window: AXUIElement, bundle: String, history: WindowHistory,
+        authority: LiveExecutionAuthority, sessionID: String?
+    ) async -> DesktopResult {
         guard matchesTarget(action, bundle: bundle), !Task.isCancelled, authority.isActive, history.begin() else {
             return .refused("Invalid or busy window target")
         }
@@ -216,11 +231,12 @@ public enum WindowPlacement {
         guard let frame = AXTreeCrawler.frameAttribute(window), !frame.isEmpty else {
             return .failure("Missing AX window geometry")
         }
-        let displays = WindowDisplay.current()
+        let displays = history.initialDisplays
+        let displayFailure = DesktopResult.failure("The display setup changed. Check your screens and the window before trying again.")
+        guard history.displaysUnchanged() else { return displayFailure }
         let position = action.kind == "maximize" ? "maximize" : action.args.position ?? ""
         let undo = position == "undo"
         let launchedAt = application.launchDate
-        let sessionID = action.permit?.sessionID
         func windowServerID(for bounds: CGRect, requiring id: UInt32?) -> UInt32? {
             VerifiedTarget.resolve(.init(pid: pid, bundle: bundle, windowID: id ?? 0, bounds: bounds))?.windowID
         }
@@ -233,21 +249,24 @@ public enum WindowPlacement {
                                                bundle: bundle, frame: frame, launchedAt: launchedAt, windowID: windowID),
                   WindowDisplay.canRestore(change.original, displays: displays),
                   case .resolved(let restoreDisplay, _) = WindowDisplay.resolveDisplay(containing: change.original, in: displays) else {
-                return .refused("Undo requires the original placement ID, unchanged window and display arrangement")
+                return .refused("Cannot undo this move. Check that the original window and displays are still available.")
             }
             destination = change.original
             targetDisplay = restoreDisplay
         } else {
-            guard let resolved = WindowDisplay.resolveDestination(position, window: frame, displays: displays) else {
+            guard let resolved = WindowDisplay.resolveDestination(
+                position, window: frame, displays: displays, pixelAligned: true
+            ) else {
                 return .failure("Unsupported, ambiguous or off-screen display placement")
             }
             destination = resolved.frame
             targetDisplay = resolved.display
         }
+        guard history.displaysUnchanged() else { return displayFailure }
         if !undo && matches(frame, destination) { return .inspection("AX placement already matched") }
         let resizing = frame.size != destination.size
         guard settable(window, kAXPositionAttribute), !resizing || settable(window, kAXSizeAttribute),
-              history.displaysUnchanged(), AXTreeCrawler.frameAttribute(window) == frame,
+              AXTreeCrawler.frameAttribute(window) == frame,
               !application.isTerminated, !Task.isCancelled, authority.isActive else {
             return .refused("Window changed or does not support the requested placement")
         }
@@ -261,22 +280,24 @@ public enum WindowPlacement {
         }
 
         func unverified(_ message: String, actual: CGRect?) -> DesktopResult {
+            guard history.displaysUnchanged() else { return displayFailure }
             if !undo, let actual, recordInverse(actual) {
                 return .partialPlacement(message)
             }
             history.invalidate()
-            return .failure(message)
+            return history.displayChanged ? displayFailure : .failure(message)
         }
 
         // Shrink before moving, grow on the destination display. A single large
         // resize on a smaller source monitor may be silently clamped by AppKit.
-        guard setFrame(window, from: frame, to: destination, authority: authority) else {
+        guard setFrame(window, from: frame, to: destination, history: history, authority: authority) else {
             let actual = !Task.isCancelled && authority.isActive ? AXTreeCrawler.frameAttribute(window) : nil
             return unverified("Window placement was interrupted or rejected.", actual: actual)
         }
 
         let tolerance = FrameVerificationTolerance.forDisplay(scale: targetDisplay.scale)
         for _ in 0..<16 {
+            guard history.displaysUnchanged() else { return displayFailure }
             guard !Task.isCancelled, authority.isActive else {
                 return unverified("Window placement was interrupted.", actual: nil)
             }
@@ -294,12 +315,15 @@ public enum WindowPlacement {
                               !Task.isCancelled, authority.isActive else {
                             return unverified("Restored window identity could not be verified.", actual: nil)
                         }
+                        guard history.displaysUnchanged() else { return displayFailure }
                         history.restored()
                         return .success("AX original window position and size restored")
                     }
                     if recordInverse(actual) {
+                        guard history.displaysUnchanged() else { return displayFailure }
                         return .success("AX position and size matched")
                     }
+                    guard history.displaysUnchanged() else { return displayFailure }
                     history.invalidate()
                     return .success("AX position and size matched; Undo unavailable")
                 }
@@ -321,10 +345,17 @@ public enum WindowPlacement {
         return AXUIElementIsAttributeSettable(window, name as CFString, &canSet) == .success && canSet.boolValue
     }
 
-    private static func setFrame(_ window: AXUIElement, from old: CGRect, to target: CGRect,
-                                 authority: LiveExecutionAuthority) -> Bool {
+    @MainActor static func applySteps(from old: CGRect, to target: CGRect, history: WindowHistory,
+                                      write: (WindowFrameStep) -> Bool) -> Bool {
         for step in resizeMovePlan(from: old, to: target) {
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled, history.displaysUnchanged(), write(step) else { return false }
+        }
+        return history.displaysUnchanged()
+    }
+
+    @MainActor private static func setFrame(_ window: AXUIElement, from old: CGRect, to target: CGRect,
+                                            history: WindowHistory, authority: LiveExecutionAuthority) -> Bool {
+        applySteps(from: old, to: target, history: history) { step in
             switch step {
             case .resize(var size):
                 guard let sizeValue = AXValueCreate(.cgSize, &size),
@@ -333,7 +364,7 @@ public enum WindowPlacement {
                 guard let point = AXValueCreate(.cgPoint, &origin),
                       window.set(kAXPositionAttribute, point, authority: authority) else { return false }
             }
+            return true
         }
-        return true
     }
 }
