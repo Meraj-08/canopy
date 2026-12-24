@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use canopy_client_core::live::{
     owner_proof, run_text_session_with, server_proof_hex, LiveConfig, LiveKind, LiveSession,
@@ -290,6 +290,94 @@ fn verification_code_is_not_sent() {
         .unwrap();
     assert_eq!(refused.text, SECRET_REFUSAL);
     session.disconnect();
+}
+
+#[test]
+fn standalone_jwt_is_not_sent() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let next = read_frame(&mut stream).unwrap();
+        match next {
+            WsMessage::Text(text) => panic!("bearer token crossed the socket: {text}"),
+            WsMessage::Close => {}
+            other => panic!("expected close, got {other:?}"),
+        }
+    });
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    let refused = session.request_text(token).unwrap().unwrap();
+    assert_eq!(refused.text, SECRET_REFUSAL);
+    session.disconnect();
+}
+
+#[test]
+fn arabic_indic_verification_code_is_not_sent() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let next = read_frame(&mut stream).unwrap();
+        match next {
+            WsMessage::Text(text) => panic!("verification code crossed the socket: {text}"),
+            WsMessage::Close => {}
+            other => panic!("expected close, got {other:?}"),
+        }
+    });
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    let refused = session
+        .request_text("use verification code \u{0660}\u{0661}\u{0662}\u{0663}\u{0664}\u{0665}")
+        .unwrap()
+        .unwrap();
+    assert_eq!(refused.text, SECRET_REFUSAL);
+    session.disconnect();
+}
+
+#[test]
+fn partial_frame_survives_a_poll_timeout() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let payload = br#"{"type":"assistant.text","id":"a","session":"sess-local-1","ts":2,"data":{"text":"Still here."}}"#;
+        assert!(payload.len() <= 125);
+        let mut raw = vec![0x81, payload.len() as u8];
+        raw.extend_from_slice(payload);
+        stream.write_all(&raw[..1]).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        stream.write_all(&raw[1..]).unwrap();
+        let close = read_frame(&mut stream).unwrap();
+        assert!(matches!(close, WsMessage::Close), "{close:?}");
+    });
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    session.set_read_timeout(Duration::from_millis(200)).unwrap();
+    let mut reply = None;
+    let mut saw_idle = false;
+    for _ in 0..8 {
+        match session.poll().unwrap() {
+            None => saw_idle = true,
+            Some(notice) => {
+                reply = Some(notice);
+                break;
+            }
+        }
+    }
+    assert!(saw_idle, "the split frame did not pause across a poll");
+    assert_eq!(reply.unwrap().text, "Still here.");
+    session.disconnect();
+}
+
+#[test]
+fn stalled_upgrade_returns_before_the_handshake_deadline() {
+    let url = serve(|_stream| {
+        thread::sleep(Duration::from_secs(8));
+    });
+    let started = Instant::now();
+    let err = match LiveSession::connect(config(url)) {
+        Err(err) => err,
+        Ok(_) => panic!("stalled upgrade was accepted"),
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "upgrade waited {:?}",
+        started.elapsed()
+    );
+    assert!(err.contains("did not answer"), "{err}");
 }
 
 #[test]

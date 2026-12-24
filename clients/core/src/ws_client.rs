@@ -116,7 +116,76 @@ pub fn encode_client_frame(opcode: u8, payload: &[u8], mask_key: [u8; 4]) -> Vec
     frame
 }
 
+/// How long the HTTP upgrade may sit silent before connect fails.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Decodes one complete frame from `buf`. `Ok(None)` means the buffer is a partial frame.
+fn take_frame(buf: &[u8]) -> io::Result<Option<(WsMessage, usize)>> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+    let opcode = buf[0] & 0x0F;
+    let masked = (buf[1] & 0x80) != 0;
+    let len7 = (buf[1] & 0x7F) as usize;
+    let (payload_len, header_len) = match len7 {
+        0..=125 => (len7, 2usize),
+        126 => {
+            if buf.len() < 4 {
+                return Ok(None);
+            }
+            (u16::from_be_bytes([buf[2], buf[3]]) as usize, 4)
+        }
+        127 => {
+            if buf.len() < 10 {
+                return Ok(None);
+            }
+            let wide = u64::from_be_bytes(buf[2..10].try_into().unwrap());
+            if wide > 8 * 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "websocket frame is too large",
+                ));
+            }
+            (wide as usize, 10)
+        }
+        _ => unreachable!(),
+    };
+    let mask_len = if masked { 4 } else { 0 };
+    let total = header_len
+        .checked_add(mask_len)
+        .and_then(|n| n.checked_add(payload_len))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "websocket frame is too large"))?;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    let mut payload = buf[header_len + mask_len..total].to_vec();
+    if masked {
+        let mask = &buf[header_len..header_len + 4];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+    }
+    let message = match opcode {
+        0x1 => String::from_utf8(payload)
+            .map(WsMessage::Text)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+        0x2 => WsMessage::Binary(payload),
+        0x8 => WsMessage::Close,
+        0x9 => WsMessage::Ping(payload),
+        0xA => WsMessage::Pong(payload),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported websocket opcode: {}", other),
+            ));
+        }
+    };
+    Ok(Some((message, total)))
+}
+
 /// Decodes a single unmasked or masked RFC 6455 frame from any `Read` stream.
+/// A timeout here can drop bytes already pulled into an unfinished `read_exact`.
+/// The live socket uses [`LoopbackWsClient::recv`], which keeps those bytes.
 pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<WsMessage> {
     let mut hdr = [0u8; 2];
     reader.read_exact(&mut hdr)?;
@@ -144,14 +213,14 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<WsMessage> {
     let mut payload = vec![0u8; payload_len];
     reader.read_exact(&mut payload)?;
     if masked {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
         }
     }
     match opcode {
         0x1 => String::from_utf8(payload)
             .map(WsMessage::Text)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err)),
         0x2 => Ok(WsMessage::Binary(payload)),
         0x8 => Ok(WsMessage::Close),
         0x9 => Ok(WsMessage::Ping(payload)),
@@ -166,6 +235,8 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<WsMessage> {
 pub struct LoopbackWsClient {
     stream: TcpStream,
     mask_counter: u32,
+    /// Bytes of a frame that arrived before the read timed out.
+    pending: Vec<u8>,
 }
 
 impl LoopbackWsClient {
@@ -173,6 +244,10 @@ impl LoopbackWsClient {
         let parsed = parse_loopback_ws_url(url)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))?;
+        // A listener can accept and then never send headers. Bound that wait here,
+        // before the upgrade read, so connect cannot block past this deadline.
+        stream.set_read_timeout(Some(UPGRADE_TIMEOUT))?;
+        stream.set_write_timeout(Some(UPGRADE_TIMEOUT))?;
         let client_key = "dGhlIHNhbXBsZSBub25jZQ==";
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
@@ -198,6 +273,7 @@ impl LoopbackWsClient {
         Ok(Self {
             stream,
             mask_counter: 0x51A7_9C31,
+            pending: Vec::new(),
         })
     }
 
@@ -228,7 +304,19 @@ impl LoopbackWsClient {
     }
 
     pub fn recv(&mut self) -> io::Result<WsMessage> {
-        read_frame(&mut self.stream)
+        // One byte at a time. `read_exact` of a whole header drops any byte it already
+        // took when the poll timeout fires between the header and the payload.
+        let mut byte = [0u8; 1];
+        loop {
+            if let Some((message, used)) = take_frame(&self.pending)? {
+                self.pending.drain(..used);
+                return Ok(message);
+            }
+            match self.stream.read_exact(&mut byte) {
+                Ok(()) => self.pending.push(byte[0]),
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {

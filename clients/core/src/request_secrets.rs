@@ -42,8 +42,48 @@ fn is_format(ch: char) -> bool {
 }
 
 fn is_digit(ch: char) -> bool {
-    // Rust's `is_digit` is ASCII-only. Python's `\d` also matches Devanagari digits.
-    ch.is_ascii_digit() || ('\u{0966}'..='\u{096F}').contains(&ch)
+    // Python `\d` and the Mac guard match Unicode decimal digits (category Nd), not only ASCII.
+    // Fullwidth digits are already folded to ASCII. These are the Nd blocks those checks use.
+    matches!(
+        ch,
+        '0'..='9'
+            | '\u{0660}'..='\u{0669}' // Arabic-Indic
+            | '\u{06F0}'..='\u{06F9}' // Eastern Arabic-Indic
+            | '\u{07C0}'..='\u{07C9}'
+            | '\u{0966}'..='\u{096F}' // Devanagari
+            | '\u{09E6}'..='\u{09EF}'
+            | '\u{0A66}'..='\u{0A6F}'
+            | '\u{0AE6}'..='\u{0AEF}'
+            | '\u{0B66}'..='\u{0B6F}'
+            | '\u{0BE6}'..='\u{0BEF}'
+            | '\u{0C66}'..='\u{0C6F}'
+            | '\u{0CE6}'..='\u{0CEF}'
+            | '\u{0D66}'..='\u{0D6F}'
+            | '\u{0DE6}'..='\u{0DEF}'
+            | '\u{0E50}'..='\u{0E59}'
+            | '\u{0ED0}'..='\u{0ED9}'
+            | '\u{0F20}'..='\u{0F29}'
+            | '\u{1040}'..='\u{1049}'
+            | '\u{1090}'..='\u{1099}'
+            | '\u{17E0}'..='\u{17E9}'
+            | '\u{1810}'..='\u{1819}'
+            | '\u{1946}'..='\u{194F}'
+            | '\u{19D0}'..='\u{19D9}'
+            | '\u{1A80}'..='\u{1A89}'
+            | '\u{1A90}'..='\u{1A99}'
+            | '\u{1B50}'..='\u{1B59}'
+            | '\u{1BB0}'..='\u{1BB9}'
+            | '\u{1C40}'..='\u{1C49}'
+            | '\u{1C50}'..='\u{1C59}'
+            | '\u{A620}'..='\u{A629}'
+            | '\u{A8D0}'..='\u{A8D9}'
+            | '\u{A900}'..='\u{A909}'
+            | '\u{A9D0}'..='\u{A9D9}'
+            | '\u{A9F0}'..='\u{A9F9}'
+            | '\u{AA50}'..='\u{AA59}'
+            | '\u{ABF0}'..='\u{ABF9}'
+            | '\u{FF10}'..='\u{FF19}'
+    )
 }
 
 fn is_letter_or_digit(ch: char) -> bool {
@@ -693,28 +733,6 @@ fn find_jwt(text: &str) -> bool {
 
 fn jwt_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut index = start;
-    for _ in 0..3 {
-        let part = index;
-        while index < bytes.len() && is_b64(bytes[index]) {
-            index += 1;
-        }
-        if index - part < 10 {
-            return None;
-        }
-        if index == start {
-            return None;
-        }
-        if index < bytes.len() && bytes[index] == b'.' && part != start {
-            index += 1;
-        } else if part != start && (index == bytes.len() || !is_b64(bytes.get(part).copied().unwrap_or(0))) {
-            // third segment has no trailing dot
-        }
-        if part > start && bytes.get(part - 1) != Some(&b'.') {
-            return None;
-        }
-    }
-    // Recount properly.
-    let mut index = start;
     for segment in 0..3 {
         let part = index;
         while index < bytes.len() && is_b64(bytes[index]) {
@@ -785,7 +803,7 @@ fn find_labeled_otp(chars: &[char]) -> bool {
                 if (1..=6).contains(&sep) {
                     let mut digits = 0;
                     let mut end = cursor;
-                    while digits < 8 && end < chars.len() && chars[end].is_ascii_digit() {
+                    while digits < 8 && end < chars.len() && is_digit(chars[end]) {
                         digits += 1;
                         end += 1;
                     }
