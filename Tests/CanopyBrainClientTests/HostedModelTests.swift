@@ -17,6 +17,46 @@ struct HostedModelTests {
         #expect(Double(plan.arguments[index + 1]) == plan.maxSpendUSD)
     }
 
+    @MainActor
+    @Test func approvalRequiresTheExactRecipientKeyAndSingleRoute() throws {
+        let suite = "HostedModelTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = Preferences(defaults: defaults)
+        let server = try #require(CompatibleServer(baseURL: "http://127.0.0.1:8100/v1", model: "chat",
+                                                  inputPerMillion: 1, outputPerMillion: 2))
+        let secrets = InMemorySecretStore()
+        for hosted in [HostedModel.deepSeekFlash, .deepSeekPro, .compatible(server)] {
+            let spec = hosted.selection.providerSpec
+            try secrets.setSecret("fixture", for: hosted.keychainAccount)
+            let approval = try #require(HostedLaunchApproval(model: hosted, secrets: secrets))
+            try #require(preferences.update {
+                $0.localOnly = true
+                $0.compatibleServer = server
+                $0.preferredPlannerModel = spec
+            })
+            let recipient = hosted.selection.routeID == "deepseek" ? "DeepSeek" : "http://127.0.0.1:8100/v1/chat/completions"
+            #expect(preferences.effective.plannerRoutes.companies == [recipient])
+            #expect(hosted.disclosure.contains(recipient))
+            #expect(approval.approvedModel(for: preferences.effective, chain: spec, secrets: secrets) == nil)
+            try #require(preferences.update { $0.localOnly = false })
+            let record = preferences.effective
+            #expect(approval.approvedModel(for: record, chain: spec, secrets: secrets) == hosted)
+            #expect(approval.approvedModel(for: record, chain: spec + ",openai:other", secrets: secrets) == nil)
+            var changed = record
+            changed.plannerFallback = "openai:other"
+            #expect(approval.approvedModel(for: changed, chain: spec, secrets: secrets) == nil)
+            if hosted.selection.routeID == "compatible" {
+                changed = record
+                changed.compatibleServer = CompatibleServer(baseURL: "http://127.0.0.1:8101/v1", model: "chat",
+                                                            inputPerMillion: 1, outputPerMillion: 2)
+                #expect(approval.approvedModel(for: changed, chain: spec, secrets: secrets) == nil)
+            }
+            try secrets.setSecret("replacement", for: hosted.keychainAccount)
+            #expect(approval.approvedModel(for: record, chain: spec, secrets: secrets) == nil)
+        }
+    }
+
     @Test func rejectAmbiguousOrInsecureAddresses() {
         for address in ["http://example.org", "http://127.0.0.2", "https://user@example.org",
                         "https://example.org?key=bad", "https://example.org/#fragment", "https://example.org/../v1",

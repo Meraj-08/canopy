@@ -33,11 +33,11 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
     var localOnly: [Bool] { lock.withLock { _localOnly } }
     var budgets: [Double] { lock.withLock { _budgets } }
 
-    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
+    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?, server: CompatibleServer?) async throws -> ModelFindings {
         if let plan { lock.withLock { _asked.append("account " + plan.rawValue) } }
         return findings
     }
-    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
+    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double, server: CompatibleServer?) async throws -> Double {
         lock.withLock { _asked.append(model.providerSpec); _localOnly.append(localOnly); _budgets.append(remainingUSD) }
         // Simulate a reply that arrives despite cancellation.
         await withCheckedContinuation { continuation in
@@ -263,6 +263,31 @@ struct StartupTests {
         let findings = ModelFindings(connections: hosted + [ScriptedChecks.claude])
         let entries = ModelConnections.entries(from: findings)
         #expect(entries.map(\.id) == ["anthropic-api"])
+    }
+
+    @Test func hostedKeysStayWithTheirRecipient() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let server = try #require(CompatibleServer(baseURL: "http://127.0.0.1:9010/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let other = try #require(CompatibleServer(baseURL: "http://127.0.0.1:9011/v1", model: "chat",
+                                                      inputPerMillion: 1, outputPerMillion: 2))
+            run.settings.saveKey("DeepSeek", "first")
+            #expect(try run.session.keychain.getSecret(for: "DEEPSEEK_API_KEY") == "first")
+            #expect(run.connections.saveServer(server, key: "second"))
+            #expect(!run.connections.saveServer(other, key: "wrong"))
+            #expect(try run.session.keychain.getSecret(for: server.keychainAccount) == "second")
+            #expect(try run.session.keychain.getSecret(for: other.keychainAccount) == nil)
+            #expect(run.connections.savedKeys.contains(server.recipient))
+            #expect(run.connections.removeKey(for: server.recipient))
+            #expect(run.connections.server == nil)
+            #expect(try run.session.keychain.getSecret(for: server.keychainAccount) == nil)
+            #expect(run.connections.saveServer(other, key: "third"))
+            run.settings.send(.clearKeys)
+            #expect(try run.session.keychain.getSecret(for: other.keychainAccount) == nil)
+            #expect(try run.session.keychain.getSecret(for: "DEEPSEEK_API_KEY") == nil)
+            #expect(mac.checks.asked.isEmpty)
+        }
     }
 
     @Test func onlineModelIsSavedOnlyAfterUseAndARealAnswer() async throws {
