@@ -298,14 +298,24 @@ class VoiceQualifyKitTests(unittest.TestCase):
                 rc_del, rc_imp = f_delete.result(), f_import.result()
 
             self.assertEqual(rc_del, 0)
-            if rc_imp == 0:
-                # Import won first: store still has valid marker and can be deleted cleanly.
-                self.assertTrue((store / self.mod.MARKER_NAME).is_file())
-                self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
-            else:
-                # Delete won first: import saw missing consent and left no markerless store behind.
-                self.assertEqual(rc_imp, 2)
+            self.assertIn(rc_imp, (0, 2))
             self.assertFalse(store.exists())
+
+    def test_lock_path_is_independent_of_tmpdir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "voice-qual"
+            old_tmp = os.environ.get("TMPDIR")
+            try:
+                os.environ["TMPDIR"] = "/tmp/custom-a"
+                p1 = self.mod._lock_path_for(store)
+                os.environ["TMPDIR"] = "/tmp/custom-b"
+                p2 = self.mod._lock_path_for(store)
+                self.assertEqual(p1, p2)
+            finally:
+                if old_tmp is None:
+                    os.environ.pop("TMPDIR", None)
+                else:
+                    os.environ["TMPDIR"] = old_tmp
 
     def test_cross_process_mocked_capture_vs_delete_both_orders_and_fresh_consent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

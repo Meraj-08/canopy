@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
-import hashlib
 import importlib.util
 import json
 import os
@@ -21,7 +20,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import uuid
 import wave
@@ -150,8 +148,8 @@ _THREAD_STATE = threading.local()
 
 
 def _lock_path_for(store_dir: Path) -> Path:
-    digest = hashlib.sha256(str(store_dir.expanduser().resolve()).encode("utf-8")).hexdigest()[:24]
-    return Path(tempfile.gettempdir()) / f"canopy-voice-qualify-{digest}.lock"
+    resolved = store_dir.expanduser().resolve()
+    return resolved.parent / f".{resolved.name}.canopy-voice-qualify.lock"
 
 
 @contextlib.contextmanager
