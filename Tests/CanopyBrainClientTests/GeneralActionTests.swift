@@ -279,6 +279,13 @@ struct GeneralActionTests {
         #expect(GeneralAction.reviewedText(text, into: editor, replaces: false).asks)
     }
 
+    @Test func openingAMenuOnlyAsksAgainForANewRisk() {
+        let reviewed = ActionRisk.ask("Check this page")
+        #expect(!GeneralAction.needsChoiceReview(reviewed, expected: .run, approved: reviewed))
+        #expect(GeneralAction.needsChoiceReview(.ask("May send"), expected: .run, approved: reviewed))
+        #expect(GeneralAction.needsChoiceReview(.refuse("Blocked"), expected: .run, approved: reviewed))
+    }
+
     @Test func changedSelectionOrWindowCancelsApprovedTyping() async throws {
         for changeWindow in [false, true] {
             let gate = try gate()

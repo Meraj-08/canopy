@@ -163,7 +163,7 @@ struct ActionRiskTests {
 
     @Test func driveAsksForPageControlsEvenAfterSharingStops() {
         let link = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari", web: true,
-                               url: "https://example.com/docs", page: "https://example.com/")
+                               url: "https://example.com/docs/intro", page: "https://example.com/")
         let search = RiskControl(role: "AXButton", label: "Search", bundle: "com.apple.Safari",
                                  web: true, form: .search)
         for control in [link, search] {

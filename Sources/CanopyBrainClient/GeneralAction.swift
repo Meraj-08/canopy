@@ -82,6 +82,12 @@ enum GeneralAction {
         same(before, after) ? risk(after) : .refuse("The control changed.")
     }
 
+    /// Opening a menu can reveal a new danger. An unchanged reason was
+    /// already shown on the card for this choice.
+    static func needsChoiceReview(_ item: ActionRisk, expected: ActionRisk, approved: ActionRisk) -> Bool {
+        item != .run && item != expected && item != approved
+    }
+
     static func reviewedText(_ text: String, into field: RiskControl, replaces: Bool) -> ActionRisk {
         guard RequestGuard.allows(text) else { return .refuse(RequestGuard.refusal) }
         return ActionRisk.text(text, into: field, replaces: replaces)

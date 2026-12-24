@@ -2215,7 +2215,7 @@ public final class DesktopActionExecutor {
                 }
                 guard var found = await open() else { return .unknown }
                 var askedAgain = false
-                if found.option != nil, found.risk != .run, found.risk != expected {
+                if found.option != nil, GeneralAction.needsChoiceReview(found.risk, expected: expected, approved: approved) {
                     // The item says something its name did not. That is a new question.
                     guard case .ask(let reason) = found.risk, let ask else {
                         return close(found.menu, "Opened and closed the menu. Canopy cannot make this choice.")
