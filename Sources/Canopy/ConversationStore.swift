@@ -1,6 +1,7 @@
 import CanopyEngine
 import Combine
 import CryptoKit
+import CanopyBrainClient
 import Foundation
 
 struct Conversation: Codable, Equatable, Identifiable {
@@ -417,6 +418,38 @@ final class ConversationStore: ObservableObject {
                 entry.steps.append(cleaned)
             }
             return true
+        }
+    }
+
+    /// An observation is a local audit activity, independent of the task outcome.
+    /// Use the existing History entry and step format so normal deletion covers it.
+    func recordPairedObservation(task: UUID, agentNumber: Int, view: PairedObservationView) -> Bool {
+        guard !isPrivate, file != nil, !unreadable else { return false }
+        var next = saved
+        let time = now()
+        let shared = view == .task ? "task steps and results" : "a shared window description"
+        let step = ConversationStep(id: UUID().uuidString,
+                                    summary: "Paired agent \(agentNumber) viewed \(shared)",
+                                    verification: .verified, timestamp: time)
+        if let index = next.conversations.firstIndex(where: { $0.id == task }),
+           next.conversations[index].entries.count == 1,
+           next.conversations[index].entries[0].requestID == task {
+            guard next.conversations[index].entries[0].steps.count < Self.stepLimit else { return false }
+            next.conversations[index].entries[0].steps.append(step)
+            next.conversations[index].entries[0].updatedAt = time
+            next.conversations[index].updatedAt = time
+        } else {
+            guard !next.conversations.contains(where: { $0.id == task }) else { return false }
+            let title = "Paired agent observations"
+            let entry = ConversationEntry(id: UUID(), requestID: task, goal: title,
+                                          createdAt: time, updatedAt: time, reply: nil, status: .completed,
+                                          target: nil, mode: "", receiptID: nil, steps: [step])
+            next.conversations.insert(Conversation(id: task, title: title, createdAt: time,
+                                                   updatedAt: time, entries: [entry]), at: 0)
+        }
+        guard commit(next) else { return false }
+        return saved.conversations.contains { conversation in
+            conversation.id == task && conversation.entries.contains { $0.steps.contains(step) }
         }
     }
 

@@ -515,6 +515,8 @@ final class LiveSessionController: ObservableObject {
     var frameProbe: WindowPlanProbe?
     var eventLoopTask: Task<Void, Never>?
     var goalPort: LocalGoalPort?
+    let pairedObservationConsent = PairedObservationConsent()
+    var pairedObservationSteps: [PairedObservationPayload.Step] = []
     let staticMCPPairs: Set<String>
 
     init(defaults: UserDefaults = .standard,

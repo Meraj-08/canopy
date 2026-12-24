@@ -9,6 +9,25 @@ struct ConversationStoreTests {
             .appendingPathComponent("history.json")
     }
 
+    @Test func pairedAuditsPersistInHistoryAndAreRemovedWithIt() throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = ConversationStore(fileURL: url)
+        let task = UUID()
+        #expect(store.recordPairedObservation(task: task, agentNumber: 1, view: .task))
+        #expect(store.recordPairedObservation(task: task, agentNumber: 1, view: .window))
+        let reopened = ConversationStore(fileURL: url)
+        let entry = try #require(reopened.conversations.first?.entries.first)
+        #expect(entry.target == nil && entry.reply == nil && entry.receiptID == nil)
+        #expect(entry.steps.map(\.summary) == ["Paired agent 1 viewed task steps and results",
+                                               "Paired agent 1 viewed a shared window description"])
+        reopened.delete(task)
+        #expect(ConversationStore(fileURL: url).conversations.isEmpty)
+        reopened.setPrivate(true)
+        #expect(!reopened.recordPairedObservation(task: task, agentNumber: 1, view: .task))
+        #expect(!ConversationStore(inMemory: true).recordPairedObservation(task: task, agentNumber: 1, view: .task))
+    }
+
     @Test func persistsMinimalHistoryAndRecoversInterruptedTasks() throws {
         let url = location()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

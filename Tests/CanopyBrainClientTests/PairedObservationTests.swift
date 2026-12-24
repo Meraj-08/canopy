@@ -1,0 +1,122 @@
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+@MainActor
+struct PairedObservationTests {
+    @MainActor
+    private final class Fixture {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let owner: ExecutionBroker
+        lazy var port = LocalGoalPort(owner: owner, submit: { [weak self] grant, _ in self?.grant = grant },
+                                      cancel: { _ in })
+        let token = String(repeating: "a", count: 32)
+        let peer = PairedObservationPeer(auditIdentity: Data([1]))
+        var grant: ExecutionBroker.Grant?
+        var readCount = 0
+
+        init() throws {
+            owner = try ExecutionBroker(directory: directory)
+            try #require(port.registerScopedToken(token))
+        }
+
+        func submit() throws -> String {
+            let frame = try JSONEncoder().encode(["token": token, "operation": "submit", "requestID": "new",
+                                                  "text": "Open the editor"])
+            let reply = port.handle(frame, peer: peer)
+            return try #require(reply["task_id"])
+        }
+
+        func allow() async throws -> UUID {
+            let frame = try JSONEncoder().encode(["token": token, "operation": "availability"])
+            await port.respond(to: frame, peer: peer) { _, _ in }
+            let id = try #require(port.observationConsent.agents.first?.id)
+            port.observationConsent.setAllowed(true, for: id)
+            return id
+        }
+
+        func observe(_ id: String, token: String? = nil, peer: PairedObservationPeer? = nil,
+                     operation: String = "observe_task") async throws -> [String: Any] {
+            let frame = try JSONEncoder().encode(["token": token ?? self.token, "operation": operation, "taskID": id])
+            var bytes = Data()
+            await port.respond(to: frame, peer: peer ?? self.peer) { response, _ in bytes = response }
+            return try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        }
+    }
+
+    @Test func defaultOffAndCopiedCredentialCannotObserve() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let task = try fixture.submit()
+        fixture.port.prepareObservation = { _, rawID, _ in
+            fixture.readCount += 1
+            return .init(payload: .init(taskID: rawID, steps: []), isCurrent: { true }, record: { _ in true })
+        }
+        let unpaired = try await fixture.observe(task, token: String(repeating: "q", count: 32))
+        #expect(unpaired["error_code"] as? String == "unpaired")
+        let denied = try await fixture.observe(task)
+        #expect(denied["error_code"] as? String == "not_allowed")
+        _ = try await fixture.allow()
+        let copied = try await fixture.observe(task, peer: .init(auditIdentity: Data([2])))
+        #expect(copied["error_code"] as? String == "not_allowed")
+        #expect(fixture.readCount == 0)
+        let own = try await fixture.observe(task)
+        #expect(own["task_id"] as? String == task)
+        #expect(own["observation_version"] as? Int == 1)
+        #expect(own["steps"] as? [[String: String]] == [])
+        #expect(own["result"] is NSNull)
+        #expect(fixture.readCount == 1)
+    }
+
+    @Test func revokeAndRestoreDuringReadInvalidatesOldPermit() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let task = try fixture.submit()
+        let id = try await fixture.allow()
+        fixture.port.prepareObservation = { _, rawID, _ in
+            await Task.yield()
+            fixture.port.observationConsent.setAllowed(false, for: id)
+            fixture.port.observationConsent.setAllowed(true, for: id)
+            return .init(payload: .init(taskID: rawID, description: "Never released"),
+                         isCurrent: { true }, record: { _ in Issue.record("Unexpected audit"); return true })
+        }
+        let outcome = try await fixture.observe(task, operation: "describe_window")
+        #expect(outcome["error_code"] as? String == "not_allowed")
+        #expect(outcome["description"] == nil)
+    }
+
+    @Test func lateReplyAfterStopHasNoAuditOrPayload() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let task = try fixture.submit()
+        _ = try await fixture.allow()
+        let grant = try #require(fixture.grant)
+        fixture.port.prepareObservation = { _, rawID, _ in
+            await Task.yield()
+            fixture.owner.finish(grant, stopped: true)
+            return .init(payload: .init(taskID: rawID, steps: []), isCurrent: { true },
+                         record: { _ in Issue.record("Unexpected audit"); return true })
+        }
+        let outcome = try await fixture.observe(task)
+        #expect(outcome["error_code"] as? String == "task_unavailable")
+        #expect(outcome["steps"] == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func secretOrFailedAuditWithholdsTheWholeReply(secret: Bool) async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let task = try fixture.submit()
+        _ = try await fixture.allow()
+        fixture.port.prepareObservation = { _, rawID, _ in
+            let step = PairedObservationPayload.Step(summary: secret ? "Pass" : "Open editor",
+                                                     result: secret ? "word 4821" : "Checked")
+            return .init(payload: .init(taskID: rawID, steps: [step]), isCurrent: { true },
+                         record: { _ in fixture.readCount += 1; return false })
+        }
+        let outcome = try await fixture.observe(task)
+        #expect(outcome["error_code"] as? String == (secret ? "sensitive_task" : "not_allowed"))
+        #expect(outcome["steps"] == nil)
+        #expect(fixture.readCount == (secret ? 0 : 1))
+    }
+}

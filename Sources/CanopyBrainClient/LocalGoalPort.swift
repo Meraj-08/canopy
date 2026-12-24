@@ -18,6 +18,9 @@ public final class LocalGoalPort {
     private let submit: (ExecutionBroker.Grant, String) -> Void
     private let cancel: (UUID) -> Void
     let agentReads = AgentReads()
+    package var observationConsent = PairedObservationConsent()
+    package var prepareObservation: ((UUID, String, PairedObservationView) async throws -> PreparedPairedObservation)?
+    private var observationTask: (id: UUID, peer: PairedObservationPeer)?
 
     public init(owner: ExecutionBroker, pairs: Set<String> = [],
                 available: @escaping () -> Bool = { true },
@@ -64,14 +67,19 @@ public final class LocalGoalPort {
         let caller = Self.tokenHash(token)
         guard scopedPairs.remove(caller) != nil else { return }
         agentReads.unpaired(caller)
+        observationConsent.remove(caller: caller)
         if let id = owner.activeTaskID(caller: caller) { cancel(id) }
     }
 
-    func handle(_ data: Data) -> [String: String] {
+    private func isPaired(_ caller: String) -> Bool {
+        pairs.contains(caller) || scopedPairs.contains(caller)
+    }
+
+    func handle(_ data: Data, peer: PairedObservationPeer? = nil) -> [String: String] {
         guard let request = try? JSONDecoder().decode(Request.self, from: data),
               request.token.utf8.count >= 32 else { return ["error": "Unpaired"] }
         let caller = Self.tokenHash(request.token)
-        guard pairs.contains(caller) || scopedPairs.contains(caller) else { return ["error": "Unpaired"] }
+        guard isPaired(caller) else { return ["error": "Unpaired"] }
         let receipt: ExecutionBroker.Receipt
         switch request.operation {
         case "availability":
@@ -86,6 +94,7 @@ public final class LocalGoalPort {
                 case .existing(let previous): receipt = previous
                 case .accepted(let grant):
                     agentReads.submitted(grant.id, by: caller)
+                    observationTask = peer.map { (grant.id, $0) }
                     submit(grant, text)
                     guard let created = owner.status(caller: caller, id: grant.id) else { return ["error": "Read-only"] }
                     receipt = created
@@ -103,6 +112,68 @@ public final class LocalGoalPort {
         default: return ["error": "Unsupported"]
         }
         return ["task_id": receipt.id.uuidString, "status": receipt.state.rawValue]
+    }
+
+    func respond(to data: Data, peer: PairedObservationPeer?, send: (Data, Bool) -> Void) async {
+        guard let request = try? JSONDecoder().decode(Request.self, from: data),
+              request.token.utf8.count >= 32 else {
+            if let bytes = try? JSONEncoder().encode(["error": "Unpaired"]) { send(bytes + Data([10]), false) }
+            return
+        }
+        let caller = Self.tokenHash(request.token)
+        if let peer, isPaired(caller) {
+            observationConsent.registerPeer(peer, caller: caller)
+        }
+        let view: PairedObservationView
+        switch request.operation {
+        case "observe_task": view = .task
+        case "describe_window": view = .window
+        default:
+            if let bytes = try? JSONEncoder().encode(handle(data, peer: peer)) { send(bytes + Data([10]), false) }
+            return
+        }
+        do {
+            guard isPaired(caller) else { throw PairedObservationRefusal.unpaired }
+            guard let peer, let prepareObservation,
+                  let permit = observationConsent.begin(caller: caller, peer: peer, now: .now) else {
+                throw PairedObservationRefusal.notAllowed
+            }
+            guard let rawID = request.taskID, let id = UUID(uuidString: rawID),
+                  owner.activeTaskID(caller: caller) == id,
+                  observationTask?.id == id, observationTask?.peer == peer else {
+                throw PairedObservationRefusal.taskUnavailable
+            }
+            let prepared = try await prepareObservation(id, rawID, view)
+            guard observationConsent.isCurrent(permit), isPaired(caller) else {
+                throw PairedObservationRefusal.notAllowed
+            }
+            guard owner.activeTaskID(caller: caller) == id, prepared.isCurrent() else {
+                throw PairedObservationRefusal.taskUnavailable
+            }
+            guard prepared.payload.view == view else { throw PairedObservationRefusal.notAllowed }
+            guard prepared.payload.textIsSafe else {
+                throw view == .task ? PairedObservationRefusal.sensitiveTask : .secretOnScreen
+            }
+            let bytes = try JSONEncoder().encode(prepared.payload) + Data([10])
+            guard bytes.count <= 16_384, prepared.record(permit.agentNumber),
+                  observationConsent.isCurrent(permit), owner.activeTaskID(caller: caller) == id,
+                  prepared.isCurrent() else { throw PairedObservationRefusal.notAllowed }
+            send(bytes, true)
+        } catch {
+            let refusal = error as? PairedObservationRefusal ?? .notAllowed
+            let reply = ObservationError(errorCode: refusal.rawValue)
+            if let bytes = try? JSONEncoder().encode(reply) { send(bytes + Data([10]), true) }
+        }
+    }
+
+    private struct ObservationError: Encodable {
+        let observationVersion = 1
+        let errorCode: String
+
+        enum CodingKeys: String, CodingKey {
+            case observationVersion = "observation_version"
+            case errorCode = "error_code"
+        }
     }
 
     public func listen() throws {
@@ -148,9 +219,17 @@ public final class LocalGoalPort {
                     buffer.append(chunk)
                 }
                 guard buffer.last == 10 else { try? client.close(); continue }
+                let peer = PairedObservationPeer(socket: fd)
                 Task { @MainActor [data = buffer] in
-                    let reply = handle(data)
-                    if let bytes = try? JSONEncoder().encode(reply) { try? client.write(contentsOf: bytes + Data([10])) }
+                    await respond(to: data, peer: peer) { bytes, observation in
+                        if observation {
+                            bytes.withUnsafeBytes { buffer in
+                                _ = Darwin.send(fd, buffer.baseAddress, buffer.count, MSG_DONTWAIT)
+                            }
+                        } else {
+                            try? client.write(contentsOf: bytes)
+                        }
+                    }
                     try? client.close()
                 }
             }
