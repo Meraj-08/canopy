@@ -192,6 +192,58 @@ class VoiceIntentSafetyTests(unittest.TestCase):
         self.assertIsNone(classify_utterance("Canopy, open Safari then open Mail.", WAKE).payload)
         self.assertIsNone(classify_utterance("Canopy, open Safari nahi.", WAKE).payload)
 
+    def test_trilingual_stop_correction_and_near_misses(self):
+        for text, lang in (
+            ("Stop!", "en"),
+            ("Please stop recording now", "en"),
+            ("रुको!", "hi"),
+            ("सुनना बंद करो", "hi"),
+            ("मैं संभालती हूँ", "hi"),
+            ("Roko!", "hinglish"),
+            ("Sunna band karo", "hinglish"),
+            ("Chhod do abhi", "hinglish"),
+        ):
+            with self.subTest(stop=text):
+                res = classify_utterance(text, UNKNOWN)
+                self.assertEqual(res.kind, Intent.URGENT_STOP)
+                self.assertEqual(res.language, lang)
+
+        for near_miss in (
+            "Don't stop now",
+            "Canopy, stop by the store",
+            "Tell them I will take it from here tomorrow",
+            "रोको मत",
+            "कैनोपी, रुको शब्द लिखो",
+            "Roko mat",
+            "Bus stop pe milna",
+        ):
+            with self.subTest(stop_near_miss=near_miss):
+                self.assertNotEqual(classify_utterance(near_miss, PUSH).kind, Intent.URGENT_STOP)
+
+        for text, expected_payload in (
+            ("Actually, open Notes instead.", "Notes"),
+            ("No, switch to Notes.", "Notes"),
+            ("नहीं, नोट्स खोलो", "नोट्स"),
+            ("दरअसल, नोट्स में लिखो", "नोट्स"),
+            ("Nahi, Notes kholo", "Notes"),
+            ("Actually, Notes use karo", "Notes"),
+        ):
+            with self.subTest(correction=text):
+                res = classify_utterance(text, ACTIVE)
+                self.assertEqual(res.kind, Intent.GOAL_CORRECTION)
+                self.assertEqual(res.payload, expected_payload)
+                self.assertEqual(classify_utterance(text, PUSH).reason, "no_active_goal")
+
+        for near_miss in (
+            "No, thanks.",
+            "Actually I'm fine.",
+            "नहीं, ठीक है।",
+            "Nahi, theek hai.",
+            "No, send it to Bob.",
+        ):
+            with self.subTest(correction_near_miss=near_miss):
+                self.assertEqual(classify_utterance(near_miss, ACTIVE).kind, Intent.WRITTEN_CONFIRMATION)
+
 
 if __name__ == "__main__":
     unittest.main()

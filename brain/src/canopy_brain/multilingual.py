@@ -11,10 +11,11 @@ DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 
 HINGLISH_MARKERS = frozenset(
     {
-        "kholo", "khol", "band", "karo", "kar", "ruko", "rok", "dikhao", "dikha",
+        "kholo", "khol", "band", "karo", "kar", "ruko", "roko", "rok", "dikhao", "dikha",
         "batao", "bata", "likho", "likh", "jao", "pichla", "wapas", "mera", "meri",
         "isme", "pe", "mein", "aur", "se", "ko", "nahi", "nahin", "haan", "theek",
-        "abhi", "mat", "kal", "neeche", "upar", "kijiye", "sambhal",
+        "abhi", "mat", "kal", "neeche", "upar", "kijiye", "sambhal", "sambhalta",
+        "sambhalti", "chhod", "bas", "sunna", "bajay",
     }
 )
 
@@ -40,14 +41,20 @@ class MultilingualIntent:
 _WAKE_PREFIX = re.compile(
     r"^(?:(?:hey|ok|okay|हे|अरे)\s+)?(?:canopy|कैनोपी|कैनेपी)(?:[,.:!?।\s]+|$)", re.I,
 )
+# Hindi Stop wordings marked for native speaker review:
+# - सुनना बंद करो (stop listening)
+# - छोड़ दो / बस करो (leave it / stop now)
+# - मैं संभालता हूँ / मैं संभालती हूँ (I'll take over)
 _URGENT_STOP = re.compile(
     r"(?:(?:please|कृपया)[ ,]+)?"
     r"(?:stop(?: listening| recording| the (?:current )?task)?|"
     r"cancel(?: (?:it|that|recording|the (?:current )?task))?|"
     r"abort|halt|take ?over|(?:i'll|i will|let me) take over|"
     r"(?P<final_only>stop voice capture|(?:i'll|i will|let me) take it from here)|"
-    r"ruko|ruk jao|rok do|band karo|cancel karo|main sambhal lunga|main sambhal lungi|"
-    r"रोको|रुको|रुक जाओ|रोक दो|बंद करो|रद्द करो|मैं संभाल लूँगा|मैं संभाल लूँगी)"
+    r"ruko|roko|ruk jao|rok do|band karo|cancel karo|chhod do|bas karo|sunna band karo|"
+    r"main sambhal lunga|main sambhal lungi|main sambhalta hoon|main sambhalti hoon|"
+    r"रोको|रुको|रुक जाओ|रोक दो|बंद करो|रद्द करो|छोड़ दो|बस करो|सुनना बंद करो|"
+    r"मैं संभाल लूँगा|मैं संभाल लूँगी|मैं संभालता हूँ|मैं संभालती हूँ)"
     r"(?:[ ,]+(?:now|please|अभी|abhi))?",
     re.I,
 )
@@ -118,6 +125,43 @@ def correction_date(text: str) -> str | None:
     if match and (match["use"] or match["suffix"] or cleaned.startswith("actually")):
         return _WEEKDAYS.get(match["day"])
     return None
+
+
+# Hindi correction wordings marked for native speaker review:
+# - दरअसल, <action> / इसके बजाय <action> / नहीं, <action>
+_GENERAL_CORRECTION = re.compile(
+    r"^(?:(?:actually|instead|no|नहीं|दरअसल|इसके बजाय|nahi|nahin)[, ]+"
+    r"(?:(?:use|open|switch to|change (?:it|that) to|make it)\s+)?)"
+    r"(?P<target>.+?)"
+    r"(?:\s+(?:instead|बजाय|के बजाय|bajay|ke bajay|खोलो|में लिखो|करो|use karo|kholo|mein likho|likho))?$",
+    re.I,
+)
+_CORRECTION_NEAR_MISS = re.compile(
+    r"^(?:no[, ]+(?:thanks|thank you|problem|worries|way)|"
+    r"actually[, ]+(?:i am|i'm) (?:fine|good|okay)|"
+    r"not now|"
+    r"नहीं[, ]+(?:धन्यवाद|शुक्रिया|ठीक है|रहने दो)|"
+    r"दरअसल रहने दो|"
+    r"nahi[, ]+(?:theek hai|shukriya|rehne do|chhodo)|"
+    r"actually rehne do)$",
+    re.I,
+)
+
+
+def correction_action(text: str) -> str | None:
+    """Extract an explicit non-date goal correction in English, Hindi, or Hinglish."""
+    cleaned = " ".join(text.strip().split()).rstrip(".!।")
+    if not cleaned or _CORRECTION_NEAR_MISS.fullmatch(cleaned):
+        return None
+    if correction_date(cleaned) is not None:
+        return None
+    match = _GENERAL_CORRECTION.fullmatch(cleaned)
+    if not match:
+        return None
+    target = match.group("target").strip(" ,.!।")
+    if len(target.split()) < 1 or target.casefold() in {"no", "yes", "it", "that", "this", "नहीं", "हाँ", "nahi", "haan"}:
+        return None
+    return target
 
 
 def route_multilingual_command(text: str) -> MultilingualIntent:

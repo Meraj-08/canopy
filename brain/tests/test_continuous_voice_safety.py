@@ -270,12 +270,34 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         await asyncio.wait_for(entered.wait(), 1)
         self.feed(3, bytes(26 * 960))
         await asyncio.wait_for(cancelled.wait(), 1)
+        gap_notice = (await self.read("error")).data
+        self.assertEqual(gap_notice, {"code": "voice_feedback", "message": "Audio interrupted briefly. Please repeat if needed."})
         await self.assert_no_action()
+
+    async def test_short_gap_in_continuous_listening_warns_once_and_recovers_after_silence(self):
+        self.recognition("Canopy, open Safari")
+        self.session.run_task = AsyncMock(return_value={"task": {"status": "preview"}})
+        await self.listen()
+        self.feed(1, CLIP[:960 * 5])
+        self.feed(3, CLIP[:960 * 5])
+        self.feed(5, CLIP[:960 * 5])
+        gap_notice = (await self.read("error")).data
+        self.assertEqual(gap_notice, {"code": "voice_feedback", "message": "Audio interrupted briefly. Please repeat if needed."})
+        self.assertTrue(self.session.mic_authorized)
+        self.feed(6, bytes(26 * 960))
+        self.feed(7, CLIP)
+        request = (await self.read("ax.query")).data["request_id"]
+        self.observe(request)
+        await self.read("task.started")
+        await self.read("task.updated")
+        await self.read("budget.update")
+        self.session.run_task.assert_awaited_once_with("open Safari")
 
     async def test_missing_capture_fails_closed_and_replays_do_not_extend_the_deadline(self):
         with patch.object(VoiceInput, "INITIAL_AUDIO_TIMEOUT", 0.1):
             await self.listen()
             self.feed(1, b"x")  # Bad media must not count as capture.
+            self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
             self.assertEqual((await self.read("live.state")).data["state"], "stopped")
         self.assertFalse(self.session.mic_authorized)
         self.feed(2)

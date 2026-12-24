@@ -9,7 +9,7 @@ from enum import Enum
 
 from ..guardrails import VoiceEvidence
 from ..instant import match_instant_command
-from ..multilingual import correction_date, detect_language, is_urgent_stop, split_wake_prefix, written_reply
+from ..multilingual import correction_action, correction_date, detect_language, is_urgent_stop, split_wake_prefix, written_reply
 
 
 class VoiceIntentKind(str, Enum):
@@ -164,6 +164,16 @@ def classify_utterance(
             language, "Checking the remaining steps.", "बाकी चरण जाँच रहा हूँ।",
             "Baaki steps check kar raha hoon.",
         ), "date_correction", payload=day)
+
+    if target := (None if _COMPOUND_COMMAND.search(text) else correction_action(clean)):
+        if not context.active_goal:
+            return confirm("no_active_goal")
+        if _CONSEQUENTIAL_REQUEST.match(target):
+            return confirm("requires_written_confirmation")
+        return VoiceIntent(VoiceIntentKind.GOAL_CORRECTION, language, written_reply(
+            language, "Checking the remaining steps.", "बाकी चरण जाँच रहा हूँ।",
+            "Baaki steps check kar raha hoon.",
+        ), "goal_correction", payload=target)
 
     if (not directed or clean.endswith("?") or TRAILING_INCOMPLETE_RE.search(clean)
             or _COMMAND_NEGATION.search(clean)):

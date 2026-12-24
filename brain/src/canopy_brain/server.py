@@ -2264,9 +2264,12 @@ class CanopyBrainServer:
                             continue
                         if frame.kind == MediaKind.AUDIO_IN:
                             if voice and session.mic_authorized:
-                                if preparation and voice.damaged(frame.seq, frame.payload):
+                                damaged = voice.damaged(frame.seq, frame.payload)
+                                if preparation and damaged:
                                     await shutdown("live.stop", written_reply="Audio interrupted. Please repeat the request.")
                                 else:
+                                    if damaged and not voice.is_discarding:
+                                        await voice_feedback("Audio interrupted briefly. Please repeat if needed.")
                                     voice.feed(frame.seq, frame.payload)
                             elif hints and hints.config.allow_audio_input and session.mic_authorized:
                                 try:

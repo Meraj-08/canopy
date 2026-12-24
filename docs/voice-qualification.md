@@ -32,3 +32,22 @@ Use a disposable editor and a configured local speech backend. Run each step sep
 5. Turn the microphone off and check that the capture indicator and activity stop. Speak again without enabling capture and verify there is no new transcript, planning, or desktop input.
 
 Real-device acceptance remains open until these checks are performed on a Mac with the selected speech backend.
+
+## Real-microphone qualification kit
+
+Use `scripts/voice_qualify.py` with the 90-prompt corpus in `benchmarks/voice-trials-v13/corpus.json` (30 English, 30 Hindi, and 30 Hinglish prompts covering quiet and noisy rooms, corrections, and Stop).
+
+1. **Consent first:** `python3 scripts/voice_qualify.py consent --speaker speaker-a`
+   Recordings are stored under `~/Library/Application Support/Canopy/VoiceQualification` (never inside the git repository).
+2. **Record or import clips:** `python3 scripts/voice_qualify.py record --speaker speaker-a --request-id vt-en-001 --condition quiet`
+3. **Check coverage:** `python3 scripts/voice_qualify.py status`
+4. **Score a session:** `python3 scripts/voice_qualify.py score --runs path/to/runs.json`
+   Reports understood-before-editing accuracy, wrong actions, correction accuracy, and time to Stop.
+5. **Delete all recordings in one command:** `python3 scripts/voice_qualify.py delete --yes`
+
+## Hindi phrases marked for speaker review
+
+The following Hindi Stop and correction phrases were added to `brain/src/canopy_brain/multilingual.py` and should be reviewed by a native Hindi speaker during live qualification:
+
+- Stop (speaker review): `सुनना बंद करो`, `छोड़ दो`, `बस करो`, `मैं संभालता हूँ`, `मैं संभालती हूँ`
+- Correction (speaker review): `दरअसल, ...`, `इसके बजाय ...`
