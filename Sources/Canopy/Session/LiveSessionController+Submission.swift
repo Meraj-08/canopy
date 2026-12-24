@@ -241,7 +241,16 @@ extension LiveSessionController {
                 noteTextEditFailure(predicate)
                 if lessonResume != nil { return emergencyStop(reason: "Couldn’t resume the lesson in Drive") }
                 overlayController.clearGuidance()
-                if error is BrainRouteError {
+                if error is BudgetTrackingUnavailable {
+                    statusLine = "Pip can’t confirm the cost. Restart Canopy Brain before using a paid model."
+                    taskView.blocker = .chargesUnclear(canAccept: false)
+                } else if case .spendingLimit = blocker {
+                    statusLine = unreportedReservation
+                        ? "Pip is still counting the last request’s full cost. No spending limit remains."
+                        : "You reached your spending limit."
+                } else if let routeRefusal {
+                    statusLine = routeRefusal
+                } else if error is BrainRouteError {
                     statusLine = "Pip stopped because the connected model didn’t match your choice."
                 } else if blocker == .noWindow {
                     statusLine = "Target changed or unavailable. Focus the intended window and try again."
