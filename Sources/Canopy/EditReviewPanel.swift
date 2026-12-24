@@ -109,10 +109,16 @@ final class EditReviewPanel {
         }
     }
 
-    func presentGoal(_ text: String, mode: BrainExecutionMode, reply: @escaping @MainActor (Bool) -> Void) {
+    static let agentReadNotice = "This agent may have read your screen, so a page could have shaped this request. Pip will ask before typing on web pages or opening links."
+
+    func presentGoal(_ text: String, mode: BrainExecutionMode, agentMayHaveRead: Bool,
+                     reply: @escaping @MainActor (Bool) -> Void) {
         present(title: "Canopy · Paired client request", reply: reply) { finish in
             VStack(alignment: .leading, spacing: 12) {
                 Text("Run this request in \(mode.rawValue) mode?").font(.title3.bold())
+                if agentMayHaveRead {
+                    Text(Self.agentReadNotice).font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
                 ScrollView {
                     Text(verbatim: text).font(.body.monospaced())
                         .frame(maxWidth: .infinity, alignment: .leading)

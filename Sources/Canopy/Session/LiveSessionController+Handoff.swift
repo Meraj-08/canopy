@@ -8,6 +8,12 @@ import Foundation
 import os
 import SwiftUI
 
+extension ClaudeHandoffPackage {
+    var carriesProgress: Bool {
+        !progressSummary.isEmpty || !verifiedActions.isEmpty || !unresolvedActions.isEmpty
+    }
+}
+
 extension LiveSessionController {
     func ensureGoalPort() throws -> LocalGoalPort {
         if let goalPort { return goalPort }
@@ -88,19 +94,22 @@ extension LiveSessionController {
         activeEntryID = nil
         targetBundle = nil
         companion.transition(to: .confirming, text: statusLine)
-        reviewPanel.presentGoal(text, mode: activeMode) { [weak self] approved in
+        reviewPanel.presentGoal(text, mode: activeMode, agentMayHaveRead: agentMayHaveRead(pending.id)) { [weak self] approved in
             guard let self, self.grant == pending else { return }
             self.pendingApproval = nil
             guard approved else { self.declineExternal(); return }
             self.detachSession()
             self.external = true
-            self.readGate.beginTask()
+            self.readGate.beginTask(alreadyRead: self.agentMayHaveRead(pending.id))
             let target = self.foreground()
             self.targetBundle = target?.bundle
             guard self.canStart(self.activeMode, target: target) else { self.declineExternal(); return }
             self.start(text, mode: self.activeMode, target: target, notes: nil)
         }
     }
+
+    /// A page the agent read earlier may have written this request.
+    private func agentMayHaveRead(_ task: UUID) -> Bool { goalPort?.agentMayHaveRead(task) ?? true }
 
     private func declineExternal() {
         pendingApproval = nil

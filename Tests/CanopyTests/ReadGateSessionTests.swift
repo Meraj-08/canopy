@@ -106,6 +106,20 @@ struct ReadGateSessionTests {
                                      "LiveSessionController+ReadGate.swift"])
     }
 
+    /// A paired agent's request asks the port about that agent when the user approves,
+    /// and a handoff that carries progress marks the agent before it is sent.
+    @Test func aPairedRequestDependsOnWhatItsAgentHasSeen() throws {
+        let all = try sources()
+        let handoff = try #require(all.first { $0.name == "LiveSessionController+Handoff.swift" }).text
+        #expect(handoff.contains("readGate.beginTask(alreadyRead: self.agentMayHaveRead(pending.id))"))
+        #expect(handoff.contains("goalPort?.agentMayHaveRead(task) ?? true"))
+        #expect(handoff.contains("presentGoal(text, mode: activeMode, agentMayHaveRead: agentMayHaveRead(pending.id))"))
+        let agent = try #require(all.first { $0.name == "ClaudeExternalAgentController.swift" }).text
+        let parts = agent.components(separatedBy: "session.sendHandoff(")
+        #expect(parts.count == 2 && parts[0].suffix(250).contains("screenTextShown(toToken: activeScopedToken)"))
+        #expect(EditReviewPanel.agentReadNotice.contains("may have read your screen"))
+    }
+
     /// The app sends window pictures from one place, and the mark is the line before it.
     @Test func everyWindowPictureClosesTheGateFirst() throws {
         let all = try sources()
