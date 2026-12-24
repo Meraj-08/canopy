@@ -3,6 +3,12 @@ import Testing
 @testable import Canopy
 
 struct PanelSessionFactsTests {
+    @Test func notesLineNamesTheAppForTheWholeTask() {
+        #expect(PanelNotesLine.sentence(nil) == nil)
+        #expect(PanelNotesLine.sentence("  ") == nil)
+        #expect(PanelNotesLine.sentence("Editor") == "Using your notes for Editor")
+    }
+
     @Test func savedCompaniesComeFromTheSpec() {
         #expect(PanelSessionFacts.place(providerSpec: nil) == .none)
         #expect(PanelSessionFacts.place(providerSpec: "openai:gpt") == .company("OpenAI"))

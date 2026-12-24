@@ -3,6 +3,14 @@ import Foundation
 
 /// Saved companies and the connected model, from preferences and the provider list.
 /// A live connection never fills a saved slot. An empty provider list means direct commands only.
+enum PanelNotesLine {
+    /// Shown for the whole active task, including the running layout.
+    static func sentence(_ appName: String?) -> String? {
+        guard let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        return "Using your notes for \(name)"
+    }
+}
+
 enum PanelSessionFacts {
     static func place(providerSpec: String?) -> SavedPlace {
         guard let spec = providerSpec?.trimmingCharacters(in: .whitespacesAndNewlines), !spec.isEmpty else {

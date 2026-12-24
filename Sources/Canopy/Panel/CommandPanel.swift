@@ -18,12 +18,15 @@ struct CommandPanel<Approval: View>: View {
     @Binding var text: String
     let perform: (PanelAction) -> Void
     let approval: Approval
+    var notesLine: String? = nil
 
-    init(state: PanelState, mode: Binding<PipMode>, text: Binding<String>, perform: @escaping (PanelAction) -> Void,
+    init(state: PanelState, mode: Binding<PipMode>, text: Binding<String>, notesLine: String? = nil,
+         perform: @escaping (PanelAction) -> Void,
          @ViewBuilder approval: () -> Approval) {
         self.state = state
         _mode = mode
         _text = text
+        self.notesLine = notesLine
         self.perform = perform
         self.approval = approval()
     }
@@ -31,7 +34,8 @@ struct CommandPanel<Approval: View>: View {
 
 
     var body: some View {
-        PanelContent(state: state, isCompact: false, mode: $mode, text: $text, perform: perform, approval: approval)
+        PanelContent(state: state, isCompact: false, mode: $mode, text: $text, perform: perform,
+                     approval: approval, notesLine: notesLine)
             .frame(width: state.task.state == .asking ? state.approvalWidth : Theme.Size.panelWidth)
             .canopyPanelSurface(shadow: true)
             .accessibilityElement(children: .contain)
@@ -62,6 +66,7 @@ struct PanelContent<Approval: View>: View {
     @Binding var text: String
     let perform: (PanelAction) -> Void
     let approval: Approval
+    var notesLine: String? = nil
     @KitState private var showsDirectCommands = false
     @KitState private var composerFocusRequest = 0
 
@@ -80,6 +85,14 @@ struct PanelContent<Approval: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let notesLine {
+                Text(notesLine)
+                    .font(.canopyCaption)
+                    .foregroundStyle(.canopyTextSecondary)
+                    .padding(.horizontal, side)
+                    .padding(.top, 12)
+                    .accessibilityLabel(notesLine)
+            }
             if holdsPanel {
                 TaskHeader(task: task, stopPending: state.stopPending, perform: perform)
                     .padding(.horizontal, side).padding(.vertical, 14)

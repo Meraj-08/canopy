@@ -119,7 +119,8 @@ struct ConnectedCommandPanel: View {
 
     var body: some View {
         let link = connection
-        CommandPanel(state: link.state, mode: $mode, text: link.draftText, perform: apply) {
+        CommandPanel(state: link.state, mode: $mode, text: link.draftText,
+                     notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName), perform: apply) {
             ApprovalArea(session: session)
         }
         .onChange(of: session.taskView.state) { _, _ in clearStopIfIdle() }
@@ -153,7 +154,8 @@ struct ConnectedMenuBar: View {
     var body: some View {
         let link = PanelConnection(session: session, stopPending: stopPending, mode: mode, openPip: openPip,
                                    openHistory: openHistory, openSettings: openSettings, hidePip: {}, closePanel: {})
-        MenuBarPanel(state: link.state, mode: $mode, text: link.draftText, perform: { action in
+        MenuBarPanel(state: link.state, mode: $mode, text: link.draftText,
+                     notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName), perform: { action in
             let next = link.perform(action)
             stopPending = next.stopPending
             mode = next.mode
