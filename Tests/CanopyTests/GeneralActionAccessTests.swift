@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 @testable import CanopyBrainClient
 import Testing
@@ -97,9 +98,47 @@ struct GeneralActionAccessTests {
         #expect(card.warnings.contains(ApprovalCard.othersMaySee))
     }
 
+    @Test(arguments: [true, false])
+    func firstMediaControlRetiresOnlyIdleDriveAndKeepsTheSharedWindow(screenFirst: Bool) throws {
+        let domain = "MediaOrder." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.activeMode = .drive
+        let general = DesktopActionExecutor(ownerToken: "fixture")
+        general.generalActions = true
+        session.executor = general
+        let first: GeneralActionAccess.Media = screenFirst ? .screen : .microphone
+        session.isRunning = true
+        session.prepareForTeaching(startingMedia: first)
+        #expect(session.executor === general)
+        session.isRunning = false
+        session.prepareForTeaching(startingMedia: first)
+        #expect(session.executor == nil)
+
+        let limited = DesktopActionExecutor(ownerToken: "fixture")
+        session.executor = limited
+        let generation = session.generation
+        let target = try #require(DesktopTarget(pid: 100_001, bundle: "test.fixture",
+                                               window: AXUIElementCreateApplication(100_001)))
+        let stream = WindowFrameStream(target: target, authorized: { false }, lostConsent: {})
+        func selectScreen() {
+            session.windowStream = stream
+            session.screenCaptureEnabled = true
+        }
+        if screenFirst { selectScreen() } else { session.micEnabled = true }
+        session.prepareForTeaching(startingMedia: screenFirst ? .microphone : .screen)
+        if screenFirst { session.micEnabled = true } else { selectScreen() }
+        #expect(session.executor === limited && session.generation == generation)
+        #expect(session.micEnabled && session.screenCaptureEnabled && session.windowStream === stream)
+        session.setScreenCaptureEnabled(false)
+        #expect(!session.screenCaptureEnabled && session.windowStream == nil && session.micEnabled)
+        session.micEnabled = false
+    }
+
     @Test func listeningAfterGeneralDriveNeedsANewTeachingConnection() {
         func reconnect(_ general: Bool, _ listening: Bool, _ goal: String, idle: Bool = true) -> Bool {
-            GeneralActionAccess.needsTeachingConnection(idle: idle, general: general, listening: listening, goal: goal)
+            GeneralActionAccess.needsTeachingConnection(idle: idle, general: general, startingMedia: listening ? .microphone : nil, goal: goal)
         }
         #expect(!reconnect(true, true, "", idle: false))
         #expect(!reconnect(true, false, "Teach me how to show the sidebar", idle: false))

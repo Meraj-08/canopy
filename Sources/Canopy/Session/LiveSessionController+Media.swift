@@ -20,7 +20,7 @@ extension LiveSessionController {
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
         discardPausedTask()
-        prepareForTeaching(listening: true)
+        prepareForTeaching(startingMedia: .microphone)
         requestedVoice = route
         micEnabled = true
         statusLine = "Confirming local \(route.modelTitle)…"
@@ -98,6 +98,7 @@ extension LiveSessionController {
         }
         revokeVoiceDraftRecovery()
         discardPausedTask()
+        prepareForTeaching(startingMedia: .screen)
         windowStream = WindowFrameStream(target: target, authorized: { [weak self] in
             guard let self, self.screenCaptureEnabled, self.hudVisible != false,
                   self.authority?.isActive == true else { return false }
