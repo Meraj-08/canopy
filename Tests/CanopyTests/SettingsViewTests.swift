@@ -10,7 +10,7 @@ struct SettingsViewTests {
     let key = ModelRow(id: "key", name: "Gemini", company: "Google", state: .keySaved)
 
     private var settings: SettingsContent {
-        var data = SettingsContent(version: "Version 1.0", shortcuts: ["Control–Space", "Control–Option–Space"],
+        var data = SettingsContent(version: "Version 0.1", shortcuts: ["Control–Space", "Control–Option–Space"],
                                    shortcut: "Control–Space", language: .india, whisperSize: "148 MB",
                                    keyCompanies: ["OpenAI", "Anthropic", "Google", "OpenRouter"])
         data.permissions = [.accessibility: .allowed, .screenRecording: .missing]
@@ -39,6 +39,28 @@ struct SettingsViewTests {
         data.creditNotices["plan"] = "This plan could cost extra."
         #expect(data.canChoose(unclear))
         #expect(!data.canChoose(plan))
+    }
+
+    @Test func versionComesFromTheBundle() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".bundle")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let contents = folder.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "0.7"], format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        #expect(SettingsContent.bundleVersion(try #require(Bundle(path: folder.path))) == "Version 0.7")
+    }
+
+    @Test func unverifiedToolsBlockUseAndFallback() {
+        var data = settings
+        data.toolsUnverified = ["plan"]
+        data.creditNotices["plan"] = "This plan could cost extra."
+        data.agreements = ["OpenAI"]
+        data.localOnly = false
+        data.connected = ["plan"]
+        #expect(!data.canChoose(plan))
+        #expect(data.status(plan) == "Canopy can’t yet confirm that ChatGPT plan (Codex)’s own tools are off.")
+        #expect(data.alternatives.isEmpty)
     }
 
     @Test func planApprovalIsCompanySpecific() {
@@ -138,6 +160,14 @@ struct SettingsViewTests {
             data.active = nil
             data.discovery = .results([])
             try render(data, .model, "model-empty", look)
+            var unverified = settings
+            unverified.discovery = .results([local,
+                ModelRow(id: "plan", name: "ChatGPT plan (Codex)", company: "OpenAI", state: .found),
+                ModelRow(id: "grok", name: "Grok plan", company: "xAI", state: .signedOut),
+                ModelRow(id: "gemini", name: "Gemini plan (Antigravity)", company: "Google", state: .signedIn)])
+            unverified.toolsUnverified = ["plan", "grok", "gemini"]
+            try render(unverified, .model, "model-tools-unverified", look)
+            try render(unverified, .safety, "safety-takeover", look)
             data.active = plan
             data.localOnly = false
             try render(data, .privacy, "privacy-online", look)

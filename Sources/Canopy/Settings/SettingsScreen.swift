@@ -11,6 +11,7 @@ struct SettingsContent {
         case india = "English (India)", us = "English (US)", hindi = "Hindi", hinglish = "Hinglish"
     }
 
+    /// Shown as is. The host passes `SettingsContent.bundleVersion()`.
     var version: String
     var shortcuts: [String]
     var shortcut: String?
@@ -49,6 +50,14 @@ struct SettingsContent {
     var localOnly = true
     var shareText: Set<String> = []
     var sharePictures: Set<String> = []
+    /// ModelRow IDs whose company tool Canopy cannot yet confirm has its own tools off.
+    var toolsUnverified: Set<String> = []
+
+    /// The version people see: the app bundle's short version, from the Info.plist.
+    static func bundleVersion(_ bundle: Bundle = .main) -> String {
+        let short = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        return short.flatMap { $0.isEmpty ? nil : "Version \($0)" } ?? "Version unknown"
+    }
 
     var rows: [ModelRow] {
         guard case .results(let rows) = discovery else { return [] }
@@ -59,6 +68,7 @@ struct SettingsContent {
         guard let active else { return [] }
         return rows.filter {
             $0.id != active.id && eligible.contains($0.id) && connected.contains($0.id)
+                && !toolsUnverified.contains($0.id)
                 && ($0.company == nil || (!localOnly && (!plans.contains(active.id) || plans.contains($0.id))))
                 && ($0.state == .working || $0.state == .signedIn || $0.state == .keySaved || $0.state == .found)
         }
@@ -139,7 +149,9 @@ struct SettingsScreen: View {
             .scrollContentBackground(.hidden)
             .background(solid ? Color.canopySurface : Color.canopySidebar)
             .frame(width: Theme.Size.settingsSidebar)
-            Divider()
+            Rectangle().fill(Color.canopyCanvas).frame(width: 1)
+                .overlay(Rectangle().fill(.canopyHairline))
+                .accessibilityHidden(true)
             ScrollViewReader { scroll in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {

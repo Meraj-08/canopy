@@ -102,9 +102,13 @@ extension SettingsScreen {
         let company = row.company ?? row.name
         let plan = content.plans.contains(row.id)
         let recommendation = row.company == "Anthropic" ? nil : row.recommended
+        let unverified = content.toolsUnverified.contains(row.id)
         return SettingRow(row.name, detail: [recommendation.map { "Recommended · \($0)" }, content.status(row)]
             .compactMap { $0 }.joined(separator: "\n")) {
             Group {
+                if unverified {
+                    Tag("Unavailable", tone: .caution)
+                } else {
                 switch row.state {
                 case .checking: BusyRing()
                 case .found where plan: Button("Check sign-in") { send(.check(row)) }
@@ -128,6 +132,7 @@ extension SettingsScreen {
                 case .blocked: Button("Try again") { send(.check(row)) }
                 case .unsupported: EmptyView()
                 }
+                }
             }
         }
         .background(row.id == content.active?.id ? Color.canopyAccentTint : Color.clear)
@@ -137,7 +142,7 @@ extension SettingsScreen {
 
 extension SettingsContent {
     func canChoose(_ row: ModelRow) -> Bool {
-        guard rows.contains(row), eligible.contains(row.id) else { return false }
+        guard rows.contains(row), eligible.contains(row.id), !toolsUnverified.contains(row.id) else { return false }
         switch row.state {
         case .blocked(.chargesUnclear(canAccept: true)):
             return plans.contains(row.id) && creditNotices[row.id]?.isEmpty == false
@@ -151,6 +156,7 @@ extension SettingsContent {
 
     func status(_ row: ModelRow) -> String {
         let company = row.company ?? row.name
+        if toolsUnverified.contains(row.id) { return "Canopy can’t yet confirm that \(row.name)’s own tools are off." }
         switch row.state {
         case .found where plans.contains(row.id):
             return "Found on this Mac. Asks \(company) about your account only. No task or screen content is sent."
