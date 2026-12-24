@@ -225,6 +225,7 @@ class BrainSession:
         self.latest_frame_jpeg: bytes | None = None
         self.mic_authorized: bool = False
         self.screen_authorized: bool = False
+        self.window_shared = False  # For guidance only. Never grants access to an observation.
         # Per-company choices that arrived with the current observation.
         self.sharing = SharingChoices()
         self.capture_generation: int = 0
@@ -356,7 +357,10 @@ class BrainSession:
         return self.allowed_to_receive(vendor)[0] and not self.router.tied_elsewhere(vendor)
 
     def sharing_needed(self, provider: str | None = None) -> str:
-        return text_needed(self._recipient(provider)) if self.shares_window() else SHARING_NEEDED
+        vendor = self._recipient(provider)
+        if self.shares_window() or (self.window_shared and not self.sharing.allows_text(vendor)):
+            return text_needed(vendor)
+        return SHARING_NEEDED
 
     def needs_shared_name(self, goal: str) -> bool:
         if self.shares_control_context() or self.general_act:
@@ -393,6 +397,7 @@ class BrainSession:
             producer.cancel()
         self.mic_authorized = False
         self.screen_authorized = False
+        self.window_shared = False
         self.revoke_capture_scope("session_stopped")
         self.permits.revoke_session(self.session_id)
         if self.review:
@@ -2678,6 +2683,7 @@ class CanopyBrainServer:
                             await stop_hints("microphone_revoked")
                     if "screen_authorized" in env.data:
                         session.screen_authorized = env.data.get("screen_authorized") is True
+                    session.window_shared = env.data.get("window_shared") is True
                     # Each observation carries the choices it was read under. Missing means off.
                     session.sharing = SharingChoices.from_wire(env.data.get("sharing"))
                     bounds_raw = env.data.get("window_bounds")

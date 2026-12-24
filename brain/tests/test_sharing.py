@@ -17,6 +17,7 @@ from canopy_brain.dispatch import DesktopDispatch
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel, make_owner_proof
 from canopy_brain.provider_routes import Capability, ModelOffer
 from canopy_brain.providers import ImageRouteError, ModelRouter, SharingOffError, parse_provider_spec
+from canopy_brain.recovery import SHARING_NEEDED
 from canopy_brain.safety import SafetyDecision
 from canopy_brain.server import BrainSession, CanopyBrainServer
 from canopy_brain.sharing import COMPANIES, COMPANY_NAMES, ScreenPrompt, SharingChoices
@@ -470,6 +471,24 @@ class AppNotes(SharingFixture):
 class VoiceTextConfirmation(VoiceSessionFixture):
     options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started", "voice.observe"]}
 
+    async def test_voice_window_on_with_default_choices_names_company_without_sending(self):
+        self.stt.canned_text = "Canopy click Holiday plan.txt"
+        self.session.router.select_subscription([parse_provider_spec("codex-acp:model")])
+        plan = adapter("codex-acp")
+        self.enterContext(patch("canopy_brain.subscription.make_adapter", return_value=plan))
+        await self.listen()
+        self.feed(1)
+        key = (await self.read("ax.query")).data["request_id"]
+        self.submit("ax.result", request_id=key, active_app="com.apple.Notes", screen_authorized=False,
+                    window_shared=True, sharing={}, media_requirement="ax_sufficient",
+                    elements=[{"ref": 42, "label": "Holiday plan.txt", "role": "AXLink"}])
+        await self.read("task.started")
+        task = (await self.read("task.updated")).data["task"]
+        self.assertEqual(task["status"], "blocked")
+        self.assertIn("OpenAI", task["summary"])
+        self.assertIn("Settings, under Privacy", task["summary"])
+        plan.complete.assert_not_awaited()
+
     async def stage(self):
         self.stt.canned_text = "Canopy find the weather widget"
         self.session.router.select_subscription([parse_provider_spec("codex-acp:model")])
@@ -646,13 +665,25 @@ class SavedChoices(unittest.TestCase):
 class ObservationChoices(ReviewFixture):
     options = dict(mode="drive", drive_consent=True, capabilities=["task.started"])
 
-    async def observe(self, **data):
-        self.post("ax.elements", active_app="com.apple.TextEdit", elements=[self.field], screen_authorized=True, **data)
+    async def observe(self, screen_authorized=True, **data):
+        self.post("ax.elements", active_app="com.apple.TextEdit", elements=[self.field], screen_authorized=screen_authorized, **data)
         before = self.session.observation_id
         async with asyncio.timeout(1):
             while self.session.observation_id == before:
                 await asyncio.sleep(0)
         return self.session.sharing
+
+    async def test_window_switch_only_changes_guidance(self):
+        await self.observe(screen_authorized=False, window_shared=True)
+        self.assertIn("OpenAI", self.session.sharing_needed("openai:test"))
+        self.assertIn("Settings, under Privacy", self.session.sharing_needed("openai:test"))
+        self.assertFalse(self.session.shares_window())
+        await self.observe(screen_authorized=False, window_shared=True,
+                           sharing={"openai": {"text": True, "pictures": True}})
+        self.assertEqual(self.session.allowed_to_receive("openai"), (False, False))
+        for data in ({}, {"window_shared": False}, {"window_shared": "true"}):
+            await self.observe(screen_authorized=False, **data)
+            self.assertEqual(self.session.sharing_needed("openai:test"), SHARING_NEEDED)
 
     async def test_choices_last_for_one_observation(self):
         on = {"openai": {"text": True, "pictures": True}}
