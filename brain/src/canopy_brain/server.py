@@ -34,7 +34,7 @@ from .instant import direct_request, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import is_urgent_stop
 from .live import LiveConfig, LiveSession, LiveState
-from .realtime.hints import WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
+from .realtime.hints import DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
     HINTS_CAPABILITY,
     HintsConsentError,
@@ -57,6 +57,7 @@ from .protocol import (
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary
+from .sharing import BASIC_ROLES, SharingChoices, is_local, text_needed, vendor_of
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
@@ -222,6 +223,8 @@ class BrainSession:
         self.latest_frame_jpeg: bytes | None = None
         self.mic_authorized: bool = False
         self.screen_authorized: bool = False
+        # Per-company choices that arrived with the current observation.
+        self.sharing = SharingChoices()
         self.capture_generation: int = 0
         self.capture_held: bool = False
         self.capture_hold_reason: str | None = None
@@ -258,6 +261,7 @@ class BrainSession:
             subscription_provider_billing=subscription_provider_billing,
             subscription_snapshot=self._subscription_snapshot,
             subscription_audit=self._subscription_audit,
+            sharing=self.allowed_to_receive,
         )
         self.privacy = PrivacyShield()
         self.decider = DecisionEngine(backend=decider_backend, budget=self.budget, egress=self.egress,
@@ -308,14 +312,38 @@ class BrainSession:
             return ""
         return repr((self.active_app, self.target_app, self.bound_window_id, self.bound_display_id))
 
-    def shares_control_context(self) -> bool:
+    def shares_window(self) -> bool:
+        """The window-sharing switch for this session. Every company choice also needs it."""
         return self.local_only or (self.screen_authorized and not self.capture_held
                                    and not self.scope_revoked and not self.observation_invalidated.is_set())
 
-    def hides_control_name(self, ref: int | None) -> bool:
+    def allowed_to_receive(self, vendor: str) -> tuple[bool, bool]:
+        """Whether this recipient may get names and text on screen, and pictures, right now."""
+        text = self.local_only or (self.shares_window() and self.sharing.allows_text(vendor))
+        pictures = self.local_only or is_local(vendor) or (
+            self.shares_window() and self.sharing.allows_pictures(vendor))
+        return text, pictures
+
+    def _recipient(self, provider: str | None) -> str:
+        if provider is None:
+            provider = self.router.specs[0].full_name if self.router.specs else ""
+        return vendor_of(provider)
+
+    def shares_control_context(self, provider: str | None = None) -> bool:
+        return self.allowed_to_receive(self._recipient(provider))[0]
+
+    def hides_control_name(self, ref: int | None, provider: str | None = None) -> bool:
         element = self.elements.get(ref)
-        return bool(element and element.label and not element.secure and not self.shares_control_context()
-                    and element.role not in {"AXButton", "AXTextField", "AXTextArea", "AXSearchField"})
+        return bool(element and element.label and not element.secure and element.role not in BASIC_ROLES
+                    and not self.shares_control_context(provider))
+
+    def hides_from_decider(self, ref: int | None) -> bool:
+        backend = getattr(self.decider, "backend", "unknown")
+        local = backend == "local" or backend.startswith("structured:")
+        return self.hides_control_name(ref, "vllm:" if local else backend)
+
+    def sharing_needed(self, provider: str | None = None) -> str:
+        return text_needed(self._recipient(provider)) if self.shares_window() else SHARING_NEEDED
 
     def needs_shared_name(self, goal: str) -> bool:
         if self.shares_control_context() or self.general_act:
@@ -827,7 +855,7 @@ class BrainSession:
         # Tier-2 fast decision check for mutating actions
         if live_turn is None and not cmd.is_read_only and assessment.decision == SafetyDecision.ALLOW:
             el_label = self.elements[cmd.element_ref].label if cmd.element_ref in self.elements else ""
-            token = direct_only.set(direct_only.get() or private_window(self) or self.hides_control_name(cmd.element_ref))
+            token = direct_only.set(direct_only.get() or private_window(self) or self.hides_from_decider(cmd.element_ref))
             try:
                 tier2 = await self.decider.decide(
                     DecisionKind.IS_RISKY, {"line": cmd.raw, "element_label": el_label})
@@ -1348,7 +1376,7 @@ class BrainSession:
             task.status, task.summary = "blocked", PRIVATE_WINDOW
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         if self.needs_shared_name(scrubbed_text):
-            task.status, task.summary = "blocked", SHARING_NEEDED
+            task.status, task.summary = "blocked", self.sharing_needed()
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
         snapshot_ready_ns = now_monotonic_ns()
@@ -1416,7 +1444,7 @@ class BrainSession:
         if provider_used.partition(":")[0] not in SUBSCRIPTION_ROUTES:
             self.privacy.record_egress(
                 provider=provider_used, redactions=redactions, frame_included=frame is not None,
-                target_app=self.target_app, char_count=len(full_prompt),
+                target_app=self.target_app, char_count=len(self.router.outbound_prompt(provider_used, full_prompt)),
             )
 
         plan_ctx = {
@@ -1454,8 +1482,8 @@ class BrainSession:
             )
             results = []
         else:
-            if any(self.hides_control_name(cmd.element_ref) for cmd in commands):
-                task.status, task.summary = "blocked", SHARING_NEEDED
+            if any(self.hides_control_name(cmd.element_ref, provider_used) for cmd in commands):
+                task.status, task.summary = "blocked", self.sharing_needed(provider_used)
                 results = []
             else:
                 results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
@@ -1804,6 +1832,10 @@ class CanopyBrainServer:
                 or screen_binding != (session.active_app, session.scope_id, session.observed_window_id, session.bound_display_id)
             ):
                 await emit_hints_error("capture_blocked", "A current complete window observation is required.")
+                return
+            if data.get("allow_screen_frames") is True and not session.allowed_to_receive(
+                    vendor_of(str(data.get("provider") or DEFAULT_HINTS_PROVIDER)))[1]:
+                await emit_hints_error("capture_blocked", "Pictures of the window are not shared with this company.")
                 return
             if challenge_visible(session.elements) or session.has_secure_control():
                 await emit_hints_error("capture_blocked", "Cannot start realtime hints during secure input or challenge.")
@@ -2299,6 +2331,7 @@ class CanopyBrainServer:
                         elif frame.kind == MediaKind.SCREEN_FRAME and accept_screen:
                             ingested = session.ingest_binary_frame(message, expected_generation=accept_screen_gen)
                             if (hints and hints.config.allow_screen_frames and session.screen_authorized
+                                    and session.allowed_to_receive(vendor_of(hints.config.provider))[1]
                                     and ingested.get("kind") == "screen_frame"):
                                 try:
                                     hints.push_frame(
@@ -2562,6 +2595,8 @@ class CanopyBrainServer:
                             await stop_hints("microphone_revoked")
                     if "screen_authorized" in env.data:
                         session.screen_authorized = env.data.get("screen_authorized") is True
+                    # Each observation carries the choices it was read under. Missing means off.
+                    session.sharing = SharingChoices.from_wire(env.data.get("sharing"))
                     bounds_raw = env.data.get("window_bounds")
                     bounds_tuple = (
                         tuple(float(v) for v in bounds_raw)
@@ -2614,7 +2649,9 @@ class CanopyBrainServer:
                     if hints is not None:
                         if held_flag or revoked_flag or session.has_secure_control() or challenge_visible(session.elements):
                             await stop_hints("capture_blocked")
-                        elif ((hints.config.allow_screen_frames and screen_binding is None)
+                        elif ((hints.config.allow_screen_frames and (
+                                screen_binding is None
+                                or not session.allowed_to_receive(vendor_of(hints.config.provider))[1]))
                               or not hints.on_scope_change(observed, session.scope_id, win_id, disp_id)):
                             await stop_hints("scope_invalidated")
                     if speech:

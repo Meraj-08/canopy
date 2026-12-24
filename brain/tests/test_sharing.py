@@ -1,0 +1,309 @@
+"""What each company receives, checked on recorded requests. No live provider is contacted."""
+
+import asyncio
+import base64
+import itertools
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from canopy_brain.decider import DecisionConfig
+from canopy_brain.dispatch import DesktopDispatch
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel
+from canopy_brain.providers import ModelRouter, SharingOffError, parse_provider_spec
+from canopy_brain.server import BrainSession
+from canopy_brain.sharing import COMPANIES, COMPANY_NAMES, ScreenPrompt, SharingChoices
+from canopy_brain.subscription import SUBSCRIPTION_ROUTES
+
+if __package__:
+    from .test_edit_review import ReviewFixture
+    from .test_provider_streaming import Body, delta
+    from .test_subscription_runtime import adapter
+else:
+    from test_edit_review import ReviewFixture
+    from test_provider_streaming import Body, delta
+    from test_subscription_runtime import adapter
+
+JPEG = b"\xff\xd8\xff\xe0 recorded window picture"
+PICTURE = base64.b64encode(JPEG)
+PRIVATE = (b"Holiday plan.txt", b"Row about Alex")
+HOSTS = {"openai": "api.openai.com", "anthropic": "api.anthropic.com",
+         "gemini": "generativelanguage.googleapis.com", "openrouter": "openrouter.ai", "ollama": "127.0.0.1"}
+STOP = {"openai": b"data: [DONE]\n\n", "openrouter": b"data: [DONE]\n\n", "ollama": b"data: [DONE]\n\n",
+        "anthropic": b'data: {"type":"message_stop"}\n\n',
+        "gemini": b'data: {"candidates":[{"finishReason":"STOP","content":{"parts":[]}}]}\n\n'}
+
+
+def choices(**companies):
+    """choices(openai="text pictures") turns on both for OpenAI only."""
+    return SharingChoices.from_wire({c: {kind: True for kind in kinds.split()} for c, kinds in companies.items()})
+
+
+class SharingFixture(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {
+            "ANTHROPIC_API_KEY": "fixture", "GEMINI_API_KEY": "fixture", "OPENAI_API_KEY": "fixture",
+        }, clear=True))
+        self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {
+            vendor + ":test": (2.5, 10) for vendor in HOSTS}))
+        self.requests, self.failing = [], set()
+        self.answer = 'answer "ok"\n'
+        self.on_request = lambda: None
+
+    def handle(self, request):
+        vendor = next(v for v, host in HOSTS.items() if host == request.url.host)
+        self.requests.append((vendor, request.content))
+        self.on_request()
+        if vendor in self.failing:
+            return httpx.Response(503)
+        return httpx.Response(200, stream=Body(delta(self.answer, vendor), STOP[vendor]))
+
+    def session(self, *vendors, window=True, sharing=SharingChoices(), picture=False, **options):
+        s = BrainSession(providers=[parse_provider_spec(v + ":test") for v in vendors], **options)
+        for a in s.router.adapters:
+            a.transport = httpx.MockTransport(self.handle)
+        s.active_app = "com.apple.finder"
+        s.screen_authorized, s.sharing = window, sharing
+        s.update_elements([
+            AXElement(1, "AXButton", "KeepName", (1, 2, 3, 4), same_label=SameLabel(1, 2, "Row about Alex", True)),
+            AXElement(2, "AXCell", "Holiday plan.txt", (1, 2, 3, 4)),
+        ])
+        if picture:
+            s.latest_frame_jpeg, s.latest_frame_seq, s.frame_observation = JPEG, 1, s.observation_id
+        return s
+
+    def assert_received(self, index, vendor, *, text, picture=False):
+        name, body = self.requests[index]
+        self.assertEqual(name, vendor)
+        self.assertIn(b"KeepName", body)
+        for private in PRIVATE:
+            self.assertEqual(private in body, text, (vendor, private))
+        self.assertEqual(PICTURE in body, picture, vendor)
+
+
+class RecordedRequests(SharingFixture):
+    async def test_every_combination(self):
+        for vendor, window, text, pictures, picture in itertools.product(
+                ("openai", "anthropic", "gemini", "openrouter"), *[(False, True)] * 4):
+            with self.subTest(vendor=vendor, window=window, text=text, pictures=pictures, picture=picture):
+                self.requests.clear()
+                kinds = " ".join(k for k, on in (("text", text), ("pictures", pictures)) if on)
+                s = self.session(vendor, window=window, picture=picture, sharing=choices(**{COMPANIES[vendor]: kinds}))
+                result = await s.run_task("Describe this layout")
+                if picture and not (window and pictures):
+                    self.assertEqual(self.requests, [])
+                    self.assertEqual(result["task"]["status"], "blocked")
+                    self.assertIn("not shared", result["task"]["summary"])
+                    self.assertEqual(s.privacy.audit_log(), [])
+                else:
+                    self.assertEqual(len(self.requests), 1)
+                    self.assert_received(0, vendor, text=window and text, picture=picture)
+                    [entry] = s.privacy.audit_log()
+                    self.assertEqual(entry["frame_included"], picture)
+
+    async def test_choice_never_moves_to_a_backup(self):
+        self.failing = {"openai", "anthropic"}
+        for sharing, first, second in (
+            (choices(openai="text"), True, False), (choices(google="text"), False, True),
+            (choices(anthropic="text pictures"), False, False), (choices(openai="text", google="text"), True, True),
+        ):
+            self.requests.clear()
+            s = self.session("openai", "gemini", sharing=sharing)
+            await s.run_task("Describe this layout")
+            self.assertEqual(len(self.requests), 2)
+            self.assert_received(0, "openai", text=first)
+            self.assert_received(1, "gemini", text=second)
+
+    async def test_backup_never_receives_the_picture(self):
+        self.failing = {"openai"}
+        s = self.session("openai", "gemini", picture=True,
+                         sharing=choices(openai="text pictures", google="text pictures"))
+        await s.run_task("Describe this layout")
+        self.assertEqual([v for v, _ in self.requests], ["openai"])
+
+    async def test_backup_cannot_act_on_a_name_it_did_not_get(self):
+        self.failing, self.answer = {"openai"}, "click #2\n"
+        s = self.session("openai", "gemini", sharing=choices(openai="text"))
+        task = (await s.run_task("Describe this layout"))["task"]
+        self.assertEqual(task["status"], "blocked")
+        self.assertIn("Google", task["summary"])
+        self.failing.clear()
+        s = self.session("openai", "gemini", sharing=choices(openai="text"))
+        self.assertNotEqual((await s.run_task("Describe this layout"))["task"]["status"], "blocked")
+
+    async def test_named_control_asks_for_the_right_permission(self):
+        s = self.session("openai", window=False, sharing=choices(openai="text"))
+        self.assertIn("window sharing", (await s.run_task("click Holiday plan.txt"))["task"]["summary"])
+        s = self.session("openai")
+        self.assertIn("OpenAI", (await s.run_task("click Holiday plan.txt"))["task"]["summary"])
+        self.assertEqual(self.requests, [])
+
+    async def test_models_on_this_mac_ignore_company_choices(self):
+        for options in ({"local_only": True, "window": False}, {"window": True}):
+            self.requests.clear()
+            await self.session("ollama", picture=True, **options).run_task("Describe this layout")
+            self.assert_received(0, "ollama", text=True, picture=True)
+        # Without local-only mode, the window switch is still needed, as before.
+        self.requests.clear()
+        await self.session("ollama", window=False).run_task("Describe this layout")
+        self.assert_received(0, "ollama", text=False)
+
+    async def test_turned_off_between_attempts_and_before_sending(self):
+        # After the first company fails, the second must see the new choice.
+        self.failing = {"openai"}
+        s = self.session("openai", "gemini", sharing=choices(openai="text", google="text"))
+        self.on_request = lambda: setattr(s, "sharing", SharingChoices())
+        await s.run_task("Describe this layout")
+        self.assert_received(0, "openai", text=True)
+        self.assert_received(1, "gemini", text=False)
+
+        # Turned off after the version was chosen, before any bytes left.
+        for picture in (False, True):
+            self.requests.clear()
+            self.failing.clear()
+            self.on_request = lambda: None
+            s = self.session("openai", picture=picture, sharing=choices(openai="text pictures"))
+            build = s.router.adapters[0]._request
+
+            def turn_off(*args):
+                s.sharing = SharingChoices()
+                return build(*args)
+
+            s.router.adapters[0]._request = turn_off
+            task = (await s.run_task("Describe this layout"))["task"]
+            self.assertEqual(task["status"], "blocked")
+            self.assertEqual(self.requests, [])
+
+    async def test_every_live_step_uses_the_current_choice(self):
+        s = self.session("openai", mode=ExecutionMode.DRIVE, drive_consent=True, sharing=choices(openai="text"))
+        self.answer = "ax_press #1\n"
+
+        async def native(raw):
+            event = Envelope.from_json(raw)
+            s.sharing = SharingChoices()  # The observation after this step carries the new choice.
+            s.update_elements(list(s.elements.values()))
+            s.desktop.receive(Envelope("action.result", dict(
+                cmd_id=event.data["cmd_id"], ok=True, verified=False, evidence="Pressed the control once.",
+                dispatch_certainty="dispatched", change_observed=True), session=s.session_id))
+
+        s.desktop = DesktopDispatch(s.session_id, native, 5)
+        s.enable_general_act()
+        task = (await s.run_task("Go forward two pages"))["task"]
+        self.assertGreater(len(self.requests), 1, task["summary"])
+        self.assert_received(0, "openai", text=True)
+        for i in range(1, len(self.requests)):
+            self.assert_received(i, "openai", text=False)
+
+    async def test_completion_review_follows_the_picture_choice(self):
+        s = self.session("openai", sharing=choices(openai="text"))
+        with self.assertRaises(SharingOffError):
+            await s.router.stream_plan(prompt="{}", frame_jpeg=JPEG, role="verification")
+        self.assertEqual(self.requests, [])
+
+    async def test_optional_online_checker_gets_no_hidden_name(self):
+        cloud = DecisionConfig("openai:gpt-6-luna", allow_text=True, allow_paid=True)
+        for sharing, hidden in ((SharingChoices(), True), (choices(anthropic="text"), True),
+                                (choices(openai="text"), False)):
+            s = self.session("anthropic", sharing=sharing, decider_backend=cloud)
+            self.assertEqual(s.hides_from_decider(2), hidden)
+            self.assertFalse(s.hides_from_decider(1))
+
+
+class SubscriptionRequests(SharingFixture):
+    def plan(self, *routes, **options):
+        s = self.session(sharing=options.pop("sharing"), subscription_allow_cloud=True,
+                         subscription_allow_fallback=True)
+        s.router.select_subscription([parse_provider_spec(r + ":model") for r in routes])
+        return s
+
+    def sent(self, mock):
+        return [private.decode() in mock.complete.await_args.kwargs["user"] for private in PRIVATE]
+
+    async def test_backup_plan_and_same_company(self):
+        for sharing, expected in ((choices(openai="text"), False), (choices(google="text"), True)):
+            first, second = adapter("codex-acp", quota_available=False), adapter("antigravity-acp")
+            s = self.plan("codex-acp", "antigravity-acp", sharing=sharing)
+            with patch("canopy_brain.subscription.make_adapter",
+                       side_effect={"codex-acp": first, "antigravity-acp": second}.__getitem__):
+                await s.run_task("Describe this layout")
+            first.complete.assert_not_awaited()
+            self.assertEqual(self.sent(second), [expected] * 2)
+
+    async def test_turned_off_while_the_plan_is_being_checked(self):
+        mock = adapter("codex-acp")
+        s = self.plan("codex-acp", sharing=choices(openai="text"))
+        evidence = mock.discover.return_value
+
+        async def discover():
+            s.sharing = SharingChoices()
+            return evidence
+
+        mock.discover.side_effect = discover
+        with patch("canopy_brain.subscription.make_adapter", return_value=mock):
+            task = (await s.run_task("Describe this layout"))["task"]
+        self.assertEqual(task["status"], "blocked")
+        mock.complete.assert_not_awaited()
+
+    async def test_model_switch_does_not_carry_the_choice(self):
+        old, new = adapter("codex-acp"), adapter("antigravity-acp")
+        s = self.plan("codex-acp", sharing=choices(openai="text"))
+
+        async def switch():
+            s.router.select_subscription([parse_provider_spec("antigravity-acp:model")])
+
+        s.router.before_planner_turn = switch
+        with patch("canopy_brain.subscription.make_adapter",
+                   side_effect={"codex-acp": old, "antigravity-acp": new}.__getitem__):
+            await s.run_task("Describe this layout")
+        old.complete.assert_not_awaited()
+        self.assertEqual(self.sent(new), [False, False])
+
+
+class SavedChoices(unittest.TestCase):
+    def test_missing_damaged_or_older_values_are_off(self):
+        for raw in (None, True, "openai", ["openai"], {}, {"openai": True}, {"openai": ["text"]}, {"openai": None},
+                    {"openai": {"text": 1, "pictures": "true"}}, {"OpenAI": {"text": True}},
+                    {"unknown": {"text": True}}, {"openai:gpt": {"text": True}}, {1: {"text": True}}):
+            with self.subTest(raw=raw):
+                self.assertEqual(SharingChoices.from_wire(raw), SharingChoices())
+        one = SharingChoices.from_wire({"openai": {"text": True, "pictures": "yes"}, "google": 3})
+        self.assertEqual(one, choices(openai="text"))
+
+    def test_unknown_companies_are_off_and_every_plan_has_one(self):
+        everything = SharingChoices(frozenset(COMPANY_NAMES), frozenset(COMPANY_NAMES))
+        for vendor in ("", "deepseek", "custom", "fake"):
+            self.assertFalse(everything.allows_text(vendor) or everything.allows_pictures(vendor))
+        self.assertLessEqual(SUBSCRIPTION_ROUTES, set(COMPANIES))
+        self.assertEqual(set(COMPANIES.values()), set(COMPANY_NAMES))
+
+    def test_code_unaware_of_sharing_can_only_send_the_smaller_prompt(self):
+        prompt = ScreenPrompt("basic", "basic and private")
+        self.assertEqual(prompt, "basic")
+        self.assertEqual(json.dumps(prompt), '"basic"')
+        self.assertEqual(ModelRouter([]).outbound_prompt("openai:test", prompt), "basic")
+
+
+class ObservationChoices(ReviewFixture):
+    options = dict(mode="drive", drive_consent=True, capabilities=["task.started"])
+
+    async def observe(self, **data):
+        self.post("ax.elements", active_app="com.apple.TextEdit", elements=[self.field], screen_authorized=True, **data)
+        before = self.session.observation_id
+        async with asyncio.timeout(1):
+            while self.session.observation_id == before:
+                await asyncio.sleep(0)
+        return self.session.sharing
+
+    async def test_choices_last_for_one_observation(self):
+        on = {"openai": {"text": True, "pictures": True}}
+        self.assertEqual(self.session.sharing, SharingChoices())  # A restarted session starts off.
+        self.assertEqual(await self.observe(sharing=on), choices(openai="text pictures"))
+        self.assertEqual(await self.observe(sharing={"openai": {"text": True}}), choices(openai="text"))
+        self.assertEqual(await self.observe(), SharingChoices())  # An older app sends nothing.
+
+
+if __name__ == "__main__":
+    unittest.main()

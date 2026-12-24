@@ -27,6 +27,7 @@ from .egress.catalog import DECISIONS_RATE, MODEL_CATALOG, UNAVAILABLE
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 from .provider_routes import Billing, Capability, RouteRequest, select_route
 from . import subscription
+from .sharing import ScreenPrompt, pictures_needed, prompt_for, vendor_of
 
 
 @dataclass(slots=True, frozen=True)
@@ -136,6 +137,13 @@ class ImageRouteError(EgressViolation):
 
     def __init__(self) -> None:
         super().__init__("Select an available image-capable planner and share the window again.")
+
+
+class SharingOffError(ImageRouteError):
+    """The user has not allowed this company to receive what the request contains."""
+
+    def __init__(self, message: str) -> None:
+        EgressViolation.__init__(self, message)
 
 
 class UnexpectedToolCallError(PermissionError):
@@ -989,8 +997,11 @@ class ModelRouter:
         subscription_provider_billing: str | None = None,
         subscription_snapshot: Callable[[], object] | None = None,
         subscription_audit: Callable[[str, str, bool], None] | None = None,
+        sharing: Callable[[str], tuple[bool, bool]] | None = None,
     ) -> None:
         self.specs = specs
+        # Returns (names and text, pictures) for a vendor. A session always sets it.
+        self.sharing = sharing
         self.has_subscription = validate_subscription_chain(specs)
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
@@ -1060,6 +1071,15 @@ class ModelRouter:
         url = adapter.endpoint_url()
         if url:
             self.egress.validate_url(url, vendor=vendor)
+
+    def outbound_prompt(self, provider: str, prompt: str) -> str:
+        """The exact version of this prompt that this recipient may get now."""
+        return prompt_for(prompt, self.sharing is not None and self.sharing(vendor_of(provider))[0])
+
+    def _outbound(self, vendor: str, prompt: str, frame_jpeg: bytes | None) -> str:
+        if frame_jpeg and self.sharing is not None and not self.sharing(vendor)[1]:
+            raise SharingOffError(pictures_needed(vendor))
+        return self.outbound_prompt(vendor, prompt)
 
     async def stream_plan(
         self,
@@ -1142,7 +1162,8 @@ class ModelRouter:
         image_allowance = 256 if frame_jpeg else 0
         # Use a conservative text allowance for admission. Provider framing
         # and image tokenization can still vary.
-        input_allowance = max(1, len(prompt.encode("utf-8")) + len(system.encode("utf-8"))) + image_allowance
+        longest = prompt.shared or prompt if isinstance(prompt, ScreenPrompt) else prompt
+        input_allowance = max(1, len(longest.encode("utf-8")) + len(system.encode("utf-8"))) + image_allowance
 
         start = self._task_route.get() or 0
         end = len(adapters)
@@ -1183,6 +1204,9 @@ class ModelRouter:
             if isinstance(adapter, SubscriptionPlannerAdapter) and not self.subscription_allow_cloud:
                 raise EgressViolation("Explicit provider cloud consent is required for subscription inference.")
 
+            # Each recipient gets only what the user allowed for that company.
+            text = self._outbound(adapter.spec.vendor, prompt, frame_jpeg)
+
             # 2. Reserve upper-bound spend before any bytes leave.
             res = self.budget.reserve(
                 adapter.spec.vendor,
@@ -1217,10 +1241,13 @@ class ModelRouter:
                 self._validate_adapter(adapter)
                 if self.subscription_snapshot and self.subscription_snapshot() != snapshot:
                     raise EgressViolation("The authorized observation changed during provider discovery.")
+                # Last check before any bytes leave. The choice may have changed since.
+                if self._outbound(adapter.spec.vendor, prompt, frame_jpeg) != text:
+                    raise SharingOffError("Sharing changed before Pip sent this step. Nothing was sent.")
                 if not is_subscription and adapter.spec.vendor not in LOCAL_VENDORS:
                     self.budget.check_api_price()
                 if is_subscription and self.subscription_audit:
-                    self.subscription_audit(name, prompt, frame_jpeg is not None)
+                    self.subscription_audit(name, text, frame_jpeg is not None)
                 if not is_subscription and on_submit is not None:
                     try:
                         on_submit(name)
@@ -1259,7 +1286,7 @@ class ModelRouter:
                 if is_subscription:
                     async with asyncio.timeout_at(deadline):
                         output = await adapter.plan(
-                            prompt=prompt, system=system, frame=frame_jpeg,
+                            prompt=text, system=system, frame=frame_jpeg,
                             before_prompt=before_prompt, allow_cloud=self.subscription_allow_cloud,
                             managed_billing=managed_billing,
                         )
@@ -1272,12 +1299,12 @@ class ModelRouter:
                     source = _batch_lines(lines)
                 elif is_sse:
                     source = adapter.stream_lines(
-                        prompt=prompt, system=system, frame_jpeg=frame_jpeg,
+                        prompt=text, system=system, frame_jpeg=frame_jpeg,
                         before_send=before_prompt, on_fragment=fragment, on_usage=record_usage,
                     )
                 else:
                     before_prompt()
-                    source = adapter.stream_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg)
+                    source = adapter.stream_lines(prompt=text, system=system, frame_jpeg=frame_jpeg)
 
                 async with aclosing(source):
                     while True:
