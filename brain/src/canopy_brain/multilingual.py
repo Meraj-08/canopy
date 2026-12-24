@@ -11,10 +11,11 @@ DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 
 HINGLISH_MARKERS = frozenset(
     {
-        "kholo", "khol", "band", "karo", "kar", "ruko", "rok", "dikhao", "dikha",
+        "kholo", "khol", "band", "karo", "kar", "ruko", "roko", "rok", "dikhao", "dikha",
         "batao", "bata", "likho", "likh", "jao", "pichla", "wapas", "mera", "meri",
         "isme", "pe", "mein", "aur", "se", "ko", "nahi", "nahin", "haan", "theek",
-        "abhi", "mat", "kal", "neeche", "upar", "kijiye", "sambhal",
+        "abhi", "mat", "kal", "neeche", "upar", "kijiye", "sambhal", "sambhalta",
+        "sambhalti", "chhod", "chhodo", "bas", "sunna", "rukiye", "hun",
     }
 )
 
@@ -40,14 +41,22 @@ class MultilingualIntent:
 _WAKE_PREFIX = re.compile(
     r"^(?:(?:hey|ok|okay|हे|अरे)\s+)?(?:canopy|कैनोपी|कैनेपी)(?:[,.:!?।\s]+|$)", re.I,
 )
+# Hindi Stop wordings marked for native speaker review:
+# - सुनना बंद करो / सुनना बंद कर दो (stop listening)
+# - छोड़ दो / बस करो / रुकिए (leave it / stop now / please wait)
+# - मैं संभालता हूँ / मैं संभालता हूं / मैं संभालती हूँ / मैं संभाल लूंगा (I'll take over)
 _URGENT_STOP = re.compile(
-    r"(?:(?:please|कृपया)[ ,]+)?"
-    r"(?:stop(?: listening| recording| the (?:current )?task)?|"
+    r"(?:(?:please|कृपया|no|nahi|nahin|नहीं)[ ,]+)?"
+    r"(?:stop(?: listening| recording| the (?:current )?task)?|stop stop|"
     r"cancel(?: (?:it|that|recording|the (?:current )?task))?|"
     r"abort|halt|take ?over|(?:i'll|i will|let me) take over|"
     r"(?P<final_only>stop voice capture|(?:i'll|i will|let me) take it from here)|"
-    r"ruko|ruk jao|rok do|band karo|cancel karo|main sambhal lunga|main sambhal lungi|"
-    r"रोको|रुको|रुक जाओ|रोक दो|बंद करो|रद्द करो|मैं संभाल लूँगा|मैं संभाल लूँगी)"
+    r"ruko|ruko ruko|roko|ruk jao|rok do|rukiye|band karo|band kar do|cancel karo|"
+    r"chhod do|chhodo|bas karo|sunna band karo|sunna band kar do|"
+    r"main sambhal lunga|main sambhal lungi|main sambhalta hoon|main sambhalta hun|main sambhalti hoon|"
+    r"रोको|रुको|रुको रुको|रुक जाओ|रोक दो|रुकिए|बंद करो|बंद कर दो|रद्द करो|"
+    r"छोड़ दो|बस करो|सुनना बंद करो|सुनना बंद कर दो|"
+    r"मैं संभाल लूँगा|मैं संभाल लूंगा|मैं संभाल लूँगी|मैं संभालता हूँ|मैं संभालता हूं|मैं संभालती हूँ)"
     r"(?:[ ,]+(?:now|please|अभी|abhi))?",
     re.I,
 )
@@ -58,11 +67,32 @@ def split_wake_prefix(text: str) -> tuple[str, bool]:
     return command, bool(count)
 
 
+_BOUNDED_COMMAND_SUFFIX = re.compile(
+    r"^(?:(?:open|launch|start)\s+(?P<en>[A-Za-z0-9\u0900-\u097F.-]+(?:\s+[A-Za-z0-9\u0900-\u097F.-]+)?)"
+    r"|(?P<hi>[A-Za-z0-9\u0900-\u097F.-]+(?:\s+[A-Za-z0-9\u0900-\u097F.-]+)?)\s+(?:kholo|khol do|chalu karo|खोलो))$",
+    re.I,
+)
+_SUFFIX_NON_APP_WORDS = frozenset({"and", "or", "then", "is", "are", "was", "were", "the", "aur", "phir", "ya", "और", "या", "फिर"})
+
+
+def _is_explicit_command_suffix(tail: str) -> bool:
+    cleaned = " ".join(tail.strip().split()).rstrip(" .,!?:।")
+    match = _BOUNDED_COMMAND_SUFFIX.fullmatch(cleaned)
+    if not match:
+        return False
+    target = (match.group("en") or match.group("hi") or "").casefold()
+    return not (set(target.split()) & _SUFFIX_NON_APP_WORDS)
+
+
 def is_urgent_stop(text: str, *, is_final: bool = True) -> bool:
     """Match a standalone interrupt. Longer conversational aliases require a final."""
-    command, _ = split_wake_prefix(text)
+    command, addressed = split_wake_prefix(text)
     cleaned = " ".join(command.replace("’", "'").split()).rstrip(" .,!?:।")
     match = _URGENT_STOP.fullmatch(cleaned)
+    if match is None and addressed and "," in cleaned:
+        head, tail = cleaned.split(",", 1)
+        if _is_explicit_command_suffix(tail):
+            match = _URGENT_STOP.fullmatch(head.strip())
     return match is not None and (is_final or match["final_only"] is None)
 
 

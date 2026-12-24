@@ -156,6 +156,7 @@ extension LiveSessionController {
             lowerLimit(to: preferences.effective.maxSpendUSD)
             throw CancellationError()
         }
+        beginSharingForTask()
         if let conn = connection, connectedMode == mode {
             guard await conn.state == .connected, connection === conn, authority?.isActive == true, grantsStillCurrent else {
                 if connection === conn { emergencyStop(reason: "Session no longer active", interrupted: true) }
@@ -371,6 +372,7 @@ extension LiveSessionController {
                 continue
             }
             recordConnectedProviders(handshake?.providers ?? [])
+            checkerCompany = handshake?.checkerCompany
             connectionOffsetUSD = offset
             self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }

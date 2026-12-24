@@ -9,34 +9,93 @@ extension VoiceRoute {
 @MainActor
 final class VoiceChoice: ObservableObject {
     static let key = "canopy.voice.selection.v1"
+    static let microphoneKey = "canopy.voice.microphone.uid.v1"
+    static let microphoneNameKey = "canopy.voice.microphone.name.v1"
     @Published private(set) var selection: VoiceSelection
     @Published private(set) var status = ""
     @Published private(set) var busy = false
     @Published private(set) var preparing: WhisperModel?
     @Published private(set) var installed: Set<WhisperModel> = []
     @Published private(set) var lease: WhisperBaseLease?
+    @Published private(set) var availableMicrophones: [VoiceInputDevice] = []
+    @Published private(set) var selectedMicrophoneUID: String?
+    @Published private(set) var selectedMicrophoneName: String?
+    @Published private(set) var microphoneStatusMessage = ""
     var beforeChange: () -> Void = {}
     private let defaults: UserDefaults
     private let stores: [WhisperModel: WhisperBaseStore]
     private let environment: [String: String]
+    private let listMicrophones: @MainActor () -> [VoiceInputDevice]
     private var job: Task<Void, Never>?
     private var operation = UUID()
     let helper: URL?
 
     init(defaults: UserDefaults, stores: [WhisperModel: WhisperBaseStore] = [:],
          environment: [String: String] = ProcessInfo.processInfo.environment,
-         helper: URL? = BrainProcessManager.whisperSelfTestFixture() == nil ? nil : BrainProcessManager.whisperHelper()) {
+         helper: URL? = BrainProcessManager.whisperSelfTestFixture() == nil ? nil : BrainProcessManager.whisperHelper(),
+         listMicrophones: @escaping @MainActor () -> [VoiceInputDevice] = VoiceInputDeviceMonitor.availableInputDevices) {
         self.defaults = defaults
         self.stores = Dictionary(uniqueKeysWithValues: WhisperModel.allCases.map {
             ($0, stores[$0] ?? WhisperBaseStore(model: $0))
         })
         self.environment = environment
         self.helper = helper
+        self.listMicrophones = listMicrophones
+        self.selectedMicrophoneUID = defaults.string(forKey: Self.microphoneKey)
+        self.selectedMicrophoneName = defaults.string(forKey: Self.microphoneNameKey)
         selection = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(VoiceSelection.self, from: $0) }
             ?? VoiceSelection(.typing, language: .english)
+        refreshMicrophones()
         if selection.provider == .whisper, let model = selection.model, selection.revision == model.revision {
             prepare(model, download: false, restoring: true)
         }
+    }
+
+    var selectedMicrophoneMissing: Bool {
+        guard let uid = selectedMicrophoneUID else { return false }
+        return !availableMicrophones.contains(where: { $0.id == uid })
+    }
+
+    var activeMicrophoneTitle: String {
+        guard let uid = selectedMicrophoneUID else { return "System default" }
+        if let match = availableMicrophones.first(where: { $0.id == uid }) {
+            return match.name
+        }
+        return "\(selectedMicrophoneName ?? "Saved microphone") (Unavailable)"
+    }
+
+    func refreshMicrophones() {
+        availableMicrophones = listMicrophones()
+        if let uid = selectedMicrophoneUID,
+           let match = availableMicrophones.first(where: { $0.id == uid }) {
+            selectedMicrophoneName = match.name
+            defaults.set(match.name, forKey: Self.microphoneNameKey)
+            microphoneStatusMessage = ""
+        } else if selectedMicrophoneUID != nil {
+            let label = selectedMicrophoneName ?? "Selected microphone"
+            microphoneStatusMessage = "Saved microphone \"\(label)\" is unavailable. Connect it or choose another."
+        } else if availableMicrophones.isEmpty {
+            microphoneStatusMessage = "No microphone available. Connect a microphone or keep typing."
+        } else {
+            microphoneStatusMessage = ""
+        }
+    }
+
+    func selectMicrophone(_ uid: String?) {
+        if let uid {
+            selectedMicrophoneUID = uid
+            defaults.set(uid, forKey: Self.microphoneKey)
+            if let match = availableMicrophones.first(where: { $0.id == uid }) {
+                selectedMicrophoneName = match.name
+                defaults.set(match.name, forKey: Self.microphoneNameKey)
+            }
+        } else {
+            selectedMicrophoneUID = nil
+            selectedMicrophoneName = nil
+            defaults.removeObject(forKey: Self.microphoneKey)
+            defaults.removeObject(forKey: Self.microphoneNameKey)
+        }
+        refreshMicrophones()
     }
 
     var selectionLabel: String {

@@ -152,8 +152,10 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([req.url.host for req in self.requests], ["127.0.0.1", "api.openai.com"])
             for req in self.requests:
                 self.assertIn(b"KeepName", req.content)
+                # The backup is another company. The user did not turn its text on.
+                expected = shared and req.url.host == "127.0.0.1"
                 for text in ["NearbyText", *("Content" + role for role in roles)]:
-                    self.assertEqual(text.encode() in req.content, shared, text)
+                    self.assertEqual(text.encode() in req.content, expected, text)
 
     async def test_withheld_window_stops_before_http(self):
         def handle(request):

@@ -196,7 +196,8 @@ class RecordedSpendTests(unittest.IsolatedAsyncioTestCase):
         for index, call in enumerate((
             lambda: ask(DecisionConfig("openai:gpt-6-luna", True, True),
                         Question("is_for_me", "Is this for Pip?"), "test", budget=budget,
-                        egress=self.session.egress, privacy=self.session.privacy, transport=transport),
+                        egress=self.session.egress, privacy=self.session.privacy, transport=transport,
+                        allowed=lambda: True),  # The user turned on sharing with this company.
             lambda: speech.transcribe(bytes(400)),
         )):
             for approve in (False, True):
