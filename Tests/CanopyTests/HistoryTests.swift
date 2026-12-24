@@ -671,6 +671,44 @@ struct HistoryTests {
         } catch Stop.simulated {}
     }
 
+    @Test func clearRetriesBeforeIntentButProtectsPendingRecovery() throws {
+        for point: ReceiptArchive.ClearStage in [.backedUp, .marked] {
+            let kit = kit()
+            defer { try? FileManager.default.removeItem(at: kit.folder) }
+            try interruptedClear(kit, at: point)
+            let backup = kit.archiveFolder.appendingPathComponent(".clear-original")
+            let original = try Data(contentsOf: backup)
+            let marker = kit.archiveFolder.appendingPathComponent(".lock")
+            let intent = try Data(contentsOf: marker)
+            #expect(intent.isEmpty == (point == .backedUp))
+            kit.model.beginClear()
+            kit.model.clearAll()
+            if point == .backedUp {
+                #expect(kit.model.isEmpty && kit.model.problem == nil)
+                #expect(try kit.archive.list().isEmpty)
+                #expect(try kit.archive.unresolvedEffects().count == 1)
+                #expect(!FileManager.default.fileExists(atPath: backup.path))
+            } else {
+                #expect(try Data(contentsOf: backup) == original)
+                #expect(try Data(contentsOf: marker) == intent)
+                #expect(try kit.archive.list().count == 1)
+            }
+        }
+    }
+
+    @Test func searchMatchesDisplayedAppNameAndBundleIdentifier() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Find the report", target: "com.google.Chrome")
+        let model = HistoryModel(store: kit.store, archive: kit.archive, historyFileURL: kit.file,
+                                 appName: { $0 == "com.google.Chrome" ? "Google Chrome" : nil })
+        for term in ["Google Chrome", "com.google.Chrome"] {
+            model.query = term
+            let task = try #require(model.visibleTasks.first)
+            #expect(task.title == "Find the report" && model.matchSnippet(for: task) == term)
+        }
+    }
+
     @Test func interruptedClearAndFailedRestoreRecoverExactlyOnce() throws {
         for point: ReceiptArchive.ClearStage in [.backedUp, .marked, .archiveCleared, .tasksCleared, .restoring, .restored, .truncating] {
             let kit = kit()
@@ -714,6 +752,36 @@ struct HistoryTests {
         other.reload()
         #expect(other.failure == nil && other.loadState == .readable)
         #expect(other.begin(goal: "Ready", mode: "Ask") != nil)
+    }
+
+    @Test func replacedTasksPermitReceiptUndoButBlockForwardClear() throws {
+        for stage: ReceiptArchive.ClearStage in [.restoring, .restored, .marked, .archiveCleared] {
+            let kit = kit()
+            defer { try? FileManager.default.removeItem(at: kit.folder) }
+            try interruptedClear(kit, at: stage)
+            let marker = kit.archiveFolder.appendingPathComponent(".lock")
+            let backup = kit.archiveFolder.appendingPathComponent(".clear-original")
+            let receipts = kit.archiveFolder.appendingPathComponent("receipts.json")
+            let intent = try Data(contentsOf: marker)
+            let original = try Data(contentsOf: backup)
+            let current = try Data(contentsOf: receipts)
+            kit.store.close()
+            let replacement = Data(#"{"version":1,"conversations":[]}"#.utf8)
+            try ConversationHistoryFile(url: kit.file).write(replacement)
+            let reopened = ConversationStore(fileURL: kit.file, archive: kit.archive)
+            #expect(try Data(contentsOf: kit.file) == replacement)
+            if stage == .restoring || stage == .restored {
+                #expect(reopened.failure == nil && reopened.loadState == .empty)
+                #expect(try Data(contentsOf: receipts) == original)
+                #expect(try Data(contentsOf: marker).isEmpty)
+                #expect(!FileManager.default.fileExists(atPath: backup.path))
+            } else {
+                #expect(reopened.failure == .recovery)
+                #expect(try Data(contentsOf: receipts) == current)
+                #expect(try Data(contentsOf: marker) == intent)
+                #expect(try Data(contentsOf: backup) == original)
+            }
+        }
     }
 
     @Test func damagedMarkerAndChangedFileNeverAuthorizeDeletion() throws {
@@ -828,6 +896,47 @@ struct HistoryTests {
         addTask(kit.store, "Next")
         kit.store.reload()
         #expect(kit.store.conversations.map(\.title) == ["Next"])
+    }
+
+    @Test func retryAfterOriginalBytesReturnSavesToCurrentHistory() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        let id = try #require(kit.store.begin(goal: "Retry", mode: "Act"))
+        let file = ConversationHistoryFile(url: kit.file)
+        let original = try Data(contentsOf: kit.file)
+        try file.write(Data(#"{"version":1,"conversations":[]}"#.utf8))
+        kit.store.finish(id, status: .completed)
+        #expect(kit.model.hasConflictingResult)
+        try file.write(original)
+        kit.model.retry()
+        #expect(kit.model.notice == "Result saved in current history.")
+        #expect(!FileManager.default.fileExists(atPath: kit.archiveFolder.appendingPathComponent("Previous History").path))
+        kit.store.close()
+        kit.store.reload()
+        let entry = try #require(kit.store.selectedConversation?.entries.last)
+        #expect(entry.id == id && entry.status == .completed)
+    }
+
+    @Test func retryAfterPermissionsRecoverAndFileChangesReportsPreviousHistory() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        let id = try #require(kit.store.begin(goal: "Retry", mode: "Act"))
+        let directory = kit.file.deletingLastPathComponent().path
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory) }
+        kit.store.finish(id, status: .uncertain)
+        #expect(kit.store.failure == .save && kit.store.unsavedFinish)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory)
+        let newer = Data(#"{"version":1,"conversations":[]}"#.utf8)
+        try ConversationHistoryFile(url: kit.file).write(newer)
+        kit.model.retry()
+        #expect(kit.model.notice?.contains("Previous History") == true)
+        #expect(try Data(contentsOf: kit.file) == newer)
+        let previous = kit.archiveFolder.appendingPathComponent("Previous History")
+        let files = try FileManager.default.contentsOfDirectory(at: previous, includingPropertiesForKeys: nil)
+        let result = try #require(files.first { $0.lastPathComponent.hasSuffix("-unsaved.json") })
+        let entries = try JSONDecoder().decode([ConversationEntry].self, from: Data(contentsOf: result))
+        #expect(entries.count == 1 && entries.first?.id == id && entries.first?.status == .uncertain)
     }
 
     @Test func externalRevisionRefusesSaveAndClear() throws {
@@ -1096,6 +1205,8 @@ struct HistoryTests {
             saving.store.finish(taskID, status: .uncertain)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryPath)
             try render(saving.model, name: "unsaved", dark: dark)
+            saving.model.retry()
+            try render(saving.model, name: "retried", dark: dark)
 
             let conflict = kit()
             defer { try? FileManager.default.removeItem(at: conflict.folder) }

@@ -164,8 +164,13 @@ final class ConversationStore: ObservableObject {
         failure = .recovery
     }
 
-    func reload() {
-        guard !isPrivate, active.isEmpty, canChangeSelection() else { return }
+    enum ResultDestination { case currentHistory, previousHistory }
+
+    /// Reports where pending results were written, independently of the subsequent read.
+    @discardableResult
+    func reload() -> ResultDestination? {
+        var destination: ResultDestination?
+        guard !isPrivate, active.isEmpty, canChangeSelection() else { return destination }
         loading = true
         defer { loading = false }
         if let archive = recoveryArchive, ownership == nil {
@@ -173,7 +178,7 @@ final class ConversationStore: ObservableObject {
             catch {
                 unreadable = true
                 failure = error as? ReceiptArchive.Failure == .busy ? .inUse : .open
-                return
+                return destination
             }
         }
         do {
@@ -184,7 +189,7 @@ final class ConversationStore: ObservableObject {
             }
         } catch {
             requireClearRecovery()
-            return
+            return destination
         }
         do {
             unreadable = false
@@ -197,11 +202,13 @@ final class ConversationStore: ObservableObject {
                         try recoveryArchive.preserveUnsavedResults(JSONEncoder().encode(results))
                     } catch {
                         failure = .changed
-                        return
+                        return destination
                     }
                     pendingResults.removeAll()
+                    destination = .previousHistory
                 } else {
-                    guard save(saved) else { return }
+                    guard save(saved) else { return destination }
+                    destination = .currentHistory
                 }
             }
             failure = nil
@@ -209,7 +216,7 @@ final class ConversationStore: ObservableObject {
             loadedRevision = Self.revision(bytes)
             guard let data = bytes else {
                 saved = History()
-                return
+                return destination
             }
             let loaded = try JSONDecoder().decode(History.self, from: data)
             guard loaded.version == 1 else { throw ConversationHistoryFile.Failure.invalidFile }
@@ -227,6 +234,7 @@ final class ConversationStore: ObservableObject {
             unreadable = true
             failure = .open
         }
+        return destination
     }
 
     @discardableResult
