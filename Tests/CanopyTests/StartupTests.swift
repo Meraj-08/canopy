@@ -480,6 +480,52 @@ struct StartupTests {
         }
     }
 
+    @Test func goingOnlineAgainNamesEveryCompanyFirst() async throws {
+        await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            await run.connections.use("gemini:gemini-3.5-flash-lite", agreed: true)?.value
+            await run.connections.use("openai:gpt-6-luna", agreed: true, as: .backup)?.value
+            run.settings.send(.localOnly(true))
+            guard let shown = run.settings.content.online else { Issue.record("Nothing to confirm"); return }
+            #expect(shown.companies == ["Google", "OpenAI"])
+            run.settings.send(.goOnline(.init(revision: shown.revision, providers: shown.providers, companies: ["Google"])))
+            #expect(run.settings.content.localOnly && run.settings.content.notice != nil)
+            run.settings.send(.goOnline(shown))
+            #expect(!run.settings.content.localOnly && run.settings.content.online == nil)
+            #expect(run.settings.content.recipients == ["Google", "OpenAI"])
+        }
+    }
+
+    @Test func aBackupTheSheetDidNotNameNeverComesOnline() async throws {
+        await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            await run.connections.use("gemini:gemini-3.5-flash-lite", agreed: true)?.value
+            await run.connections.use("openai:gpt-6-luna", agreed: true, as: .backup)?.value
+            run.settings.send(.localOnly(true))
+            await run.connections.use("gemini:gemini-3.5-flash-lite", agreed: true)?.value
+            run.settings.refresh()
+            #expect(run.session.plannerFallback == nil && run.settings.content.recipients == ["Google"])
+            #expect(run.settings.content.droppedBackup != nil)
+        }
+    }
+
+    @Test func modelsChangedOutsideCanopyAreExplained() async {
+        await mac { mac in
+            let first = mac.launch()
+            await first.connections.look().value
+            await first.connections.use("openai:gpt-6-luna", agreed: true)?.value
+            mac.defaults.set("gemini:gemini-3.5-flash-lite", forKey: "canopy.preferredPlannerModel")
+            let run = mac.launch()
+            #expect(run.settings.content.chooseAgain && !run.session.hasPlannerModel && run.settings.content.localOnly)
+            await run.connections.look().value
+            await run.connections.use("ollama:qwen3-vl:8b", agreed: false)?.value
+            run.settings.refresh()
+            #expect(!run.settings.content.chooseAgain)
+        }
+    }
+
     // MARK: Models that no longer exist
 
     @Test func retiredModelsAreFoundAndExplained() async {
@@ -540,6 +586,24 @@ struct StartupTests {
         }
     }
 
+    @Test func historyDeletedWhileNothingIsSavedNeverComesBack() async throws {
+        await mac { mac in
+            let run = mac.launch(), store = run.session.conversations
+            if let entry = store.begin(goal: "Open Notes", mode: "guide") { store.finish(entry, status: .completed, reply: "Done") }
+            var next = run.settings.content
+            next.saveHistory = false
+            run.settings.apply(next)
+            #expect(store.isPrivate)
+            run.settings.send(.clearHistory)
+            next = run.settings.content
+            next.saveHistory = true
+            run.settings.apply(next)
+            #expect(!store.isPrivate && store.conversations.isEmpty)
+            store.newConversation()
+            #expect(!mac.launch().session.conversations.conversations.contains { !$0.entries.isEmpty })
+        }
+    }
+
     // MARK: Windows
 
     @Test func windowsAreBuiltWithoutShowingThem() {
@@ -593,6 +657,7 @@ struct StartupPictureTests {
         }
         run.settings.send(.localOnly(true))
         try settings("model-paused", .model)
+        try RenderSupport.pictures("sheet-online-again", of: OnlineAgreement(companies: run.settings.content.online?.companies ?? []) {})
         await run.connections.use("gemini:gemini-3.5-flash-lite", agreed: true)?.value
         await run.connections.use("openai:gpt-6-luna", agreed: true, as: .backup)?.value
         await run.connections.use("ollama:qwen3-vl:8b", agreed: false)?.value

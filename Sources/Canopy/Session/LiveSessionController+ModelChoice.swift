@@ -8,6 +8,7 @@ extension LiveSessionController {
         let local = ModelIdentity.isLocal(model), plan = ModelIdentity.isPlan(model)
         guard local || ModelIdentity(model).isKnown, !plan || isSupportedSubscriptionModel(model) else { return false }
         let saved = preferences.update {
+            let wasLocalOnly = $0.localOnly
             if !local { $0.localOnly = false }
             $0.subscriptionAllowCloud = plan
             $0.preferredPlannerModel = model.providerSpec
@@ -16,7 +17,9 @@ extension LiveSessionController {
             $0.retiredModel = nil
             $0.integration = BrainIntegrationMode.canopyUsesPlanner.rawValue
             let backup = $0.plannerFallback.flatMap(PlannerModelSelection.init(providerSpec:))
-            if let backup, !Self.canBackUp(model, with: backup) { $0.plannerFallback = nil }
+            // The sheet named one company. A backup from another one must not come online with it.
+            let unnamed = backup.map { wasLocalOnly && !ModelIdentity.isLocal($0) && ModelIdentity($0).company != ModelIdentity(model).company } ?? false
+            if let backup, unnamed || !Self.canBackUp(model, with: backup) { $0.plannerFallback = nil }
             $0.savedRouteDigest = nil
         }
         guard saved, preferredPlannerModel == model else { return false }

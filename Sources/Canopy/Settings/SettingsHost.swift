@@ -19,6 +19,7 @@ final class SettingsHost: ObservableObject {
         var showPip: (Bool) -> Void = { _ in }
         var introduction: () -> Void = {}
         var history: () -> Void = {}
+        var historyChanged: () -> Void = {}
         var activity: () -> Void = {}
         var reopen: () -> Void = {}
         var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
@@ -139,9 +140,11 @@ final class SettingsHost: ObservableObject {
         next.keyCompanies = KeySheet.companies + (connections.savedKeys.contains("OpenRouter") ? ["OpenRouter"] : [])
         next.droppedBackup = connections.droppedBackup
         next.retired = saved.retiredModel.map(RunReceipt.friendlyModelName)
-        next.onlinePaused = session.needsOnlineConfirmation
+        next.online = session.onlineConfirmation
+        next.chooseAgain = session.preferences.effective.needsRouteSelection == true
         let main = session.preferredPlannerModel
             ?? saved.providerChain.split(separator: ",").first.flatMap { PlannerModelSelection(providerSpec: String($0)) }
+        next.onlinePaused = next.online != nil && main.map(ModelIdentity.isLocal) != true
         next.active = main.map { model in
             let id = Self.row(model)
             let who = ModelIdentity(model)
@@ -281,12 +284,15 @@ final class SettingsHost: ObservableObject {
             connections.droppedBackup = nil
             connections.use(row.id, agreed: true, as: .backup)
         case .localOnly(let on):
-            // Going back online with a saved online model needs the sheet again.
+            // Going back online with saved online models needs the sheet that names every company.
             guard on || !session.needsOnlineConfirmation else {
-                notice = "Choose your online model again on the Model page first."
+                notice = "Canopy can’t tell which company your saved model uses. Choose another model on the Model page."
                 return
             }
             save { $0.localOnly = on }
+        case .goOnline(let shown):
+            if !session.confirmOnline(shown) { notice = "Your models changed, so nothing was turned on. Try again." }
+            session.applyModelChangeWhenIdle()
         case .downloadWhisper: session.voiceChoice.prepare(.base, download: true)
         case .cancelWhisper: session.voiceChoice.cancel()
         case .configureTools: sheet = .tools
@@ -306,17 +312,19 @@ final class SettingsHost: ObservableObject {
         do {
             notice = try removal.confirmPendingDeletion().message
             switch category {
-            case .history: session.conversations.reload()
+            case .history: session.conversations.savedHistoryWasDeleted()
             case .notes: session.appNotes.reload()
             case .keys: connections.keysWereDeleted()
             }
         } catch { notice = error.localizedDescription }
+        if category == .history { actions.historyChanged() }
         content.hasActivity = hasActivity()
     }
 
     /// A second, separate answer for steps that may have changed something.
     func deleteUnresolved() {
         do { notice = try removal.confirmPendingUnresolvedHistoryDeletion().message } catch { notice = error.localizedDescription }
+        actions.historyChanged()
         content.hasActivity = hasActivity()
         refresh()
     }

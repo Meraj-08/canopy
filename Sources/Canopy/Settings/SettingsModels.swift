@@ -6,6 +6,8 @@ extension SettingsScreen {
         if let name = content.retired {
             MessageCard("\(name) is no longer available", message: "Its company has retired it, so Pip can’t use it. Choose a new model.",
                         tone: .caution)
+        } else if content.chooseAgain {
+            MessageCard("Choose a model again", message: "Your saved models were changed outside Canopy, so Pip isn’t using them.", tone: .caution)
         } else if content.onlinePaused, let active = content.active {
             MessageCard("Keep everything on this Mac is on", message: "\(active.name) is online, so Pip can’t use it now. "
                         + "Choose a model on this Mac, or press Use to go online with \(active.name).", tone: .caution)
@@ -146,7 +148,9 @@ extension SettingsScreen {
                         Tag("Selected", tone: .accent, symbol: "checkmark")
                     } else if content.canChoose(row) {
                         Button("Use") {
-                            if row.company != nil { decision = row }
+                            if content.onlinePaused, row.id == content.active?.id, let shown = content.online, shown.companies != nil {
+                                onlineDecision = shown
+                            } else if row.company != nil { decision = row }
                             else { send(.use(row, shareText: false, creditNotice: nil)) }
                         }.accessibilityLabel("Use \(row.name)")
                     } else {
@@ -242,6 +246,28 @@ struct ModelAgreement: View {
                 }
             }.padding(24).frame(width: 500).background(.canopyCanvas)
         }
+    }
+}
+
+/// Before saved online models are used again.
+struct OnlineAgreement: View {
+    let companies: [String]
+    let approve: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Go online again?").font(.canopyTitle)
+            ForEach(companies, id: \.self) { company in
+                MessageCard("What \(company) receives", message: OnlineSharing.defaultDisclosure(company), symbol: "hand.raised.fill")
+            }
+            Text("This turns off “Keep everything on this Mac”.").foregroundStyle(.canopyTextSecondary)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Go online") { approve(); dismiss() }.buttonStyle(.canopyPrimary)
+            }
+        }.padding(24).frame(width: 500).background(.canopyCanvas)
     }
 }
 

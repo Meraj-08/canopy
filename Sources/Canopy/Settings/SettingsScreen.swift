@@ -69,7 +69,11 @@ struct SettingsContent {
     var retired: String?
     /// The saved model is online, but everything is kept on this Mac.
     var onlinePaused = false
-    /// The online backup that was removed because the new model stays on this Mac.
+    /// Every company the saved models would send to. Nothing goes online until the user agrees to all of them.
+    var online: LiveSessionController.OnlineConfirmation?
+    /// The saved models were changed outside Canopy's screens, so none is in use.
+    var chooseAgain = false
+    /// The online backup that was removed when the main model changed.
     var droppedBackup: String?
     /// What just happened, or why a change was not saved.
     var notice: String?
@@ -129,7 +133,7 @@ enum SettingsRequest {
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String)
     case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
-    case localOnly(Bool), downloadWhisper, cancelWhisper, configureTools, previewReport, activity, restart
+    case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), downloadWhisper, cancelWhisper, configureTools, previewReport, activity, restart
     case openPermission(CanopyPermission), openHelp, checkUpdates, openRelease
 }
 
@@ -151,6 +155,7 @@ struct SettingsScreen: View {
     @KitState var keyCompany: String?
     @KitState var backupDecision: ModelRow?
     @KitState var decision: ModelRow?
+    @KitState var onlineDecision: LiveSessionController.OnlineConfirmation?
     enum Removal {
         case history, notes, keys, key(String)
         var title: String {
@@ -223,7 +228,9 @@ struct SettingsScreen: View {
                         }
                         if let name = content.droppedBackup, page == .model {
                             MessageCard("Online backup turned off",
-                                        message: "\(name) was removed as a backup, because the model you chose stays on this Mac.",
+                                        message: "\(name) was removed as a backup, because "
+                                            + (content.active?.company == nil ? "the model you chose stays on this Mac."
+                                                : "you chose another model. You can add a backup again below."),
                                         symbol: "desktopcomputer")
                         }
                         switch page ?? .general {
@@ -257,6 +264,9 @@ struct SettingsScreen: View {
                 guard content.alternatives.contains(row) else { send(.refresh); return }
                 send(.alternative(row))
             }
+        }
+        .sheet(isPresented: Binding(get: { onlineDecision != nil }, set: { if !$0 { onlineDecision = nil } })) {
+            if let shown = onlineDecision { OnlineAgreement(companies: shown.companies ?? []) { send(.goOnline(shown)) } }
         }
         .sheet(item: $decision) { row in
             ModelAgreement(row: row, notice: content.creditNotices[row.id], endsLocalOnly: content.localOnly) { text, notice in

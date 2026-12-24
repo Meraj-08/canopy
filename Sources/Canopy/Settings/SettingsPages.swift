@@ -145,8 +145,8 @@ extension SettingsScreen {
         CardSection {
             ToggleRow("Keep everything on this Mac", detail: "Only models on this Mac can be used.",
                       isOn: Binding(get: { content.localOnly }, set: { on in
-                          // Going online again with a saved online model needs the same sheet as choosing it.
-                          if !on, content.onlinePaused, let row = content.active, content.canChoose(row) { decision = row }
+                          // Going online again with saved online models names every company first.
+                          if !on, let shown = content.online, shown.companies != nil { onlineDecision = shown }
                           else { send(.localOnly(on)) }
                       }))
         }

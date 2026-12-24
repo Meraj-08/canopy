@@ -227,22 +227,23 @@ final class ConversationStore: ObservableObject {
         return true
     }
 
-    /// Reads the file again after it was repaired or deleted somewhere else. Changes nothing on disk.
-    func reload() {
-        guard let file, canChangeSelection() else { return }
+    /// Settings deleted the file. Private mode must not write the old tasks back later.
+    func savedHistoryWasDeleted() {
+        guard canChangeSelection(), active.isEmpty else { return }
+        guard isPrivate else {
+            reload()
+            onSelectionChange?()
+            return
+        }
         do {
-            let loaded = try file.read().map { try JSONDecoder().decode(History.self, from: $0) } ?? History()
-            guard loaded.version == 1 else { throw ConversationHistoryFile.Failure.invalidFile }
-            saved = loaded
+            guard try file?.read() == nil else { return }
+            saved = History()
             unreadable = false
-            storageError = nil
+            failure = nil
         } catch {
             unreadable = true
-            storageError = "Saved history couldn’t be opened. Clear history to start again."
+            failure = .open
         }
-        guard !isPrivate else { return }
-        active.removeAll()
-        onSelectionChange?()
     }
 
     func setPrivate(_ enabled: Bool) {

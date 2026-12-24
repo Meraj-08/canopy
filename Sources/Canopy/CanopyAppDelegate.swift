@@ -230,6 +230,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             showPip: { [weak self] on in on ? self?.assistant.showCompact() : self?.assistant.hide() },
             introduction: { [weak self] in self?.openSetup() },
             history: { [weak self] in self?.openHistory() },
+            historyChanged: { [weak self] in if self?.historyWindow != nil { self?.history.refresh() } },
             activity: { [weak self] in self?.openTelemetry() },
             reopen: { [weak self] in self?.reopenCanopy() })
         settingsHost = host
@@ -243,7 +244,6 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func openHistory() {
         if historyWindow == nil {
-            history.onRetry = { [weak self] in self?.liveSession.conversations.reload() }
             // Fills the panel. The user reads it and sends it.
             history.onReuse = { [weak self] text, isPrivate in
                 guard let self else { return }
