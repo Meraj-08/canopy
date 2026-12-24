@@ -80,10 +80,12 @@ Run `python3 scripts/canopy-doctor.py` or inspect **Settings > Privacy** for act
 
 | Data or permission | When it is used | Where it can go |
 | --- | --- | --- |
-| Goal and Accessibility labels | Typed or transcribed requests, plus eligible target context. Accessibility lets Canopy inspect and operate supported controls. | Local brain, then an approved model when needed. Direct commands stay on this Mac. |
-| Window pixels | Only when **Send pictures** / window sharing and Screen Recording are turned on. | Local brain and an authorized image-capable model. Held when secure fields or secrets are detected. |
-| Microphone audio | Only after you choose voice typing and trigger recording. | Turned into text on this Mac (`Apple Speech` or local `Whisper`). Replies stay written. |
-| Input Monitoring | Global double-Esc emergency stop and takeover detection. | Stays on this Mac. |
+| Goal and Accessibility labels | Typed or transcribed requests, plus eligible target context. Accessibility grants Canopy inspection and supported control operations. | Local brain, then the selected planner when needed (direct commands stay on this Mac). Hosted routes can receive the goal and the names of buttons and fields; other names and text on screen need **Share Window** and that company’s saved choice, which is off by default. |
+| Window pixels | Enable **Share Window** and grant Screen Recording. Canopy attempts to capture one eligible matching window. | Local brain and the selected image-capable model, only if you also turned on pictures for its company. A backup model never gets them. Capture can be held when identity, geometry or secure focus is uncertain. Keep sharing off around secrets visible only as pixels. |
+| Microphone audio | Only after you choose voice typing / reviewed recording opt-in. Apple recognition can also require Speech Recognition permission. | Turned into text on this Mac (`Apple Speech` or local `Whisper`). Replies stay written. |
+| Input Monitoring | Global double-Esc emergency stop and Drive takeover monitoring. | Stays on this Mac (local input and stop handling; Drive also requires its own opt-in). |
+| Selected app notes | You choose notes after reviewing the target context. | The planner and any authorized cloud fallback. |
+| Browser search or external-agent handoff | Explicit **Search YouTube** or a reviewed handoff. | The selected site or external agent. They have separate network and billing boundaries. |
 
 Grant permissions to **Canopy.app** itself in **System Settings > Privacy & Security** — permissions granted to Terminal do not apply to `Canopy.app`. **Local-only mode** blocks online models. **Private mode** keeps the current conversation in memory without writing to disk. [Recipient disclosure](docs/recipient-disclosure.md) · [Window capture](docs/mac-window-capture.md).
 

@@ -1,0 +1,391 @@
+@testable import CanopyBrainClient
+import Foundation
+import Testing
+@testable import Canopy
+
+@MainActor
+struct SharingSessionTests {
+    private let domain = "CanopySharingTests." + UUID().uuidString
+    private var settings: UserDefaults { UserDefaults(suiteName: domain)! }
+
+    private func session(provider: String = "openai:gpt-6.2-sol") -> LiveSessionController {
+        let session = LiveSessionController(defaults: settings, foreground: { nil })
+        session.recordConnectedProviders([provider])
+        return session
+    }
+
+    private func clean() { settings.removePersistentDomain(forName: domain) }
+
+    @Test func choicesStartOffAndAreSavedPerCompany() {
+        defer { clean() }
+        let first = session()
+        #expect(first.sharingChoices == SharingChoices())
+        #expect(first.setSharing(.text, company: "OpenAI", enabled: true))
+        #expect(!first.setSharing(.text, company: "Unknown", enabled: true))
+        let restarted = session(provider: "gemini:gemini-3.5-flash-lite")
+        #expect(restarted.sharingChoices.allows(.text, company: "OpenAI"))
+        #expect(!restarted.sharingChoices.allows(.pictures, company: "OpenAI"))
+        restarted.beginSharingForTask()
+        #expect(!restarted.textAllowed && !restarted.picturesAllowed) // Google was never turned on.
+    }
+
+    @Test func newVoiceTurnRefreshesChoicesOnAnExistingConnection() throws {
+        defer { clean() }
+        let session = session()
+        session.beginSharingForTask()
+        session.setSharing(.text, company: "OpenAI", enabled: true)
+        session.setSharing(.pictures, company: "OpenAI", enabled: true)
+        #expect(!session.textAllowed && !session.picturesAllowed)
+        try #require(session.beginTurn(goal: "", target: nil, mode: .dryRun, liveVoice: true))
+        #expect(session.textAllowed && session.picturesAllowed)
+    }
+
+    @Test func automaticFallbackCannotAddPictures() async throws {
+        defer { clean() }
+        let session = session()
+        let routes = ["codex-app-server:first", "claude-code:second"]
+        session.recordConnectedProviders(routes)
+        session.setSharing(.pictures, company: "Anthropic", enabled: true)
+        session.beginSharingForTask()
+        #expect(!session.picturesAllowed)
+        let backup = try #require(PlannerModelSelection(providerSpec: routes[1]))
+        await session.handleServerEvent(.plannerModelActive(backup))
+        #expect(session.connectedProviders.first == routes[1])
+        #expect(!session.picturesAllowed)
+        session.recordConnectedProviders([routes[1]])
+        #expect(session.picturesAllowed)
+    }
+
+    @Test func freshTaskRestoresPrimaryPicturesAfterTextFallback() async throws {
+        defer { clean() }
+        let session = session()
+        let routes = ["codex-app-server:first", "claude-code:second"]
+        session.recordConnectedProviders(routes)
+        session.screenCaptureEnabled = true
+        session.setSharing(.text, company: "Anthropic", enabled: true)
+        session.setSharing(.pictures, company: "Anthropic", enabled: true)
+        session.beginSharingForTask()
+        session.taskStarted = true
+        session.isRunning = true
+        let backup = try #require(PlannerModelSelection(providerSpec: routes[1]))
+        await session.handleServerEvent(.plannerModelActive(backup))
+        session.beginSharingForTask()
+        #expect(session.connectedProviders.first == routes[1])
+        #expect(session.textAllowed && !session.picturesAllowed)
+
+        await session.handleServerEvent(.taskUpdated(status: "completed", summary: "Done"))
+        try #require(!session.taskStarted && !session.isRunning)
+        session.setSharing(.pictures, company: "OpenAI", enabled: true)
+        session.beginSharingForTask()
+        #expect(session.connectedProviders == routes)
+        #expect(session.screenCaptureEnabled && session.picturesAllowed)
+    }
+
+    @Test func turningOnWaitsForTheNextTask() {
+        defer { clean() }
+        let session = session()
+        session.beginSharingForTask()
+        session.taskStarted = true
+        #expect(session.setSharing(.pictures, company: "OpenAI", enabled: true))
+        session.beginSharingForTask() // Reusing the connection during a task changes nothing.
+        #expect(session.sharingChoices.allows(.pictures, company: "OpenAI") && !session.picturesAllowed)
+        session.taskStarted = false
+        session.beginSharingForTask()
+        #expect(session.picturesAllowed && !session.textAllowed)
+    }
+
+    @Test func turningOffStopsTheTaskThatUsesThatCompany() {
+        defer { clean() }
+        for (company, stops) in [("Google", false), ("OpenAI", true)] {
+            let session = session()
+            for name in ["Google", "OpenAI"] { session.setSharing(.text, company: name, enabled: true) }
+            session.beginSharingForTask()
+            #expect(session.textAllowed)
+            session.isRunning = true
+            #expect(session.setSharing(.text, company: company, enabled: false))
+            #expect(session.isRunning != stops)
+            #expect(!session.taskSharing.allows(.text, company: company))
+            if stops { #expect(session.statusLine.contains("OpenAI")) }
+            session.isRunning = false
+        }
+    }
+
+    @Test func turningOffAppliesEvenWhenItCannotBeSaved() {
+        defer { clean() }
+        let session = session()
+        #expect(session.setSharing(.text, company: "OpenAI", enabled: true))
+        session.beginSharingForTask()
+        settings.set(Data("changed elsewhere".utf8), forKey: Preferences.key)
+        #expect(!session.setSharing(.text, company: "OpenAI", enabled: false))
+        #expect(!session.sharingChoices.allows(.text, company: "OpenAI") && !session.taskSharing.allows(.text, company: "OpenAI"))
+        session.beginSharingForTask()
+        #expect(!session.textAllowed)
+        #expect(!session.setSharing(.text, company: "OpenAI", enabled: true))
+        #expect(!session.sharingChoices.allows(.text, company: "OpenAI"))
+    }
+
+    @Test func anotherWriterStopsTheTaskAndNothingStaleIsUsed() throws {
+        defer { clean() }
+        for company in ["Google", "OpenAI"] {
+            clean()
+            let session = session()
+            for name in ["Google", "OpenAI"] { session.setSharing(.text, company: name, enabled: true) }
+            session.beginSharingForTask()
+            session.taskStarted = true
+            session.isRunning = true
+            #expect(!session.stopIfSharingWithdrawn() && session.textAllowed)
+
+            // A second copy of the app settings, as another process would have.
+            #expect(Preferences(defaults: settings).update { record in
+                record.sharing?.set(.text, SharingCompany(name: company)!, false)
+            })
+            #expect(!session.textAllowed) // The old copy is never trusted, whatever was changed.
+            #expect(session.sharingChoices == SharingChoices())
+            #expect(session.stopIfSharingWithdrawn())
+            #expect(!session.isRunning)
+            #expect(!session.stopIfSharingWithdrawn()) // Reported once.
+            #expect(session.statusLine.contains("OpenAI"))
+        }
+    }
+
+    @Test func aLostChoiceIsReportedOnceAndOnlyForThisTask() {
+        var saved = SharingChoices()
+        saved.set(.text, .openai, true)
+        saved.set(.pictures, .google, true)
+        var gate = SharingGate()
+        #expect(gate.newlyLost(saved: SharingChoices()) == SharingChoices())
+        gate.beginTask(saved: saved)
+        #expect(gate.newlyLost(saved: saved).companies.isEmpty)
+        var next = saved
+        next.set(.pictures, .google, false)
+        #expect(gate.newlyLost(saved: next).companies == [.google])
+        #expect(gate.newlyLost(saved: next).companies.isEmpty)
+        #expect(gate.newlyLost(saved: SharingChoices()).companies == [.openai])
+        gate.beginTask(saved: next)
+        #expect(gate.newlyLost(saved: next).companies.isEmpty)
+    }
+
+    @Test func damagedChoicesAreOffAndKeepOtherSettings() throws {
+        defer { clean() }
+        #expect(session().setSharing(.text, company: "OpenAI", enabled: true))
+        let data = try #require(settings.data(forKey: Preferences.key))
+        var record = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for damaged in ["yes", ["openai": "text"], NSNull(), nil] as [Any?] {
+            record["sharing"] = damaged
+            settings.set(try JSONSerialization.data(withJSONObject: record), forKey: Preferences.key)
+            let session = session()
+            #expect(!session.preferences.unreadable)
+            #expect(session.sharingChoices == SharingChoices())
+        }
+    }
+
+    @Test(arguments: SharingKind.allCases) func everyWithdrawnKindStopsBeforeTheCostIsRecorded(_ kind: SharingKind) async {
+        defer { clean() }
+        let session = session()
+        session.setSharing(kind, company: "OpenAI", enabled: true)
+        session.beginSharingForTask()
+        session.taskStarted = true
+        session.isRunning = true
+        #expect(session.sharingForBrain().allows(kind, company: "OpenAI"))
+        #expect(Preferences(defaults: settings).update { $0.sharing?.set(kind, .openai, false) })
+        await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 0.01))
+        #expect(!session.isRunning && !session.unreportedReservation && session.committedUSD == 0)
+        #expect(session.statusLine.contains("OpenAI"))
+    }
+
+    nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
+
+    @Test(.enabled(if: python != nil), arguments: ["external", "primaryOnly", "unchanged"])
+    func voiceConfirmationChecksEachStagedCompany(_ change: String) async throws {
+        defer { clean() }
+        try await withRecordedBrain(voice: true) { url, token, requests in
+            let session = session()
+            let providers = ["codex-acp:model", "antigravity-acp:model"]
+            session.recordConnectedProviders(providers)
+            for name in ["OpenAI", "Google"] { session.setSharing(.text, company: name, enabled: true) }
+            session.beginSharingForTask()
+            let gate = LiveExecutionAuthority(mode: .dryRun)
+            let admitted = gate.admit(startMonitor: { { true } })
+            try #require(admitted)
+            let conn = BrainConnection(url: url, ownerToken: token, authority: gate)
+            try await conn.connect(reportTaskStarts: true, refreshVoice: true, localOnly: false,
+                                   expectedProviders: providers, trackReservations: false)
+            session.connection = conn
+            session.authority = gate
+            session.isRunning = true
+            let events = await conn.eventStream()
+            try await conn.setLive(true, route: VoiceRoute(selection: UUID(), language: "en"))
+            let folder = requests.deletingLastPathComponent()
+            func received(_ type: String) -> Bool {
+                FileManager.default.fileExists(atPath: folder.appending(path: type).path)
+            }
+            var ready = false
+            var staged = false
+            for await event in events {
+                if case .budgetReservation = event { Issue.record("Unexpected cost request"); break }
+                if case .taskUpdated = event.lifecycleEvent { break }
+                if case .voiceReady = event { ready = true }
+                guard case .voiceObservation(let query) = event else { continue }
+                try #require(ready && gate.isActive)
+                let released = try await session.sendSharedVoiceText(on: conn, query: query, stage: { choices in
+                    let item = AXElementSnapshot(ref: 1, role: "AXLink", label: "PrivateWidget", frame: [0, 0, 10, 10])
+                    let observation = DesktopObservation(bundleID: "com.example.app", elements: [item], scopeID: UUID())
+                    try await conn.replyToVoiceQuery(query, observation: observation, micAuthorized: true,
+                                                     screenAuthorized: true, sharing: choices)
+                    for _ in 0..<100 where !received("ax.text.pending") {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    try #require(received("ax.text.pending"))
+                    staged = true
+                    if change == "external" {
+                        let writer = Preferences(defaults: settings)
+                        try #require(writer.update { $0.sharing?.set(.text, .openai, false) })
+                        #expect(writer.effective.sharing?.allows(.text, .google) == true)
+                    } else if change == "primaryOnly" {
+                        // An external write currently invalidates the whole cached record.
+                        // Also exercise partial loss without the settings observer stopping us first.
+                        session.sharingGate.turn(.text, .openai, on: false)
+                        #expect(session.textAllowed && session.taskSharing.allows(.text, .google))
+                    }
+                }, stillCurrent: { true })
+                #expect(released == (change == "unchanged"))
+                if !released { break }
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            await conn.stopAndDisconnect()
+            #expect(staged)
+            #expect(session.isRunning == (change == "unchanged"))
+            #expect(received("ax.text.confirm") == (change == "unchanged"))
+            let sent = try String(contentsOf: requests, encoding: .utf8)
+            #expect(sent.contains("PrivateWidget") == (change == "unchanged"))
+            #expect(sent.isEmpty == (change != "unchanged"))
+        }
+    }
+
+    /// The brain already holds an observation and asks to confirm the cost. Another writer changes the
+    /// saved choices first, and the 250 ms check has not run.
+    @Test(.enabled(if: python != nil), arguments: [nil, "OpenAI", "Google"] as [String?])
+    func costIsNotConfirmedAfterAnotherWriterWithdrawsSharing(_ withdrawn: String?) async throws {
+        defer { clean() }
+        try await withRecordedBrain { url, token, requests in
+            // OpenAI only checks steps. Enable just one company so a stale settings
+            // record cannot make the test pass by withdrawing the other choice.
+            let session = session(provider: "gemini:gemini-3.5-flash-lite")
+            session.setSharing(.text, company: withdrawn ?? "Google", enabled: true)
+            session.beginSharingForTask()
+            let gate = LiveExecutionAuthority(mode: .dryRun)
+            let admitted = gate.admit(startMonitor: { { true } })
+            try #require(admitted)
+            let connection = BrainConnection(url: url, ownerToken: token, authority: gate)
+            try await connection.connect(reportTaskStarts: true, localOnly: false,
+                                         expectedProviders: ["gemini:gemini-3.5-flash-lite"], trackReservations: true)
+            let handshake = await connection.routeHandshake
+            #expect(handshake?.checkerCompany == .openai)
+            #expect(session.textAllowed == (withdrawn != "OpenAI"))
+            session.checkerCompany = handshake?.checkerCompany
+            #expect(session.textAllowed && !session.picturesAllowed)
+            session.connection = connection
+            session.authority = gate
+            session.taskStarted = true
+            session.isRunning = true
+            let events = await connection.eventStream()
+            try await connection.sendAXElements(
+                [AXElementSnapshot(ref: 1, role: "AXLink", label: "WithheldName", frame: [0, 0, 10, 10])],
+                activeApp: "com.example.app", screenAuthorized: session.textAllowed, sharing: session.sharingForBrain())
+            try await connection.sendTextRequest("Describe the current layout")
+            var asked = false
+            for await event in events {
+                if case .budgetReservation = event {
+                    asked = true
+                    if let withdrawn {
+                        #expect(Preferences(defaults: settings).update { record in
+                            record.sharing?.set(.text, SharingCompany(name: withdrawn)!, false)
+                        })
+                    }
+                    await session.handleServerEvent(event)
+                    if withdrawn != nil { break }
+                }
+                if case .taskUpdated = event.lifecycleEvent { break }
+            }
+            #expect(asked)
+            if let withdrawn { #expect(session.statusLine.contains(withdrawn)) }
+            #expect(session.isRunning == (withdrawn == nil))
+            #expect(session.unreportedReservation == (withdrawn == nil)) // Set before confirming.
+            #expect((session.committedUSD > 0) == (withdrawn == nil))
+            // Longer than the round trip, so a wrongly confirmed request would show up.
+            try await Task.sleep(for: .milliseconds(400))
+            await connection.stopAndDisconnect()
+            let sent = try String(contentsOf: requests, encoding: .utf8)
+            #expect(sent.contains("WithheldName") == (withdrawn == nil))
+            #expect(sent.isEmpty == (withdrawn != nil))
+        }
+    }
+
+    /// The real brain on this Mac. Requests to companies are only written to a file.
+    private func withRecordedBrain(voice: Bool = false, _ body: (URL, String, URL) async throws -> Void) async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let requests = folder.appending(path: "requests")
+        try Data().write(to: requests)
+        let token = BrainProcessManager.generateOwnerToken()
+        let server = Process()
+        server.executableURL = URL(fileURLWithPath: try #require(Self.python))
+        server.currentDirectoryURL = folder
+        server.environment = ["HOME": folder.path, "CANOPY_OWNER_TOKEN": token,
+                              "PYTHONPATH": root.appending(path: "brain/src").path]
+        if voice {
+            server.environment?["PYTHONPATH"] = root.appending(path: "brain/src").path + ":" + root.appending(path: "brain/tests").path
+            server.environment?["TEST_VOICE"] = "1"
+        }
+        server.arguments = ["-B", "-s", "-c", """
+        import asyncio, os, signal, httpx, websockets
+        signal.alarm(60)
+        from canopy_brain.decider import DecisionConfig
+        from canopy_brain.providers import parse_provider_spec
+        from canopy_brain.server import CanopyBrainServer
+
+        def record(request):
+            with open("requests", "ab") as output:
+                output.write(request.content)
+            return httpx.Response(503)
+
+        async def serve():
+            os.environ["GEMINI_API_KEY"] = "mock"
+            checker = DecisionConfig("openai:gpt-6-luna", allow_text=True, allow_paid=True)
+            brain = CanopyBrainServer(owner_token=os.environ["CANOPY_OWNER_TOKEN"], local_only=False,
+                                      decider_backend=checker, providers=[parse_provider_spec("gemini:gemini-3.5-flash-lite")])
+            create = brain._create
+            def offline(*args, **kwargs):
+                session, reply = create(*args, **kwargs)
+                session.decider.transport = httpx.MockTransport(record)
+                for adapter in session.router.adapters:
+                    adapter.transport = httpx.MockTransport(record)
+                return session, reply
+            brain._create = offline
+            if os.getenv("TEST_VOICE"):
+                from record_voice_sharing import recorded_voice_brain
+                brain = recorded_voice_brain(os.environ["CANOPY_OWNER_TOKEN"])
+            async with websockets.serve(brain.handle_connection, "127.0.0.1", 0) as listener:
+                with open("bound", "w") as output:
+                    output.write(str(listener.sockets[0].getsockname()[1]))
+                os.replace("bound", "port")
+                await asyncio.Future()
+
+        asyncio.run(serve())
+        """]
+        try server.run()
+        defer {
+            if server.isRunning { server.terminate() }
+            server.waitUntilExit()
+        }
+        let port = folder.appending(path: "port")
+        for _ in 0..<600 where server.isRunning && !FileManager.default.fileExists(atPath: port.path) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let url = try #require(URL(string: "ws://127.0.0.1:\(String(contentsOf: port, encoding: .utf8))/v1/session"))
+        try await body(url, token, requests)
+    }
+}

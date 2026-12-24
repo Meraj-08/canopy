@@ -59,7 +59,55 @@ struct AssistantDispatchTests {
         try await checkProviderRequests(allowOnline: false)
     }
 
-    private func checkProviderRequests(allowOnline: Bool) async throws {
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"))
+    func sharedNamesReachOnlyTheChosenCompany() async throws {
+        try await checkProviderRequests(allowOnline: true, sharingWith: .openai)
+        try await checkProviderRequests(allowOnline: true, sharingWith: .google)
+        try await checkProviderRequests(allowOnline: true, sharingWith: .anthropic)
+    }
+
+    /// Text is on and pictures are off. The window changes between the check and sending.
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          arguments: [nil] + WindowProblem.allCases.map(Optional.some))
+    func textOnlyRequestsNeedACheckedWindow(_ problem: WindowProblem?) async throws {
+        let capture = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try Data().write(to: capture)
+        defer { try? FileManager.default.removeItem(at: capture) }
+        try await withBrain(localOnly: false, capture: capture) { url, token in
+            let client = BrainConnection(url: url, ownerToken: token)
+            try await client.connect(reportTaskStarts: true, localOnly: false,
+                                     expectedProviders: ["openai:gpt-6.2-sol", "gemini:gemini-3.5-flash-lite"])
+            let events = await client.eventStream()
+            var sharing = SharingChoices()
+            sharing.set(.text, .openai, true)
+            let controls = [AXElementSnapshot(ref: 1, role: "AXButton", label: "PublicButton", frame: [0, 0, 10, 10]),
+                            AXElementSnapshot(ref: 2, role: "AXLink", label: "WithheldName", frame: [0, 0, 10, 10])]
+            let window = SuppliedWindow()
+            let stream = window.stream()
+            let verified = try #require(await stream.verifyForText())
+            problem?.happen(to: window)
+            // The same decision and messages as observeTarget.
+            let allowed = stream.allowsText(of: controls, from: window.target, scope: window.scope, verified: verified)
+            #expect(allowed == (problem == nil))
+            if allowed {
+                try await client.sendAXElements(controls, activeApp: "com.example.app",
+                                                screenAuthorized: true, sharing: sharing)
+            } else {
+                try await client.sendObservationHeld(generation: 1, reason: .windowAmbiguousOrMissing,
+                                                     scopeBundle: "com.example.app")
+            }
+            // Observe stops the task after a refusal. Asking anyway must not reveal the name either.
+            try await client.sendTextRequest("Describe the current layout")
+            for await event in events {
+                if case .taskUpdated = event.lifecycleEvent { break }
+            }
+            await client.stopAndDisconnect()
+            let sent = try String(contentsOf: capture, encoding: .utf8)
+            #expect(sent.contains("WithheldName") == (problem == nil))
+        }
+    }
+
+    private func checkProviderRequests(allowOnline: Bool, sharingWith company: SharingCompany? = nil) async throws {
         let capture = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try Data().write(to: capture)
         defer { try? FileManager.default.removeItem(at: capture) }
@@ -72,11 +120,14 @@ struct AssistantDispatchTests {
                 try await client.connect(reportTaskStarts: true, expectedProviders: providers)
             }
             let events = await client.eventStream()
+            var sharing = SharingChoices()
+            if let company { sharing.set(.text, company, true) }
             let controls = ["AXButton", "AXLink", "AXTab", "AXMenuItem", "AXCheckBox"].enumerated().map {
                 AXElementSnapshot(ref: $0.offset + 1, role: $0.element,
                                   label: $0.offset == 0 ? "PublicButton" : "WithheldName", frame: [0, 0, 10, 10])
             }
-            try await client.sendAXElements(controls, activeApp: "com.example.app", screenAuthorized: false)
+            try await client.sendAXElements(controls, activeApp: "com.example.app",
+                                            screenAuthorized: company != nil, sharing: sharing)
             try await client.sendTextRequest("Describe the current layout")
             for await event in events {
                 if case .taskUpdated = event.lifecycleEvent { break }
@@ -100,9 +151,9 @@ struct AssistantDispatchTests {
                 return
             }
             #expect(bodies.count == 2)
-            for body in bodies {
+            for (body, recipient) in zip(bodies, [SharingCompany.openai, .google]) {
                 #expect(body.contains("PublicButton"))
-                #expect(!body.contains("WithheldName"))
+                #expect(body.contains("WithheldName") == (recipient == company))
             }
         }
     }

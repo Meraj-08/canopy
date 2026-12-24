@@ -260,6 +260,7 @@ final class LiveSessionController: ObservableObject {
             companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
             return false
         }
+        if liveVoice { beginSharingForTask() }
         return true
     }
 
@@ -372,11 +373,22 @@ final class LiveSessionController: ObservableObject {
     }
     @Published private(set) var connectedProviders: [String] = []
 
+    private(set) var imageProvider: String?
+    var checkerCompany: SharingCompany?
+
     func recordConnectedProviders(_ providers: [String]) {
+        imageProvider = providers.first
+        if providers.isEmpty { checkerCompany = nil }
         connectedProviders = providers
     }
 
+    func recordActiveProvider(_ provider: String) {
+        // Automatic fallback changes the active recipient, never the explicit image route.
+        connectedProviders = [provider] + connectedProviders.filter { $0 != provider }
+    }
+
     let preferences: Preferences
+    var sharingGate = SharingGate()
     var hasPlannerModel: Bool {
         preferredPlannerModel != nil || !preferences.effective.providerChain.isEmpty
     }
@@ -559,6 +571,7 @@ final class LiveSessionController: ObservableObject {
                 (old.subscriptionAllowCloud && !next.subscriptionAllowCloud) {
                 self.plannerPrivacyChanged()
             }
+            self.savedSharingWillChange(from: old.sharing, to: next.sharing)
             self.objectWillChange.send()
         }
         voiceChoice.beforeChange = { [weak self] in

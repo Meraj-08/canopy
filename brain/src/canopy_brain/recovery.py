@@ -23,6 +23,7 @@ from .protocol import AXElement
 from .providers import (
     BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter, ModelUnavailableError, PriceUnknownError,
 )
+from .sharing import BASIC_ROLES, ScreenPrompt
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
@@ -235,11 +236,8 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
     def clean(text):
         return GUARD.quarantine(session.privacy.scrub_label(text)[0])[0][:160]
 
-    # Any cloud-capable route can fail over. Only explicit, current sharing
-    # or an entirely local session permits nearby text and content-bearing names.
-    shared = session.shares_control_context()
     # Values are intentionally excluded. AX names and tool messages are untrusted.
-    return json.dumps({
+    facts = {
         "goal": goal, "mode": session.mode.value,
         "preferences": GUARD.quarantine(session.privacy.scrub_area(session.memory_text)[0])[0][:160],
         "app": session.active_app,
@@ -249,13 +247,26 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
         "prior_steps": [[i + 1, step["state"], step["request"]] for i, step in enumerate(steps)
                         if step["state"] in ("sent", "skipped")],
         "ax_scan": session.scan_status, "transient_layer": clean(session.transient_layer or ""),
-        "controls": [
+    }
+
+    def render(shared: bool) -> str:
+        return json.dumps(facts | {"controls": [
             _same_label(e, clean, shared) | dict(ref=e.ref, role=clean(e.role),
-                 label="" if session.hides_control_name(e.ref) else clean(e.label), focused=e.focused,
+                 label=clean(e.label) if shared or e.role in BASIC_ROLES else "", focused=e.focused,
                  enabled=e.enabled, ambiguous=e.ambiguous, frame=e.frame)
             for e in _visible_controls(session)
-        ]
-    }, ensure_ascii=False, separators=(",", ":"))
+        ]}, ensure_ascii=False, separators=(",", ":"))
+
+    if session.local_only:
+        return render(True)
+    # The router picks a version for each recipient, because a backup can be
+    # another company. Nearby text and content-bearing names need its choice.
+    return ScreenPrompt(render(False), render(True) if session.shares_window() else None)
+
+
+def prompt_chars(router, prompt: str) -> int:
+    """Length of the version the router sent, for the privacy audit."""
+    return (getattr(router, "last_timing", None) or {}).get("prompt_chars", len(prompt))
 
 
 class _LiveTurn:
@@ -297,7 +308,7 @@ class _LiveTurn:
             if name.partition(":")[0] not in SUBSCRIPTION_ROUTES:
                 self.session.privacy.record_egress(provider=name, redactions=redactions,
                                                    frame_included=frame is not None,
-                                                   target_app=app, char_count=len(prompt))
+                                                   target_app=app, char_count=prompt_chars(router, prompt))
 
         system = GENERAL_SYSTEM if self.session.general_act else SYSTEM
         if frame and self.session.can_review_gesture():
@@ -737,7 +748,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if prompt is None:
                     return finish("blocked", PRIVATE_WINDOW)
                 if session.needs_shared_name(goal):
-                    return finish("blocked", SHARING_NEEDED)
+                    return finish("blocked", session.sharing_needed())
                 # A pre-action image is stale after desktop input, even when AX is fresh.
                 frame = (
                     session.latest_frame_jpeg
@@ -817,8 +828,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stale", "Capture binding changed during planning")
                 if cmd is None:
                     return finish("blocked", "Empty plan")
-                if not used.startswith("local:") and session.hides_control_name(cmd.element_ref):
-                    return finish("blocked", SHARING_NEEDED)
+                if not used.startswith("local:") and session.hides_control_name(cmd.element_ref, used):
+                    return finish("blocked", session.sharing_needed(used))
                 destination = normalize_app(cmd)
                 if cmd.kind == K.OPEN and open_conflicts_with_request(goal, cmd.args["target"]):
                     return finish("blocked", "Which app should I open? Please name only that app.")

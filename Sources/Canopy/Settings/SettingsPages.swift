@@ -153,7 +153,7 @@ extension SettingsScreen {
         if !content.recipients.isEmpty || content.backupRecipientUnknown {
             ForEach(content.recipients, id: \.self) { company in
                 OnlineSharing(company: company, text: sharing(company, \.shareText),
-                              pictures: sharing(company, \.sharePictures), nextTask: content.taskRunning, switches: content.sharingSwitches)
+                              pictures: sharing(company, \.sharePictures), nextTask: content.taskRunning, switches: content.sharingSwitches && SharingCompany(name: company) != nil)
             }
             if content.backupRecipientUnknown {
                 MessageCard("Backup model", message: "Canopy can’t tell which company your backup model uses.", tone: .caution,
