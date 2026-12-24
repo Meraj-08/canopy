@@ -1,5 +1,10 @@
 # Desktop benchmark · December 16, 2026
 
+For the separate supervised release, interruption and matched trials, see
+the [run sheet](../docs/results/README.md) and
+[observer instructions](../benchmarks/acceptance/README.md).
+The Skydive walkthrough stays outside the 180 matched attempts.
+
 Scope follows the supplied walkthrough summary and the [published chapter list](https://gridvids.com/varun-mayya/openai-skydive-live-demo-use-cases) for the [first 12 minutes](https://www.youtube.com/watch?v=nZ7w6HxRoNU). The benchmark substitutes Hindi for Kannada. The video itself was unavailable for frame-by-frame review. See [the gap analysis](benchmark.md) for the remaining work.
 
 With CANOPY_WEB_SMOKE, CANOPY_DOCUMENT_TEST and CANOPY_VISION_TEST enabled, 90 tests passed on the development Mac. The bundled demo and Field Notes smoke tests passed separately. Local mock servers accepted valid plans and verified that both model adapters reject redirects, oversized responses and unsupported instructions. Actual Ollama and LM Studio inference remains untested.
