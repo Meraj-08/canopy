@@ -217,17 +217,11 @@ extension LiveSessionController {
                     try await conn.resumeLesson()
                     return
                 }
-                let request: String
-                if let (review, selected) = notes {
+                if notes != nil {
                     guard activeMode == .dryRun, !liveEnabled, let executor, !executor.hasSensitiveContent,
-                          executor.diagnosticObservation(background: false) == target,
-                          let reviewedRequest = appNotes.request(for: review, selected: selected, target: foreground(),
-                                                                 goal: review.goal, isPrivate: conversations.isPrivate) else {
-                        throw BrainProtocolError.invalidEnvelope("App notes were not sent. Review them again in the intended window.")
+                          executor.diagnosticObservation(background: false) == target else {
+                        throw AppNotes.Failure.previewUnavailable
                     }
-                    request = reviewedRequest
-                } else {
-                    request = trimmed
                 }
                 statusLine = "Sent (\(mode.rawValue))"
                 predicate = "entry.send_request"
@@ -235,10 +229,13 @@ extension LiveSessionController {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else {
                     try await appNotes.sendTask(
-                        request, on: conn,
-                        target: notes == nil && !localReview && !external && executor?.hasSensitiveContent == false
+                        trimmed, on: conn,
+                        target: !localReview && !external && executor?.hasSensitiveContent == false
                             ? target : nil,
-                        revision: notesRevision, providers: connectedProviders,
+                        revision: notesRevision, providers: connectedProviders, selection: notes,
+                        onlineAllowed: { [weak self] in
+                            self?.taskSharing.allows(.notes, providerSpec: $0) == true
+                        },
                         isRunning: { [weak self] in
                             guard let self else { return false }
                             return self.isRunning && self.connection === conn && self.generation == requestedGeneration
@@ -257,7 +254,9 @@ extension LiveSessionController {
                 noteTextEditFailure(predicate)
                 if lessonResume != nil { return emergencyStop(reason: "Couldn’t resume the lesson in Drive") }
                 overlayController.clearGuidance()
-                if error is BudgetTrackingUnavailable {
+                if let noteFailure = error as? AppNotes.Failure {
+                    statusLine = noteFailure.localizedDescription
+                } else if error is BudgetTrackingUnavailable {
                     statusLine = "Pip can’t confirm the cost. Restart Canopy Brain before using a paid model."
                     taskView.blocker = .chargesUnclear(canAccept: false)
                 } else if case .spendingLimit = blocker {

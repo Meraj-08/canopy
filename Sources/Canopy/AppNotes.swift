@@ -1,3 +1,4 @@
+import AppKit
 import CanopyBrainClient
 import Foundation
 import SwiftUI
@@ -51,7 +52,7 @@ final class AppNotes: ObservableObject {
     }
 
     enum Failure: LocalizedError, Equatable {
-        case invalidNote, secret, limit, unavailable, invalidApp
+        case invalidNote, secret, limit, unavailable, invalidApp, previewUnavailable
 
         var errorDescription: String? {
             switch self {
@@ -60,6 +61,7 @@ final class AppNotes: ObservableObject {
             case .limit: "Remove a note before adding another. The limit is five."
             case .unavailable: "App notes storage is unavailable."
             case .invalidApp: "Choose an eligible app. Clear existing app notes before choosing a different app."
+            case .previewUnavailable: "Pip didn’t send your notes. Review them again in the intended app and choose a model allowed to use them."
             }
         }
     }
@@ -68,9 +70,9 @@ final class AppNotes: ObservableObject {
     @Published private(set) var storageUnavailable = false
     @Published private(set) var activeTaskAppName: String?
     private(set) var revision = UUID()
-    var onlineAllowed: (String) -> Bool = { _ in false }
     private var activeTaskID: UUID?
     private var activeTaskRevocation: (() -> Void)?
+    private var appActivationObserver: NSObjectProtocol?
     private let storage: any SecretStoring
     private let account = "app-notes-v1"
 
@@ -162,22 +164,32 @@ final class AppNotes: ObservableObject {
 
     func taskContext(target: DesktopTarget?, currentTarget: DesktopTarget?, isPrivate: Bool,
                      revision expectedRevision: UUID, providers: [String],
+                     selection: (Review, Set<UUID>)? = nil,
                      allowedCompany: (String) -> Bool) -> TaskContext? {
-        guard revision == expectedRevision, !isPrivate, let library, library.normalTasksEnabled,
+        guard revision == expectedRevision, !isPrivate, let library,
               let target, target.window != nil, currentTarget == target, target.bundle == library.bundle,
-              CapturePrivacyFilter().allowsWindow(bundleID: target.bundle),
-              !library.notes.isEmpty, !providers.isEmpty else { return nil }
-        let texts = library.notes.map(\.text)
+              CapturePrivacyFilter().allowsWindow(bundleID: target.bundle), !providers.isEmpty else { return nil }
+        let texts: [String]
+        if let (review, selected) = selection {
+            guard let verified = selectedTexts(for: review, selected: selected, target: target,
+                                               goal: review.goal, isPrivate: false) else { return nil }
+            texts = verified
+        } else {
+            guard library.normalTasksEnabled, !library.notes.isEmpty else { return nil }
+            texts = library.notes.map(\.text)
+        }
         guard texts.allSatisfy({ $0.utf8.count <= 16_000 && RequestGuard.allows($0) }),
               RequestGuard.allows(texts.joined(separator: "\n")) else {
             return nil
         }
         let localVendors: Set<String> = ["ollama", "lmstudio", "vllm"]
+        let firstPartyVendors: Set<String> = ["openai", "anthropic", "gemini"]
         var company: String?
         for provider in providers {
             let vendor = String(provider.prefix(while: { $0 != ":" }))
             if localVendors.contains(vendor) { continue }
-            guard allowedCompany(provider), company == nil || company == vendor else { return nil }
+            guard firstPartyVendors.contains(vendor), allowedCompany(provider),
+                  company == nil || company == vendor else { return nil }
             company = vendor
         }
         return TaskContext(target: target, appName: library.name, texts: texts,
@@ -186,20 +198,26 @@ final class AppNotes: ObservableObject {
 
     func sendTask(_ goal: String, on connection: BrainConnection, target: DesktopTarget?,
                   revision expectedRevision: UUID, providers: [String],
+                  selection: (Review, Set<UUID>)?,
+                  onlineAllowed: @escaping @MainActor (String) -> Bool,
                   isRunning: @escaping @MainActor () -> Bool,
                   currentTarget: @escaping @MainActor () -> DesktopTarget?,
                   isPrivate: @escaping @MainActor () -> Bool,
                   revoke: @escaping @MainActor () -> Void) async throws {
-        guard let target, library?.normalTasksEnabled == true else {
-            return try await connection.sendTextRequest(goal)
+        func sendWithoutNotes() async throws {
+            guard selection == nil else { throw Failure.previewUnavailable }
+            try await connection.sendTextRequest(goal)
+        }
+        guard let target, selection != nil || library?.normalTasksEnabled == true else {
+            return try await sendWithoutNotes()
         }
         let supportsNotes = await connection.supportsAppNotes
         guard isRunning(), currentTarget() == target else { throw CancellationError() }
         guard supportsNotes,
               let context = taskContext(target: target, currentTarget: target, isPrivate: isPrivate(),
-                                        revision: expectedRevision, providers: providers,
+                                        revision: expectedRevision, providers: providers, selection: selection,
                                         allowedCompany: onlineAllowed) else {
-            return try await connection.sendTextRequest(goal)
+            return try await sendWithoutNotes()
         }
         let onlineProviders = context.company.map { company in
             providers.filter { $0.hasPrefix(company + ":") }
@@ -223,6 +241,7 @@ final class AppNotes: ObservableObject {
     func trackTask(_ context: TaskContext, isRunning: @escaping @MainActor () -> Bool,
                    isCurrent: @escaping @MainActor () -> Bool,
                    revoke: @escaping @MainActor () -> Void) -> UUID {
+        if let activeTaskID { finishTask(activeTaskID) }
         let id = UUID()
         activeTaskID = id
         activeTaskAppName = context.appName
@@ -230,6 +249,14 @@ final class AppNotes: ObservableObject {
             guard let self, self.activeTaskID == id else { return }
             self.finishTask(id)
             if isRunning() { revoke() }
+        }
+        appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.activeTaskID == id, !isCurrent() else { return }
+                self.activeTaskRevocation?()
+            }
         }
         Task { @MainActor [weak self] in
             while let self, self.activeTaskID == id {
@@ -249,6 +276,10 @@ final class AppNotes: ObservableObject {
 
     private func finishTask(_ id: UUID) {
         guard activeTaskID == id else { return }
+        if let appActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appActivationObserver)
+            self.appActivationObserver = nil
+        }
         activeTaskID = nil
         activeTaskRevocation = nil
         activeTaskAppName = nil
@@ -263,11 +294,8 @@ final class AppNotes: ObservableObject {
 
     func request(for review: Review, selected: Set<UUID>, target: DesktopTarget?,
                  goal: String, isPrivate: Bool) -> String? {
-        guard review.revision == revision, review.target == target, review.goal == goal,
-              let current = self.review(target: target, goal: goal, isPrivate: isPrivate),
-              !selected.isEmpty, selected.isSubset(of: Set(current.notes.map(\.id))) else { return nil }
-        let notes = current.notes.filter { selected.contains($0.id) }.map(\.text)
-        guard notes.allSatisfy(RequestGuard.allows) else { return nil }
+        guard let notes = selectedTexts(for: review, selected: selected, target: target,
+                                        goal: goal, isPrivate: isPrivate) else { return nil }
         let formatted = notes.map { "• " + $0 }.joined(separator: "\n")
         return """
         Goal:
@@ -276,5 +304,14 @@ final class AppNotes: ObservableObject {
         User-selected preview notes for \(review.target.bundle):
         \(formatted)
         """
+    }
+
+    private func selectedTexts(for review: Review, selected: Set<UUID>, target: DesktopTarget?,
+                               goal: String, isPrivate: Bool) -> [String]? {
+        guard review.revision == revision, review.target == target, review.goal == goal,
+              let current = self.review(target: target, goal: goal, isPrivate: isPrivate),
+              !selected.isEmpty, selected.isSubset(of: Set(current.notes.map(\.id))) else { return nil }
+        let notes = current.notes.filter { selected.contains($0.id) }.map(\.text)
+        return notes.allSatisfy(RequestGuard.allows) ? notes : nil
     }
 }

@@ -41,6 +41,14 @@ struct AppNotesTests {
                                                  target: editor, goal: goal, isPrivate: false))
         #expect(request.contains(goal) && request.contains(bundle) && request.contains(note))
         #expect(!request.contains("Unselected example"))
+        let selection = (review, Set([review.notes[0].id]))
+        func reviewedContext(_ providers: [String]) -> AppNotes.TaskContext? {
+            notes.taskContext(target: editor, currentTarget: editor, isPrivate: false,
+                              revision: notes.revision, providers: providers, selection: selection,
+                              allowedCompany: { _ in false })
+        }
+        #expect(reviewedContext(["ollama:fixture"])?.texts == [note])
+        #expect(reviewedContext(["openai:fixture"]) == nil)
     }
 
     @Test func normalTasksRequireSeparateOptInAndKeepHindiText() throws {

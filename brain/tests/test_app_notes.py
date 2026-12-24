@@ -13,6 +13,7 @@ from canopy_brain.egress.policy import EgressViolation
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, make_owner_proof
 from canopy_brain.providers import parse_provider_spec
 from canopy_brain.server import APP_NOTES_CAPABILITY, BrainSession, CanopyBrainServer
+from canopy_brain.sharing import SharingChoices
 
 
 APP = "example.editor"
@@ -42,8 +43,7 @@ class AppNotesTests(unittest.IsolatedAsyncioTestCase):
         specs = [parse_provider_spec(provider) for provider in providers or ("ollama:fixture",)]
         self.session.router = AppNotesRouter(specs, budget=self.session.budget,
                                              transport=httpx.MockTransport(handle))
-        if hasattr(self.session.router, "notes_allowed"):
-            self.session.router.notes_allowed = lambda vendor: self.session.sharing.allows_notes(vendor)
+        self.session.router.notes_allowed = lambda vendor: self.session.sharing.allows_notes(vendor)
 
     def prompt(self, index=0):
         messages = json.loads(self.requests[index].content)["messages"]
@@ -94,11 +94,7 @@ class AppNotesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests, [])
 
     async def test_cloud_permission_is_rechecked_before_fallback(self):
-        class Sharing:
-            def allows_notes(self, vendor):
-                return vendor == "openai"
-
-        self.session.sharing = Sharing()
+        self.session.sharing = SharingChoices.from_wire({"openai": {"notes": True}})
         self.install_router(lambda _: httpx.Response(503), "openai:gpt-4o-mini", "anthropic:claude-sonnet-4")
         with patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {"openai:gpt-4o-mini": (1.0, 1.0)}), \
                 task_app_notes(read_app_notes(dict(self.payload, company="openai"), self.session)):
@@ -106,6 +102,19 @@ class AppNotesTests(unittest.IsolatedAsyncioTestCase):
                 await self.session.run_task(GOAL)
         self.assertEqual([request.url.host for request in self.requests], ["api.openai.com"])
         self.assertEqual(self.prompt()[0]["app_notes"], HINDI)
+
+    async def test_company_choice_withdrawn_before_model_dispatch(self):
+        self.session.sharing = SharingChoices.from_wire({"openai": {"notes": True}})
+        self.install_router(lambda _: planner_response('say "Ready"'), "openai:gpt-4o-mini")
+
+        async def withdraw():
+            self.session.sharing = SharingChoices()
+
+        self.session.router.before_planner_turn = withdraw
+        with task_app_notes(read_app_notes(dict(self.payload, company="openai"), self.session)):
+            with self.assertRaises(EgressViolation):
+                await self.session.run_task(GOAL)
+        self.assertEqual(self.requests, [])
 
     async def test_note_cannot_approve_a_send(self):
         self.session.mode = ExecutionMode.DRIVE

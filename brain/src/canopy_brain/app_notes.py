@@ -3,7 +3,6 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-import json
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -45,10 +44,8 @@ class AppNotes:
         # first-party endpoint for cloud APIs; brokers cannot identify a recipient.
         if vendor in LOCAL_VENDORS:
             return True
-        sharing = getattr(self.session, "sharing", None)
-        allows_app_notes = getattr(sharing, "allows_notes", None)
         return (vendor == self.company and host is not None and host == _COMPANY_HOSTS.get(vendor)
-                and callable(allows_app_notes) and allows_app_notes(vendor) is True)
+                and self.session.sharing.allows_notes(vendor))
 
 
 def read_app_notes(data: object, session: "BrainSession") -> AppNotes | None:
@@ -81,20 +78,6 @@ def task_app_notes(notes: AppNotes | None):
         current_app_notes.reset(token)
 
 
-def planner_context(prompt: str, system: str, role: str) -> tuple[str, str]:
-    notes = current_app_notes.get()
-    if notes is None or role != "planner":
-        return prompt, system
-    check_app_notes_current()
-    # Canopy's planner prompt is a JSON object with a separate goal field.
-    def add_preferences(text: str) -> str:
-        payload = json.loads(text)
-        payload["app_notes"] = "\n".join(notes.texts)
-        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-
-    return add_preferences(prompt), system + _INSTRUCTIONS
-
-
 def check_app_notes_current() -> None:
     notes = current_app_notes.get()
     if notes is not None and not notes.valid():
@@ -104,8 +87,7 @@ def check_app_notes_current() -> None:
 class AppNotesRouter(ModelRouter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if hasattr(self, "notes_for"):
-            self.notes_for = self._notes_for_vendor
+        self.notes_for = self._notes_for_vendor
 
     @staticmethod
     def _notes_for_vendor(vendor: str) -> str | None:
@@ -117,9 +99,8 @@ class AppNotesRouter(ModelRouter):
 
     async def prepare_plan_lines(self, *, prompt, system, frame_jpeg, role="planner",
                                  timeout_s=45.0, on_submit=None):
-        if self.__dict__.get("notes_for") is None:
-            prompt, system = planner_context(prompt, system, role)
-        elif role == "planner" and current_app_notes.get() is not None:
+        check_app_notes_current()
+        if role == "planner" and current_app_notes.get() is not None:
             system += _INSTRUCTIONS
         return await super().prepare_plan_lines(prompt=prompt, system=system, frame_jpeg=frame_jpeg,
                                                 role=role, timeout_s=timeout_s, on_submit=on_submit)
