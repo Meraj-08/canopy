@@ -35,6 +35,10 @@ class EgressPolicy:
             raise EgressViolation(f"Missing host in URL: {url!r}")
 
         is_loopback = host in LOOPBACK_HOSTS
+        if vendor == "deepseek":
+            if self.local_only_mode or url != "https://api.deepseek.com/chat/completions":
+                raise EgressViolation("Unapproved DeepSeek destination")
+            return
         if vendor in LOCAL_VENDORS:
             if not is_loopback:
                 raise EgressViolation(f"Local vendor {vendor!r} restricted to loopback, got {host!r}")

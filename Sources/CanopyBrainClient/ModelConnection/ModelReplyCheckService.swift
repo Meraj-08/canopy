@@ -2,12 +2,16 @@ import Foundation
 
 /// Only reviewed text APIs have a stored account for this check.
 public enum ModelReplyAccount: String, Sendable {
+    case deepseek = "DEEPSEEK_API_KEY"
+    case compatible = "CANOPY_COMPATIBLE_API_KEY"
     case openai = "OPENAI_API_KEY"
     case anthropic = "ANTHROPIC_API_KEY"
     case gemini = "GEMINI_API_KEY"
 
     public init?(provider: String) {
         switch provider {
+        case "deepseek": self = .deepseek
+        case "compatible": self = .compatible
         case "openai": self = .openai
         case "anthropic": self = .anthropic
         case "gemini": self = .gemini
@@ -17,6 +21,8 @@ public enum ModelReplyAccount: String, Sendable {
 
     var recipient: String {
         switch self {
+        case .deepseek: "DeepSeek"
+        case .compatible: "" // Requires the specific server below.
         case .openai: "OpenAI"
         case .anthropic: "Anthropic"
         case .gemini: "Google"
@@ -29,6 +35,7 @@ public struct ModelReplyAuthorization: Sendable, Equatable {
     public let model: PlannerModelSelection
     public let account: ModelReplyAccount
     public let sessionID, requestID: UUID
+    public internal(set) var compatible: CompatibleServer? = nil
 }
 
 /// Sharing approval covers only the fixed test sentence. The app retains
@@ -38,15 +45,18 @@ public struct ModelReplyConsent: Sendable {
     public let recipient: String
     public let useApproved, sharingApproved, billingApproved: Bool
     public let maxSpendUSD: Double
+    public let compatible: CompatibleServer?
 
     public init(model: PlannerModelSelection, recipient: String, useApproved: Bool,
-                sharingApproved: Bool, billingApproved: Bool, maxSpendUSD: Double) {
+                sharingApproved: Bool, billingApproved: Bool, maxSpendUSD: Double,
+                compatible: CompatibleServer? = nil) {
         self.model = model
         self.recipient = recipient
         self.useApproved = useApproved
         self.sharingApproved = sharingApproved
         self.billingApproved = billingApproved
         self.maxSpendUSD = maxSpendUSD
+        self.compatible = compatible
     }
 }
 
@@ -56,6 +66,10 @@ public struct ModelReplyProof: Sendable, Equatable {
     var keyRevision: UUID? = nil
     /// Conservative amount to count against the API spending limit.
     public internal(set) var reservedUSD: Double = 0
+    /// Catalog cost of reported usage, not an invoice or a refund of the reservation.
+    public internal(set) var usageUSD: Double? = nil
+    public var usageDifferenceUSD: Double? { usageUSD.map { $0 - reservedUSD } }
+    public internal(set) var compatible: CompatibleServer? = nil
 }
 
 public enum ModelReplyCheckError: LocalizedError, Equatable {
@@ -106,13 +120,15 @@ private struct ReplyRequest: Encodable, Sendable {
     let model: String
     let local_only, verified_local, reservation_notice: Bool
     let consent: Consent?
+    let compatible: CompatibleServer?
 }
 
 private struct ReplyResult: Decodable {
     let schema_version: Int
     let request_id, session_id: UUID
     let model, code: String
-    let reserved_usd: Double?
+    let reserved_usd, usage_usd: Double?
+    let recipient: String?
 }
 
 /// One instance per settings/onboarding context. Cancel on key saves or deletions, selection, privacy or
@@ -160,7 +176,11 @@ public actor ModelReplyCheckService {
         cancel()
         try Task.checkCancellation()
         let account = ModelReplyAccount(provider: model.routeID)
-        let recipient = account?.recipient ?? ModelAccountCheck(rawValue: model.routeID)?.recipient
+        let server = consent?.compatible
+        guard (account == .compatible) == (server != nil), server == nil || server?.selection == model else {
+            throw ModelReplyCheckError.rejected("consent_required")
+        }
+        let recipient = server?.recipient ?? account?.recipient ?? ModelAccountCheck(rawValue: model.routeID)?.recipient
         let local = ["ollama", "lmstudio", "vllm"].contains(model.routeID)
         guard PlannerModelSelection(providerSpec: model.providerSpec) == model,
               local || recipient != nil else { throw ModelReplyCheckError.rejected("unsupported") }
@@ -175,21 +195,25 @@ public actor ModelReplyCheckService {
                   consent.useApproved, consent.sharingApproved, consent.billingApproved else {
                 throw ModelReplyCheckError.rejected("consent_required")
             }
+            if server?.priceKnown == false || (account == .deepseek &&
+                ![HostedModel.deepSeekFlash.selection, HostedModel.deepSeekPro.selection].contains(model)) {
+                throw ModelReplyCheckError.rejected("price_unknown")
+            }
             guard account == nil || (consent.maxSpendUSD.isFinite && consent.maxSpendUSD > 0) else {
                 throw ModelReplyCheckError.rejected("budget_exceeded")
             }
             approval = .init(model: model.providerSpec, recipient: consent.recipient,
                              use: true, sharing: true, billing: true, max_usd: account == nil ? nil : consent.maxSpendUSD)
         }
-        let revision = account.flatMap { keyRevision($0.rawValue) }
+        let revision = account.flatMap { keyRevision(server?.keychainAccount ?? $0.rawValue) }
         let id = UUID()
         let request = ReplyRequest(request_id: id, session_id: sessionID, model: model.providerSpec,
                                    local_only: localOnly, verified_local: local && verifiedLocal,
-                                   reservation_notice: account != nil, consent: approval)
+                                   reservation_notice: account != nil, consent: approval, compatible: server)
         current = id
         let task = Task.detached(priority: .userInitiated) { [root, configureAPI, helperTimeout] in
             let authorization = account.map {
-                ModelReplyAuthorization(model: model, account: $0, sessionID: sessionID, requestID: id)
+                ModelReplyAuthorization(model: model, account: $0, sessionID: sessionID, requestID: id, compatible: server)
             }
             return try await ModelConnectionService.run(
                 request, root: root, module: "canopy_brain.connection_reply",
@@ -219,7 +243,7 @@ public actor ModelReplyCheckService {
         func validated(_ line: Data) throws -> ReplyResult {
             guard let result = try? JSONDecoder().decode(ReplyResult.self, from: line),
                   result.schema_version == 1, result.request_id == id, result.session_id == sessionID,
-                  result.model == model.providerSpec else { throw ModelConnectionError.invalidReport }
+                  result.model == model.providerSpec, result.recipient == server?.recipient else { throw ModelConnectionError.invalidReport }
             let amount = result.reserved_usd ?? 0
             guard amount.isFinite, amount >= 0, amount <= (approval?.max_usd ?? 0) else {
                 throw ModelConnectionError.invalidReport
@@ -266,9 +290,11 @@ public actor ModelReplyCheckService {
             if amount > 0 { throw ModelReplyCheckError.rejected("cancelled", reservedUSD: amount) }
             throw CancellationError()
         }
-        guard revision == account.flatMap({ keyRevision($0.rawValue) }) else {
+        guard revision == account.flatMap({ keyRevision(server?.keychainAccount ?? $0.rawValue) }) else {
             throw ModelReplyCheckError.rejected("key_changed", reservedUSD: amount)
         }
-        return ModelReplyProof(model: model, sessionID: sessionID, keyRevision: revision, reservedUSD: amount)
+        return ModelReplyProof(model: model, sessionID: sessionID, keyRevision: revision, reservedUSD: amount,
+                               usageUSD: result.usage_usd.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil },
+                               compatible: server)
     }
 }

@@ -23,6 +23,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+from .compatible import CompatibleServer
 from .egress.catalog import DECISIONS_RATE, MODEL_CATALOG, UNAVAILABLE
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 from .provider_routes import Billing, Capability, RouteRequest, select_route
@@ -35,6 +36,7 @@ class ProviderSpec:
     model: str
     base_url: str | None = None
     key_env: str | None = None
+    compatible: CompatibleServer | None = None
 
     @property
     def full_name(self) -> str:
@@ -42,6 +44,8 @@ class ProviderSpec:
 
 
 DEFAULT_KEY_ENVS: dict[str, str] = {
+    "deepseek": "DEEPSEEK_API_KEY",
+    "compatible": "CANOPY_COMPATIBLE_API_KEY",
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "gemini": "GEMINI_API_KEY",
@@ -49,6 +53,7 @@ DEFAULT_KEY_ENVS: dict[str, str] = {
 }
 
 DEFAULT_BASE_URLS: dict[str, str] = {
+    "deepseek": "https://api.deepseek.com",
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
@@ -91,7 +96,8 @@ def _price_key(vendor: str, model: str, role: str = "planner", inputs: int = 0) 
     return _tier(key, inputs)
 
 
-def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str | None = None) -> ProviderSpec:
+def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str | None = None,
+                        compatible: CompatibleServer | None = None) -> ProviderSpec:
     if ":" not in spec:
         raise ValueError(f"Provider spec must be 'vendor:model', got {spec!r}")
     vendor, model = spec.split(":", 1)
@@ -101,7 +107,19 @@ def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str 
         raise ValueError("Unsupported planner provider")
     if not vendor or not model:
         raise ValueError(f"Invalid provider spec: {spec!r}")
+    if vendor == "compatible":
+        if compatible is None:
+            try:
+                compatible = CompatibleServer(**json.loads(os.environ.get("CANOPY_COMPATIBLE_SERVER", "{}")))
+            except (ValueError, TypeError, OverflowError):
+                raise ValueError("Choose a compatible server") from None
+        if model != compatible.model or base_url is not None or key_env is not None:
+            raise ValueError("Choose the approved server and model")
+        base_url = compatible.base_url
+    elif compatible is not None or (vendor == "deepseek" and (key_env or base_url)):
+        raise ValueError("Unexpected server override")
     return ProviderSpec(
+        compatible=compatible,
         vendor=vendor,
         model=model,
         base_url=base_url or DEFAULT_BASE_URLS.get(vendor),
@@ -236,6 +254,7 @@ def compute_route_digest(
                 "model": s.model,
                 "base_url": s.base_url or "",
                 "key_env": s.key_env or "",
+                **({"rates": s.compatible.rates} if s.compatible else {}),
             }
             for s in specs
         ],
@@ -260,6 +279,7 @@ class BudgetReservation:
     status: str = "pending"  # pending | settled | released | failed_pending | usage_pending
     actual_usd: float = 0.0
     reason: str = ""
+    custom_rates: tuple[float, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -348,11 +368,16 @@ class BudgetGuard:
         model: str = "",
         role: str = "planner",
         awaits_recording: bool = False,
+        server: CompatibleServer | None = None,
     ) -> BudgetReservation:
         if vendor not in LOCAL_VENDORS and vendor not in subscription.SUBSCRIPTION_ROUTES:
             self.check_api_price()
         pricing = _price_key(vendor, model, role, max_in_tok)
-        est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
+        rates = server.rates if vendor == "compatible" and server and server.model == model else None
+        if rates:
+            est_usd = (max(0, max_in_tok) * rates[0] + max(0, max_out_tok) * rates[1]) / 1_000_000
+        else:
+            est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
         # A negotiated session must not acquire a second, untracked paid path.
         if self.record_spend and est_usd > 0 and not awaits_recording:
             raise BudgetExceededError("Cannot confirm this request's cost")
@@ -383,6 +408,7 @@ class BudgetGuard:
             model=model,
             role=role,
             reserved_usd=est_usd,
+            custom_rates=rates,
             reserved_tokens=est_tok,
             status="pending",
         )
@@ -392,10 +418,10 @@ class BudgetGuard:
         return res
 
     async def reserve_recorded(self, vendor: str, max_in_tok: int, max_out_tok: int, *,
-                               model: str, role: str) -> BudgetReservation:
+                               model: str, role: str, server: CompatibleServer | None = None) -> BudgetReservation:
         """Return only after the owner has counted the upper bound, before submission."""
         reservation = self.reserve(vendor, max_in_tok, max_out_tok, model=model,
-                                   role=role, awaits_recording=True)
+                                   role=role, awaits_recording=True, server=server)
         if self.record_spend and reservation.reserved_usd > 0:
             try:
                 await self.record_spend(self.spent_usd + self.reserved_usd)
@@ -416,12 +442,18 @@ class BudgetGuard:
             return
         pricing = _price_key(res.vendor, res.model, res.role, in_tok)
         read_rate, write_rate = CACHE_RATES.get(pricing, (None, None))
+        if res.custom_rates:
+            # Custom rates cover all input tokens without a cache discount.
+            read_rate = res.custom_rates[0]
         if (cache_read and read_rate is None) or (cache_creation and write_rate is None):
             self.price_unknown = True
             self.mark_usage_unknown(res)
             return
         ordinary = in_tok - cache_read - cache_creation
-        actual = self.estimate_usd(pricing, ordinary, out_tok)
+        if res.custom_rates:
+            actual = (ordinary * res.custom_rates[0] + out_tok * res.custom_rates[1]) / 1_000_000
+        else:
+            actual = self.estimate_usd(pricing, ordinary, out_tok)
         actual += (cache_read * (read_rate or 0) + cache_creation * (write_rate or 0)) / 1_000_000
         self.cache_read_tokens += cache_read
         self.cache_creation_tokens += cache_creation
@@ -537,7 +569,19 @@ class BaseAdapter:
         return None
 
     def _validate_destination(self, url: str) -> None:
-        if self.egress is not None:
+        if self.spec.vendor in {"deepseek", "compatible"}:
+            if self.spec.key_env != DEFAULT_KEY_ENVS[self.spec.vendor]:
+                raise EgressViolation("Unexpected account")
+            policy = self.egress or EgressPolicy()
+            if self.spec.vendor == "compatible":
+                server = self.spec.compatible
+                if not server or server.model != self.spec.model or url != server.recipient or policy.local_only_mode:
+                    raise EgressViolation("Unapproved server")
+                if not server.rates:
+                    raise PriceUnknownError()
+                return
+            policy.validate_url(url, vendor=self.spec.vendor)
+        elif self.egress is not None:
             self.egress.validate_url(url, vendor=self.spec.vendor)
 
     def _check_redirect(self, origin_url: str, resp: httpx.Response) -> None:
@@ -726,6 +770,8 @@ class OpenAICompatibleAdapter(_SSEAdapter):
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if key := self.api_key():
             headers["Authorization"] = f"Bearer {key}"
+        elif self.spec.vendor in {"deepseek", "compatible"}:
+            raise PermissionError("Add a key for this account")
 
         user_content: Any
         if frame_jpeg:
@@ -747,6 +793,9 @@ class OpenAICompatibleAdapter(_SSEAdapter):
                 {"role": "user", "content": user_content},
             ],
         }
+        if self.spec.vendor == "deepseek":
+            payload["thinking"] = {"type": "disabled"}
+            payload["stream_options"] = {"include_usage": True}
         if self.spec.vendor == "openai" and self.endpoint_url() == f"{DEFAULT_BASE_URLS['openai']}/chat/completions":
             payload["stream_options"] = {"include_usage": True}
             if self.spec.full_name in _RATES:
@@ -778,7 +827,8 @@ class OpenAICompatibleAdapter(_SSEAdapter):
             else:
                 details = reported.get("prompt_tokens_details") or {}
                 if isinstance(details, dict):
-                    usage.update(input=inputs, output=outputs, read=details.get("cached_tokens", 0),
+                    read = reported.get("prompt_cache_hit_tokens", 0) if self.spec.vendor == "deepseek" else 0
+                    usage.update(input=inputs, output=outputs, read=details.get("cached_tokens", read),
                                  creation=details.get("cache_write_tokens", 0))
 
 
@@ -953,6 +1003,8 @@ class SubscriptionPlannerAdapter(BaseAdapter):
 
 
 def validate_subscription_chain(specs: list[ProviderSpec]) -> bool:
+    if len(specs) > 1 and any(s.vendor in {"deepseek", "compatible"} for s in specs):
+        raise ValueError("Choose this API account on its own.")
     has_subscription = any(s.vendor in subscription.SUBSCRIPTION_ROUTES for s in specs)
     if has_subscription and any(
         s.vendor not in subscription.SUBSCRIPTION_ROUTES
@@ -1046,6 +1098,8 @@ class ModelRouter:
         if not self.specs or self.has_subscription:
             return False
         primary = self.specs[0]
+        if primary.compatible:
+            return primary.compatible.rates is None
         return _price_key(primary.vendor, primary.model) not in MODEL_PRICING_PER_1M
 
     def select_subscription(self, specs: list[ProviderSpec], *, managed_billing: bool = False) -> None:
@@ -1079,7 +1133,10 @@ class ModelRouter:
             raise EgressViolation(f"Local-only privacy mode blocks remote vendor {vendor!r}")
         url = adapter.endpoint_url()
         if url:
-            self.egress.validate_url(url, vendor=vendor)
+            if vendor in {"deepseek", "compatible"}:
+                adapter._validate_destination(url)
+            else:
+                self.egress.validate_url(url, vendor=vendor)
 
     async def stream_plan(
         self,
@@ -1145,8 +1202,14 @@ class ModelRouter:
         # A retired choice requires reselection even if privacy or cooldown would skip it.
         if self.primary_unavailable:
             raise ModelUnavailableError()
-        if frame_jpeg and self.adapters is not adapters:
-            raise ImageRouteError()
+        if frame_jpeg:
+            if self.adapters is not adapters:
+                raise ImageRouteError()
+            primary = adapters[0].spec
+            if primary.vendor in {"deepseek", "compatible"}:
+                entry = _RATES.get(primary.full_name)
+                if not entry or not entry.vision:
+                    raise ImageRouteError()
         return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters)
 
     async def _prepared_lines(
@@ -1207,7 +1270,7 @@ class ModelRouter:
             async with asyncio.timeout_at(deadline):
                 res = await self.budget.reserve_recorded(
                     adapter.spec.vendor, input_allowance, _MAX_OUTPUT_TOKENS,
-                    model=adapter.spec.model, role=role,
+                    model=adapter.spec.model, role=role, server=adapter.spec.compatible,
                 )
 
             started_ns = time.monotonic_ns()

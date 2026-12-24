@@ -14,7 +14,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(catalog), len(MODEL_CATALOG))
         for entry in catalog.values():
             self.assertTrue(entry.source.startswith("https://"))
-            self.assertEqual(entry.checked, "2026-12-22")
+            self.assertEqual(entry.checked, "2026-12-24" if entry.vendor == "deepseek" else "2026-12-22")
         for options in ({}, {"privacy_mode": "strict_local"}, {"budget_tier": "high"}):
             stack = recommend_stack(**options)
             self.assertEqual(stack["live"], "disabled")

@@ -638,7 +638,8 @@ public actor BrainProcessManager {
     public func start(
         plan: BrainLaunchPlan,
         secrets: any SecretStoring,
-        verifiedExternalModelPath: String? = nil
+        verifiedExternalModelPath: String? = nil,
+        approvedHostedModel: HostedModel? = nil
     ) throws {
         stop()
         let token = Self.generateOwnerToken()
@@ -646,8 +647,6 @@ public actor BrainProcessManager {
         guard readiness.isReady else {
             throw BrainProcessError.readinessFailed(readiness)
         }
-        self.ownerToken = token
-        self.activePlan = plan
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: plan.executablePath)
@@ -671,11 +670,14 @@ public actor BrainProcessManager {
             verifiedExternalModelPath: verifiedExternalModelPath,
             managedVoiceRoutes: true
         )
-        for keyName in Self.knownKeyEnvVars {
+        try Self.configureHostedAccount(in: &env, plan: plan, approved: approvedHostedModel, secrets: secrets)
+        for keyName in Self.knownKeyEnvVars where approvedHostedModel == nil {
             if let value = try? secrets.getSecret(for: keyName), !value.isEmpty {
                 env[keyName] = value
             }
         }
+        self.ownerToken = token
+        self.activePlan = plan
         proc.environment = env
 
         let logURL = URL(fileURLWithPath: plan.logFilePath)
