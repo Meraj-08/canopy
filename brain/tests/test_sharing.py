@@ -10,19 +10,25 @@ from unittest.mock import patch
 
 import httpx
 
-from canopy_brain.decider import DecisionConfig
+from canopy_brain import decider
+from canopy_brain.commands import parse_command
+from canopy_brain.decider import DecisionConfig, DecisionKind
 from canopy_brain.dispatch import DesktopDispatch
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel
 from canopy_brain.providers import ModelRouter, SharingOffError, parse_provider_spec
+from canopy_brain.safety import SafetyDecision
 from canopy_brain.server import BrainSession
 from canopy_brain.sharing import COMPANIES, COMPANY_NAMES, ScreenPrompt, SharingChoices
+from canopy_brain.streaming_risk import StreamingRiskPipeline
 from canopy_brain.subscription import SUBSCRIPTION_ROUTES
 
 if __package__:
+    from . import test_000_no_real_keys  # noqa: F401
     from .test_edit_review import ReviewFixture
     from .test_provider_streaming import Body, delta
     from .test_subscription_runtime import adapter
 else:
+    import test_000_no_real_keys  # noqa: F401
     from test_edit_review import ReviewFixture
     from test_provider_streaming import Body, delta
     from test_subscription_runtime import adapter
@@ -211,6 +217,62 @@ class RecordedRequests(SharingFixture):
             self.assertEqual(s.hides_from_decider(2), hidden)
             self.assertFalse(s.hides_from_decider(1))
 
+    def checker(self, sharing, **options):
+        """A session with the optional online checker, on recorded requests."""
+        s = self.session("ollama", sharing=sharing, mode=ExecutionMode.DRIVE, drive_consent=True,
+                         decider_backend=DecisionConfig("openai:gpt-6-luna", allow_text=True, allow_paid=True), **options)
+        s.decider.transport = httpx.MockTransport(self.handle)
+        return s
+
+    async def test_online_checker_follows_the_current_choice(self):
+        for sharing, window, sends in ((choices(openai="text"), True, True), (choices(openai="text"), False, False),
+                                       (choices(google="text", anthropic="text"), True, False)):
+            self.requests.clear()
+            s = self.checker(sharing, window=window)
+            decision = await s.decider.decide(DecisionKind.IS_RISKY, {"line": "click #1", "element_label": "KeepName"})
+            self.assertTrue(decision.answer)  # Off, or an unusable recorded answer: always the cautious result.
+            self.assertEqual([v for v, _ in self.requests], ["openai"] * sends)
+
+    async def test_checker_choice_turned_off_after_the_question_was_built(self):
+        for path in ("command", "stream"):
+            s = self.checker(choices(openai="text"))
+            build = decider._projection
+
+            def turn_off(*args):
+                s.sharing = SharingChoices()
+                return build(*args)
+
+            command = parse_command("click #1")
+            with patch.object(decider, "_projection", side_effect=turn_off) as projected:
+                if path == "command":
+                    asked = []
+
+                    async def native(raw):
+                        event = Envelope.from_json(raw)
+                        asked.append(event.data["args"].get("review"))
+                        s.desktop.receive(Envelope("action.result", dict(
+                            cmd_id=event.data["cmd_id"], ok=False, verified=False, message="Declined",
+                            dispatch_certainty="not_sent"), session=s.session_id))
+
+                    s.desktop = DesktopDispatch(s.session_id, native, 5)
+                    s.enable_general_act()
+                    await s.process_command(command)
+                    self.assertEqual(asked, ["required"])
+                else:
+                    async with StreamingRiskPipeline(s) as risk:
+                        await risk.submit(command)
+                        self.assertEqual((await risk.wait_for_check()).decision, SafetyDecision.CONFIRM)
+                projected.assert_called_once()
+            self.assertEqual(self.requests, [])
+            self.assertEqual(s.budget.reserved_usd, 0)
+
+    async def test_checker_never_gets_speech(self):
+        s = self.checker(choices(openai="text pictures notes"))
+        s.live.start()
+        for text, final in (("Canopy find my travel", False), ("Canopy find my travel plans", True)):
+            await s.live.on_partial_transcript(text, is_final=final)
+        self.assertEqual(self.requests, [])
+
 
 class AppNotes(SharingFixture):
     NOTE = "Always use the blue template"
@@ -258,13 +320,81 @@ class AppNotes(SharingFixture):
             self.assertNotIn("gemini", [v for v, _ in self.requests])
             self.assertIsNone(s.router.notes_company)  # The next task starts fresh.
 
-    async def test_resumed_task_stays_with_its_company(self):
-        s = self.noted("gemini", sharing=choices(google="notes"))
-        with s.router.task_scope():
-            s.router.notes_company = "openai"
-            with self.assertRaises(SharingOffError):
-                await s.router.stream_plan(prompt="{}")
-        self.assertEqual(self.requests, [])
+    def resumable(self, *vendors):
+        s = self.noted(*vendors, mode=ExecutionMode.DRIVE, drive_consent=True,
+                       sharing=choices(openai="notes text", google="notes text"))
+
+        async def native(raw):
+            event = Envelope.from_json(raw)
+            s.active_app = "com.apple.Notes"
+            s.update_elements(list(s.elements.values()), window_id=42)
+            s.desktop.receive(Envelope("action.result", dict(
+                cmd_id=event.data["cmd_id"], ok=True, verified=True, evidence="Foreground app verified",
+                dispatch_certainty="observed_effect"), session=s.session_id))
+
+        s.desktop = DesktopDispatch(s.session_id, native, 5)
+        s.scope_id, s.scan_status, s.active_app = "scope", "complete", "com.apple.Notes"
+        s.update_elements(list(s.elements.values()), window_id=42)
+        s.enable_general_act()
+        return s
+
+    async def pause(self, *vendors):
+        """Runs a real first step, then stops the task while the model plans the second."""
+        s = self.resumable(*vendors)
+        self.answer = "open Notes\n"
+        planning = asyncio.Event()
+        turns = []
+
+        async def second_turn():
+            turns.append(1)
+            if len(turns) == 2:
+                planning.set()
+                await asyncio.Future()
+
+        s.router.before_planner_turn = second_turn
+        job = asyncio.create_task(s.run_task('open Notes then type "Thursday"'))
+        await asyncio.wait_for(planning.wait(), 2)
+        [task] = s.tasks.values()
+        s.stop_all()
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+        saved = s.checkpoint(task)
+        self.answer = 'say "Check the note"\n'
+        return saved
+
+    async def test_resumed_task_stays_with_the_company_that_used_the_notes(self):
+        routes = ("openai", "gemini")
+        saved = await self.pause(*routes)
+        self.assertEqual(self.notes_sent(), [("openai", True)])
+        self.assertEqual(saved[-1], "openai")
+
+        self.requests.clear()
+        self.failing = {"openai"}
+        task = (await self.resumable(*routes).resume_task(saved, "resume"))["task"]
+        self.assertEqual({v for v, _ in self.requests}, {"openai"})  # The backup got nothing.
+        self.assertEqual(task["status"], "blocked", task)
+        self.assertIn("app notes", task["summary"])
+
+    async def test_resumed_task_continues_with_the_same_company(self):
+        saved = await self.pause("openai", "gemini")
+        self.requests.clear()
+        s = self.resumable("openai", "gemini")
+        await s.resume_task(saved, "resume")
+        self.assertEqual({v for v, _ in self.requests}, {"openai"})
+        # Pausing again still remembers it.
+        [task] = s.tasks.values()
+        self.assertEqual(s.checkpoint(task)[-1], "openai")
+
+    async def test_checkpoint_without_a_notes_record_only_continues_on_this_mac(self):
+        for route, sent in (("openai", set()), ("ollama", {"ollama"})):
+            self.failing = set()
+            saved = await self.pause(route)
+            self.requests.clear()
+            task = (await self.resumable(route).resume_task(saved[:-1], "resume"))["task"]
+            self.assertEqual({v for v, _ in self.requests}, sent)
+            if not sent:
+                self.assertEqual(task["status"], "blocked")
+                self.assertIn("app notes", task["summary"])
 
     async def test_review_and_unscoped_calls_carry_no_notes(self):
         s = self.noted("openai", sharing=choices(openai="notes"))

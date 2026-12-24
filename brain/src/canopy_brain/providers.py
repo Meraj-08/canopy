@@ -1058,14 +1058,21 @@ class ModelRouter:
             self._task_route.set(0)
 
     @contextmanager
-    def task_scope(self):
+    def task_scope(self, notes_company: str | None = None):
+        """One task. A resumed task passes the company that already used its app notes."""
         token = self._task_route.set(0)
-        notes = self._notes_company.set([None])
+        tie = [notes_company]
+        notes = self._notes_company.set(tie)
         try:
-            yield
+            yield tie
         finally:
             self._notes_company.reset(notes)
             self._task_route.reset(token)
+
+    @property
+    def notes_tie(self) -> list[str | None] | None:
+        """The running task's own record of notes_company. It outlives the scope for a later resume."""
+        return self._notes_company.get()
 
     @property
     def notes_company(self) -> str | None:

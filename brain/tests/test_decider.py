@@ -16,9 +16,15 @@ from canopy_brain.egress import EgressPolicy
 from canopy_brain.live import LiveSession, LiveState
 from canopy_brain.providers import BudgetGuard
 
+if __package__:
+    from . import test_000_no_real_keys  # noqa: F401
+else:
+    import test_000_no_real_keys  # noqa: F401
+
 CLOUD = DecisionConfig("openai:gpt-6-luna", allow_text=True, allow_paid=True)
 STRUCTURED = DecisionConfig("structured:vllm:fixture/model", allow_text=True)
 SPEECH = {"transcript": "Canopy open Notes"}
+CLAIM = {"expect": "Notes", "actual": "Canopy opened Notes"}
 ACTION = {"line": "click #1", "element_label": "Share"}
 
 
@@ -29,7 +35,7 @@ def decisions(answer):
                            output_tokens_details=dict(reasoning_tokens=0)))
 
 
-def predicate(name="is_for_me", p=0.98):
+def predicate(name="verify_evidence", p=0.98):
     return decisions(dict(type="predicate", name=name, probability=p))
 
 
@@ -57,8 +63,8 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         self.requests.append(request)
         return httpx.Response(200, json=self.response)
 
-    def engine(self, config=CLOUD, handler=None):
-        return DecisionEngine(config, budget=self.budget, egress=self.policy,
+    def engine(self, config=CLOUD, handler=None, sharing=lambda: True):
+        return DecisionEngine(config, budget=self.budget, egress=self.policy, sharing=sharing,
                               transport=httpx.MockTransport(handler or self.respond))
 
     async def test_local_default_and_strong_local_results_do_not_send(self):
@@ -85,10 +91,10 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests, [])
         self.assertEqual(self.budget.reservations, [])
 
-    async def test_ga_predicate_transcript_only_and_veto(self):
+    async def test_ga_predicate_sends_only_its_fields_and_veto(self):
         self.response = predicate(p=0.03)
         engine = self.engine()
-        decision = await engine.decide(K.IS_FOR_ME, dict(**SPEECH, audio=b"raw", frame=b"jpeg",
+        decision = await engine.decide(K.VERIFY_EVIDENCE, dict(**CLAIM, audio=b"raw", frame=b"jpeg",
                                                         api_key="fixture", route="other", extra="private"))
         self.assertFalse(decision.answer)
         self.assertEqual(decision.backend, CLOUD.backend)
@@ -98,10 +104,11 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         payload = json.loads(request.content)
         self.assertEqual(set(payload), {"model", "input", "questions"})
         self.assertEqual(payload["model"], "gpt-6-luna")
-        self.assertEqual(json.loads(payload["input"]), SPEECH)
+        self.assertEqual(json.loads(payload["input"]), {"expected": CLAIM["expect"], "observed": CLAIM["actual"]})
         [question] = payload["questions"]
-        self.assertEqual(question, dict(type="predicate", name="is_for_me",
-                                        instructions="Is this speech a request directed at Canopy, not side talk?"))
+        self.assertEqual(question, dict(type="predicate", name="verify_evidence",
+                                        instructions="Does the observation establish the expected state, "
+                                                     "without negation or contradiction?"))
         [reservation] = self.budget.reservations
         self.assertEqual((reservation.role, reservation.status, self.budget.input_tokens), ("decider", "settled", 42))
         [audit] = engine.privacy.audit_log()
@@ -156,7 +163,7 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
     async def test_structured_loopback_json_schema_no_credentials(self):
         self.policy.local_only_mode = True
         with patch("canopy_brain.decision_adapters.os.getenv", side_effect=AssertionError):
-            for kind, context, answer in ((K.IS_RISKY, ACTION, "sensitive"), (K.IS_FOR_ME, SPEECH, False)):
+            for kind, context, answer in ((K.IS_RISKY, ACTION, "sensitive"), (K.VERIFY_EVIDENCE, CLAIM, False)):
                 self.response = structured(json.dumps(dict(answer=answer, confidence=0.92)))
                 decision = await self.engine(STRUCTURED).decide(kind, context)
                 self.assertEqual(decision.backend, STRUCTURED.backend)
@@ -170,7 +177,7 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
                 schema = body["response_format"]["json_schema"]["schema"]
                 self.assertFalse(schema["additionalProperties"])
                 self.assertEqual(schema["required"], ["answer", "confidence"])
-                expected = {"type": "boolean"} if kind == K.IS_FOR_ME else {"type": "string", "enum": list(RiskChoice)}
+                expected = {"type": "boolean"} if kind == K.VERIFY_EVIDENCE else {"type": "string", "enum": list(RiskChoice)}
                 self.assertEqual(schema["properties"]["answer"], expected)
         self.assertEqual(self.budget.spent_usd, 0)
         self.assertEqual(self.budget.calls, 2)
@@ -182,19 +189,19 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
             (CLOUD, K.IS_RISKY, ACTION, invalid_choice),
             (CLOUD, K.IS_RISKY, ACTION, choice("approve")),
             (CLOUD, K.IS_RISKY, ACTION, predicate("is_risky", 0.0)),
-            (CLOUD, K.IS_FOR_ME, SPEECH, predicate("wrong")),
-            (CLOUD, K.IS_FOR_ME, SPEECH, predicate(p=True)),
-            (CLOUD, K.IS_FOR_ME, SPEECH, predicate(p=1.01)),
-            (CLOUD, K.IS_FOR_ME, SPEECH, predicate(p=0.55)),
-            (CLOUD, K.IS_FOR_ME, SPEECH, decisions(dict(type="refusal", name="is_for_me"))),
-            (CLOUD, K.IS_FOR_ME, SPEECH, dict(predicate(), usage={"input_tokens": True, "output_tokens": 0})),
-            (CLOUD, K.IS_FOR_ME, SPEECH, dict(predicate(), model="other")),
-            (CLOUD, K.IS_FOR_ME, SPEECH, dict(predicate(), answers=predicate()["answers"] * 2)),
-            (STRUCTURED, K.IS_FOR_ME, SPEECH, structured('{"answer":"true","confidence":1}')),
-            (STRUCTURED, K.IS_FOR_ME, SPEECH, structured('{"answer":true,"confidence":NaN}')),
-            (STRUCTURED, K.IS_FOR_ME, SPEECH, structured('{"answer":true,"confidence":1,"text":"go"}')),
-            (STRUCTURED, K.IS_FOR_ME, SPEECH, structured('{"answer":false,"answer":true,"confidence":1}')),
-            (STRUCTURED, K.IS_FOR_ME, SPEECH, structured('{"answer":true,"confidence":1}', tool_calls=[{}])),
+            (CLOUD, K.VERIFY_EVIDENCE, CLAIM, predicate("wrong")),
+            (CLOUD, K.VERIFY_EVIDENCE, CLAIM, predicate(p=True)),
+            (CLOUD, K.VERIFY_EVIDENCE, CLAIM, predicate(p=1.01)),
+            (CLOUD, K.VERIFY_EVIDENCE, CLAIM, predicate(p=0.55)),
+            (CLOUD, K.VERIFY_EVIDENCE, CLAIM, decisions(dict(type="refusal", name="verify_evidence"))),
+            (CLOUD, K.VERIFY_EVIDENCE, CLAIM, dict(predicate(), usage={"input_tokens": True, "output_tokens": 0})),
+            (CLOUD, K.VERIFY_EVIDENCE, CLAIM, dict(predicate(), model="other")),
+            (CLOUD, K.VERIFY_EVIDENCE, CLAIM, dict(predicate(), answers=predicate()["answers"] * 2)),
+            (STRUCTURED, K.VERIFY_EVIDENCE, CLAIM, structured('{"answer":"true","confidence":1}')),
+            (STRUCTURED, K.VERIFY_EVIDENCE, CLAIM, structured('{"answer":true,"confidence":NaN}')),
+            (STRUCTURED, K.VERIFY_EVIDENCE, CLAIM, structured('{"answer":true,"confidence":1,"text":"go"}')),
+            (STRUCTURED, K.VERIFY_EVIDENCE, CLAIM, structured('{"answer":false,"answer":true,"confidence":1}')),
+            (STRUCTURED, K.VERIFY_EVIDENCE, CLAIM, structured('{"answer":true,"confidence":1}', tool_calls=[{}])),
             (STRUCTURED, K.IS_RISKY, ACTION, structured('{"answer":"approved","confidence":1}')),
         ):
             with self.subTest(response=response):
@@ -206,14 +213,14 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
     async def test_private_or_unbounded_input_and_policy_block_before_credentials(self):
         with patch("canopy_brain.decision_adapters.os.getenv", side_effect=AssertionError):
             for text in ("password abc", "api_key=fixture", "sk-" + "a"*30, "OTP 123456", "a"*1100):
-                result = await self.engine().decide(K.IS_FOR_ME, dict(transcript="Canopy open " + text))
+                result = await self.engine().decide(K.VERIFY_EVIDENCE, dict(expect="Notes", actual="Canopy opened Notes " + text))
                 self.assertFalse(result.answer)
                 self.assertNotIn(text, repr(result))
             self.policy.local_only_mode = True
             self.assertTrue((await self.engine().decide(K.IS_RISKY, ACTION)).answer)
         self.policy.local_only_mode = False
         del os.environ["OPENAI_API_KEY"]
-        self.assertFalse((await self.engine().decide(K.IS_FOR_ME, SPEECH)).answer)
+        self.assertFalse((await self.engine().decide(K.VERIFY_EVIDENCE, CLAIM)).answer)
         self.assertEqual(self.requests, [])
         self.assertFalse(self.budget.reservations)
 
@@ -253,7 +260,7 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stopped.is_set())
         started.clear()
         stopped.clear()
-        task = asyncio.create_task(self.engine(handler=stall).decide(K.IS_FOR_ME, SPEECH))
+        task = asyncio.create_task(self.engine(handler=stall).decide(K.VERIFY_EVIDENCE, CLAIM))
         await asyncio.wait_for(started.wait(), 1)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -262,17 +269,26 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.budget.failed_attempts, 2)
         self.assertTrue(all(r.status == "failed_pending" for r in self.budget.reservations))
 
+    def slow_live(self, started, release):
+        """Speech is judged on this Mac, so only a slowed local answer can arrive late."""
+        engine = self.engine()
+        decide = engine.decide
+
+        async def slow(*args):
+            result = await decide(*args)
+            started.set()
+            await release.wait()
+            return result
+
+        engine.decide = slow
+        live = LiveSession(decider=engine)
+        live.start()
+        return live
+
     async def test_partial_supersedes_delayed_final_even_below_start_threshold(self):
         for original in ("open Notes", "Canopy find my travel plans"):
             started, release = asyncio.Event(), asyncio.Event()
-
-            async def delayed(request):
-                started.set()
-                await release.wait()
-                return self.respond(request)
-
-            live = LiveSession(decider=self.engine(handler=delayed))
-            live.start()
+            live = self.slow_live(started, release)
             task = asyncio.create_task(live.on_partial_transcript(original, is_final=True))
             await asyncio.wait_for(started.wait(), 1)
             await live.on_partial_transcript("open Safari")
@@ -282,24 +298,47 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(e.kind == "early_action" or "handoff_to_planner" in e.data for e in live.events))
 
     async def test_late_positive_cannot_resume_stopped_live_session(self):
-        started = asyncio.Event()
-        release = asyncio.Event()
-
-        async def delayed(request):
-            started.set()
-            await release.wait()
-            return self.respond(request)
-
-        live = LiveSession(decider=self.engine(handler=delayed))
-        live.start()
+        started, release = asyncio.Event(), asyncio.Event()
+        live = self.slow_live(started, release)
         task = asyncio.create_task(live.on_partial_transcript("open Notes", is_final=True))
         await asyncio.wait_for(started.wait(), 1)
         await live.on_partial_transcript("Stop", is_final=True)
         release.set()
         await task
         self.assertEqual(live.state, LiveState.STOPPED)
-        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests, [])
         self.assertTrue(all(event.kind == "state" for event in live.events))
+
+    async def test_speech_is_never_sent_to_a_checker(self):
+        for config in (CLOUD, STRUCTURED):
+            live = LiveSession(decider=self.engine(config))
+            live.start()
+            for text, final in (("Canopy find my", False), ("Canopy find my travel plans", True),
+                                ("what is the weather today?", True), ("open Notes", True)):
+                await live.on_partial_transcript(text, is_final=final)
+            decision = await self.engine(config).decide(K.IS_FOR_ME, SPEECH)
+            self.assertEqual((decision.answer, decision.backend), (True, "local"))
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.budget.reservations, [])
+
+    async def test_choice_is_asked_again_right_before_sending(self):
+        asked = []
+
+        def turned_off():
+            asked.append(self.budget.reservations[-1].status)  # Asked after the price was reserved.
+            return False
+
+        for sharing in (turned_off, None):
+            decision = await self.engine(sharing=sharing).decide(K.IS_RISKY, ACTION)
+            self.assertEqual((decision.answer, decision.reason, decision.backend), (True, "sharing_off", "local"))
+        self.assertEqual(asked, ["pending"])
+        self.assertEqual(self.requests, [])
+        self.assertEqual({r.status for r in self.budget.reservations}, {"released"})
+        self.assertEqual((self.budget.reserved_usd, self.budget.calls), (0, 0))
+        # A model on this Mac does not need a company choice.
+        self.response = structured('{"answer":"routine","confidence":0.9}')
+        await self.engine(STRUCTURED, sharing=turned_off).decide(K.IS_RISKY, ACTION)
+        self.assertEqual(len(self.requests), 1)
 
     async def test_transport_cannot_suppress_caller_cancellation(self):
         started = asyncio.Event()
@@ -311,7 +350,7 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
             except asyncio.CancelledError:
                 return self.respond(request)
 
-        task = asyncio.create_task(self.engine(handler=stubborn).decide(K.IS_FOR_ME, SPEECH))
+        task = asyncio.create_task(self.engine(handler=stubborn).decide(K.VERIFY_EVIDENCE, CLAIM))
         await asyncio.wait_for(started.wait(), 1)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):

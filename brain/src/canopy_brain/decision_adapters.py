@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Any
@@ -16,7 +17,7 @@ import httpx
 
 from .egress import EgressPolicy
 from .egress.catalog import OPENAI_DECIDER as OPENAI
-from .providers import BudgetGuard
+from .providers import BudgetGuard, SharingOffError
 from .safety import PrivacyShield
 
 
@@ -159,8 +160,12 @@ def _structured_answer(q: Question, result: dict) -> Answer:
 
 async def ask(config: DecisionConfig, q: Question, data: str, *, budget: BudgetGuard,
               egress: EgressPolicy, privacy: PrivacyShield,
-              transport: httpx.AsyncBaseTransport | None = None) -> Answer:
-    """Send one bounded projection. Retain the reservation on any uncertain outcome."""
+              transport: httpx.AsyncBaseTransport | None = None,
+              allowed: Callable[[], bool] | None = None) -> Answer:
+    """Send one bounded projection. Retain the reservation on any uncertain outcome.
+
+    An online model also needs `allowed`, the user's current choice for its company.
+    """
     cloud = config.backend == OPENAI
     if not config.allow_text or (cloud and not config.allow_paid):
         raise PermissionError("Decision consent missing")
@@ -191,6 +196,10 @@ async def ask(config: DecisionConfig, q: Question, data: str, *, budget: BudgetG
         async with asyncio.timeout(config.timeout_s) as deadline:
             async with httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False,
                                          timeout=config.timeout_s) as client:
+                # Last check before any bytes leave. The choice may have changed since the question was built.
+                if cloud and (allowed is None or not allowed()):
+                    budget.release(reservation, "sharing_off")
+                    raise SharingOffError("Sharing is off for this company")
                 privacy.record_egress(provider=config.backend, redactions={}, frame_included=False,
                                       target_app=None, char_count=len(data))
                 async with client.stream("POST", url, headers=headers, content=body) as response:
