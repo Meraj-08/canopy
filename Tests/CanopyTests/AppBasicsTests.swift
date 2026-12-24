@@ -395,6 +395,7 @@ struct DataRemovalServiceTests {
             let before = try archive.list()
             let confirmation = service.requestDeletion(of: .history)
             #expect(throws: RemovalError.self) { try service.delete(.history, confirmation: confirmation) }
+            #expect(service.lastError?.contains("Another copy of Canopy") == true)
             #expect(throws: ReceiptArchive.Failure.busy) { try archive.append(before[0]) }
             #expect(FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
             #expect(try archive.list() == before)
@@ -422,7 +423,9 @@ struct DataRemovalServiceTests {
     }
 
     @Test func footprintListsExpectedPathsKeysAndPermissions() {
-        #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("Previous History") })
+        for item in ["Previous History/", ".owner", ".lock", ".clear-original"] {
+            #expect(CanopyFootprint.filesAndFolders.contains { $0.path.hasSuffix("RunHistory/" + item) })
+        }
         #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("Conversations/history.json") })
         #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("RunHistory/receipts.json") })
         #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("Library/Logs/Canopy/brain.log") })

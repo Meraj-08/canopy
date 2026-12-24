@@ -780,6 +780,26 @@ struct HistoryTests {
         #expect(kit.store.conversations.map(\.title) == ["New"])
     }
 
+    @Test func settingsDeletionForgetsOnlySavedHistoryAndResetsRevision() throws {
+        for privateMode in [false, true] {
+            let kit = kit()
+            defer { try? FileManager.default.removeItem(at: kit.folder) }
+            addTask(kit.store, "Old")
+            kit.store.setPrivate(privateMode)
+            if privateMode { addTask(kit.store, "Private") }
+            kit.store.savedHistoryWasDeleted()
+            #expect(kit.store.selectedConversation?.title == (privateMode ? "Private" : "Old"))
+            try ConversationHistoryFile(url: kit.file).remove()
+            kit.store.savedHistoryWasDeleted()
+            if privateMode { #expect(kit.store.selectedConversation?.title == "Private") }
+            kit.store.setPrivate(false)
+            #expect(kit.store.conversations.isEmpty)
+            addTask(kit.store, "New")
+            kit.store.reload()
+            #expect(kit.store.conversations.map(\.title) == ["New"])
+        }
+    }
+
     @Test func externalRevisionRefusesSaveAndClear() throws {
         let kit = kit()
         defer { try? FileManager.default.removeItem(at: kit.folder) }

@@ -360,13 +360,21 @@ final class DataRemovalService: ObservableObject {
         let archive = makeRunHistoryArchive()
         do {
             return try archive.withOwnership {
-                guard try !archive.hasPendingClear() else { throw ReceiptArchive.Failure.busy }
+                if try archive.hasPendingClear() {
+                    let message = "Canopy couldn’t finish clearing history. Open History to try again or start fresh."
+                    lastError = message
+                    throw RemovalError.deleteFailed(message)
+                }
                 return try deleteOwnedHistory(conversationsFD: conversationsFD, archive: archive)
             }
         } catch let error as RemovalError {
             throw error
+        } catch ReceiptArchive.Failure.busy {
+            let message = "Another copy of Canopy is using your history. Quit that copy and try again."
+            lastError = message
+            throw RemovalError.deleteFailed(message)
         } catch {
-            let message = "Canopy can’t clear history right now. Close any other copy of Canopy and check History."
+            let message = "Canopy can’t open your history. Check folder permissions and try again."
             lastError = message
             throw RemovalError.deleteFailed(message)
         }

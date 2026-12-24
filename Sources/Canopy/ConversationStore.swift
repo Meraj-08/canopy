@@ -289,6 +289,23 @@ final class ConversationStore: ObservableObject {
         return true
     }
 
+    /// Settings removed the saved file. Leave the private session and its draft alone.
+    func savedHistoryWasDeleted() {
+        guard ownsHistory, isPrivate || (active.isEmpty && canChangeSelection()) else { return }
+        do {
+            guard try file?.read() == nil else { return }
+            loadedRevision = Self.revision(nil)
+            unsavedFinish = false
+            saved = History()
+            unreadable = false
+            failure = nil
+            if !isPrivate { onSelectionChange?() }
+        } catch {
+            unreadable = true
+            failure = .open
+        }
+    }
+
     func setPrivate(_ enabled: Bool) {
         guard enabled != isPrivate, canChangeSelection() else { return }
         if enabled {
