@@ -243,11 +243,16 @@ enum PanelCopy {
     /// "OpenAI", "OpenAI or Anthropic", "OpenAI, Anthropic or xAI".
     /// Callers pass a nonempty list. There is no stand-in company.
     static func companyList(_ names: [String]) -> String {
-        switch names.count {
+        var seen = Set<String>()
+        var unique: [String] = []
+        for name in names where seen.insert(name.lowercased()).inserted {
+            unique.append(name)
+        }
+        switch unique.count {
         case 0: ""
-        case 1: names[0]
-        case 2: "\(names[0]) or \(names[1])"
-        default: names.dropLast().joined(separator: ", ") + " or " + names[names.count - 1]
+        case 1: unique[0]
+        case 2: "\(unique[0]) or \(unique[1])"
+        default: unique.dropLast().joined(separator: ", ") + " or " + unique[unique.count - 1]
         }
     }
 

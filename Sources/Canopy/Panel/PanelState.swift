@@ -119,31 +119,36 @@ struct RecipientLine: Equatable {
     static let unknownWarning = "Canopy doesn't know every company that may receive a task."
 
     static func make(main: SavedPlace, backup: SavedPlace) -> RecipientLine {
-        let knownMain = knownName(main)
-        let knownBackup = knownName(backup)
+        let mainCompany = company(main)
+        let backupCompany = company(backup)
+        let mainLocal = isLocal(main)
+        let backupLocal = isLocal(backup)
         let mainMissing = isUnknown(main)
         let backupMissing = isUnknown(backup)
-        let who = PanelCopy.companyList([knownMain, knownBackup].compactMap { $0 })
+        let who = PanelCopy.companyList([mainCompany, backupCompany].compactMap { $0 })
         let named = who.isEmpty ? nil : who
         if mainMissing || backupMissing {
             return RecipientLine(who: named, warning: unknownWarning, mayGrant: false,
-                                 spoken: speak(knownMain: knownMain, knownBackup: knownBackup,
+                                 spoken: speak(named: named, mainLocal: mainLocal, backupLocal: backupLocal,
                                                mainMissing: mainMissing, backupMissing: backupMissing))
         }
+        if mainLocal || backupLocal, named == nil {
+            return RecipientLine(who: nil, warning: nil, mayGrant: true, spoken: "Tasks stay on this Mac.")
+        }
         guard let named else { return RecipientLine(who: nil, warning: nil, mayGrant: false, spoken: nil) }
+        // A local slot is not named. One company is named once.
         return RecipientLine(who: named, warning: nil, mayGrant: true, spoken: "A task may go to \(named).")
     }
 
-    private static func knownName(_ place: SavedPlace) -> String? {
-        switch place {
-        case .onThisMac:
-            return "On this Mac"
-        case .company(let name):
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
-        case .none, .unknown, .blank:
-            return nil
-        }
+    private static func company(_ place: SavedPlace) -> String? {
+        guard case .company(let name) = place else { return nil }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func isLocal(_ place: SavedPlace) -> Bool {
+        if case .onThisMac = place { return true }
+        return false
     }
 
     private static func isUnknown(_ place: SavedPlace) -> Bool {
@@ -155,24 +160,30 @@ struct RecipientLine: Equatable {
     }
 
     /// One sentence for the footer, the names prompt and a running correction.
-    private static func speak(knownMain: String?, knownBackup: String?,
+    private static func speak(named: String?, mainLocal: Bool, backupLocal: Bool,
                               mainMissing: Bool, backupMissing: Bool) -> String {
-        switch (knownMain, knownBackup, mainMissing, backupMissing) {
-        case let (main?, nil, false, true):
-            "A task may go to \(main), and to a backup model whose company Canopy can't tell."
-        case let (nil, backup?, true, false):
-            "A task may go to a model whose company Canopy can't tell, and to \(backup)."
-        case let (main?, backup?, true, true):
-            "A task may go to \(main), and to \(backup). Canopy can't tell every company."
-        case (_, _, true, true):
-            "Canopy can't tell which company a task may go to."
-        case (nil, nil, true, false):
-            "A task may go to a model whose company Canopy can't tell."
-        case (nil, nil, false, true):
-            "A task may go to a backup model whose company Canopy can't tell."
-        default:
-            unknownWarning
+        if backupMissing, !mainMissing {
+            if let named, !mainLocal {
+                return "A task may go to \(named), and to a backup model whose company Canopy can't tell."
+            }
+            if mainLocal {
+                return "Tasks may stay on this Mac, and a backup model's company Canopy can't tell."
+            }
+            return "A task may go to a backup model whose company Canopy can't tell."
         }
+        if mainMissing, !backupMissing {
+            if let named, !backupLocal {
+                return "A task may go to a model whose company Canopy can't tell, and to \(named)."
+            }
+            if backupLocal {
+                return "A model's company Canopy can't tell, and tasks may stay on this Mac."
+            }
+            return "A task may go to a model whose company Canopy can't tell."
+        }
+        if let named {
+            return "A task may go to \(named). Canopy can't tell every company."
+        }
+        return "Canopy can't tell which company a task may go to."
     }
 }
 

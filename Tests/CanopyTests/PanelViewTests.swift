@@ -462,9 +462,9 @@ struct PanelViewTests {
         case ("unknown", "company"), ("blank", "company"):
             "A task may go to a model whose company Canopy can't tell, and to Anthropic."
         case ("mac", "unknown"), ("mac", "blank"):
-            "A task may go to On this Mac, and to a backup model whose company Canopy can't tell."
+            "Tasks may stay on this Mac, and a backup model's company Canopy can't tell."
         case ("unknown", "mac"), ("blank", "mac"):
-            "A task may go to a model whose company Canopy can't tell, and to On this Mac."
+            "A model's company Canopy can't tell, and tasks may stay on this Mac."
         case ("none", "unknown"), ("none", "blank"):
             "A task may go to a backup model whose company Canopy can't tell."
         case ("unknown", "none"), ("blank", "none"):
@@ -500,11 +500,11 @@ struct PanelViewTests {
                     #expect(!line.mayGrant, Comment(rawValue: cell))
                 } else {
                     #expect(line.mayGrant, Comment(rawValue: cell))
-                    if mainName == "company" { #expect(line.who?.contains("OpenAI") == true, Comment(rawValue: cell)) }
-                    if backupName == "company" { #expect(line.who?.contains("Anthropic") == true, Comment(rawValue: cell)) }
-                    if mainName == "mac" || backupName == "mac" { #expect(line.who?.contains("On this Mac") == true, Comment(rawValue: cell)) }
+                    #expect(line.text == expectedKnown(mainName, backupName), Comment(rawValue: cell))
+                    #expect(line.text?.contains("A task may go to On this Mac") != true, Comment(rawValue: cell))
                 }
                 #expect(line.text?.contains("the company that runs your model") != true, Comment(rawValue: cell))
+                #expect(line.text?.contains("OpenAI or OpenAI") != true, Comment(rawValue: cell))
                 for var state in states {
                     state.savedRecipients = saved
                     state.model = nil
@@ -516,6 +516,29 @@ struct PanelViewTests {
                     #expect(PanelCopy.recipients(state) == line.text, Comment(rawValue: cell))
                 }
             }
+        }
+        let same = SavedRecipients(main: .company("OpenAI"), backup: .company("openai"))
+        #expect(same.line.text == "A task may go to OpenAI.")
+        let bothHere = SavedRecipients(main: .onThisMac, backup: .onThisMac)
+        #expect(bothHere.line.text == "Tasks stay on this Mac.")
+        let localThenOnline = SavedRecipients(main: .onThisMac, backup: .company("Anthropic"))
+        #expect(localThenOnline.line.text == "A task may go to Anthropic.")
+        let onlineThenLocal = SavedRecipients(main: .company("OpenAI"), backup: .onThisMac)
+        #expect(onlineThenLocal.line.text == "A task may go to OpenAI.")
+    }
+
+    private func expectedKnown(_ main: String, _ backup: String) -> String {
+        switch (main, backup) {
+        case ("none", "mac"), ("mac", "none"), ("mac", "mac"):
+            "Tasks stay on this Mac."
+        case ("none", "company"), ("mac", "company"):
+            "A task may go to Anthropic."
+        case ("company", "none"), ("company", "mac"):
+            "A task may go to OpenAI."
+        case ("company", "company"):
+            "A task may go to OpenAI or Anthropic."
+        default:
+            ""
         }
     }
 
