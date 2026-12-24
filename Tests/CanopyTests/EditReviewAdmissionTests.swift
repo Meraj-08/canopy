@@ -6,6 +6,50 @@ import Testing
 struct EditReviewAdmissionTests {
     private let now = ContinuousClock.now
 
+    @Test func originalDocumentSurvivesReplanAndResume() {
+        typealias File = EditDestination<Int>
+        let original = File(pid: 12, window: 1, title: "Draft", document: "file:///a/Draft")
+        let other = File(pid: 12, window: 2, title: "Draft", document: "file:///b/Draft")
+        let entry = UUID()
+        var task = TaskDocument<Int>()
+        task.begin(entry: entry, resuming: false, observed: original)
+        #expect(task.matches(entry: entry, current: original))
+        #expect(original.name == "/a/Draft")
+        #expect(!task.matches(entry: entry, current: nil))
+        #expect(!task.matches(entry: entry, current: other))
+        for changed in [
+            File(pid: 12, window: 2, title: "Draft", document: original.document),
+            File(pid: 12, window: 1, title: "Draft", document: other.document),
+            File(pid: 12, window: 1, title: "Renamed", document: original.document),
+            File(pid: 13, window: 1, title: "Draft", document: original.document)
+        ] {
+            #expect(!task.matches(entry: entry, current: changed))
+        }
+        task.begin(entry: entry, resuming: false, observed: other)
+        #expect(!task.matches(entry: entry, current: other))
+        let resumed = UUID()
+        task.begin(entry: resumed, resuming: true, observed: other)
+        #expect(!task.matches(entry: resumed, current: other))
+        #expect(!task.matches(entry: entry, current: original))
+        #expect(task.matches(entry: resumed, current: original))
+        task.created(entry: entry, verified: other)
+        #expect(!task.matches(entry: resumed, current: other))
+        task.created(entry: resumed, verified: other)
+        #expect(task.matches(entry: resumed, current: other))
+        #expect(!task.matches(entry: resumed, current: original))
+    }
+
+    @Test func missingOriginalCannotBeRecoveredFromTheFrontWindow() {
+        let entry = UUID()
+        let current = EditDestination(pid: 12, window: 2, title: "Draft", document: "")
+        var task = TaskDocument<Int>()
+        task.begin(entry: entry, resuming: true, observed: current)
+        #expect(!task.matches(entry: entry, current: current))
+        let fresh = UUID()
+        task.begin(entry: fresh, resuming: false, observed: current)
+        #expect(task.matches(entry: fresh, current: current))
+    }
+
     private func ticket(_ id: String = "review-1", generation: Int = 1,
                         revision: UInt64 = 1) -> EditReviewAdmission.Ticket {
         .init(reviewID: id, taskID: "task-1", generation: generation, revision: revision,

@@ -161,6 +161,20 @@ struct ActionRiskTests {
         for label in ["Helvetica", "Owner", "Delete", "Anyone with the link"] { #expect(choose(label, in: "Zoom") == .ask) }
     }
 
+    @Test func driveAsksForPageControlsEvenAfterSharingStops() {
+        let link = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari", web: true,
+                               url: "https://example.com/docs", page: "https://example.com/")
+        let search = RiskControl(role: "AXButton", label: "Search", bundle: "com.apple.Safari",
+                                 web: true, form: .search)
+        for control in [link, search] {
+            #expect(ActionRisk.press(control) == .run)
+            #expect(ActionRisk.drivePress(control).asks)
+            var secure = control
+            secure.secure = true
+            #expect(ActionRisk.drivePress(secure) == ActionRisk.press(secure))
+        }
+    }
+
     @Test func onlyPlainLinksWithinOneSiteRun() {
         func link(_ url: String?, _ label: String = "Read more", from page: String? = "https://example.com/start") -> Outcome {
             press(label, role: "AXLink") { $0.url = url; $0.page = page; $0.web = true }

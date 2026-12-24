@@ -1,4 +1,29 @@
+import ApplicationServices
+import CanopyBrainClient
 import Foundation
+
+/// Replanning never grants a new destination. Resume has a new conversation
+/// entry but inherits the original window, even if it has since closed.
+struct TaskDocument<Window: Equatable> {
+    private var entry: UUID?
+    private var original: EditDestination<Window>?
+
+    mutating func begin(entry: UUID, resuming: Bool, observed: EditDestination<Window>?) {
+        guard self.entry != entry else { return }
+        self.entry = entry
+        if !resuming { original = observed }
+    }
+
+    mutating func created(entry: UUID, verified: EditDestination<Window>?) {
+        guard self.entry == entry else { return }
+        original = verified
+    }
+
+    func matches(entry: UUID?, current: EditDestination<Window>?) -> Bool {
+        guard let entry, entry == self.entry, let original, original.name != nil else { return false }
+        return original == current
+    }
+}
 
 /// A panel decision belongs to one request and one native task generation.
 struct EditReviewAdmission {
@@ -12,6 +37,7 @@ struct EditReviewAdmission {
 
     enum Decision: Equatable { case approve, decline, expired }
 
+    var document = TaskDocument<AXUIElement>()
     private var pending: Ticket?
     private var presented = Set<String>()
 

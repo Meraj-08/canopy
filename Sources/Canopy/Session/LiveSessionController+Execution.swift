@@ -9,6 +9,16 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
+    func checkEditDestination(_ executor: DesktopActionExecutor) -> Bool {
+        guard activeMode == .drive, !external else { return true }
+        guard editReviews.document.matches(entry: currentTurn?.entryID, current: executor.editDestination),
+              let target = executor.observedTarget, foreground() == target else {
+            emergencyStop(reason: "Pip stopped because the original document changed or closed. Focus the document you want and start a new request.")
+            return false
+        }
+        return true
+    }
+
     func executeServerAction(_ action: DesktopAction) async {
         guard let executor, let conn = connection, let sid = await conn.sessionID,
               connection === conn, !Task.isCancelled else { return }
@@ -24,6 +34,9 @@ extension LiveSessionController {
             noteTextEditFailure("review.confirmations_revoked")
             emergencyStop(reason: "Edit confirmations withdrawn")
             return
+        }
+        if DesktopActionExecutor.requiresEditDestination(action) {
+            guard checkEditDestination(executor) else { return }
         }
         let runID = handoffRunID
         let conversation = currentTurn
@@ -170,6 +183,9 @@ extension LiveSessionController {
             if action.kind == "new_document", result.verified, boundTarget == nil {
                 noteTextEditFailure("new_document.post_action_binding")
                 return emergencyStop(reason: "New TextEdit document lost its original binding", interrupted: true)
+            }
+            if action.kind == "new_document", result.verified, let entry = conversation?.entryID {
+                editReviews.document.created(entry: entry, verified: executor.editDestination)
             }
             try await conn.sendActionResult(id: action.id, result: result)
             if ["reviewed_click", "reviewed_drag"].contains(action.kind),

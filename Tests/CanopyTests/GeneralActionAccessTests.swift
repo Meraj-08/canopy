@@ -44,6 +44,15 @@ struct GeneralActionAccessTests {
                                          localPlanner: true, unpaired: true, monitor: true, risk: true,
                                          approvals: true, outsideLesson: true, outsideWatch: true)
         #expect(access.allowed)
+        var media = access
+        media.localTurn = false
+        #expect(media.reuse(general: true) == .idle)
+        #expect(media.reuse(general: false) == .idle)
+        #expect(access.reuse(general: false) == .limited)
+        #expect(access.reuse(general: true) == .ready)
+        var revoked = access
+        revoked.consent = false
+        #expect(revoked.reuse(general: true) == .stop)
         #expect(DesktopActionExecutor.generalRiskReady)
         let required: [WritableKeyPath<GeneralActionAccess, Bool>] = [
             \.drive, \.consent, \.localOwner, \.localTurn, \.localPlanner, \.unpaired,
@@ -68,6 +77,16 @@ struct GeneralActionAccessTests {
         var unmarked = request
         unmarked.mark = nil
         #expect(ApprovalCard.native(unmarked) == nil)
+    }
+
+    @Test func linkAddressIsSeparateAndComplete() throws {
+        let address = "https://example.org/" + String(repeating: "long/", count: 80) + "end"
+        var request = ActionConfirmation(app: "Browser", title: "Follow?", detail: "News",
+            reason: "Check the link.", isLink: true, address: address)
+        let card = try #require(ApprovalCard.native(request))
+        #expect(card.window == "News" && card.address == .known(address))
+        request.address = nil
+        #expect(ApprovalCard.native(request)?.address == .unreadable)
     }
 
     @Test func replacementCardShowsBothValues() throws {

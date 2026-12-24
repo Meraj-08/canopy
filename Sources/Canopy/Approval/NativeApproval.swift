@@ -21,6 +21,7 @@ extension ApprovalCard {
         guard !request.counted || request.mark != nil else { return nil }
         return Self(situation: situation, app: request.app, window: request.detail,
                     control: .init(name: request.controlName ?? request.title, row: request.place, isOutlined: request.mark != nil),
+                    address: request.isLink ? (request.address.map(Address.known) ?? .unreadable) : nil,
                     press: request.counted ? .init(index: request.index, total: request.total) : nil,
                     mayHaveWorked: request.repeated, reasons: (request.text == nil ? [] : [Self.othersMaySee]) + [request.reason])
     }

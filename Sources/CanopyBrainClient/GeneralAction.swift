@@ -19,6 +19,8 @@ package struct ActionConfirmation: Equatable, Sendable {
     package var picture: Picture?
     package enum Category: Equatable, Sendable { case send, delete, pay, other }
     package var category: Category { ActionRisk.category(for: reason) }
+    package var isLink = false
+    package var address: String?
     package var controlName: String?
     package var before: String?
     package var repeated = false

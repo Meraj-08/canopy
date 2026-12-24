@@ -18,6 +18,7 @@ final class EditReviewPanel {
     private var panel: NSPanel?
     #if canImport(CanopyBrainClient)
     private var cardPanel: ApprovalPanel?
+    private(set) var outlineID: UInt32?
     var canPresentAction: Bool { panel == nil && cardPanel == nil && !NSScreen.screens.isEmpty }
     #endif
     var windowNumber: Int? { panel?.windowNumber }
@@ -48,7 +49,7 @@ final class EditReviewPanel {
         panel = nil
     }
 
-    func present(_ request: EditReview, deadline: ContinuousClock.Instant,
+    func present(_ request: EditReview, document: String? = nil, deadline: ContinuousClock.Instant,
                  pointer: @MainActor (Int?) -> (any ApprovalWait)? = { _ in nil },
                  reply: @escaping @MainActor (Bool) -> Void) {
         #if canImport(CanopyBrainClient)
@@ -56,7 +57,7 @@ final class EditReviewPanel {
         let card = ApprovalCard(situation: replacement ? .replace(before: nil, after: request.text)
                                 : .type(request.text, isPrivate: false),
             app: NSRunningApplication.runningApplications(withBundleIdentifier: request.targetApp).first?.localizedName,
-            window: nil, control: .init(name: request.editorLabel, row: nil, isOutlined: false),
+            window: document, control: .init(name: request.editorLabel, row: nil, isOutlined: false),
             reasons: [replacement ? "This replaces the entire field." : "This inserts text at the selection.",
                       ApprovalCard.othersMaySee])
         show(card, deadline: deadline, pointer: pointer, requiresRest: request.mode == .drive, reply: reply)
@@ -117,9 +118,10 @@ final class EditReviewPanel {
             ring.hidesOnDeactivate = false
             ring.contentView = NSHostingView(rootView: RoundedRectangle(cornerRadius: 4).strokeBorder(.orange, lineWidth: 3))
             ring.orderFrontRegardless()
+            outlineID = UInt32(exactly: ring.windowNumber)
             outline = ring
         } else { outline = nil }
-        defer { outline?.orderOut(nil) }
+        defer { outline?.orderOut(nil); outlineID = nil }
         var answer: Bool?
         let deadline = ContinuousClock.now + .seconds(30)
         show(card, near: request.mark, deadline: deadline, pointer: pointer, requiresRest: true) { answer = $0 }
@@ -193,6 +195,19 @@ final class EditReviewPanel {
         return answer == true && current() && !Task.isCancelled
     }
 
+    @ViewBuilder
+    private func allowButton(_ title: String, finish: @escaping @MainActor (Bool) -> Void) -> some View {
+        #if canImport(CanopyBrainClient)
+        Button(title) {}.buttonStyle(.borderedProminent)
+            .accessibilityHint("Needs a mouse or trackpad click.")
+            .overlay {
+                ApprovalClickSurface(isEnabled: true, pressing: { _ in }) { finish(true) }
+            }
+        #else
+        Button(title) {}.disabled(true)
+        #endif
+    }
+
     func presentLesson(document: String, step: String, effect: String, switchMode: Bool,
                        appName: String = "Photoshop", pointer: @MainActor (Int?) -> (any ApprovalWait)? = { _ in nil },
                        reply: @escaping @MainActor (Bool) -> Void) {
@@ -209,8 +224,7 @@ final class EditReviewPanel {
                     Text("Expires in 30 seconds").font(.caption)
                     Spacer()
                     Button("Decline") { finish(false) }
-                    Button(switchMode ? "Switch to Drive" : "Allow once") { finish(true) }
-                        .buttonStyle(.borderedProminent)
+                    allowButton(switchMode ? "Switch to Drive" : "Allow once", finish: finish)
                 }
             }.padding(20).frame(width: 460, height: 335)
         }
@@ -228,7 +242,7 @@ final class EditReviewPanel {
                     Text("Expires in 30 seconds").font(.caption)
                     Spacer()
                     Button("Decline") { finish(false) }
-                    Button("Run once") { finish(true) }.buttonStyle(.borderedProminent)
+                    allowButton("Run once", finish: finish)
                 }
             }.padding(20).frame(width: 460, height: 335)
         }

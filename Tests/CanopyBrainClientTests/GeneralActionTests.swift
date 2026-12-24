@@ -273,6 +273,12 @@ struct GeneralActionTests {
         }
     }
 
+    @Test(arguments: ["write it there", "put that in the document", "इसे वहाँ लिख दो", "isko wahan likh do"])
+    func looseWordingCannotSkipDocumentReview(_ text: String) {
+        let editor = RiskControl(role: "AXTextArea", label: "Draft", bundle: "com.apple.TextEdit")
+        #expect(GeneralAction.reviewedText(text, into: editor, replaces: false).asks)
+    }
+
     @Test func changedSelectionOrWindowCancelsApprovedTyping() async throws {
         for changeWindow in [false, true] {
             let gate = try gate()

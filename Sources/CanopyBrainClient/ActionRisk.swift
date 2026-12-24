@@ -361,6 +361,15 @@ extension ActionRisk {
         return control.sensitiveWord ? decision.raised(to: .ask("This mentions a password or private content.")) : decision
     }
 
+    // Until the session's read gate is connected, assume a page or picture
+    // could have been read earlier, even if sharing has since stopped.
+    static func drivePress(_ control: RiskControl, among twins: AXSameLabel? = nil) -> Self {
+        let risk = press(control, among: twins)
+        guard control.web || control.page != nil || control.role == "AXLink" || control.url != nil ||
+                (isBrowser(control.bundle) && control.role == "AXButton") else { return risk }
+        return risk.raised(to: .ask("Check that you want to follow this link or use this page control."))
+    }
+
     private static func known(_ control: RiskControl) -> Self {
         guard !control.secure else { return .refuse("Canopy does not operate secure fields.") }
         guard !protected(control.bundle) else { return .refuse("Canopy does not operate this app.") }

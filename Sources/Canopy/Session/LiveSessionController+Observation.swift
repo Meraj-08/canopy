@@ -74,6 +74,11 @@ extension LiveSessionController {
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
         boundTarget = observed
+        if !external, activeMode == .drive, actionID == nil, voiceQuery == nil,
+           !taskStarted, let entry = currentTurn?.entryID {
+            editReviews.document.begin(entry: entry, resuming: drivePause.isResuming,
+                                       observed: executor.editDestination)
+        }
         let revision: UUID?
         if isRunning || voiceQuery != nil {
             revision = overlayController.beginGuidance()
@@ -245,7 +250,6 @@ extension LiveSessionController {
                 self.frameProbe = nil
                 self.overlayController.clearGuidance()
                 self.pendingApproval = nil
-                self.takeoverDetector?.setReviewWindow(nil)
                 self.editReviews.invalidate()
                 self.reviewPanel.dismiss()
                 self.noteTextEditFailure("observation.invalidated")

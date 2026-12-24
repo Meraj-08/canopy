@@ -241,16 +241,16 @@ struct PointerTakeoverTests {
                                         wheelCount: 1, wheel1: 4, wheel2: 0, wheel3: 0))
         wheel.location = CGPoint(x: -20, y: 100)
         #expect(wheel.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 0)
-        let rows: [[String: Any]] = [88, 17, 42].map { number in
+        let rows: [[String: Any]] = [88, 91, 17, 42].map { number in
             [kCGWindowNumber as String: number,
              kCGWindowBounds as String: CGRect(x: -50, y: 0, width: 200, height: 200).dictionaryRepresentation]
         }
         detector.receive(.scrollWheel, wheel) {
-            HumanTakeoverDetector.frontWindow(at: $0, rows: [rows[0], rows[2]], overlay: 88)
+            HumanTakeoverDetector.frontWindow(at: $0, rows: [rows[0], rows[1], rows[3]], overlays: [88, 91])
         }
         #expect(detector.isArmed)
         detector.receive(.scrollWheel, wheel) {
-            HumanTakeoverDetector.frontWindow(at: $0, rows: rows, overlay: 88)
+            HumanTakeoverDetector.frontWindow(at: $0, rows: rows, overlays: [88, 91])
         }
         #expect(!detector.isArmed)
         detector.arm()

@@ -2,6 +2,34 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+/// Kept on the Mac. A window title alone cannot distinguish two open files,
+/// and an app can reuse a native window when the selected document changes.
+package struct EditDestination<Window: Equatable>: Equatable {
+    package let pid: pid_t
+    package let window: Window
+    package let title: String
+    package let document: String
+
+    package init(pid: pid_t, window: Window, title: String, document: String) {
+        self.pid = pid
+        self.window = window
+        self.title = title
+        self.document = document
+    }
+
+    package var name: String? {
+        if let file = URL(string: document), file.isFileURL, !file.lastPathComponent.isEmpty {
+            return file.path
+        }
+        return title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : title
+    }
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.pid == rhs.pid && lhs.window == rhs.window &&
+            lhs.title.utf8.elementsEqual(rhs.title.utf8) && lhs.document.utf8.elementsEqual(rhs.document.utf8)
+    }
+}
+
 /// A submission binds to a process and an AX window, never just a bundle name.
 /// A missing window can identify an app for Open but cannot authorize field edits.
 public struct DesktopTarget: Equatable {
@@ -159,6 +187,15 @@ public final class DesktopActionExecutor {
     private var visualFrame: (VisualFrameBinding, UInt64)?
     private weak var visualStream: WindowFrameStream?
     package private(set) var lessonStatusVerified = false
+
+    package var editDestination: EditDestination<AXUIElement>? {
+        guard !hasSecureControl, !invalidated, let app, !app.isTerminated,
+              let window, let surface, surface.window == window else { return nil }
+        let title = window.string(kAXTitleAttribute)
+        let document = window.documentReference
+        guard surface.document == document, surface.profile.last == title else { return nil }
+        return EditDestination(pid: app.processIdentifier, window: window, title: title, document: document)
+    }
 
     package var observedDocument: String? {
         guard let document = surface?.document, !document.isEmpty else { return nil }
@@ -820,7 +857,7 @@ public final class DesktopActionExecutor {
             Display(id: $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
                     frame: $0.frame, scale: $0.backingScaleFactor)
         }
-        return Surface(pid: pid, window: window, document: window.string(kAXDocumentAttribute),
+        return Surface(pid: pid, window: window, document: window.documentReference,
                        profile: profile, webArea: webArea, url: url, displays: displays)
     }
 
@@ -989,6 +1026,14 @@ public final class DesktopActionExecutor {
     }
 
     package var generalActions = false
+    package var startedWithoutTask = false
+
+    package static func requiresEditDestination(_ action: DesktopAction) -> Bool {
+        if ["type", "ax_set"].contains(action.kind) { return true }
+        guard action.kind == "press", let raw = action.args.keys,
+              let keys = ActionRisk.canonicalKeys(raw) else { return false }
+        return keys == "return" || keys == "cmd+v"
+    }
     package var generalConsent: (@MainActor () -> Bool)?
     package static let generalRiskReady: Bool = {
         // Exercise the same policy as dispatch before advertising it.
@@ -1522,7 +1567,8 @@ public final class DesktopActionExecutor {
                       visualStream?.matches(frame) == true
                 else { return .refused("Window image changed or expired") }
             }
-            let risk = ActionRisk.press(RiskControl(control, chain: pathBefore, window: window, bundle: bundle))
+            let facts = RiskControl(control, chain: pathBefore, window: window, bundle: bundle)
+            let risk = generalActions ? ActionRisk.drivePress(facts) : .press(facts)
             guard risk == .run || (lesson && risk.asks), stillCurrent() else {
                 return .refused("This button needs an explicit native decision.")
             }
@@ -1623,7 +1669,7 @@ public final class DesktopActionExecutor {
     }
 
     private func confirmation(_ action: DesktopAction, title: String, detail: String, place: String? = nil, mark: CGRect? = nil,
-                              text: String? = nil, controlName: String? = nil, before: String? = nil,
+                              text: String? = nil, controlName: String? = nil, before: String? = nil, link: RiskControl? = nil,
                               picture: ActionConfirmation.Picture? = nil,
                               in context: GeneralContext) -> ((String) async -> Bool)? {
         guard let confirmAction else { return nil }
@@ -1636,6 +1682,7 @@ public final class DesktopActionExecutor {
             let request = ActionConfirmation(
                 app: name, title: question, detail: detail, reason: reason,
                 place: place, mark: mark, text: text, picture: picture,
+                isLink: link?.role == "AXLink", address: link?.url,
                 controlName: controlName, before: before, repeated: context.repeated,
                 counted: action.args.hasRepeat, index: action.args.repeat_index?.number,
                 total: action.args.repeat_total?.number)
@@ -1696,7 +1743,9 @@ public final class DesktopActionExecutor {
         func facts() -> RiskControl { RiskControl(control, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
         func risk() -> ActionRisk {
-            let decision = GeneralAction.recheck(seen, facts()) { .press($0, among: twin) }
+            let decision = GeneralAction.recheck(seen, facts()) {
+                generalActions ? .drivePress($0, among: twin) : .press($0, among: twin)
+            }
             if askAboutTwin { return decision.raised(to: .ask("You declined another control with this name.")) }
             return prompt.needsReview ? decision.raised(to: .ask("Check the highlighted control before pressing.")) : decision
         }
@@ -1733,8 +1782,8 @@ public final class DesktopActionExecutor {
         }
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(label, limit: .max) + "?",
-                                  detail: windowDetail(window, control: seen), place: twin?.place,
-                                  mark: prompt.mark ?? AXTreeCrawler.frameAttribute(control), controlName: label, in: context),
+                                  detail: windowDetail(window), place: twin?.place,
+                                  mark: prompt.mark ?? AXTreeCrawler.frameAttribute(control), controlName: label, link: seen, in: context),
             current: { sameTwins && unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: {
                 before = AXChangeProbe(root: context.root, target: control)
@@ -1792,7 +1841,9 @@ public final class DesktopActionExecutor {
         if let before, generalActions, !WindowCaptureScope.allowsText(before, words: false) {
             return .refused("Pip can’t review private text.")
         }
-        let title = window.string(kAXTitleAttribute)
+        guard let destination = editDestination, let title = destination.name else {
+            return .refused("Pip couldn’t identify the document. Nothing was typed.")
+        }
         let label = field.rawLabel
         func facts() -> RiskControl { RiskControl(field, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
@@ -1829,10 +1880,10 @@ public final class DesktopActionExecutor {
                                   detail: ActionConfirmation.detail(window: title), text: text, controlName: label, before: before, in: context),
             current: {
                 // Contents and selection are compared last: they are what the edit was planned against.
-                window.string(kAXTitleAttribute) == title &&
+                editDestination == destination &&
                 unchanged(field, snapshot, label: label, chain: chain, identity: identity, in: context) &&
                     field.accepts(attribute) && field.selectedRange == selection &&
-                    field.editorText?.utf8.elementsEqual(prior.utf8) == true
+                    field.editorText?.utf8.elementsEqual(prior.utf8) == true && editDestination == destination
             }, recheck: risk, ready: ready, requireVerification: true, write: {
                 guard AXUIElementSetAttributeValue(field, attribute as CFString, text as CFString) == .success
                 else { return .unknown }
@@ -1998,7 +2049,7 @@ public final class DesktopActionExecutor {
         let picture = ActionConfirmation.Picture(jpeg: frame.jpeg, point: CGPoint(x: x, y: y),
             size: CGPoint(x: bound.imageSizePx.width, y: bound.imageSizePx.height))
         let ask = confirmation(action, title: "Click the marked point?",
-                               detail: windowDetail(window, control: seen), picture: picture, in: context)
+                               detail: windowDetail(window), link: seen, picture: picture, in: context)
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: ask.map { ask in { reason in
@@ -2073,7 +2124,7 @@ public final class DesktopActionExecutor {
             return control
         }
         let seen = facts()
-        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .press($0) } }
+        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .drivePress($0) } }
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: "Choose " + ActionConfirmation.quoted(label, limit: .max) + " in the " +
@@ -2118,7 +2169,12 @@ public final class DesktopActionExecutor {
         named.isChoice = true
         named.choiceOf = label
         let expected = ActionRisk.press(named)
-        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .press($0).raised(to: expected) } }
+        func risk() -> ActionRisk {
+            GeneralAction.recheck(seen, facts()) {
+                let base = generalActions ? ActionRisk.drivePress($0) : .press($0)
+                return base.raised(to: expected)
+            }
+        }
         let approved = risk()
         let ask = confirmation(action, title: "Choose " + ActionConfirmation.quoted(choice, limit: .max) + " for " +
                                ActionConfirmation.quoted(label, limit: .max) + "?", detail: windowDetail(window), in: context)
@@ -2155,7 +2211,7 @@ public final class DesktopActionExecutor {
                     var facts = RiskControl(option, chain: [option, menu, control], window: window, bundle: context.bundle)
                     facts.surface = .menu
                     facts.isChoice = true
-                    return (option, .press(facts))
+                    return (option, generalActions ? .drivePress(facts) : .press(facts))
                 }
                 guard var found = await open() else { return .unknown }
                 var askedAgain = false
@@ -2232,6 +2288,11 @@ extension AXUIElement {
     func element(_ key: String) -> AXUIElement? {
         guard let value = read(key), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return (value as! AXUIElement)
+    }
+
+    var documentReference: String {
+        let value = read(kAXDocumentAttribute)
+        return (value as? URL)?.absoluteString ?? (value as? String) ?? ""
     }
 
     func string(_ key: String) -> String { read(key) as? String ?? "" }

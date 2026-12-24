@@ -105,7 +105,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         weak var authority: LiveExecutionAuthority?
         var reviewWindow: Int64?
         var reviewID: UUID?
-        var overlayID: UInt32?
+        var overlayIDs = Set<UInt32>()
         var settling: UUID?
         var settlingStart: UInt64 = 0
         var reviewMovement: UInt64?
@@ -115,7 +115,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         mutating func closeReview() {
             reviewWindow = nil
             reviewID = nil
-            overlayID = nil
+            overlayIDs.removeAll()
             settling = nil
             reviewMovement = nil
             resetMotion()
@@ -141,13 +141,13 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         }
     }
 
-    package func openReview(window: Int?, overlay: UInt32?) -> UUID {
+    package func openReview(window: Int?, overlay: UInt32?, outline: UInt32? = nil) -> UUID {
         lock.withLock { state in
             let id = UUID()
             state.authority?.setReviewWaiting(true)
             state.reviewID = id
             state.reviewWindow = window.flatMap { $0 > 0 ? Int64($0) : nil }
-            state.overlayID = overlay
+            state.overlayIDs = Set([overlay, outline].compactMap { $0 }.filter { $0 > 0 })
             state.settling = nil
             state.reviewMovement = nil
             state.resetMotion()
@@ -456,9 +456,9 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
 
     // Scroll events may lack the mouse window field. Use Quartz coordinates
     // throughout, including on displays above or to the left of the main one.
-    static func frontWindow(at point: CGPoint, rows: [[String: Any]], overlay: UInt32? = nil) -> Int64? {
+    static func frontWindow(at point: CGPoint, rows: [[String: Any]], overlays: Set<UInt32> = []) -> Int64? {
         for row in rows {
-            if let overlay, overlay > 0, (row[kCGWindowNumber as String] as? NSNumber)?.int64Value == Int64(overlay) { continue }
+            if let number = row[kCGWindowNumber as String] as? NSNumber, overlays.contains(number.uint32Value) { continue }
             guard let bounds = row[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
             guard rect.contains(point) else { continue }
@@ -470,7 +470,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     private func windowAt(_ point: CGPoint) -> Int64? {
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                      kCGNullWindowID) as? [[String: Any]] else { return nil }
-        return Self.frontWindow(at: point, rows: rows, overlay: lock.withLock { $0.overlayID })
+        return Self.frontWindow(at: point, rows: rows, overlays: lock.withLock { $0.overlayIDs })
     }
 
     func receive(_ type: CGEventType, _ event: CGEvent, hitTest: ((CGPoint) -> Int64?)? = nil) {

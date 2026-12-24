@@ -17,10 +17,10 @@ final class ApprovalPointer: ApprovalWait {
     private var waiter: Task<Void, Never>?
     private var closed = false
 
-    init(detector: HumanTakeoverDetector, window: Int?, overlay: UInt32?,
+    init(detector: HumanTakeoverDetector, window: Int?, overlay: UInt32?, outline: UInt32? = nil,
          showWait: @escaping @MainActor () -> Void) {
         self.detector = detector
-        self.id = detector.openReview(window: window, overlay: overlay)
+        self.id = detector.openReview(window: window, overlay: overlay, outline: outline)
         self.showWait = showWait
     }
 
@@ -53,7 +53,8 @@ final class ApprovalPointer: ApprovalWait {
 
 extension LiveSessionController {
     func approvalPointer(_ detector: HumanTakeoverDetector, window: Int?) -> ApprovalPointer {
-        ApprovalPointer(detector: detector, window: window, overlay: overlayController.passiveWindowID) { [weak self] in
+        ApprovalPointer(detector: detector, window: window, overlay: overlayController.passiveWindowID,
+                        outline: reviewPanel.outlineID) { [weak self] in
             let line = "Pip starts when your mouse is still. Click or press a key to stop."
             self?.pendingApproval = line
             self?.statusLine = line
@@ -63,6 +64,7 @@ extension LiveSessionController {
 
     func presentReview(_ review: EditReview) {
         guard let executor, let conn = connection, let gate = authority, let turn = gate.activeRevision else { return }
+        guard checkEditDestination(executor) else { return }
         let ticket = EditReviewAdmission.Ticket(reviewID: review.reviewID, taskID: review.taskID,
             generation: generation, revision: turn, deadline: .now + .seconds(30))
         guard editReviews.offer(ticket) else { return }
@@ -74,6 +76,7 @@ extension LiveSessionController {
                   let decision = self.editReviews.resolve(ticket, allow: approved, generation: self.generation,
                                                          revision: gate.activeRevision) else { return }
             self.pendingApproval = nil
+            if approved && !self.checkEditDestination(executor) { return }
             let enabled = self.preferences.effective.confirmations
             let safe = self.windowStream?.consentIsCurrent ?? true
             let driveAllowed = self.activeMode != .drive || self.preferences.effective.driveConsent
@@ -104,7 +107,8 @@ extension LiveSessionController {
                 }
             }
         }
-        guard executor.beginReview(review, mode: activeMode, deadline: ticket.deadline) else {
+        guard let destination = executor.editDestination?.name,
+              executor.beginReview(review, mode: activeMode, deadline: ticket.deadline) else {
             noteTextEditFailure("review.editor_binding")
             reply(false)
             return
@@ -122,7 +126,7 @@ extension LiveSessionController {
         pendingApproval = statusLine
         companion.transition(to: .confirming, text: statusLine)
         isRunning = true
-        reviewPanel.present(review, deadline: ticket.deadline, pointer: { window in
+        reviewPanel.present(review, document: destination, deadline: ticket.deadline, pointer: { window in
             self.takeoverDetector.map { self.approvalPointer($0, window: window) }
         }, reply: reply)
     }

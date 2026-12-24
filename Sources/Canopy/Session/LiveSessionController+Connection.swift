@@ -12,6 +12,16 @@ struct GeneralActionAccess {
     var drive, consent, localOwner, localTurn, localPlanner, unpaired: Bool
     var monitor, risk, approvals, outsideLesson, outsideWatch: Bool
 
+    enum Reuse: Equatable { case idle, ready, limited, stop }
+
+    func reuse(general: Bool) -> Reuse {
+        // Sharing and the microphone can be opened with no task at all.
+        // They have no authority to execute a command.
+        guard drive, localTurn else { return .idle }
+        guard general else { return .limited }
+        return allowed ? .ready : .stop
+    }
+
     var allowed: Bool {
         drive && consent && localOwner && localTurn && localPlanner && unpaired &&
             monitor && risk && approvals && outsideLesson && outsideWatch
@@ -35,8 +45,10 @@ extension LiveSessionController {
             outsideLesson: lesson == nil && lessonResume == nil, outsideWatch: pipWatch.phase == .closed)
     }
 
-    private func explainLimitedDrive() {
-        let line = "Drive is limited. Pip can’t type or click outside the basic supported steps in this session."
+    private func explainLimitedDrive(mediaFirst: Bool = false) {
+        let line = mediaFirst
+            ? "This session started without a Drive task. Pip can only use basic steps. Stop sharing and the microphone, then start a new Drive session to enable typing and clicking."
+            : "Drive is limited. Pip can’t type or click outside the basic supported steps in this session."
         statusLine = line
         companion.transition(to: .thinking, text: line)
         if let currentTurn {
@@ -100,11 +112,14 @@ extension LiveSessionController {
                 if connection === conn { emergencyStop(reason: "Session no longer active", interrupted: true) }
                 throw CancellationError()
             }
-            if executor?.generalActions == true && !generalAccess().allowed {
+            let access = generalAccess()
+            switch access.reuse(general: executor?.generalActions == true) {
+            case .idle, .ready: break
+            case .limited: explainLimitedDrive(mediaFirst: executor?.startedWithoutTask == true)
+            case .stop:
                 emergencyStop(reason: "Drive approval changed. Pip can’t type or click in this session.")
                 throw CancellationError()
             }
-            if mode == .drive && executor?.generalActions != true { explainLimitedDrive() }
             return
         }
         if let pending = connectionAttempt { return try await pending.value }
@@ -229,6 +244,7 @@ extension LiveSessionController {
             throw BrainProtocolError.invalidEnvelope("Start Canopy's authenticated local brain")
         }
         guard gate.isActive else { throw CancellationError() }
+        let startedWithoutTask = currentTurn == nil && !external
         let conn = BrainConnection(url: plan.websocketURL, ownerToken: ownerToken, authority: gate)
         let localOwner = plan.isLoopbackHost && BrainProcessManager.isValidOwnerToken(ownerToken)
         var general = false
@@ -291,6 +307,7 @@ extension LiveSessionController {
         recordConnectedProviders(handshake?.providers ?? [])
         self.maxUSD = min(savedCap, previousSpendUSD + (handshake?.maxSpendUSD ?? maxSpendUSD))
         let native = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
+        native.startedWithoutTask = startedWithoutTask
         native.generalActions = DesktopActionExecutor.allowsGeneralActions(
             requested: general && generalAccess(localOwner: localOwner).allowed, granted: granted,
             paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
