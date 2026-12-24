@@ -360,3 +360,164 @@ fn a_slow_planner_is_a_failure_not_a_quiet_disconnect() {
     };
     assert!(err.contains("did not answer in time"), "{err}");
 }
+
+#[test]
+fn shared_request_secrets_match_protocol_cases() {
+    use canopy_client_core::live::looks_like_secret;
+    use canopy_protocol::json::JsonValue;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/secret-text-v1.json");
+    let raw = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    let rows = JsonValue::parse(&raw).expect("secret-text-v1.json");
+    let JsonValue::Array(rows) = rows else {
+        panic!("secret cases are an array");
+    };
+    let mut requests = 0;
+    let mut hindi = 0;
+    for row in rows {
+        if row.get("kind").and_then(|v| v.as_str()) != Some("request") {
+            continue;
+        }
+        requests += 1;
+        let text = row.get("text").and_then(|v| v.as_str()).expect("request text");
+        let expected = row.get("expected").and_then(|v| v.as_str()).expect("expected");
+        if text.chars().any(|ch| ('\u{0900}'..='\u{097F}').contains(&ch)) {
+            hindi += 1;
+        }
+        let blocked = looks_like_secret(text);
+        assert_eq!(blocked, expected == "withheld", "{expected} but blocked={blocked}: {text}");
+    }
+    assert_eq!(requests, 174, "request rows");
+    assert!(hindi > 0, "Hindi and Hinglish request rows");
+}
+
+#[test]
+fn hindi_code_is_not_sent() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let next = read_frame(&mut stream).unwrap();
+        match next {
+            WsMessage::Text(text) => panic!("Hindi code crossed the socket: {text}"),
+            WsMessage::Close => {}
+            other => panic!("expected close, got {other:?}"),
+        }
+    });
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    let refused = session.request_text("आपका OTP 123456 है").unwrap().unwrap();
+    assert_eq!(refused.text, SECRET_REFUSAL);
+    session.disconnect();
+}
+
+/// The Rust CI job does not install the brain package. This still runs when
+/// `brain/src` imports on the machine that is already running the test.
+#[test]
+fn real_python_brain_budget_stop_and_wrong_token() {
+    let brain_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brain/src");
+    let python = std::env::var("CANOPY_TEST_BRAIN_PYTHON").unwrap_or_else(|_| "python3".into());
+    let probe = std::process::Command::new(&python)
+        .env("PYTHONPATH", &brain_src)
+        .args(["-c", "import canopy_brain, websockets"])
+        .output();
+    let ready = probe.as_ref().map(|out| out.status.success()).unwrap_or(false);
+    if !ready {
+        eprintln!(
+            "skipped real Python brain: the Rust CI job has no canopy_brain/websockets import. Run this test on a machine with the repo brain."
+        );
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut child = std::process::Command::new(&python)
+        .env("PYTHONPATH", &brain_src)
+        .env("CANOPY_OWNER_TOKEN", TOKEN)
+        .args([
+            "-m",
+            "canopy_brain.cli",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--provider",
+            "fake:demo",
+            "--local-only",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start local brain");
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut connected = false;
+        for _ in 0..50 {
+            if TcpStream::connect_timeout(
+                &format!("127.0.0.1:{port}").parse().unwrap(),
+                Duration::from_millis(100),
+            )
+            .is_ok()
+            {
+                connected = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(connected, "local brain did not listen");
+        let mut session = LiveSession::connect(config(url.clone())).expect("owner proof");
+        assert!(session.request_text("rename the note").unwrap().is_none());
+        session.set_read_timeout(Duration::from_millis(200)).unwrap();
+        let started = std::time::Instant::now();
+        let mut saw_budget = false;
+        let mut saw_reply = false;
+        let mut seen = Vec::new();
+        while started.elapsed() < Duration::from_secs(8) {
+            match session.poll() {
+                Ok(Some(notice)) => {
+                    seen.push(notice.text.clone());
+                    if notice.text.contains("The request is finished") {
+                        saw_budget = true;
+                    }
+                    if !notice.text.contains("The request is finished") && !notice.text.starts_with("Connected.") {
+                        saw_reply = true;
+                    }
+                    if saw_budget && saw_reply {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => panic!("{err}; saw {seen:?}"),
+            }
+        }
+        session.disconnect();
+        assert!(saw_reply, "no local reply; saw {seen:?}");
+        assert!(saw_budget, "budget.update was not consumed; saw {seen:?}");
+
+        let mut stopping = LiveSession::connect(config(url.clone())).unwrap();
+        assert!(stopping.request_text("rename the note again").unwrap().is_none());
+        let stopped = stopping.stop().unwrap();
+        assert_eq!(stopped.kind, LiveKind::Stopped);
+        stopping.set_read_timeout(Duration::from_millis(200)).unwrap();
+        for _ in 0..15 {
+            match stopping.poll() {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert_eq!(stopping.actions_performed(), 0);
+        stopping.disconnect();
+
+        let wrong = config(url);
+        let mut denied = wrong;
+        denied.token = "0123456789abcdef0123456789abcdef-wrong".into();
+        let err = match LiveSession::connect(denied) {
+            Err(err) => err,
+            Ok(_) => panic!("wrong token was accepted"),
+        };
+        assert!(err.contains("refused") || err.contains("token"), "{err}");
+    }));
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

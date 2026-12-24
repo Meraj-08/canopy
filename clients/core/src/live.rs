@@ -214,7 +214,7 @@ impl LiveSession {
         if trimmed.is_empty() {
             return Err("Type a request first. Nothing was sent.".into());
         }
-        if looks_like_secret(trimmed) {
+        if crate::request_secrets::blocks(trimmed) {
             return Ok(Some(notice(LiveKind::Refused, SECRET_REFUSAL)));
         }
         let body = envelope(
@@ -401,60 +401,9 @@ fn looks_like_password_field(data: Option<&JsonValue>) -> bool {
         )
 }
 
-/// Refuse the same obvious secrets the brain would stop on, before they leave the client.
+/// Refuse a password, code or card number before it is written to the socket.
 pub fn looks_like_secret(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("password")
-        || lower.contains("passcode")
-        || lower.contains("secret")
-        || lower.contains("api key")
-        || lower.contains("api_key")
-    {
-        return true;
-    }
-    if text.contains("sk-") || text.contains("ghp_") || text.contains("AKIA") {
-        return true;
-    }
-    if has_labeled_code(&lower) {
-        return true;
-    }
-    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
-    (13..=19).contains(&digits.len()) && text.chars().filter(|c| c.is_ascii_digit()).count() >= 13
-}
-
-/// `otp`, `2fa`, `passcode` or `verification code`, then a short separator and 4–8 digits.
-fn has_labeled_code(lower: &str) -> bool {
-    const LABELS: [&str; 4] = ["verification code", "passcode", "otp", "2fa"];
-    let mut rest = lower;
-    while !rest.is_empty() {
-        for label in LABELS {
-            if let Some(stripped) = rest.strip_prefix(label) {
-                let mut separators = 0;
-                let mut digits_from = 0;
-                for ch in stripped.chars() {
-                    if separators == 6 {
-                        break;
-                    }
-                    if ch.is_whitespace() || matches!(ch, '=' | ':' | '#' | '-') {
-                        separators += 1;
-                        digits_from += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                if (1..=6).contains(&separators) {
-                    let tail = &stripped[digits_from..];
-                    let digits = tail.chars().take_while(|ch| ch.is_ascii_digit()).count();
-                    let boundary = tail.chars().nth(digits);
-                    if (4..=8).contains(&digits) && boundary.map(|ch| !ch.is_ascii_alphanumeric()).unwrap_or(true) {
-                        return true;
-                    }
-                }
-            }
-        }
-        rest = &rest[rest.chars().next().map(|ch| ch.len_utf8()).unwrap_or(1)..];
-    }
-    false
+    crate::request_secrets::blocks(text)
 }
 
 pub fn owner_proof(token: &str, nonce: &str) -> String {
@@ -555,6 +504,7 @@ pub struct TextRun {
 
 /// Connect, optionally send one request, print what came back, then close the socket.
 pub fn run_text_session(run: TextRun) -> Result<Vec<String>, String> {
+    install_stop_signals();
     run_text_session_with(run, REQUEST_DEADLINE, stdin_requests_stop)
 }
 
@@ -631,29 +581,79 @@ fn drain(session: &mut LiveSession, lines: &mut Vec<String>, limit: usize) {
     }
 }
 
+fn stop_flag() -> &'static std::sync::atomic::AtomicBool {
+    use std::sync::atomic::AtomicBool;
+    static STOP: AtomicBool = AtomicBool::new(false);
+    &STOP
+}
+
 fn stdin_requests_stop() -> bool {
     use std::io::BufRead;
-    use std::sync::Mutex;
-    use std::sync::OnceLock;
-    static LINE: OnceLock<Mutex<String>> = OnceLock::new();
-    static STARTED: OnceLock<()> = OnceLock::new();
-    let slot = LINE.get_or_init(|| Mutex::new(String::new()));
-    STARTED.get_or_init(|| {
+    use std::sync::atomic::Ordering;
+    use std::sync::Once;
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
         std::thread::spawn(|| {
             let stdin = io::stdin();
             for line in stdin.lock().lines() {
                 let Ok(line) = line else { break };
-                if line.trim().eq_ignore_ascii_case("stop") {
-                    if let Some(saved) = LINE.get() {
-                        *saved.lock().unwrap_or_else(|err| err.into_inner()) = "stop".into();
-                    }
+                let typed = line.trim();
+                // Enter, or the word stop, asks this session to stop. The wait loop
+                // sends live.stop on the open socket and then closes it.
+                if typed.is_empty() || typed.eq_ignore_ascii_case("stop") {
+                    stop_flag().store(true, Ordering::SeqCst);
                 }
             }
         });
     });
-    slot.lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .eq_ignore_ascii_case("stop")
+    stop_flag().load(Ordering::SeqCst)
+}
+
+fn install_stop_signals() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // Ctrl-C sets the same flag the wait loop already checks. It must not
+        // kill the process before live.stop is written on the open socket.
+        install_ctrl_c_handler();
+    });
+}
+
+#[cfg(unix)]
+fn install_ctrl_c_handler() {
+    unsafe extern "C" fn on_sigint(_: i32) {
+        stop_flag().store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    unsafe {
+        signal(2, on_sigint as *const ());
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn signal(sig: i32, handler: *const ()) -> *const ();
+}
+
+#[cfg(windows)]
+fn install_ctrl_c_handler() {
+    unsafe extern "system" fn on_ctrl(kind: u32) -> i32 {
+        // CTRL_C_EVENT is 0. CTRL_BREAK_EVENT is 1.
+        if kind == 0 || kind == 1 {
+            stop_flag().store(true, std::sync::atomic::Ordering::SeqCst);
+            1
+        } else {
+            0
+        }
+    }
+    unsafe {
+        SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
 }
 
 fn plain_io(err: &io::Error) -> String {

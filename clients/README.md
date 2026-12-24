@@ -17,7 +17,7 @@ This workspace implements Canopy's native **Windows**, **Linux**, and **Rust Bra
 
 ## Local brain connection
 
-With `CANOPY_OWNER_TOKEN` set, `canopy-windows` and `canopy-linux` connect to a loopback brain, send one `--text` request, print written replies and status, and disconnect. `--stop` wins over a late reply. The screen is not shared. Actions that cannot be checked are refused in plain words. On Wayland the client says that keyboard and mouse control is not available. `--self-test` still sends nothing.
+With `CANOPY_OWNER_TOKEN` set, `canopy-windows` and `canopy-linux` connect to a loopback brain, send one `--text` request, print written replies and status, and disconnect. `--stop` wins over a late reply. While a reply is still waited, Enter or Ctrl-C sends Stop on that open connection and then closes it. A password, code or card number in the request is refused before anything is sent. The screen is not shared. Actions that cannot be checked are refused in plain words. On Wayland the client says that keyboard and mouse control is not available. `--self-test` still sends nothing.
 
 ## Quick Verification
 

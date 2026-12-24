@@ -41,7 +41,7 @@ This example follows a private background task that presses a button by name. Pa
 
 ## Canopy Windows and Linux connection
 
-`canopy-windows` and `canopy-linux` speak the same local owner proof as the Mac app. `CANOPY_OWNER_TOKEN` never travels in the message. The brain must return a matching proof before any request is sent. The first session covers a text request, written replies, status, Stop and a clean disconnect. Stop is applied on this computer before the stop message is sent, and a reply that arrives afterwards is ignored.
+`canopy-windows` and `canopy-linux` speak the same local owner proof as the Mac app. `CANOPY_OWNER_TOKEN` never travels in the message. The brain must return a matching proof before any request is sent. The first session covers a text request, written replies, status, Stop and a clean disconnect. Stop is applied on this computer before the stop message is sent, and a reply that arrives afterwards is ignored. While a reply is still waited, Enter or Ctrl-C sends Stop on that same connection and then closes it.
 
 Consent comes before anything is shared or controlled. The screen is not sent. A password field, and a request that looks like a password, code or card number, is refused. Unknown messages are refused. Desktop actions stay unavailable until the client can check the target and the result, and the client says that in plain words.
 
