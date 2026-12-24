@@ -133,6 +133,17 @@ struct WatchPanelCard: View {
     // MARK: - Body
 
     @ViewBuilder private var content: some View {
+        switch (state.phase, state.localizedNotice) {
+        case (.lost, let message?), (.timedOut, let message?):
+            MessageCard(message: message, tone: .caution)
+        case (.nothingRunning, let message?):
+            MessageCard(message: message, tone: .neutral, symbol: "eye.slash")
+        default:
+            phaseContent
+        }
+    }
+
+    @ViewBuilder private var phaseContent: some View {
         switch state.phase {
         case .choosingWindow(let window):
             choosingBody(window: window)

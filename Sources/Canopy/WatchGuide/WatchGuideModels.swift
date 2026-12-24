@@ -139,6 +139,7 @@ struct WatchScreenState: Equatable, Sendable {
     var failureOnly: Bool
     /// Shown once on the first Watch if macOS notifications have not been decided yet.
     var notificationNote: String?
+    var localizedNotice: String?
 
     var needsElapsedTimer: Bool {
         if case .watching = phase { return true }
@@ -146,11 +147,12 @@ struct WatchScreenState: Equatable, Sendable {
     }
 
     init(phase: WatchPhase, selectedKind: WatchKind = .export,
-         failureOnly: Bool = false, notificationNote: String? = nil) {
+         failureOnly: Bool = false, notificationNote: String? = nil, localizedNotice: String? = nil) {
         self.phase = phase
         self.selectedKind = selectedKind
         self.failureOnly = failureOnly
         self.notificationNote = notificationNote
+        self.localizedNotice = localizedNotice
     }
 
     var pipExpression: MascotExpression {

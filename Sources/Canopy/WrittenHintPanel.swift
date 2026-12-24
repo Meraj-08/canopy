@@ -42,6 +42,13 @@ final class WrittenHintController: ObservableObject {
     }
 }
 
+enum WrittenHintConfiguration {
+    static func available(environment: [String: String], stored: (String) -> Bool) -> Bool {
+        let name = "GEMINI_API_KEY"
+        return environment[name]?.isEmpty == false || stored(name)
+    }
+}
+
 struct WrittenHintPanel: View {
     @ObservedObject var session: LiveSessionController
     @ObservedObject var hints: WrittenHintController
@@ -79,7 +86,9 @@ struct WrittenHintPanel: View {
                 .task {
                     let store = session.keychain
                     let configured = await Task.detached {
-                        !store.configuredAccounts(["GEMINI_API_KEY"]).isEmpty
+                        WrittenHintConfiguration.available(environment: ProcessInfo.processInfo.environment) { name in
+                            !store.configuredAccounts([name]).isEmpty
+                        }
                     }.value
                     if !Task.isCancelled { googleAvailable = configured }
                 }

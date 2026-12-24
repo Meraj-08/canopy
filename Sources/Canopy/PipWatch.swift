@@ -401,11 +401,11 @@ final class PipWatchController: ObservableObject {
                         target: DesktopTarget, current: @MainActor () -> DesktopTarget?,
                         stillEligible: PipWatchSession.Eligible) -> PipWatchReading? {
         if reading.signal == .running {
-            let reported = reading.percent ?? reading.fraction.map { Int($0 * 100) }
+            let reported = reading.displayedPercent
             if progress != reported { progress = reported }
             if anchor == nil { phase = .watching(kind) }
             var next = reading
-            next.percent = next.percent ?? anchor?.percent
+            next.percent = reported ?? anchor?.displayedPercent
             next.fraction = next.fraction ?? anchor?.fraction
             return next
         }
@@ -450,6 +450,7 @@ extension PipWatchController {
     var screen: WatchScreenState? {
         let failureOnly = notification == .failureOnly
         let display: WatchPhase
+        var localizedNotice: String?
         switch phase {
         case .closed, .ended: return nil
         case .choosing: display = .choosingWindow(candidate)
@@ -460,12 +461,13 @@ extension PipWatchController {
             guard let candidate else { return nil }
             display = .watching(.init(kind: selectedKind, window: candidate, percent: progress,
                                       elapsedSeconds: elapsed, failureOnly: failureOnly))
-        case .notice:
+        case .notice(let message):
+            if language != .english { localizedNotice = message }
             if let outcome { display = outcome }
             else if let candidate { display = .lost(kind: selectedKind, window: candidate) }
             else { display = .choosingWindow(nil) }
         }
-        return .init(phase: display, selectedKind: selectedKind, failureOnly: failureOnly)
+        return .init(phase: display, selectedKind: selectedKind, failureOnly: failureOnly, localizedNotice: localizedNotice)
     }
 
     func receive(_ action: WatchAction, hints: Bool, current: @MainActor () -> DesktopTarget?,

@@ -924,6 +924,64 @@ extension PipWatchTests {
         }
     }
 
+    @Test(arguments: [PipWatchLanguage.hindi, .hinglish])
+    func cardRetainsLocalizedNotice(language: PipWatchLanguage) async throws {
+        enum Stop: CaseIterable { case missing, lost, expired }
+        let window = try target()
+        let handle = PipWatchHandle(window.window!)
+        for stop in Stop.allCases {
+            var now = ContinuousClock.now
+            var reads = 0
+            let watch = PipWatchController(now: { now }, wait: {}, observeFocus: { _, _ in {} },
+                                           bind: { _ in { true } }, read: { _, _ in
+                reads += 1
+                if stop == .missing { return .init(handle: handle, signal: .completed) }
+                if reads == 1 { return .init(handle: handle, signal: .running) }
+                if stop == .expired { now += .seconds(600) }
+                return nil
+            })
+            watch.prepare(window, language: language)
+            let task = try #require(watch.start(.export, hints: false) { window })
+            await task.value
+            guard case .notice(let message) = watch.phase else { Issue.record("Missing notice"); return }
+            let state = try #require(watch.screen)
+            #expect(state.localizedNotice == message)
+            switch state.phase {
+            case .lost: #expect(stop == .lost)
+            case .timedOut: #expect(stop == .expired)
+            case .nothingRunning: #expect(stop == .missing)
+            default: Issue.record("Unexpected notice phase")
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func progressResetAcrossFormatsStopsBeforeCompletion(numericFirst: Bool) async throws {
+        let window = try target()
+        let handle = PipWatchHandle(window.window!)
+        func reading(_ value: Int, numeric: Bool) -> PipWatchReading {
+            .init(handle: handle, signal: .running,
+                  percent: numeric ? nil : PipWatchKind.build.runningPercent("Building \(value)%"),
+                  fraction: numeric ? Double(value) / 100 : nil)
+        }
+        let first = reading(80, numeric: numericFirst)
+        #expect(reading(81, numeric: !numericFirst).continues(first))
+        #expect(reading(29, numeric: true).continues(reading(29, numeric: false)))
+        for gap in [false, true] {
+            var samples = [first]
+            if gap { samples.append(.init(handle: handle, signal: .running)) }
+            samples.append(reading(20, numeric: !numericFirst))
+            samples.append(contentsOf: Array(repeating: .init(handle: handle, signal: .completed), count: 2))
+            let watch = PipWatchController(wait: {}, observeFocus: { _, _ in {} }, bind: { _ in { true } },
+                                           read: { _, _ in samples.isEmpty ? nil : samples.removeFirst() })
+            watch.prepare(window)
+            let task = try #require(watch.start(.build, hints: false) { window })
+            await task.value
+            #expect(samples.count == 2)
+            guard case .lost = watch.screen?.phase else { Issue.record("Tracked a replacement job"); return }
+        }
+    }
+
     @Test func numericProgressResetCannotBeHiddenByIdenticalRunningLabels() throws {
         let handle = PipWatchHandle(AXUIElementCreateApplication(100_002))
         func sample(_ value: Int) throws -> PipWatchReading {

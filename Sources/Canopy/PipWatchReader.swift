@@ -45,12 +45,15 @@ struct PipWatchReading: Sendable {
     var verb: PipWatchKind.Verb?
     var diskFull = false
 
+    // Share the card's whole-percent scale across title and numeric AX readings.
+    var displayedPercent: Int? { percent ?? fraction.map { Int(($0 * 100).nextUp) } }
+
     func continues(_ previous: Self?) -> Bool {
         guard let previous else { return true }
         guard windowID == previous.windowID, document == previous.document,
               handle == previous.handle, !reportsStart || previous.reportsStart else { return false }
         if let fraction, let prior = previous.fraction, fraction < prior { return false }
-        if let percent, let prior = previous.percent { return percent >= prior }
+        if let current = displayedPercent, let prior = previous.displayedPercent { return current >= prior }
         return true
     }
 }

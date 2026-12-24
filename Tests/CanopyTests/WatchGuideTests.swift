@@ -85,6 +85,19 @@ struct WatchGuideStateTests {
         #expect(hints.question.isEmpty && hints.result == nil && hints.request == nil)
     }
 
+    @Test func writtenHintUsesInheritedOrStoredConfiguration() {
+        let name = "GEMINI_API_KEY"
+        let inherited = WrittenHintConfiguration.available(environment: [name: "fixture"]) { _ in
+            Issue.record("Inherited configuration should avoid a Keychain lookup")
+            return false
+        }
+        #expect(inherited)
+        #expect(WrittenHintConfiguration.available(environment: [:], stored: { $0 == name }))
+        #expect(!WrittenHintConfiguration.available(environment: [name: ""], stored: { _ in false }))
+        #expect(!WrittenHintConfiguration.available(environment: [:], stored: { _ in false }))
+        #expect(!GuideWrittenHintState(localOnly: true, hasKey: inherited).isAvailable)
+    }
+
     @Test func writtenHintIsHiddenWhenLocalOnlyOrUnset() {
         #expect(!GuideWrittenHintState().isAvailable)
         #expect(!GuideWrittenHintState(localOnly: nil, hasKey: true).isAvailable)
@@ -299,6 +312,24 @@ struct WatchGuidePictureTests {
             let message = WatchKind.export.result(.failed, hints: hints, diskFull: diskFull)
             let result = WatchOutcome(kind: .export, window: window, elapsedSeconds: 72, headline: message)
             try renderWatch(name, WatchScreenState(phase: .failed(result)))
+        }
+    }
+
+    @Test func localizedWatchNotices() throws {
+        let window = WatchWindowCandidate(appName: "Preview")
+        let cases: [(String, WatchPhase, String, String)] = [
+            ("lost", .lost(kind: .export, window: window),
+             "निगरानी बंद हुई। चुने गए काम या विंडो की स्थिति की पुष्टि नहीं हो सकी।",
+             "Watch band ho gaya. Pip selected job ya window ko track nahi kar saka."),
+            ("timeout", .timedOut(kind: .export, window: window, elapsedSeconds: 600),
+             "निगरानी 10 मिनट बाद समाप्त हुई।", "Watch 10 minute baad khatam ho gaya."),
+            ("missing", .nothingRunning(kind: .export, window: window),
+             "कोई काम जारी नहीं मिला। काम शुरू होने के बाद निगरानी चालू करें।",
+             "Koi running job nahi mila. Jab job chal raha ho tab Watch start karein.")
+        ]
+        for (name, phase, hindi, hinglish) in cases {
+            try renderWatch("wg-\(name)-hi", .init(phase: phase, localizedNotice: hindi))
+            try renderWatch("wg-\(name)-hinglish", .init(phase: phase, localizedNotice: hinglish))
         }
     }
 
