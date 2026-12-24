@@ -27,13 +27,14 @@ _LOOK_ALIKES = str.maketrans({
     for char in group[1:]
 })
 _INVISIBLE = re.compile(
-    r"[\u00ad\u034f\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]"
+    r"[\u00ad\u034f\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 
 
 def _comparison_key(text: str) -> str:
-    visible = _INVISIBLE.sub("", unicodedata.normalize("NFKC", text))
-    return " ".join(visible.translate(_LOOK_ALIKES).lower().split())
+    visible = unicodedata.normalize("NFKC", _INVISIBLE.sub("", text))
+    mapped = visible.translate(_LOOK_ALIKES).lower()
+    return " ".join(unicodedata.normalize("NFKC", mapped).split())
 
 
 @dataclass(slots=True, frozen=True)

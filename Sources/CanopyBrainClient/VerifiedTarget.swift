@@ -162,7 +162,7 @@ private extension DesktopAction.Arguments {
 
 enum TargetRefusal: Error, Equatable {
     case staleFrame, windowChanged, windowMoved, displayChanged, incompleteScan
-    case missing, replaced, ambiguous, lookAlike, roleChanged, labelChanged
+    case missing, replaced, ambiguous, lookAlike, roleChanged, labelChanged, incompleteLabel
     case neighboursChanged, unavailable, protectedContent, outsideWindow
 
     var message: String {
@@ -177,6 +177,7 @@ enum TargetRefusal: Error, Equatable {
         case .ambiguous: "I found more than one possible control."
         case .lookAlike: "The names look too similar to tell apart."
         case .roleChanged: "The kind of control changed."
+        case .incompleteLabel: "I can’t confirm the full name of this control or a nearby one."
         case .labelChanged: "The control’s name changed."
         case .neighboursChanged: "The nearby controls changed. I can’t confirm the right one."
         case .unavailable: "I can’t confirm that control is available."
@@ -200,17 +201,24 @@ extension VerifiedTarget {
     }()
 
     private static func comparisonKey(_ text: String) -> String {
-        var result = ""
-        for scalar in text.precomposedStringWithCompatibilityMapping.unicodeScalars {
+        // Remove invisible separators before composition, then compose again
+        // when a mapped base letter can combine with a following accent.
+        var visible = ""
+        for scalar in text.unicodeScalars {
             switch scalar.value {
             case 0xAD, 0x34F, 0x180E, 0x200B...0x200F, 0x202A...0x202E,
-                 0x2060...0x206F, 0xFE00...0xFE0F, 0xFEFF, 0xE0000...0xE007F:
+                 0x2060...0x206F, 0xFE00...0xFE0F, 0xFEFF, 0xE0000...0xE007F, 0xE0100...0xE01EF:
                 continue
             default:
-                result.unicodeScalars.append(lookAlikes[scalar] ?? scalar)
+                visible.unicodeScalars.append(scalar)
             }
         }
-        return result.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var mapped = ""
+        for scalar in visible.precomposedStringWithCompatibilityMapping.unicodeScalars {
+            mapped.unicodeScalars.append(lookAlikes[scalar] ?? scalar)
+        }
+        return mapped.lowercased().precomposedStringWithCompatibilityMapping
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     private static func conflict(for label: String, in controls: [AXElementSnapshot]) -> TargetRefusal? {
@@ -249,7 +257,9 @@ extension VerifiedTarget {
         let before = original.elements, after = current.elements
         guard let index = before.firstIndex(where: { $0.ref == ref }) else { return .failure(.missing) }
         let target = before[index]
-        guard ref > 0, !target.role.isEmpty, target.label.count <= 96,
+        // DesktopActionExecutor.label clips to 96 characters without a flag.
+        guard target.label.count < 96 else { return .failure(.incompleteLabel) }
+        guard ref > 0, !target.role.isEmpty,
               !target.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !target.label.uppercased().contains("[REDACTED") else { return .failure(.unavailable) }
         guard WindowCaptureScope.allowsText(target.label) else { return .failure(.protectedContent) }
@@ -260,6 +270,7 @@ extension VerifiedTarget {
             return .failure(after.contains { $0.label == target.label } ? .replaced : .missing)
         }
         let found = after[next]
+        guard found.label.count < 96 else { return .failure(.incompleteLabel) }
         guard found.role == target.role else { return .failure(.roleChanged) }
         guard found.label == target.label else { return .failure(.labelChanged) }
         guard target.enabled, found.enabled else { return .failure(.unavailable) }
@@ -267,6 +278,9 @@ extension VerifiedTarget {
             let i = index + offset, j = next + offset
             guard before.indices.contains(i) == after.indices.contains(j) else { return .failure(.neighboursChanged) }
             if before.indices.contains(i) {
+                guard before[i].label.count < 96, after[j].label.count < 96 else {
+                    return .failure(.incompleteLabel)
+                }
                 guard before[i].ref == after[j].ref, before[i].role == after[j].role,
                       before[i].label == after[j].label else { return .failure(.neighboursChanged) }
             }

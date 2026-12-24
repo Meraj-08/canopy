@@ -1,4 +1,8 @@
 [
+  ["Café", "Cafe\u200b\u0301"],
+  ["Save", "Sa\udb40\udd00ve"],
+  ["Save", "Sa\udb40\uddefve"],
+  ["Café", "Caf\u0435\u0301"],
   ["Save", "\u0405ave"],
   ["Open", "\u0555pen"],
   ["Open", "Op\u0435n"],

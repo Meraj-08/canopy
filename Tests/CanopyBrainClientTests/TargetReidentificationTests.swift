@@ -65,12 +65,27 @@ struct TargetReidentificationTests {
         #expect(match(row(button()), window: scope(scale: 1)) == .failure(.displayChanged))
     }
 
+    @Test func clippedNamesCannotProveIdentity() {
+        let prefix = String(repeating: "View ", count: 19)
+        let capped = prefix + "A"
+        func verify(_ old: String, _ new: String, ref: Int = 2) -> Result<AXElementSnapshot, TargetRefusal> {
+            let before = row(button(2, String(old.prefix(96))))
+            let after = row(button(2, String(new.prefix(96))))
+            return VerifiedTarget.reidentify(ref: ref, from: scan(before), in: scan(after),
+                                              originalScope: scope(), currentScope: scope())
+        }
+        #expect(verify(prefix, prefix) == .success(button(2, prefix)))
+        #expect(verify(capped, capped) == .failure(.incompleteLabel))
+        #expect(verify(capped + "bc", capped + "de") == .failure(.incompleteLabel))
+        #expect(verify(capped + "bc", capped + "de", ref: 1) == .failure(.incompleteLabel))
+    }
+
     @Test func sharedLookAlikesVetoEitherScan() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let data = try Data(contentsOf: root.appending(path: "brain/tests/fixtures/target-lookalikes.json"))
         let pairs = try JSONDecoder().decode([[String]].self, from: data)
-        try #require(pairs.count >= 9)
+        try #require(pairs.count >= 13)
         for pair in pairs {
             try #require(pair.count == 2)
             for (label, competitor) in [(pair[0], pair[1]), (pair[1], pair[0])] {

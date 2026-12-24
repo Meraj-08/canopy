@@ -454,11 +454,11 @@ class GroundingTests(unittest.IsolatedAsyncioTestCase):
     async def test_shared_look_alikes(self):
         path = Path(__file__).parent / "fixtures" / "target-lookalikes.json"
         pairs = json.loads(path.read_text(encoding="utf-8"))
-        self.assertGreaterEqual(len(pairs), 9)
+        self.assertGreaterEqual(len(pairs), 13)
         for left, right in pairs:
             for label, competitor in ((left, right), (right, left)):
-                elements = [AXElement(7, "AXButton", label, (10, 20, 40, 40)),
-                            AXElement(8, "AXButton", competitor, (50, 20, 40, 40))]
+                elements = [AXElement(7, "AXButton", label, (-790, -80, 40, 40)),
+                            AXElement(8, "AXButton", competitor, (-740, -80, 40, 40))]
                 for scan in (elements, elements[::-1]):
                     self.assertIsNone(await self.resolver.find(label, elements=scan, **self.capture))
                     self.assertEqual(self.resolver.refusal, TargetRefusal.LOOK_ALIKE)
