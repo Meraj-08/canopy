@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Canopy
+@testable import CanopyBrainClient
 
 struct EditReviewAdmissionTests {
     private let now = ContinuousClock.now
@@ -43,5 +44,59 @@ struct EditReviewAdmissionTests {
         #expect(replacementOffered)
         #expect(admission.resolve(original, allow: true, generation: 2, revision: 2, now: now) == nil)
         #expect(admission.resolve(replacement, allow: false, generation: 2, revision: 2, now: now) == .decline)
+    }
+}
+
+@MainActor
+struct ApprovalPointerTests {
+    @Test(arguments: [false, true])
+    func revalidateAfterMovement(targetChanged: Bool) async throws {
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let detector = HumanTakeoverDetector(revoking: gate)
+        detector.arm(initialCursor: .zero)
+        let admitted = gate.admit(startMonitor: { { detector.isArmed } })
+        try #require(admitted)
+        let revision = try #require(gate.activeRevision)
+        var admission = EditReviewAdmission()
+        let ticket = EditReviewAdmission.Ticket(reviewID: "review", taskID: "task", generation: 1,
+                                                revision: revision, deadline: .now + .seconds(3))
+        let offered = admission.offer(ticket)
+        try #require(offered)
+        var shown = 0, replies = 0, writes = 0
+        let pointer = ApprovalPointer(detector: detector, window: 84, overlay: nil) { shown += 1 }
+        detector.observeMouseMove(to: CGPoint(x: 50, y: 10))
+        @MainActor final class Target { var generation = 1 }
+        let target = Target()
+        pointer.allow(deadline: ticket.deadline) { approved in
+            replies += 1
+            if admission.resolve(ticket, allow: approved, generation: target.generation,
+                                 revision: gate.activeRevision) == .approve, gate.commitWrite() {
+                writes += 1
+            }
+        }
+        pointer.allow(deadline: ticket.deadline) { _ in Issue.record("Duplicate reply") }
+        #expect(!gate.commitWrite())
+        try await Task.sleep(for: .milliseconds(50))
+        detector.observeMouseMove(to: CGPoint(x: 200, y: 20))
+        if targetChanged { target.generation += 1 }
+        #expect(!gate.commitWrite())
+        while replies == 0 && ContinuousClock.now < ticket.deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(shown == 1 && replies == 1)
+        #expect(writes == (targetChanged ? 0 : 1))
+    }
+
+    @Test(arguments: [false, true])
+    func cancelledOrExpired(cancel: Bool) async throws {
+        let detector = HumanTakeoverDetector { _ in }
+        detector.arm(initialCursor: .zero)
+        let pointer = ApprovalPointer(detector: detector, window: 84, overlay: nil) {}
+        detector.observeMouseMove(to: CGPoint(x: 55, y: 22))
+        var replies: [Bool] = []
+        pointer.allow(deadline: .now + .milliseconds(40)) { replies.append($0) }
+        if cancel { pointer.cancel() }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(replies == (cancel ? [] : [false]))
     }
 }
