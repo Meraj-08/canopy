@@ -1238,9 +1238,17 @@ class ModelRouter:
             if (task := asyncio.current_task()) and task.cancelling():
                 raise asyncio.CancelledError
 
+        skipped_company = False
         for index in range(start, end):
             check_turn()
             adapter = adapters[index]
+            # Resume starts at index zero even when a backup used the notes.
+            # Only select the bound company, within the existing route limits.
+            vendor = adapter.spec.vendor
+            if self.notes_company is not None and self.notes_company != (
+                    THIS_MAC if is_local(vendor) else COMPANIES.get(vendor)):
+                skipped_company = True
+                continue
             name = adapter.spec.full_name
             if not self.has_subscription and self._is_open(name, now):
                 continue
@@ -1443,6 +1451,8 @@ class ModelRouter:
                 timing["completed_ns"] = time.monotonic_ns()
                 self.last_timing = timing
 
+        if skipped_company:
+            raise SharingOffError("This task used your app notes, so Pip did not continue it with another company.")
         if frame_jpeg and egress_err is None:
             raise ImageRouteError()
         if egress_err is not None and self.egress.local_only_mode:

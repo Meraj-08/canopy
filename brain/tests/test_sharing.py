@@ -243,6 +243,16 @@ class RecordedRequests(SharingFixture):
         s.decider.transport = httpx.MockTransport(self.handle)
         return s
 
+    async def test_checker_only_text_is_withheld_from_planner(self):
+        s = self.session("gemini", sharing=choices(openai="text"),
+                         decider_backend=DecisionConfig("openai:gpt-6-luna", allow_text=True, allow_paid=True))
+        s.decider.transport = httpx.MockTransport(self.handle)
+        await s.run_task("Describe this layout")
+        self.assert_received(0, "gemini", text=False)
+        await s.decider.decide(DecisionKind.IS_RISKY, {"line": "click #2", "element_label": "Holiday plan.txt"})
+        self.assertEqual(self.requests[-1][0], "openai")
+        self.assertIn(b"Holiday plan.txt", self.requests[-1][1])
+
     async def test_online_checker_follows_the_current_choice(self):
         for sharing, window, sends in ((choices(openai="text"), True, True), (choices(openai="text"), False, False),
                                        (choices(google="text", anthropic="text"), True, False)):
@@ -393,6 +403,25 @@ class AppNotes(SharingFixture):
         self.assertEqual({v for v, _ in self.requests}, {"openai"})  # The backup got nothing.
         self.assertEqual(task["status"], "blocked", task)
         self.assertIn("app notes", task["summary"])
+
+    async def test_resume_skips_primary_when_backup_used_notes(self):
+        self.failing = {"openai"}
+        saved = await self.pause("openai", "gemini")
+        self.assertEqual(saved[-1], "google")
+        self.failing.clear()
+        self.requests.clear()
+        await self.resumable("openai", "gemini").resume_task(saved, "resume")
+        self.assertEqual(self.notes_sent(), [("gemini", True)])
+
+        self.requests.clear()
+        # A changed route is blocked before selection. Exercise the router
+        # separately to verify the sharing error when no company matches.
+        s = self.resumable("openai")
+        task = (await s.resume_task(saved, "resume"))["task"]
+        self.assertEqual(task["status"], "blocked")
+        with s.router.task_scope(saved[-1]), self.assertRaisesRegex(SharingOffError, "app notes"):
+            await s.router.stream_plan(prompt="{}")
+        self.assertEqual(self.requests, [])
 
     async def test_resumed_task_continues_with_the_same_company(self):
         saved = await self.pause("openai", "gemini")
