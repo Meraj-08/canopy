@@ -62,7 +62,7 @@ extension LiveSessionController {
             + [preferredPlannerModel, plannerFallback, plannerSwitch.pending?.model].compactMap { $0?.providerSpec }
         guard let company = routes.compactMap(SharingCompany.init(providerSpec:)).first(where: companies.contains)
         else { return }
-        if pausedTask != nil || isRunning || liveEnabled {
+        if pausedTask != nil || isRunning || liveEnabled || connectionAttempt != nil {
             emergencyStop(reason: "Pip stopped because you turned off sharing with \(company.name)")
         } else if connection != nil {
             detachSession()
