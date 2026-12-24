@@ -201,8 +201,8 @@ extension VerifiedTarget {
     }()
 
     private static func comparisonKey(_ text: String) -> String {
-        // Remove invisible separators before composition, then compose again
-        // when a mapped base letter can combine with a following accent.
+        // Decompose first so accented letters expose their base for mapping.
+        // Recompose after mapping so equivalent accents compare alike.
         var visible = ""
         for scalar in text.unicodeScalars {
             switch scalar.value {
@@ -214,7 +214,7 @@ extension VerifiedTarget {
             }
         }
         var mapped = ""
-        for scalar in visible.precomposedStringWithCompatibilityMapping.unicodeScalars {
+        for scalar in visible.decomposedStringWithCompatibilityMapping.unicodeScalars {
             mapped.unicodeScalars.append(lookAlikes[scalar] ?? scalar)
         }
         return mapped.lowercased().precomposedStringWithCompatibilityMapping

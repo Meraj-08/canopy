@@ -85,7 +85,7 @@ struct TargetReidentificationTests {
             .deletingLastPathComponent().deletingLastPathComponent()
         let data = try Data(contentsOf: root.appending(path: "brain/tests/fixtures/target-lookalikes.json"))
         let pairs = try JSONDecoder().decode([[String]].self, from: data)
-        try #require(pairs.count >= 13)
+        try #require(pairs.count >= 15)
         for pair in pairs {
             try #require(pair.count == 2)
             for (label, competitor) in [(pair[0], pair[1]), (pair[1], pair[0])] {

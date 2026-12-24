@@ -32,7 +32,7 @@ _INVISIBLE = re.compile(
 
 
 def _comparison_key(text: str) -> str:
-    visible = unicodedata.normalize("NFKC", _INVISIBLE.sub("", text))
+    visible = unicodedata.normalize("NFKD", _INVISIBLE.sub("", text))
     mapped = visible.translate(_LOOK_ALIKES).lower()
     return " ".join(unicodedata.normalize("NFKC", mapped).split())
 
