@@ -399,21 +399,21 @@ import Foundation
 @main
 struct PersistenceProbe {
     static func fail(_ message: String) -> Never {
-        fputs("PersistenceProbe failed: \(message)\n", stderr)
+        FileHandle.standardError.write(Data("PersistenceProbe failed: \(message)\n".utf8))
         exit(1)
     }
 
-    static func loadPlistIntoIsolatedDefaults(plistPath: String, suiteName: String) -> UserDefaults {
+    static func loadPlistIntoVolatileDefaults(plistPath: String, suiteName: String) -> UserDefaults {
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             fail("could not create isolated UserDefaults suite")
         }
-        defaults.removePersistentDomain(forName: suiteName)
+        defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
         if FileManager.default.fileExists(atPath: plistPath) {
             guard let data = FileManager.default.contents(atPath: plistPath),
                   let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
                 fail("could not decode seeded plist at \(plistPath)")
             }
-            defaults.setPersistentDomain(dict, forName: suiteName)
+            defaults.setVolatileDomain(dict, forName: UserDefaults.argumentDomain)
         }
         return defaults
     }
@@ -427,9 +427,16 @@ struct PersistenceProbe {
         let mode = args[1]
         let plistPath = args[2]
         let historyPath = args[3]
-        let suiteName = "canopy.install.upgrade.probe.\(UUID().uuidString)"
-        let defaults = loadPlistIntoIsolatedDefaults(plistPath: plistPath, suiteName: suiteName)
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let prefix = ProcessInfo.processInfo.environment["CANOPY_PROBE_SUITE_PREFIX"] ?? "canopy.install.upgrade.probe"
+        let suiteName = "\(prefix).\(UUID().uuidString)"
+        let defaults = loadPlistIntoVolatileDefaults(plistPath: plistPath, suiteName: suiteName)
+        defer { defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
+
+        let unexpectedPlist = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Preferences/\(suiteName).plist").path
+        guard !FileManager.default.fileExists(atPath: unexpectedPlist) else {
+            fail("probe wrote unexpected persistent plist at \(unexpectedPlist)")
+        }
 
         let historyURL = URL(fileURLWithPath: historyPath)
         let hasPriorData = FileManager.default.fileExists(atPath: historyURL.deletingLastPathComponent().deletingLastPathComponent().path)
@@ -481,10 +488,13 @@ SWIFT
         "$REPO_ROOT/Sources/Canopy/ConversationHistoryFile.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationStore.swift" \
         "$PROBE_SRC" -o "$PROBE_BIN"
+    PROBE_PREFIX="canopy.install.upgrade.probe.$$"
     assert_ok "app persistence code opens onboarding and starts empty on clean install" \
-        "$PROBE_BIN" clean "$TMP_ROOT/nonexistent.plist" "$TMP_ROOT/no-history/Conversations/history.json"
+        env HOME="$TMP_HOME" CANOPY_PROBE_SUITE_PREFIX="$PROBE_PREFIX" "$PROBE_BIN" clean "$TMP_ROOT/nonexistent.plist" "$TMP_ROOT/no-history/Conversations/history.json"
     assert_ok "app persistence code loads upgraded settings, keeps onboarding closed, and reads saved history" \
-        "$PROBE_BIN" upgraded "$PREFS_PLIST" "$HISTORY_FILE"
+        env HOME="$TMP_HOME" CANOPY_PROBE_SUITE_PREFIX="$PROBE_PREFIX" "$PROBE_BIN" upgraded "$PREFS_PLIST" "$HISTORY_FILE"
+    assert_ok "Swift persistence probe creates no persistent suite plist in host or temp Preferences" \
+        test -z "$(find "$HOME/Library/Preferences" "$TMP_HOME/Library/Preferences" -maxdepth 1 -name "${PROBE_PREFIX}.*" 2>/dev/null)"
 fi
 
 # 4. Clear error messages in canopy-doctor.py for missing bundled parts (core & staged), wrong arch, low disk, offline
@@ -561,6 +571,30 @@ d = json.loads(sys.argv[1])
 by_id = {c["id"]: c for c in d["environment_checks"]}
 assert by_id["bundled_parts"]["status"] == "ready", by_id
 ' "$UNSTAGED_DEV_JSON"
+
+for bad_case in "array:[]" "bool_python:{\"python\": true}" "bad_json:{not json"; do
+    case_name="${bad_case%%:*}"
+    case_body="${bad_case#*:}"
+    BAD_MANIFEST_APP="$TMP_ROOT/bad-manifest-$case_name/Canopy.app"
+    mkdir -p "$(dirname "$BAD_MANIFEST_APP")"
+    cp -R "$TMP_APPS/Canopy.app" "$BAD_MANIFEST_APP"
+    printf '%s\n' "$case_body" > "$BAD_MANIFEST_APP/Contents/Resources/runtime-manifest.json"
+    codesign --force --sign - "$BAD_MANIFEST_APP" >/dev/null 2>&1
+    BAD_MANIFEST_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
+        --readiness-path "$READINESS_FILE" \
+        --app-bundle "$BAD_MANIFEST_APP" \
+        --json || true)"
+    assert_ok "doctor returns blocked JSON with remediation for malformed runtime-manifest ($case_name)" \
+        "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "blocked", d
+by_id = {c["id"]: c for c in d["environment_checks"]}
+assert by_id["bundled_parts"]["status"] == "blocked", by_id
+assert "Invalid runtime-manifest.json" in by_id["bundled_parts"]["message"], by_id
+assert by_id["bundled_parts"].get("remediation"), by_id
+' "$BAD_MANIFEST_JSON"
+done
 
 WRONG_ARCH_APP="$TMP_ROOT/wrong-arch-app/Canopy.app"
 mkdir -p "$(dirname "$WRONG_ARCH_APP")"

@@ -182,6 +182,29 @@ def _collect_environment_checks(
             # Staged/self-contained builds must keep all staged runtime files;
             # unstaged developer builds (with none of these artifacts) stay valid.
             is_staged_build = any(p.exists() for p in (manifest_path, sums_path, brain_dir, py_dir))
+            manifest_data: dict[str, Any] | None = None
+            manifest_error: str | None = None
+            if manifest_path.exists():
+                if not manifest_path.is_file():
+                    manifest_error = "runtime-manifest.json is not a regular file"
+                else:
+                    try:
+                        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                        manifest_error = "runtime-manifest.json could not be parsed as valid JSON"
+                    else:
+                        if not isinstance(parsed, dict):
+                            manifest_error = "runtime-manifest.json must be a JSON object"
+                        else:
+                            py_obj = parsed.get("python")
+                            arch_val = parsed.get("architecture")
+                            if py_obj is not None and not isinstance(py_obj, dict):
+                                manifest_error = "runtime-manifest.json 'python' field must be a JSON object"
+                            elif arch_val is not None and not isinstance(arch_val, str):
+                                manifest_error = "runtime-manifest.json 'architecture' field must be a string"
+                            else:
+                                manifest_data = parsed
+
             if is_staged_build:
                 for rel in (
                     "Contents/Resources/runtime-manifest.json",
@@ -193,13 +216,11 @@ def _collect_environment_checks(
                     if not (bundle / rel).exists():
                         missing_parts.append(rel)
 
-                py_declared_bundled = False
-                if manifest_path.is_file():
-                    try:
-                        m_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-                        py_declared_bundled = (m_data.get("python") or {}).get("bundled") is True
-                    except (OSError, json.JSONDecodeError):
-                        pass
+                py_declared_bundled = (
+                    isinstance(manifest_data, dict)
+                    and isinstance(manifest_data.get("python"), dict)
+                    and manifest_data["python"].get("bundled") is True
+                )
 
                 if py_declared_bundled or py_dir.exists():
                     bundled_py = py_dir / "bin" / "python3"
@@ -212,6 +233,13 @@ def _collect_environment_checks(
                     "blocked",
                     f"Missing bundled parts in {bundle}: {', '.join(missing_parts)}.",
                     "Reinstall Canopy.app from a verified DMG or rebuild with ./scripts/bundle.sh.",
+                )
+            elif manifest_error is not None:
+                add_check(
+                    "bundled_parts",
+                    "blocked",
+                    f"Invalid runtime-manifest.json in {bundle}: {manifest_error}.",
+                    "Re-stage Canopy.app with ./scripts/bundle-stage-runtime.sh or reinstall from a verified DMG.",
                 )
             else:
                 add_check(
@@ -235,16 +263,12 @@ def _collect_environment_checks(
                     if host_arch not in archs:
                         arch_mismatches.append(f"{p.name} ({', '.join(archs)})")
 
-            manifest_path = bundle / "Contents" / "Resources" / "runtime-manifest.json"
-            if manifest_path.is_file():
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    m_arch = manifest.get("architecture")
-                    py_bundled = (manifest.get("python") or {}).get("bundled") is True
-                    if py_bundled and isinstance(m_arch, str) and m_arch and m_arch != host_arch:
-                        arch_mismatches.append(f"staged Python runtime ({m_arch})")
-                except (OSError, json.JSONDecodeError):
-                    pass
+            if isinstance(manifest_data, dict):
+                m_arch = manifest_data.get("architecture")
+                py_obj = manifest_data.get("python")
+                py_bundled = isinstance(py_obj, dict) and py_obj.get("bundled") is True
+                if py_bundled and isinstance(m_arch, str) and m_arch and m_arch != host_arch:
+                    arch_mismatches.append(f"staged Python runtime ({m_arch})")
 
             if arch_mismatches:
                 add_check(
