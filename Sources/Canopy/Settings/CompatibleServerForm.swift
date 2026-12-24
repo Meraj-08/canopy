@@ -50,6 +50,7 @@ struct CompatibleServerForm: View {
             }
         }
         .padding(24).frame(width: 400)
+        .background(.canopyCanvas)
         .onChange(of: address) { key = ""; failed = false }
         .onDisappear { key = "" }
     }

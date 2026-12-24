@@ -38,7 +38,11 @@ struct ModelIdentity: Equatable {
         if let server = Self.localServers[model.routeID] {
             name = "\(model.modelID) with \(server)"
         } else {
-            name = Self.plans[model.routeID] ?? RunReceipt.friendlyModelName(model.modelID)
+            switch model.providerSpec {
+            case "deepseek:deepseek-flash": name = "DeepSeek Flash"
+            case "deepseek:deepseek-v4-pro": name = "DeepSeek V4 Pro"
+            default: name = Self.plans[model.routeID] ?? RunReceipt.friendlyModelName(model.modelID)
+            }
             company = Self.companies[model.routeID]
             isKnown = company != nil
         }
