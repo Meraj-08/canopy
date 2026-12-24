@@ -7,6 +7,10 @@ struct PanelSessionFactsTests {
         #expect(PanelNotesLine.sentence(nil) == nil)
         #expect(PanelNotesLine.sentence("  ") == nil)
         #expect(PanelNotesLine.sentence("Editor") == "Using your notes for Editor")
+        #expect(PanelNotesLine.notice(nil) == nil)
+        #expect(PanelNotesLine.notice("  ") == nil)
+        #expect(PanelNotesLine.notice("Your notes were not used for this task.")
+                == "Your notes were not used for this task.")
     }
 
     @Test func savedCompaniesComeFromTheSpec() {

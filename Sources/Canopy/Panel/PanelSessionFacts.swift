@@ -9,6 +9,12 @@ enum PanelNotesLine {
         guard let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
         return "Using your notes for \(name)"
     }
+
+    /// Shown beside the app-name line. Empty text stays hidden.
+    static func notice(_ text: String?) -> String? {
+        guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return text
+    }
 }
 
 enum PanelSessionFacts {

@@ -8,12 +8,13 @@ struct MenuBarPanel<Approval: View>: View {
     @Binding var text: String
     let perform: (PanelAction) -> Void
     var notesLine: String? = nil
+    var notesNotice: String? = nil
     @ViewBuilder let approval: Approval
 
     var body: some View {
         VStack(spacing: 0) {
             PanelContent(state: state, isCompact: true, mode: $mode, text: $text, perform: perform,
-                         approval: approval, notesLine: notesLine)
+                         approval: approval, notesLine: notesLine, notesNotice: notesNotice)
             RowDivider(inset: 0)
             VStack(spacing: 0) {
                 MenuRow(title: "Open Pip", symbol: "cloud") { perform(.openPip) }
