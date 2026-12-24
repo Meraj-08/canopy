@@ -201,6 +201,35 @@ class AppNotesTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.prompt()[0].get("app_notes"), HINDI if authenticated else None)
                     task = self.session.tasks[event.data["task"]["task_id"]]
                     self.assertEqual(task.resumable, not authenticated)
+
+                    peer.post("input.text.append", {"text": "select all", "app_notes": self.payload}, ack.session)
+                    events = []
+                    while True:
+                        event = await peer.read()
+                        if event.type != "budget.update":
+                            events.append(event.type)
+                        if event.type == "task.updated":
+                            break
+                    self.assertEqual(events[0], "task.started")
+                    if authenticated:
+                        self.assertEqual(events[1], "task.app_notes.bypassed")
+                    else:
+                        self.assertNotIn("task.app_notes.bypassed", events)
+                    self.assertEqual(event.data["route"], "instant")
+                    self.assertEqual(len(self.requests), 1)
+                    self.assertTrue(self.session.tasks[event.data["task"]["task_id"]].resumable)
+
+                    if authenticated:
+                        rejected = dict(self.payload, bundle=OTHER)
+                        peer.post("input.text.append", {"text": GOAL, "app_notes": rejected}, ack.session)
+                        event = await peer.read()
+                        while event.type == "budget.update":
+                            event = await peer.read()
+                        self.assertEqual(event.type, "task.started")
+                        self.assertEqual((await peer.read()).type, "task.app_notes.bypassed")
+                        while event.type != "task.updated":
+                            event = await peer.read()
+                        self.assertNotIn("app_notes", self.prompt(-1)[0])
                 finally:
                     peer.incoming.put_nowait(None)
                     await asyncio.wait_for(handler, 1)

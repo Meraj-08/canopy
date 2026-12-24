@@ -5,6 +5,8 @@ import SwiftUI
 
 @MainActor
 final class AppNotes: ObservableObject {
+    static let windowChanged = "Pip stopped because the window changed while using your notes."
+
     struct Note: Codable, Equatable, Identifiable {
         let id: UUID
         let text: String
@@ -70,6 +72,7 @@ final class AppNotes: ObservableObject {
     @Published private(set) var storageUnavailable = false
     @Published private(set) var activeTaskAppName: String?
     @Published private(set) var taskNotice: String?
+    @Published private(set) var normalOptOutPendingSave = false
     private(set) var revision = UUID()
     private var activeTaskID: UUID?
     private var activeTaskRevocation: (() -> Void)?
@@ -124,12 +127,16 @@ final class AppNotes: ObservableObject {
     }
 
     func setNormalTasksEnabled(_ enabled: Bool) throws {
-        guard var next = library, next.normalTasksEnabled != enabled else { return }
+        guard var next = library,
+              next.normalTasksEnabled != enabled || (!enabled && normalOptOutPendingSave) else { return }
         next.normalTasksEnabled = enabled
         do {
             try commit(next)
         } catch {
-            if !enabled { updateLibrary(next) }
+            if !enabled {
+                normalOptOutPendingSave = true
+                if library != next { updateLibrary(next) }
+            }
             throw error
         }
     }
@@ -144,6 +151,7 @@ final class AppNotes: ObservableObject {
     func clear() throws {
         do { try storage.deleteSecret(for: account) }
         catch { throw Failure.unavailable }
+        normalOptOutPendingSave = false
         updateLibrary(nil)
         storageUnavailable = false
     }
@@ -154,6 +162,7 @@ final class AppNotes: ObservableObject {
             let data = try JSONEncoder().encode(next)
             try storage.setSecret(String(decoding: data, as: UTF8.self), for: account)
         } catch { throw Failure.unavailable }
+        normalOptOutPendingSave = false
         updateLibrary(next)
     }
 
@@ -247,6 +256,11 @@ final class AppNotes: ObservableObject {
 
     func clearTaskNotice() {
         taskNotice = nil
+    }
+
+    func finishWithoutUsingNotes() {
+        if let activeTaskID { finishTask(activeTaskID) }
+        taskNotice = "Your notes were not used for this task."
     }
 
     @discardableResult

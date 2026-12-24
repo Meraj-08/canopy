@@ -22,7 +22,7 @@ import websockets
 
 from . import adaptive, lesson
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
-                        current_app_notes, read_app_notes, task_app_notes)
+                        current_app_notes, read_app_notes, task_app_notes, without_app_notes)
 from .audio import route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
@@ -1307,15 +1307,14 @@ class BrainSession:
         task_id = f"task_{uuid.uuid4().hex[:8]}"
         task = TaskRecord(task_id=task_id, text=scrubbed_text, mode=self.mode.value,
                           notes_tie=self.router.notes_tie)
-        if current_app_notes.get() is not None:
-            task.resumable = False
         if len(self.tasks) >= 128:
             self.tasks.pop(next(iter(self.tasks)))
         self.tasks[task_id] = task
         self.scroll_memory = ScrollFollowupMemory()
         if only_refuses_open(scrubbed_text):
-            task.status, task.summary = "blocked", "I did not open an app. Please name only the app you want opened."
-            return dict(task=task.to_dict(), route="instant", results=[], budget=self.budget.report())
+            async with without_app_notes():
+                task.status, task.summary = "blocked", "I did not open an app. Please name only the app you want opened."
+                return dict(task=task.to_dict(), route="instant", results=[], budget=self.budget.report())
         if instant is not None:
             ctx = {
                 "goal_id": task_id,
@@ -1324,7 +1323,8 @@ class BrainSession:
                 "admission_ns": admission_ns,
                 "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
             }
-            results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
+            async with without_app_notes():
+                results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
@@ -1351,8 +1351,9 @@ class BrainSession:
                     "admission_ns": admission_ns,
                     "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
                 }
-                results = await self._execute_plan(task, resolution.commands, "routine:local",
-                                                   routine_target=routine.target_app, trace_context=ctx)
+                async with without_app_notes():
+                    results = await self._execute_plan(task, resolution.commands, "routine:local",
+                                                       routine_target=routine.target_app, trace_context=ctx)
                 return {
                     "task": task.to_dict(),
                     "route": "routine",
@@ -1363,12 +1364,15 @@ class BrainSession:
 
         request = direct_request(text) if self.mode == ExecutionMode.DRIVE and text == scrubbed_text else None
         if request is None and not self.router.specs:
-            # A model cannot help with these, so do not ask the user to connect one.
-            if (self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and self.desktop is not None
-                    and (reason := user_handoff(self, scrubbed_text))):
-                task.status, task.summary = "handoff", reason
-                return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
-            return self._no_model(task)
+            async with without_app_notes():
+                # A model cannot help with these, so do not ask the user to connect one.
+                if (self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and self.desktop is not None
+                        and (reason := user_handoff(self, scrubbed_text))):
+                    task.status, task.summary = "handoff", reason
+                    return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
+                return self._no_model(task)
+        if current_app_notes.get() is not None:
+            task.resumable = False
 
         # Only the preview path may use a complete batch from the model.
         if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
@@ -1394,8 +1398,11 @@ class BrainSession:
                     failed_reason="unavailable",
                 )
                 return {"task": task.to_dict(), "results": [], "route": "planner"}
-            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
-                                       request=request)
+            if request is not None:
+                async with without_app_notes():
+                    return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
+                                               request=request)
+            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns)
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         full_prompt = describe(self, [], scrubbed_text)
@@ -1999,13 +2006,19 @@ class CanopyBrainServer:
         async def progress(task):
             await emit("task.progress", dict(id=task.resume_id, steps=task.steps))
 
-        async def run(text: str | None, *, resuming=False, saved=None, app_notes: AppNotes | None = None) -> None:
+        async def notes_bypassed():
+            await emit("task.app_notes.bypassed", {})
+
+        async def run(text: str | None, *, resuming=False, saved=None, app_notes: AppNotes | None = None,
+                      app_notes_rejected=False) -> None:
             nonlocal last_active_model
             # Each new task starts at the primary on both ends of this connection.
             last_active_model = None
             if task_events:
                 await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
             try:
+                if app_notes_rejected:
+                    await notes_bypassed()
                 if text is None:
                     result = await session.process_command(Command(CommandKind.UNDO, "undo", {"steps": 1}))
                     if not task_events:
@@ -2168,7 +2181,8 @@ class CanopyBrainServer:
                 else:
                     await run_dictation(text, dictation_context)
 
-        async def start(text: str, *, speech: bool = False, app_notes: AppNotes | None = None) -> None:
+        async def start(text: str, *, speech: bool = False, app_notes: AppNotes | None = None,
+                        app_notes_rejected=False) -> None:
             nonlocal worker
             if speech and not session.mic_authorized:
                 return
@@ -2188,7 +2202,8 @@ class CanopyBrainServer:
                     worker = asyncio.create_task(run_lesson(intent or "check", "voice" if speech else "typed", text))
                 else:
                     worker = asyncio.create_task(run_speech(text) if speech and refresh_voice
-                                                 else run(text, app_notes=app_notes))
+                                                 else run(text, app_notes=app_notes,
+                                                          app_notes_rejected=app_notes_rejected))
 
         def cancel_worker() -> asyncio.Task | None:
             if not worker or worker.done():
@@ -2785,9 +2800,11 @@ class CanopyBrainServer:
                     elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")
                     else:
-                        notes = (read_app_notes(env.data.get("app_notes"), session)
-                                 if app_notes_enabled and env.session == session.session_id else None)
-                        await start(text, app_notes=notes)
+                        has_notes = (app_notes_enabled and env.session == session.session_id
+                                     and "app_notes" in env.data)
+                        notes = (read_app_notes(env.data["app_notes"], session, on_bypass=notes_bypassed)
+                                 if has_notes else None)
+                        await start(text, app_notes=notes, app_notes_rejected=has_notes and notes is None)
                 elif env.type == "live.start":
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})

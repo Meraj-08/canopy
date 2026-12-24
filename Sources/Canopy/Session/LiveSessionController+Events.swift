@@ -102,7 +102,11 @@ extension LiveSessionController {
             recordActiveProvider(model.providerSpec)
 
         case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
+        case .appNotesBypassed:
+            guard isRunning, taskStarted else { return }
+            markAppNotesBypassed()
         case .assistantText(let text):
+            guard !stopIfNotesPreviewChanged() else { return }
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             currentTurn?.receiveReply(text)
             statusLine = text
@@ -208,6 +212,7 @@ extension LiveSessionController {
             taskSteps = steps
             taskView.steps = Self.visibleSteps(steps, running: true)
         case .taskUpdated(let status, let summary):
+            guard !stopIfNotesPreviewChanged() else { return }
             drivePause.resumed()
             progressID = nil
             let finalSteps = taskSteps

@@ -1,6 +1,7 @@
 import ApplicationServices
 import CanopyBrainClient
 import Foundation
+import os
 import Testing
 @testable import Canopy
 
@@ -94,6 +95,24 @@ struct AppNotesTests {
         #expect(stopped && context() == nil && notes.activeTaskAppName == nil)
         try notes.setNormalTasksEnabled(true)
         #expect(context() == nil)
+    }
+
+    @Test func failedOptOutStopsUseAndCanBeSavedOnRetry() throws {
+        let storage = FailingNotesStore()
+        let notes = AppNotes(storage: storage)
+        try populate(notes)
+        try notes.setNormalTasksEnabled(true)
+        storage.failNextWrite()
+
+        #expect(throws: AppNotes.Failure.unavailable) {
+            try notes.setNormalTasksEnabled(false)
+        }
+        #expect(notes.library?.normalTasksEnabled == false && notes.normalOptOutPendingSave)
+        #expect(AppNotes(storage: storage).library?.normalTasksEnabled == true)
+
+        try notes.setNormalTasksEnabled(false)
+        #expect(!notes.normalOptOutPendingSave)
+        #expect(AppNotes(storage: storage).library?.normalTasksEnabled == false)
     }
 
     @Test func normalTaskRevokesWhenTheAppInFrontChanges() async throws {
@@ -286,8 +305,9 @@ struct AppNotesTests {
         let store = ConversationStore(fileURL: history)
         let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
         let editor = try target()
-        try #require(session.beginTurn(goal: goal, target: editor, mode: .dryRun))
-        session.beginHandoffProgress(goal: goal, mode: .dryRun)
+        try #require(session.beginTurn(goal: goal, target: editor, mode: .drive))
+        session.beginHandoffProgress(goal: goal, mode: .drive)
+        session.activeMode = .drive
         session.isRunning = true
         session.markAppNotesAttached(to: session.currentTurn, appName: "Editor")
         session.currentTurn?.record(id: "step", kind: "ax_press", verified: true, certainty: .observedEffect)
@@ -308,6 +328,54 @@ struct AppNotesTests {
         #expect(handoff.goal == goal)
         #expect(handoff.progressSummary.isEmpty && handoff.verifiedActions.isEmpty && handoff.unresolvedActions.isEmpty)
         #expect(session.handoffSummary.isEmpty && session.verifiedActions.isEmpty && session.unresolvedActions.isEmpty)
+    }
+
+    @Test func notesPreviewWithholdsResultWithoutAValidObservation() async throws {
+        let domain = UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let editor = try target()
+        let store = ConversationStore(inMemory: true)
+        let session = LiveSessionController(defaults: defaults, foreground: { editor }, conversations: store)
+        try #require(session.beginTurn(goal: goal, target: editor, mode: .dryRun))
+        session.activeMode = .dryRun
+        session.isRunning = true
+        session.taskStarted = true
+        session.boundTarget = editor
+        session.markAppNotesAttached(to: session.currentTurn, appName: "Editor")
+
+        await session.handleServerEvent(.taskUpdated(status: "preview", summary: note))
+
+        #expect(session.statusLine == AppNotes.windowChanged)
+        #expect(!session.isRunning)
+        #expect(store.selectedConversation?.entries.last?.status == .interrupted)
+    }
+
+    @Test func instantBypassRestoresOrdinaryHistoryAndHandoffCapture() async throws {
+        let domain = UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let store = ConversationStore(inMemory: true)
+        let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
+        let editor = try target()
+        let goal = "select all"
+        let reply = "Selected all text"
+        try #require(session.beginTurn(goal: goal, target: editor, mode: .drive))
+        session.beginHandoffProgress(goal: goal, mode: .drive)
+        session.activeMode = .drive
+        session.isRunning = true
+        session.taskStarted = true
+        session.markAppNotesAttached(to: session.currentTurn, appName: "Editor")
+        await session.handleServerEvent(.appNotesBypassed)
+        #expect(session.currentTurn?.usedAppNotes == false)
+        #expect(session.appNotes.taskNotice == "Your notes were not used for this task.")
+        session.recordActionProgress(id: "selection", kind: "press", verified: true,
+                                     certainty: .observedEffect, evidence: reply, message: reply)
+        await session.handleServerEvent(.assistantText(reply))
+        await session.handleServerEvent(.taskUpdated(status: "completed", summary: reply))
+        #expect(store.selectedConversation?.entries.last?.reply == reply)
+        let handoff = try #require(session.buildHandoffPackage(draftGoal: "", mcpAttached: false, mcpStatus: nil))
+        #expect(handoff.verifiedActions.count == 1)
     }
 
     @Test func takeoverOfNotesTaskDoesNotOfferResume() async throws {
@@ -348,5 +416,36 @@ struct AppNotesTests {
             #expect(!attached)
             #expect(notes.taskNotice == "Your notes were not used for this task.")
         }
+    }
+}
+
+private final class FailingNotesStore: SecretStoring, Sendable {
+    private let storage = InMemorySecretStore()
+    private let failWrite = OSAllocatedUnfairLock(initialState: false)
+
+    func failNextWrite() {
+        failWrite.withLock { $0 = true }
+    }
+
+    func setSecret(_ value: String, for account: String) throws {
+        let shouldFail = failWrite.withLock { flag in
+            let value = flag
+            flag = false
+            return value
+        }
+        if shouldFail { throw KeychainError.invalidData }
+        try storage.setSecret(value, for: account)
+    }
+
+    func getSecret(for account: String) throws -> String? {
+        try storage.getSecret(for: account)
+    }
+
+    func deleteSecret(for account: String) throws {
+        try storage.deleteSecret(for: account)
+    }
+
+    func configuredAccounts(_ accounts: [String]) -> [String] {
+        storage.configuredAccounts(accounts)
     }
 }

@@ -38,6 +38,10 @@ final class ConversationTurn {
         writtenReply = nil
     }
 
+    func discardAppNotesMarker() {
+        appNotesName = nil
+    }
+
     func pending(id: String, review: Bool) {
         guard !finished else { return }
         pendingAction = id

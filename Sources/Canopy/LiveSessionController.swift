@@ -532,6 +532,13 @@ final class LiveSessionController: ObservableObject {
         unresolvedActions = []
     }
 
+    func markAppNotesBypassed() {
+        guard currentTurn?.usedAppNotes == true else { return }
+        currentTurn?.discardAppNotesMarker()
+        appNotes.finishWithoutUsingNotes()
+        handoffUsesAppNotes = false
+    }
+
     func handoffDetail(_ raw: String) -> String {
         let filtered = PromptInjectionFilter().sanitizeUntrusted(raw)
         return filtered.detectedInjection ? "[untrusted content omitted]" : String(filtered.sanitizedText.prefix(320))

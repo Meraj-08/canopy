@@ -241,14 +241,19 @@ extension LiveSessionController {
                             return self.isRunning && self.connection === conn && self.generation == requestedGeneration
                                 && self.currentTurn === requestedTurn && self.authority?.activeRevision == turn
                         },
-                        currentTarget: { [weak self] in self?.foreground() },
+                        currentTarget: { [weak self] in
+                            guard let self, let current = self.foreground() else { return nil }
+                            if mode == .dryRun && !self.notesSurfaceIsCurrent(current) { return nil }
+                            return current
+                        },
                         isPrivate: { [weak self] in self?.conversations.isPrivate != false || self?.external == true },
                         willAttach: { [weak self] name in
                             self?.markAppNotesAttached(to: requestedTurn, appName: name)
                         },
                         revoke: { [weak self] in
-                            self?.emergencyStop(reason: "Stopped because app notes are no longer available",
-                                                interrupted: true)
+                            guard let self, !self.stopIfNotesPreviewChanged() else { return }
+                            self.emergencyStop(reason: "Stopped because app notes are no longer available",
+                                               interrupted: true)
                         }
                     )
                 }

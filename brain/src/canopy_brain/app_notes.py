@@ -1,6 +1,7 @@
 """One task's app preferences, scoped to its observed app and authorized recipient."""
 
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -39,6 +40,7 @@ class AppNotes:
     scope: str
     texts: tuple[str, ...]
     company: str | None
+    on_bypass: Callable[[], Awaitable[None]] | None = None
 
     def valid(self) -> bool:
         session = self.session
@@ -55,7 +57,8 @@ class AppNotes:
                 and self.session.sharing.allows_notes(vendor))
 
 
-def read_app_notes(data: object, session: "BrainSession") -> AppNotes | None:
+def read_app_notes(data: object, session: "BrainSession", *,
+                   on_bypass: Callable[[], Awaitable[None]] | None = None) -> AppNotes | None:
     if not isinstance(data, dict) or not session.scope_id:
         return None
     bundle, texts, company = data.get("bundle"), data.get("notes"), data.get("company")
@@ -69,7 +72,7 @@ def read_app_notes(data: object, session: "BrainSession") -> AppNotes | None:
     # Check the raw notes individually and together, before any formatting.
     if any(session.privacy.scrub_request(text)[1] for text in (*texts, "\n".join(texts))):
         return None
-    notes = AppNotes(session, bundle, session.scope_id, tuple(texts), company)
+    notes = AppNotes(session, bundle, session.scope_id, tuple(texts), company, on_bypass)
     return notes if notes.valid() else None
 
 
@@ -83,6 +86,15 @@ def task_app_notes(notes: AppNotes | None):
         yield
     finally:
         current_app_notes.reset(token)
+
+
+@asynccontextmanager
+async def without_app_notes():
+    notes = current_app_notes.get()
+    with task_app_notes(None):
+        if notes is not None and notes.on_bypass is not None:
+            await notes.on_bypass()
+        yield
 
 
 def check_app_notes_current() -> None:

@@ -62,6 +62,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case review(EditReview)
     case taskProgress(UUID, [TaskStep])
     case taskStarted(mode: BrainExecutionMode, target: String?)
+    case appNotesBypassed
     case taskBlocked(Blocker, summary: String)
     case plannerResult(status: String, summary: String)
     case taskUpdated(status: String, summary: String)
@@ -209,6 +210,8 @@ public enum BrainServerEvent: Sendable, Equatable {
             guard let raw = data["mode"] as? String, let mode = BrainExecutionMode(rawValue: raw)
             else { return .error("Invalid task mode") }
             return .taskStarted(mode: mode, target: data["target_app"] as? String)
+        case "task.app_notes.bypassed":
+            return .appNotesBypassed
         case "task.updated":
             let task = (data["task"] as? [String: Any]) ?? data
             if task["lesson_id"] != nil || data["route"] as? String == "lesson" {
