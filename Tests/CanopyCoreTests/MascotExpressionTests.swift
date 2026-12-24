@@ -4,22 +4,22 @@ import Testing
 @Suite struct MascotExpressionTests {
     @Test func tracksVoiceStagesOnlyWhenReported() {
         #expect(expression(voice: .idle) == .idle)
-        #expect(expression(voice: .preparing) == .preparing)
+        #expect(expression(voice: .preparing) == .thinking)
         #expect(expression(voice: .listening, outcome: "Complete") == .listening)
-        #expect(expression(voice: .transcribing) == .transcribing)
-        #expect(expression(voice: .readyForReview, outcome: "Cancelled") == .idle)
+        #expect(expression(voice: .transcribing) == .thinking)
+        #expect(expression(voice: .readyForReview, outcome: "Cancelled") == .waitingApproval)
     }
 
-    @Test func actualSpeechTakesPrecedenceOverGenericWork() {
+    @Test func stoppingTakesPrecedenceOverSpeechAndWork() {
         #expect(expression(running: true, outcome: "Guiding") == .working)
-        #expect(expression(speaking: true, running: true, outcome: "Guiding") == .speaking)
-        #expect(expression(speaking: true, running: true, outcome: "Stopping") == .stopping)
+        #expect(expression(speaking: true, running: true, outcome: "Guiding") == .working)
+        #expect(expression(speaking: true, running: true, outcome: "Stopping") == .thinking)
         #expect(expression(outcome: "Guided") == .done)
     }
 
     @Test func usesReviewedInspectionKindOnlyWhileTheTaskRuns() {
         #expect(MascotExpression(voice: .idle, isSpeaking: false, isRunning: true,
-                                 taskOutcome: "Running", isInspecting: true) == .focused)
+                                 taskOutcome: "Running", isInspecting: true) == .thinking)
         #expect(MascotExpression(voice: .idle, isSpeaking: false, isRunning: false,
                                  taskOutcome: "Complete", isInspecting: true) == .done)
     }
@@ -32,10 +32,10 @@ import Testing
             #expect(expression(outcome: result) == .blocked)
         }
         for result in ["Cancelled", "Stopped"] {
-            #expect(expression(outcome: result) == .cancelled)
+            #expect(expression(outcome: result) == .stopped)
         }
         #expect(expression(voice: .blocked) == .blocked)
-        #expect(expression(voice: .cancelled) == .cancelled)
+        #expect(expression(voice: .cancelled) == .stopped)
         #expect(expression(running: true, outcome: "Complete") == .working)
     }
 
@@ -43,6 +43,7 @@ import Testing
         let labels = MascotExpression.allCases.map(\.label)
         #expect(labels.allSatisfy { !$0.isEmpty })
         #expect(Set(labels).count == labels.count)
+        #expect(labels.count == 11)
     }
 
     private func expression(voice: MascotExpression.VoiceActivity = .idle, speaking: Bool = false,

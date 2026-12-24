@@ -1,7 +1,7 @@
-/// A presentation state only. It derives from reported activity, never from
-/// the wording of a command, transcript or application content.
+/// Pip's eleven looks. Each one stands for a state that was really reported,
+/// never for the wording of a command, transcript or window.
 public enum MascotExpression: String, CaseIterable, Sendable {
-    case idle, preparing, listening, transcribing, focused, working, speaking, done, blocked, stopping, cancelled
+    case idle, listening, thinking, working, guiding, watching, waitingApproval, done, blocked, stopped, noModel
 
     public enum VoiceActivity: Sendable {
         case idle, preparing, listening, transcribing, readyForReview, blocked, cancelled
@@ -10,43 +10,44 @@ public enum MascotExpression: String, CaseIterable, Sendable {
     public init(voice: VoiceActivity, isSpeaking: Bool, isRunning: Bool, taskOutcome: String, isInspecting: Bool = false) {
         switch voice {
         case .listening: self = .listening
-        case .transcribing: self = .transcribing
-        case .preparing: self = .preparing
+        // Checking the microphone is not listening yet.
+        case .preparing, .transcribing: self = .thinking
         default:
-            if taskOutcome == "Stopping" { self = .stopping }
-            else if isSpeaking { self = .speaking }
-            else if isRunning { self = isInspecting ? .focused : .working }
+            // A stop request is still pending until the session confirms it.
+            if taskOutcome == "Stopping" { self = .thinking }
+            else if isSpeaking { self = .working }
+            else if isRunning { self = isInspecting ? .thinking : .working }
             else {
                 switch voice {
-                case .readyForReview: self = .idle
+                case .readyForReview: self = .waitingApproval
                 case .blocked: self = .blocked
-                case .cancelled: self = .cancelled
-                case .idle:
+                case .cancelled: self = .stopped
+                default:
                     switch taskOutcome {
                     case "Complete", "Verified", "Guided", "Previewed": self = .done
-                    case "Cancelled", "Stopped": self = .cancelled
+                    case "Cancelled", "Stopped": self = .stopped
                     case "Blocked", "Incomplete", "Permission required", "Unavailable", "Guide ended": self = .blocked
                     default: self = .idle
                     }
-                default: self = .idle
                 }
             }
         }
     }
 
+    /// Short words for the state. VoiceOver reads them as Pip's value.
     public var label: String {
         switch self {
         case .idle: "Ready"
-        case .preparing: "Checking microphone"
         case .listening: "Listening"
-        case .transcribing: "Transcribing"
-        case .focused: "Inspecting"
+        case .thinking: "Thinking"
         case .working: "Working"
-        case .speaking: "Speaking"
-        case .done: "Done"
+        case .guiding: "Guiding"
+        case .watching: "Watching"
+        case .waitingApproval: "Waiting for you"
+        case .done: "Finished"
         case .blocked: "Needs attention"
-        case .stopping: "Stopping"
-        case .cancelled: "Stopped"
+        case .stopped: "Stopped"
+        case .noModel: "No model connected"
         }
     }
 }
