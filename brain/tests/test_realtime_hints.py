@@ -590,13 +590,14 @@ class TestServerRealtimeHintsIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def test_turning_pictures_off_stops_running_hints(self):
         self.fx.script.clear()
-        async with _loopback_connect(self.url) as ws:
-            sid, _ = await self._create_session(ws)
-            await self.start_screen(ws, sid)
-            await ws.send(Envelope("ax.elements", {**self.observation, "sharing": {}}, session=sid).to_json())
-            states = [(await self.receive(ws)).data.get("state")]
-            while states[-1] != "stopped":
-                states.append((await self.receive(ws)).data.get("state"))
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture"}):
+            async with _loopback_connect(self.url) as ws:
+                sid, _ = await self._create_session(ws)
+                await self.start_screen(ws, sid)
+                await ws.send(Envelope("ax.elements", {**self.observation, "sharing": {}}, session=sid).to_json())
+                states = [(await self.receive(ws)).data.get("state")]
+                while states[-1] != "stopped":
+                    states.append((await self.receive(ws)).data.get("state"))
 
     async def test_production_withholds_unverified_live_media(self):
         self.server.realtime_hints_connector = None
