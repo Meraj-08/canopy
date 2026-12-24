@@ -562,6 +562,17 @@ fn stop_after_a_blocked_poll_ignores_a_terminal_error() {
 }
 
 #[test]
+fn localhost_reaches_an_ipv4_only_brain() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let _ = read_frame(&mut stream);
+    });
+    let url = url.replacen("127.0.0.1", "localhost", 1);
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    session.disconnect();
+}
+
+#[test]
 fn localhost_reaches_an_ipv6_only_brain() {
     let listener = TcpListener::bind("[::1]:0").unwrap();
     let port = listener.local_addr().unwrap().port();

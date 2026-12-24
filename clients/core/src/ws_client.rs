@@ -4,6 +4,7 @@
 use canopy_protocol::crypto::sha1_for_websocket;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -422,19 +423,40 @@ fn connect_loopback(
     deadline: Instant,
     cancel: &impl Fn() -> bool,
 ) -> io::Result<TcpStream> {
+    // One shared deadline. A miss on 127.0.0.1 must not consume it before ::1 is tried.
+    // Windows often reports a closed port as a timeout rather than connection refused.
     let addrs = loopback_addrs(parsed);
     let mut last = io::Error::new(io::ErrorKind::NotConnected, "no loopback address");
-    for addr in &addrs {
-        match connect_until_deadline(addr, deadline, cancel) {
-            Ok(stream) => return Ok(stream),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => return Err(err),
-            Err(err) if read_timed_out(&err) || err.kind() == io::ErrorKind::ConnectionRefused => {
-                last = err;
+    loop {
+        if cancel() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(last);
+        }
+        let pass = Instant::now();
+        for addr in &addrs {
+            let slice = left.min(CANCEL_SLICE);
+            match TcpStream::connect_timeout(addr, slice) {
+                Ok(stream) => return Ok(stream),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => return Err(err),
+                Err(err) => last = err,
             }
-            Err(err) => return Err(err),
+            if cancel() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+            }
+            if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                return Err(last);
+            }
+        }
+        // A closed port can fail at once. Wait out the slice before trying again,
+        // after every address has already had a turn.
+        let spent = pass.elapsed();
+        if spent < CANCEL_SLICE {
+            thread::sleep(CANCEL_SLICE.saturating_sub(spent));
         }
     }
-    Err(last)
 }
 
 fn slice_until(deadline: Instant, cancel: &impl Fn() -> bool) -> io::Result<Duration> {
@@ -446,21 +468,6 @@ fn slice_until(deadline: Instant, cancel: &impl Fn() -> bool) -> io::Result<Dura
         return Err(io::Error::new(io::ErrorKind::TimedOut, "handshake deadline"));
     }
     Ok(left.min(CANCEL_SLICE))
-}
-
-fn connect_until_deadline(
-    addr: &SocketAddr,
-    deadline: Instant,
-    cancel: &impl Fn() -> bool,
-) -> io::Result<TcpStream> {
-    loop {
-        let slice = slice_until(deadline, cancel)?;
-        match TcpStream::connect_timeout(addr, slice) {
-            Ok(stream) => return Ok(stream),
-            Err(err) if read_timed_out(&err) => continue,
-            Err(err) => return Err(err),
-        }
-    }
 }
 
 fn read_timed_out(err: &io::Error) -> bool {
