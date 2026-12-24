@@ -119,6 +119,18 @@ struct WindowFrameStreamTests {
         #expect(!buffer.matches(next, now: 2))
     }
 
+    @Test func identicalSamplesCannotRenewAnOldSelection() throws {
+        let buffer = cache
+        let first = frame(1, luma: 12)
+        let second = frame(2, luma: 12)
+        try #require(buffer.publishStill(first))
+        try #require(buffer.publishStill(second))
+        let selected = VisualFrameBinding(first, layoutRevision: 0)
+        #expect(!buffer.matches(selected, now: 2))
+        #expect(!buffer.matches(selected, now: 2.6))
+        #expect(buffer.matches(VisualFrameBinding(second, layoutRevision: 0), now: 2.6))
+    }
+
     @Test func delayedJPEGFollowedByBurstCannotAuthorizeAnOldButton() {
         let buffer = cache
         let first = frame(1, luma: 12)

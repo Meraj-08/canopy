@@ -23,6 +23,8 @@ struct VerifiedTargetTests {
         #expect(VerifiedTarget.visual(action, at: point, elements: [button]) == button)
         #expect(VerifiedTarget.visual(action, at: .zero, elements: [button]) == nil)
         #expect(VerifiedTarget.visual(action, at: point, elements: [button, button]) == nil)
+        let similar = AXElementSnapshot(ref: 8, role: "AXButton", label: "Shоw Sidebar", frame: button.frame)
+        #expect(VerifiedTarget.visual(action, at: point, elements: [button, similar]) == nil)
         let bad = try decode(json.replacingOccurrences(of: "Hide Sidebar", with: "Hide Toolbar"))
         #expect(VerifiedTarget.visual(bad, at: point, elements: [button]) == nil)
         #expect(action.signedContent(signature: "s") != bad.signedContent(signature: "s"))

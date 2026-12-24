@@ -2,6 +2,8 @@
 
 import asyncio
 import unittest
+from time import monotonic
+from unittest.mock import patch
 
 from canopy_brain.audio.utterance import EndpointState, UtteranceTracker
 from canopy_brain.capture import DisplayLayout, FrameRingBuffer
@@ -9,7 +11,7 @@ from canopy_brain.decider import DecisionEngine, DecisionKind
 from canopy_brain.dispatch import DispatchCertainty as Certainty
 from canopy_brain.live import DispatchResult, LiveSession, Observation, Subgoal, Target
 from canopy_brain.multilingual import route_multilingual_command
-from canopy_brain.pointer import PointerResult, TargetResolver
+from canopy_brain.pointer import PointerResult, TargetRefusal, TargetResolver
 from canopy_brain.protocol import AXElement, DisplayInfo, ExecutionMode
 
 MOVE = Subgoal("place", "move_window", "browser", "middle")
@@ -393,7 +395,7 @@ class GroundingTests(unittest.IsolatedAsyncioTestCase):
         self.visual = Visual()
         self.resolver = TargetResolver(pointer_client=self.visual)
         self.capture = dict(layout=self.layout, display_id=2, size_px=(200, 100),
-                            crop_px=(20, 60), frame_jpeg=b"authorized")
+                            crop_px=(20, 60), frame_jpeg=b"authorized", frame_monotonic=monotonic())
         self.ax = AXElement(7, "AXButton", "Search", (-790, -80, 40, 40))
 
     def test_half_open_seams_crop_rotation_and_inverse(self):
@@ -430,6 +432,29 @@ class GroundingTests(unittest.IsolatedAsyncioTestCase):
                                                                (0, 0, 20, 10), secure=True)]):
             self.assertIsNone(await self.resolver.find("Search", elements=elements, **self.capture))
         self.assertEqual(self.visual.calls, 0)
+
+    async def test_exact_names_and_fresh_pictures_only(self):
+        for label in ("Search", "खोजें"):
+            el = AXElement(7, "AXButton", label, (10, 20, 40, 40))
+            self.assertEqual((await self.resolver.find(label, elements=[el])).element_ref, 7)
+            self.assertIsNone(await self.resolver.find(label, elements=[el, el]))
+            self.assertEqual(self.resolver.refusal, TargetRefusal.AMBIGUOUS)
+            self.assertFalse(self.resolver.is_coordinate_grounded(30, 40))
+        similar = AXElement(8, "AXButton", "Sеarch", (10, 20, 40, 40))  # Cyrillic e
+        self.assertIsNone(await self.resolver.find("Search", elements=[self.ax, similar], **self.capture))
+        self.assertEqual(self.resolver.refusal, TargetRefusal.LOOK_ALIKE)
+        for stamp in (None, monotonic() - 2, monotonic() + 10):
+            self.capture["frame_monotonic"] = stamp
+            self.assertIsNone(await self.resolver.find("Search", elements=[], **self.capture))
+            self.assertEqual(self.resolver.refusal, TargetRefusal.STALE)
+        self.assertEqual(self.visual.calls, 0)
+
+    async def test_picture_expires_while_waiting_for_hint(self):
+        self.capture["frame_monotonic"] = 10
+        with patch("canopy_brain.pointer.grounding.monotonic", side_effect=[10, 12]):
+            self.assertIsNone(await self.resolver.find("Search", elements=[], **self.capture))
+        self.assertEqual(self.visual.calls, 1)
+        self.assertEqual(self.resolver.refusal, TargetRefusal.STALE)
 
     async def test_bounded_visual_and_bad_geometry(self):
         async def stalled(description, jpeg):

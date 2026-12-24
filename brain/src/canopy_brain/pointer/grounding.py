@@ -6,11 +6,13 @@ import asyncio
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from difflib import SequenceMatcher
+from enum import Enum
+from time import monotonic
 
 from websockets.exceptions import WebSocketException
 
 from ..capture.displays import DisplayLayout
+from ..guardrails import normalize_obfuscated_text
 from ..protocol import AXElement, ExecutionMode
 from .dexter import DexterPointerClient
 
@@ -29,6 +31,15 @@ class GroundedTarget:
         return self.element_ref is None
 
 
+class TargetRefusal(Enum):
+    UNCONFIRMED = "I couldn’t confirm that control."
+    PROTECTED = "I can’t use a protected field."
+    AMBIGUOUS = "I found more than one possible control."
+    LOOK_ALIKE = "The control names look too similar."
+    STALE = "I need a new picture of this window."
+    UNAVAILABLE = "I can’t use that control right now."
+
+
 class TargetResolver:
     """One current binding. Clear it on capture invalidation or scope change."""
 
@@ -45,6 +56,7 @@ class TargetResolver:
         self._bounds = (0., 0., 0., 0.)
         self._scale = 1.
         self.ambiguous = False
+        self.refusal: TargetRefusal | None = None
 
     async def find(
         self, description: str, *, elements: list[AXElement], role: str = "",
@@ -52,44 +64,45 @@ class TargetResolver:
         layout: DisplayLayout | None = None, display_id: int | None = None,
         size_px: tuple[int, int] | None = None, crop_px: tuple[int, int] = (0, 0),
         rotation: int = 0, refresh: Callable[[], Awaitable[list[AXElement]]] | None = None,
-        timeout_s: float = 1.5,
+        timeout_s: float = 1.5, frame_monotonic: float | None = None,
     ) -> GroundedTarget | None:
         self.clear_history()
         generation = self._generation
-        desc, role = description.strip().casefold(), role.strip().casefold()
-        if not desc or timeout_s <= 0 or len(desc) > 512:
+        self.refusal = TargetRefusal.UNCONFIRMED
+        if not description.strip() or timeout_s <= 0 or len(description) > 512:
             return None
+        key = normalize_obfuscated_text(description)
+
+        def fresh() -> bool:
+            return frame_monotonic is not None and 0 <= monotonic() - frame_monotonic <= 1.5
+
         try:
             async with asyncio.timeout(min(1.5, timeout_s)):
                 for attempt in range(3):
                     if generation != self._generation:
                         return None
                     if any(e.secure or e.role == "AXSecureTextField" for e in elements):
-                        # A later AX refresh cannot make the original screenshot safe.
-                        frame_jpeg = None
-                    candidates = []
-                    for el in elements:
-                        label = el.label.strip().casefold()
-                        if not label or (role and el.role.casefold() != role):
-                            continue
-                        if len(label) > 1024:
-                            continue
-                        score = SequenceMatcher(None, desc, label).ratio()
-                        if desc in label or label in desc:
-                            score = max(score, 0.85)
-                        if score >= 0.72:
-                            candidates.append((score, el))
-                    exact = [match for match in candidates if match[0] == 1]
-                    matches = exact or candidates
-                    if len(matches) > 1 or any(el.ambiguous for _, el in matches):
+                        self.refusal = TargetRefusal.PROTECTED
+                        return None
+                    matches = [e for e in elements if e.label == description]
+                    if any(e.label != description and normalize_obfuscated_text(e.label) == key
+                           for e in elements):
+                        self.refusal = TargetRefusal.LOOK_ALIKE
+                        return None
+                    if len(matches) > 1 or any(e.ambiguous or e.same_label is not None for e in matches):
                         self.ambiguous = True
+                        self.refusal = TargetRefusal.AMBIGUOUS
                         return None
                     if matches:
-                        score, el = matches[0]
+                        el = matches[0]
+                        if el.ref <= 0 or sum(e.ref == el.ref for e in elements) != 1:
+                            self.ambiguous = True
+                            self.refusal = TargetRefusal.AMBIGUOUS
+                            return None
+                        if not el.role or (role and el.role != role) or len(el.frame) != 4:
+                            return None
                         left, top, w, h = el.frame
-                        if (el.secure or el.role == "AXSecureTextField" or min(w, h) <= 0
-                                or not all(map(math.isfinite, el.frame))
-                                or sum(e.ref == el.ref for e in elements) != 1):
+                        if min(w, h) <= 0 or not all(map(math.isfinite, el.frame)):
                             return None
                         if el.enabled:
                             x, y = left + w / 2, top + h / 2
@@ -99,25 +112,37 @@ class TargetResolver:
                                 layout.point_to_pixel(x, y, display_id=display_id)
                                 self._scale = layout.get(display_id).scale
                             self._bounds = el.frame
-                            self._bound = GroundedTarget("ax_exact" if exact else "ax_fuzzy",
-                                                         x, y, el.ref, el.label, round(score, 3))
+                            self._bound = GroundedTarget("ax_exact", x, y, el.ref, el.label)
+                            self.refusal = None
                             return self._bound
+                        self.refusal = TargetRefusal.UNAVAILABLE
+                        return None
                     if not refresh or attempt == 2:
                         break
+                    # The old picture is no longer bound to the refreshed scan.
+                    frame_jpeg = None
                     elements = await refresh()
 
                 if (matches or mode != ExecutionMode.GUIDE or not self.pointer_client
                         or not frame_jpeg or not layout or display_id is None or not size_px):
                     return None
+                if not fresh():
+                    self.refusal = TargetRefusal.STALE
+                    return None
                 # Validate the crop before disclosing any pixels.
                 layout.capture_to_point(0, 0, display_id=display_id, size_px=size_px,
                                         crop_px=crop_px, rotation=rotation)
                 res = await self.pointer_client.locate(description, frame_jpeg)
-                if (generation != self._generation or res.action != "click"
-                        or not 0.5 <= res.confidence <= 1):
+                if generation != self._generation:
+                    return None
+                if not fresh():
+                    self.refusal = TargetRefusal.STALE
+                    return None
+                if res.action != "click" or not 0.5 <= res.confidence <= 1:
                     return None
                 x, y = layout.capture_to_point(res.x, res.y, display_id=display_id,
                                                size_px=size_px, crop_px=crop_px, rotation=rotation)
+                self.refusal = None
                 return GroundedTarget("dexter", x, y, label=description, confidence=res.confidence)
         except (OSError, ValueError, WebSocketException):
             return None

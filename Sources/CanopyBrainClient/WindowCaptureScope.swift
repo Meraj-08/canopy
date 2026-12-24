@@ -65,11 +65,10 @@ public struct WindowCaptureScope: Sendable, Equatable {
                   WindowPlacement.matches(item.bounds, bounds) else {
                 return false
             }
-            if windowID != 0, item.windowID != 0, item.windowID != windowID {
+            if windowID != 0, item.windowID != windowID {
                 return false
             }
-            if let boundDisplay = display, let itemDisplay = item.display,
-               !boundDisplay.matchesGeometry(itemDisplay) {
+            if let boundDisplay = display, item.display.map({ boundDisplay.matchesGeometry($0) }) != true {
                 return false
             }
             return true
@@ -163,7 +162,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
         }
         let ownerCandidates = candidates.filter { item in
             item.layer == 0 && item.pid == pid && item.bundle == bundle &&
-                (windowID == 0 || item.windowID == 0 || item.windowID == windowID)
+                (windowID == 0 || item.windowID == windowID)
         }
         guard !ownerCandidates.isEmpty else {
             return .windowAmbiguousOrMissing
@@ -178,7 +177,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
                 return .displayScaleChanged
             }
             if ownerCandidates.contains(where: { cand in
-                cand.display.map { boundDisplay.hasMixedScaleOrDisplayChange(comparedTo: $0) } ?? false
+                cand.display.map { boundDisplay.hasMixedScaleOrDisplayChange(comparedTo: $0) } ?? true
             }) {
                 return .displayScaleChanged
             }

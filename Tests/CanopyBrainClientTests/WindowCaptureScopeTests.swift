@@ -112,6 +112,12 @@ struct WindowCaptureScopeTests {
         #expect(bound.invalidationReason(comparedTo: bound) == nil)
 
         let filter = CapturePrivacyFilter(targetAppBundleID: bundle)
+        let missingID = WindowCaptureScope.Candidate(pid: 11, bundle: bundle, bounds: frame, layer: 0, display: retina)
+        let missingDisplay = WindowCaptureScope.Candidate(pid: 11, bundle: bundle, bounds: frame, layer: 0, windowID: 101)
+        #expect(bound.match([missingID], filter: filter) == nil)
+        #expect(bound.diagnoseMismatch(against: [missingID], filter: filter) == .windowAmbiguousOrMissing)
+        #expect(bound.match([missingDisplay], filter: filter) == nil)
+        #expect(bound.diagnoseMismatch(against: [missingDisplay], filter: filter) == .displayScaleChanged)
         let secureCandidate = WindowCaptureScope.Candidate(
             pid: 11, bundle: bundle, bounds: frame, layer: 0, windowID: 101,
             display: retina, hasSecureContent: true, title: "Sign In"

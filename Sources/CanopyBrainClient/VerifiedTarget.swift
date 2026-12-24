@@ -10,6 +10,15 @@ struct VisualFrameBinding: Sendable {
     let timestamp: Double
     let imageSizePx: CGSize
     let sample: [UInt8]
+    let hasScopedImage: Bool
+
+    func isCurrent(generation: UInt64, layoutRevision: UInt64, sequence: UInt32, now: Double) -> Bool {
+        hasScopedImage && sample.count == 256 && seq != 0 && seq == sequence &&
+            generation != 0 && captureGeneration == generation && self.layoutRevision == layoutRevision &&
+            imageSizePx.width.isFinite && imageSizePx.height.isFinite &&
+            imageSizePx.width > 0 && imageSizePx.height > 0 &&
+            (0...WindowFrameCache.maxAge).contains(now - timestamp)
+    }
 
     init(_ frame: CapturedObservationFrame, layoutRevision: UInt64) {
         seq = frame.seq
@@ -19,6 +28,7 @@ struct VisualFrameBinding: Sendable {
         timestamp = frame.timestamp
         imageSizePx = frame.imageSizePx
         sample = frame.sample
+        hasScopedImage = !frame.jpeg.isEmpty && frame.display == frame.scope.display
     }
 }
 
@@ -81,7 +91,8 @@ enum VerifiedTarget {
     static func button(_ title: String, in elements: [AXElementSnapshot]) -> AXElementSnapshot? {
         guard let ref = AXControlPolicy.uniqueRef(matching: title, in: elements),
               let button = elements.first(where: { $0.ref == ref }), button.enabled,
-              button.ambiguous != true, button.role == "AXButton", button.frame.count == 4,
+              conflict(for: title, in: elements) == nil,
+              button.frame.allSatisfy(\.isFinite), button.role == "AXButton", button.frame.count == 4,
               button.frame[2] > 0, button.frame[3] > 0 else { return nil }
         return button
     }
@@ -147,5 +158,116 @@ private extension DesktopAction.Arguments {
     var onlyTargetFields: Bool {
         text == nil && keys == nil && app == nil && position == nil && button == nil &&
         dx == nil && dy == nil && count == nil && ms == nil
+    }
+}
+
+enum TargetRefusal: Error, Equatable {
+    case staleFrame, windowChanged, windowMoved, displayChanged, incompleteScan
+    case missing, replaced, ambiguous, lookAlike, roleChanged, labelChanged
+    case neighboursChanged, unavailable, protectedContent, outsideWindow
+
+    var message: String {
+        switch self {
+        case .staleFrame: "I need a new picture of this window."
+        case .windowChanged: "I can’t confirm this is the same window."
+        case .windowMoved: "The window moved or changed size. I need to check it again."
+        case .displayChanged: "The screen or its scale changed. I need to check it again."
+        case .incompleteScan: "I couldn’t check the whole window."
+        case .missing: "I can’t find that control anymore."
+        case .replaced: "A different control has the same name."
+        case .ambiguous: "I found more than one possible control."
+        case .lookAlike: "The names look too similar to tell apart."
+        case .roleChanged: "The kind of control changed."
+        case .labelChanged: "The control’s name changed."
+        case .neighboursChanged: "The nearby controls changed. I can’t confirm the right one."
+        case .unavailable: "I can’t confirm that control is available."
+        case .protectedContent: "I can’t use this window while protected information is visible."
+        case .outsideWindow: "I can’t see the whole control in this window."
+        }
+    }
+}
+
+extension VerifiedTarget {
+    // Normalization can veto a choice, never supply a match.
+    private static func conflict(for label: String, in controls: [AXElementSnapshot]) -> TargetRefusal? {
+        let filter = PromptInjectionFilter()
+        let key = filter.normalize(label)
+        guard !key.isEmpty else { return .unavailable }
+        var refs = Set<Int>()
+        var matched = false
+        for item in controls {
+            guard !item.secure, item.role != "AXSecureTextField" else { return .protectedContent }
+            guard refs.insert(item.ref).inserted else { return .ambiguous }
+            if item.label == label {
+                guard !matched, item.ambiguous != true, item.sameLabel == nil else { return .ambiguous }
+                matched = true
+            } else if filter.normalize(item.label) == key {
+                return .lookAlike
+            }
+        }
+        return nil
+    }
+
+    /// Both observations must come from the same executor in AX traversal order.
+    /// Only previousReference can carry a handle's identity across scans.
+    /// This returns evidence only. The caller still checks authority, policy and hit.
+    static func reidentify(ref: Int, from original: DesktopObservation, in current: DesktopObservation,
+                           originalScope: WindowCaptureScope, currentScope: WindowCaptureScope)
+        -> Result<AXElementSnapshot, TargetRefusal> {
+        guard originalScope.pid > 0, originalScope.windowID != 0, !originalScope.bundle.isEmpty,
+              originalScope.pid == currentScope.pid, originalScope.windowID == currentScope.windowID,
+              original.bundleID == originalScope.bundle, current.bundleID == original.bundleID,
+              currentScope.bundle == original.bundleID, original.scopeID == current.scopeID,
+              original.layer == current.layer else { return .failure(.windowChanged) }
+        guard originalScope.bounds == currentScope.bounds else { return .failure(.windowMoved) }
+        guard originalScope.display == currentScope.display else { return .failure(.displayChanged) }
+        guard original.scanStatus == AXScanStatus.complete.rawValue,
+              current.scanStatus == AXScanStatus.complete.rawValue else { return .failure(.incompleteScan) }
+        let before = original.elements, after = current.elements
+        guard let index = before.firstIndex(where: { $0.ref == ref }) else { return .failure(.missing) }
+        let target = before[index]
+        guard ref > 0, !target.role.isEmpty, target.label.count <= 96,
+              !target.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !target.label.uppercased().contains("[REDACTED") else { return .failure(.unavailable) }
+        guard WindowCaptureScope.allowsText(target.label) else { return .failure(.protectedContent) }
+        for controls in [before, after] {
+            if let reason = conflict(for: target.label, in: controls) { return .failure(reason) }
+        }
+        guard let next = after.firstIndex(where: { $0.ref == ref }) else {
+            return .failure(after.contains { $0.label == target.label } ? .replaced : .missing)
+        }
+        let found = after[next]
+        guard found.role == target.role else { return .failure(.roleChanged) }
+        guard found.label == target.label else { return .failure(.labelChanged) }
+        guard target.enabled, found.enabled else { return .failure(.unavailable) }
+        for offset in [-1, 1] {
+            let i = index + offset, j = next + offset
+            guard before.indices.contains(i) == after.indices.contains(j) else { return .failure(.neighboursChanged) }
+            if before.indices.contains(i) {
+                guard before[i].ref == after[j].ref, before[i].role == after[j].role,
+                      before[i].label == after[j].label else { return .failure(.neighboursChanged) }
+            }
+        }
+        let f = found.frame
+        guard f.count == 4, f.allSatisfy(\.isFinite), f[2] > 0, f[3] > 0,
+              !currentScope.bounds.isInfinite, !currentScope.bounds.isEmpty,
+              currentScope.bounds.contains(CGRect(x: f[0], y: f[1], width: f[2], height: f[3])) else {
+            return .failure(.outsideWindow)
+        }
+        return .success(found)
+    }
+
+    /// Supply the current stream generation, revision and sequence independently.
+    static func reidentify(ref: Int, from original: DesktopObservation, in current: DesktopObservation,
+                           originalScope: WindowCaptureScope, currentScope: WindowCaptureScope,
+                           frame: VisualFrameBinding, generation: UInt64, layoutRevision: UInt64,
+                           sequence: UInt32, now: Double) -> Result<AXElementSnapshot, TargetRefusal> {
+        guard frame.scope == currentScope else { return .failure(.windowChanged) }
+        guard let display = currentScope.display, display.bounds.contains(currentScope.bounds),
+              display.scale.isFinite, display.scale > 0 else { return .failure(.displayChanged) }
+        guard frame.isCurrent(generation: generation, layoutRevision: layoutRevision,
+                              sequence: sequence, now: now) else { return .failure(.staleFrame) }
+        return reidentify(ref: ref, from: original, in: current,
+                          originalScope: originalScope, currentScope: currentScope)
     }
 }
