@@ -415,10 +415,21 @@ struct DataRemovalServiceTests {
             let store = DataRemovalStore(anchorDirectory: root, conversationsDirectory: conversations,
                                          runHistoryDirectory: run, notesStore: notes, apiKeysStore: keys)
             let service = DataRemovalService(store: store, notificationCenter: center)
+            let recorder = ActivityRecorder(archive: archive, center: center)
+            let receipt = try #require(try archive.list().first)
+            let lock = Darwin.open(run.appendingPathComponent(".lock").path, O_RDWR | O_NOFOLLOW)
+            try #require(lock >= 0)
+            do {
+                defer { Darwin.close(lock) }
+                try #require(flock(lock, LOCK_EX | LOCK_NB) == 0)
+                #expect(recorder.submit(receipt) == .pending)
+            }
             let confirmation = service.requestDeletion(of: .history)
             #expect(throws: RemovalError.self) { try service.delete(.history, confirmation: confirmation) }
             #expect(try archive.list().isEmpty)
             #expect(notifications == 1 && service.lastError?.contains("recovery copies") == true)
+            // A stale queued ID would still be a duplicate.
+            #expect(recorder.submit(receipt) == .saved)
         }
     }
 

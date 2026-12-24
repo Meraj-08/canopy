@@ -251,6 +251,9 @@ public final class ReceiptArchive {
             guard try Self.checkFile(lock).st_size == 0 else { throw Failure.busy }
             let raw = try Self.readRaw(dir)
             guard Self.revision(raw?.data) == snapshot.revision else { throw Failure.busy }
+            // An empty marker under this lock means no clear or undo needs the backup.
+            // A previous attempt may have stopped before writing the first intent byte.
+            try Self.discardOriginal(dir)
             guard let raw else {
                 try removingTasks()
                 return 0

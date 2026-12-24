@@ -49,6 +49,7 @@ final class HistoryModel: ObservableObject {
     @Published var reuseCandidate: Conversation?
     /// The records named in the confirmation. They are fixed when the dialog opens.
     @Published private(set) var pendingRemoval: [UnresolvedEffectRecord] = []
+    private let appName: @MainActor (String?) -> String?
     private let historyFileURL: URL
     let store: ConversationStore
     private let archive: ReceiptArchive
@@ -64,7 +65,9 @@ final class HistoryModel: ObservableObject {
 
     init(store: ConversationStore, archive: ReceiptArchive = ReceiptArchive(),
          now: @escaping () -> Date = { Date() }, calendar: Calendar = .current,
-         center: NotificationCenter = .default, historyFileURL: URL = ConversationHistoryFile.defaultURL) {
+         center: NotificationCenter = .default, historyFileURL: URL = ConversationHistoryFile.defaultURL,
+         appName: @escaping @MainActor (String?) -> String? = HistoryView.appName) {
+        self.appName = appName
         self.historyFileURL = historyFileURL
         self.store = store
         self.archive = archive
@@ -261,10 +264,13 @@ final class HistoryModel: ObservableObject {
 
     func retry() {
         problem = nil
-        let preserving = hasConflictingResult
-        store.reload()
-        if preserving && !store.unsavedFinish {
+        switch store.reload() {
+        case .currentHistory:
+            notice = "Result saved in current history."
+        case .previousHistory:
             notice = "Result saved in Previous History. To remove it, choose Delete history in Settings."
+        case nil:
+            notice = nil
         }
         refresh()
     }
@@ -422,7 +428,7 @@ final class HistoryModel: ObservableObject {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty, task.title.localizedStandardRange(of: term) == nil else { return nil }
         let texts = task.entries.flatMap { entry in
-            [entry.goal, entry.reply, entry.target].compactMap { $0 } + entry.steps.map(\.summary)
+            [entry.goal, entry.reply, appName(entry.target), entry.target].compactMap { $0 } + entry.steps.map(\.summary)
         }
         for text in texts {
             guard let range = text.localizedStandardRange(of: term) else { continue }
