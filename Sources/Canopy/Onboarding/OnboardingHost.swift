@@ -313,7 +313,10 @@ struct OnboardingHostView: View {
 
     var body: some View {
         OnboardingFlow(screen: host.screen, send: host.send)
-            .sheet(item: $host.keyRequest) { KeySheet(company: $0.company, server: host.connections.server, saveServer: host.connections.saveServer, save: host.saveKey) }
+            .sheet(item: $host.keyRequest) {
+                KeySheet(company: $0.company, options: KeySheet.companies(for: host.connections),
+                         saveServer: host.connections.saveServer, save: host.saveKey)
+            }
             .alert("Something wasn’t saved", isPresented: Binding(get: { host.problem != nil }, set: { if !$0 { host.problem = nil } })) {
                 Button("OK") {}
             } message: { Text(host.problem ?? "") }
@@ -324,8 +327,10 @@ struct OnboardingHostView: View {
 
 /// Picks the company first when the user only said "a key".
 struct KeySheet: View {
-    static func companies(server: CompatibleServer?) -> [String] {
-        ["OpenAI", "Anthropic", "Google", "DeepSeek", server?.recipient ?? CompatibleServerForm.label]
+    static let standardCompanies = ["OpenAI", "Anthropic", "Google"]
+    static func companies(for connections: ModelConnections) -> [String] {
+        guard connections.hostedSetupEnabled else { return standardCompanies }
+        return standardCompanies + ["DeepSeek", connections.server?.recipient ?? CompatibleServerForm.label]
     }
     private let options: [String]
     let saveServer: (CompatibleServer, String) -> Bool
@@ -333,10 +338,10 @@ struct KeySheet: View {
     private let fixed: Bool
     let save: (String, String) -> Void
 
-    init(company: String?, server: CompatibleServer? = nil,
+    init(company: String?, options: [String] = KeySheet.standardCompanies,
          saveServer: @escaping (CompatibleServer, String) -> Bool = { _, _ in false },
          save: @escaping (String, String) -> Void) {
-        options = Self.companies(server: server)
+        self.options = options
         self.saveServer = saveServer
         _chosen = .init(initialValue: company ?? "OpenAI")
         fixed = company != nil

@@ -86,6 +86,7 @@ final class ModelConnections: ObservableObject {
 
     private let session: LiveSessionController
     private let checks: any ModelChecking
+    let hostedSetupEnabled: Bool
     private let hasKey: @MainActor (String) -> Bool
     private var states: [String: ModelState] = [:]
     /// Exact models the user agreed to since this app was opened. Used only for Try again.
@@ -98,9 +99,11 @@ final class ModelConnections: ObservableObject {
     private var check: (id: UUID, row: String, task: Task<Void, Never>)?
     private var idle: AnyCancellable?
 
-    init(session: LiveSessionController, checks: any ModelChecking, hasKey: (@MainActor (String) -> Bool)? = nil) {
+    init(session: LiveSessionController, checks: any ModelChecking, hostedSetupEnabled: Bool = false,
+         hasKey: (@MainActor (String) -> Bool)? = nil) {
         self.session = session
         self.checks = checks
+        self.hostedSetupEnabled = hostedSetupEnabled
         let store = session.keychain
         self.hasKey = hasKey ?? { account in
             if let keychain = store as? KeychainStore { return keychain.containsAccount(account) == true }
@@ -137,7 +140,7 @@ final class ModelConnections: ObservableObject {
             switch result {
             case .success(let findings):
                 self.readKeys()
-                self.entries = Self.entries(from: findings, server: server)
+                self.entries = Self.entries(from: findings, server: server, hostedSetupEnabled: self.hostedSetupEnabled)
                 if self.entry(ModelAccountCheck.codex.rawValue)?.note == CodexDevice.unsupportedAddress {
                     self.codexMessage = CodexDevice.unsupportedAddress
                 } else if self.codexMessage == CodexDevice.unsupportedAddress {
@@ -160,7 +163,8 @@ final class ModelConnections: ObservableObject {
         }
     }
 
-    static func entries(from findings: ModelFindings, server: CompatibleServer? = nil) -> [Entry] {
+    static func entries(from findings: ModelFindings, server: CompatibleServer? = nil,
+                        hostedSetupEnabled: Bool = false) -> [Entry] {
         func reason(_ connection: ModelConnection, _ model: String?) -> String? {
             guard findings.recommended?.id == connection.id, connection.id != "anthropic-api" else { return nil }
             if let spec = connection.selection, spec.modelID != model { return nil }
@@ -190,6 +194,7 @@ final class ModelConnections: ObservableObject {
             guard let route = connection.id.hasSuffix("-api") ? String(connection.id.dropLast(4)) : nil,
                   let account = ModelReplyAccount(provider: route) else { return [] }
             if account == .deepseek || account == .compatible {
+                guard hostedSetupEnabled else { return [] }
                 let models = connection.models.compactMap {
                     HostedModel(selection: .init(routeID: route, modelID: $0), server: server)
                 }
@@ -470,7 +475,7 @@ final class ModelConnections: ObservableObject {
 
     /// A different address requires removing the previous key first.
     func saveServer(_ proposed: CompatibleServer, key: String) -> Bool {
-        guard proposed.priceKnown, server == nil || server == proposed,
+        guard hostedSetupEnabled, proposed.priceKnown, server == nil || server == proposed,
               Self.validKey(key) else { return false }
         let configuring = server == nil
         if configuring {
@@ -495,6 +500,7 @@ final class ModelConnections: ObservableObject {
     /// False when macOS could not save the key.
     func saveKey(_ key: String, for company: String) -> Bool {
         guard let account = keyAccounts[company] else { return false }
+        guard hostedSetupEnabled || (company != "DeepSeek" && company != server?.recipient) else { return false }
         guard Self.validKey(key) else { return false }
         do { try session.keychain.setSecret(key, for: account) } catch { return false }
         keysChanged([company])

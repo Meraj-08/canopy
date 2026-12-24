@@ -126,14 +126,14 @@ final class TestMac {
 
     private weak var previousStore: ConversationStore?
 
-    func launch(signature: String = "one") -> Run {
+    func launch(signature: String = "one", hostedSetupEnabled: Bool = false) -> Run {
         let preferences = Preferences(defaults: UserDefaults(suiteName: suite)!, modelExists: RetiredModels.exists)
         previousStore?.close()
         let directory = folder.appendingPathComponent("Conversations")
         let conversations = ConversationStore(fileURL: directory.appendingPathComponent("history.json"))
         previousStore = conversations
         let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: conversations, preferences: preferences)
-        let connections = ModelConnections(session: session, checks: checks)
+        let connections = ModelConnections(session: session, checks: checks, hostedSetupEnabled: hostedSetupEnabled)
         let permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: defaults, signature: signature), read: { [unowned self] in
             PermissionSnapshot(screenRecording: granted.contains(.screenRecording), accessibility: granted.contains(.accessibility),
                                microphone: granted.contains(.microphone), inputMonitoring: granted.contains(.inputMonitoring))
@@ -255,20 +255,31 @@ struct StartupTests {
     }
 
     @Test(arguments: [false, true])
-    func unknownHostedModelsAndUnconfiguredServersHaveNoSetupRow(keyStored: Bool) {
-        let code = keyStored ? "key_unverified" : "key_missing"
-        let hosted = ["deepseek-api", "compatible-api"].map { route in
-            ScriptedChecks.connection(#"{"route_id":"\#(route)","name":"Hosted","recipient":"DeepSeek","local":false,"key_stored":\#(keyStored),"usable":false,"code":"\#(code)","detail":"Check key","models":["chat"]}"#)
+    func hostedSetupIsHiddenByDefault(keyStored: Bool) async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let server = try #require(CompatibleServer(baseURL: "http://127.0.0.1:9010/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let code = keyStored ? "key_unverified" : "key_missing"
+            let hosted = [HostedModel.deepSeekFlash, .compatible(server)].map { model in
+                ScriptedChecks.connection(#"{"route_id":"\#(model.selection.routeID)-api","name":"Hosted","recipient":"\#(model.recipient)","local":false,"key_stored":\#(keyStored),"usable":false,"code":"\#(code)","detail":"Check key","models":["\#(model.selection.modelID)"]}"#)
+            }
+            let findings = ModelFindings(connections: hosted + [ScriptedChecks.claude])
+            #expect(ModelConnections.entries(from: findings, server: server).map(\.id) == ["anthropic-api"])
+            #expect(ModelConnections.entries(from: findings, server: server, hostedSetupEnabled: true).count == 3)
+            mac.checks.findings = findings
+            await run.connections.look().value
+            run.settings.refresh()
+            #expect(run.connections.entries.map(\.id) == ["anthropic-api"])
+            #expect(KeySheet.companies(for: run.connections) == ["OpenAI", "Anthropic", "Google"])
+            #expect(run.settings.content.keyCompanies == KeySheet.standardCompanies)
         }
-        let findings = ModelFindings(connections: hosted + [ScriptedChecks.claude])
-        let entries = ModelConnections.entries(from: findings)
-        #expect(entries.map(\.id) == ["anthropic-api"])
     }
 
     @Test(arguments: [false, true])
     func exactHostedRecipientPrecedesUseAndNoBackupCanRun(custom: Bool) async throws {
         try await mac { mac in
-            let run = mac.launch()
+            let run = mac.launch(hostedSetupEnabled: true)
             let intro = try #require(run.introduction)
             let server = try #require(CompatibleServer(baseURL: "http://127.0.0.1:9010/v1", model: "chat",
                                                        inputPerMillion: 1, outputPerMillion: 2))
@@ -316,7 +327,7 @@ struct StartupTests {
 
     @Test func hostedKeysStayWithTheirRecipient() async throws {
         try await mac { mac in
-            let run = mac.launch()
+            let run = mac.launch(hostedSetupEnabled: true)
             let server = try #require(CompatibleServer(baseURL: "http://127.0.0.1:9010/v1", model: "chat",
                                                        inputPerMillion: 1, outputPerMillion: 2))
             let other = try #require(CompatibleServer(baseURL: "http://127.0.0.1:9011/v1", model: "chat",
