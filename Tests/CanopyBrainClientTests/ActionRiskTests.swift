@@ -368,8 +368,8 @@ struct ActionRiskTests {
         #expect(keys("cmd+l", "com.apple.Safari") == .run)
         #expect(keys("escape", menu: true) == .run)
         #expect(keys("tab", "com.apple.Terminal") == .ask)
-        // Return sends in chat boxes and forms, but not in a plain document.
-        #expect(keys("return", "com.apple.TextEdit", note) == .run)
+        // Return can edit a document or send a message.
+        #expect(keys("return", "com.apple.TextEdit", note) == .ask)
         #expect(keys("return", "com.apple.TextEdit", note, dialog: true) == .ask)
         #expect(keys("return", "com.example.chat", note) == .ask)
         var search = RiskControl(role: "AXTextField", subrole: "AXSearchField", bundle: "com.apple.finder")

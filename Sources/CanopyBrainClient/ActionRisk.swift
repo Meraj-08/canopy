@@ -659,19 +659,19 @@ extension ActionRisk {
     /// `field` is the focused editor, when one is known. `inMenu` is an open
     /// menu or popover, which Escape only closes.
     static func shortcut(_ keys: String, bundle: String, field: RiskControl?, inMenu: Bool = false,
-                         inDialog: Bool = false, menuItem: RiskControl? = nil) -> Self {
+                         inDialog: Bool = false, menuItem: RiskControl? = nil, selection: NSRange? = nil) -> Self {
         guard let keys = canonicalKeys(keys) else { return .refuse("Unknown shortcut.") }
         guard !protected(bundle) else { return .refuse("Canopy does not operate this app.") }
         guard field?.secure != true else { return .refuse("Canopy does not type into secure fields.") }
         guard !systemKeys.contains(keys) else { return .refuse("Canopy does not use system-wide shortcuts.") }
         let id = bundle.lowercased()
+        if field?.role == "AXTextArea", ["return", "tab", "shift+tab"].contains(keys) {
+            let warning = keys == "return" ? "Return can insert a new line or submit." : "This key can insert a tab or change indentation."
+            return .ask(selection?.length == 0 ? warning : warning + " This may replace the selected text.")
+        }
         switch keys {
         case "return":
-            // Only a plain document or a native search box is known not to send.
-            if let field, !field.web, !inDialog {
-                if field.role == "AXTextArea", id == "com.apple.textedit" { return .run }
-                if field.subrole == "AXSearchField" { return .run }
-            }
+            if let field, !field.web, !inDialog, field.subrole == "AXSearchField" { return .run }
             return .ask("Return can send or submit.")
         case "backspace", "forwarddelete": return .ask("This may delete or discard something.")
         case "cmd+v": return .ask("Canopy cannot see what would be pasted.")

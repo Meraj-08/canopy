@@ -1081,7 +1081,11 @@ public final class DesktopActionExecutor {
     package var generalActions = false
     package var startedWithoutTask = false
 
-    package static func requiresEditDestination(_ action: DesktopAction) -> Bool {
+    package func requiresEditDestination(_ action: DesktopAction) -> Bool {
+        Self.requiresEditDestination(action, focusedRole: focused?.string(kAXRoleAttribute))
+    }
+
+    static func requiresEditDestination(_ action: DesktopAction, focusedRole: @autoclosure () -> String?) -> Bool {
         if ["type", "ax_set"].contains(action.kind) { return true }
         if action.kind == "menu" {
             // Localized and app-specific edit commands need not say "Paste".
@@ -1093,6 +1097,7 @@ public final class DesktopActionExecutor {
               let keys = ActionRisk.canonicalKeys(raw) else { return false }
         let parts = keys.split(separator: "+").map(String.init)
         guard let key = parts.last else { return false }
+        if keys == "tab" || keys == "shift+tab" { return focusedRole() == kAXTextAreaRole }
         if ["return", "backspace", "forwarddelete"].contains(key) { return true }
         return parts.contains("cmd") && ["v", "x", "z", "y", "b", "i", "u"].contains(key)
     }
@@ -2038,6 +2043,14 @@ public final class DesktopActionExecutor {
             return .refused("This shortcut does not match the current keyboard layout.", refresh: true)
         }
         let menuItem = shortcutItem(keys, in: context)
+        let editorKey = ["return", "tab", "shift+tab"].contains(keys)
+        let roleAtStart = editorKey ? field?.string(kAXRoleAttribute) : nil
+        if editorKey, field != nil, roleAtStart == nil {
+            return .refused("Canopy cannot verify which control has focus.")
+        }
+        let editsText = roleAtStart == kAXTextAreaRole
+        let selection = editsText && field?.sensitive == false ? field?.selectedRange : nil
+        let destination = editsText ? editDestination : nil
         func risk() -> ActionRisk {
             let owner = activeLayer ?? window
             let layer = RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
@@ -2049,16 +2062,23 @@ public final class DesktopActionExecutor {
                 guard field.editable else { return nil }
                 return RiskControl(field, chain: path(field, through: owner) ?? [field], window: window, bundle: context.bundle)
             }
+            if editsText && (editor?.role != kAXTextAreaRole || selection == nil || destination == nil) {
+                return .refuse("Canopy cannot verify the document and selection.")
+            }
             return .shortcut(keys, bundle: context.bundle, field: editor,
                              inMenu: role == kAXMenuRole || role == "AXPopover",
-                             inDialog: layer.surface == .dialog || editor?.surface == .dialog, menuItem: menuItem)
+                             inDialog: layer.surface == .dialog || editor?.surface == .dialog, menuItem: menuItem, selection: selection)
         }
         guard CGPreflightPostEventAccess() else { return .refused("Accessibility permission is needed for shortcuts") }
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys, limit: .max) + "?",
                                   detail: windowDetail(window) + (menuItem.map { " · " + ActionConfirmation.quoted($0.label, limit: .max) } ?? ""), in: context),
-            current: { context.sameFocus() && observationCurrent(identity) && context.target.isActive },
+            current: {
+                context.sameFocus() && observationCurrent(identity) && context.target.isActive &&
+                    (!editorKey || field?.string(kAXRoleAttribute) == roleAtStart) &&
+                    (!editsText || (editDestination == destination && field?.selectedRange == selection))
+            },
             recheck: {
                 guard shortcutItem(keys, in: context) == menuItem else { return .refuse("The shortcut changed.") }
                 return risk()

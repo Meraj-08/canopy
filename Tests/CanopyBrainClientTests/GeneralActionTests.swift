@@ -53,11 +53,11 @@ struct GeneralActionTests {
     }
 
     @Test func editsThroughMenusAndShortcutsRequireTheOriginalDocument() throws {
-        func bound(_ kind: String, _ args: [String: String]) throws -> Bool {
+        func bound(_ kind: String, _ args: [String: String], role: String? = nil) throws -> Bool {
             let wire: [String: Any] = ["cmd_id": "edit", "kind": kind, "args": args]
             let data = try JSONSerialization.data(withJSONObject: wire)
             let command = try JSONDecoder().decode(DesktopAction.self, from: data)
-            return DesktopActionExecutor.requiresEditDestination(command)
+            return DesktopActionExecutor.requiresEditDestination(command, focusedRole: role)
         }
         for keys in ["return", "enter", "delete", "backspace", "forwarddelete", "option+delete",
                      "cmd+v", "command+shift+v", "cmd+x", "cmd+z", "shift+cmd+z", "cmd+y",
@@ -70,7 +70,27 @@ struct GeneralActionTests {
         #expect(try bound("type", ["text": "hello"]))
         #expect(try bound("ax_set", ["value": "hello"]))
         #expect(try !bound("menu", ["target": "View", "value": "Show Toolbar"]))
-        #expect(try !bound("press", ["keys": "tab"]))
+        #expect(try !bound("press", ["keys": "ctrl+tab"], role: "AXTextArea"))
+        for keys in ["tab", "shift+tab"] {
+            #expect(try !bound("press", ["keys": keys], role: "AXButton"))
+            #expect(try bound("press", ["keys": keys], role: "AXTextArea"))
+        }
+    }
+
+    @Test func editorKeysAskBeforeReplacingSelectedText() async throws {
+        let field = RiskControl(role: "AXTextArea", bundle: "com.apple.TextEdit")
+        for keys in ["return", "enter", "tab", "shift+tab"] {
+            let app = App()
+            app.answer = false
+            app.risk = .shortcut(keys, bundle: field.bundle, field: field, selection: NSRange(location: 0, length: 42))
+            _ = try await run(app)
+            #expect(app.asked.count == 1)
+            #expect(app.asked.first?.contains("replace the selected text") == true)
+            #expect(app.writes == 0)
+            let caret = ActionRisk.shortcut(keys, bundle: field.bundle, field: field, selection: NSRange(location: 2, length: 0))
+            #expect(caret.asks)
+            #expect(caret != app.risk)
+        }
     }
 
     @Test func incompleteHelperEchoNeverEnablesGeneralActions() {

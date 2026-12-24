@@ -35,7 +35,7 @@ extension LiveSessionController {
             emergencyStop(reason: "Edit confirmations withdrawn")
             return
         }
-        if DesktopActionExecutor.requiresEditDestination(action) {
+        if executor.requiresEditDestination(action) {
             guard checkEditDestination(executor) else { return }
         }
         let runID = handoffRunID
@@ -113,6 +113,7 @@ extension LiveSessionController {
             }
             executor.confirmAction = { [weak self, weak executor] request, valid in
                 guard let self, let executor, executor.generalConsent?() == true, valid() else { return false }
+                if executor.requiresEditDestination(action), !self.checkEditDestination(executor) { return false }
                 let line = "Review this step. To allow it, click with a mouse or trackpad."
                 self.pendingApproval = line
                 self.statusLine = line
