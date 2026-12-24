@@ -85,6 +85,11 @@ pub struct LiveSession {
 
 impl LiveSession {
     pub fn connect(config: LiveConfig) -> Result<Self, String> {
+        Self::connect_with(config, || crate::live::stop_flag().load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// `cancel` is the same flag Ctrl-C and Stop set. Connect and the upgrade share one deadline.
+    pub fn connect_with(config: LiveConfig, cancel: impl Fn() -> bool) -> Result<Self, String> {
         if config.token.len() < 32 {
             return Err("Canopy needs a local brain token before it can connect. Nothing was shared.".into());
         }
@@ -94,9 +99,9 @@ impl LiveSession {
         if matches!(config.mode, ExecutionMode::Background | ExecutionMode::Drive) {
             return Err(format!("{ACTION_UNAVAILABLE} Nothing was shared."));
         }
-        let mut socket = LoopbackWsClient::connect(&config.url)
+        let deadline = std::time::Instant::now() + crate::ws_client::HANDSHAKE_DEADLINE;
+        let mut socket = LoopbackWsClient::connect_until(&config.url, deadline, &cancel)
             .map_err(|err| connection_error(&err))?;
-        let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
         let nonce = fresh_nonce();
         let proof = owner_proof(&config.token, &nonce);
         let create = envelope(
@@ -134,7 +139,7 @@ impl LiveSession {
         socket
             .send_text(&create)
             .map_err(|err| connection_error(&err))?;
-        let reply = next_text(&mut socket)?;
+        let reply = next_text_until(&mut socket, deadline, &cancel)?;
         let value = JsonValue::parse(&reply).map_err(|_| "The brain sent a message Canopy cannot read. Nothing was shared.".to_string())?;
         let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if kind == "error" {
@@ -286,7 +291,7 @@ impl LiveSession {
         self.handle_type(kind, &value)
     }
 
-    pub fn set_read_timeout(&self, timeout: Duration) -> Result<(), String> {
+    pub fn set_read_timeout(&mut self, timeout: Duration) -> Result<(), String> {
         self.socket
             .set_read_timeout(Some(timeout))
             .map_err(|err| connection_error(&err))
@@ -501,8 +506,22 @@ fn fresh_stamp() -> u64 {
         .unwrap_or(1)
 }
 
-fn next_text(socket: &mut LoopbackWsClient) -> Result<String, String> {
+fn next_text_until(
+    socket: &mut LoopbackWsClient,
+    deadline: std::time::Instant,
+    cancel: &impl Fn() -> bool,
+) -> Result<String, String> {
     loop {
+        if cancel() {
+            return Err("Stopped. Nothing was shared.".into());
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err("The brain did not answer. Nothing was shared.".into());
+        }
+        socket
+            .set_read_timeout(Some(left.min(Duration::from_millis(200))))
+            .map_err(|err| connection_error(&err))?;
         match socket.recv() {
             Ok(WsMessage::Text(text)) => return Ok(text),
             Ok(WsMessage::Ping(payload)) => {
@@ -511,12 +530,16 @@ fn next_text(socket: &mut LoopbackWsClient) -> Result<String, String> {
             Ok(WsMessage::Close) | Ok(WsMessage::Binary(_)) | Ok(WsMessage::Pong(_)) => {
                 return Err("The connection to the brain dropped. Nothing was shared.".into());
             }
+            Err(err) if timed_out(&err) => continue,
             Err(err) => return Err(connection_error(&err)),
         }
     }
 }
 
 fn connection_error(err: &io::Error) -> String {
+    if err.kind() == io::ErrorKind::Interrupted {
+        return "Stopped. Nothing was shared.".into();
+    }
     if dropped(err) {
         "The connection to the brain dropped. Nothing was shared.".into()
     } else if timed_out(err) {

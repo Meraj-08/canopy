@@ -3,8 +3,8 @@
 
 use canopy_protocol::crypto::sha1_for_websocket;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
-use std::time::Duration;
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -116,8 +116,12 @@ pub fn encode_client_frame(opcode: u8, payload: &[u8], mask_key: [u8; 4]) -> Vec
     frame
 }
 
-/// How long the HTTP upgrade may sit silent before connect fails.
-const UPGRADE_TIMEOUT: Duration = Duration::from_secs(3);
+/// One clock for TCP connect and the HTTP upgrade, including a half header.
+pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(3);
+/// How often connect rechecks Ctrl-C and Stop while a read is blocked.
+const CANCEL_SLICE: Duration = Duration::from_millis(200);
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_HEADER: usize = 4096;
 
 /// Decodes one complete frame from `buf`. `Ok(None)` means the buffer is a partial frame.
 fn take_frame(buf: &[u8]) -> io::Result<Option<(WsMessage, usize)>> {
@@ -140,7 +144,7 @@ fn take_frame(buf: &[u8]) -> io::Result<Option<(WsMessage, usize)>> {
                 return Ok(None);
             }
             let wide = u64::from_be_bytes(buf[2..10].try_into().unwrap());
-            if wide > 8 * 1024 * 1024 {
+            if wide > MAX_FRAME_BYTES as u64 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "websocket frame is too large",
@@ -202,10 +206,23 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<WsMessage> {
         127 => {
             let mut b = [0u8; 8];
             reader.read_exact(&mut b)?;
-            u64::from_be_bytes(b) as usize
+            let wide = u64::from_be_bytes(b);
+            if wide > MAX_FRAME_BYTES as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "websocket frame is too large",
+                ));
+            }
+            wide as usize
         }
         _ => unreachable!(),
     };
+    if payload_len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "websocket frame is too large",
+        ));
+    }
     let mut mask = [0u8; 4];
     if masked {
         reader.read_exact(&mut mask)?;
@@ -237,17 +254,26 @@ pub struct LoopbackWsClient {
     mask_counter: u32,
     /// Bytes of a frame that arrived before the read timed out.
     pending: Vec<u8>,
+    read_timeout: Option<Duration>,
 }
 
 impl LoopbackWsClient {
     pub fn connect(url: &str) -> io::Result<Self> {
+        Self::connect_until(url, Instant::now() + HANDSHAKE_DEADLINE, || false)
+    }
+
+    /// TCP connect and the upgrade share `deadline`. `cancel` is Ctrl-C or Stop.
+    /// A silent peer or a half header fails when the deadline passes, or sooner when cancelled.
+    pub fn connect_until(
+        url: &str,
+        deadline: Instant,
+        cancel: impl Fn() -> bool,
+    ) -> io::Result<Self> {
         let parsed = parse_loopback_ws_url(url)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))?;
-        // A listener can accept and then never send headers. Bound that wait here,
-        // before the upgrade read, so connect cannot block past this deadline.
-        stream.set_read_timeout(Some(UPGRADE_TIMEOUT))?;
-        stream.set_write_timeout(Some(UPGRADE_TIMEOUT))?;
+        let addr = handshake_addr(&parsed)?;
+        let mut stream = connect_until_deadline(&addr, deadline, &cancel)?;
+        stream.set_write_timeout(Some(slice_until(deadline, &cancel)?))?;
         let client_key = "dGhlIHNhbXBsZSBub25jZQ==";
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n",
@@ -258,9 +284,20 @@ impl LoopbackWsClient {
 
         let mut response = Vec::new();
         let mut byte = [0u8; 1];
-        while !response.ends_with(b"\r\n\r\n") && response.len() < 4096 {
-            stream.read_exact(&mut byte)?;
-            response.push(byte[0]);
+        while !response.ends_with(b"\r\n\r\n") {
+            if response.len() >= MAX_HTTP_HEADER {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WebSocket upgrade header is too large",
+                ));
+            }
+            let slice = slice_until(deadline, &cancel)?;
+            stream.set_read_timeout(Some(slice))?;
+            match stream.read_exact(&mut byte) {
+                Ok(()) => response.push(byte[0]),
+                Err(err) if read_timed_out(&err) => continue,
+                Err(err) => return Err(err),
+            }
         }
         let header_str = String::from_utf8_lossy(&response);
         let expected = expected_accept_key(client_key);
@@ -270,10 +307,12 @@ impl LoopbackWsClient {
                 "WebSocket handshake failed Sec-WebSocket-Accept verification",
             ));
         }
+        let _ = stream.set_read_timeout(Some(HANDSHAKE_DEADLINE));
         Ok(Self {
             stream,
             mask_counter: 0x51A7_9C31,
             pending: Vec::new(),
+            read_timeout: Some(HANDSHAKE_DEADLINE),
         })
     }
 
@@ -304,22 +343,41 @@ impl LoopbackWsClient {
     }
 
     pub fn recv(&mut self) -> io::Result<WsMessage> {
-        // One byte at a time. `read_exact` of a whole header drops any byte it already
-        // took when the poll timeout fires between the header and the payload.
+        // One blocking byte, then whatever else is already buffered. A timeout keeps
+        // `pending`, so the next poll continues the same header or payload.
         let mut byte = [0u8; 1];
         loop {
             if let Some((message, used)) = take_frame(&self.pending)? {
                 self.pending.drain(..used);
                 return Ok(message);
             }
-            match self.stream.read_exact(&mut byte) {
-                Ok(()) => self.pending.push(byte[0]),
-                Err(err) => return Err(err),
-            }
+            self.stream.read_exact(&mut byte)?;
+            self.pending.push(byte[0]);
+            self.drain_ready()?;
         }
     }
 
-    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    fn drain_ready(&mut self) -> io::Result<()> {
+        // A zero timeout is rejected. Non-blocking reads take bytes already queued,
+        // including a second frame that arrived with the first, then the poll timeout returns.
+        self.stream.set_nonblocking(true)?;
+        let mut chunk = [0u8; 4096];
+        let drained = loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => break Ok(()),
+                Ok(count) => self.pending.extend_from_slice(&chunk[..count]),
+                Err(err) if read_timed_out(&err) => break Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => break Err(err),
+            }
+        };
+        let blocking = self.stream.set_nonblocking(false);
+        let restore = self.stream.set_read_timeout(self.read_timeout);
+        drained.and(blocking).and(restore)
+    }
+
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.read_timeout = timeout;
         self.stream.set_read_timeout(timeout)
     }
 
@@ -332,6 +390,45 @@ impl LoopbackWsClient {
         let _ = self.stream.shutdown(Shutdown::Write);
         Ok(())
     }
+}
+
+fn handshake_addr(parsed: &ParsedWsUrl) -> io::Result<SocketAddr> {
+    let ip = if parsed.host == "::1" {
+        std::net::Ipv6Addr::LOCALHOST.into()
+    } else {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    };
+    Ok(SocketAddr::new(ip, parsed.port))
+}
+
+fn slice_until(deadline: Instant, cancel: &impl Fn() -> bool) -> io::Result<Duration> {
+    if cancel() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "handshake deadline"));
+    }
+    Ok(left.min(CANCEL_SLICE))
+}
+
+fn connect_until_deadline(
+    addr: &SocketAddr,
+    deadline: Instant,
+    cancel: &impl Fn() -> bool,
+) -> io::Result<TcpStream> {
+    loop {
+        let slice = slice_until(deadline, cancel)?;
+        match TcpStream::connect_timeout(addr, slice) {
+            Ok(stream) => return Ok(stream),
+            Err(err) if read_timed_out(&err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn read_timed_out(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
 }
 
 #[cfg(test)]

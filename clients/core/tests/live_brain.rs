@@ -330,6 +330,16 @@ fn arabic_indic_verification_code_is_not_sent() {
     session.disconnect();
 }
 
+fn unmasked_text(text: &str) -> Vec<u8> {
+    let frame = encode_client_frame(0x1, text.as_bytes(), [0, 0, 0, 0]);
+    let mut raw = frame;
+    raw[1] &= 0x7F;
+    let header_len = if text.len() <= 125 { 2 } else { 4 };
+    raw.truncate(header_len);
+    raw.extend_from_slice(text.as_bytes());
+    raw
+}
+
 #[test]
 fn partial_frame_survives_a_poll_timeout() {
     let url = serve(|mut stream| {
@@ -363,6 +373,61 @@ fn partial_frame_survives_a_poll_timeout() {
 }
 
 #[test]
+fn header_and_payload_arrive_byte_by_byte() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let raw = unmasked_text(r#"{"type":"assistant.text","id":"a","session":"sess-local-1","ts":2,"data":{"text":"Hi"}}"#);
+        for (index, byte) in raw.iter().enumerate() {
+            stream.write_all(&[*byte]).unwrap();
+            if index + 1 != raw.len() {
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+        let close = read_frame(&mut stream).unwrap();
+        assert!(matches!(close, WsMessage::Close), "{close:?}");
+    });
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    session.set_read_timeout(Duration::from_millis(15)).unwrap();
+    let mut reply = None;
+    let mut pauses = 0;
+    for _ in 0..400 {
+        match session.poll().unwrap() {
+            None => pauses += 1,
+            Some(notice) => {
+                reply = Some(notice);
+                break;
+            }
+        }
+    }
+    assert!(pauses > 2, "expected a pause on more than one byte, saw {pauses}");
+    assert_eq!(reply.unwrap().text, "Hi");
+    session.disconnect();
+}
+
+#[test]
+fn two_frames_in_one_read_both_arrive() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let mut raw = unmasked_text(
+            r#"{"type":"assistant.text","id":"a","session":"sess-local-1","ts":2,"data":{"text":"One"}}"#,
+        );
+        raw.extend(unmasked_text(
+            r#"{"type":"assistant.text","id":"b","session":"sess-local-1","ts":3,"data":{"text":"Two"}}"#,
+        ));
+        stream.write_all(&raw).unwrap();
+        let close = read_frame(&mut stream).unwrap();
+        assert!(matches!(close, WsMessage::Close), "{close:?}");
+    });
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    session.set_read_timeout(Duration::from_millis(500)).unwrap();
+    let first = session.poll().unwrap().unwrap();
+    let second = session.poll().unwrap().unwrap();
+    assert_eq!(first.text, "One");
+    assert_eq!(second.text, "Two");
+    session.disconnect();
+}
+
+#[test]
 fn stalled_upgrade_returns_before_the_handshake_deadline() {
     let url = serve(|_stream| {
         thread::sleep(Duration::from_secs(8));
@@ -378,6 +443,43 @@ fn stalled_upgrade_returns_before_the_handshake_deadline() {
         started.elapsed()
     );
     assert!(err.contains("did not answer"), "{err}");
+}
+
+#[test]
+fn half_upgrade_header_hits_the_same_deadline() {
+    let url = serve(|mut stream| {
+        let _ = stream.write_all(b"HTTP/1.1 101 Switching");
+        thread::sleep(Duration::from_secs(8));
+    });
+    let started = Instant::now();
+    let err = match LiveSession::connect(config(url)) {
+        Err(err) => err,
+        Ok(_) => panic!("half header was accepted"),
+    };
+    assert!(started.elapsed() < Duration::from_secs(6), "waited {:?}", started.elapsed());
+    assert!(err.contains("did not answer"), "{err}");
+}
+
+#[test]
+fn stop_during_upgrade_returns_before_the_deadline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let url = serve(|_stream| {
+        thread::sleep(Duration::from_secs(8));
+    });
+    let flag = Arc::new(AtomicBool::new(false));
+    let raised = Arc::clone(&flag);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        raised.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let err = match LiveSession::connect_with(config(url), || flag.load(Ordering::SeqCst)) {
+        Err(err) => err,
+        Ok(_) => panic!("stop during upgrade was ignored"),
+    };
+    assert!(started.elapsed() < Duration::from_secs(1), "stop waited {:?}", started.elapsed());
+    assert!(err.contains("Stopped"), "{err}");
 }
 
 #[test]
@@ -603,6 +705,79 @@ fn shared_request_secrets_match_protocol_cases() {
     }
     assert_eq!(requests, 174, "request rows");
     assert!(hindi > 0, "Hindi and Hinglish request rows");
+    compare_request_rows_with_python(&path);
+}
+
+fn compare_request_rows_with_python(path: &std::path::Path) {
+    let brain_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brain/src");
+    let python = std::env::var("CANOPY_TEST_BRAIN_PYTHON").unwrap_or_else(|_| "python3".into());
+    let probe = std::process::Command::new(&python)
+        .env("PYTHONPATH", &brain_src)
+        .args(["-c", "import canopy_brain"])
+        .output();
+    if !probe.as_ref().map(|out| out.status.success()).unwrap_or(false) {
+        eprintln!("skipped Python secret comparison: canopy_brain does not import");
+        return;
+    }
+    let script = r#"
+import json, sys, unicodedata
+from pathlib import Path
+from canopy_brain.safety import PrivacyShield
+shield = PrivacyShield()
+rows = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+samples = []
+for row in rows:
+    if row.get("kind") != "request":
+        continue
+    text = row["text"]
+    samples.append(text)
+    samples.append("before " + text + " then save")
+token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+samples.extend((token, "see " + token + " please", "note ends " + token))
+ranges = []
+start = None
+prev = None
+for cp in range(0x110000):
+    decimal = unicodedata.category(chr(cp)) == "Nd"
+    if decimal and start is None:
+        start = prev = cp
+    elif decimal and cp == prev + 1:
+        prev = cp
+    elif start is not None and not decimal:
+        ranges.append((start, prev))
+        start = None
+if start is not None:
+    ranges.append((start, prev))
+for start, _end in ranges:
+    digits = "".join(chr(start + i) for i in range(6))
+    samples.append("verification code " + digits)
+out = [{"text": text, "blocked": bool(shield.scrub_request(text)[1])} for text in samples]
+json.dump(out, sys.stdout, ensure_ascii=False)
+"#;
+    let output = std::process::Command::new(&python)
+        .env("PYTHONPATH", &brain_src)
+        .args(["-c", script, path.to_str().unwrap()])
+        .output()
+        .expect("python secret comparison");
+    assert!(
+        output.status.success(),
+        "python secret comparison failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = canopy_protocol::json::JsonValue::parse(&String::from_utf8(output.stdout).unwrap()).unwrap();
+    let canopy_protocol::json::JsonValue::Array(rows) = rows else {
+        panic!("python comparison was not a list");
+    };
+    assert!(rows.len() > 174, "python returned too few rows");
+    for row in rows {
+        let text = row.get("text").and_then(|v| v.as_str()).unwrap();
+        let blocked = row.get("blocked").and_then(|v| v.as_bool()).unwrap();
+        assert_eq!(
+            canopy_client_core::live::looks_like_secret(text),
+            blocked,
+            "python blocked={blocked}: {text}"
+        );
+    }
 }
 
 #[test]
