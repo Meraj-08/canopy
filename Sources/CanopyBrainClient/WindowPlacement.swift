@@ -178,12 +178,26 @@ public enum WindowPlacement {
         return DesktopAppLauncher.applications[name.lowercased()] == bundle
     }
 
+    private static let displayFailure = DesktopResult.failure(
+        "The display setup changed. Check your screens and the window before trying again."
+    )
+
+    // Recording the inverse can take another AX round trip. Check active
+    // displays again before reporting either a complete or partial move.
+    @MainActor static func recordedPlacement(_ result: DesktopResult, history: WindowHistory) -> DesktopResult {
+        guard history.displaysUnchanged() else { return displayFailure }
+        return result
+    }
+
     @MainActor static func apply(
         _ action: DesktopAction, to window: AXUIElement, bundle: String, history: WindowHistory,
         authority: LiveExecutionAuthority
     ) async -> DesktopResult {
-        await apply(action, to: window, bundle: bundle, history: history, authority: authority,
-                    sessionID: action.permit?.sessionID)
+        guard let sessionID = action.permit?.sessionID, !sessionID.isEmpty else {
+            return .refused("Window placement requires an active session.")
+        }
+        return await apply(action, to: window, bundle: bundle, history: history, authority: authority,
+                           sessionID: sessionID)
     }
 
     #if !SWIFT_PACKAGE
@@ -199,7 +213,7 @@ public enum WindowPlacement {
 
     @MainActor private static func apply(
         _ action: DesktopAction, to window: AXUIElement, bundle: String, history: WindowHistory,
-        authority: LiveExecutionAuthority, sessionID: String?
+        authority: LiveExecutionAuthority, sessionID: String
     ) async -> DesktopResult {
         guard matchesTarget(action, bundle: bundle), !Task.isCancelled, authority.isActive, history.begin() else {
             return .refused("Invalid or busy window target")
@@ -232,7 +246,6 @@ public enum WindowPlacement {
             return .failure("Missing AX window geometry")
         }
         let displays = history.initialDisplays
-        let displayFailure = DesktopResult.failure("The display setup changed. Check your screens and the window before trying again.")
         guard history.displaysUnchanged() else { return displayFailure }
         let position = action.kind == "maximize" ? "maximize" : action.args.position ?? ""
         let undo = position == "undo"
@@ -244,7 +257,7 @@ public enum WindowPlacement {
         let destination: CGRect
         let targetDisplay: WindowDisplay
         if undo {
-            guard let launchedAt, let windowID, let sessionID,
+            guard let launchedAt, let windowID,
                   let change = history.pending(originID: action.args.value, sessionID: sessionID, window: window, pid: pid,
                                                bundle: bundle, frame: frame, launchedAt: launchedAt, windowID: windowID),
                   WindowDisplay.canRestore(change.original, displays: displays),
@@ -272,7 +285,7 @@ public enum WindowPlacement {
         }
 
         func recordInverse(_ actual: CGRect) -> Bool {
-            guard let launchedAt, let sessionID, let windowID, !Task.isCancelled, authority.isActive,
+            guard let launchedAt, let windowID, !Task.isCancelled, authority.isActive,
                   windowServerID(for: actual, requiring: windowID) == windowID else { return false }
             return history.record(.init(originID: action.id, sessionID: sessionID, window: window, pid: pid, bundle: bundle,
                                         original: frame, applied: actual, launchedAt: launchedAt,
@@ -282,7 +295,7 @@ public enum WindowPlacement {
         func unverified(_ message: String, actual: CGRect?) -> DesktopResult {
             guard history.displaysUnchanged() else { return displayFailure }
             if !undo, let actual, recordInverse(actual) {
-                return .partialPlacement(message)
+                return recordedPlacement(.partialPlacement(message), history: history)
             }
             history.invalidate()
             return history.displayChanged ? displayFailure : .failure(message)
@@ -320,8 +333,7 @@ public enum WindowPlacement {
                         return .success("AX original window position and size restored")
                     }
                     if recordInverse(actual) {
-                        guard history.displaysUnchanged() else { return displayFailure }
-                        return .success("AX position and size matched")
+                        return recordedPlacement(.success("AX position and size matched"), history: history)
                     }
                     guard history.displaysUnchanged() else { return displayFailure }
                     history.invalidate()

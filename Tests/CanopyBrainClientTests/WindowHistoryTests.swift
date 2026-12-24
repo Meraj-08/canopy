@@ -20,6 +20,21 @@ import Testing
         history.pending(originID: id, sessionID: "test", window: window, pid: 100, bundle: "test", frame: frame)
     }
 
+    @Test func unsignedPlacementNeverRecordsUndo() async throws {
+        let wire = #"{"cmd_id":"move","kind":"move_window","args":{"app":"TextEdit","position":"left"}}"#
+        let action = try JSONDecoder().decode(DesktopAction.self, from: Data(wire.utf8))
+        let history = WindowHistory {
+            Issue.record("An unsigned move must stop before reading window state")
+            return .init(displays: [], focusedWindow: nil)
+        }
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        let result = await WindowPlacement.apply(action, to: a, bundle: "com.apple.TextEdit",
+                                                 history: history, authority: gate)
+        #expect(!result.ok && result.dispatchCertainty == .notSent)
+        #expect(!history.hasRecordedPlacement && !gate.hasUnresolvedWrite)
+    }
+
     @Test func undoRequiresTheGlobalTopEntry() {
         let history = WindowHistory()
         history.record(change(a, original, moved))
@@ -124,6 +139,25 @@ extension WindowHistoryTests {
             WindowDisplay(cocoaBounds: other, visible: other.insetBy(dx: 10, dy: 31),
                           primaryTop: 900, id: 20, scale: scale)
         ]
+    }
+
+    @Test(arguments: [true, false])
+    func unplugAfterRecordingDropsPartialUndo(unplug: Bool) throws {
+        var displays = layout(scale: 2, above: true)
+        let target = displays[1].workArea.insetBy(dx: 10, dy: 10)
+        let history = WindowHistory { .init(displays: displays, focusedWindow: nil) }
+        try #require(history.begin())
+        defer { history.finish() }
+        try #require(history.record(change(a, original, target)))
+        if unplug { displays.removeLast() }
+        let result = WindowPlacement.recordedPlacement(.partialPlacement("Clamped"), history: history)
+        #expect(result.partialChange == !unplug)
+        #expect(history.hasRecordedPlacement == !unplug)
+        #expect((pending(history, a, target) != nil) == !unplug)
+        if unplug {
+            #expect(result.message.contains("display setup changed"))
+            #expect(!result.retryable && !result.verified)
+        }
     }
 
     @Test(arguments: [CGFloat(1), 2], [false, true])

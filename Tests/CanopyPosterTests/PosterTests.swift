@@ -122,7 +122,11 @@ extension PosterTests {
 }
 
 extension PosterTests {
-    @Test func reopenGeneratedPosterAgainstSavedPlan() throws {
+    nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to Python 3.11 or newer"))
+    func reopenGeneratedPosterAgainstSavedPlan() throws {
+        let python = try #require(Self.python)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -161,9 +165,7 @@ extension PosterTests {
         func check() throws -> Bool {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] ?? "python3"
             process.arguments = [python, checker.path, project.path, plan.path]
-            process.standardError = FileHandle.nullDevice
             try process.run()
             process.waitUntilExit()
             return process.terminationStatus == 0
@@ -171,6 +173,7 @@ extension PosterTests {
         try #require(try check())
         let source = try String(contentsOf: script, encoding: .utf8)
         for (old, new) in [
+            (", 60);", ", 060);"), ("170.0", "0170"), ("1570.0", "01570"),
             ("1200", "1199"), ("1391.5", "1392.5"), ("170.0", "160.0"), (", 60);", ", 61);"),
             (#"\u0048\u0049"#, #"\u0048\u004A"#), ("LayerKind.TEXT", "LayerKind.NORMAL"),
             (#""Subject", "Lighting""#, #""Lighting", "Subject""#)

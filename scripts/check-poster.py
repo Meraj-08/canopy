@@ -9,9 +9,11 @@ import re
 import struct
 
 
+# A leading zero can turn a JSX integer into an octal literal.
+DECIMAL = r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?"
 CAPTION = re.compile(
-    r'caption\(("(?:\\u[0-9A-F]{4})+"), ([0-9.]+), ([0-9.]+), '
-    r'("(?:\\u[0-9A-F]{4})+"), (-?[0-9]+)\);'
+    r'caption\(("(?:\\u[0-9A-F]{4})+"), ' + rf'({DECIMAL}), ({DECIMAL}), '
+    r'("(?:\\u[0-9A-F]{4})+"), (0|-?[1-9][0-9]*)\);'
 )
 
 # Fixed instructions in Canopy's export format. Only the asset list and
