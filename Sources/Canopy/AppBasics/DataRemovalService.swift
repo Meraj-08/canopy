@@ -58,17 +58,17 @@ struct RemovalConfirmation: Identifiable, Equatable, Sendable {
     var cancelButtonTitle: String { "Cancel" }
 }
 
-/// Separate single-use confirmation bound to the exact preserved unresolved record IDs.
-/// Can only be issued internally by `DataRemovalService` from `ReceiptArchive` state.
+/// Separate single-use confirmation bound to the exact preserved unresolved records.
+/// Can only be issued internally by `DataRemovalService` from `ReceiptArchive.clear` output.
 struct UnresolvedHistoryConfirmation: Identifiable, Equatable, Sendable {
     let id: UUID
-    let expectedRecordIDs: Set<String>
+    let expectedEffects: [UnresolvedEffectRecord]
 
-    var preservedCount: Int { expectedRecordIDs.count }
+    var preservedCount: Int { expectedEffects.count }
 
-    fileprivate init(id: UUID = UUID(), expectedRecordIDs: Set<String>) {
+    fileprivate init(id: UUID = UUID(), expectedEffects: [UnresolvedEffectRecord]) {
         self.id = id
-        self.expectedRecordIDs = expectedRecordIDs
+        self.expectedEffects = expectedEffects
     }
 
     var title: String {
@@ -313,15 +313,11 @@ final class DataRemovalService: ObservableObject {
         let archive = makeRunHistoryArchive()
         let removedEffects: Int
         do {
-            removedEffects = try archive.removeUnresolved(ids: confirmation.expectedRecordIDs)
+            removedEffects = try archive.removeUnresolved(matching: confirmation.expectedEffects)
         } catch {
             let message = "Couldn’t clear unresolved run history. Nothing was changed."
             lastError = message
             throw RemovalError.deleteFailed(message)
-        }
-
-        if removedEffects > 0 {
-            notificationCenter.post(name: .runHistoryCleared, object: nil)
         }
 
         let quarantined = hasQuarantinedRunHistory()
@@ -385,10 +381,8 @@ final class DataRemovalService: ObservableObject {
 
         let archive = makeRunHistoryArchive()
         let report: ReceiptArchive.HistoryClearReport
-        let keptEffects: [UnresolvedEffectRecord]
         do {
             report = try archive.clear(acknowledgeUnresolved: false)
-            keptEffects = report.preservedUnresolved > 0 ? try archive.unresolvedEffects() : []
         } catch {
             let message = conversationRemoved == 0
                 ? "Couldn’t clear run history. Nothing was changed."
@@ -397,13 +391,12 @@ final class DataRemovalService: ObservableObject {
             throw RemovalError.deleteFailed(message)
         }
 
-        if report.removedReceipts > 0 {
-            notificationCenter.post(name: .runHistoryCleared, object: nil)
-        }
+        // Always drop pre-clear queued receipts in ActivityRecorder, even when 0 receipts were stored.
+        notificationCenter.post(name: .runHistoryCleared, object: nil)
 
-        let keptIDs = Set(keptEffects.map(\.id))
-        if !keptIDs.isEmpty {
-            let token = UnresolvedHistoryConfirmation(expectedRecordIDs: keptIDs)
+        let keptEffects = report.preservedEffects
+        if !keptEffects.isEmpty {
+            let token = UnresolvedHistoryConfirmation(expectedEffects: keptEffects)
             activeUnresolvedConfirmation = token
             pendingUnresolvedHistoryConfirmation = token
         }

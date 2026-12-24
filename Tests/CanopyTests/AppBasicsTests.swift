@@ -402,7 +402,7 @@ struct DataRemovalServiceTests {
             let center = NotificationCenter()
             var clearedNotifications = 0
             let observer = center.addObserver(forName: .runHistoryCleared, object: nil, queue: nil) { _ in
-                clearedNotifications += 1
+                MainActor.assumeIsolated { clearedNotifications += 1 }
             }
             defer { center.removeObserver(observer) }
 
@@ -447,12 +447,12 @@ struct DataRemovalServiceTests {
             #expect(try notesStore.getSecret(for: "app-notes-v1") != nil)
             #expect(try keysStore.getSecret(for: "OPENAI_API_KEY") != nil)
 
-            // Re-running on empty stores does not post .runHistoryCleared again.
+            // Re-running on empty stores still posts .runHistoryCleared to drop any pre-clear queued receipts.
             let emptyConfirm = service.requestDeletion(of: .history)
             let emptyResult = try service.delete(.history, confirmation: emptyConfirm)
             #expect(emptyResult.removedItems == 0)
             #expect(emptyResult.message == "No saved history files were found.")
-            #expect(clearedNotifications == 1)
+            #expect(clearedNotifications == 2)
 
             // 2. Delete notes only
             let notesConfirm = service.requestDeletion(of: .notes)
@@ -503,10 +503,10 @@ struct DataRemovalServiceTests {
         }
     }
 
-    @Test func unresolvedRunHistorySurvivesInitialDeleteAndRemovesOnlyShownIDs() throws {
+    @Test func unresolvedRunHistorySurvivesInitialDeleteAndRemovesOnlyExactShownRecord() throws {
         try withTempStores { _, root, conversations, runHistory, archive, notesStore, keysStore in
             let effect1 = UnresolvedEffectRecord(
-                id: "eff-1",
+                id: "rec-shared",
                 effectID: "eff-1",
                 attemptID: "att-1",
                 certainty: .possiblySent,
@@ -517,7 +517,7 @@ struct DataRemovalServiceTests {
             let center = NotificationCenter()
             var clearedNotifications = 0
             let observer = center.addObserver(forName: .runHistoryCleared, object: nil, queue: nil) { _ in
-                clearedNotifications += 1
+                MainActor.assumeIsolated { clearedNotifications += 1 }
             }
             defer { center.removeObserver(observer) }
 
@@ -539,7 +539,8 @@ struct DataRemovalServiceTests {
             #expect(try archive.unresolvedEffects().count == 1)
             #expect(clearedNotifications == 1)
 
-            // New conversation, new receipt, and new unresolved effect added while prompt is open must all survive.
+            // New conversation, new receipt, and a new open record sharing the SAME id but different
+            // effectID/attemptID added while the prompt is open must all survive.
             try Data(#"{"conversations":[]}"#.utf8).write(to: conversations.appendingPathComponent("history.json"))
             let newReceipt = RunReceipt(
                 id: UUID(),
@@ -550,8 +551,61 @@ struct DataRemovalServiceTests {
                 dispatchCertainty: .observedEffect
             )
             try archive.append(newReceipt)
+            let effectSameID = UnresolvedEffectRecord(
+                id: "rec-shared",
+                effectID: "eff-2",
+                attemptID: "att-2",
+                certainty: .possiblySent,
+                reason: "uncertain"
+            )
+            try archive.recordUnresolved(effectSameID)
+
+            // Cannot re-use the initial confirmation.
+            #expect(throws: RemovalError.confirmationExpired) {
+                try service.delete(.history, confirmation: confirm)
+            }
+            let secondConfirm = try #require(service.pendingUnresolvedHistoryConfirmation)
+            #expect(secondConfirm.expectedEffects.map(\.effectID) == ["eff-1"])
+            #expect(secondConfirm.preservedCount == 1)
+
+            let secondResult = try service.confirmPendingUnresolvedHistoryDeletion()
+            #expect(secondResult.removedItems == 1)
+            #expect(secondResult.preservedUnresolvedCount == 0)
+            #expect(secondResult.message == "Removed 1 unresolved history record.")
+            // Second confirmation never posts .runHistoryCleared.
+            #expect(clearedNotifications == 1)
+
+            // Only eff-1 was removed; new conversation, newReceipt, and same-id eff-2 all survive.
+            #expect(FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
+            let remainingReceipts = try archive.list()
+            #expect(remainingReceipts.map(\.id) == [newReceipt.id])
+            let remainingEffects = try archive.unresolvedEffects()
+            #expect(remainingEffects.map(\.effectID) == ["eff-2"])
+
+            #expect(throws: RemovalError.confirmationExpired) {
+                try service.deleteUnresolvedHistory(confirmation: secondConfirm)
+            }
+        }
+    }
+
+    @Test func clearCapturesPreservedEffectsUnderLockAndExcludesLaterArrivals() throws {
+        try withTempStores { _, _, _, _, archive, _, _ in
+            let effect1 = UnresolvedEffectRecord(
+                id: "rec-1",
+                effectID: "eff-1",
+                attemptID: "att-1",
+                certainty: .possiblySent,
+                reason: "uncertain"
+            )
+            try archive.recordUnresolved(effect1)
+
+            let report = try archive.clear(acknowledgeUnresolved: false)
+            #expect(report.removedReceipts == 1)
+            #expect(report.preservedUnresolved == 1)
+            #expect(report.preservedEffects.map(\.effectID) == ["eff-1"])
+
             let effect2 = UnresolvedEffectRecord(
-                id: "eff-2",
+                id: "rec-2",
                 effectID: "eff-2",
                 attemptID: "att-2",
                 certainty: .possiblySent,
@@ -559,30 +613,133 @@ struct DataRemovalServiceTests {
             )
             try archive.recordUnresolved(effect2)
 
-            // Cannot re-use the initial confirmation.
-            #expect(throws: RemovalError.confirmationExpired) {
+            let removed = try archive.removeUnresolved(matching: report.preservedEffects)
+            #expect(removed == 1)
+            #expect(try archive.unresolvedEffects().map(\.effectID) == ["eff-2"])
+        }
+    }
+
+    @Test func waitingReceiptsFollowClearVsSecondConfirmationNotificationRules() async throws {
+        // 1. A receipt waiting before a clear of an empty archive is dropped and does not reappear.
+        let root1 = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("canopy-wait-empty-\(UUID().uuidString)", isDirectory: true)
+        let canopy1 = root1.appendingPathComponent("Canopy", isDirectory: true)
+        let conv1 = canopy1.appendingPathComponent("Conversations", isDirectory: true)
+        let run1 = canopy1.appendingPathComponent("RunHistory", isDirectory: true)
+        try FileManager.default.createDirectory(at: conv1, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: run1, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: canopy1.path)
+        defer { try? FileManager.default.removeItem(at: root1) }
+
+        let center1 = NotificationCenter()
+        let archive1 = ReceiptArchive(directory: run1)
+        let recorder1 = ActivityRecorder(archive: archive1, retryDelays: [.milliseconds(40)], center: center1)
+
+        let lockPath1 = run1.appendingPathComponent(".lock").path
+        let lockFD1 = Darwin.open(lockPath1, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        #expect(lockFD1 >= 0)
+        #expect(flock(lockFD1, LOCK_EX | LOCK_NB) == 0)
+
+        let preClearReceipt = RunReceipt(
+            id: UUID(),
+            phase: .complete,
+            actions: 1,
+            observations: 1,
+            timeline: [RunReceipt.Mark(index: 1, phase: .complete, milliseconds: 50)],
+            dispatchCertainty: .observedEffect
+        )
+        #expect(recorder1.submit(preClearReceipt) == .pending)
+        Darwin.close(lockFD1)
+
+        let service1 = DataRemovalService(
+            store: DataRemovalStore(
+                anchorDirectory: root1,
+                conversationsDirectory: conv1,
+                runHistoryDirectory: run1,
+                notesStore: InMemorySecretStore(),
+                apiKeysStore: InMemorySecretStore()
+            ),
+            notificationCenter: center1
+        )
+        let confirm1 = service1.requestDeletion(of: .history)
+        let res1 = try service1.delete(.history, confirmation: confirm1)
+        #expect(res1.removedItems == 0)
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(try archive1.list().isEmpty)
+
+        // 2. A receipt waiting during the second confirmation is NOT dropped and still gets saved.
+        let root2 = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("canopy-wait-second-\(UUID().uuidString)", isDirectory: true)
+        let canopy2 = root2.appendingPathComponent("Canopy", isDirectory: true)
+        let conv2 = canopy2.appendingPathComponent("Conversations", isDirectory: true)
+        let run2 = canopy2.appendingPathComponent("RunHistory", isDirectory: true)
+        try FileManager.default.createDirectory(at: conv2, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: run2, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: canopy2.path)
+        defer { try? FileManager.default.removeItem(at: root2) }
+
+        let archive2 = ReceiptArchive(directory: run2)
+        let effect = UnresolvedEffectRecord(
+            id: "rec-1",
+            effectID: "eff-1",
+            attemptID: "att-1",
+            certainty: .possiblySent,
+            reason: "uncertain"
+        )
+        try archive2.recordUnresolved(effect)
+
+        let center2 = NotificationCenter()
+        let recorder2 = ActivityRecorder(archive: archive2, retryDelays: [.milliseconds(40)], center: center2)
+        let service2 = DataRemovalService(
+            store: DataRemovalStore(
+                anchorDirectory: root2,
+                conversationsDirectory: conv2,
+                runHistoryDirectory: run2,
+                notesStore: InMemorySecretStore(),
+                apiKeysStore: InMemorySecretStore()
+            ),
+            notificationCenter: center2
+        )
+
+        let c1 = service2.requestDeletion(of: .history)
+        _ = try service2.delete(.history, confirmation: c1)
+
+        let lockFD2 = Darwin.open(run2.appendingPathComponent(".lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        #expect(lockFD2 >= 0)
+        #expect(flock(lockFD2, LOCK_EX | LOCK_NB) == 0)
+        let postClearReceipt = RunReceipt(
+            id: UUID(),
+            phase: .complete,
+            actions: 1,
+            observations: 1,
+            timeline: [RunReceipt.Mark(index: 1, phase: .complete, milliseconds: 80)],
+            dispatchCertainty: .observedEffect
+        )
+        #expect(recorder2.submit(postClearReceipt) == .pending)
+        Darwin.close(lockFD2)
+
+        let res2 = try service2.confirmPendingUnresolvedHistoryDeletion()
+        #expect(res2.removedItems == 1)
+        try await Task.sleep(for: .milliseconds(120))
+        let saved = try archive2.list()
+        #expect(saved.map(\.id) == [postClearReceipt.id])
+        #expect(try archive2.unresolvedEffects().isEmpty)
+    }
+
+    @Test func failureAfterConversationsRemovedReportsTruthfully() throws {
+        try withTempStores { service, _, conversations, runHistory, _, _, _ in
+            let lockFD = Darwin.open(runHistory.appendingPathComponent(".lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            #expect(lockFD >= 0)
+            #expect(flock(lockFD, LOCK_EX | LOCK_NB) == 0)
+            defer { Darwin.close(lockFD) }
+
+            let confirm = service.requestDeletion(of: .history)
+            #expect(throws: RemovalError.deleteFailed("Deleted 1 conversation file, but couldn’t clear run history. Check folder permissions and try again.")) {
                 try service.delete(.history, confirmation: confirm)
             }
-            let secondConfirm = try #require(service.pendingUnresolvedHistoryConfirmation)
-            #expect(secondConfirm.expectedRecordIDs == ["eff-1"])
-            #expect(secondConfirm.preservedCount == 1)
-
-            let secondResult = try service.confirmPendingUnresolvedHistoryDeletion()
-            #expect(secondResult.removedItems == 1)
-            #expect(secondResult.preservedUnresolvedCount == 0)
-            #expect(secondResult.message == "Removed 1 unresolved history record.")
-            #expect(clearedNotifications == 2)
-
-            // Only eff-1 was removed; new conversation, newReceipt, and eff-2 all survive.
-            #expect(FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
-            let remainingReceipts = try archive.list()
-            #expect(remainingReceipts.map(\.id) == [newReceipt.id])
-            let remainingEffects = try archive.unresolvedEffects()
-            #expect(remainingEffects.map(\.id) == ["eff-2"])
-
-            #expect(throws: RemovalError.confirmationExpired) {
-                try service.deleteUnresolvedHistory(confirmation: secondConfirm)
-            }
+            #expect(!FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
         }
     }
 
@@ -600,7 +757,7 @@ struct DataRemovalServiceTests {
             let center = NotificationCenter()
             var clearedNotifications = 0
             let observer = center.addObserver(forName: .runHistoryCleared, object: nil, queue: nil) { _ in
-                clearedNotifications += 1
+                MainActor.assumeIsolated { clearedNotifications += 1 }
             }
             defer { center.removeObserver(observer) }
 
