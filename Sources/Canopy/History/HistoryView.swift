@@ -23,6 +23,10 @@ struct HistoryView: View {
             Button("Delete all", role: .destructive) { model.clearAll() }
             Button("Cancel", role: .cancel) {}
         }
+        .confirmationDialog("Also delete the records that were kept?", isPresented: $model.confirmRemoveKept, titleVisibility: .visible) {
+            Button("Delete these too", role: .destructive) { model.removeKeptRecords() }
+            Button("Keep them", role: .cancel) {}
+        }
     }
 
     // MARK: Left
@@ -141,6 +145,9 @@ struct HistoryView: View {
         }
         if let warning = model.unresolvedWarning {
             MessageCard(message: warning, tone: .caution)
+            if model.hasKeptRecords {
+                Button("Delete these too…") { model.confirmRemoveKept = true }.buttonStyle(.canopyQuiet)
+            }
         } else if let notice = model.notice {
             MessageCard(message: notice, tone: .caution)
         }

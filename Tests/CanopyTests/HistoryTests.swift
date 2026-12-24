@@ -168,6 +168,21 @@ struct HistoryTests {
         #expect(try kit.archive.unresolvedEffects().count == 1)
     }
 
+    @Test func secondStepRemovesOnlyTheRecordsThatWereShown() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Saved task")
+        try kit.archive.recordUnresolved(UnresolvedEffectRecord(
+            id: "e1", effectID: "effect-1", attemptID: "attempt-1", certainty: .possiblySent, reason: "timeout"))
+        kit.model.refresh()
+        kit.model.clearAll()
+        #expect(kit.model.hasKeptRecords)
+        try kit.archive.recordUnresolved(UnresolvedEffectRecord(
+            id: "e2", effectID: "effect-2", attemptID: "attempt-2", certainty: .possiblySent, reason: "later"))
+        kit.model.removeKeptRecords()
+        #expect(try kit.archive.unresolvedEffects().map(\.effectID) == ["effect-2"])
+    }
+
     @Test func deletingOneTaskLeavesTheRest() {
         let kit = kit()
         defer { try? FileManager.default.removeItem(at: kit.folder) }

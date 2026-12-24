@@ -25,6 +25,9 @@ final class HistoryModel: ObservableObject {
     @Published var confirmClear = false
     @Published var copied = false
     @Published private(set) var unresolvedCount = 0
+    @Published var confirmRemoveKept = false
+    private var keptRecords: [UnresolvedEffectRecord] = []
+    var hasKeptRecords: Bool { !keptRecords.isEmpty }
 
     let store: ConversationStore
     private let archive: ReceiptArchive
@@ -126,6 +129,7 @@ final class HistoryModel: ObservableObject {
             do {
                 let report = try archive.clear()
                 notice = report.warning
+                keptRecords = report.preservedEffects
             } catch {
                 notice = "Saved tasks were deleted, but the activity records could not be cleared."
                 refresh()
@@ -134,6 +138,21 @@ final class HistoryModel: ObservableObject {
             center.post(name: .runHistoryCleared, object: nil)
         } else {
             notice = nil
+        }
+        refresh()
+    }
+
+    /// Second step: removes only the records the user was just shown, nothing newer.
+    func removeKeptRecords() {
+        confirmRemoveKept = false
+        let shown = keptRecords
+        guard !shown.isEmpty else { return }
+        do {
+            _ = try archive.removeUnresolved(matching: shown)
+            keptRecords = []
+            notice = nil
+        } catch {
+            notice = "Couldn’t delete those records. Nothing was changed."
         }
         refresh()
     }
