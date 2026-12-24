@@ -3,7 +3,8 @@
 
 use canopy_protocol::crypto::sha1_for_websocket;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
+use std::time::Duration;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -219,8 +220,29 @@ impl LoopbackWsClient {
         self.stream.flush()
     }
 
+    pub fn send_pong(&mut self, payload: &[u8]) -> io::Result<()> {
+        let mask = self.next_mask();
+        let frame = encode_client_frame(0xA, payload, mask);
+        self.stream.write_all(&frame)?;
+        self.stream.flush()
+    }
+
     pub fn recv(&mut self) -> io::Result<WsMessage> {
         read_frame(&mut self.stream)
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)
+    }
+
+    /// Tell the brain this socket is finished, then stop writing.
+    pub fn close(&mut self) -> io::Result<()> {
+        let mask = self.next_mask();
+        let frame = encode_client_frame(0x8, &[], mask);
+        self.stream.write_all(&frame)?;
+        self.stream.flush()?;
+        let _ = self.stream.shutdown(Shutdown::Write);
+        Ok(())
     }
 }
 

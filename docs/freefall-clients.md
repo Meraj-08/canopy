@@ -39,6 +39,14 @@ This example follows a private background task that presses a button by name. Pa
 5. `Client::execute` records success or failure and completion time. `send_results` reports the command ID and either observations or an error. The success response for an element press includes the method and the control's identity. It does **not** confirm that the next page loaded. To benchmark a successful search, inspect the results separately.
 6. `wait_for_task` in the runner watches for task updates, user stop or timeout. A user stop can exit the runner successfully. A benchmark must record the task state and application evidence alongside the process exit status.
 
+## Canopy Windows and Linux connection
+
+`canopy-windows` and `canopy-linux` speak the same local owner proof as the Mac app. `CANOPY_OWNER_TOKEN` never travels in the message. The brain must return a matching proof before any request is sent. The first session covers a text request, written replies, status, Stop and a clean disconnect. Stop is applied on this computer before the stop message is sent, and a reply that arrives afterwards is ignored.
+
+Consent comes before anything is shared or controlled. The screen is not sent. A password field, and a request that looks like a password, code or card number, is refused. Unknown messages are refused. Desktop actions stay unavailable until the client can check the target and the result, and the client says that in plain words.
+
+Wayland keyboard and mouse control is not available. The Linux client states that on the connection line. Capture portals and a RemoteDesktop state machine in the tree do not provide checked input. X11 is the path that can receive input later, after the same target and result checks exist.
+
 ## Protocol inventory
 
 The authoritative schema is [protocol/freefall-protocol.v1.json](https://github.com/walidboulanouar/freefall/blob/9f629e494186bab87a19731037c3d03981a15d91/protocol/freefall-protocol.v1.json). The envelope links a type to a payload with session, time and message identity. The following tables cover all 34 event types. They describe what the contract can express. Actual Rust client support is narrower.

@@ -15,6 +15,10 @@ This workspace implements Canopy's native **Windows**, **Linux**, and **Rust Bra
 | `canopy-windows` | Windows DXGI BGRA→RGB capture with hard privacy blackout masking, `WH_KEYBOARD_LL`/`WH_MOUSE_LL` takeover & `Esc×2` hooks, z-order password-manager blackout, and `user32.dll` FFI bindings |
 | `canopy-linux` | Wayland `org.freedesktop.portal.ScreenCast`/`RemoteDesktop` D-Bus state machine, XRandR multi-monitor parser, AT-SPI2 password-box pixel blackout, and AppImage/Desktop packaging |
 
+## Local brain connection
+
+With `CANOPY_OWNER_TOKEN` set, `canopy-windows` and `canopy-linux` connect to a loopback brain, send one `--text` request, print written replies and status, and disconnect. `--stop` wins over a late reply. The screen is not shared. Actions that cannot be checked are refused in plain words. On Wayland the client says that keyboard and mouse control is not available. `--self-test` still sends nothing.
+
 ## Quick Verification
 
 ```bash
