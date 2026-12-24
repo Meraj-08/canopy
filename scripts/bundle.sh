@@ -1070,7 +1070,7 @@ check_no_fixtures_and_mocks() {
     local bundle="$1"
     local scan_json
     scan_json="$(/usr/bin/python3 - "$bundle" <<'PY'
-import json, os, re, sys
+import ast, json, os, re, sys
 from pathlib import Path
 
 bundle = Path(sys.argv[1])
@@ -1140,9 +1140,44 @@ if main_bin.is_file():
         pass
 
 # Scan staged brain Python files for fake:demo defaults and simulation/sample UI markers.
+def has_non_guard_fake_demo(source_text):
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return "fake:demo" in source_text.lower()
+    ignored = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                ignored.add(node.body[0].value)
+        elif isinstance(node, ast.Compare) and all(
+            isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for op in node.ops
+        ):
+            for operand in [node.left, *node.comparators]:
+                if isinstance(operand, ast.Constant):
+                    ignored.add(operand)
+                elif isinstance(operand, (ast.Tuple, ast.List, ast.Set)):
+                    for elt in operand.elts:
+                        if isinstance(elt, ast.Constant):
+                            ignored.add(elt)
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node not in ignored
+            and "fake:demo" in node.value.lower()
+        ):
+            return True
+    return False
+
+
 brain_dir = res_dir / "brain"
 brain_patterns = [
-    ("fake:demo", re.compile(r'fake:demo')),
     ("simulation_mcp", re.compile(r'Check simulation mode|Check simulation spend|"simulation"\s*:\s*True')),
     ("dry_run_ui", re.compile(r'"Dry run"')),
     ("sample_note_ui", re.compile(r'sample note', re.IGNORECASE)),
@@ -1154,6 +1189,8 @@ if brain_dir.is_dir():
         except OSError:
             continue
         rel = py.relative_to(bundle).as_posix()
+        if has_non_guard_fake_demo(txt):
+            mock_hits.append(f"{rel} matches fake:demo")
         for label, pat in brain_patterns:
             if pat.search(txt):
                 mock_hits.append(f"{rel} matches {label}")

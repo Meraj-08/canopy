@@ -15,12 +15,14 @@ DMG_SCRIPT="$SCRIPT_DIR/dmg.sh"
 DOCTOR_SCRIPT="$SCRIPT_DIR/canopy-doctor.py"
 
 WITH_SWIFT_TESTS=0
+WITH_SWIFT_PROBE=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --with-swift-tests) WITH_SWIFT_TESTS=1; shift ;;
+        --with-swift-tests) WITH_SWIFT_TESTS=1; WITH_SWIFT_PROBE=1; shift ;;
+        --with-swift-probe) WITH_SWIFT_PROBE=1; shift ;;
         -h|--help)
             cat <<'USAGE'
-Usage: scripts/bundle-install-upgrade-test.sh [--with-swift-tests]
+Usage: scripts/bundle-install-upgrade-test.sh [--with-swift-probe] [--with-swift-tests]
 
 Runs repeatable offline checks in a private temporary folder for:
   1. Clean DMG install into a temporary Applications folder and isolated HOME
@@ -29,8 +31,9 @@ Runs repeatable offline checks in a private temporary folder for:
   4. Clear error messages for missing bundled parts, wrong processor type, low disk, and offline mode
 
 Options:
-  --with-swift-tests   Also run focused Swift tests (OnboardingStateTests, ConversationStoreTests,
-                       BrainProcessReadinessTests) via /tmp/canopy-spec/swift-slot if available.
+  --with-swift-probe   Run the compiled Swift persistence probe even when on battery power.
+  --with-swift-tests   Run the Swift persistence probe and focused Swift tests (OnboardingStateTests,
+                       ConversationStoreTests, BrainProcessReadinessTests) via /tmp/canopy-spec/swift-slot.
 USAGE
             exit 0
             ;;
@@ -391,14 +394,15 @@ assert perms["screen_recording"] is True
 
 # 3b. Exercise the app'\''s actual Swift persistence and launch-decision code against clean and upgraded stores.
 RUN_SWIFT_PROBE=1
-if pmset -g batt 2>/dev/null | grep -q "Battery Power" && [[ "$WITH_SWIFT_TESTS" -eq 0 ]]; then
+if pmset -g batt 2>/dev/null | grep -q "Battery Power" && [[ "$WITH_SWIFT_PROBE" -eq 0 ]]; then
     RUN_SWIFT_PROBE=0
-    echo "[SKIP] Swift persistence probe paused on battery power (re-run on AC power or pass --with-swift-tests)."
+    echo "[SKIP] Swift persistence probe paused on battery power (re-run on AC power or pass --with-swift-probe)."
 fi
 if [[ "$RUN_SWIFT_PROBE" -eq 1 ]] && command -v swiftc >/dev/null 2>&1; then
     PROBE_SRC="$TMP_ROOT/PersistenceProbe.swift"
     PROBE_BIN="$TMP_ROOT/canopy-persistence-probe"
     cat > "$PROBE_SRC" <<'SWIFT'
+import CanopyEngine
 import Foundation
 
 @main
@@ -448,7 +452,10 @@ struct PersistenceProbe {
         let shouldPresent = FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: hasPriorData)
         let onboardingStore = OnboardingStore(defaults: defaults)
         let loadedOnboarding = onboardingStore.load()
-        let conversationStore = ConversationStore(fileURL: historyURL)
+        let cleanArchive = mode == "clean"
+            ? ReceiptArchive(directory: historyURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("clean-run-history"))
+            : nil
+        let conversationStore = ConversationStore(fileURL: historyURL, archive: cleanArchive)
 
         switch mode {
         case "clean":
@@ -456,7 +463,7 @@ struct PersistenceProbe {
             guard loadedOnboarding == .nothing else { fail("clean install onboarding store should be empty") }
             guard OnboardingState().opensAtLaunch else { fail("fresh OnboardingState should open at launch") }
             guard conversationStore.storageError == nil, conversationStore.conversations.isEmpty else {
-                fail("clean install history should be empty without errors")
+                fail("clean install history should be empty without errors (storageError=\(conversationStore.storageError ?? "nil"))")
             }
         case "upgraded":
             guard !shouldPresent else { fail("upgraded install must not reopen FirstRunSetupModel") }
@@ -486,16 +493,20 @@ struct PersistenceProbe {
     }
 }
 SWIFT
+    CLIENT_SRCS=()
+    while IFS= read -r f; do
+        CLIENT_SRCS+=("$f")
+    done < <(find "$REPO_ROOT/Sources/CanopyBrainClient" -name '*.swift' | sort)
     assert_ok "compile CanopyEngine module for Swift persistence probe" \
-        swiftc -swift-version 6 -package-name Canopy -parse-as-library -emit-module -emit-object \
-        -module-name CanopyEngine \
+        swiftc -swift-version 6 -package-name Canopy -parse-as-library -whole-module-optimization \
+        -emit-module -emit-object -module-name CanopyEngine \
         "$REPO_ROOT"/Sources/CanopyEngine/*.swift \
         -emit-module-path "$TMP_ROOT/CanopyEngine.swiftmodule" \
         -o "$TMP_ROOT/CanopyEngine.o"
     assert_ok "compile Swift persistence probe from app sources" \
         swiftc -swift-version 6 -package-name Canopy -parse-as-library \
         -I "$TMP_ROOT" "$TMP_ROOT/CanopyEngine.o" \
-        "$REPO_ROOT"/Sources/CanopyBrainClient/*.swift \
+        "${CLIENT_SRCS[@]}" \
         "$REPO_ROOT/Sources/Canopy/Onboarding/OnboardingState.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationHistoryFile.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationStore.swift" \

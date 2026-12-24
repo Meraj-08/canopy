@@ -543,6 +543,22 @@ codesign --force --sign - "$MOCK_DEMO/Canopy.app" >/dev/null 2>&1
 assert_fail "staged brain with fake:demo default fails --check-no-mocks" \
     "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$MOCK_DEMO" --verify-only --check-no-mocks --json
 
+REAL_BRAIN_DIST="$TMP_ROOT/real-brain-no-mocks"
+make_whisper_synth_bundle "$REAL_BRAIN_DIST" "none"
+cp "$REPO_ROOT/Resources/Freefall-LICENSE.txt" "$REAL_BRAIN_DIST/Canopy.app/Contents/Resources/Freefall-LICENSE.txt"
+rm -rf "$REAL_BRAIN_DIST/Canopy.app/Contents/Resources/brain"
+"$STAGE_SCRIPT" --repo-root "$REPO_ROOT" --dest "$REAL_BRAIN_DIST/Canopy.app/Contents/Resources" --skip-runtime-copy >/dev/null
+codesign --force --sign - "$REAL_BRAIN_DIST/Canopy.app" >/dev/null 2>&1
+REAL_BRAIN_JSON="$("$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$REAL_BRAIN_DIST" --verify-only --check-no-mocks --json)"
+assert_ok "real staged canopy_brain passes --check-no-mocks with legacy rejection guard" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["bundle_no_mocks"]["status"] == "pass", by_id
+assert by_id["bundle_no_fixtures"]["status"] == "pass", by_id
+' "$REAL_BRAIN_JSON"
+
 FIXTURE_DIST="$TMP_ROOT/fixture-dist"
 cp -R "$CLEAN_DIST" "$FIXTURE_DIST"
 mkdir -p "$FIXTURE_DIST/Canopy.app/Contents/Resources/fixtures"
