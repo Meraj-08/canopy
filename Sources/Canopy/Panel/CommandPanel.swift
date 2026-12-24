@@ -21,9 +21,11 @@ struct CommandPanel<Approval: View>: View {
     var notesLine: String? = nil
     var notesNotice: String? = nil
     var width: CGFloat?
+    var actTitle: String = "Act"
 
     init(state: PanelState, mode: Binding<PipMode>, text: Binding<String>, notesLine: String? = nil,
-         notesNotice: String? = nil, width: CGFloat? = nil, perform: @escaping (PanelAction) -> Void,
+         notesNotice: String? = nil, width: CGFloat? = nil, actTitle: String = "Act",
+         perform: @escaping (PanelAction) -> Void,
          @ViewBuilder approval: () -> Approval) {
         self.state = state
         _mode = mode
@@ -31,6 +33,7 @@ struct CommandPanel<Approval: View>: View {
         self.notesLine = notesLine
         self.notesNotice = notesNotice
         self.width = width
+        self.actTitle = actTitle
         self.perform = perform
         self.approval = approval()
     }
@@ -39,7 +42,7 @@ struct CommandPanel<Approval: View>: View {
 
     var body: some View {
         PanelContent(state: state, isCompact: false, mode: $mode, text: $text, perform: perform,
-                     approval: approval, notesLine: notesLine, notesNotice: notesNotice)
+                     approval: approval, notesLine: notesLine, notesNotice: notesNotice, actTitle: actTitle)
             .frame(width: width ?? (state.task.state == .asking ? state.approvalWidth : Theme.Size.panelWidth))
             .canopyPanelSurface(shadow: true)
             .accessibilityElement(children: .contain)
@@ -72,6 +75,7 @@ struct PanelContent<Approval: View>: View {
     let approval: Approval
     var notesLine: String? = nil
     var notesNotice: String? = nil
+    var actTitle: String = "Act"
     @KitState private var showsDirectCommands = false
     @KitState private var composerFocusRequest = 0
 
@@ -146,7 +150,7 @@ struct PanelContent<Approval: View>: View {
     private var topBar: some View {
         VStack(spacing: 0) {
             HStack(spacing: Theme.Space.s) {
-                SegmentPicker.modes($mode)
+                SegmentPicker.modes($mode, act: actTitle)
                 Spacer(minLength: 0)
                 if !isCompact { modelTag }
             }

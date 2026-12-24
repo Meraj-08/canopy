@@ -54,11 +54,13 @@ enum PanelSessionFacts {
         return saved
     }
 
-    /// Nil when nothing is connected, even if a model is saved. That is direct commands only.
-    static func model(connectedProviders: [String], preferred: String?, localOnly: Bool) -> ModelRow? {
+    /// The confirmed active model, or the connected route when nothing is selected.
+    /// Saved preferences stay on the recipient line. Nil means direct commands only.
+    static func model(connectedProviders: [String], active: String?, connectedRoute: String?, localOnly: Bool) -> ModelRow? {
         guard !connectedProviders.isEmpty else { return nil }
-        guard let spec = preferred?.trimmingCharacters(in: .whitespacesAndNewlines), !spec.isEmpty,
-              let selection = PlannerModelSelection(providerSpec: spec) else { return nil }
+        let spec = [active, connectedRoute].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        guard let spec, let selection = PlannerModelSelection(providerSpec: spec) else { return nil }
         let place = recipients(main: spec, backup: nil, localOnly: localOnly).main
         let company: String?
         if case .company(let name) = place { company = name } else { company = nil }

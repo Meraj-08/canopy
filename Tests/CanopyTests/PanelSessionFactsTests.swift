@@ -32,11 +32,14 @@ struct PanelSessionFactsTests {
     }
 
     @Test func anEmptyProviderListIsDirectCommands() {
-        let missing = PanelSessionFacts.model(connectedProviders: [], preferred: "openai:gpt", localOnly: false)
+        let missing = PanelSessionFacts.model(connectedProviders: [], active: nil, connectedRoute: "openai:gpt", localOnly: false)
         #expect(missing == nil)
-        let connected = PanelSessionFacts.model(connectedProviders: ["openai"], preferred: "openai:gpt", localOnly: false)
-        #expect(connected?.company == "OpenAI")
-        #expect(connected?.name == "gpt")
+        let route = PanelSessionFacts.model(connectedProviders: ["openai"], active: nil, connectedRoute: "openai:gpt", localOnly: false)
+        #expect(route?.company == "OpenAI")
+        let active = PanelSessionFacts.model(connectedProviders: ["anthropic"], active: "anthropic:claude",
+                                              connectedRoute: "openai:gpt", localOnly: false)
+        #expect(active?.company == "Anthropic")
+        #expect(active?.name == "claude")
     }
 
     @Test func aRunningSessionStaysRunningUntilTheTaskSaysOtherwise() {

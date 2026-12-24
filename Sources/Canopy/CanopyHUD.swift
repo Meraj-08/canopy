@@ -47,7 +47,6 @@ struct CanopyHUD: View {
     @ComposerPoseState private var composerPose = .lowered
     @ComposerSizeState private var composerSize = .zero
     @StateObject private var appNotesEditor = AppNotesReviewEditor()
-    @KitState private var pipMode = PipMode.act
 
     init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void,
          openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void,
@@ -182,7 +181,11 @@ struct CanopyHUD: View {
                     VStack(alignment: .leading, spacing: 5) {
                         WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
                             .frame(maxWidth: maximumExpandedSize.width)
+                        if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
                         composer
+                        if liveSession.pipWatch.phase != .closed {
+                            watchPanel.frame(maxWidth: maximumExpandedSize.width)
+                        }
                         if let sessionStatus {
                             Text(sessionStatus)
                                 .font(.caption)
@@ -335,7 +338,7 @@ struct CanopyHUD: View {
                                    conversations: liveSession.conversations, draft: draft, editor: appNotesEditor)
             }
             ConnectedCommandPanel(
-                session: liveSession, mode: $pipMode,
+                session: liveSession,
                 openPip: { expanded = true },
                 openHistory: { handoffToWorkspace(showHistory: true) },
                 openSettings: openSettings,

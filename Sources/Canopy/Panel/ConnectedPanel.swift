@@ -16,9 +16,12 @@ struct PanelConnection {
     var state: PanelState {
         var state = PanelState()
         state.task = PanelSessionFacts.task(session.taskView, sessionRunning: session.isRunning)
+        let route = session.preferences.effective.providerChain
+            .split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespaces) }
         state.model = PanelSessionFacts.model(
             connectedProviders: session.connectedProviders,
-            preferred: session.preferredPlannerModel?.providerSpec,
+            active: session.plannerSwitch.active?.providerSpec,
+            connectedRoute: route,
             localOnly: session.plannerLocalOnly)
         state.localModel = PanelSessionFacts.localModel(
             connectedProviders: session.connectedProviders, current: state.model)
@@ -47,15 +50,18 @@ struct PanelConnection {
         var mode = mode
         switch action {
         case .submit(let text):
-            session.draft.text = text
-            if !session.submitDraft() { session.draft.text = text }
+            submitReviewed(text)
         case .correct, .keepWaiting, .editRequest, .dismissAppChoice, .chooseApp, .speak, .stopSpeaking:
             break
         case .stop:
             pending = true
             session.emergencyStop(reason: "Stopped")
         case .continueTask:
-            session.confirmPausedTask()
+            if session.drivePause.reviewing {
+                session.confirmPausedTask()
+            } else {
+                submitReviewed("Resume")
+            }
         case .endTask:
             if session.isRunning { session.emergencyStop(reason: "Stopped") }
             else { session.discardPausedTask() }
@@ -65,8 +71,7 @@ struct PanelConnection {
             if session.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 session.draft.text = session.taskView.request
             }
-            let typed = session.draft.text
-            if !session.submitDraft() { session.draft.text = typed }
+            submitReviewed(session.draft.text)
         case .guideInWriting:
             mode = .guide
         case .newTask:
@@ -91,6 +96,14 @@ struct PanelConnection {
         }
         return (pending, mode)
     }
+
+    /// Runs the open-draft review, then submits. A refused review keeps its notice and draft.
+    private func submitReviewed(_ text: String) {
+        let typed = text
+        session.draft.text = typed
+        guard session.draft.readyToSubmit(isPrivate: session.conversations.isPrivate) else { return }
+        if !session.submitDraft() { session.draft.text = typed }
+    }
 }
 
 /// The question itself stays in the approval window. This only opens it.
@@ -109,7 +122,6 @@ private struct ApprovalArea: View {
 
 struct ConnectedCommandPanel: View {
     @ObservedObject var session: LiveSessionController
-    @Binding var mode: PipMode
     var openPip: () -> Void
     var openHistory: () -> Void
     var openSettings: () -> Void
@@ -117,30 +129,68 @@ struct ConnectedCommandPanel: View {
     var closePanel: () -> Void
     var availableWidth: CGFloat = Theme.Size.panelWidth
     @KitState private var stopPending = false
+    @KitState private var returnMode = BrainExecutionMode.dryRun
+    @KitState private var watching = false
 
     var body: some View {
         let link = connection
-        CommandPanel(state: link.state, mode: $mode, text: link.draftText,
+        CommandPanel(state: link.state, mode: panelMode, text: link.draftText,
                      notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
                      notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice),
                      width: min(link.state.task.state == .asking ? link.state.approvalWidth : Theme.Size.panelWidth,
                                 availableWidth),
+                     actTitle: actTitle,
                      perform: apply) {
             ApprovalArea(session: session)
         }
         .onChange(of: session.taskView.state) { _, _ in clearStopIfIdle() }
         .onChange(of: session.isRunning) { _, _ in clearStopIfIdle() }
+        .onChange(of: session.activeMode) { _, mode in
+            if mode != .guide { returnMode = mode }
+            if mode != .guide { watching = false }
+        }
+        .onAppear { if session.activeMode != .guide { returnMode = session.activeMode } }
+    }
+
+    private var panelMode: Binding<PipMode> {
+        Binding(
+            get: {
+                if watching || session.pipWatch.phase != .closed { return .watch }
+                return session.activeMode == .guide ? .guide : .act
+            },
+            set: { next in
+                switch next {
+                case .watch:
+                    watching = true
+                    session.pipWatch.prepare(session.pipWatchTarget())
+                case .guide:
+                    watching = false
+                    session.selectMode(.guide)
+                case .act:
+                    watching = false
+                    session.selectMode(returnMode == .guide ? .background : returnMode)
+                }
+            }
+        )
+    }
+
+    private var actTitle: String {
+        switch session.activeMode == .guide ? returnMode : session.activeMode {
+        case .dryRun: "Preview"
+        case .drive: "Drive"
+        case .guide, .background: "Act"
+        }
     }
 
     private var connection: PanelConnection {
-        PanelConnection(session: session, stopPending: stopPending, mode: mode, openPip: openPip,
+        PanelConnection(session: session, stopPending: stopPending, mode: panelMode.wrappedValue, openPip: openPip,
                         openHistory: openHistory, openSettings: openSettings, hidePip: hidePip, closePanel: closePanel)
     }
 
     private func apply(_ action: PanelAction) {
         let next = connection.perform(action)
         stopPending = next.stopPending
-        mode = next.mode
+        if next.mode == .guide { session.selectMode(.guide) }
     }
 
     private func clearStopIfIdle() {
@@ -150,23 +200,58 @@ struct ConnectedCommandPanel: View {
 
 struct ConnectedMenuBar: View {
     @ObservedObject var session: LiveSessionController
-    @Binding var mode: PipMode
     var openPip: () -> Void
     var openHistory: () -> Void
     var openSettings: () -> Void
     @KitState private var stopPending = false
+    @KitState private var returnMode = BrainExecutionMode.dryRun
+    @KitState private var watching = false
 
     var body: some View {
-        let link = PanelConnection(session: session, stopPending: stopPending, mode: mode, openPip: openPip,
+        let link = PanelConnection(session: session, stopPending: stopPending, mode: panelMode.wrappedValue, openPip: openPip,
                                    openHistory: openHistory, openSettings: openSettings, hidePip: {}, closePanel: {})
-        MenuBarPanel(state: link.state, mode: $mode, text: link.draftText, perform: { action in
+        MenuBarPanel(state: link.state, mode: panelMode, text: link.draftText, perform: { action in
             let next = link.perform(action)
             stopPending = next.stopPending
-            mode = next.mode
+            if next.mode == .guide { session.selectMode(.guide) }
         }, notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
-           notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice)) { EmptyView() }
+           notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice), actTitle: actTitle) { EmptyView() }
+        .onChange(of: session.activeMode) { _, mode in
+            if mode != .guide { returnMode = mode }
+        }
+        .onAppear { if session.activeMode != .guide { returnMode = session.activeMode } }
         .onChange(of: session.taskView.state) { _, _ in
             if !session.isRunning, !session.taskView.isRunning { stopPending = false }
+        }
+    }
+
+    private var panelMode: Binding<PipMode> {
+        Binding(
+            get: {
+                if watching || session.pipWatch.phase != .closed { return .watch }
+                return session.activeMode == .guide ? .guide : .act
+            },
+            set: { next in
+                switch next {
+                case .watch:
+                    watching = true
+                    session.pipWatch.prepare(session.pipWatchTarget())
+                case .guide:
+                    watching = false
+                    session.selectMode(.guide)
+                case .act:
+                    watching = false
+                    session.selectMode(returnMode == .guide ? .background : returnMode)
+                }
+            }
+        )
+    }
+
+    private var actTitle: String {
+        switch session.activeMode == .guide ? returnMode : session.activeMode {
+        case .dryRun: "Preview"
+        case .drive: "Drive"
+        case .guide, .background: "Act"
         }
     }
 }

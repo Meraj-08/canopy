@@ -55,12 +55,11 @@ private struct MenuBarHost: View {
     var openSetup: () -> Void
     var openSettings: () -> Void
     @StateObject private var presentation = MenuBarPresentation()
-    @KitState private var pipMode = PipMode.act
 
     var body: some View {
         VStack(spacing: 0) {
             ConnectedMenuBar(
-                session: liveSession, mode: $pipMode,
+                session: liveSession,
                 openPip: { assistant.showExpanded() },
                 openHistory: openWorkspace,
                 openSettings: openSettings
