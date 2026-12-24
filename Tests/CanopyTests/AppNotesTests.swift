@@ -318,16 +318,19 @@ struct AppNotesTests {
         await session.handleServerEvent(.taskUpdated(status: "completed", summary: note))
         #expect(session.taskState == .ended(.checked(note)))
 
-        let entry = try #require(ConversationStore(fileURL: history).selectedConversation?.entries.last)
-        #expect(entry.goal == goal && entry.status == .completed)
-        #expect(entry.reply == "Used your notes for Editor. The reply was not saved.")
-        #expect(entry.steps.contains { $0.id == "step" && $0.verification == .verified })
         let file = try String(contentsOf: history, encoding: .utf8)
         #expect(!file.contains(note))
         let handoff = try #require(session.buildHandoffPackage(draftGoal: "", mcpAttached: false, mcpStatus: nil))
         #expect(handoff.goal == goal)
         #expect(handoff.progressSummary.isEmpty && handoff.verifiedActions.isEmpty && handoff.unresolvedActions.isEmpty)
         #expect(session.handoffSummary.isEmpty && session.verifiedActions.isEmpty && session.unresolvedActions.isEmpty)
+
+        store.close()
+        let reopened = ConversationStore(fileURL: history)
+        let entry = try #require(reopened.selectedConversation?.entries.last)
+        #expect(entry.goal == goal && entry.status == .completed)
+        #expect(entry.reply == "Used your notes for Editor. The reply was not saved.")
+        #expect(entry.steps.contains { $0.id == "step" && $0.verification == .verified })
     }
 
     @Test func notesPreviewWithholdsResultWithoutAValidObservation() async throws {
