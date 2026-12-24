@@ -197,7 +197,7 @@ struct StartupTests {
             host.reopen = { reopened += 1 }
             host.send(.reopenCanopy)
             #expect(reopened == 1)
-            #expect(try #require(mac.launch().introduction).screen.step == .permissions)
+            #expect(mac.launch().introduction?.screen.step == .permissions)
             #expect(mac.launch().introduction == nil)
         }
     }
@@ -330,12 +330,12 @@ struct StartupTests {
     @Test func everyRowSurvivesARestart() async {
         await mac { mac in
             var run = mac.launch()
-            func change(_ edit: (inout SettingsContent) -> Void) {
+            @MainActor func change(_ edit: (inout SettingsContent) -> Void) {
                 var next = run.settings.content
                 edit(&next)
                 run.settings.apply(next)
             }
-            func check(_ name: String, _ edit: (inout SettingsContent) -> Void, _ read: (SettingsContent) -> Bool) {
+            @MainActor func check(_ name: String, _ edit: (inout SettingsContent) -> Void, _ read: (SettingsContent) -> Bool) {
                 #expect(!read(run.settings.content), Comment(rawValue: name + " before"))
                 change(edit)
                 #expect(read(run.settings.content), Comment(rawValue: name + " now"))
