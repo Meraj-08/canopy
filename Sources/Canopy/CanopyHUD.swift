@@ -68,6 +68,12 @@ struct CanopyHUD: View {
         self.openHistory = openHistory
     }
 
+    /// The command panel's width, and no wider, so a voice caption or status wraps inside it.
+    private var expandedColumnWidth: CGFloat {
+        let designed = liveSession.taskView.state == .asking ? Theme.Size.approvalWidth : Theme.Size.panelWidth
+        return min(designed, maximumExpandedSize.width)
+    }
+
     private var capturingVoice: Bool {
         switch voice.activity {
         case .preparing, .listening, .transcribing: true
@@ -181,18 +187,19 @@ struct CanopyHUD: View {
                 FittedPanel(maxSize: maximumExpandedSize) {
                     VStack(alignment: .leading, spacing: 5) {
                         WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
-                            .frame(maxWidth: maximumExpandedSize.width)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
                         composer
-                        watchPanel.frame(maxWidth: maximumExpandedSize.width)
+                        watchPanel.frame(maxWidth: .infinity, alignment: .leading)
                         if let sessionStatus {
                             Text(sessionStatus)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: maximumExpandedSize.width, alignment: .leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
+                    .frame(maxWidth: expandedColumnWidth, alignment: .leading)
                 }
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
                 .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
