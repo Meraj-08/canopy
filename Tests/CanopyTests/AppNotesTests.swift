@@ -69,8 +69,10 @@ struct AppNotesTests {
         try notes.setNormalTasksEnabled(true)
         #expect(context(editor)?.texts == [hindi])
         #expect(context(editor)?.appName == "Editor")
-        #expect(context(try target(bundle: "example.other")) == nil)
-        #expect(context(try target(pid: 100_002)) == nil)
+        let otherApp = try target(bundle: "example.other")
+        let otherProcess = try target(pid: 100_002)
+        #expect(context(otherApp) == nil)
+        #expect(context(otherProcess) == nil)
         #expect(context(nil) == nil && context(editor, privateMode: true) == nil)
         #expect(AppNotes(storage: store).library?.normalTasksEnabled == true)
     }

@@ -165,7 +165,7 @@ final class AppNotes: ObservableObject {
     func taskContext(target: DesktopTarget?, currentTarget: DesktopTarget?, isPrivate: Bool,
                      revision expectedRevision: UUID, providers: [String],
                      selection: (Review, Set<UUID>)? = nil,
-                     allowedCompany: (String) -> Bool) -> TaskContext? {
+                     allowedCompany: @MainActor (String) -> Bool) -> TaskContext? {
         guard revision == expectedRevision, !isPrivate, let library,
               let target, target.window != nil, currentTarget == target, target.bundle == library.bundle,
               CapturePrivacyFilter().allowsWindow(bundleID: target.bundle), !providers.isEmpty else { return nil }
@@ -223,7 +223,7 @@ final class AppNotes: ObservableObject {
             providers.filter { $0.hasPrefix(company + ":") }
         } ?? []
         let current: @MainActor @Sendable () -> Bool = {
-            !isPrivate() && currentTarget() == context.target && onlineProviders.allSatisfy(self.onlineAllowed)
+            !isPrivate() && currentTarget() == context.target && onlineProviders.allSatisfy { onlineAllowed($0) }
         }
         let id = trackTask(context, isRunning: isRunning, isCurrent: current, revoke: revoke)
         do {
