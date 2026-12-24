@@ -148,15 +148,27 @@ extension LiveSessionController {
                 guard windowAllowsText() else { return try await refuseSharedWindow() }
             }
             let axBinding = executor.currentCaptureBinding
+            var verifiedAfterSend = true
             if let voiceQuery {
-                try await conn.replyToVoiceQuery(
-                    voiceQuery,
-                    observation: observation,
-                    guidanceRevision: revision,
-                    binding: axBinding,
-                    micAuthorized: micEnabled,
-                    screenAuthorized: sharesText, sharing: sharingForBrain(), lesson: try evidence()
-                )
+                func reply() async throws {
+                    try await conn.replyToVoiceQuery(
+                        voiceQuery,
+                        observation: observation,
+                        guidanceRevision: revision,
+                        binding: axBinding,
+                        micAuthorized: micEnabled,
+                        screenAuthorized: sharesText, sharing: sharingForBrain(), lesson: try evidence()
+                    )
+                }
+                if sharesText {
+                    verifiedAfterSend = try await WindowFrameStream.sendVoiceText(
+                        stage: reply,
+                        stillCurrent: { captureIsCurrent() && windowAllowsText() },
+                        confirm: { try await conn.confirmVoiceText(voiceQuery) }
+                    )
+                } else {
+                    try await reply()
+                }
             } else {
                 try await conn.sendAXElements(
                     observation.elements,
@@ -169,7 +181,7 @@ extension LiveSessionController {
                     observation: observation, lesson: try evidence()
                 )
             }
-            guard !sharesText || (captureIsCurrent() && windowAllowsText()) else {
+            guard verifiedAfterSend, !sharesText || (captureIsCurrent() && windowAllowsText()) else {
                 if connection === conn, observationID == observationGeneration {
                     emergencyStop(reason: "Window changed while sharing the observation", interrupted: true)
                 }

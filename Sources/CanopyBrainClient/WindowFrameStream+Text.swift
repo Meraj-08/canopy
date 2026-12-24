@@ -25,6 +25,19 @@ package struct WindowFacts {
 /// Sharing names and text without pictures. The window passes the same checks as for a
 /// picture, but nothing on it is captured.
 extension WindowFrameStream {
+    /// The first send can suspend while the window changes. Only a fresh check
+    /// after it returns can release this query to the planner.
+    @MainActor package static func sendVoiceText(
+        stage: @MainActor () async throws -> Void,
+        stillCurrent: @MainActor () -> Bool,
+        confirm: @MainActor () async throws -> Void
+    ) async throws -> Bool {
+        try await stage()
+        guard !Task.isCancelled, stillCurrent() else { return false }
+        try await confirm()
+        return true
+    }
+
     /// Call before reading the window. Nil means its text must not be shared.
     package func verifyForText() async -> WindowCaptureScope? {
         let scope: WindowCaptureScope

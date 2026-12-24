@@ -14,11 +14,11 @@ from canopy_brain import decider
 from canopy_brain.commands import parse_command
 from canopy_brain.decider import DecisionConfig, DecisionKind
 from canopy_brain.dispatch import DesktopDispatch
-from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel, make_owner_proof
 from canopy_brain.provider_routes import Capability, ModelOffer
 from canopy_brain.providers import ImageRouteError, ModelRouter, SharingOffError, parse_provider_spec
 from canopy_brain.safety import SafetyDecision
-from canopy_brain.server import BrainSession
+from canopy_brain.server import BrainSession, CanopyBrainServer
 from canopy_brain.sharing import COMPANIES, COMPANY_NAMES, ScreenPrompt, SharingChoices
 from canopy_brain.streaming_risk import StreamingRiskPipeline
 from canopy_brain.subscription import SUBSCRIPTION_ROUTES
@@ -28,11 +28,13 @@ if __package__:
     from .test_edit_review import ReviewFixture
     from .test_provider_streaming import Body, delta
     from .test_subscription_runtime import adapter
+    from .test_voice_session import Socket, VoiceSessionFixture
 else:
     import test_000_no_real_keys  # noqa: F401
     from test_edit_review import ReviewFixture
     from test_provider_streaming import Body, delta
     from test_subscription_runtime import adapter
+    from test_voice_session import Socket, VoiceSessionFixture
 
 JPEG = b"\xff\xd8\xff\xe0 recorded window picture"
 PICTURE = base64.b64encode(JPEG)
@@ -465,6 +467,56 @@ class AppNotes(SharingFixture):
         self.assertEqual(self.requests, [])
 
 
+class VoiceTextConfirmation(VoiceSessionFixture):
+    options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started", "voice.observe"]}
+
+    async def stage(self):
+        self.stt.canned_text = "Canopy find the weather widget"
+        self.session.router.select_subscription([parse_provider_spec("codex-acp:model")])
+        self.plan = adapter("codex-acp")
+        self.enterContext(patch("canopy_brain.subscription.make_adapter", return_value=self.plan))
+        await self.listen()
+        self.feed(1)
+        key = (await self.read("ax.query")).data["request_id"]
+        self.submit("ax.text.pending", request_id=key, active_app="com.apple.Notes", screen_authorized=True,
+                    sharing={"openai": {"text": True}}, media_requirement="ax_sufficient",
+                    elements=[{"ref": 42, "label": "Private widget", "role": "AXLink"}])
+        # The socket reader has processed the pending text, even if the Mac's send is still suspended.
+        self.submit("ax.text.confirm", request_id="old")
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+        self.assertNotIn(42, self.session.elements)
+        self.plan.complete.assert_not_awaited()
+        return key
+
+    async def test_window_lost_during_send_blocks_even_late_confirmation(self):
+        key = await self.stage()
+        self.submit("ax.invalidated")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
+        self.submit("ax.text.confirm", request_id=key)
+        await self.read("error")
+        self.assertNotIn(42, self.session.elements)
+        self.plan.complete.assert_not_awaited()
+
+    async def test_missing_confirmation_expires_without_inference(self):
+        self.server.VOICE_OBSERVATION_TIMEOUT = 0.25
+        key = await self.stage()
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
+        self.submit("ax.text.confirm", request_id=key)
+        await self.read("error")
+        self.plan.complete.assert_not_awaited()
+
+    async def test_matching_confirmation_releases_text_once_without_budget_ack(self):
+        key = await self.stage()
+        self.submit("ax.text.confirm", request_id=key)
+        await self.read("task.started")
+        await self.read("task.updated")
+        await self.read("budget.update")
+        self.submit("ax.text.confirm", request_id=key)
+        await self.read("error")
+        self.plan.complete.assert_awaited_once()
+        self.assertIn("Private widget", self.plan.complete.await_args.kwargs["user"])
+
+
 class SubscriptionRequests(SharingFixture):
     def plan(self, *routes, **options):
         s = self.session(sharing=options.pop("sharing"), subscription_allow_cloud=True,
@@ -484,6 +536,37 @@ class SubscriptionRequests(SharingFixture):
                 await s.run_task("Describe this layout")
             first.complete.assert_not_awaited()
             self.assertEqual(self.sent(second), [expected] * 2)
+
+    async def test_same_backup_is_reported_for_each_new_task(self):
+        token = "t" * 32
+        specs = [parse_provider_spec(route + ":model") for route in ("codex-acp", "antigravity-acp")]
+        server = CanopyBrainServer(owner_token=token, providers=specs, subscription_allow_cloud=True,
+                                   subscription_allow_fallback=True)
+        socket = Socket()
+        handler = asyncio.create_task(server.handle_connection(socket))
+        primary = adapter("codex-acp", quota_available=False)
+        backup = adapter("antigravity-acp")
+        try:
+            socket.inbox.put_nowait(Envelope("session.create", {
+                "owner_nonce": "test", "owner_proof": make_owner_proof(token, "test"),
+                "capabilities": ["task.started", "planner.model.switch"],
+            }).to_json())
+            created = await asyncio.wait_for(socket.sent.get(), 2)
+            self.assertEqual(created.type, "session.created")
+            with patch("canopy_brain.subscription.make_adapter",
+                       side_effect={"codex-acp": primary, "antigravity-acp": backup}.__getitem__):
+                for _ in range(2):
+                    socket.inbox.put_nowait(Envelope("input.text.append", {"text": "Describe this layout"},
+                                                     session=created.session).to_json())
+                    for kind in ("task.started", "planner.model.active", "task.updated", "budget.update"):
+                        event = await asyncio.wait_for(socket.sent.get(), 2)
+                        self.assertEqual(event.type, kind, event.data)
+                        if kind == "planner.model.active":
+                            self.assertEqual(event.data["provider"], "antigravity-acp:model")
+            self.assertEqual(backup.complete.await_count, 2)
+        finally:
+            socket.inbox.put_nowait(None)
+            await asyncio.wait_for(handler, 2)
 
     async def test_only_fresh_task_can_send_picture_after_text_fallback(self):
         models = (ModelOffer("model", frozenset({Capability.TEXT, Capability.IMAGE_INPUT}), exact_model=True),)

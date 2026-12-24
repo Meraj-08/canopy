@@ -1766,6 +1766,7 @@ class CanopyBrainServer:
         preparation: asyncio.Task | None = None
         voice_query: str | None = None
         voice_ready: asyncio.Future[bool] | None = None
+        pending_text: Envelope | None = None
         voice_frame: int | None = None
         voice_frame_gen: int | None = None
         voice_requires_editor = False
@@ -1981,6 +1982,9 @@ class CanopyBrainServer:
             await emit("task.progress", dict(id=task.resume_id, steps=task.steps))
 
         async def run(text: str | None, *, resuming=False, saved=None) -> None:
+            nonlocal last_active_model
+            # Each new task starts at the primary on both ends of this connection.
+            last_active_model = None
             if task_events:
                 await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
             try:
@@ -2064,7 +2068,7 @@ class CanopyBrainServer:
             # Reserve the worker during capture without blocking the socket reader.
             # Replacing speech, stopping or disconnecting cancels this same worker.
             nonlocal voice_query, voice_ready, voice_frame, voice_frame_gen, accept_screen, accept_screen_gen
-            nonlocal voice_requires_editor
+            nonlocal voice_requires_editor, pending_text
             voice_query = uuid.uuid4().hex
             voice_ready = asyncio.get_running_loop().create_future()
             voice_requires_editor = editor
@@ -2077,7 +2081,7 @@ class CanopyBrainServer:
             except TimeoutError:
                 valid = False
             finally:
-                voice_query = voice_ready = voice_frame = voice_frame_gen = None
+                voice_query = voice_ready = voice_frame = voice_frame_gen = pending_text = None
                 voice_requires_editor = False
                 accept_screen = False
                 accept_screen_gen = None
@@ -2465,6 +2469,35 @@ class CanopyBrainServer:
                     voice.supersede()
                     if preparation and env.type in ("planner.model.switch", "ax.invalidated"):
                         await interrupt()
+                # A shared AX-only voice reply is not yet an observation. Keep it
+                # out of session state until the Mac has rechecked the window.
+                if env.type in ("ax.text.pending", "ax.text.confirm"):
+                    if (voice_ready is None or voice_ready.done() or voice_frame is not None
+                            or env.data.get("request_id") != voice_query):
+                        await emit("error", {"code": "unexpected_observation", "message": "No matching voice request"})
+                        continue
+                    if env.type == "ax.text.pending":
+                        if (pending_text is not None or env.data.get("screen_authorized") is not True
+                                or "frame_seq" in env.data or "cmd_id" in env.data):
+                            voice_ready.set_result(False)
+                        else:
+                            pending_text = env
+                        continue
+                    if pending_text is None or set(env.data) != {"request_id"}:
+                        voice_ready.set_result(False)
+                        continue
+                    env = replace(pending_text, type="ax.result")
+                    pending_text = None
+                elif (env.type == "ax.result" and voice_ready is not None and not voice_ready.done()
+                      and env.data.get("request_id") == voice_query):
+                    # A second reply cannot bypass the hold. Legacy clients may
+                    # still send unshared controls or pair a reply with a frame.
+                    shared_text = (env.data.get("frame_seq") is None
+                                   and env.data.get("screen_authorized", session.screen_authorized) is True
+                                   and SharingChoices.from_wire(env.data.get("sharing")).text)
+                    if pending_text is not None or shared_text:
+                        voice_ready.set_result(False)
+                        continue
                 if env.type in ("budget.recorded", "budget.refused"):
                     key = env.data.get("request_id")
                     pending = pending_spend.get(key) if isinstance(key, str) else None
@@ -2538,7 +2571,7 @@ class CanopyBrainServer:
                         accept_screen = False
                         session.invalidate_observation()
                         screen_binding = None
-                        if current_lesson and voice_ready and not voice_ready.done():
+                        if (current_lesson or pending_text is not None) and voice_ready and not voice_ready.done():
                             voice_ready.set_result(False)
                         if hints is not None:
                             await stop_hints("ax_invalidated")

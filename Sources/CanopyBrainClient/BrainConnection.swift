@@ -670,8 +670,13 @@ public actor BrainConnection {
         if let layer = observation.layer { data["transient_layer"] = layer }
     }
 
-    /// The server waits for the exact advertised frame before starting inference.
-    /// No frame sequence with `ax_sufficient` means this utterance uses fresh accessibility data alone.
+    /// Release only the pending text observation for this voice query.
+    public func confirmVoiceText(_ id: String) async throws {
+        guard state == .connected, authority?.isActive == true, !Task.isCancelled else { throw CancellationError() }
+        try await sendEnvelope(type: "ax.text.confirm", data: ["request_id": id])
+    }
+
+    /// A shared observation needs its exact frame or a final text confirmation.
     public func replyToVoiceQuery(_ id: String, observation: DesktopObservation?,
                                   frame: (seq: UInt32, jpeg: Data)? = nil,
                                   frameSequence: UInt32? = nil,
@@ -704,7 +709,9 @@ public actor BrainConnection {
             if let sequence = frame?.seq ?? frameSequence { data["frame_seq"] = sequence }
         }
         lesson?.add(to: &data)
-        try await sendEnvelope(type: "ax.result", data: data)
+        // A distinct type also keeps older helpers from treating unverified text as ready.
+        let pending = screenAuthorized == true && observation != nil && frame == nil && frameSequence == nil
+        try await sendEnvelope(type: pending ? "ax.text.pending" : "ax.result", data: data)
         if observation != nil, let frame, !Task.isCancelled {
             try await sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq)
         }

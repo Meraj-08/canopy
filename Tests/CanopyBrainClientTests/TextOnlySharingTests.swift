@@ -59,6 +59,28 @@ enum WindowProblem: String, CaseIterable, Sendable {
 struct TextOnlySharingTests {
     private let elements = [AXElementSnapshot(ref: 1, role: "AXLink", label: "Name", frame: [0, 0, 10, 10])]
 
+    @Test(arguments: [true, false])
+    func suspendedVoiceSendRequiresAStillValidWindow(_ lost: Bool) async throws {
+        let window = SuppliedWindow()
+        let stream = window.stream()
+        let verified = try #require(await stream.verifyForText())
+        var confirmed = false
+        let released = try await WindowFrameStream.sendVoiceText(
+            stage: {
+                let change = Task { @MainActor in
+                    if lost { WindowProblem.windowClosed.happen(to: window) }
+                }
+                await change.value
+            },
+            stillCurrent: {
+                stream.allowsText(of: elements, from: window.target, scope: window.scope, verified: verified)
+            },
+            confirm: { confirmed = true }
+        )
+        #expect(confirmed == !lost)
+        #expect(released == !lost)
+    }
+
     @Test func anOrdinaryWindowIsCheckedWithoutAPicture() async throws {
         let window = SuppliedWindow()
         let stream = window.stream()
