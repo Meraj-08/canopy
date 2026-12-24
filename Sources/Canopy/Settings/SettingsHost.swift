@@ -272,6 +272,7 @@ final class SettingsHost: ObservableObject {
         case .removePlan(let company): connections.removePlan(company)
         case .signOutCodex: connections.signOutCodex()
         case .stopPlan: session.preferredPlannerModel.flatMap { ModelIdentity($0).company }.map(connections.removePlan)
+        case .chooseAnotherModel: connections.chooseAnotherModel()
         case .refresh: connections.look()
         case .check(let row):
             if ModelAccountCheck(rawValue: row.id) != nil { connections.look(askAbout: row.id) }

@@ -138,7 +138,7 @@ struct SettingsContent {
 enum SettingsRequest {
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String)
-    case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, signOutCodex
+    case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, signOutCodex, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), downloadWhisper, cancelWhisper, configureTools, previewReport, activity, restart
     case openPermission(CanopyPermission), openHelp, checkUpdates, openRelease

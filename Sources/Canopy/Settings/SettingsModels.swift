@@ -55,10 +55,15 @@ extension SettingsScreen {
                 }
             }
         }
-        if let message = content.codexMessage {
+        if content.codexMessage == CodexDevice.unsupportedAddress {
+            MessageCard("ChatGPT plan", message: CodexDevice.unsupportedAddress, tone: .caution) {
+                Button("Choose another model") { send(.chooseAnotherModel) }
+                Button("Sign out") { send(.signOutCodex) }
+            }
+        } else if let message = content.codexMessage {
             MessageCard("ChatGPT plan", message: message)
         }
-        if content.rows.contains(where: { $0.id == ModelAccountCheck.codex.rawValue && $0.state != .checking && $0.state != .signedOut }) {
+        if content.codexMessage != CodexDevice.unsupportedAddress, content.rows.contains(where: { $0.id == ModelAccountCheck.codex.rawValue && $0.state != .checking && $0.state != .signedOut }) {
             SettingRow("ChatGPT sign-in", detail: "Remove Canopy’s private Codex sign-in from this Mac.") {
                 Button("Sign out") { send(.signOutCodex) }
             }.canopyCard()
@@ -200,6 +205,9 @@ extension SettingsContent {
 
     func status(_ row: ModelRow) -> String {
         let company = row.company ?? row.name
+        if row.id == ModelAccountCheck.codex.rawValue, codexMessage == CodexDevice.unsupportedAddress {
+            return "This account uses an unsupported address."
+        }
         if toolsUnverified.contains(row.id), row.id == ModelAccountCheck.codex.rawValue {
             return CodexDevice.unavailable
         }

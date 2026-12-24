@@ -76,6 +76,8 @@ class Profile:
                 else:
                     shutil.rmtree(child)
             directory /= keep
+            if keep != "auth.json" and directory.is_symlink():
+                directory.unlink()
         if os.path.lexists(directory):
             st = directory.lstat()
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():

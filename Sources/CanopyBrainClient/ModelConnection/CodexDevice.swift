@@ -5,14 +5,20 @@ public enum CodexDevice {
     public static let unavailable = "Canopy couldn’t verify Codex on this Mac. Check the app and macOS versions."
     public static let disclosure = """
     OpenAI receives a test sentence, then your requests and any context you allow Canopy to share. \
-    In local tests with a simulated account, Codex offered no tools. Canopy can’t see the signed-in tool list or which tools run on OpenAI’s servers. \
-    Canopy stops Codex when it detects a tool call. In testing, extra requests sometimes went through before it stopped. OpenAI may charge extra credits. Canopy can’t count or cap those charges.
+    Canopy turns off Codex’s own tools on this Mac and stops Codex if it asks for one. \
+    Canopy can’t see the signed-in tool list or which tools run on OpenAI’s servers. \
+    An answer may occasionally use one extra request. OpenAI may charge extra credits. \
+    Canopy can’t count or cap those charges. Stop can’t undo a request already sent.
+    """
+    public static let unsupportedAddress = """
+    Canopy can’t use this ChatGPT account yet. OpenAI runs it from an address Canopy hasn’t checked, \
+    so Canopy stopped the connection. Nothing from your task was sent there. Choose another model, or sign out of this plan.
     """
 
     static func refusedAddress(_ message: String?) -> String {
         guard let message, message.wholeMatch(of: /Canopy stopped Codex at [A-Za-z0-9.-]{1,253}\./) != nil
         else { return "Canopy stopped an unexpected connection." }
-        return message + " If your ChatGPT account requires a different address, Canopy can’t use it yet."
+        return message
     }
 
     struct Event: Decodable {
@@ -57,6 +63,8 @@ public enum CodexDevice {
                 switch event.status {
                 case "signed_in" where !logout, "already_signed_in" where !logout: return
                 case "removed" where logout: return
+                case "account_address_unsupported" where !logout:
+                    throw Failure(message: unsupportedAddress)
                 case "host_refused":
                     throw Failure(message: refusedAddress(event.message) +
                                   (logout ? " End the session in ChatGPT settings." : ""))

@@ -117,6 +117,11 @@ final class ModelConnections: ObservableObject {
             case .success(let findings):
                 self.readKeys()
                 self.entries = Self.entries(from: findings)
+                if self.entry(ModelAccountCheck.codex.rawValue)?.note == CodexDevice.unsupportedAddress {
+                    self.codexMessage = CodexDevice.unsupportedAddress
+                } else if self.codexMessage == CodexDevice.unsupportedAddress {
+                    self.codexMessage = nil
+                }
                 self.search = .found
             case .failure:
                 if let id, plan != nil { self.states[id] = .blocked(.offline); self.failed = id } else { self.search = .failed }
@@ -201,6 +206,9 @@ final class ModelConnections: ObservableObject {
             entry.row.state = .blocked(.planUsedUp(resets: connection.resetAt.map { Date(timeIntervalSince1970: Double($0)) }))
         case .offline: entry.row.state = .blocked(.offline)
         case .timedOut: entry.row.state = .blocked(.busy)
+        case .accountAddressUnsupported where plan == .codex:
+            entry.row.state = .blocked(.chargesUnclear(canAccept: false))
+            entry.note = CodexDevice.unsupportedAddress
         case .toolsUnverified:
             entry.toolsUnverified = true
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
@@ -279,6 +287,12 @@ final class ModelConnections: ObservableObject {
                 self.session.applyModelChangeWhenIdle()
             case .failure(let error):
                 if let problem = error as? CodexDevice.Failure { self.codexMessage = problem.message }
+                if id == ModelAccountCheck.codex.rawValue, self.codexMessage == CodexDevice.unsupportedAddress {
+                    self.agreed.remove(id)
+                    self.states[id] = .blocked(.chargesUnclear(canAccept: false))
+                    self.failed = nil
+                    break
+                }
                 self.states[id] = error is CancellationError ? before : .blocked(Self.blocker(for: error, entry, limit: self.session.preferences.value.maxSpendUSD))
                 self.failed = error is CancellationError ? nil : id
             }
@@ -349,10 +363,18 @@ final class ModelConnections: ObservableObject {
                 await self?.look(askAbout: id).value
             } catch {
                 self?.codexMessage = (error as? CodexDevice.Failure)?.message ?? "Sign-in stopped. Check device code login in ChatGPT security settings and try again."
-                self?.states[id] = .signedOut
+                self?.states[id] = self?.codexMessage == CodexDevice.unsupportedAddress
+                    ? .blocked(.chargesUnclear(canAccept: false)) : .signedOut
                 self?.show()
             }
         }
+    }
+
+    func chooseAnotherModel() {
+        let id = ModelAccountCheck.codex.rawValue
+        states[id] = nil
+        codexMessage = nil
+        look()
     }
 
     func signOutCodex() {

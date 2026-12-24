@@ -500,6 +500,10 @@ struct StartupTests {
 
     @Test func codexRequiresAgreementAndWithdrawalClearsIt() async throws {
         try await mac { mac in
+            let unsupported = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"signed_in":true,"usable":false,"code":"account_address_unsupported","detail":"fixture","models":[]}"#)
+            let blocked = try #require(ModelConnections.entries(from: ModelFindings(connections: [unsupported])).first)
+            #expect(!blocked.canUse)
+            #expect(blocked.note == CodexDevice.unsupportedAddress)
             let id = "codex-app-server"
             let plan = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"signed_in":true,"usable":false,"code":"billing_unverified","detail":"Plan","models":["fixture"]}"#)
             mac.checks.findings = ModelFindings(connections: [plan])
@@ -509,7 +513,8 @@ struct StartupTests {
             #expect(row.charge?.contains("extra credits") == true)
             #expect(row.charge?.contains("signed-in tool list") == true)
             #expect(row.charge?.contains("OpenAI’s servers") == true)
-            #expect(row.charge?.contains("extra requests") == true)
+            #expect(row.charge?.contains("one extra request") == true)
+            #expect(row.charge?.contains("Stop can’t undo") == true)
             #expect(run.connections.use(id, agreed: false) == nil)
             #expect(run.session.preferences.value.providerManagedPlannerModel == nil)
             await run.connections.use(id, agreed: true)?.value

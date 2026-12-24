@@ -1164,6 +1164,7 @@ class CodexSubscriptionAdapter:
         return client
 
     async def _preflight(self, client, cwd):
+        await self._read_account(client)  # Check routing before even a preflight warm-up.
         names = await self._server_names(client, cwd)
         if names:
             raise tools_unverified(self.route_id)
@@ -1227,6 +1228,17 @@ class CodexSubscriptionAdapter:
             if err.code == "auth_required":
                 return {"account": None, "requiresOpenaiAuth": True}
             raise err from None
+        routing = resp.get("workspaceRouting") if isinstance(resp, dict) else None
+        if routing is not None:
+            if not isinstance(routing, dict) or not isinstance(routing.get("backendOrigin"), str):
+                raise tools_unverified(self.route_id)
+            if routing["backendOrigin"] != "https://chatgpt.com":
+                raise SubscriptionError(
+                    "account_address_unsupported",
+                    "Canopy can’t use this ChatGPT account yet. OpenAI runs it from an address Canopy hasn’t "
+                    "checked, so Canopy stopped the connection. Nothing from your task was sent there. "
+                    "Choose another model, or sign out of this plan.",
+                )
         return resp if isinstance(resp, dict) else {}
 
     async def _list_models(self, client: CodexAppServerClient) -> tuple[ModelOffer, ...]:
@@ -1557,6 +1569,8 @@ class CodexSubscriptionAdapter:
             )
 
         client = await self._ensure_connected()
+        if self._transport_factory is None:
+            await self._read_account(client)
         client.drain_notifications()
         if client.tool_event_seen:
             raise tools_unverified(self.route_id)

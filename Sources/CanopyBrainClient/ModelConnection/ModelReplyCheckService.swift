@@ -250,6 +250,9 @@ public actor ModelReplyCheckService {
             result = notice
         }
         guard result.code == "answered" else {
+            if result.code == "account_address_unsupported", model.routeID == ModelAccountCheck.codex.rawValue {
+                throw CodexDevice.Failure(message: CodexDevice.unsupportedAddress)
+            }
             if result.code == "host_refused", model.routeID == ModelAccountCheck.codex.rawValue {
                 throw CodexDevice.Failure(message: CodexDevice.refusedAddress(result.message))
             }

@@ -1,12 +1,16 @@
 import asyncio
+import json
+import signal
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from canopy_brain import codex_device as device, codex_profile as profile, plan_proxy, subscription
+from canopy_brain import codex_device as device, codex_profile as profile, connections, plan_proxy, subscription
 from canopy_brain import subscription_codex as codex
 
 
@@ -55,6 +59,149 @@ class DeviceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(codex, "plan_isolation_verified", return_value=False):
             self.assertEqual(await device.session("logout", self.fail), "local_only")
         self.assertFalse(Path(owner.name).exists())
+
+    @unittest.skipUnless(os.name == "posix", "directory locking")
+    async def test_reopen_after_killed_owner_and_cleanup_links(self):
+        script = """
+from canopy_brain import codex_profile as profile
+from pathlib import Path
+import sys, time
+profile.root = lambda: Path(sys.argv[1])
+owner = profile.Profile()
+owner.prepare(b'fixture')
+root = Path(owner.name)
+(root / 'home/.codex/auth.json').write_bytes(b'fixture')
+(root / 'planner-test').mkdir()
+(root / 'planner-test/frame_0.png').write_bytes(b'synthetic')
+print('ready', flush=True)
+time.sleep(10)
+"""
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", script, str(self.base), stdout=asyncio.subprocess.PIPE,
+        )
+        root = self.base / "Codex"
+        picture = root / "planner-test/frame_0.png"
+        auth = root / "home/.codex/auth.json"
+        try:
+            self.assertEqual(await asyncio.wait_for(child.stdout.readline(), 5), b"ready\n")
+            with self.assertRaises(subscription.SubscriptionError):
+                profile.Profile()
+            self.assertTrue(picture.exists())
+        finally:
+            if child.returncode is None:
+                child.kill()
+            await child.wait()
+        outside = self.base / "outside"
+        outside.write_bytes(b"untouched")
+        (root / "link").symlink_to(outside)
+        owner = profile.Profile()
+        try:
+            owner.prepare(b"new")
+            self.assertFalse(picture.exists())
+            self.assertFalse((root / "link").is_symlink())
+            self.assertEqual(auth.read_bytes(), b"fixture")
+            picture.parent.mkdir()
+            picture.touch()
+        finally:
+            owner.cleanup()
+        self.assertFalse(picture.exists())
+        self.assertEqual(auth.read_bytes(), b"fixture")
+        self.assertEqual(outside.read_bytes(), b"untouched")
+
+    @unittest.skipUnless(os.name == "posix", "directory locking")
+    def test_sign_in_symlink_refuses_and_releases_lock(self):
+        owner = profile.Profile()
+        owner.prepare(b"fixture")
+        auth = Path(owner.name) / "home/.codex/auth.json"
+        outside = self.base / "external"
+        outside.write_bytes(b"untouched")
+        auth.symlink_to(outside)
+        with self.assertRaises(subscription.SubscriptionError):
+            owner.cleanup()
+        reopened = profile.Profile()
+        try:
+            with self.assertRaises(subscription.SubscriptionError):
+                reopened.prepare(b"new")
+        finally:
+            reopened.erase()
+            reopened.cleanup()
+        self.assertEqual(outside.read_bytes(), b"untouched")
+
+    @unittest.skipUnless(os.name == "posix", "process signals and directory locks")
+    async def test_guard_deadline_and_stop_kill_child_before_cleanup(self):
+        for mode in ("second_response", "tool", "timeout", "stop"):
+            with self.subTest(mode=mode):
+                owner = profile.Profile()
+                owner.prepare(b"fixture")
+                root = Path(owner.name)
+                picture = root / "planner-test/frame_0.png"
+                picture.parent.mkdir()
+                picture.touch()
+                auth = root / "home/.codex/auth.json"
+                auth.write_bytes(b"fixture")
+                frames = []
+                if mode == "second_response":
+                    # No raw items or tool events. Only the second response can stop this child.
+                    frames = [{"method": "rawResponse/completed", "params": {}}] * 2
+                elif mode == "tool":
+                    frames = [{"method": "rawResponseItem/completed", "params": {"item": {"type": "function_call"}}}]
+                script = "import time; print(" + repr("\n".join(map(json.dumps, frames))) + ", flush=True); time.sleep(5)"
+                async with plan_proxy.PlanProxy() as proxy:
+                    proc = await proxy.spawn(sys.executable, "-c", script, stdout=asyncio.subprocess.PIPE)
+                    client = codex.CodexAppServerClient(codex.SubprocessCodexTransport(proc, proxy))
+                    adapter = codex.make_adapter()
+                    adapter._client, adapter._workdir = client, owner
+                    async with adapter:
+                        if frames:
+                            await asyncio.wait_for(proc.wait(), 2)
+                            self.assertTrue(client.tool_event_seen)
+                            self.assertFalse(proxy.active)
+                        else:
+                            adapter._turn_timeout_s = 0.1
+                            waiting = asyncio.Event()
+                            with patch.object(adapter, "discover", side_effect=waiting.wait):
+                                task = asyncio.create_task(adapter.complete(
+                                    model="gpt-6-sol", system="fixture", user="fixture", images=[],
+                                ))
+                                if mode == "stop":
+                                    await asyncio.sleep(0)
+                                    task.cancel()
+                                    with self.assertRaises(asyncio.CancelledError):
+                                        await task
+                                else:
+                                    with self.assertRaises(subscription.SubscriptionError) as error:
+                                        await task
+                                    self.assertEqual(error.exception.code, "timeout")
+                                self.assertFalse(proxy.active)
+                        self.assertEqual(proc.returncode, -signal.SIGKILL)
+                    self.assertFalse(picture.exists())
+                    self.assertEqual(auth.read_bytes(), b"fixture")
+
+    async def test_unapproved_account_stops_before_preflight_thread(self):
+        adapter = codex.make_adapter()
+        client = AsyncMock()
+        client.request.return_value = {"workspaceRouting": {
+            "backendOrigin": "https://us.chatgpt.com", "chatgptAccountId": "private-fixture",
+        }}
+        with self.assertRaises(subscription.SubscriptionError) as error:
+            await adapter._preflight(client, str(self.base))
+        self.assertEqual(error.exception.code, "account_address_unsupported")
+        self.assertNotIn("private-fixture", str(error.exception))
+        self.assertEqual(client.request.await_count, 1)
+        self.assertEqual(client.request.await_args.args[0], "account/read")
+
+    async def test_routing_refusal_survives_account_discovery(self):
+        adapter = AsyncMock()
+        route = SimpleNamespace(id="codex-app-server", provider="openai")
+        adapter.discover.side_effect = subscription.SubscriptionError("account_address_unsupported", "fixture")
+        with patch.object(codex, "resolve_codex_binary", return_value="/fixture"), \
+                patch.object(subscription, "plan_isolation_verified", return_value=True), \
+                patch.object(codex, "make_adapter", return_value=adapter):
+            row = await connections._subscription(route, route.id, False, {})
+        self.assertEqual(row.code, "account_address_unsupported")
+        self.assertFalse(row.usable)
+        adapter.aclose.assert_awaited_once()
+        adapter.complete.assert_not_called()
 
     async def test_device_only_and_unexpected_page(self):
         for page, code, ok in [(device.PAGE, "DEMO-ONLY", True),

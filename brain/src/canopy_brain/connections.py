@@ -289,6 +289,8 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             adapter = agy.make_adapter(binary=binary, env=env, command_runner=observed)
             return await _plan(row, adapter, managed, snapshot.group_availability)
     except subscription.SubscriptionError as error:
+        if route.id == "codex-app-server" and error.code == "account_address_unsupported":
+            return row.status(error.code, error.detail)
         if error.code == "host_refused":
             return row.status("model_unverified", error.detail)
         if error.code == "tools_unverified":
