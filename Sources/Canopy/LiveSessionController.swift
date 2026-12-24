@@ -465,7 +465,11 @@ final class LiveSessionController: ObservableObject {
     let readGate = ReadContentGate()
     var authority: LiveExecutionAuthority?
     var takeoverDetector: HumanTakeoverDetector?
-    @Published var boundTarget: DesktopTarget?
+    @Published var boundTarget: DesktopTarget? {
+        didSet {
+            if boundTarget != nil { pairedObservationAllowsWindowlessTask = false }
+        }
+    }
     var observedBundle: String? { boundTarget?.bundle }
 
     /// A connection can retain the previous window for Undo. Only the brain's
@@ -517,6 +521,8 @@ final class LiveSessionController: ObservableObject {
     var goalPort: LocalGoalPort?
     let pairedObservationConsent = PairedObservationConsent()
     var pairedObservationSteps: [PairedObservationPayload.Step] = []
+    // Set at admission for a targetless dry run. Any binding ends the exception.
+    var pairedObservationAllowsWindowlessTask = false
     @Published var pairedObservationWindow: PairedObservationWindow?
     let staticMCPPairs: Set<String>
 

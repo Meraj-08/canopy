@@ -259,6 +259,44 @@ struct LiveSessionRuntimeTests {
         #expect(submitted != DesktopTarget(pid: 101, bundle: "other.app", window: a))
     }
 
+    @Test func pairedTaskObservationRefusesALostWindowBinding() async throws {
+        let defaults = settings
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer {
+            defaults.removePersistentDomain(forName: domain)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let broker = try ExecutionBroker(directory: directory)
+        guard case .accepted(let grant) = try broker.admit(caller: "pair", request: "1", body: "goal") else {
+            Issue.record("Could not create a task grant")
+            return
+        }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        #expect(session.preferences.update { $0.localOnly = false })
+        let authority = LiveExecutionAuthority(mode: .dryRun)
+        #expect(authority.admit(detector: nil))
+        session.authority = authority
+        session.external = true
+        session.grant = grant
+        session.isRunning = true
+        session.taskStarted = true
+
+        let observe = {
+            try await session.preparePairedObservation(id: grant.id, rawID: grant.id.uuidString, view: .task)
+        }
+        await #expect(throws: PairedObservationRefusal.taskUnavailable) { try await observe() }
+
+        session.pairedObservationAllowsWindowlessTask = true
+        let reply = try await observe()
+        #expect(reply.isCurrent())
+
+        session.boundTarget = try #require(DesktopTarget(pid: 101, bundle: "example.app",
+                                                         window: AXUIElementCreateApplication(101)))
+        session.boundTarget = nil
+        #expect(!reply.isCurrent())
+        await #expect(throws: PairedObservationRefusal.taskUnavailable) { try await observe() }
+    }
+
     @Test func typedRefusalKeepsSecretsOutOfTaskAndHistory() {
         let defaults = settings
         defer { defaults.removePersistentDomain(forName: domain) }

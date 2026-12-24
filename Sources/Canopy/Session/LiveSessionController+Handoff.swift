@@ -111,6 +111,7 @@ extension LiveSessionController {
             let target = self.foreground()
             self.targetBundle = target?.bundle
             guard self.canStart(self.activeMode, target: target) else { self.declineExternal(reason: self.statusLine); return }
+            self.pairedObservationAllowsWindowlessTask = self.activeMode == .dryRun && target == nil
             self.start(text, mode: self.activeMode, target: target, notes: nil)
         }
     }
@@ -147,6 +148,7 @@ extension LiveSessionController {
         }
         grant = nil
         pairedObservationSteps = []
+        pairedObservationAllowsWindowlessTask = false
         if external { external = false; detachSession() }
     }
 }

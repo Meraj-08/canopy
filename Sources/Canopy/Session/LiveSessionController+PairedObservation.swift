@@ -14,8 +14,8 @@ extension LiveSessionController {
 
         let taskGeneration = generation
         let observationRevision = observationGeneration
-        let target = boundTarget
-        if let target, target.window != nil {
+        let target = try pairedTaskObservationWindow()
+        if let target {
             guard pairedObservationTargetIsCurrent(target) else { throw PairedObservationRefusal.taskUnavailable }
             try await WindowCaptureScope.checkPairedTaskWindow(target)
         }
@@ -25,11 +25,21 @@ extension LiveSessionController {
                   self.generation == taskGeneration, self.observationGeneration == observationRevision,
                   self.boundTarget == target, !self.conversations.isPrivate, !self.progressPrivate,
                   !self.preferences.unreadable, !self.plannerLocalOnly else { return false }
-            guard let target else { return true }
+            guard let target else { return self.allowsWindowlessPairedObservation }
             return self.pairedObservationTargetIsCurrent(target)
         }, record: { [weak self] agent in
             self?.conversations.recordPairedObservation(task: id, agentLabel: agent, view: view) == true
         })
+    }
+
+    private var allowsWindowlessPairedObservation: Bool {
+        activeMode == .dryRun && pairedObservationAllowsWindowlessTask && boundTarget == nil
+    }
+
+    private func pairedTaskObservationWindow() throws -> DesktopTarget? {
+        if let target = boundTarget, target.window != nil { return target }
+        if allowsWindowlessPairedObservation { return nil }
+        throw PairedObservationRefusal.taskUnavailable
     }
 
     var pairedObservationAgent: PairedObservationConsent.Agent? {
@@ -122,8 +132,8 @@ extension LiveSessionController {
     /// The owner only rechecks locally held state and the foreground process here.
     private func pairedObservationTargetIsCurrent(_ target: DesktopTarget) -> Bool {
         let background = activeMode == .background
-        let current = target.window == nil ? executor?.observedTarget : executor?.diagnosticObservation(background: background)
-        return current == target && (background || NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid)
+        return executor?.diagnosticObservation(background: background) == target &&
+            (background || NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid)
     }
 
     private func pairedObservationTaskIsCurrent(_ id: UUID) -> Bool {
