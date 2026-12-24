@@ -166,6 +166,9 @@ class SupportedShortcutTests(unittest.TestCase):
         match = match_instant_command("zoom in", elements=elements)
         self.assertEqual(match.commands[0].to_wire("c")["args"], {"value": "125%"})
         self.assertEqual(match.commands[0].element_ref, 7)
+        for phrase in ("enlarge results", "make the results bigger", "नतीजे बड़े करो", "results bade karo"):
+            self.assertEqual(match_instant_command(phrase, elements=elements).commands[0].args["value"], "125%")
+            self.assertIsNone(match_instant_command(phrase, elements={}))
         hindi = match_instant_command("ज़ूम आउट", elements=elements)
         self.assertEqual(hindi.commands[0].args["value"], "75%")
         self.assertIsNone(match_instant_command("zoom in", elements={

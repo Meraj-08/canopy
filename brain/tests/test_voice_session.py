@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from canopy_brain.audio import FakeStreamingSTT
 from canopy_brain.protocol import Envelope, MediaKind, encode_media_frame, make_owner_proof
+from canopy_brain.providers import ProviderSpec
 from canopy_brain.server import CanopyBrainServer
 
 SPEECH = struct.pack("<480h", *(int(14000 * math.sin(i * math.pi / 40)) for i in range(480))) * 10
@@ -36,7 +37,8 @@ class VoiceSessionFixture(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.socket = Socket()
-        self.server = CanopyBrainServer(owner_token="test-owner", action_timeout=2)
+        self.server = CanopyBrainServer(owner_token="test-owner", action_timeout=2,
+                                        providers=[ProviderSpec("ollama", "fixture")])
         self.stt = FakeStreamingSTT("कैनोपी, नीचे स्क्रॉल करो", "hi")
         self.stt.transcribe = AsyncMock(wraps=self.stt.transcribe)
         self.enterContext(patch("canopy_brain.server.route.prepare", return_value=self.stt))

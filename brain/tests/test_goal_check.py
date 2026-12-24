@@ -5,13 +5,14 @@ import unittest
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.providers import ProviderSpec
 from canopy_brain.protocol import AXElement, ExecutionMode
 from canopy_brain.server import BrainSession
 
 
 class GoalCheckTests(unittest.IsolatedAsyncioTestCase):
     async def run_case(self, plans, *, after="com.apple.calculator", change_at=None, goal="Bring Calculator to the foreground and inspect its controls"):
-        session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         session.active_app = "com.apple.TextEdit"
         session.update_elements([])
         self.issued, self.prompts = [], []
@@ -95,7 +96,7 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
         goal = 'Open TextEdit, create a new blank document, and type "A  café and tea"'
         app = "com.apple.TextEdit"
         finder = "com.apple.finder"
-        session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         session.active_app = app
         session.router.stream_plan = AsyncMock(return_value=("test:review", ["complete"], 2))
         proof = dict(document_id="draft-7", evidence_source="ax_readback", readback_matched=True)
@@ -126,7 +127,7 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
         from canopy_brain.commands import parse_command
         from canopy_brain.goal_check import normalize_app, receipt, verify_goal
 
-        session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         session.active_app = "com.apple.finder"
         rows = []
         for line in commands:
@@ -225,7 +226,7 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
         from canopy_brain.goal_check import normalize_app, receipt, verify_goal
 
         goal = "Open TextEdit and type Hello World"
-        drive = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        drive = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         drive.active_app = "com.apple.finder"
         rows = []
         for line in ["open TextEdit", "type Hello World"]:
@@ -238,7 +239,7 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
 
         # Separate session in a different foreground app must not accept Drive's receipts as verified.
-        other = BrainSession(mode=ExecutionMode.BACKGROUND, target_app="com.apple.Notes")
+        other = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.BACKGROUND, target_app="com.apple.Notes")
         other.active_app = "com.apple.Notes"
         other.router.stream_plan = AsyncMock(return_value=("test:review", ["complete"], 1))
         other_ok, _ = await verify_goal(other, goal, rows, {})
@@ -246,7 +247,7 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
         other.router.stream_plan.assert_not_called()
 
         # Guide mode cannot accept an inspection or model-only completion as a completed write goal.
-        guide = BrainSession(mode=ExecutionMode.GUIDE)
+        guide = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.GUIDE)
         guide.active_app = "com.apple.TextEdit"
         guide.router.stream_plan = AsyncMock(return_value=("test:review", ["complete"], 1))
         inspect_cmd = parse_command("inspect TextEdit")
@@ -256,7 +257,7 @@ class CompoundEvidenceTests(unittest.IsolatedAsyncioTestCase):
         guide.router.stream_plan.assert_not_called()
 
         # Background session cannot execute cross-app switch outside its target_app.
-        bg = BrainSession(mode=ExecutionMode.BACKGROUND, target_app="com.apple.TextEdit")
+        bg = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.BACKGROUND, target_app="com.apple.TextEdit")
         bg.active_app = "com.apple.TextEdit"
         bg.update_elements([])
         bg.desktop = AsyncMock()

@@ -38,16 +38,22 @@ struct PipWatchReading: Sendable {
     let handle: PipWatchHandle
     let signal: PipWatchKind.Signal
     var percent: Int? = nil
+    var fraction: Double?
     var reportsStart = false
     var windowID: CGWindowID?
     var document: String?
     var verb: PipWatchKind.Verb?
+    var diskFull = false
+
+    // Share the card's whole-percent scale across title and numeric AX readings.
+    var displayedPercent: Int? { percent ?? fraction.map { Int(($0 * 100).nextUp) } }
 
     func continues(_ previous: Self?) -> Bool {
         guard let previous else { return true }
         guard windowID == previous.windowID, document == previous.document,
               handle == previous.handle, !reportsStart || previous.reportsStart else { return false }
-        if let percent, let prior = previous.percent { return percent >= prior }
+        if let fraction, let prior = previous.fraction, fraction < prior { return false }
+        if let current = displayedPercent, let prior = previous.displayedPercent { return current >= prior }
         return true
     }
 }
@@ -181,8 +187,9 @@ struct PipWatchReader: Sendable {
     // Keep the actual AX type until both the status text and any progress
     // reading have been checked. CFBoolean also bridges to NSNumber.
     static func status(kind: PipWatchKind, labels: [String], value: Any?, progress: Bool,
-                       maximum: Any?, alreadyMatched: Bool) throws -> (PipWatchKind.Signal?, [String]) {
+                       maximum: Any?, alreadyMatched: Bool) throws -> (PipWatchKind.Signal?, [String], Double?) {
         var fields = labels
+        var fraction: Double?
         let belowMaximum: Bool
         if progress, let number = value as? NSNumber {
             guard let limit = maximum as? NSNumber,
@@ -190,6 +197,7 @@ struct PipWatchReader: Sendable {
                   number.doubleValue.isFinite, limit.doubleValue.isFinite,
                   number.doubleValue >= 0, limit.doubleValue > 0,
                   number.compare(limit) != .orderedDescending else { throw Failure.unavailable }
+            fraction = number.doubleValue / limit.doubleValue
             belowMaximum = number.compare(limit) == .orderedAscending
         } else {
             fields.append(try text(value))
@@ -197,11 +205,11 @@ struct PipWatchReader: Sendable {
         }
         let signal = try candidate(kind: kind, labels: fields, alreadyMatched: alreadyMatched)
         guard !belowMaximum || signal != .completed else { throw Failure.unavailable }
-        return (signal, fields)
+        return (signal, fields, fraction)
     }
 
     private func readStatus(_ node: AXUIElement, labels: [String], progress: Bool,
-                        alreadyMatched: Bool) throws -> (PipWatchKind.Signal?, [String]) {
+                        alreadyMatched: Bool) throws -> (PipWatchKind.Signal?, [String], Double?) {
         let value = try attribute(node, kAXValueAttribute)
         let maximum = try progress && value is NSNumber ? attribute(node, kAXMaxValueAttribute) : nil
         return try Self.status(kind: kind, labels: labels, value: value, progress: progress,
@@ -342,7 +350,7 @@ struct PipWatchReader: Sendable {
         if leaf, let frame {
             let linked = try role == kAXStaticTextRole ? linkedProgress(node) : nil
             guard Self.acceptsStatus(role: role, statusParent: statusParent, titlesProgress: linked != nil) else { return }
-            let (candidate, labels) = try readStatus(node, labels: [title, description],
+            let (candidate, labels, fraction) = try readStatus(node, labels: [title, description],
                                                  progress: role == kAXProgressIndicatorRole, alreadyMatched: match != nil)
             if let signal = candidate {
                 var display = CGDirectDisplayID()
@@ -353,19 +361,22 @@ struct PipWatchReader: Sendable {
                 guard !lineage.contains(where: { Self.isRecyclable($0.role) }) else {
                     throw Failure.unavailable
                 }
+                var measured = fraction
                 let linkedLineage: [PipWatchHandle.Control]
                 if let linked {
                     linkedLineage = try progressLineage(linked)
                     let (linkedTitle, linkedDescription) = try safeLabels(linked, role: kAXProgressIndicatorRole)
-                    _ = try readStatus(linked, labels: labels + [linkedTitle, linkedDescription],
-                                   progress: true, alreadyMatched: false)
+                    measured = try readStatus(linked, labels: labels + [linkedTitle, linkedDescription],
+                                   progress: true, alreadyMatched: false).2
                 } else { linkedLineage = [] }
                 let percents = Set(labels.compactMap(kind.runningPercent))
                 guard percents.count <= 1 else { throw Failure.unavailable }
                 match = PipWatchReading(
                     handle: .init(node, progress: linked, lineage: lineage, progressLineage: linkedLineage),
-                    signal: signal, percent: percents.first, reportsStart: labels.contains(where: kind.reportsStart),
-                    verb: labels.compactMap(kind.extendedVerb).first
+                    signal: signal, percent: percents.first, fraction: measured,
+                    reportsStart: labels.contains(where: kind.reportsStart),
+                    verb: labels.compactMap(kind.extendedVerb).first,
+                    diskFull: labels.contains(where: kind.reportsFullDisk)
                 )
             }
             return
@@ -398,7 +409,7 @@ struct PipWatchReader: Sendable {
     }
 }
 
-/// Foreground-only observer for voice review. Background Watch uses PipWatchEvents.
+/// Foreground-only observer for voice review and Guide. Background Watch uses PipWatchEvents.
 @MainActor
 enum PipWatchFocus {
     typealias Callback = @MainActor @Sendable () -> Void
@@ -409,7 +420,7 @@ enum PipWatchFocus {
         install(pid: pid, observeElement: false, changed: changed)
     }
 
-    static func install(pid: pid_t, observeElement: Bool, changed: @escaping Callback) -> Callback? {
+    static func install(pid: pid_t, observeElement: Bool, guidance: Bool = false, changed: @escaping Callback) -> Callback? {
         var result: AXObserver?
         guard AXObserverCreate(pid, { observer, _, _, _ in
             let key = ObjectIdentifier(observer)
@@ -423,6 +434,18 @@ enum PipWatchFocus {
             AXObserverRemoveNotification(observer, app, window)
             return nil
         }
+        var watched: [String] = []
+        if guidance {
+            // Apps can omit any of these. The overlay also polls the exact AX reference.
+            for event in [kAXMovedNotification, kAXResizedNotification, kAXTitleChangedNotification,
+                          kAXValueChangedNotification, kAXUIElementDestroyedNotification,
+                          kAXWindowMiniaturizedNotification, kAXLayoutChangedNotification] {
+                if AXObserverAddNotification(observer, app, event as CFString, nil) == .success {
+                    watched.append(event)
+                }
+            }
+        }
+        let registered = watched
         let key = ObjectIdentifier(observer)
         callbacks[key] = changed
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
@@ -430,6 +453,7 @@ enum PipWatchFocus {
             callbacks[key] = nil
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
             AXObserverRemoveNotification(observer, app, window)
+            for event in registered { AXObserverRemoveNotification(observer, app, event as CFString) }
             if observeElement { AXObserverRemoveNotification(observer, app, element) }
         }
     }

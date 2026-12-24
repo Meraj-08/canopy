@@ -174,3 +174,22 @@ struct PhotoshopLessonTests {
         #expect(lesson.phase == .verified)
     }
 }
+
+extension PhotoshopLessonTests {
+    @Test func changedControlCannotRenewOrCrossGuideHandoff() throws {
+        let original = try sample(.quickActions, 1)
+        let update = try update(.quickActions)
+        #expect(!original.liveControlsMatch { _ in nil })
+        #expect(!original.liveControlsMatch { _ in original.frame.offsetBy(dx: 1, dy: 0) })
+        for changed in try [sample(.quickActions, 2, x: 11), sample(.properties, 2),
+                            sample(.quickActions, 2, window: 6), sample(.quickActions, 2, document: "other")] {
+            var lesson = PhotoshopLesson(id: id)
+            try #require(lesson.observe(original) == true)
+            try #require(lesson.accept(update) == true)
+            #expect(lesson.refresh(changed) == false)
+            try #require(lesson.handoff() == true)
+            #expect(lesson.observe(changed) == false)
+            #expect(lesson.phase == .requested)
+        }
+    }
+}

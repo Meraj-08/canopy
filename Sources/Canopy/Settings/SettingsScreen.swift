@@ -44,7 +44,6 @@ struct SettingsContent {
     var microphones: [String] = []
     var microphone: String?
     var externalTools = false
-    var address: String?
     var hasActivity = false
     var notes: [String] = []
     var discovery = Discovery.looking
@@ -64,6 +63,30 @@ struct SettingsContent {
     var sharePictures: Set<String> = []
     /// ModelRow IDs whose company tool Canopy cannot yet confirm has its own tools off.
     var toolsUnverified: Set<String> = []
+    /// Why a row can't be used, in words, by ModelRow ID.
+    var modelNotes: [String: String] = [:]
+    /// The saved model its company has switched off.
+    var retired: String?
+    /// The saved model is online, but everything is kept on this Mac.
+    var onlinePaused = false
+    /// Every company the saved models would send to. Nothing goes online until the user agrees to all of them.
+    var online: LiveSessionController.OnlineConfirmation?
+    /// The saved models were changed outside Canopy's screens, so none is in use.
+    var chooseAgain = false
+    /// The online backup that was removed when the main model changed.
+    var droppedBackup: String?
+    /// What just happened, or why a change was not saved.
+    var notice: String?
+    var loginNote: String?
+    var shortcutNote: String?
+    var voiceNote: String?
+    var whisperBusy = false
+    var canDownloadWhisper = true
+    var updateNote = ""
+    var checkingUpdate = false
+    var updateReady = false
+    /// True once the two sharing switches really control what is sent. Hidden until then.
+    var sharingSwitches = false
 
     /// The version people see: the app bundle's short version, from the Info.plist.
     static func bundleVersion(_ bundle: Bundle = .main) -> String {
@@ -110,7 +133,8 @@ enum SettingsRequest {
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String)
     case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
-    case localOnly(Bool), downloadWhisper, configureTools, editAddress, previewReport, activity, restart
+    case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), downloadWhisper, cancelWhisper, configureTools, previewReport, activity, restart
+    case openPermission(CanopyPermission), openHelp, checkUpdates, openRelease
 }
 
 struct SettingsScreen: View {
@@ -129,8 +153,9 @@ struct SettingsScreen: View {
     let saveKey: (String, String) -> Void
     @KitState var page: Page? = .general
     @KitState var keyCompany: String?
-    @KitState var droppedBackup: String?
+    @KitState var backupDecision: ModelRow?
     @KitState var decision: ModelRow?
+    @KitState var onlineDecision: LiveSessionController.OnlineConfirmation?
     enum Removal {
         case history, notes, keys, key(String)
         var title: String {
@@ -198,9 +223,14 @@ struct SettingsScreen: View {
                             }
                             if page == .voice { Tag("Early", tone: .accent) }
                         }
-                        if let name = droppedBackup, page == .model {
+                        if let notice = content.notice {
+                            MessageCard(message: notice, symbol: "info.circle")
+                        }
+                        if let name = content.droppedBackup, page == .model {
                             MessageCard("Online backup turned off",
-                                        message: "\(name) was removed as a backup, because the model you chose stays on this Mac.",
+                                        message: "\(name) was removed as a backup, because "
+                                            + (content.active?.company == nil ? "the model you chose stays on this Mac."
+                                                : "you chose another model. You can add a backup again below."),
                                         symbol: "desktopcomputer")
                         }
                         switch page ?? .general {
@@ -225,8 +255,21 @@ struct SettingsScreen: View {
         .foregroundStyle(.canopyText)
         .tint(.canopyAccent)
         .frame(minWidth: Theme.Size.settings.width, minHeight: Theme.Size.settings.height)
+        .onChange(of: page) {
+            // Said once. It must not be waiting there on the next visit.
+            if content.droppedBackup != nil { content.droppedBackup = nil }
+        }
+        .sheet(item: $backupDecision) { row in
+            ModelAgreement(row: row, notice: content.creditNotices[row.id], asBackup: true) { _, _ in
+                guard content.alternatives.contains(row) else { send(.refresh); return }
+                send(.alternative(row))
+            }
+        }
+        .sheet(isPresented: Binding(get: { onlineDecision != nil }, set: { if !$0 { onlineDecision = nil } })) {
+            if let shown = onlineDecision { OnlineAgreement(companies: shown.companies ?? []) { send(.goOnline(shown)) } }
+        }
         .sheet(item: $decision) { row in
-            ModelAgreement(row: row, notice: content.creditNotices[row.id]) { text, notice in
+            ModelAgreement(row: row, notice: content.creditNotices[row.id], endsLocalOnly: content.localOnly) { text, notice in
                 guard content.canChoose(row),
                       notice == content.creditNotices[row.id] else { send(.refresh); return }
                 send(.use(row, shareText: text, creditNotice: notice))
