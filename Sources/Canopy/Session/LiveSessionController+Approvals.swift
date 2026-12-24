@@ -8,7 +8,59 @@ import Foundation
 import os
 import SwiftUI
 
+/// One approval only. Dismissal cancels the waiter before another card can reuse the panel.
+@MainActor
+final class ApprovalPointer: ApprovalWait {
+    private let detector: HumanTakeoverDetector
+    private let id: UUID
+    private let showWait: @MainActor () -> Void
+    private var waiter: Task<Void, Never>?
+    private var closed = false
+
+    init(detector: HumanTakeoverDetector, window: Int?, overlay: UInt32?,
+         showWait: @escaping @MainActor () -> Void) {
+        self.detector = detector
+        self.id = detector.openReview(window: window, overlay: overlay)
+        self.showWait = showWait
+    }
+
+    var waiting: Bool { waiter != nil }
+
+    func cancel() {
+        guard !closed else { return }
+        closed = true
+        waiter?.cancel()
+        detector.cancelReview(id)
+    }
+
+    func allow(deadline: ContinuousClock.Instant, reply: @escaping @MainActor (Bool) -> Void) {
+        guard !closed, !waiting else { return }
+        guard .now < deadline, detector.beginSettling(for: id) else {
+            cancel()
+            reply(false)
+            return
+        }
+        showWait()
+        waiter = Task { [weak self, detector, id] in
+            let ready = await detector.waitForRest(id, deadline: deadline)
+            guard let self, !self.closed, !Task.isCancelled else { return }
+            self.closed = true
+            detector.cancelReview(id)
+            reply(ready && .now < deadline)
+        }
+    }
+}
+
 extension LiveSessionController {
+    func approvalPointer(_ detector: HumanTakeoverDetector, window: Int?) -> ApprovalPointer {
+        ApprovalPointer(detector: detector, window: window, overlay: overlayController.passiveWindowID) { [weak self] in
+            let line = "Pip starts when your mouse is still. Click or press a key to stop."
+            self?.pendingApproval = line
+            self?.statusLine = line
+            self?.companion.transition(to: .confirming, text: line)
+        }
+    }
+
     func presentReview(_ review: EditReview) {
         guard let executor, let conn = connection, let gate = authority, let turn = gate.activeRevision else { return }
         let ticket = EditReviewAdmission.Ticket(reviewID: review.reviewID, taskID: review.taskID,
@@ -17,11 +69,10 @@ extension LiveSessionController {
         let conversation = currentTurn
         overlayController.clearGuidance()
         conversation?.pending(id: review.command.id, review: true)
-        let reply: @MainActor (Bool) -> Void = { [weak self, weak detector = takeoverDetector] approved in
+        let reply: @MainActor (Bool) -> Void = { [weak self] approved in
             guard let self, self.connection === conn, self.currentTurn === conversation, self.taskStarted,
                   let decision = self.editReviews.resolve(ticket, allow: approved, generation: self.generation,
                                                          revision: gate.activeRevision) else { return }
-            detector?.setReviewWindow(nil)
             self.pendingApproval = nil
             let enabled = self.preferences.effective.confirmations
             let safe = self.windowStream?.consentIsCurrent ?? true
@@ -71,7 +122,8 @@ extension LiveSessionController {
         pendingApproval = statusLine
         companion.transition(to: .confirming, text: statusLine)
         isRunning = true
-        reviewPanel.present(review, deadline: ticket.deadline, reply: reply)
-        takeoverDetector?.setReviewWindow(reviewPanel.windowNumber)
+        reviewPanel.present(review, deadline: ticket.deadline, pointer: { window in
+            self.takeoverDetector.map { self.approvalPointer($0, window: window) }
+        }, reply: reply)
     }
 }
