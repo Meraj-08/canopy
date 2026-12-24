@@ -310,6 +310,11 @@ final class SettingsHost: ObservableObject {
             notice = "A task is running, so nothing was deleted. Stop the task first."
             return
         }
+        // The store must be able to refresh its snapshot after the file is removed.
+        if category == .history && !session.conversations.canChangeSelection() {
+            notice = "Stop voice input or screen sharing before deleting history. Nothing was deleted."
+            return
+        }
         removal.requestDeletion(of: category)
         do {
             notice = try removal.confirmPendingDeletion().message

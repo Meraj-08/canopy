@@ -811,6 +811,45 @@ struct StartupTests {
 
     // MARK: Deleting
 
+    @Test func activeVoiceKeepsHistoryAndDraftUntilDeletionIsRetried() async throws {
+        try await mac { mac in
+            let run = mac.launch(), store = run.session.conversations
+            let entry = try #require(store.begin(goal: "Old", mode: "guide"))
+            store.finish(entry, status: .completed)
+            let file = mac.folder.appendingPathComponent("Conversations/history.json")
+            let saved = try Data(contentsOf: file)
+            run.session.draft.text = "Unsent"
+
+            // Stop synchronously before the shortcut can request microphone access.
+            let voice = run.session.reviewedVoice
+            _ = voice.beginShortcut(stillHeld: { false }) { _ in Issue.record("Unexpected transcript") }
+            #expect(voice.isActive)
+            run.settings.send(.clearHistory)
+            #expect(voice.isActive)
+            voice.stop()
+            #expect(run.settings.content.notice?.contains("Nothing was deleted") == true)
+            #expect(try Data(contentsOf: file) == saved)
+            #expect(run.session.draft.text == "Unsent")
+
+            run.session.micEnabled = true
+            run.settings.send(.clearHistory)
+            #expect(run.session.micEnabled)
+            run.session.micEnabled = false
+            #expect(try Data(contentsOf: file) == saved)
+            #expect(run.session.draft.text == "Unsent")
+            #expect(store.conversations.map(\.title) == ["Old"])
+
+            store.newConversation()
+            let next = try #require(store.begin(goal: "Next", mode: "guide"))
+            store.finish(next, status: .completed)
+            let reopened = mac.launch()
+            #expect(Set(reopened.session.conversations.conversations.map(\.title)) == ["Old", "Next"])
+            reopened.settings.send(.clearHistory)
+            #expect(reopened.session.conversations.conversations.isEmpty)
+            #expect(mac.launch().session.conversations.conversations.isEmpty)
+        }
+    }
+
     @Test func recoveryCleanupFailureStillClearsOpenHistory() async throws {
         try await mac { mac in
             let run = mac.launch(), store = run.session.conversations
