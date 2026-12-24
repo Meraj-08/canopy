@@ -165,6 +165,23 @@ class HostedModels(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(router.budget.reserved_usd, reservation.reserved_usd)
                 self.assertGreater(router.budget.reserved_usd, 0)
 
+    async def test_custom_price_must_be_recorded_before_dispatch(self):
+        recorded = []
+
+        async def refuse(amount):
+            recorded.append(amount)
+            raise p.BudgetExceededError("Could not record spending")
+
+        spec = p.parse_provider_spec("compatible:chat", compatible=self.server)
+        budget = p.BudgetGuard(record_spend=refuse)
+        router = p.ModelRouter([spec], budget=budget, transport=self.transport)
+        with self.assertRaises(p.BudgetExceededError):
+            await router.stream_plan(prompt="x", system="")
+        self.assertEqual(recorded, [(1 + 2 * p._MAX_OUTPUT_TOKENS) / 1e6])
+        self.assertFalse(self.calls)
+        self.assertEqual(budget.reserved_usd, 0)
+        self.assertEqual(budget.reservations[0].reason, "not_recorded")
+
     async def test_isolated_planner(self):
         spec = p.parse_provider_spec("compatible:chat", compatible=self.server)
         for selected in [spec, p.parse_provider_spec("deepseek:deepseek-flash")]:
