@@ -201,7 +201,7 @@ extension SettingsContent {
     func status(_ row: ModelRow) -> String {
         let company = row.company ?? row.name
         if toolsUnverified.contains(row.id), row.id == ModelAccountCheck.codex.rawValue {
-            return "This Codex or macOS version hasn’t passed Canopy’s safety checks."
+            return CodexDevice.unavailable
         }
         if toolsUnverified.contains(row.id) { return "Canopy can’t yet confirm that \(Self.toolName(row.name))’s own tools are off." }
         if let note = modelNotes[row.id] { return note }

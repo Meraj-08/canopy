@@ -578,7 +578,7 @@ def _build_planner_developer_instructions(system: str) -> str:
 
 
 _DISABLED_FEATURES = (
-    "apps", "plugins", "remote_plugin", "hooks", "browser_use", "browser_use_external",
+    "default_mode_request_user_input", "goals", "apps", "plugins", "remote_plugin", "hooks", "browser_use", "browser_use_external",
     "browser_use_full_cdp_access", "in_app_browser", "computer_use", "image_generation",
     "shell_tool", "shell_snapshot", "unified_exec", "view_image", "multi_agent", "memories",
     "skill_mcp_dependency_install", "skill_search", "code_mode_host", "tool_suggest",
@@ -643,6 +643,13 @@ def _sandbox_command(binary: str, private: str, *, proxy_port: int | None = None
     program = str(Path(binary).resolve())
     return ("/usr/bin/sandbox-exec", "-D", f"PROGRAM={program}", "-D",
             f"PRIVATE={Path(private).resolve()}", "-p", profile, program)
+
+
+def _verified_inventory(response: Mapping[str, Any]) -> bool:
+    # No functions are safe to permit. A missing list (including 0.164.0's
+    # thread/start result) or MCP-only status cannot attest the offered tools.
+    tools = response.get("tools")
+    return type(tools) is list and tools == []
 
 
 def _thread_config(servers: frozenset[str]) -> dict[str, Any]:
@@ -923,6 +930,12 @@ class CodexAppServerClient:
                 if isinstance(method, str) and method:
                     raw_params = frame.get("params")
                     params = raw_params if isinstance(raw_params, dict) else {}
+                    if method.startswith("thread/goal/"):
+                        self.tool_event_seen = True
+                    elif method == "rawResponseItem/completed":
+                        item = params.get("item")
+                        if not isinstance(item, dict) or item.get("type") not in {"message", "reasoning"}:
+                            self.tool_event_seen = True
                     if method in {"item/started", "item/completed"}:
                         item = params.get("item")
                         if not isinstance(item, dict) or item.get("type") not in {"userMessage", "agentMessage", "reasoning"}:
@@ -1026,8 +1039,10 @@ class CodexSubscriptionAdapter:
             raise SubscriptionError("unavailable", "Codex subscription adapter is closed.")
         if self._client is not None:
             return self._client
-        binary = str(Path(self._resolve_binary()).resolve())
         live = self._transport_factory is None
+        if live and not plan_isolation_verified(self.route_id):
+            raise tools_unverified(self.route_id)
+        binary = str(Path(self._resolve_binary()).resolve())
         if live and not checked_binary(binary):
             raise tools_unverified(self.route_id)
         workdir = Profile() if live else tempfile.TemporaryDirectory(prefix="canopy-codex-session-")
@@ -1089,6 +1104,8 @@ class CodexSubscriptionAdapter:
             "cwd": cwd, "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "on-request",
             "config": _thread_config(names),
         }, timeout_s=8)
+        if not _verified_inventory(reply):
+            raise tools_unverified(self.route_id)
         if not await self._verify_thread_settings(client, reply["thread"]["id"], cwd, names):
             raise tools_unverified(self.route_id)
 
@@ -1411,7 +1428,7 @@ class CodexSubscriptionAdapter:
         images: list[bytes],
         allow_provider_managed_billing: bool = False,
     ) -> str:
-        """Run one isolated, tool-free, ephemeral planner turn on the verified model."""
+        """Run one isolated, ephemeral planner turn on the verified model."""
         if not isinstance(model, str) or not model or model != model.strip():
             raise SubscriptionError("model_unverified", "Choose one exact Codex model identifier.")
 
@@ -1471,6 +1488,7 @@ class CodexSubscriptionAdapter:
                 "approvalPolicy": "on-request",
                 "approvalsReviewer": "user",
                 "sandbox": "read-only",
+                "experimentalRawEvents": True, "environments": [],
                 "developerInstructions": _build_planner_developer_instructions(system),
                 "config": _thread_config(servers),
             }
@@ -1502,7 +1520,9 @@ class CodexSubscriptionAdapter:
                 verified = await self._verify_thread_settings(client, thread_id, turn_dir.name, servers)
             except Exception:
                 verified = False
-            if not verified or (not client.offline_fixture and not plan_isolation_verified(self.route_id)):
+            if not verified or (not client.offline_fixture and (
+                not _verified_inventory(thread_resp) or not plan_isolation_verified(self.route_id)
+            )):
                 raise tools_unverified(self.route_id)
 
             input_items: list[dict[str, Any]] = [{"type": "text", "text": user}]

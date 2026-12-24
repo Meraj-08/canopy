@@ -2,7 +2,8 @@ import Foundation
 
 public enum CodexDevice {
     public static let page = "https://auth.openai.com/codex/device"
-    public static let disclosure = "OpenAI receives a test sentence, then your requests and any context you allow Canopy to share. OpenAI may charge extra credits. Canopy can’t count or cap those charges or check which tools OpenAI runs on its servers."
+    public static let unavailable = "Codex is unavailable. In local tests it offered no shell, file, web or MCP tools, but it could send extra requests before Canopy could stop it."
+    public static let disclosure = "Local tests showed no shell, file, web or MCP tools. Codex could still ask for input and send extra requests. OpenAI receives a test sentence, then your requests and any context you allow Canopy to share. OpenAI may charge extra credits. Canopy can’t count or cap those charges or check which tools OpenAI runs on its servers."
 
     struct Event: Decodable {
         let page, code, status, message: String?

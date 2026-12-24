@@ -185,6 +185,14 @@ final class ModelConnections: ObservableObject {
     private static func entry(_ connection: ModelConnection, _ plan: ModelAccountCheck, _ reason: String?) -> Entry {
         let name = ModelIdentity.plans[connection.id] ?? connection.name
         var entry = Entry(row: ModelRow(id: connection.id, name: name, company: plan.recipient, state: .found), kind: .plan)
+        // A stale sign-in or billing result cannot override the current catalog.
+        if plan == .codex, connection.code != .notInstalled,
+           let reason = PlannerModelCatalog.subscriptionProviders.first(where: { $0.id == connection.id })?.unavailableReason {
+            entry.toolsUnverified = true
+            entry.row.state = .blocked(.chargesUnclear(canAccept: false))
+            entry.note = reason
+            return entry
+        }
         switch connection.code {
         case .notInstalled: entry.row.state = .notInstalled
         case .consentRequired: break
@@ -196,7 +204,7 @@ final class ModelConnections: ObservableObject {
         case .toolsUnverified:
             entry.toolsUnverified = true
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
-            entry.note = "Canopy can’t yet confirm that \(SettingsContent.toolName(name))’s own tools are off."
+            entry.note = plan == .codex ? CodexDevice.unavailable : "Canopy can’t yet confirm that \(SettingsContent.toolName(name))’s own tools are off."
         case .billingUnverified, .ready:
             guard connection.needsCreditAgreement || connection.usable, let model = connection.models.first else { fallthrough }
             entry.row.state = .signedIn

@@ -56,6 +56,7 @@ public enum ModelReplyCheckError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .toolsUnverified(let plan):
+            if plan == .codex { return CodexDevice.unavailable }
             let name = switch plan {
             case .codex: "Codex"
             case .antigravity: "Gemini via Antigravity"

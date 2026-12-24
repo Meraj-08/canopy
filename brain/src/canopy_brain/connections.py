@@ -68,6 +68,8 @@ _CHECK_TIMEOUT = 45
 
 
 def _tools_unverified(row: Connection) -> Connection:
+    if row.route_id == "codex-app-server":
+        return row.status("tools_unverified", subscription.tools_unverified(row.route_id).detail)
     return row.status("tools_unverified",
                       f"Canopy can't yet confirm that {row.name}'s own tools are off")
 

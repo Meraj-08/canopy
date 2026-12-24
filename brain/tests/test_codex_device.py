@@ -16,7 +16,7 @@ class DeviceTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(profile, "root", return_value=self.base))
 
     def test_closed_routes_and_changed_binary(self):
-        for route in ("claude-code", "grok-acp", "antigravity-acp"):
+        for route in ("codex-acp", "codex-app-server", "claude-code", "grok-acp", "antigravity-acp"):
             self.assertFalse(subscription.plan_isolation_verified(route))
         self.assertFalse(profile.checked_binary("/bin/true"))
 
@@ -65,6 +65,13 @@ class DeviceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(sent, [])
                 self.assertEqual(adapter.erase_on_close, not ok)
 
+    async def test_missing_inventory_blocks_login_before_launch(self):
+        with patch.object(codex, "checked_binary", return_value=True), patch.object(codex.Profile, "__init__") as profile:
+            with self.assertRaises(subscription.SubscriptionError) as failure:
+                await device.session("login", self.fail)
+            self.assertEqual(failure.exception.code, "tools_unverified")
+            profile.assert_not_called()
+
     @unittest.skipUnless(codex.checked_binary(shutil.which("codex")), "requires the reviewed macOS and Codex")
     async def test_real_launcher_unsigned_reopens_only_private_home(self):
         async def endpoint(reader, writer):
@@ -74,7 +81,9 @@ class DeviceTests(unittest.IsolatedAsyncioTestCase):
             async def connect(host):
                 self.assertEqual(host, "chatgpt.com")
                 return await asyncio.open_connection("127.0.0.1", listener.sockets[0].getsockname()[1])
-            with patch.object(plan_proxy, "_connect", connect):
+            with patch.object(plan_proxy, "_connect", connect), \
+                    patch.object(codex, "plan_isolation_verified", return_value=True), \
+                    patch.object(codex, "_verified_inventory", return_value=True):
                 for _ in range(2):
                     async with codex.make_adapter("codex-app-server") as adapter:
                         client = await adapter._ensure_connected()

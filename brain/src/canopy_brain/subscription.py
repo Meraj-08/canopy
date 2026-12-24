@@ -31,20 +31,20 @@ class SubscriptionError(RuntimeError):
 
 
 def tools_unverified(route_id: str) -> SubscriptionError:
+    if route_id in {"codex-app-server", "codex-acp"}:
+        return SubscriptionError("tools_unverified", "Codex is unavailable because it can send extra requests before Canopy can stop it.")
     name = {"grok-acp": "Grok", "antigravity-acp": "Gemini via Antigravity"}.get(route_id, "Codex")
     return SubscriptionError("tools_unverified", f"Canopy can't yet confirm that {name}'s own tools are off")
 
 
 def plan_isolation_verified(route_id: str) -> bool:
-    if route_id not in {"codex-acp", "codex-app-server"}:
-        return False
-    from .codex_profile import checked_binary
-    from .subscription_codex import resolve_codex_binary
-    return checked_binary(resolve_codex_binary())
+    # Codex 0.164.0 exposes no complete live inventory. Even with goals
+    # disabled, it can continue a function call before the client interrupts.
+    return False
 
 
 class SubscriptionAdapter(Protocol):
-    """One provider connection with no tools, filesystem access, or desktop actions.
+    """One planner connection. Never authorize provider actions.
 
     Discovery does not send planner data or perform interactive authentication.
     Completion must verify the exact model on this connection, isolate each prompt

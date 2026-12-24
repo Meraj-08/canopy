@@ -179,7 +179,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                                                stored_keys={"openai-api": True})
                 row = rows[route]
                 self.assertEqual(row.code, "tools_unverified")
-                self.assertEqual(row.detail, f"Canopy can't yet confirm that {row.name}'s own tools are off")
+                self.assertEqual(row.detail, c.subscription.tools_unverified(route).detail)
                 self.assertIsNone(row.signed_in)
                 self.assertIsNone(report.recommended)
             launched.assert_not_called()
