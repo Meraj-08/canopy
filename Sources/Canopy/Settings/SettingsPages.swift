@@ -55,7 +55,7 @@ extension SettingsScreen {
     }
 
     @ViewBuilder var safety: some View {
-        MessageCard("Pip always asks before", message: "Sending, deleting, paying, using passwords or doing anything it’s unsure about.",
+        MessageCard("Pip always asks before", message: "Sending, deleting, paying or doing anything it’s unsure about. You type passwords yourself.",
                     symbol: "lock.shield")
         CardSection("Pointer and keyboard") {
             ToggleRow("Let Pip use my pointer and keyboard",
@@ -127,9 +127,11 @@ extension SettingsScreen {
             ToggleRow("Keep everything on this Mac", detail: "Only models on this Mac can be used.",
                       isOn: Binding(get: { content.localOnly }, set: { send(.localOnly($0)) }))
         }
-        if let company = content.active?.company, !content.localOnly {
-            OnlineSharing(company: company, text: sharing(company, \.shareText),
-                          pictures: sharing(company, \.sharePictures))
+        if !content.recipients.isEmpty {
+            ForEach(content.recipients, id: \.self) { company in
+                OnlineSharing(company: company, text: sharing(company, \.shareText),
+                              pictures: sharing(company, \.sharePictures))
+            }
         } else {
             MessageCard("On this Mac", message: "No online model is receiving your tasks.", tone: .success, symbol: "desktopcomputer")
         }
@@ -138,7 +140,7 @@ extension SettingsScreen {
                 SettingRow(name) { Button("Edit note") { send(.editNote(name)) }.accessibilityLabel("Edit note for \(name)") }
                 RowDivider()
             }
-            SettingRow("Notes are sent with tasks in that app.") { Button("Add note") { send(.addNote) } }
+            SettingRow("Notes can go with tasks in that app. You review them first.") { Button("Add note") { send(.addNote) } }
         }
         CardSection("Delete my history, notes and keys") {
             ViewThatFits(in: .horizontal) {
@@ -156,7 +158,7 @@ extension SettingsScreen {
 
     private func sharing(_ company: String, _ key: WritableKeyPath<SettingsContent, Set<String>>) -> Binding<Bool> {
         Binding(get: { content[keyPath: key].contains(company) }, set: { enabled in
-            guard !content.localOnly, content.active?.company == company else { return }
+            guard content.recipients.contains(company) else { return }
             if enabled { content[keyPath: key].insert(company) } else { content[keyPath: key].remove(company) }
         })
     }

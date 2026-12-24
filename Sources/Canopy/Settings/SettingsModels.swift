@@ -111,11 +111,11 @@ extension SettingsScreen {
                 } else {
                 switch row.state {
                 case .checking: BusyRing()
-                case .found where plan: Button("Check sign-in") { send(.check(row)) }
-                case .signedOut, .blocked(.signedOut): Button("Sign in") { send(.signIn(row)) }
-                case .notInstalled: Button("How to get it") { send(.help(row)) }
-                case .notRunning, .blocked(.localServerOff): Button("How to start it") { send(.help(row)) }
-                case .blocked(.badKey): Button("Replace key") { keyCompany = company }
+                case .found where plan: Button("Check sign-in") { send(.check(row)) }.accessibilityLabel("Check sign-in for \(row.name)")
+                case .signedOut, .blocked(.signedOut): Button("Sign in") { send(.signIn(row)) }.accessibilityLabel("Sign in to \(row.name)")
+                case .notInstalled: Button("How to get it") { send(.help(row)) }.accessibilityLabel("How to get \(row.name)")
+                case .notRunning, .blocked(.localServerOff): Button("How to start it") { send(.help(row)) }.accessibilityLabel("How to start \(row.name)")
+                case .blocked(.badKey): Button("Replace key") { keyCompany = company }.accessibilityLabel("Replace \(company) key")
                 case .blocked(.chargesUnclear(canAccept: false)), .blocked(.modelRetired), .blocked(.priceUnknown):
                     Tag("Unavailable", tone: .caution)
                 case .blocked(.chargesUnclear(canAccept: true)), .signedIn, .keySaved, .found, .working:
@@ -127,9 +127,9 @@ extension SettingsScreen {
                             else { send(.use(row, shareText: false, creditNotice: nil)) }
                         }.accessibilityLabel("Use \(row.name)")
                     } else {
-                        Button("Check again") { send(.refresh) }
+                        Button("Check again") { send(.refresh) }.accessibilityLabel("Check \(row.name) again")
                     }
-                case .blocked: Button("Try again") { send(.check(row)) }
+                case .blocked: Button("Try again") { send(.check(row)) }.accessibilityLabel("Try \(row.name) again")
                 case .unsupported: EmptyView()
                 }
                 }
@@ -179,12 +179,12 @@ extension SettingsContent {
         case .blocked(.planUsedUp(let date)):
             return "You’ve used up your \(company) plan for now." + (date.map { " Resets \($0.formatted())." } ?? "")
         case .blocked(.chargesUnclear(canAccept: false)):
-            return "Pip can’t use your Grok plan on this Mac. Grok has a custom settings file here. It may hold private keys, so Canopy doesn’t open it, and can’t confirm that only your plan would be used. Choose another model."
+            return "Canopy can’t confirm what this plan would charge. Choose another model."
         case .blocked(.chargesUnclear(canAccept: true)): return "This plan could cost extra."
-        case .blocked(.offline): return "You’re offline. \(row.name) needs the internet. Nothing was sent."
+        case .blocked(.offline): return "Couldn’t reach \(row.name). Check your internet connection, then try again."
         case .blocked(.badKey): return "\(company) didn’t accept your key. Check it, or add a new one."
-        case .blocked(.modelRetired(let name)): return "\(name) is no longer available. Nothing was sent. Choose a new model."
-        case .blocked(.priceUnknown): return "Canopy doesn’t know what \(row.name) costs. Nothing was sent. Choose another model."
+        case .blocked(.modelRetired(let name)): return "\(name) is no longer available. Choose a new model."
+        case .blocked(.priceUnknown): return "Canopy doesn’t know what \(row.name) costs. Choose another model."
         case .blocked(.spendingLimit(let amount)): return "You reached your \(amount.formatted(.currency(code: "USD"))) limit. Change the limit below."
         default: return "Couldn’t check this model. Nothing changed. Choose another model."
         }

@@ -62,6 +62,17 @@ struct SettingsContent {
         return short.flatMap { $0.isEmpty ? nil : "Version \($0)" } ?? "Version unknown"
     }
 
+    /// Companies that may receive tasks: the chosen model's and, if set, its online backup's.
+    var recipients: [String] {
+        guard !localOnly, let active, active.company != nil else { return [] }
+        let backup = alternative.flatMap { id in rows.first { $0.id == id } }
+        var companies: [String] = []
+        for company in [active.company, backup?.company] {
+            if let company, !companies.contains(company) { companies.append(company) }
+        }
+        return companies
+    }
+
     var rows: [ModelRow] {
         guard case .results(let rows) = discovery else { return [] }
         return rows.filter { $0.state != .unsupported && !(plans.contains($0.id) && $0.company == "Anthropic") }
@@ -72,7 +83,7 @@ struct SettingsContent {
         return rows.filter {
             $0.id != active.id && eligible.contains($0.id) && connected.contains($0.id)
                 && !toolsUnverified.contains($0.id)
-                && ($0.company == nil || (!localOnly && (!plans.contains(active.id) || plans.contains($0.id))))
+                && ($0.company == nil || (!localOnly && active.company != nil && (!plans.contains(active.id) || plans.contains($0.id))))
                 && ($0.state == .working || $0.state == .signedIn || $0.state == .keySaved || $0.state == .found)
         }
     }

@@ -102,9 +102,26 @@ struct SettingsViewTests {
         data.localOnly = false
         #expect(data.alternatives == [local])
         data.active = local
-        #expect(data.alternatives == [plan, key])
+        #expect(data.alternatives.isEmpty)
+        #expect(data.recipients.isEmpty)
         data.localOnly = true
         #expect(data.alternatives.isEmpty)
+    }
+
+    @Test func everyCompanyThatMayReceiveTasksIsListed() {
+        var data = settings
+        data.discovery = .results([local, plan, key])
+        data.eligible.insert(key.id)
+        data.connected = data.eligible
+        data.localOnly = false
+        data.active = plan
+        data.alternative = key.id
+        #expect(data.recipients == [plan.company, key.company].compactMap { $0 }.reduce(into: []) { if !$0.contains($1) { $0.append($1) } })
+        data.active = local
+        #expect(data.recipients.isEmpty)
+        data.localOnly = true
+        data.active = plan
+        #expect(data.recipients.isEmpty)
     }
 
     @Test func sharingIsSeparateAndOffByDefault() {
