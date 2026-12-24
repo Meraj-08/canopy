@@ -14,9 +14,9 @@ struct ModelFindings: Sendable {
 
 /// The door from the screens to the connection helper. Tests put their own here.
 protocol ModelChecking: Sendable {
-    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings
+    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?, server: CompatibleServer?) async throws -> ModelFindings
     /// Sends one fixed test sentence and returns the amount to count against the spending limit.
-    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double
+    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double, server: CompatibleServer?) async throws -> Double
     func signIn(_ plan: ModelAccountCheck) async throws
     /// Removes what Canopy keeps for a plan, never the sign-in.
     func disconnect(_ plan: ModelAccountCheck) async throws
@@ -125,9 +125,10 @@ final class ModelConnections: ObservableObject {
         let plan = id.flatMap(ModelAccountCheck.init(rawValue:))
         if let id, plan != nil { states[id] = .checking; show() } else if entries.isEmpty || search == .failed { search = .looking }
         let saved = session.preferredPlannerModel
+        let server = session.preferences.effective.compatibleServer
         let task = Task { [weak self, checks] in
             let result: Result<ModelFindings, Error>
-            do { result = .success(try await checks.look(askAbout: plan, saved: saved)) } catch { result = .failure(error) }
+            do { result = .success(try await checks.look(askAbout: plan, saved: saved, server: server)) } catch { result = .failure(error) }
             let kept = await checks.keepsSignIn(.codex)
             guard let self, self.lookup?.id == token, !Task.isCancelled else { return }
             self.lookup = nil
@@ -268,6 +269,10 @@ final class ModelConnections: ObservableObject {
     func use(_ id: String, agreed now: Bool, as purpose: Purpose = .main) -> Task<Void, Never>? {
         guard check == nil, let entry = entry(id), entry.canUse, let model = entry.selection else { return nil }
         if let plan = ModelAccountCheck(rawValue: id), endings[plan] != nil { return nil }
+        let server = model.routeID == "compatible" ? session.preferences.effective.compatibleServer : nil
+        if model.routeID == "compatible" {
+            guard let server, server.selection == model, server.recipient == entry.company, server.priceKnown else { return nil }
+        }
         if entry.company != nil {
             guard now || agreed.contains(id) else { return nil }
             agreed.insert(id)
@@ -296,7 +301,7 @@ final class ModelConnections: ObservableObject {
             do {
                 try Task.checkCancellation()
                 guard entry.kind != .key || left > 0 else { throw ModelReplyCheckError.rejected("budget_exceeded") }
-                result = .success(try await checks.reply(from: model, localOnly: localOnly, remainingUSD: entry.kind == .key ? hold : left))
+                result = .success(try await checks.reply(from: model, localOnly: localOnly, remainingUSD: entry.kind == .key ? hold : left, server: server))
             } catch { result = .failure(error) }
             session.replyReservationsUSD = max(0, session.replyReservationsUSD - hold)
             // A stopped check may still have cost something.
@@ -436,31 +441,65 @@ final class ModelConnections: ObservableObject {
 
     // MARK: Keys and plans
 
+    var server: CompatibleServer? { session.preferences.effective.compatibleServer }
+
+    private var keyAccounts: [String: String] {
+        var accounts = ModelIdentity.keyAccounts
+        if let server { accounts[server.recipient] = server.keychainAccount }
+        return accounts
+    }
+
+    /// A different address requires removing the previous key first.
+    func saveServer(_ proposed: CompatibleServer, key: String) -> Bool {
+        guard proposed.priceKnown, server == nil || server == proposed,
+              Self.validKey(key) else { return false }
+        let configuring = server == nil
+        if configuring {
+            guard session.preferences.update({ $0.compatibleServer = proposed }) else { return false }
+        }
+        guard saveKey(key, for: proposed.recipient) else {
+            if configuring { session.preferences.update { $0.compatibleServer = nil } }
+            return false
+        }
+        return true
+    }
+
+    private static func validKey(_ key: String) -> Bool {
+        !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    }
+
     private func readKeys() {
-        savedKeys = Set(ModelIdentity.keyAccounts.filter { hasKey($0.value) }.keys)
+        savedKeys = Set(keyAccounts.filter { hasKey($0.value) }.keys)
     }
 
     /// False when macOS could not save the key.
     func saveKey(_ key: String, for company: String) -> Bool {
-        guard let account = ModelIdentity.keyAccounts[company] else { return false }
+        guard let account = keyAccounts[company] else { return false }
+        guard Self.validKey(key) else { return false }
         do { try session.keychain.setSecret(key, for: account) } catch { return false }
         keysChanged([company])
         return true
     }
 
     func removeKey(for company: String) -> Bool {
-        guard let account = ModelIdentity.keyAccounts[company] else { return false }
+        guard let account = keyAccounts[company] else { return false }
         do { try session.keychain.deleteSecret(for: account) } catch { return false }
         forget(company)
         return true
     }
 
     /// After every saved key was deleted somewhere else.
-    func keysWereDeleted() { ModelIdentity.keyAccounts.keys.forEach(forget) }
+    func keysWereDeleted() { Array(keyAccounts.keys).forEach(forget) }
 
     private func forget(_ company: String) {
         // A model that needs this key can't answer any more. Say so now, not in the next task.
-        session.forgetModels { !ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
+        if company == server?.recipient {
+            session.forgetModels { $0.routeID == "compatible" }
+            session.preferences.update { $0.compatibleServer = nil }
+        } else {
+            session.forgetModels { !ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
+        }
         keysChanged([company])
     }
 
@@ -572,16 +611,16 @@ actor LiveModelChecks: ModelChecking {
         service = ModelConnectionService(repoRoot: root)
     }
 
-    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
+    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?, server: CompatibleServer?) async throws -> ModelFindings {
         let confirmed = await local.confirmed()
         try Task.checkCancellation()
         let api = saved.flatMap { ModelReplyAccount(provider: $0.routeID) == nil ? nil : $0 }
-        let report = try await service.discover(checkOnline: plan, verifiedLocal: confirmed, savedAPIModel: api, answered: proof)
+        let report = try await service.discover(checkOnline: plan, verifiedLocal: confirmed, savedAPIModel: api, answered: proof, compatible: server)
         return ModelFindings(connections: report.connections, confirmedLocal: confirmed,
                              recommended: report.recommended, reason: report.recommendationReason)
     }
 
-    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
+    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double, server: CompatibleServer?) async throws -> Double {
         let id = service.sessionID
         if ModelIdentity.isLocal(model) {
             // Look again: the server may have changed since the list was made.
@@ -589,12 +628,12 @@ actor LiveModelChecks: ModelChecking {
             proof = try await ModelReplyCheckService(repoRoot: root).check(model, sessionID: id, localOnly: localOnly, verifiedLocal: stays)
             return 0
         }
-        guard !localOnly, let company = ModelIdentity(model).company else { throw ModelReplyCheckError.rejected("unsupported") }
+        guard !localOnly, let company = server?.recipient ?? ModelIdentity(model).company else { throw ModelReplyCheckError.rejected("unsupported") }
         let account = ModelReplyAccount(provider: model.routeID)
         guard account == nil || remainingUSD > 0 else { throw ModelReplyCheckError.rejected("budget_exceeded") }
         // The user pressed Use on the sheet for this exact model. This covers one fixed test sentence.
         let consent = ModelReplyConsent(model: model, recipient: company, useApproved: true, sharingApproved: true,
-                                        billingApproved: true, maxSpendUSD: remainingUSD)
+                                        billingApproved: true, maxSpendUSD: remainingUSD, compatible: server)
         let answer: ModelReplyProof
         if account != nil {
             guard let key = SelectedReplyKey(repoRoot: root, model: model, sessionID: id, localOnly: false, consent: consent,
@@ -650,10 +689,10 @@ actor LiveModelChecks: ModelChecking {
 
 /// Used when the helper files are missing from the app.
 struct MissingModelChecks: ModelChecking {
-    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
+    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?, server: CompatibleServer?) async throws -> ModelFindings {
         throw ModelConnectionError.helperUnavailable
     }
-    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
+    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double, server: CompatibleServer?) async throws -> Double {
         throw ModelConnectionError.helperUnavailable
     }
     func signIn(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }

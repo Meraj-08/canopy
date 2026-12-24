@@ -54,6 +54,7 @@ public final class Preferences: ObservableObject {
         public var maxSpendUSD = 2.0
         public var providerChain = ""
         public var preferredPlannerModel: String?
+        public var compatibleServer: CompatibleServer?
         public var retiredModel: String?
         public var needsRouteSelection: Bool?
         fileprivate var confirmedCompanies: [String]?
@@ -120,7 +121,8 @@ public final class Preferences: ObservableObject {
                          "gemini": "Google", "antigravity-acp": "Google", "grok-acp": "xAI"]
             var found: [String] = []
             for spec in providers where !Self.local(spec) {
-                guard let model = PlannerModelSelection(providerSpec: spec), let name = names[ModelAccountCheck.canonicalRoute(model.routeID)] else {
+                guard let model = PlannerModelSelection(providerSpec: spec),
+                      let name = names[ModelAccountCheck.canonicalRoute(model.routeID)] ?? HostedModel(selection: model, server: record.compatibleServer)?.recipient else {
                     companies = nil
                     confirmed = false
                     return
@@ -390,7 +392,7 @@ public final class Preferences: ObservableObject {
         }
         if !next.providerChain.isEmpty || next.preferredPlannerModel != nil { next.needsRouteSelection = nil }
         if next.providerChain != value.providerChain || next.preferredPlannerModel != value.preferredPlannerModel ||
-            next.plannerFallback != value.plannerFallback ||
+            next.plannerFallback != value.plannerFallback || next.compatibleServer != value.compatibleServer ||
             next.localOnly != value.localOnly || next.maxSpendUSD != value.maxSpendUSD ||
             next.integration != value.integration || next.subscriptionAllowCloud != value.subscriptionAllowCloud {
             next.savedRouteDigest = nil; next.pairedRouteDigest = nil

@@ -53,6 +53,7 @@ final class SettingsHost: ObservableObject {
         self.login = login
         self.updates = updates
         self.removal = removal
+        removal.compatibleServer = { [weak connections] in connections?.server }
         self.hasActivity = hasActivity
         defaults = session.defaults
         content = SettingsContent(version: SettingsContent.bundleVersion(), shortcuts: [], shortcut: nil,
