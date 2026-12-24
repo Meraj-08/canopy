@@ -42,8 +42,7 @@ public struct HumanTakeoverConfig: Sendable, Equatable {
     /// intentional human mouse takeover during an active Drive step.
     public var mouseDisplacementThresholdPx: Double
 
-    /// Time window (ms) after a Canopy-injected CGEvent during which matching
-    /// cursor deltas are treated as synthetic rather than human.
+    /// Retained for source compatibility. Tagged events never mask subsequent input.
     public var injectionGraceWindowMs: UInt64
 
     /// Maximum interval (ms) between two Escape key presses to trigger a hard
@@ -83,9 +82,26 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         var lessonWaiting = false
         var armed: Bool = false
         var lastCursorPoint: CGPoint?
-        var pointerAnchor: CGPoint?
+        // Net displacement since rest, excluding tagged cursor repositioning.
+        var movement = CGVector.zero
+        var lastMovementMs: UInt64?
+
+        mutating func resetMotion() {
+            movement = .zero
+            lastMovementMs = nil
+        }
+
+        mutating func displacement(dx: Double, dy: Double, nowMs: UInt64) -> Double {
+            if let lastMovementMs, nowMs < lastMovementMs || nowMs - lastMovementMs >= 750 {
+                resetMotion()
+            }
+            if dx != 0 || dy != 0 { lastMovementMs = nowMs }
+            movement.dx += dx
+            movement.dy += dy
+            return hypot(movement.dx, movement.dy)
+        }
+
         var reviewWindow: Int64?
-        var lastSyntheticAtMs: UInt64 = 0
         var lastEscapeAtMs: UInt64 = 0
         var totalTakeovers: Int = 0
         var recentEvents: [TakeoverEvent] = []
@@ -97,17 +113,17 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     private let monitor = OSAllocatedUnfairLock<Monitor?>(initialState: nil)
     public func setReviewWindow(_ number: Int?) {
         lock.withLock { state in
-            if state.reviewWindow != nil, number == nil {
-                state.pointerAnchor = state.lastCursorPoint
-            }
-            state.reviewWindow = number.map(Int64.init)
+            let window = number.flatMap { $0 > 0 ? Int64($0) : nil }
+            guard state.reviewWindow != window else { return }
+            state.reviewWindow = window
+            state.resetMotion()
         }
     }
 
     func setLessonWaiting(_ waiting: Bool) {
         lock.withLock {
             $0.lessonWaiting = waiting
-            $0.pointerAnchor = $0.lastCursorPoint
+            $0.resetMotion()
         }
     }
 
@@ -142,7 +158,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         lock.withLock { state in
             state.armed = true
             state.lastCursorPoint = initialCursor
-            state.pointerAnchor = initialCursor
+            state.resetMotion()
             state.lastEscapeAtMs = 0
         }
     }
@@ -152,7 +168,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         lock.withLock { state in
             state.armed = false
             state.lastCursorPoint = nil
-            state.pointerAnchor = nil
+            state.resetMotion()
+            state.reviewWindow = nil
         }
     }
 
@@ -168,16 +185,9 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         lock.withLock { $0.recentEvents }
     }
 
-    /// Records that Canopy itself is about to inject a synthetic mouse/keyboard
-    /// event so the detector ignores the expected cursor move within the grace window.
-    public func recordSyntheticInjection(targetPoint: CGPoint? = nil, nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()) {
-        lock.withLock { state in
-            state.lastSyntheticAtMs = nowMs
-            if state.config.pointerTolerance == .standard, let pt = targetPoint {
-                state.lastCursorPoint = pt
-            }
-        }
-    }
+    /// An intended injection may never be posted. Only observed tags count.
+    @available(*, deprecated, message: "Tag injected events instead")
+    public func recordSyntheticInjection(targetPoint: CGPoint? = nil, nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()) {}
 
     /// Evaluates a mouse movement sample. Returns a `TakeoverEvent` if the move
     /// indicates physical human takeover while armed.
@@ -188,41 +198,18 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()
     ) -> TakeoverEvent? {
         let triggered: TakeoverEvent? = lock.withLock { state in
-            if userDataTag == state.config.injectedEventMagicTag {
-                state.lastCursorPoint = point
-                state.pointerAnchor = point
-                state.lastSyntheticAtMs = nowMs
-                return nil
-            }
-            guard state.armed, !state.lessonWaiting else {
-                state.lastCursorPoint = point
-                return nil
-            }
-            let assistive = state.config.pointerTolerance == .assistive
-            // Assistive rebases only on observed tagged input, so an untagged
-            // physical sample still counts immediately after a synthetic move.
-            if !assistive, nowMs >= state.lastSyntheticAtMs &&
-                (nowMs - state.lastSyntheticAtMs) <= state.config.injectionGraceWindowMs {
-                state.lastCursorPoint = point
-                return nil
-            }
             defer { state.lastCursorPoint = point }
-            guard let prev = state.lastCursorPoint else {
-                state.pointerAnchor = point
-                return nil
-            }
-            let dx = Double(point.x - prev.x)
-            let dy = Double(point.y - prev.y)
-            var dist = hypot(dx, dy)
-            if assistive, state.reviewWindow == nil {
-                // Small samples never advance the anchor. A series of them can
-                // cross the bound, while a sudden move still uses the usual cutoff.
-                let anchor = state.pointerAnchor ?? prev
-                dist = max(dist, hypot(Double(point.x - anchor.x), Double(point.y - anchor.y)))
-            }
-            guard dist >= state.config.mouseDisplacementThresholdPx else {
-                return nil
-            }
+            guard state.armed, !state.lessonWaiting, state.reviewWindow == nil,
+                  userDataTag != state.config.injectedEventMagicTag,
+                  let previous = state.lastCursorPoint else { return nil }
+            let dx = Double(point.x - previous.x)
+            let dy = Double(point.y - previous.y)
+            let step = hypot(dx, dy)
+            let travel = state.displacement(dx: dx, dy: dy, nowMs: nowMs)
+            let cutoff = state.config.mouseDisplacementThresholdPx
+            let drift = state.config.pointerTolerance == .assistive ? cutoff : cutoff / 2
+            guard step >= cutoff || travel >= drift else { return nil }
+            let dist = max(step, travel)
             let event = TakeoverEvent(
                 kind: .mouseDisplacement,
                 timestampMs: nowMs,
@@ -252,14 +239,21 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         userDataTag: Int64 = 0,
         nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()
     ) -> TakeoverEvent? {
+        observePointerAction(at: point, reviewTarget: nil, userDataTag: userDataTag, nowMs: nowMs)
+    }
+
+    private func observePointerAction(at point: CGPoint, reviewTarget: Int64?,
+                                      userDataTag: Int64, nowMs: UInt64) -> TakeoverEvent? {
         let triggered: TakeoverEvent? = lock.withLock { state in
             if userDataTag == state.config.injectedEventMagicTag {
-                state.lastSyntheticAtMs = nowMs
                 state.lastCursorPoint = point
-                state.pointerAnchor = point
                 return nil
             }
             guard state.armed, !state.lessonWaiting else { return nil }
+            if let reviewTarget, state.reviewWindow == reviewTarget {
+                state.lastCursorPoint = point
+                return nil
+            }
             let event = TakeoverEvent(
                 kind: .mouseClick,
                 timestampMs: nowMs,
@@ -290,7 +284,6 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     ) -> TakeoverEvent? {
         let triggered: TakeoverEvent? = lock.withLock { state in
             if userDataTag == state.config.injectedEventMagicTag {
-                state.lastSyntheticAtMs = nowMs
                 return nil
             }
             // Virtual keyCode 53 = Escape on macOS
@@ -363,19 +356,40 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         onTakeover(.init(kind: .monitorUnavailable, timestampMs: Self.monotonicMs()))
     }
 
-    private func receive(_ type: CGEventType, _ event: CGEvent) {
+    // Scroll events may lack the mouse window field. Use Quartz coordinates
+    // throughout, including on displays above or to the left of the main one.
+    static func frontWindow(at point: CGPoint, rows: [[String: Any]]) -> Int64? {
+        for row in rows {
+            guard let bounds = row[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
+            guard rect.contains(point) else { continue }
+            return (row[kCGWindowNumber as String] as? NSNumber)?.int64Value
+        }
+        return nil
+    }
+
+    private static func windowAt(_ point: CGPoint) -> Int64? {
+        guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                     kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return frontWindow(at: point, rows: rows)
+    }
+
+    func receive(_ type: CGEventType, _ event: CGEvent, hitTest: (CGPoint) -> Int64? = windowAt) {
         let tag = event.getIntegerValueField(.eventSourceUserData)
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             monitorFailed()
-        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+        case .mouseMoved:
             observeMouseMove(to: event.location, userDataTag: tag)
-        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
-            // A click in our nonactivating review panel is an approval UI
-            // interaction. Do not disarm the tap while review is pending.
-            let window = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
-            if type == .leftMouseDown, window > 0, lock.withLock({ $0.reviewWindow == window }) { return }
-            observeMouseClick(at: event.location, userDataTag: tag)
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
+             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let panelInteraction = type == .leftMouseDown || type == .scrollWheel || type == .leftMouseDragged
+            var target: Int64?
+            if panelInteraction, lock.withLock({ $0.reviewWindow != nil && tag != $0.config.injectedEventMagicTag }) {
+                let window = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
+                target = window > 0 ? window : hitTest(event.location)
+            }
+            _ = observePointerAction(at: event.location, reviewTarget: target, userDataTag: tag, nowMs: Self.monotonicMs())
         case .keyDown:
             observeKeyDown(keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
                            userDataTag: tag)
