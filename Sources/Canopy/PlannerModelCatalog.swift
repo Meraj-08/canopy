@@ -22,9 +22,9 @@ struct PlannerCatalogProvider: Identifiable {
 @MainActor
 final class PlannerModelCatalog: ObservableObject {
     static let subscriptionProviders: [PlannerCatalogProvider] = [
-        .init(id: "codex-acp", title: "Codex", isLocal: false, canSignIn: true),
-        .init(id: "antigravity-acp", title: "Antigravity", isLocal: false, canSignIn: true),
-        .init(id: "grok-acp", title: "Grok", isLocal: false, canSignIn: true),
+        .init(id: "codex-app-server", title: "Codex", isLocal: false, canSignIn: true),
+        .init(id: "antigravity-acp", title: "Antigravity", isLocal: false, canSignIn: false, unavailableReason: "Canopy can’t confirm that Antigravity’s tools are off."),
+        .init(id: "grok-acp", title: "Grok", isLocal: false, canSignIn: false, unavailableReason: "Canopy can’t confirm that Grok’s tools are off."),
         .init(
             id: "claude-code", title: "Claude Code", isLocal: false, canSignIn: false,
             unavailableReason: "Subscription unavailable under Anthropic’s policy. Use a Claude Console API key in Settings, or connect Claude Code as an external agent over MCP."
@@ -71,7 +71,7 @@ final class PlannerModelCatalog: ObservableObject {
         case "signed_in": "Signed in. Refresh to check included usage."
         case "quota_exhausted": "Included usage is exhausted."
         case "quota_unknown", "billing_unverified": "Included usage or paid overages could not be verified."
-        case "tools_unverified": "Antigravity cannot verify that tools are disabled."
+        case "tools_unverified": "This Codex or macOS version hasn’t passed Canopy’s safety checks."
         case "timeout": "Provider check timed out. Try again."
         case "unsupported": "This provider does not support this operation."
         default: "Provider status unavailable."
@@ -95,13 +95,10 @@ final class PlannerModelCatalog: ObservableObject {
         defer { loggingIn.remove(id) }
         errors[id] = nil
         do {
-            let report = try await PlannerProviderUtility.run(.login, routeID: id, repoRoot: repoRoot)
-            reports[id] = report
-            if report.code == "signed_in" {
-                await check(id, repoRoot: repoRoot)
-            } else {
-                errors[id] = "Provider sign-in did not complete. Try again."
-            }
+            try await CodexSignIn().run(root: repoRoot)
+            await check(id, repoRoot: repoRoot)
+        } catch let error as CodexDevice.Failure {
+            errors[id] = error.message
         } catch {
             errors[id] = "Could not start provider sign-in. Check that Canopy Brain and the provider are installed."
         }

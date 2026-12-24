@@ -3,7 +3,7 @@ import Testing
 
 @MainActor
 struct PlannerModelCatalogTests {
-    @Test func catalogShowsClaudePolicyAndOffersOfficialGrokSignIn() throws {
+    @Test func catalogShowsClaudePolicyAndOffersOnlyCodexSignIn() throws {
         let catalog = PlannerModelCatalog()
         let claude = try #require(catalog.providers.first { $0.id == "claude-code" })
         #expect(!claude.canSignIn)
@@ -14,8 +14,9 @@ struct PlannerModelCatalogTests {
         #expect(policy.contains("MCP"))
 
         let grok = try #require(catalog.providers.first { $0.id == "grok-acp" })
-        #expect(grok.canSignIn)
+        #expect(!grok.canSignIn)
         #expect(grok.models.isEmpty)
-        #expect(grok.unavailableReason == nil)
+        #expect(grok.unavailableReason != nil)
+        #expect(catalog.providers.filter(\.canSignIn).map(\.id) == ["codex-app-server"])
     }
 }

@@ -92,7 +92,7 @@ enum PanelSessionFacts {
             return .onThisMac
         }
         switch selection.routeID {
-        case "openai", "codex-acp":
+        case "openai", "codex-acp", "codex-app-server":
             return .company("OpenAI")
         case "anthropic":
             return .company("Anthropic")

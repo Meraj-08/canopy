@@ -462,7 +462,7 @@ enum CanopyDiagnosticsModel {
         case "gemini": .googleGemini
         case "anthropic": .anthropic
         case "openrouter": .openRouter
-        case "codex-acp": .codex
+        case "codex-acp", "codex-app-server": .codex
         case "antigravity-acp": .antigravity
         case "grok-acp": .grok
         default: .unknown

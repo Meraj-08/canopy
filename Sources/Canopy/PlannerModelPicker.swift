@@ -118,7 +118,7 @@ struct PlannerModelPicker: View {
                                     Text(status).font(.caption).accessibilityAddTraits(.updatesFrequently)
                                 }
                                 if provider.canSignIn && !localOnly {
-                                    Button("Sign in to \(provider.title) in browser") {
+                                    Button("Sign in to \(provider.title)") {
                                         Task { await session.signInToPlannerProvider(provider) }
                                     }
                                     .disabled(modelCatalog.isRefreshing || modelCatalog.loggingIn.contains(provider.id))
@@ -196,7 +196,7 @@ struct PlannerModelPicker: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("Credits or automatic reload may cost money beyond Canopy’s spend cap. This choice applies only when you select this model as the primary.")
+            Text(CodexDevice.disclosure)
         }
         .task {
             if subscriptionCloud && modelCatalog.reports.isEmpty { await session.refreshPlannerModels() }

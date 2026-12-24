@@ -18,6 +18,11 @@ protocol ModelChecking: Sendable {
     /// Sends one fixed test sentence and returns the amount to count against the spending limit.
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double
     func signIn(_ plan: ModelAccountCheck) async throws
+    func signOutCodex() async throws
+}
+
+extension ModelChecking {
+    func signOutCodex() async throws { throw ModelConnectionError.helperUnavailable }
 }
 
 /// Finds and checks models for both the introduction and Settings. A model is saved
@@ -55,6 +60,7 @@ final class ModelConnections: ObservableObject {
     @Published private(set) var search = Search.looking
     @Published private(set) var entries: [Entry] = []
     @Published private(set) var savedKeys: Set<String> = []
+    @Published var codexMessage: String?
     /// The row whose check just failed.
     @Published var failed: String?
     /// An online backup that stopped being one because the new model stays on this Mac.
@@ -197,7 +203,7 @@ final class ModelConnections: ObservableObject {
             entry.row.recommended = reason
             entry.model = RunReceipt.friendlyModelName(model)
             entry.selection = PlannerModelSelection(routeID: connection.id, modelID: model)
-            entry.charge = connection.detail
+            entry.charge = plan == .codex ? "Model " + model + ". " + CodexDevice.disclosure : connection.detail
         default:
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
             entry.note = connection.detail
@@ -264,6 +270,7 @@ final class ModelConnections: ObservableObject {
                 }
                 self.session.applyModelChangeWhenIdle()
             case .failure(let error):
+                if let problem = error as? CodexDevice.Failure { self.codexMessage = problem.message }
                 self.states[id] = error is CancellationError ? before : .blocked(Self.blocker(for: error, entry, limit: self.session.preferences.value.maxSpendUSD))
                 self.failed = error is CancellationError ? nil : id
             }
@@ -324,6 +331,8 @@ final class ModelConnections: ObservableObject {
     @discardableResult
     func signIn(_ id: String) -> Task<Void, Never>? {
         guard let plan = ModelAccountCheck(rawValue: id), entry(id)?.toolsUnverified == false else { return nil }
+        guard plan == .codex, !session.isRunning, !session.liveEnabled, states[id] != .checking else { return nil }
+        codexMessage = nil
         states[id] = .checking
         show()
         return Task { [weak self, checks] in
@@ -331,9 +340,32 @@ final class ModelConnections: ObservableObject {
                 try await checks.signIn(plan)
                 await self?.look(askAbout: id).value
             } catch {
+                self?.codexMessage = (error as? CodexDevice.Failure)?.message ?? "Sign-in stopped. Check device code login in ChatGPT security settings and try again."
                 self?.states[id] = .signedOut
                 self?.show()
             }
+        }
+    }
+
+    func signOutCodex() {
+        let id = ModelAccountCheck.codex.rawValue
+        if check?.row == id { stopCheck() }
+        agreed.remove(id)
+        removePlan("OpenAI")
+        lookup?.task.cancel()
+        lookup = nil
+        codexMessage = "Signing out…"
+        states[id] = .checking
+        show()
+        Task { [weak self, checks] in
+            do {
+                try await checks.signOutCodex()
+                self?.codexMessage = "Signed out on this Mac. To end any remote session, check ChatGPT settings."
+            } catch {
+                self?.codexMessage = (error as? CodexDevice.Failure)?.message ?? "Couldn’t confirm removal. Try Sign out again and check ChatGPT settings."
+            }
+            self?.states[id] = nil
+            self?.look()
         }
     }
 
@@ -385,6 +417,8 @@ final class ModelConnections: ObservableObject {
     func removePlan(_ company: String) {
         let used = [session.preferredPlannerModel, session.plannerFallback].compactMap { $0 }
             .contains { ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
+        if let id = check?.row, entry(id)?.kind == .plan, entry(id)?.company == company { stopCheck() }
+        for entry in entries where entry.kind == .plan && entry.company == company { agreed.remove(entry.id) }
         guard used else { return }
         if session.isRunning { session.emergencyStop(reason: "Plan removed in Settings") }
         session.forgetModels { ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
@@ -446,8 +480,13 @@ actor LiveModelChecks: ModelChecking {
     }
 
     func signIn(_ plan: ModelAccountCheck) async throws {
-        let report = try await PlannerProviderUtility.run(.login, routeID: plan.rawValue, repoRoot: root)
-        guard report.code == "signed_in" else { throw ModelConnectionError.helperUnavailable }
+        guard plan == .codex else { throw ModelConnectionError.helperUnavailable }
+        try await CodexSignIn().run(root: root)
+    }
+
+    func signOutCodex() async throws {
+        proof = nil
+        try await CodexDevice.run(root: root, logout: true) { _ in }
     }
 }
 

@@ -1,14 +1,12 @@
 """OpenAI Codex subscription adapter over the official ``codex app-server`` protocol.
 
-Live launches are blocked pending complete tool readback. Offline fixtures cover
-the Codex CLI ``app-server`` JSON-RPC stdio interface:
-- Fast browser sign-in via ``account/login/start`` (``type="chatgpt"``) and
-  ``account/login/completed`` notifications (plus optional device-code mode).
+Live launches require the tested binary, OS, sandbox and verified local settings.
+OpenAI-side tools cannot be inspected. Account setup uses device codes only.
 - Subscription identity verification via ``account/read`` (requires
   ``account.type == "chatgpt"``; rejects ``apiKey`` and strips ambient API-key
   environment variables so metered API fallback cannot occur silently).
 - Live quota and overage-safety verification via ``account/rateLimits/read``
-  (requires included quota remaining and explicit absence of extra paid credits).
+  (requires available quota and explicit provider billing consent when costs are unknown).
 - Dynamic model discovery via paginated ``model/list`` with ``inputModalities``.
 - Isolated, planner-only inference via ephemeral ``thread/start`` + ``turn/start``
   in a fresh ``0o700`` temporary directory with ``sandbox="read-only"``,
@@ -48,6 +46,7 @@ from urllib.parse import urlparse
 from .plan_proxy import PlanProxy
 from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvidence
 
+from .codex_profile import Profile, checked_binary
 from .subscription import SubscriptionError, image_mime_type, plan_isolation_verified, tools_unverified
 
 
@@ -608,7 +607,7 @@ _EXPECTED_SETTINGS = {
     "include_apps_instructions": False, "skills": None, "allow_login_shell": False,
 }
 
-# Offline and local fixture verification only. Repeat the combined check before changing either pin.
+# Repeat the sandbox and local endpoint checks before changing either pin.
 _SANDBOX_MACOS = "27.3"
 _CODEX_VERSION = "0.164.0"
 _SANDBOX = """
@@ -747,6 +746,8 @@ class SubprocessCodexTransport:
                 "Codex app-server emitted an oversized protocol frame.",
             ) from exc
         if not raw:
+            if self._proxy and self._proxy.refused:
+                raise SubscriptionError("host_refused", f"Canopy stopped Codex at {sorted(self._proxy.refused)[0]}.")
             return None
         return raw.decode("utf-8", errors="replace").rstrip("\r\n")
 
@@ -992,7 +993,9 @@ class CodexSubscriptionAdapter:
         self._turn_timeout_s = turn_timeout_s
 
         self._client: CodexAppServerClient | None = None
-        self._workdir: tempfile.TemporaryDirectory[str] | None = None
+        self._workdir: tempfile.TemporaryDirectory[str] | Profile | None = None
+        self._proxy: PlanProxy | None = None
+        self.erase_on_close = False
         self._last_evidence: RouteEvidence | None = None
         self._last_quota: CodexQuotaAssessment | None = None
         self._closed = False
@@ -1021,23 +1024,28 @@ class CodexSubscriptionAdapter:
     async def _ensure_connected(self) -> CodexAppServerClient:
         if self._closed:
             raise SubscriptionError("unavailable", "Codex subscription adapter is closed.")
-        # The sandbox has only been checked offline.
-        # Never launch a live provider for login, discovery or inference.
-        if self._transport_factory is None:
-            raise tools_unverified(self.route_id)
         if self._client is not None:
             return self._client
-        binary = self._resolve_binary()
-        workdir = tempfile.TemporaryDirectory(prefix="canopy-codex-session-")
-        os.chmod(workdir.name, 0o700)
-        home = Path(workdir.name) / "home"
-        profile = home / ".codex"
-        home.mkdir(mode=0o700)
-        profile.mkdir(mode=0o700)
-        env = {"HOME": str(home), "CODEX_HOME": str(profile), "PATH": "/usr/bin:/bin", "TMPDIR": workdir.name}
+        binary = str(Path(self._resolve_binary()).resolve())
+        live = self._transport_factory is None
+        if live and not checked_binary(binary):
+            raise tools_unverified(self.route_id)
+        workdir = Profile() if live else tempfile.TemporaryDirectory(prefix="canopy-codex-session-")
         try:
-            transport = await self._transport_factory(binary, env, workdir.name)
-        except Exception:
+            home = Path(workdir.name) / "home"
+            profile = home / ".codex"
+            env = {"HOME": str(home), "CODEX_HOME": str(profile), "PATH": "/usr/bin:/bin", "TMPDIR": workdir.name}
+            if live:
+                workdir.prepare()
+                self._proxy = await PlanProxy().__aenter__()
+                transport = await SubprocessCodexTransport.spawn(binary, env, workdir.name, proxy=self._proxy)
+            else:
+                home.mkdir(mode=0o700)
+                profile.mkdir(mode=0o700)
+                transport = await self._transport_factory(binary, env, workdir.name)
+        except BaseException:
+            if self._proxy:
+                await self._proxy.aclose()
             workdir.cleanup()
             raise
 
@@ -1058,6 +1066,8 @@ class CodexSubscriptionAdapter:
                     or not init["userAgent"].startswith(f"canopy/{_CODEX_VERSION} ")):
                 raise tools_unverified(self.route_id)
             await client.notify("initialized", None)
+            if live:
+                await self._preflight(client, workdir.name)
         except CodexRpcError as exc:
             await client.aclose()
             workdir.cleanup()
@@ -1070,6 +1080,17 @@ class CodexSubscriptionAdapter:
         self._workdir = workdir
         self._client = client
         return client
+
+    async def _preflight(self, client, cwd):
+        names = await self._server_names(client, cwd)
+        if names:
+            raise tools_unverified(self.route_id)
+        reply = await client.request("thread/start", {
+            "cwd": cwd, "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "on-request",
+            "config": _thread_config(names),
+        }, timeout_s=8)
+        if not await self._verify_thread_settings(client, reply["thread"]["id"], cwd, names):
+            raise tools_unverified(self.route_id)
 
     async def _server_names(self, client: CodexAppServerClient, cwd: str) -> frozenset[str]:
         try:
@@ -1269,6 +1290,8 @@ class CodexSubscriptionAdapter:
         on_device_code: DeviceCodeCallback | None = None,
     ) -> CodexLoginResult:
         """Initiate documented ChatGPT browser (or device-code) sign-in via ``codex app-server``."""
+        if self._transport_factory is None and (mode != "chatgptDeviceCode" or on_device_code is None):
+            raise SubscriptionError("unsupported", "Sign in from Canopy Settings > Models.")
         if mode not in {"chatgpt", "chatgptDeviceCode"}:
             raise SubscriptionError(
                 "unsupported",
@@ -1358,6 +1381,8 @@ class CodexSubscriptionAdapter:
                     pass
             raise
 
+        if self._transport_factory is None:
+            await self._preflight(client, self._workdir.name)
         # Confirm the resulting active identity is ChatGPT subscription, never API key.
         account_resp = await self._read_account(client)
         account = account_resp.get("account")
@@ -1688,12 +1713,19 @@ class CodexSubscriptionAdapter:
         self._closed = True
         client = self._client
         self._client = None
-        if client is not None:
-            await client.aclose()
         workdir = self._workdir
         self._workdir = None
-        if workdir is not None:
-            workdir.cleanup()
+        try:
+            if client is not None:
+                await client.aclose()
+            if self.erase_on_close and isinstance(workdir, Profile):
+                workdir.erase()
+        finally:
+            if workdir is not None:
+                workdir.cleanup()
+        if self._proxy and self._proxy.refused:
+            host = sorted(self._proxy.refused)[0]
+            raise SubscriptionError("host_refused", f"Canopy stopped Codex at {host}.")
 
 
 def make_adapter(

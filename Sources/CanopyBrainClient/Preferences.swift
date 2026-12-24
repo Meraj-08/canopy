@@ -88,7 +88,7 @@ public final class Preferences: ObservableObject {
             let own = preferred == nil ? paired : [preferred?.providerSpec, fallback?.providerSpec].compactMap { $0 }
             personal = own
             providers = own + paired.filter { !own.contains($0) }
-            let names = ["openai": "OpenAI", "codex-acp": "OpenAI", "anthropic": "Anthropic",
+            let names = ["openai": "OpenAI", "codex-app-server": "OpenAI", "codex-acp": "OpenAI", "anthropic": "Anthropic",
                          "gemini": "Google", "antigravity-acp": "Google", "grok-acp": "xAI"]
             var found: [String] = []
             for spec in providers where !Self.local(spec) {

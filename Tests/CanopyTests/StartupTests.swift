@@ -498,7 +498,29 @@ struct StartupTests {
         #expect(LiveSessionController.canBackUp(key, with: model("gemini:d")))
     }
 
-    @Test func plansStayPausedAndClaudePlanIsNotListed() async {
+    @Test func codexRequiresAgreementAndWithdrawalClearsIt() async throws {
+        try await mac { mac in
+            let id = "codex-app-server"
+            let plan = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"signed_in":true,"usable":false,"code":"billing_unverified","detail":"Plan","models":["fixture"]}"#)
+            mac.checks.findings = ModelFindings(connections: [plan])
+            let run = mac.launch()
+            await run.connections.look(askAbout: id).value
+            let row = try #require(run.connections.entry(id))
+            #expect(row.charge?.contains("extra credits") == true)
+            #expect(row.charge?.contains("tools") == true)
+            #expect(run.connections.use(id, agreed: false) == nil)
+            #expect(run.session.preferences.value.providerManagedPlannerModel == nil)
+            await run.connections.use(id, agreed: true)?.value
+            #expect(run.session.preferredPlannerModel?.providerSpec == "codex-app-server:fixture")
+            #expect(run.session.preferences.value.providerManagedPlannerModel == "codex-app-server:fixture")
+            run.connections.removePlan("OpenAI")
+            #expect(run.session.preferredPlannerModel == nil)
+            #expect(run.session.preferences.value.providerManagedPlannerModel == nil)
+            #expect(run.connections.use(id, agreed: false) == nil)
+        }
+    }
+
+    @Test func unverifiedPlansStayPausedAndClaudePlanIsNotListed() async {
         await mac { mac in
             let run = mac.launch()
             await run.connections.look().value

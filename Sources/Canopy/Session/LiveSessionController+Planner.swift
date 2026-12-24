@@ -196,7 +196,7 @@ extension LiveSessionController {
     }
 
     func isSubscriptionModel(_ model: PlannerModelSelection) -> Bool {
-        PlannerModelCatalog.subscriptionProviders.contains { $0.id == model.routeID }
+        ModelIdentity.isPlan(model)
     }
 
     func isSupportedSubscriptionModel(_ model: PlannerModelSelection) -> Bool {

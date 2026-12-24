@@ -55,6 +55,14 @@ extension SettingsScreen {
                 }
             }
         }
+        if let message = content.codexMessage {
+            MessageCard("ChatGPT plan", message: message)
+        }
+        if content.rows.contains(where: { $0.id == ModelAccountCheck.codex.rawValue && $0.state != .checking && $0.state != .signedOut }) {
+            SettingRow("ChatGPT sign-in", detail: "Remove Canopy’s private Codex sign-in from this Mac.") {
+                Button("Sign out") { send(.signOutCodex) }
+            }.canopyCard()
+        }
         if !content.agreements.isEmpty {
             CardSection("Plans you allowed", footer: "Removing a plan stops it immediately.") {
                 ForEach(content.agreements, id: \.self) { company in
@@ -192,6 +200,9 @@ extension SettingsContent {
 
     func status(_ row: ModelRow) -> String {
         let company = row.company ?? row.name
+        if toolsUnverified.contains(row.id), row.id == ModelAccountCheck.codex.rawValue {
+            return "This Codex or macOS version hasn’t passed Canopy’s safety checks."
+        }
         if toolsUnverified.contains(row.id) { return "Canopy can’t yet confirm that \(Self.toolName(row.name))’s own tools are off." }
         if let note = modelNotes[row.id] { return note }
         switch row.state {

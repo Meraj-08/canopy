@@ -287,6 +287,8 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             adapter = agy.make_adapter(binary=binary, env=env, command_runner=observed)
             return await _plan(row, adapter, managed, snapshot.group_availability)
     except subscription.SubscriptionError as error:
+        if error.code == "host_refused":
+            return row.status("model_unverified", error.detail)
         if error.code == "tools_unverified":
             return _tools_unverified(row)
         if error.code in {"timeout", "auth_timeout"}:

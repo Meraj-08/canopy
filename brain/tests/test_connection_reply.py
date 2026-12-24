@@ -77,6 +77,7 @@ class Reply(unittest.IsolatedAsyncioTestCase):
         self.make.assert_not_called()
         self.assertFalse(self.calls)
 
+    @patch.object(r.p.subscription, "plan_isolation_verified", lambda _: False)
     async def test_unverified_plans_do_not_start_any_adapter(self):
         for route, recipient in [("codex-app-server", "OpenAI"), ("grok-acp", "xAI"),
                                  ("antigravity-acp", "Google")]:

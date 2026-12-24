@@ -304,12 +304,17 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
 
 
 class SubscriptionCLI(unittest.TestCase):
+    def test_paused_adapters_refuse_login_and_discovery(self):
+        for route in ("antigravity-acp", "grok-acp"):
+            for action in ("login", "status"):
+                report, status = asyncio.run(bridge(action, route, allow_cloud=True))
+                self.assertEqual((status, report["code"]), (1, "tools_unverified"))
+
     def test_discovery_and_dry_run_through_registered_factories(self):
         fixtures = {
             "codex-app-server": subscription_codex.CodexSubscriptionAdapter,
             "codex-acp": subscription_codex.CodexSubscriptionAdapter,
-            "antigravity-acp": subscription_antigravity.AntigravitySubscriptionAdapter,
-            "grok-acp": subscription_grok.GrokSubscriptionAdapter,
+
         }
         for route, adapter_class in fixtures.items():
             evidence = adapter(route, no_paid_fallback=False, provider_managed_eligible=True).discover.return_value

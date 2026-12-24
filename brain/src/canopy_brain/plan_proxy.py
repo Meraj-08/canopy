@@ -1,4 +1,4 @@
-"""Session-scoped CONNECT transport for local verification. No live plan uses it."""
+"""Session-scoped forwarding for the pinned Codex plan client."""
 
 import asyncio
 import base64

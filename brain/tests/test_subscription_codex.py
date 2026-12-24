@@ -973,7 +973,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(await adapter._verify_thread_settings(client, thread["thread"]["id"], cwd, names))
                     await client.request("model/list", {"limit": 1}, timeout_s=6)
                     await asyncio.wait_for(tls_started.wait(), 5)
-                    self.assertFalse(mod.plan_isolation_verified(adapter.route_id))
+                    self.assertEqual(mod.plan_isolation_verified(adapter.route_id), mod.checked_binary(shutil.which("codex")))
                 self.assertFalse(proxy.active)
                 self.assertFalse(proxy.refused)
 
@@ -1113,7 +1113,7 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                     "approvalPolicy": "on-request", "config": mod._thread_config(names),
                 }, timeout_s=10)
                 self.assertTrue(await adapter._verify_thread_settings(client, thread["thread"]["id"], cwd, names))
-                self.assertFalse(mod.plan_isolation_verified(adapter.route_id))
+                self.assertEqual(mod.plan_isolation_verified(adapter.route_id), mod.checked_binary(shutil.which("codex")))
                 await asyncio.sleep(0.3)
                 self.assertFalse((Path(cwd) / "home" / ".codex" / "started").exists())
             self.assertFalse(marker.exists())

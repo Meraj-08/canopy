@@ -1206,7 +1206,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             results.append(dict(ok=False, status="timeout", dispatch_certainty=DispatchCertainty.POSSIBLY_SENT))
         return finish("timeout", "Task time limit reached")
     except SubscriptionError as exc:
-        return finish("blocked", f"Subscription planner unavailable ({exc.code}).")
+        return finish("blocked", (exc.detail if exc.code == "host_refused" else f"Subscription planner unavailable ({exc.code})."))
     except (ImageRouteError, ModelUnavailableError, PriceUnknownError) as exc:
         return finish("blocked", str(exc))
     except BudgetExceededError:
