@@ -38,6 +38,11 @@ extension LiveSessionController {
                 else { self.declineExternal() }
             }
         )
+        port.observationConsent = pairedObservationConsent
+        port.prepareObservation = { [weak self] id, rawID, view in
+            guard let self else { throw PairedObservationRefusal.notAllowed }
+            return try await self.preparePairedObservation(id: id, rawID: rawID, view: view)
+        }
         goalPort = port
         return port
     }
@@ -68,6 +73,7 @@ extension LiveSessionController {
         let goal = !draftTrimmed.isEmpty ? draftTrimmed : lastGoalText
         guard !goal.isEmpty, RequestGuard.allows(goal), !isRunning, !nativeActionPending, !liveEnabled else { return nil }
         let sameRun = goal == lastGoalText
+        let includeProgress = sameRun && canKeepHandoffProgress
         // Stable across sheet redraws, distinct for a new task or different draft.
         let id = SHA256.hash(data: Data((handoffRunID.uuidString + goal).utf8))
             .map { String(format: "%02x", $0) }.joined()
@@ -76,9 +82,9 @@ extension LiveSessionController {
             goal: goal,
             mode: sameRun ? (handoffMode ?? activeMode).rawValue : activeMode.rawValue,
             targetApp: sameRun ? handoffTarget : nil,
-            progressSummary: sameRun ? handoffSummary : "",
-            verifiedActions: sameRun ? verifiedActions : [],
-            unresolvedActions: sameRun ? unresolvedActions : [],
+            progressSummary: includeProgress ? handoffSummary : "",
+            verifiedActions: includeProgress ? verifiedActions : [],
+            unresolvedActions: includeProgress ? unresolvedActions : [],
             mcpAttached: mcpAttached,
             mcpStatus: mcpStatus
         )
@@ -86,6 +92,8 @@ extension LiveSessionController {
 
     private func confirmExternal(_ pending: ExecutionBroker.Grant, text: String) {
         discardPausedTask()
+        pairedObservationSteps = []
+        progressPrivate = conversations.isPrivate
         grant = pending
         isRunning = true
         taskView = TaskView(started: Date(), state: .asking)
@@ -104,6 +112,7 @@ extension LiveSessionController {
             let target = self.foreground()
             self.targetBundle = target?.bundle
             guard self.canStart(self.activeMode, target: target) else { self.declineExternal(reason: self.statusLine); return }
+            self.pairedObservationAllowsWindowlessTask = self.activeMode == .dryRun && target == nil
             self.start(text, mode: self.activeMode, target: target, notes: nil)
         }
     }
@@ -132,8 +141,14 @@ extension LiveSessionController {
     }
 
     func release(stopped: Bool) {
-        if let grant { ExecutionBroker.shared?.finish(grant, stopped: stopped) }
+        stopPairedObservationWindow()
+        if let grant {
+            goalPort?.cancelObservationReplies(task: grant.id)
+            ExecutionBroker.shared?.finish(grant, stopped: stopped)
+        }
         grant = nil
+        pairedObservationSteps = []
+        pairedObservationAllowsWindowlessTask = false
         if external { external = false; detachSession() }
     }
 }

@@ -18,21 +18,36 @@ struct CommandPanel<Approval: View>: View {
     @Binding var text: String
     let perform: (PanelAction) -> Void
     let approval: Approval
+    var notesLine: String? = nil
+    var notesNotice: String? = nil
+    var width: CGFloat?
+    var actTitle: String = "Act"
+    var chooseExecutionMode: ((BrainExecutionMode) -> Void)?
 
-    init(state: PanelState, mode: Binding<PipMode>, text: Binding<String>, perform: @escaping (PanelAction) -> Void,
+    init(state: PanelState, mode: Binding<PipMode>, text: Binding<String>, notesLine: String? = nil,
+         notesNotice: String? = nil, width: CGFloat? = nil, actTitle: String = "Act",
+         perform: @escaping (PanelAction) -> Void,
+         chooseExecutionMode: ((BrainExecutionMode) -> Void)? = nil,
          @ViewBuilder approval: () -> Approval) {
         self.state = state
         _mode = mode
         _text = text
+        self.notesLine = notesLine
+        self.notesNotice = notesNotice
+        self.width = width
+        self.actTitle = actTitle
         self.perform = perform
+        self.chooseExecutionMode = chooseExecutionMode
         self.approval = approval()
     }
 
 
 
     var body: some View {
-        PanelContent(state: state, isCompact: false, mode: $mode, text: $text, perform: perform, approval: approval)
-            .frame(width: state.task.state == .asking ? state.approvalWidth : Theme.Size.panelWidth)
+        PanelContent(state: state, isCompact: false, mode: $mode, text: $text, perform: perform,
+                     approval: approval, notesLine: notesLine, notesNotice: notesNotice, actTitle: actTitle,
+                     chooseExecutionMode: chooseExecutionMode)
+            .frame(width: width ?? (state.task.state == .asking ? state.approvalWidth : Theme.Size.panelWidth))
             .canopyPanelSurface(shadow: true)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Pip's panel")
@@ -62,6 +77,10 @@ struct PanelContent<Approval: View>: View {
     @Binding var text: String
     let perform: (PanelAction) -> Void
     let approval: Approval
+    var notesLine: String? = nil
+    var notesNotice: String? = nil
+    var actTitle: String = "Act"
+    var chooseExecutionMode: ((BrainExecutionMode) -> Void)? = nil
     @KitState private var showsDirectCommands = false
     @KitState private var composerFocusRequest = 0
 
@@ -80,6 +99,20 @@ struct PanelContent<Approval: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if notesLine != nil || notesNotice != nil {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let notesLine {
+                        Text(notesLine).accessibilityLabel(notesLine)
+                    }
+                    if let notesNotice {
+                        Text(notesNotice).accessibilityLabel(notesNotice)
+                    }
+                }
+                .font(.canopyCaption)
+                .foregroundStyle(.canopyTextSecondary)
+                .padding(.horizontal, side)
+                .padding(.top, 12)
+            }
             if holdsPanel {
                 TaskHeader(task: task, stopPending: state.stopPending, perform: perform)
                     .padding(.horizontal, side).padding(.vertical, 14)
@@ -104,6 +137,8 @@ struct PanelContent<Approval: View>: View {
             .padding(.horizontal, side).padding(.vertical, 14)
             if task.state == .asking, !isCompact {
                 approval.frame(width: state.approvalWidth)
+            } else {
+                approval
             }
             footer
         }
@@ -122,7 +157,19 @@ struct PanelContent<Approval: View>: View {
     private var topBar: some View {
         VStack(spacing: 0) {
             HStack(spacing: Theme.Space.s) {
-                SegmentPicker.modes($mode)
+                SegmentPicker.modes($mode, act: actTitle)
+                if let chooseExecutionMode {
+                    Menu {
+                        ForEach(PanelExecutionChoices.modes, id: \.self) { mode in
+                            Button(PanelExecutionChoices.title(mode)) { chooseExecutionMode(mode) }
+                        }
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel("Execution mode")
+                }
                 Spacer(minLength: 0)
                 if !isCompact { modelTag }
             }

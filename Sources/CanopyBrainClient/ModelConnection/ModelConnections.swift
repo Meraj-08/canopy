@@ -2,6 +2,7 @@ import Foundation
 
 public struct ModelConnection: Decodable, Identifiable, Equatable, Sendable {
     public enum Status: String, Decodable, Sendable, CaseIterable {
+        case priceUnknown = "price_unknown"
         case ready, unknown, unsupported, offline
         case timedOut = "timeout", toolsUnverified = "tools_unverified"
         case consentRequired = "consent_required", notInstalled = "not_installed"
@@ -73,6 +74,12 @@ public struct ModelConnectionReport: Sendable {
         for row in rows {
             let localVendor = ["ollama-local": "ollama", "lmstudio-local": "lmstudio", "vllm-local": "vllm"][row.id]
             let account = ModelAccountCheck(rawValue: row.id)
+            if row.id == "compatible-api" {
+                guard let server = request.compatible, row.recipient == server.recipient,
+                      row.models == [server.model], server.priceKnown == (row.code != .priceUnknown)
+                else { throw ModelConnectionError.invalidReport }
+            }
+            if row.id == "deepseek-api", row.recipient != "DeepSeek" { throw ModelConnectionError.invalidReport }
             if let account, row.recipient != account.recipient { throw ModelConnectionError.invalidReport }
             if account != nil && row.id != request.check_online {
                 guard [.notInstalled, .consentRequired, .unsupported, .toolsUnverified].contains(row.code)
@@ -108,6 +115,7 @@ public struct ModelConnectionReport: Sendable {
                         request.verified_local[row.id]?.contains(model.modelID) == true
                 }
                 if row.usable { return row.id == model.routeID }
+                if model.routeID == "compatible", proof?.compatible != request.compatible { return false }
                 return keyRevision != nil && proof?.keyRevision == keyRevision &&
                     row.id == model.routeID + "-api" && row.keyStored == true &&
                     row.code == .keyUnverified && request.saved_api_model == model.providerSpec
@@ -124,7 +132,7 @@ public struct ModelConnectionReport: Sendable {
         } else if request.check_online == nil, !rows.contains(where: { $0.code == .limitReached }),
                   !rows.contains(where: { $0.code == .modelUnavailable }),
                   let key = rows.first(where: {
-                      $0.id != "anthropic-api" && $0.keyStored == true && $0.code == .keyUnverified
+                      !["anthropic-api", "compatible-api", "deepseek-api"].contains($0.id) && $0.keyStored == true && $0.code == .keyUnverified
                   }) {
             recommended = key
             recommendationReason = "You’ve saved a key. You pay per use."
@@ -141,6 +149,7 @@ struct ConnectionRequest: Encodable, Sendable {
     let stored_keys: [String: Bool]
     let verified_local: [String: [String]]
     var saved_api_model: String? = nil
+    var compatible: CompatibleServer? = nil
 }
 
 public enum ModelConnectionError: LocalizedError, Equatable {

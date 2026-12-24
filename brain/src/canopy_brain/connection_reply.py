@@ -18,6 +18,7 @@ from .subscription import SubscriptionError
 
 _RECIPIENTS = {
     "openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Google",
+    "deepseek": "DeepSeek",
     "codex-app-server": "OpenAI",
     "antigravity-acp": "Google", "grok-acp": "xAI",
 }
@@ -53,6 +54,24 @@ def _text(spec: p.ProviderSpec, data: dict) -> str:
     return message["content"]
 
 
+def _usage_cost(adapter, data: dict) -> float | None:
+    """Price reported counts separately, without releasing the original reservation."""
+    usage = {}
+    if adapter.spec.vendor == "anthropic":
+        adapter._read_usage({"type": "message_start", "message": data}, usage)
+        adapter._read_usage({"type": "message_delta", "usage": data.get("usage")}, usage)
+    else:
+        adapter._read_usage(data, usage)
+    counts = (usage.get("input"), usage.get("output"), usage.get("read", 0), usage.get("creation", 0))
+    if not all(type(n) is int and 0 <= n <= 10_000_000 for n in counts) or min(counts[:2]) == 0:
+        return None
+    spec = adapter.spec
+    comparison = p.BudgetGuard(max_usd=1e9)
+    reservation = comparison.reserve(spec.vendor, 512, 64, model=spec.model, server=spec.compatible)
+    comparison.settle(reservation, *counts)
+    return reservation.actual_usd if reservation.status == "settled" else None
+
+
 async def _http_reply(adapter, transport, result: dict, reserved_usd: float, on_reserve) -> str:
     spec = adapter.spec
     url = adapter.endpoint_url()
@@ -66,7 +85,7 @@ async def _http_reply(adapter, transport, result: dict, reserved_usd: float, on_
         payload["stream"] = False
         payload.pop("stream_options", None)
         payload["max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"] = 64
-    adapter.egress.validate_url(url, vendor=spec.vendor)
+    adapter._validate_destination(url)
     headers["Accept-Encoding"] = "identity"
     async with httpx.AsyncClient(transport=transport, follow_redirects=False, trust_env=False,
                                  timeout=connections._CHECK_TIMEOUT) as client:
@@ -86,7 +105,11 @@ async def _http_reply(adapter, transport, result: dict, reserved_usd: float, on_
                 body.extend(chunk)
                 if len(body) > 65536:
                     raise ValueError
-    return _text(spec, json.loads(body))
+    data = json.loads(body)
+    answer = _text(spec, data)
+    if reserved_usd and (cost := _usage_cost(adapter, data)) is not None:
+        result["usage_usd"] = cost
+    return answer
 
 
 async def check(request: dict, *, transport=None, on_reserve=None) -> dict:
@@ -96,12 +119,16 @@ async def check(request: dict, *, transport=None, on_reserve=None) -> dict:
         for field in ("request_id", "session_id"):
             UUID(request[field])
             result[field] = request[field]
-        spec = p.parse_provider_spec(request["model"])
+        server = None
+        if request["model"].startswith("compatible:"):
+            server = p.CompatibleServer(**request["compatible"])
+            result["recipient"] = server.recipient
+        spec = p.parse_provider_spec(request["model"], compatible=server)
         if spec.full_name != request["model"] or not connections._model_id(spec.model):
             return result
         result["model"] = spec.full_name
         local = spec.vendor in LOCAL_VENDORS
-        if spec.full_name in UNAVAILABLE or (not local and spec.vendor not in _RECIPIENTS):
+        if spec.full_name in UNAVAILABLE or (not local and not server and spec.vendor not in _RECIPIENTS):
             return dict(result, code="unsupported")
         verify = getattr(p.subscription, "plan_isolation_verified", None)
         if spec.vendor in p.subscription.SUBSCRIPTION_ROUTES and (verify is None or verify(spec.vendor) is not True):
@@ -113,20 +140,20 @@ async def check(request: dict, *, transport=None, on_reserve=None) -> dict:
         else:
             consent = request.get("consent") or {}
             if (request.get("local_only") is not False or consent.get("model") != spec.full_name
-                    or consent.get("recipient") != _RECIPIENTS[spec.vendor]
+                    or consent.get("recipient") != (server.recipient if server else _RECIPIENTS[spec.vendor])
                     or not all(consent.get(k) is True for k in ("use", "sharing", "billing"))):
                 return dict(result, code="consent_required")
             # Plan quota is rechecked on the adapter connection. Only API keys
             # are governed by the app's dollar limit and price catalog.
             if spec.vendor not in p.subscription.SUBSCRIPTION_ROUTES:
-                if spec.full_name not in p.MODEL_PRICING_PER_1M:
+                if spec.full_name not in p.MODEL_PRICING_PER_1M and not (server and server.rates):
                     return dict(result, code="price_unknown")
                 limit = consent.get("max_usd")
                 if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
                     return dict(result, code="budget_exceeded")
                 budget = p.BudgetGuard(max_usd=limit)
                 budget.check_before_call()
-                reserved_usd = budget.reserve(spec.vendor, 512, 64, model=spec.model).reserved_usd
+                reserved_usd = budget.reserve(spec.vendor, 512, 64, model=spec.model, server=server).reserved_usd
 
         adapter = p.build_adapter(spec, egress=EgressPolicy(local_only_mode=local))
         async with asyncio.timeout(connections._CHECK_TIMEOUT):

@@ -16,6 +16,7 @@ import httpx
 
 from . import subscription, subscription_antigravity as agy, subscription_codex as codex
 from . import subscription_claude as claude, subscription_grok as grok
+from .compatible import CompatibleServer
 from .egress import catalog
 from .provider_routes import Billing, Identity, Route, RouteRequest, discover_routes, select_route
 
@@ -312,6 +313,7 @@ async def discover_connections(
     stored_keys: Mapping[str, bool] | None = None,
     verified_local: Mapping[str, Sequence[str]] | None = None,
     saved_api_model: str | None = None,
+    compatible: dict | None = None,
 ) -> ConnectionReport:
     """Check at most one approved online destination. Inputs contain metadata only."""
     if check_online is not None and check_online not in _CHECKABLE:
@@ -324,6 +326,9 @@ async def discover_connections(
     local = {} if verified_local is None else verified_local
     routes = discover_routes()
     api_ids = {r.id for r in routes if r.identity is Identity.API_KEY}
+    server = CompatibleServer(**compatible) if compatible is not None else None
+    if server:
+        api_ids.add("compatible-api")
     if not isinstance(keys, Mapping) or any(k not in api_ids or type(v) is not bool for k, v in keys.items()):
         raise ValueError
     if not isinstance(local, Mapping) or any(
@@ -338,6 +343,19 @@ async def discover_connections(
     rows = tuple(await asyncio.gather(*probes)) + tuple(
         _key(r, keys.get(r.id), saved_api_model) for r in routes if r.id in api_ids
     )
+    if server:
+        stored = keys.get("compatible-api")
+        row = Connection("compatible-api", "Compatible server", server.recipient, False,
+                         key_stored=stored, models=(server.model,))
+        if not server.rates:
+            row = row.status("price_unknown", "Price unknown. Nothing will be sent.")
+        elif stored is None:
+            row = row.status("key_unknown", "Canopy hasn’t confirmed whether a key is saved.")
+        elif not stored:
+            row = row.status("key_missing", "Add a key for this address.")
+        else:
+            row = row.status("key_unverified", "Key saved for this address. Access hasn’t been checked.")
+        rows += (row,)
     recommended = next((r.route_id for r in rows if r.usable), None)
     return ConnectionReport("ready" if recommended else "no_model", recommended, rows)
 

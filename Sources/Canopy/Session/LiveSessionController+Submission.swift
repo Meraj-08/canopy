@@ -183,7 +183,7 @@ extension LiveSessionController {
 
         let requestedGeneration = generation
         let requestedTurn = currentTurn
-        Task { @MainActor in
+        Task { @MainActor [self, notesRevision = appNotes.revision] in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
             var predicate = "entry.authenticated_route"
             do {
@@ -220,31 +220,54 @@ extension LiveSessionController {
                     try await conn.resumeLesson()
                     return
                 }
-                let request: String
-                if let (review, selected) = notes {
+                if notes != nil {
                     guard activeMode == .dryRun, !liveEnabled, let executor, !executor.hasSensitiveContent,
-                          executor.diagnosticObservation(background: false) == target,
-                          let reviewedRequest = appNotes.request(for: review, selected: selected, target: foreground(),
-                                                                 goal: review.goal, isPrivate: conversations.isPrivate) else {
-                        throw BrainProtocolError.invalidEnvelope("App notes were not sent. Review them again in the intended window.")
+                          executor.diagnosticObservation(background: false) == target else {
+                        throw AppNotes.Failure.previewUnavailable
                     }
-                    request = reviewedRequest
-                } else {
-                    request = trimmed
                 }
                 statusLine = "Sent (\(mode.rawValue))"
                 predicate = "entry.send_request"
                 if let resumeID {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else {
-                    try await conn.sendTextRequest(request)
+                    try await appNotes.sendTask(
+                        trimmed, on: conn,
+                        target: !localReview && !external && executor?.hasSensitiveContent == false
+                            ? target : nil,
+                        revision: notesRevision, providers: connectedProviders, selection: notes,
+                        onlineAllowed: { [weak self] in
+                            self?.taskSharing.allows(.notes, providerSpec: $0) == true
+                        },
+                        isRunning: { [weak self] in
+                            guard let self else { return false }
+                            return self.isRunning && self.connection === conn && self.generation == requestedGeneration
+                                && self.currentTurn === requestedTurn && self.authority?.activeRevision == turn
+                        },
+                        currentTarget: { [weak self] in
+                            guard let self, let current = self.foreground() else { return nil }
+                            if mode == .dryRun && !self.notesSurfaceIsCurrent(current) { return nil }
+                            return current
+                        },
+                        isPrivate: { [weak self] in self?.conversations.isPrivate != false || self?.external == true },
+                        willAttach: { [weak self] name in
+                            self?.markAppNotesAttached(to: requestedTurn, appName: name)
+                        },
+                        revoke: { [weak self] in
+                            guard let self, !self.stopIfNotesPreviewChanged() else { return }
+                            self.emergencyStop(reason: "Stopped because app notes are no longer available",
+                                               interrupted: true)
+                        }
+                    )
                 }
             } catch {
                 guard requestedGeneration == generation, currentTurn === requestedTurn else { return }
                 noteTextEditFailure(predicate)
                 if lessonResume != nil { return emergencyStop(reason: "Couldn’t resume the lesson in Drive") }
                 overlayController.clearGuidance()
-                if error is BudgetTrackingUnavailable {
+                if let noteFailure = error as? AppNotes.Failure {
+                    statusLine = noteFailure.localizedDescription
+                } else if error is BudgetTrackingUnavailable {
                     statusLine = "Pip can’t confirm the cost. Restart Canopy Brain before using a paid model."
                     taskView.blocker = .chargesUnclear(canAccept: false)
                 } else if case .spendingLimit = blocker {

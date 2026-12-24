@@ -9,11 +9,14 @@ final class ConversationTurn {
     private let store: ConversationStore
     private let liveVoice: Bool
     private let transientReply: Bool
+    private var appNotesName: String?
     private var pendingAction: String?
     private var writtenReply: String?
     private var finished = false
     private var uncertainCommands = Set<String>()
+    private(set) var hasVerifiedAction = false
     var uncertain: Bool { !uncertainCommands.isEmpty }
+    var usedAppNotes: Bool { appNotesName != nil }
 
     init?(store: ConversationStore, requestID: UUID, goal: String, target: String?,
           mode: BrainExecutionMode, liveVoice: Bool = false, transientReply: Bool = false) {
@@ -26,8 +29,17 @@ final class ConversationTurn {
     }
 
     func receiveReply(_ text: String) {
-        guard !finished, !liveVoice else { return }
+        guard !finished, !liveVoice, !transientReply, !usedAppNotes else { return }
         writtenReply = text
+    }
+
+    func useAppNotes(for appName: String) {
+        appNotesName = appName
+        writtenReply = nil
+    }
+
+    func discardAppNotesMarker() {
+        appNotesName = nil
     }
 
     func pending(id: String, review: Bool) {
@@ -42,6 +54,7 @@ final class ConversationTurn {
         guard !finished else { return }
         if pendingAction == id { pendingAction = nil }
         let state: ConversationStep.Verification = verified ? .verified : certainty == .notSent ? .refused : .uncertain
+        if verified { hasVerifiedAction = true }
         if state == .uncertain { uncertainCommands.insert(id) }
         // Neither AX evidence nor action arguments belong in conversation history.
         let label = kind.replacingOccurrences(of: "_", with: " ").capitalized
@@ -80,6 +93,8 @@ final class ConversationTurn {
             text = "A desktop change may have occurred. Check the target before trying again."
         } else if transientReply {
             text = "Preview with app notes · " + result.rawValue.capitalized
+        } else if let appNotesName {
+            text = "Used your notes for \(appNotesName). The reply was not saved."
         } else if liveVoice {
             text = "Live voice request · " + result.rawValue.capitalized
         } else {

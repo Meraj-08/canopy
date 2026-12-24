@@ -134,7 +134,7 @@ extension LiveSessionController {
         let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)
         conversation?.record(id: action.id, kind: action.kind, verified: result.verified, certainty: result.dispatchCertainty)
         if localGoal && handoffRunID == runID && generation == actionGeneration {
-            recordExecutedAction(action, result: result)
+            if canKeepHandoffProgress { recordExecutedAction(action, result: result) }
             if !result.verified {
                 noteTextEditFailure(result.newDocumentFailureCode ?? "dispatch." + Self.editStage(action.kind))
             }
@@ -166,6 +166,8 @@ extension LiveSessionController {
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate, revision != nil, gate?.activeRevision == revision,
               !Task.isCancelled else { return await reconcile() }
+        recordPairedObservationStep(kind: action.kind, verified: result.verified,
+                                    certainty: result.dispatchCertainty)
         if action.kind == "lesson_press", !result.verified {
             return emergencyStop(reason: "I couldn’t confirm the effect in the original window. Check it before continuing.")
         }
@@ -231,6 +233,7 @@ extension LiveSessionController {
         evidence: String,
         message: String
     ) {
+        guard !handoffUsesAppNotes else { return }
         let target = observedBundle ?? ""
         handoffTarget = observedBundle ?? handoffTarget
         let summary = handoffDetail(evidence.isEmpty ? message : evidence)

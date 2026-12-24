@@ -9,6 +9,7 @@ public final class SelectedReplyKey: @unchecked Sendable {
     private let session: UUID
     private let model: PlannerModelSelection
     private let account: ModelReplyAccount
+    private let keychainAccount: String
     private let approvedRevision: UUID?
     private let secrets: any SecretStoring
     private let root: URL
@@ -20,7 +21,9 @@ public final class SelectedReplyKey: @unchecked Sendable {
                  secrets: any SecretStoring) {
         guard !localOnly, let account = ModelReplyAccount(provider: model.routeID),
               PlannerModelSelection(providerSpec: model.providerSpec) == model,
-              let consent, consent.model == model, consent.recipient == account.recipient,
+              let consent, consent.model == model, (account == .compatible) == (consent.compatible != nil),
+              consent.compatible == nil || consent.compatible?.selection == model,
+              consent.recipient == (consent.compatible?.recipient ?? account.recipient),
               consent.useApproved, consent.sharingApproved, consent.billingApproved,
               remainingUSD.isFinite, consent.maxSpendUSD.isFinite,
               consent.maxSpendUSD > 0, consent.maxSpendUSD <= remainingUSD,
@@ -32,7 +35,8 @@ public final class SelectedReplyKey: @unchecked Sendable {
         self.model = model
         self.account = account
         self.secrets = secrets
-        self.approvedRevision = secrets.keyRevision(for: account.rawValue)
+        keychainAccount = consent.compatible?.keychainAccount ?? account.rawValue
+        self.approvedRevision = secrets.keyRevision(for: keychainAccount)
     }
 
     public func revoke() {
@@ -63,16 +67,16 @@ public final class SelectedReplyKey: @unchecked Sendable {
         { [self] request, supply in
             let denied = ModelReplyCheckError.rejected("auth_required")
             guard !Task.isCancelled, request.model == model, request.account == account,
-                  request.sessionID == session else { throw denied }
+                  request.sessionID == session, request.compatible == consent.compatible else { throw denied }
             try lock.withLock {
                 guard !consumed, !revoked else { throw denied }
                 consumed = true
             }
             // A slow store lookup must not block revocation. Never propagate
             // store errors or include account values in diagnostics.
-            guard approvedRevision == secrets.keyRevision(for: account.rawValue),
-                  let key = try? secrets.getSecret(for: account.rawValue),
-                  approvedRevision == secrets.keyRevision(for: account.rawValue),
+            guard approvedRevision == secrets.keyRevision(for: keychainAccount),
+                  let key = try? secrets.getSecret(for: keychainAccount),
+                  approvedRevision == secrets.keyRevision(for: keychainAccount),
                   !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
             else { throw denied }

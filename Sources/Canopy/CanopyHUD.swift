@@ -37,6 +37,7 @@ struct CanopyHUD: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage("canopy.driveConsent") private var driveConsent = false
+    @AppStorage("canopy.holdToTalk") private var holdToTalk = false
     @FocusState private var fieldFocused: Bool
     @ObservedObject private var voice: VoiceSession
     @ObservedObject var editor: HUDEditor
@@ -65,6 +66,12 @@ struct CanopyHUD: View {
         self.appNotes = liveSession.appNotes
         self.voice = liveSession.reviewedVoice
         self.openHistory = openHistory
+    }
+
+    /// The command panel's width, and no wider, so a voice caption or status wraps inside it.
+    private var expandedColumnWidth: CGFloat {
+        let designed = liveSession.taskView.state == .asking ? Theme.Size.approvalWidth : Theme.Size.panelWidth
+        return min(designed, maximumExpandedSize.width)
     }
 
     private var capturingVoice: Bool {
@@ -127,7 +134,7 @@ struct CanopyHUD: View {
     }
 
     var body: some View {
-        hudLayout
+        FittedPanel(maxSize: maximumExpandedSize) { hudLayout }
         .task(id: ComposerMotionRequest(expanded: expanded, reduceMotion: reduceMotion)) {
             let direction: HUDTransition.Direction = expanded ? .reveal : .dismiss
             guard composerPose != direction.end else { return }
@@ -177,10 +184,26 @@ struct CanopyHUD: View {
                 .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
-                composer
-                    .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
-                    .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
-                                                   height: composerSize.height))
+                FittedPanel(maxSize: maximumExpandedSize) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
+                        composer
+                        watchPanel.frame(maxWidth: .infinity, alignment: .leading)
+                        if let sessionStatus {
+                            Text(sessionStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .frame(maxWidth: expandedColumnWidth, alignment: .leading)
+                }
+                .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
+                .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
+                                               height: composerSize.height))
             } else if showsComposerExit || showsCompactDetails {
                 ZStack(alignment: .top) {
                     if showsComposerExit {
@@ -315,19 +338,26 @@ struct CanopyHUD: View {
     }
 
     private var composer: some View {
-        LiveCommandPanel(maximumHUDSize: maximumExpandedSize) {
-            WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
-            watchPanel
-            LiveCommandStatus(
-                store: liveSession.conversations,
-                entryID: liveSession.activeEntryID,
-                running: canStop,
-                request: liveSession.activeRequest,
-                activity: activity?.title,
-                detail: sessionStatus,
-                pendingReview: liveSession.pendingApproval,
-                showsDetails: editor.showsRunDetails
-            )
+        VStack(alignment: .leading, spacing: 8) {
+            if !canStop {
+                AppNotesReviewView(session: liveSession, notes: appNotes,
+                                   conversations: liveSession.conversations, draft: draft, editor: appNotesEditor)
+            }
+            if !draft.notice.isEmpty {
+                Text(verbatim: draft.notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !holdToTalk {
+                ReviewedInput(choice: liveSession.voiceChoice, voice: voice, beforeRecording: {
+                    fieldFocused = false
+                    liveSession.workspaceRecording = false
+                }, canRecord: { liveSession.canRecord }, keepTyping: {}, onCommand: { text in
+                    liveSession.draft.reviewShortcut(text)
+                })
+            }
             if liveSession.voiceDraftReview.stage == .available {
                 Button("Review voice suggestion") {
                     if liveSession.revealVoiceDraft() { focusComposer() }
@@ -336,41 +366,20 @@ struct CanopyHUD: View {
             }
             if liveSession.voiceDraftReview.stage == .editing {
                 Text("Check the suggested command before submitting.")
-                    .foregroundStyle(Color.commandDetail(scheme)).font(.caption)
+                    .font(.caption)
+                    .foregroundStyle(Color.commandDetail(scheme))
+                Button("Discard", action: liveSession.discardVoiceDraft)
+                    .buttonStyle(.link)
             }
-            if !canStop {
-                AppNotesReviewView(session: liveSession, notes: appNotes,
-                                   conversations: liveSession.conversations, draft: draft, editor: appNotesEditor)
-                if !draft.notice.isEmpty {
-                    Text(draft.notice).foregroundStyle(Color.commandDetail(scheme)).font(.caption)
-                }
-                if needsDriveConsent {
-                    Button("Enable Drive in Settings", action: openSettings)
-                        .buttonStyle(.link).font(.caption)
-                }
-            }
-            if voiceAvailable && (editor.voiceOpen || capturingVoice) {
-                ReviewedInput(
-                    choice: liveSession.voiceChoice, voice: voice,
-                    beforeRecording: {
-                        liveSession.workspaceRecording = false
-                        fieldFocused = false
-                    },
-                    canRecord: { liveSession.canRecord },
-                    keepTyping: { editor.voiceOpen = false },
-                    onCommand: reviewTranscript
-                )
-            }
-            if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
-            if let voiceStatus, voiceStatus != activity?.title {
-                Text(voiceStatus).foregroundStyle(Color.commandDetail(scheme)).font(.caption)
-            }
-        } actions: {
-            if canStop || liveSession.pendingApproval != nil {
-                activeControls
-            } else {
-                messageControls
-            }
+            ConnectedCommandPanel(
+                session: liveSession,
+                openPip: { expanded = true },
+                openHistory: { handoffToWorkspace(showHistory: true) },
+                openSettings: openSettings,
+                hidePip: hide,
+                closePanel: { expanded = false },
+                availableWidth: maximumExpandedSize.width
+            )
         }
     }
 
@@ -650,6 +659,23 @@ struct CanopyHUD: View {
 private struct ComposerMotionRequest: Equatable {
     let expanded: Bool
     let reduceMotion: Bool
+}
+
+/// Reports at most the space the assistant window has, so a long reply cannot grow past it.
+private struct FittedPanel: Layout {
+    var maxSize: CGSize
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let view = subviews.first else { return .zero }
+        let fitted = view.sizeThatFits(ProposedViewSize(width: maxSize.width, height: nil))
+        return CGSize(width: min(fitted.width, maxSize.width), height: min(fitted.height, maxSize.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let view = subviews.first else { return }
+        view.place(at: bounds.origin, anchor: .topLeading,
+                   proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
 }
 
 private struct ComposerPresentation: ViewModifier {

@@ -10,7 +10,8 @@ preserving the existing developer bundle workflow.
 | --- | --- | --- | --- |
 | **Dev bundle** (default) | `./scripts/bundle.sh` | Repo `.venv/bin/python3` + checkout `brain/` | Local development in the checkout |
 | **Brain-staged bundle** | `./scripts/bundle.sh --stage-brain` | `Canopy.app/Contents/Resources/brain/` + external Python 3.11+ | Staging verification without a portable Python build |
-| **Self-contained clean-Mac bundle** | `./scripts/bundle.sh --python-runtime <dir> [--site-packages <dir>]` | `Contents/Resources/python/bin/python3` + `Contents/Resources/brain/` | Clean macOS 14+ without checkout or developer Python |
+- **Self-contained clean-Mac bundle**: `./scripts/bundle.sh --python-runtime <dir> [--site-packages <dir>]` — stages `Contents/Resources/python/bin/python3` + `Contents/Resources/brain/` for clean macOS 14+ without checkout or developer Python.
+- **Mock-free release verification**: pass `--check-no-mocks` to `scripts/bundle.sh` (automatically enabled by `scripts/dmg.sh --mode release`) to fail if `fake:demo` defaults, user-visible mock/simulation/dry-run strings, or missing `Freefall-LICENSE.txt` appear. Test fixtures, sample data files, `tests/`, and `CanopySmoke` / `CanopyLiveSmoke` binaries are rejected unconditionally during verification and runtime staging.
 
 Nothing in `scripts/bundle.sh` or `scripts/bundle-stage-runtime.sh` downloads
 packages from the internet, installs tools globally, or modifies system Python.
@@ -72,15 +73,27 @@ then falls back to parent directories and `cwd` for dev checkouts.
 # Run isolated offline packaging tests in a private temp directory
 ./scripts/bundle-test.sh
 
+# Run isolated clean-install, upgrade, and doctor environment checks in a private temp directory
+./scripts/bundle-install-upgrade-test.sh
+
 # Dry-run validate source layout & planned bundle IDs without building/signing
 ./scripts/bundle.sh --dry-run --json
 
-# Verify an existing bundle directory, manifest checksums, hygiene, and notary gates
-./scripts/bundle.sh --verify-only --bundle-dir <path> --verify-manifest --check-notary --json
+# Verify an existing bundle directory, manifest checksums, hygiene, mock-free gate, and notary gates
+./scripts/bundle.sh --verify-only --bundle-dir <path> --verify-manifest --check-no-mocks --check-notary --json
 
 # Verify staged Resources directly
 ./scripts/bundle-stage-runtime.sh --dest <path>/Canopy.app/Contents/Resources --verify-manifest --json
 ```
+
+### Environment Failure Checks
+
+`scripts/bundle.sh`, `scripts/bundle-stage-runtime.sh`, `scripts/dmg.sh`, and `scripts/canopy-doctor.py` fail closed with plain-language messages (without touching Keychain or the network) when:
+
+- **Missing bundled parts**: `Info.plist`, `Canopy`, `Canopy.icns`, `hindi.gbnf`, `Freefall-LICENSE.txt`, `brain/`, `python/bin/python3`, `runtime-manifest.json`, `SHA256SUMS`, or incomplete `whisper-cli` helper artifacts are absent.
+- **Wrong processor type**: bundled Mach-O binaries (`Canopy`, `whisper-cli`, `python3`) or `runtime-manifest.json` do not match the Mac's processor architecture (`arm64` vs `x86_64`).
+- **Low disk space**: free space on the target volume is below the required threshold before staging, building, packaging a DMG, or running `canopy-doctor.py` (warning below 8 GB; blocked below 1 GB in doctor/build).
+- **No internet**: all packaging and doctor checks run completely offline (`network_calls_made: false`); `canopy-doctor.py` states clearly that direct Mac commands and local models work without internet while online models, manual update checks, and Whisper downloads stop with an offline message.
 
 ### Inside-out signing order
 
@@ -205,45 +218,51 @@ make dmg-verify DMG_OUT=dist/Canopy-<version>-release.dmg DMG_MODE=release
 Verification mounts the DMG strictly read-only inside a private `mktemp -d`
 mountpoint (`-nobrowse -readonly`) and detaches it on exit.
 
-## 7. Clean-Mac Human Gates (Not Verifiable Offline)
+### Optional Local Whisper STT (`whisper-cli`)
 
-The following gates **cannot** be completed by offline scripts or CI without a
-Developer ID certificate and a clean macOS 14+ machine/VM:
+- **No-voice** (default): neither `whisper-cli` nor `ggml-base.bin` is bundled.
+- **Helper-only (V04)**: pass `--whisper-helper-dir <dir>` (or `CANOPY_WHISPER_HELPER_DIR` / `CANOPY_WHISPER_HELPER_ONLY=1`) to bundle a signed `Contents/MacOS/whisper-cli`, `Contents/Resources/whisper-license.txt`, and `Contents/Resources/whisper-helper-manifest.json` without `ggml-base.bin`. Optional `CANOPY_WHISPER_SHA256`, `CANOPY_WHISPER_VERSION`, and `CANOPY_WHISPER_COMMIT` pin and record helper provenance. `scripts/bundle.sh --verify-only` checks `otool -L` dependencies (failing on non-system `/opt/homebrew`, `/usr/local`, or `/Users` paths unless `--allow-dev-paths` is passed) and validates manifest SHA-256 and mode.
+- **Legacy helper + model pair**: set `CANOPY_WHISPER_DIR` without `--whisper-helper-only` to verify `ggml-base.bin` SHA-1 (`465707469ff3a37a2b9b8d8f89f2f99de7299dac`), bundle both files, sign `whisper-cli`, and write `whisper-helper-manifest.json` with `mode: "legacy-pair"`.
+- When `whisper-cli` is bundled and `scripts/fixtures/whisper-self-test.wav` exists, `scripts/bundle.sh` stages it to `Contents/Resources/whisper-self-test.wav`.
 
-1. **Developer ID Application signing** with hardened runtime and secure
-   timestamp on every nested Mach-O binary in `Contents/Resources/python/`.
-2. **Apple notarization & stapling**:
-   `xcrun notarytool submit` followed by `xcrun stapler staple` and
-   `xcrun stapler validate`.
-3. **Gatekeeper assessment** on a clean macOS 14+ Mac (`spctl --assess --type execute --verbose`)
-   with no Xcode, Homebrew, repo checkout, or developer Python installed.
-4. **Fresh first-launch & offline preview**: launch from `/Applications/Canopy.app`,
-   confirm bundled Python 3.11+ starts `canopy_brain` on loopback with
-   `PYTHONNOUSERSITE=1` and `PYTHONDONTWRITEBYTECODE=1`, and run local demo/dry-run.
-5. **TCC permissions & upgrade persistence**: grant Accessibility, Screen Recording,
-   Microphone, and Camera for the installed bundle identity, then perform a manual
-   upgrade and confirm grants persist.
-6. **Optional local Whisper STT (V04 helper-only or legacy pair)**:
-   - **No-voice** (default): neither `whisper-cli` nor `ggml-base.bin` is bundled.
-   - **Helper-only (V04)**: pass `--whisper-helper-dir <dir>` (or `CANOPY_WHISPER_HELPER_DIR` /
-     `CANOPY_WHISPER_HELPER_ONLY=1`) to bundle a signed `Contents/MacOS/whisper-cli`,
-     `Contents/Resources/whisper-license.txt`, and `Contents/Resources/whisper-helper-manifest.json`
-     without `ggml-base.bin`. Optional `CANOPY_WHISPER_SHA256`, `CANOPY_WHISPER_VERSION`, and
-     `CANOPY_WHISPER_COMMIT` pin and record helper build provenance. `scripts/bundle.sh --verify-only`
-     checks `otool -L` dependencies (failing on non-system `/opt/homebrew`, `/usr/local`, or `/Users`
-     absolute library paths unless `--allow-dev-paths` is passed) and validates manifest SHA-256 and mode.
-   - **Legacy helper + model pair**: set `CANOPY_WHISPER_DIR` without `--whisper-helper-only` to
-     verify `ggml-base.bin` SHA-1 (`465707469ff3a37a2b9b8d8f89f2f99de7299dac`), bundle both files,
-     sign `whisper-cli`, and write `whisper-helper-manifest.json` with `mode: "legacy-pair"`.
-   - If `scripts/fixtures/whisper-self-test.wav` exists when staging, `scripts/bundle.sh` copies it
-     to `Contents/Resources/whisper-self-test.wav` and records `fixture_file` in
-     `whisper-helper-manifest.json`.
-   - At launch, `BrainProcessManager.whisperHelper(in:)` returns `Contents/MacOS/whisper-cli`,
-     `BrainProcessManager.whisperSelfTestFixture(in:)` returns
-     `Contents/Resources/whisper-self-test.wav`, and `BrainProcessManager.discoverBundledSpeech(in:)`
-     reports `.none`, `.helperOnly`, or `.legacyPair`. All lookups are dynamic (no stale cache).
-     `BrainProcessManager.configureBundledSpeech(in:bundle:verifiedExternalModelPath:)` pairs a
-     helper-only bundle with a verified external regular-file model path without overriding
-     explicit `CANOPY_STT`, `CANOPY_WHISPER_BIN`, or `CANOPY_WHISPER_MODEL` variables.
-   - **Clean-Mac human gate**: verify the real signed `whisper-cli` executes on target architecture
-     (`arm64` / `x86_64`) without Homebrew or Xcode installed.
+## 7. Prepared Developer ID Signing & Notarization (Off by Default)
+
+Developer ID signing and Apple notarization stay **off by default**. Repository scripts never create, request, or use any Apple certificate or account, and never touch the macOS Keychain or trust settings. When an operator supplies their own certificate and notarization profile for a public release:
+
+1. **Build and sign inside-out** with your own `Developer ID Application` identity (adds `--options runtime --timestamp` on nested Mach-O libraries/binaries, `whisper-cli`, and outer bundles `Canopy.app` and `FieldNotes.app`):
+   ```bash
+   CANOPY_SIGN_IDENTITY="Developer ID Application: <Team Name> (<TEAMID>)" \
+     ./scripts/bundle.sh --python-runtime <dir> --site-packages <dir> --check-no-mocks
+   ```
+2. **Stage the release directory** (`scripts/dmg.sh` packages every `.app` in `--bundle-dir` and requires a passing stapler check on each one in `--mode release`):
+   - For a Canopy-only release DMG (recommended for end users), copy `dist/Canopy.app` alone into a clean release directory (for example `dist-release/Canopy.app`).
+   - If keeping `FieldNotes.app` alongside `Canopy.app`, run the notarization, stapling, and assessment steps on **both** `Canopy.app` and `FieldNotes.app`.
+3. **Package a pre-notary release DMG** (verifies Developer ID, hardened runtime, timestamp, bundled Python, manifest, and no mocks):
+   ```bash
+   ./scripts/dmg.sh --bundle-dir dist-release --output dist/Canopy-<version>-pre-notary.dmg --mode release --pre-notary --json
+   ```
+4. **Submit for notarization, staple, and validate every included app** (operator-managed Apple account & keychain profile only; Canopy never creates or reads them):
+   ```bash
+   # Notarize an archive of every included app (or submit each app zip / pre-notary DMG)
+   xcrun notarytool submit dist/Canopy-<version>-pre-notary.dmg --keychain-profile "<profile>" --wait
+   # Staple and assess each .app included in --bundle-dir (repeat for FieldNotes.app if included)
+   xcrun stapler staple dist-release/Canopy.app
+   xcrun stapler validate dist-release/Canopy.app
+   spctl --assess --type execute --verbose dist-release/Canopy.app
+   ```
+5. **Build and verify the final notarized release DMG** (notarize and staple the final `.dmg` as well if distributing outside a browser quarantine flow, then verify):
+   ```bash
+   ./scripts/dmg.sh --bundle-dir dist-release --output dist/Canopy-<version>-release.dmg --mode release --json
+   ```
+
+## 8. Clean-Mac Account Human Checklist (Unverified Until Live Session)
+
+Run `./scripts/bundle-install-upgrade-test.sh` first to verify clean install, settings/history preservation across upgrade, and doctor checks in an isolated temporary folder (`--with-swift-tests` also runs the Swift onboarding and history persistence unit tests). The following steps require a clean macOS 14+ user account (no Xcode, Homebrew, or checkout) with the user:
+
+1. **Clean install**: Mount the verified DMG, drag `Canopy.app` to `/Applications`, launch it once, and confirm Gatekeeper opens it without Xcode or developer Python.
+2. **Onboarding & permissions**: Confirm onboarding opens at Step 1, grant Accessibility (and Screen Recording only if testing window sharing) in System Settings, and verify `readiness.json` reflects the grants without needing Terminal permissions.
+3. **First verified task**: From onboarding Step 4 (or the command panel), run `Open TextEdit, create a new blank document, and type Canopy test` (or a direct command without a model). Confirm the result is read back and recorded in History.
+4. **Upgrade persistence**: Quit Canopy, install a newer build signed with the same `CFBundleIdentifier` and Team ID over `/Applications/Canopy.app`, and launch again. Confirm saved settings and History remain intact, macOS permissions do not re-prompt, and onboarding does **not** open again.
+5. **Optional local Whisper helper**: If `whisper-cli` is bundled, verify it runs on the target architecture (`arm64` / `x86_64`) without Homebrew or Xcode installed.
+
+All five clean-Mac human gates above remain **unverified** until executed on a clean macOS 14+ account.

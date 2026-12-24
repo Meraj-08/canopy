@@ -33,7 +33,14 @@ CLAUDE_PRICES = "https://platform.claude.com/docs/en/about-claude/pricing"
 CLAUDE_IDS = "https://platform.claude.com/docs/en/about-claude/models/overview"
 OPENAI_MODELS = "https://developers.openai.com/api/docs/models/"
 
+DEEPSEEK_PRICES = "https://api-docs.deepseek.com/quick_start/pricing/"
+
 MODEL_CATALOG = (
+    # Reserve at peak rates. Do not assume a cache hit or an off-peak discount.
+    ModelEntry("deepseek:deepseek-flash", "deepseek", True, False, False, False, 0.30, 1.20,
+               "Peak rates", DEEPSEEK_PRICES, checked="2026-12-24", cache_read=0.006),
+    ModelEntry("deepseek:deepseek-v4-pro", "deepseek", False, False, False, False, 1.32, 3.96,
+               "Text only, peak rates", DEEPSEEK_PRICES, checked="2026-12-24", cache_read=0.044),
     ModelEntry(GEMINI_WRITTEN, "gemini", True, False, False, False, 0.30, 2.50,
                "Written hints and vision planning",
                "https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite#pricing", cache_read=0.03),

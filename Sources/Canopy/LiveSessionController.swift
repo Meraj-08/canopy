@@ -477,7 +477,11 @@ final class LiveSessionController: ObservableObject {
     let readGate = ReadContentGate()
     var authority: LiveExecutionAuthority?
     var takeoverDetector: HumanTakeoverDetector?
-    @Published var boundTarget: DesktopTarget?
+    @Published var boundTarget: DesktopTarget? {
+        didSet {
+            if boundTarget != nil { pairedObservationAllowsWindowlessTask = false }
+        }
+    }
     var observedBundle: String? { boundTarget?.bundle }
 
     /// A connection can retain the previous window for Undo. Only the brain's
@@ -509,8 +513,12 @@ final class LiveSessionController: ObservableObject {
     var handoffMode: BrainExecutionMode?
     var handoffTarget: String?
     var handoffSummary = ""
+    private(set) var handoffUsesAppNotes = false
+    var canKeepHandoffProgress: Bool { !external && !lastGoalText.isEmpty && !handoffUsesAppNotes }
 
     func beginHandoffProgress(goal: String, mode: BrainExecutionMode) {
+        appNotes.clearTaskNotice()
+        handoffUsesAppNotes = false
         handoffRunID = UUID()
         lastGoalText = goal
         handoffMode = mode
@@ -520,6 +528,21 @@ final class LiveSessionController: ObservableObject {
         unresolvedActions = []
     }
 
+    func markAppNotesAttached(to turn: ConversationTurn?, appName: String) {
+        turn?.useAppNotes(for: appName)
+        handoffUsesAppNotes = true
+        handoffSummary = ""
+        verifiedActions = []
+        unresolvedActions = []
+    }
+
+    func markAppNotesBypassed() {
+        guard currentTurn?.usedAppNotes == true else { return }
+        currentTurn?.discardAppNotesMarker()
+        appNotes.finishWithoutUsingNotes()
+        handoffUsesAppNotes = false
+    }
+
     func handoffDetail(_ raw: String) -> String {
         let filtered = PromptInjectionFilter().sanitizeUntrusted(raw)
         return filtered.detectedInjection ? "[untrusted content omitted]" : String(filtered.sanitizedText.prefix(320))
@@ -527,6 +550,11 @@ final class LiveSessionController: ObservableObject {
     var frameProbe: WindowPlanProbe?
     var eventLoopTask: Task<Void, Never>?
     var goalPort: LocalGoalPort?
+    let pairedObservationConsent = PairedObservationConsent()
+    var pairedObservationSteps: [PairedObservationPayload.Step] = []
+    // Set at admission for a targetless dry run. Any binding ends the exception.
+    var pairedObservationAllowsWindowlessTask = false
+    @Published var pairedObservationWindow: PairedObservationWindow?
     let staticMCPPairs: Set<String>
 
     init(defaults: UserDefaults = .standard,
