@@ -59,8 +59,10 @@ struct SettingsViewTests {
         data.localOnly = false
         data.connected = ["plan"]
         #expect(!data.canChoose(plan))
-        #expect(data.status(plan) == "Canopy can’t yet confirm that ChatGPT plan (Codex)’s own tools are off.")
+        #expect(data.status(plan) == "Canopy can’t yet confirm that Codex’s own tools are off.")
         #expect(data.alternatives.isEmpty)
+        #expect(SettingsContent.toolName("Grok plan") == "Grok")
+        #expect(SettingsContent.toolName("Gemini plan (Antigravity)") == "Antigravity")
     }
 
     @Test func planApprovalIsCompanySpecific() {

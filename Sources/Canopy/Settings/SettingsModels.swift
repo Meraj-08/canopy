@@ -141,6 +141,14 @@ extension SettingsScreen {
 }
 
 extension SettingsContent {
+    /// "ChatGPT plan (Codex)" becomes "Codex" and "Grok plan" becomes "Grok".
+    static func toolName(_ rowName: String) -> String {
+        if let open = rowName.lastIndex(of: "("), let close = rowName.lastIndex(of: ")"), open < close {
+            return String(rowName[rowName.index(after: open)..<close])
+        }
+        return rowName.replacingOccurrences(of: " plan", with: "")
+    }
+
     func canChoose(_ row: ModelRow) -> Bool {
         guard rows.contains(row), eligible.contains(row.id), !toolsUnverified.contains(row.id) else { return false }
         switch row.state {
@@ -156,7 +164,7 @@ extension SettingsContent {
 
     func status(_ row: ModelRow) -> String {
         let company = row.company ?? row.name
-        if toolsUnverified.contains(row.id) { return "Canopy can’t yet confirm that \(row.name)’s own tools are off." }
+        if toolsUnverified.contains(row.id) { return "Canopy can’t yet confirm that \(Self.toolName(row.name))’s own tools are off." }
         switch row.state {
         case .found where plans.contains(row.id):
             return "Found on this Mac. Asks \(company) about your account only. No task or screen content is sent."
