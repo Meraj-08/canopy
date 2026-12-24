@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.providers import ProviderSpec
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
 from canopy_brain.server import BrainSession
 from canopy_brain.recovery import run_live_plan
@@ -20,7 +21,7 @@ def field(ref=1, label="Search", secure=False):
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.s = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        self.s = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         self.s.active_app = "com.apple.TextEdit"
         self.s.update_elements([field()])
         self.actions = []
@@ -76,7 +77,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_return_to_a_visited_app_requires_a_new_verified_activation(self):
         for return_status, expected in (("verified", "handoff"), ("unverified", "unverified")):
             with self.subTest(return_status=return_status):
-                session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+                session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
                 session.active_app = "com.apple.calculator"
                 session.update_elements([])
                 session.desktop = AsyncMock()
@@ -128,7 +129,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                     await self.assert_activation_is_not_repeated(goal, first, target, initial, bundles_by_name)
 
     async def assert_activation_is_not_repeated(self, goal, first, target, initial, bundles_by_name):
-        session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         session.active_app = bundles_by_name[initial]
         session.update_elements([])
         session.desktop = AsyncMock()
@@ -161,7 +162,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(drive_action_count, 1)
 
         # Fresh Background session must not inherit or replay Drive's unverified/timeout attempt.
-        bg = BrainSession(mode=ExecutionMode.BACKGROUND, target_app="com.apple.TextEdit")
+        bg = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.BACKGROUND, target_app="com.apple.TextEdit")
         bg.active_app = "com.apple.TextEdit"
         bg.update_elements([field()])
         bg.desktop = AsyncMock()
@@ -195,7 +196,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bg.mode, ExecutionMode.BACKGROUND)
 
         # Guide mode must never dispatch native input even after observation updates.
-        guide = BrainSession(mode=ExecutionMode.GUIDE)
+        guide = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.GUIDE)
         guide.active_app = "com.apple.TextEdit"
         guide.update_elements([field()])
         guide.desktop = AsyncMock()

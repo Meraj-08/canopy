@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.providers import ProviderSpec
 from canopy_brain.commands import parse_command
 from canopy_brain.dispatch import DesktopDispatch
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
@@ -21,7 +22,7 @@ def field(ref, *, enabled=True, ambiguous=False):
 
 class AXDispatchClosureTests(unittest.IsolatedAsyncioTestCase):
     def session(self):
-        session = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         session.active_app = "com.apple.Notes"
         session.scope_id = "initial-tab-and-profile"
         session.update_elements([field(1)])

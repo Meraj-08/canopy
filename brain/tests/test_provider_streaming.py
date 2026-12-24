@@ -68,10 +68,14 @@ class PlannerStreaming(unittest.IsolatedAsyncioTestCase):
             self.requests.append(request)
             return httpx.Response(200, stream=body, headers={"Content-Type": "text/event-stream"})
 
-        return ModelRouter(
-            [parse_provider_spec(vendor + ":test"), parse_provider_spec("fake:demo")],
+        from planner_fixture import FakeAdapter
+        router = ModelRouter(
+            [parse_provider_spec(vendor + ":test"), parse_provider_spec("ollama:fixture")],
             transport=httpx.MockTransport(handle), **kwargs,
         )
+
+        router.adapters[1] = FakeAdapter(router.specs[1])
+        return router
 
     async def test_audit_before_first_byte_on_failure_and_cancellation(self):
         for cancel in (False, True):
