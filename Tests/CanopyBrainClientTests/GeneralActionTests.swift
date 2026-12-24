@@ -63,6 +63,22 @@ struct GeneralActionTests {
         for missing in features { #expect(!accepts(features.filter { $0 != missing })) }
     }
 
+    @Test func browserPageIsIndependentOfAddressBarFocusAndRejectsAmbiguity() {
+        // The toolbar (1) and outer page (2) share a window. The nested frame
+        // (3) must never become the document, even when its field is focused.
+        func page(_ visible: [Int], budget: Bool = true) -> Int? {
+            BrowserPage.resolve(window: 0, withinBudget: { budget },
+                role: { $0 >= 2 ? "AXWebArea" : "AXGroup" },
+                hidden: { !visible.contains($0) },
+                children: { node, _ in (node == 0 ? [1, 2, 4] : node == 2 ? [3] : [], .complete) })
+        }
+        #expect(page([0, 1, 2, 3]) == 2)
+        #expect(page([0, 2, 3]) == 2)
+        #expect(page([0, 1, 2, 4]) == nil)
+        #expect(page([0, 1]) == nil)
+        #expect(page([0, 1, 2], budget: false) == nil)
+    }
+
     @Test func expiredScanMakesNoFurtherAccessibilityReads() {
         var calls = 0
         let source = AXNodeReader<Int>(text: { _, _ in calls += 1; return "name" },

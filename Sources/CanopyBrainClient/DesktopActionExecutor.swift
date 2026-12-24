@@ -2,6 +2,26 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+/// The address bar and the page belong to the same browser document.
+/// Stop at the outer web area so a nested frame cannot become the task target.
+enum BrowserPage {
+    static func resolve<Node: Equatable>(window: Node, withinBudget: () -> Bool,
+        role: (Node) -> String, hidden: (Node) -> Bool,
+        children: (Node, Int) -> (nodes: [Node], status: AXScanStatus)) -> Node? {
+        var pages: [Node] = []
+        let tree = AXTraversal.scan([window], limit: 160, withinBudget: withinBudget) { node, limit in
+            guard withinBudget(), !hidden(node) else { return ([], .complete) }
+            if role(node) == "AXWebArea" {
+                pages.append(node)
+                return ([], .complete)
+            }
+            return children(node, limit)
+        }
+        guard withinBudget(), tree.status == .complete, pages.count == 1 else { return nil }
+        return pages.first
+    }
+}
+
 /// Kept on the Mac. A window title alone cannot distinguish two open files,
 /// and an app can reuse a native window when the selected document changes.
 package struct EditDestination<Window: Equatable>: Equatable {
@@ -199,7 +219,8 @@ public final class DesktopActionExecutor {
               let window, let surface, surface.window == window else { return nil }
         let title = window.string(kAXTitleAttribute)
         let document = window.documentReference
-        guard surface.document == document, surface.profile.last == title else { return nil }
+        guard surface.document == document, surface.profile.last == title,
+              !ActionRisk.isBrowser(app.bundleIdentifier ?? "") || surface.webArea != nil else { return nil }
         return EditDestination(pid: app.processIdentifier, window: window, title: title, document: document,
                                webArea: surface.webArea, url: surface.url)
     }
@@ -855,7 +876,15 @@ public final class DesktopActionExecutor {
 
     private func readSurface(root: AXUIElement, window: AXUIElement, pid: pid_t) -> Surface {
         let focused = root.element(kAXFocusedUIElementAttribute)
-        let webArea = path(focused)?.first { $0.string(kAXRoleAttribute) == "AXWebArea" }
+        let webArea: AXUIElement?
+        if ActionRisk.isBrowser(app?.bundleIdentifier ?? "") {
+            let deadline = ContinuousClock.now + .milliseconds(150)
+            webArea = BrowserPage.resolve(window: window, withinBudget: { .now < deadline },
+                role: { $0.string(kAXRoleAttribute) }, hidden: { $0.bool("AXHidden") == true },
+                children: children)
+        } else {
+            webArea = path(focused)?.first { $0.string(kAXRoleAttribute) == "AXWebArea" }
+        }
         let profile = [root, window].flatMap { node in
             ["AXProfile", "AXProfileName", kAXIdentifierAttribute, kAXTitleAttribute].map { node.string($0) }
         }

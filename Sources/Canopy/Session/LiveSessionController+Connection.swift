@@ -24,6 +24,14 @@ struct GeneralActionAccess {
     var drive, consent, localOwner, localTurn, localPlanner, unpaired: Bool
     var monitor, risk, approvals, outsideLesson, outsideWatch: Bool
 
+    /// Match the helper's adaptive.clean and lesson.request entry prefixes.
+    /// Only narrows the connection. The helper still validates the actual goal.
+    static func startsLesson(_ text: String) -> Bool {
+        let clean = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let prefix = #"^(?:(?:pip|canopy)[,.:! ]+)?(?:actually,? )?(?:please )?(?:teach me|show me how to|walk me through|guide me through)\b"#
+        return clean.range(of: prefix, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     enum Reuse: Equatable { case idle, ready, limited, stop }
 
     func reuse(general: Bool) -> Reuse {
@@ -54,7 +62,8 @@ extension LiveSessionController {
             risk: DesktopActionExecutor.generalRiskReady,
             approvals: effective.confirmations &&
                 (reviewing ? !NSScreen.screens.isEmpty : reviewPanel.canPresentAction),
-            outsideLesson: lesson == nil && lessonResume == nil, outsideWatch: pipWatch.phase == .closed)
+            outsideLesson: lesson == nil && lessonResume == nil && !GeneralActionAccess.startsLesson(lastGoalText),
+            outsideWatch: pipWatch.phase == .closed)
     }
 
     private func explainLimitedDrive(mediaFirst: Bool = false) {

@@ -97,6 +97,17 @@ struct GeneralActionAccessTests {
         #expect(card.warnings.contains(ApprovalCard.othersMaySee))
     }
 
+    @Test func driveLessonsRequireTheLimitedTeachingConnection() {
+        for goal in ["Pip, teach me how to show the sidebar and toolbar in Finder",
+                     "Canopy: please teach me how to remove the background in Photoshop",
+                     "Actually, walk me through showing the ruler", "show me how to hide the toolbar",
+                     "  GUIDE   me through opening the inspector"] {
+            #expect(GeneralActionAccess.startsLesson(goal))
+        }
+        #expect(!GeneralActionAccess.startsLesson("Show the sidebar in Finder"))
+        #expect(!GeneralActionAccess.startsLesson("Type teach me in the document"))
+    }
+
     @Test func partialEchoOrNativeVetoRequiresOneLimitedHandshake() {
         let echo = ["act.general.v1", "task.progress", "task.started", "permits.hmac", "action.execute"]
         for native in [true, false] {
