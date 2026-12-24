@@ -126,8 +126,11 @@ struct LiveWorkflowTests {
         }
         #expect(all.components(separatedBy: "LiveSessionController(preferences: preferences)").count == 2)
         #expect(!all.contains(".sendCommand("))
-        #expect(all.components(separatedBy: ".submitDraft(").count == 4)
-        for file in ["CanopyApp.swift", "WorkspaceView.swift", "CanopyHUD.swift"] {
+        // The menu bar submits through the connected panel, not CanopyApp.
+        #expect(all.components(separatedBy: ".submitDraft(").count == 5)
+        #expect(sources["CanopyApp.swift"]?.contains(".submitDraft(") == false)
+        #expect(sources["Panel/ConnectedPanel.swift"]?.components(separatedBy: ".submitDraft(").count == 3)
+        for file in ["WorkspaceView.swift", "CanopyHUD.swift"] {
             #expect(sources[file]?.components(separatedBy: ".submitDraft(").count == 2)
         }
         let controller = try #require(sources["LiveSessionController.swift"])

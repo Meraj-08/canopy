@@ -115,11 +115,14 @@ struct ConnectedCommandPanel: View {
     var openSettings: () -> Void
     var hidePip: () -> Void
     var closePanel: () -> Void
+    var availableWidth: CGFloat = Theme.Size.panelWidth
     @KitState private var stopPending = false
 
     var body: some View {
         let link = connection
         CommandPanel(state: link.state, mode: $mode, text: link.draftText,
+                     width: min(link.state.task.state == .asking ? link.state.approvalWidth : Theme.Size.panelWidth,
+                                availableWidth),
                      notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
                      notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice), perform: apply) {
             ApprovalArea(session: session)

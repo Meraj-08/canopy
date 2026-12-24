@@ -20,15 +20,17 @@ struct CommandPanel<Approval: View>: View {
     let approval: Approval
     var notesLine: String? = nil
     var notesNotice: String? = nil
+    var width: CGFloat?
 
     init(state: PanelState, mode: Binding<PipMode>, text: Binding<String>, notesLine: String? = nil,
-         notesNotice: String? = nil, perform: @escaping (PanelAction) -> Void,
+         notesNotice: String? = nil, width: CGFloat? = nil, perform: @escaping (PanelAction) -> Void,
          @ViewBuilder approval: () -> Approval) {
         self.state = state
         _mode = mode
         _text = text
         self.notesLine = notesLine
         self.notesNotice = notesNotice
+        self.width = width
         self.perform = perform
         self.approval = approval()
     }
@@ -38,7 +40,7 @@ struct CommandPanel<Approval: View>: View {
     var body: some View {
         PanelContent(state: state, isCompact: false, mode: $mode, text: $text, perform: perform,
                      approval: approval, notesLine: notesLine, notesNotice: notesNotice)
-            .frame(width: state.task.state == .asking ? state.approvalWidth : Theme.Size.panelWidth)
+            .frame(width: width ?? (state.task.state == .asking ? state.approvalWidth : Theme.Size.panelWidth))
             .canopyPanelSurface(shadow: true)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Pip's panel")

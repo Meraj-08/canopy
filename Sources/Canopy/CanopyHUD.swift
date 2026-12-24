@@ -318,14 +318,21 @@ struct CanopyHUD: View {
     }
 
     private var composer: some View {
-        ConnectedCommandPanel(
-            session: liveSession, mode: $pipMode,
-            openPip: { expanded = true },
-            openHistory: { handoffToWorkspace(showHistory: true) },
-            openSettings: openSettings,
-            hidePip: hide,
-            closePanel: { expanded = false }
-        )
+        VStack(alignment: .leading, spacing: 8) {
+            if !canStop {
+                AppNotesReviewView(session: liveSession, notes: appNotes,
+                                   conversations: liveSession.conversations, draft: draft, editor: appNotesEditor)
+            }
+            ConnectedCommandPanel(
+                session: liveSession, mode: $pipMode,
+                openPip: { expanded = true },
+                openHistory: { handoffToWorkspace(showHistory: true) },
+                openSettings: openSettings,
+                hidePip: hide,
+                closePanel: { expanded = false },
+                availableWidth: maximumExpandedSize.width
+            )
+        }
     }
 
     private var messageControls: some View {
