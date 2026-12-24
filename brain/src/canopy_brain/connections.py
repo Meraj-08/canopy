@@ -68,10 +68,7 @@ _CHECK_TIMEOUT = 45
 
 
 def _tools_unverified(row: Connection) -> Connection:
-    if row.route_id == "codex-app-server":
-        return row.status("tools_unverified", subscription.tools_unverified(row.route_id).detail)
-    return row.status("tools_unverified",
-                      f"Canopy can't yet confirm that {row.name}'s own tools are off")
+    return row.status("tools_unverified", subscription.tools_unverified(row.route_id).detail)
 
 
 def _timed_out(row: Connection) -> Connection:
@@ -242,12 +239,7 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
     elif route.id == "grok-acp":
         binary = grok.resolve_grok_binary(search_path=env["PATH"])
     else:
-        binary = shutil.which("agy", path=env["PATH"])
-        if not binary:
-            binary = shutil.which("agy", path=os.pathsep.join([
-                str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
-                str(Path.home() / ".cargo/bin"),
-            ]))
+        binary = agy.resolve_agy_binary(search_path=env["PATH"])
     row = replace(row, installed=bool(binary))
     if not binary:
         if route.id == "antigravity-acp" and shutil.which("gemini", path=env["PATH"]):

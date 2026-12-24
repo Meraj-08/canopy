@@ -1,24 +1,8 @@
-"""Official Google Antigravity (`agy`) subscription adapter for Canopy Brain.
+"""Antigravity CLI installation discovery and offline ACP v1 protocol support.
 
-Uses only documented Antigravity CLI and Agent Client Protocol (ACP v1)
-interfaces:
-- Interactive fast browser sign-in: ``agy login`` (or ``agy login --no-browser``
-  / ``agy acp --login`` for headless/SSH terminals)
-- Non-interactive sign-in status: ``agy login --status``
-- Subscription quota status: ``agy usage --json``
-- Isolated planner inference: ``agy acp --stdio --sandbox --disable-telemetry``
-
-Security & billing invariants:
-- Never extracts credentials or inspects OS keyrings or secret files.
-- Strips metered Gemini API key and Vertex/ADC environment variables so the
-  subprocess cannot silently fall back to metered billing.
-- Rejects Gemini API key mode (``modelProvider == "gemini"``) and blocks
-  readiness when AI credit overages (``useG1Credits`` / ``useAiCredits``) or
-  Pay-As-You-Go billing are enabled or unverifiable.
-- Denies all ACP filesystem, terminal, permission, and tool-call requests and
-  isolates every planner turn in an empty temporary workspace with no MCP
-  servers.
-- Never includes raw provider payloads or secrets in ``SubscriptionError``.
+The terminal sandbox does not attest the agent's native tools or billing.
+Only injected transports with explicit fixture settings can exercise account
+and planner operations. Never infer a subscription from a CLI login alone.
 """
 
 from __future__ import annotations
@@ -82,7 +66,7 @@ ANTIGRAVITY_ACP_ROUTE = Route(
     billing_options=(Billing.INCLUDED,),
     privacy=Privacy.PROVIDER,
     docs=OFFICIAL_DOCS,
-    setup="Install Antigravity CLI (`agy`), sign in with `agy login`, and keep AI credit overages disabled.",
+    setup="Antigravity is unavailable until Canopy can verify tool isolation and subscription billing.",
     acp_command=("agy", "acp"),
 )
 
@@ -197,7 +181,7 @@ class UsageSnapshot:
     pay_as_you_go: bool = False
 
 
-def resolve_agy_binary(explicit: str | None = None) -> str | None:
+def resolve_agy_binary(explicit: str | None = None, *, search_path: str | None = None) -> str | None:
     """Resolve the installed ``agy`` executable from explicit path, PATH, or standard locations."""
     if explicit:
         candidate = Path(explicit).expanduser()
@@ -206,21 +190,13 @@ def resolve_agy_binary(explicit: str | None = None) -> str | None:
         found = shutil.which(explicit)
         return str(Path(found).resolve()) if found else None
 
-    found = shutil.which("agy")
-    if found:
-        return str(Path(found).resolve())
-
+    path = os.environ.get("PATH", "") if search_path is None else search_path
+    paths = [part for part in path.split(os.pathsep) if os.path.isabs(part)]
     home = Path.home()
-    candidates = (
-        home / ".local" / "bin" / "agy",
-        Path("/opt/homebrew/bin/agy"),
-        Path("/usr/local/bin/agy"),
-        home / ".cargo" / "bin" / "agy",
-    )
-    for path in candidates:
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path.resolve())
-    return None
+    paths.extend(str(home / folder / "bin") for folder in (".local", ".cargo", ".npm-global", ".npm", ".volta"))
+    paths.extend(("/opt/homebrew/bin", "/usr/local/bin"))
+    found = shutil.which("agy", path=os.pathsep.join(paths))
+    return str(Path(found).resolve()) if found else None
 
 
 def _sanitized_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -327,52 +303,9 @@ def build_login_plan(
     )
 
 
-async def _default_command_runner(
-    argv: Sequence[str],
-    env: Mapping[str, str],
-    timeout: float,
-) -> CommandResult:
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=dict(env),
-    )
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.CancelledError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        await proc.wait()
-        raise
-    except asyncio.TimeoutError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        with suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        raise SubscriptionError("timeout", "Antigravity CLI command timed out.") from None
-    return (
-        int(proc.returncode if proc.returncode is not None else 1),
-        stdout_b.decode("utf-8", errors="replace"),
-        stderr_b.decode("utf-8", errors="replace"),
-    )
-
-
-async def _default_interactive_runner(
-    argv: Sequence[str],
-    env: Mapping[str, str],
-    timeout: float,
-) -> int:
-    proc = await asyncio.create_subprocess_exec(*argv, env=dict(env))
-    try:
-        return int(await asyncio.wait_for(proc.wait(), timeout=timeout))
-    except asyncio.TimeoutError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        with suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        raise SubscriptionError("auth_required", "Antigravity sign-in timed out.") from None
+def _unverified() -> SubscriptionError:
+    from .subscription import tools_unverified
+    return tools_unverified(ROUTE_ID)
 
 
 async def check_auth_status(
@@ -394,6 +327,8 @@ async def check_auth_status(
             detail="Antigravity CLI (`agy`) is not installed.",
         )
 
+    if command_runner is None or settings_path is None:
+        raise _unverified()
     settings = _read_cli_settings(settings_path)
     if settings.api_key_mode:
         return AuthStatus(
@@ -404,9 +339,8 @@ async def check_auth_status(
             detail="Antigravity CLI is configured for Gemini API key mode; switch back to Google Account sign-in.",
         )
 
-    runner = command_runner or _default_command_runner
     try:
-        rc, _, _ = await runner((resolved, "login", "--status"), _sanitized_env(env), timeout)
+        rc, _, _ = await command_runner((resolved, "login", "--status"), _sanitized_env(env), timeout)
     except SubscriptionError as exc:
         return AuthStatus(
             route_id=ROUTE_ID,
@@ -453,15 +387,16 @@ async def login(
     env: Mapping[str, str] | None = None,
     timeout: float = 300.0,
 ) -> LoginResult:
-    """Run Antigravity's official interactive sign-in command (fast browser flow by default)."""
+    """Exercise the login protocol only through an injected runner."""
     plan = build_login_plan(
         no_browser=no_browser,
         terminal_acp_login=terminal_acp_login,
         binary=binary,
     )
-    runner = interactive_runner or _default_interactive_runner
+    if interactive_runner is None:
+        raise _unverified()
     try:
-        rc = await runner(plan.argv, _sanitized_env(env), timeout)
+        rc = await interactive_runner(plan.argv, _sanitized_env(env), timeout)
     except SubscriptionError:
         raise
     except OSError:
@@ -618,6 +553,7 @@ def parse_usage_payload(raw_text: str) -> UsageSnapshot:
             "use_g1_credits",
             "useAiCredits",
             "use_ai_credits",
+            "enableAiCreditOverages",
             "overageEnabled",
             "overage_enabled",
             "payAsYouGo",
@@ -627,14 +563,16 @@ def parse_usage_payload(raw_text: str) -> UsageSnapshot:
             "creditsEnabled",
             "credits_enabled",
         ):
-            val = node.get(key)
-            if isinstance(val, bool):
-                if val:
-                    overage_or_payg = True
-                    if key in {"payAsYouGo", "pay_as_you_go"}:
-                        pay_as_you_go = True
-                else:
-                    overage_disabled_flags.append(True)
+            if key not in node:
+                continue
+            payg_field = key in {"payAsYouGo", "pay_as_you_go"}
+            if node[key] is not False:
+                # Unknown encodings cannot prove that paid fallback is off.
+                overage_or_payg = True
+                if payg_field:
+                    pay_as_you_go = True
+            elif not payg_field:
+                overage_disabled_flags.append(True)
 
         for key in ("plan", "planType", "plan_type", "billingMode", "billing_mode", "tier", "accountType"):
             val = node.get(key)
@@ -705,60 +643,55 @@ def classify_acp_error(code: int | None, message: str = "") -> SubscriptionError
     )
 
 
-def _extract_model_config_option(
-    result: Mapping[str, Any],
-) -> tuple[str, tuple[tuple[str, str], ...], str | None]:
-    """Parse ACP v1 ``configOptions`` for the model select picker.
-
-    Returns ``(config_id, ((model_id, display_name), ...), current_model)``.
-    """
+def _select_option(result: Mapping[str, Any], names: set[str]):
+    """Require a unique ACP select by ID or category, including grouped choices."""
     options = result.get("configOptions")
     if not isinstance(options, list):
         return "", (), None
-
-    model_option: Mapping[str, Any] | None = None
-    for option in options:
-        if not isinstance(option, Mapping):
-            continue
-        if option.get("type") != "select":
-            continue
-        opt_id = str(option.get("id") or "").strip()
-        opt_cat = str(option.get("category") or "").strip().lower()
-        if opt_id == "model" or opt_cat == "model":
-            model_option = option
-            break
-
-    if model_option is None:
+    matches = [o for o in options if isinstance(o, Mapping)
+               and any(isinstance(v, str) and v in names for v in (o.get("id"), o.get("category")))]
+    if len(matches) != 1 or matches[0].get("type") != "select":
         return "", (), None
+    model_option = matches[0]
+    config_id = model_option.get("id")
+    if not isinstance(config_id, str) or not config_id:
+        return "", (), None
+    current_model = model_option.get("currentValue")
+    if not isinstance(current_model, str):
+        current_model = None
 
-    config_id = str(model_option.get("id") or "").strip()
-    current_raw = model_option.get("currentValue")
-    current_model = str(current_raw).strip() if isinstance(current_raw, str) and current_raw.strip() else None
+    choices: dict[str, str] = {}
+    rows = model_option.get("options")
+    if not isinstance(rows, list):
+        return "", (), None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return "", (), None
+        group = row.get("options", [row])
+        if not isinstance(group, list):
+            return "", (), None
+        for choice in group:
+            if not isinstance(choice, Mapping):
+                return "", (), None
+            value = choice.get("value")
+            if not isinstance(value, str) or not value or value.strip() != value or value in choices:
+                return "", (), None
+            choices[value] = str(choice.get("name") or value)
+    return config_id, tuple(choices.items()), current_model
 
-    choices: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    raw_choices = model_option.get("options")
-    if isinstance(raw_choices, list):
-        for item in raw_choices:
-            if not isinstance(item, Mapping):
-                continue
-            if "options" in item and isinstance(item["options"], list):
-                for sub in item["options"]:
-                    if not isinstance(sub, Mapping):
-                        continue
-                    val = str(sub.get("value") or "").strip()
-                    if val and val not in seen:
-                        seen.add(val)
-                        name = str(sub.get("name") or val).strip()
-                        choices.append((val, name))
-            else:
-                val = str(item.get("value") or "").strip()
-                if val and val not in seen:
-                    seen.add(val)
-                    name = str(item.get("name") or val).strip()
-                    choices.append((val, name))
 
-    return config_id, tuple(choices), current_model
+_LEVELS = {"thought_level", "thinking_level"}
+_VARIANT = re.compile(r"(gemini-[a-z0-9.-]+)-(minimal|low|medium|high|xhigh)")
+
+
+def _variants(output: str) -> tuple[str, ...]:
+    """Only named Gemini variants from the CLI table, never diagnostics or routers."""
+    ids = {}
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", output).splitlines():
+        fields = line.split(maxsplit=1)
+        if len(fields) == 2 and _VARIANT.fullmatch(fields[0]) and not _is_router_model(*fields):
+            ids[fields[0]] = None
+    return tuple(ids)
 
 
 def _format_planner_prompt(system: str, user: str) -> str:
@@ -800,7 +733,7 @@ class AntigravitySubscriptionAdapter:
     ) -> None:
         self._explicit_binary = binary
         self._settings_path = settings_path
-        self._command_runner = command_runner or _default_command_runner
+        self._command_runner = command_runner
         self._process_factory = process_factory
         self._env = env
         self._timeout = timeout
@@ -820,6 +753,8 @@ class AntigravitySubscriptionAdapter:
         self._session_id: str | None = None
         self._model_config_id: str = ""
         self._current_model: str | None = None
+        self._variants: tuple[str, ...] = ()
+        self._session_options: Mapping[str, Any] = {}
         self._offered_models: frozenset[str] = frozenset()
         self._session_used = False
         self._closed = False
@@ -838,6 +773,8 @@ class AntigravitySubscriptionAdapter:
         if not resolved:
             return RouteEvidence(route_id=ROUTE_ID, available=False)
 
+        if self._process_factory is None or self._command_runner is None or self._settings_path is None:
+            raise _unverified()
         settings = _read_cli_settings(self._settings_path)
         if settings.api_key_mode:
             return RouteEvidence(route_id=ROUTE_ID, available=False, identity=None, billing=None)
@@ -905,12 +842,13 @@ class AntigravitySubscriptionAdapter:
         if not session_id:
             raise SubscriptionError("unavailable", "Antigravity ACP server did not return a session identifier.")
 
-        config_id, choices, current_model = _extract_model_config_option(session_res)
-        self._session_id = session_id
-        self._model_config_id = config_id
-        self._current_model = current_model
-        self._offered_models = frozenset(model_id for model_id, _ in choices)
-        self._session_used = False
+        # CLI and ACP releases differ. A CLI listing alone is never a model offer.
+        if _select_option(session_res, _LEVELS)[0]:
+            rc, output, _ = await self._command_runner((resolved, "models"), sanitized, min(self._timeout, 10))
+            self._variants = _variants(output) if rc == 0 else ()
+        choices = self._record_session(session_id, session_res)
+        config_id = self._model_config_id
+        current_model = self._current_model
 
         caps = {Capability.TEXT}
         if self._image_input_supported:
@@ -984,6 +922,8 @@ class AntigravitySubscriptionAdapter:
         if self._closed:
             raise SubscriptionError("unavailable", "Antigravity subscription adapter is closed.")
 
+        if self._process_factory is None:
+            raise _unverified()
         encoded_images: list[tuple[str, bytes]] = []
         for img in images:
             if not isinstance(img, (bytes, bytearray)):
@@ -1040,15 +980,9 @@ class AntigravitySubscriptionAdapter:
             await self._open_fresh_session()
 
         assert self._session_id is not None
-        if self._current_model != model:
-            selection = AcpModelSelection(self._session_id, self._model_config_id, model)
-            confirmed = await selection.configure(self._rpc_request)
-            if not confirmed:
-                raise SubscriptionError(
-                    "model_pin_unverified",
-                    "Antigravity ACP did not confirm the exact requested model.",
-                )
-            self._current_model = model
+        if model not in self._offered_models:
+            raise SubscriptionError("model_pin_unverified", "Antigravity changed its available models.")
+        await self._confirm_model(model)
 
         prompt_blocks: list[dict[str, Any]] = [
             {"type": "text", "text": _format_planner_prompt(system, user)},
@@ -1063,7 +997,8 @@ class AntigravitySubscriptionAdapter:
             )
 
         self._turn_chunks = []
-        self._turn_tool_violation = False
+        if self._turn_tool_violation:
+            raise SubscriptionError("unexpected_tool_call", "Antigravity requested a tool during setup.")
         self._active_turn_session_id = self._session_id
         self._session_used = True
         try:
@@ -1142,6 +1077,8 @@ class AntigravitySubscriptionAdapter:
         return self._tempdir.name
 
     async def _probe_usage(self, binary: str, env: Mapping[str, str]) -> UsageSnapshot | None:
+        if self._command_runner is None:
+            raise _unverified()
         try:
             rc, stdout, stderr = await self._command_runner(
                 (binary, "usage", "--json"),
@@ -1175,7 +1112,7 @@ class AntigravitySubscriptionAdapter:
         # servers are disabled. Never spawn it, even for model discovery.
         # The injected transport is used only by offline protocol fixtures.
         if self._process_factory is None:
-            raise SubscriptionError("tools_unverified", "Antigravity cannot verify that tools are disabled.")
+            raise _unverified()
         argv = [binary, "acp", "--stdio", "--disable-telemetry", "--include-default-customizations=false"]
         if self._sandbox:
             argv.append("--sandbox")
@@ -1193,13 +1130,57 @@ class AntigravitySubscriptionAdapter:
         session_id = str(session_res.get("sessionId") or "").strip()
         if not session_id:
             raise SubscriptionError("unavailable", "Antigravity ACP server did not return a session identifier.")
-        config_id, choices, current_model = _extract_model_config_option(session_res)
+        self._record_session(session_id, session_res)
+
+    def _record_session(self, session_id: str, result: Mapping[str, Any]):
         self._session_id = session_id
-        self._model_config_id = config_id or self._model_config_id
-        self._current_model = current_model
-        if choices:
-            self._offered_models = frozenset(model_id for model_id, _ in choices)
+        self._session_options = result
         self._session_used = False
+        config, choices, current = _select_option(result, {"model"})
+        self._model_config_id = config
+        self._current_model = current
+        _, levels, level = _select_option(result, _LEVELS)
+        bases = dict(choices)
+        offered = dict(bases)
+        for variant in self._variants:
+            base, effort = variant.rsplit("-", 1)
+            if (variant not in bases and base in bases and effort in dict(levels)
+                    and not _is_router_model(base, bases[base])):
+                offered[variant] = variant
+                if current == base and level == effort:
+                    self._current_model = variant
+        self._offered_models = frozenset(k for k, label in offered.items() if not _is_router_model(k, label))
+        return tuple(offered.items())
+
+    async def _confirm_model(self, model: str) -> None:
+        """Require correlated readback of the base and level before any prompt."""
+        assert self._session_id is not None
+        error = SubscriptionError("model_pin_unverified", "Antigravity did not confirm the exact model and level.")
+        result = self._session_options
+        key, choices, current = _select_option(result, {"model"})
+        base, effort = (model, None) if model in dict(choices) else model.rsplit("-", 1)
+        if not key or base not in dict(choices):
+            raise error
+        if current != base:
+            selection = AcpModelSelection(self._session_id, key, base)
+            result = await self._rpc_request(selection.method, selection.params())
+            if not selection.confirmed_by(result):
+                raise error
+        if effort:
+            level_key, levels, active = _select_option(result, _LEVELS)
+            if not level_key or level_key == key or effort not in dict(levels):
+                raise error
+            if active != effort:
+                selection = AcpModelSelection(self._session_id, level_key, effort)
+                result = await self._rpc_request(selection.method, selection.params())
+            confirmed_key, confirmed_levels, confirmed_level = _select_option(result, _LEVELS)
+            if confirmed_key != level_key or confirmed_level != effort or effort not in dict(confirmed_levels):
+                raise error
+        confirmed_key, confirmed_models, confirmed_model = _select_option(result, {"model"})
+        label = dict(confirmed_models).get(base)
+        if confirmed_key != key or confirmed_model != base or not label or _is_router_model(base, label):
+            raise error
+        self._current_model = model
 
     async def _send_json(self, payload: Mapping[str, Any]) -> None:
         if self._proc is None or self._proc.stdin is None:

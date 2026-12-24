@@ -191,7 +191,7 @@ final class ModelConnections: ObservableObject {
         let name = ModelIdentity.plans[connection.id] ?? connection.name
         var entry = Entry(row: ModelRow(id: connection.id, name: name, company: plan.recipient, state: .found), kind: .plan)
         // A stale sign-in or billing result cannot override the current catalog.
-        if plan == .codex, connection.code != .notInstalled,
+        if plan == .codex || plan == .antigravity, connection.code != .notInstalled,
            let reason = PlannerModelCatalog.subscriptionProviders.first(where: { $0.id == connection.id })?.unavailableReason {
             entry.toolsUnverified = true
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))

@@ -9,6 +9,11 @@ public enum ModelAccountCheck: String, Sendable {
     case antigravity = "antigravity-acp"
     case grok = "grok-acp"
 
+    public static let antigravityUnavailable = """
+    Canopy can’t verify that Antigravity’s built-in tools are off or that requests stay within your Google plan. \
+    Choose another model.
+    """
+
     public var recipient: String {
         switch self {
         case .codex: "OpenAI"

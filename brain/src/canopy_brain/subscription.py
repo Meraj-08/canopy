@@ -33,7 +33,13 @@ class SubscriptionError(RuntimeError):
 def tools_unverified(route_id: str) -> SubscriptionError:
     if route_id in {"codex-app-server", "codex-acp"}:
         return SubscriptionError("tools_unverified", "Canopy could not verify Codex on this Mac.")
-    name = {"grok-acp": "Grok", "antigravity-acp": "Gemini via Antigravity"}.get(route_id, "Codex")
+    if route_id == "antigravity-acp":
+        return SubscriptionError(
+            "tools_unverified",
+            "Canopy can’t verify that Antigravity’s built-in tools are off or that requests stay within "
+            "your Google plan. Choose another model.",
+        )
+    name = "Grok" if route_id == "grok-acp" else "Codex"
     return SubscriptionError("tools_unverified", f"Canopy can't yet confirm that {name}'s own tools are off")
 
 

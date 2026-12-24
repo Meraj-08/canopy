@@ -498,6 +498,24 @@ struct StartupTests {
         #expect(LiveSessionController.canBackUp(key, with: model("gemini:d")))
     }
 
+    @Test func staleAntigravitySelectionCannotEnableAccountAccess() async throws {
+        try await mac { mac in
+            let id = ModelAccountCheck.antigravity.rawValue
+            let stale = ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"signed_in":true,"usable":true,"code":"ready","detail":"Ready","models":["fixture"],"provider_spec":"antigravity-acp:fixture"}"#)
+            mac.checks.findings = ModelFindings(connections: [stale])
+            let run = mac.launch()
+            await run.connections.look().value
+            let entry = try #require(run.connections.entry(id))
+            #expect(entry.toolsUnverified && !entry.canUse)
+            #expect(entry.selection == nil)
+            #expect(run.connections.signIn(id) == nil)
+            #expect(run.connections.use(id, agreed: true) == nil)
+            run.settings.refresh()
+            #expect(run.settings.content.status(entry.row).contains(ModelAccountCheck.antigravityUnavailable))
+            #expect(!run.settings.content.canChoose(entry.row))
+        }
+    }
+
     @Test func codexRequiresAgreementAndWithdrawalClearsIt() async throws {
         try await mac { mac in
             let unsupported = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"signed_in":true,"usable":false,"code":"account_address_unsupported","detail":"fixture","models":[]}"#)

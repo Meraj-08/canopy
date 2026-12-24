@@ -23,7 +23,7 @@ struct PlannerCatalogProvider: Identifiable {
 final class PlannerModelCatalog: ObservableObject {
     static let subscriptionProviders: [PlannerCatalogProvider] = [
         .init(id: "codex-app-server", title: "Codex", isLocal: false, canSignIn: true),
-        .init(id: "antigravity-acp", title: "Antigravity", isLocal: false, canSignIn: false, unavailableReason: "Canopy can’t confirm that Antigravity’s tools are off."),
+        .init(id: "antigravity-acp", title: "Antigravity", isLocal: false, canSignIn: false, unavailableReason: ModelAccountCheck.antigravityUnavailable),
         .init(id: "grok-acp", title: "Grok", isLocal: false, canSignIn: false, unavailableReason: "Canopy can’t confirm that Grok’s tools are off."),
         .init(
             id: "claude-code", title: "Claude Code", isLocal: false, canSignIn: false,
