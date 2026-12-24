@@ -800,6 +800,29 @@ struct HistoryTests {
         }
     }
 
+    @Test func retryPreservesConflictingResultAndAdoptsNewRevision() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Removed elsewhere")
+        let id = try #require(kit.store.begin(goal: "Pending", mode: "Act"))
+        let newer = Data(#"{"version":1,"conversations":[]}"#.utf8)
+        try ConversationHistoryFile(url: kit.file).write(newer)
+        kit.store.finish(id, status: .completed)
+        #expect(kit.store.failure == .changed && kit.store.unsavedFinish)
+        kit.model.retry()
+        #expect(kit.store.failure == nil && !kit.store.unsavedFinish && kit.store.conversations.isEmpty)
+        #expect(try Data(contentsOf: kit.file) == newer)
+        let previous = kit.archiveFolder.appendingPathComponent("Previous History")
+        let names = try FileManager.default.contentsOfDirectory(atPath: previous.path)
+        let result = try #require(names.first { $0.hasSuffix("-unsaved.json") })
+        let data = try Data(contentsOf: previous.appendingPathComponent(result))
+        let entries = try JSONDecoder().decode([ConversationEntry].self, from: data)
+        #expect(entries.map(\.id) == [id] && entries.first?.status == .completed)
+        addTask(kit.store, "Next")
+        kit.store.reload()
+        #expect(kit.store.conversations.map(\.title) == ["Next"])
+    }
+
     @Test func externalRevisionRefusesSaveAndClear() throws {
         let kit = kit()
         defer { try? FileManager.default.removeItem(at: kit.folder) }

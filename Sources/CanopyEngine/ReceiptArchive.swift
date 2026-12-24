@@ -367,6 +367,19 @@ public final class ReceiptArchive {
         return fd
     }
 
+    /// Keep a conflicting terminal result outside the live history. Explicit
+    /// deletion removes these files along with other set-aside results.
+    package func preserveUnsavedResults(_ data: Data) throws {
+        guard let dir = try folder(create: false) else { throw Failure.unavailable }
+        defer { Darwin.close(dir) }
+        try withLock(dir) {
+            guard let previous = try Self.previousDirectory(dir, create: true) else { throw Failure.unavailable }
+            defer { Darwin.close(previous) }
+            try Self.replace(data, in: previous, original: nil,
+                             name: UUID().uuidString + "-unsaved.json", limit: 16 * Self.maxBytes)
+        }
+    }
+
     /// Only after explicit confirmation. Copy every source before changing either
     /// live file. Unreadable bytes remain available in Previous History.
     package func startFresh(tasks: Data?, unsaved: Data? = nil, resetTasks: () throws -> Void) throws {
