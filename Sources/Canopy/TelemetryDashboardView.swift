@@ -93,7 +93,7 @@ public struct TelemetryDashboardView: View {
     private var header: some View {
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("What Canopy did")
+                Text("Activity details")
                     .font(.title2.bold())
                     .foregroundStyle(Look.primary)
                 Text(model.isTaskActive ? "Working on a task now." : "A record of tasks run on this Mac.")
@@ -121,7 +121,7 @@ public struct TelemetryDashboardView: View {
             Image(systemName: "clock")
                 .font(.system(size: 34))
                 .foregroundStyle(Look.secondary)
-            Text("Nothing here yet")
+            Text("Nothing recorded yet.")
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(Look.primary)
             Text("When Canopy runs a task, you’ll see what it did, how long it took, what it cost, and which model helped.")
