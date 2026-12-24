@@ -102,10 +102,11 @@ struct AppNotesTests {
         let editor = try target()
         var current = editor
         try notes.setNormalTasksEnabled(true)
-        let context = try #require(notes.taskContext(
+        let receivedContext = notes.taskContext(
             target: editor, currentTarget: editor, isPrivate: false, revision: notes.revision,
             providers: ["ollama:fixture"], allowedCompany: { _ in false }
-        ))
+        )
+        let context = try #require(receivedContext)
         var stopped = false
         notes.trackTask(context, isRunning: { true }, isCurrent: { current == editor }, revoke: { stopped = true })
         current = try target(bundle: "example.other")
