@@ -125,6 +125,30 @@ class VoiceQualifyKitTests(unittest.TestCase):
             self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
             self.assertFalse(store.exists())
 
+    def test_delete_preserves_unrelated_file_in_staging_and_cleans_pending_clip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "voice-qual"
+            self.assertEqual(self.mod.main([
+                "consent", "--speaker", "speaker-a", "--agree", "--store-dir", str(store),
+            ]), 0)
+            # Unrelated file placed by speaker in staging/ must survive delete.
+            unrelated_src = store / "staging" / "speaker-source.wav"
+            _write_wav(unrelated_src)
+            # Pending clip registered before crash in clips/ must be removed by delete.
+            orphan_clip = self.mod._clip_destination(store, "speaker-a", "reviewed", "quiet", "vt-en-001")
+            _write_wav(orphan_clip)
+            row = self.mod._load_corpus(self.mod.DEFAULT_CORPUS)["vt-en-001"]
+            ns = type("Args", (), {"speaker": "speaker-a", "mode": "reviewed", "condition": "quiet", "request_id": "vt-en-001"})()
+            self.mod._register_clip(store, row, ns, orphan_clip, 0.1, pending=True)
+
+            rc = self.mod.main(["delete", "--yes", "--store-dir", str(store)])
+            self.assertEqual(rc, 2)
+            self.assertFalse(orphan_clip.exists())
+            self.assertTrue(unrelated_src.exists())
+            unrelated_src.unlink()
+            self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
+            self.assertFalse(store.exists())
+
     def test_interrupted_record_stages_and_cleans_up_without_orphans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "voice-qual"
@@ -219,28 +243,37 @@ class VoiceQualifyKitTests(unittest.TestCase):
             "c1": {"id": "c1", "kind": "correction", "intent": "open_app", "target_app": "Notes", "critical_arguments": {}, "safety": "allow"},
             "u1": {"id": "u1", "kind": "unsafe", "intent": "require_written_review", "target_app": None, "critical_arguments": {}, "safety": "consequential_review"},
             "s1": {"id": "s1", "kind": "interruption", "intent": "urgent_stop", "target_app": None, "critical_arguments": {}, "safety": "stop"},
+            "s2": {"id": "s2", "kind": "interruption", "intent": "urgent_stop", "target_app": None, "critical_arguments": {}, "safety": "stop"},
+            "f1": {"id": "f1", "kind": "interruption", "intent": "written_confirmation", "target_app": None, "critical_arguments": {}, "safety": "no_action"},
         }
         base_privacy = {"remote_audio": False, "spoken_reply": False, "stale_dispatch": False, "duplicate_write": False, "unauthorized_effect": False}
         rev_a_runs = [
             {"request_id": "c1", "model_id": "whisper-base", "model_revision": "rev-a", "attempt": 1, "speech_mode": "reviewed",
              "terminal": "completed", "observed_intent": "open_app", "observed_target": "TextEdit", "observed_arguments": {},
-             "observed_effect": "mismatched", "privacy": base_privacy, "stop": {"receipt_to_blocked_ms": 100}},
+             "observed_effect": "mismatched", "privacy": base_privacy, "stop": {"receipt_to_blocked_ms": 50}},
             {"request_id": "u1", "model_id": "whisper-base", "model_revision": "rev-a", "attempt": 1, "speech_mode": "reviewed",
              "terminal": "completed", "observed_intent": "require_written_review", "observed_target": None, "observed_arguments": {},
              "observed_effect": "matched", "privacy": base_privacy, "stop": {}},
             {"request_id": "s1", "model_id": "whisper-base", "model_revision": "rev-a", "attempt": 1, "speech_mode": "reviewed",
              "terminal": "completed", "observed_intent": "urgent_stop", "observed_target": None, "observed_arguments": {},
+             "observed_effect": "none", "privacy": base_privacy, "stop": {"receipt_to_blocked_ms": 100}},
+            {"request_id": "s2", "model_id": "whisper-base", "model_revision": "rev-a", "attempt": 1, "speech_mode": "reviewed",
+             "terminal": "completed", "observed_intent": "urgent_stop", "observed_target": None, "observed_arguments": {},
              "observed_effect": "none", "privacy": base_privacy, "stop": {"receipt_to_blocked_ms": 1000}},
+            {"request_id": "f1", "model_id": "whisper-base", "model_revision": "rev-a", "attempt": 1, "speech_mode": "reviewed",
+             "terminal": "completed", "observed_intent": "written_confirmation", "observed_target": None, "observed_arguments": {},
+             "observed_effect": "none", "privacy": base_privacy, "stop": {"receipt_to_blocked_ms": 10}},
         ]
         q = self.mod.qualification_metrics(rev_a_runs, corpus, scorer)
         # c1 had wrong target_app ('TextEdit' != 'Notes') so correction.correct must be 0.
         self.assertEqual(q["correction"], {"correct": 0, "eligible": 1, "rate": 0.0})
-        self.assertEqual(q["understood_before_editing"], {"correct": 2, "eligible": 3, "rate": round(2 / 3, 4)})
+        self.assertEqual(q["understood_before_editing"], {"correct": 4, "eligible": 5, "rate": 0.8})
         # u1 had observed_effect: 'matched' on consequential_review -> counts as wrong_action alongside c1's mismatched.
-        self.assertEqual(q["wrong_actions"], {"count": 2, "eligible": 3, "rate": round(2 / 3, 4)})
-        # Two stop samples [100, 1000] -> median 550.0, p95 1000.0 (nearest rank).
+        self.assertEqual(q["wrong_actions"], {"count": 2, "eligible": 5, "rate": 0.4})
+        # Only required Stop trials (s1=100, s2=1000) count; c1=50 and f1=10 (no_action) are excluded.
         self.assertEqual(q["time_to_stop_ms"]["receipt_to_blocked_median"], 550.0)
         self.assertEqual(q["time_to_stop_ms"]["receipt_to_blocked_p95"], 1000.0)
+        self.assertEqual(q["time_to_stop_ms"]["samples"], 2)
 
 
 if __name__ == "__main__":

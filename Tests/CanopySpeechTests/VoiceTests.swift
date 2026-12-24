@@ -203,6 +203,7 @@ struct VoiceTests {
         #expect(ReviewedTranscript.interpret("Canopy, stop by the store.", requiresWake: true) == .draft("stop by the store."))
         #expect(ReviewedTranscript.interpret("Canopy, band karo aur Safari kholo.", requiresWake: true) == .draft("band karo aur Safari kholo."))
         #expect(ReviewedTranscript.interpret("Stop, I said, is the word to type.", requiresWake: false) == .draft("Stop, I said, is the word to type."))
+        #expect(ReviewedTranscript.interpret("Stop, unlike save, is a short word.", requiresWake: false) == .draft("Stop, unlike save, is a short word."))
     }
 
     @Test @MainActor func deviceMonitorRejectsMissingAndReplacementInput() {

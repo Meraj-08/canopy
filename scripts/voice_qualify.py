@@ -235,8 +235,22 @@ def _record_audio(dest: Path, duration_s: int) -> None:
     os.chmod(dest, 0o600)
 
 
-def _register_clip(store_dir: Path, row: dict, args: argparse.Namespace, dest: Path, duration_s: float) -> None:
-    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": []})
+def _register_staging(store_dir: Path, staged: Path) -> None:
+    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": []})
+    staging = [p for p in manifest.get("staging", []) if p != str(staged)]
+    staging.append(str(staged))
+    manifest["staging"] = staging
+    _write_json(_manifest_path(store_dir), manifest)
+
+
+def _unregister_staging(store_dir: Path, staged: Path) -> None:
+    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": []})
+    manifest["staging"] = [p for p in manifest.get("staging", []) if p != str(staged)]
+    _write_json(_manifest_path(store_dir), manifest)
+
+
+def _register_clip(store_dir: Path, row: dict, args: argparse.Namespace, dest: Path, duration_s: float | None, *, pending: bool = False) -> None:
+    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": []})
     clips = [
         clip for clip in manifest.get("clips", [])
         if not (
@@ -255,9 +269,16 @@ def _register_clip(store_dir: Path, row: dict, args: argparse.Namespace, dest: P
         "acoustic_condition": args.condition,
         "duration_s": duration_s,
         "path": str(dest),
+        "status": "pending" if pending else "recorded",
         "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
     })
     manifest["clips"] = clips
+    _write_json(_manifest_path(store_dir), manifest)
+
+
+def _unregister_clip(store_dir: Path, dest: Path) -> None:
+    manifest = _load_json_dict(_manifest_path(store_dir), {"clips": [], "staging": []})
+    manifest["clips"] = [clip for clip in manifest.get("clips", []) if clip.get("path") != str(dest)]
     _write_json(_manifest_path(store_dir), manifest)
 
 
@@ -273,6 +294,8 @@ def cmd_record(args: argparse.Namespace) -> int:
     print(f"Prompt [{row['language']} / {row['kind']} / {args.condition}]: {row['utterance']}")
     staged = _staging_destination(store_dir, speaker, args.mode, args.condition, request_id)
     dest = _clip_destination(store_dir, speaker, args.mode, args.condition, request_id)
+    published = False
+    _register_staging(store_dir, staged)
     try:
         _record_audio(staged, args.duration)
         duration_s = _validate_wav(staged)
@@ -280,12 +303,19 @@ def cmd_record(args: argparse.Namespace) -> int:
         for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
             if rel_parent.exists():
                 os.chmod(rel_parent, 0o700)
+        _register_clip(store_dir, row, args, dest, duration_s, pending=True)
         os.replace(staged, dest)
+        published = True
         os.chmod(dest, 0o600)
-        _register_clip(store_dir, row, args, dest, duration_s)
+        _register_clip(store_dir, row, args, dest, duration_s, pending=False)
+    except Exception:
+        if not published:
+            _unregister_clip(store_dir, dest)
+        raise
     finally:
         if staged.exists() and not staged.is_symlink():
             staged.unlink()
+        _unregister_staging(store_dir, staged)
     print(f"Saved {dest} ({duration_s}s)")
     return 0
 
@@ -305,9 +335,15 @@ def cmd_import_clip(args: argparse.Namespace) -> int:
     for rel_parent in (dest.parent, dest.parent.parent, dest.parent.parent.parent, store_dir / "clips"):
         if rel_parent.exists():
             os.chmod(rel_parent, 0o700)
-    shutil.copy2(src, dest)
-    os.chmod(dest, 0o600)
-    _register_clip(store_dir, corpus[request_id], args, dest, duration_s)
+    _register_clip(store_dir, corpus[request_id], args, dest, duration_s, pending=True)
+    try:
+        shutil.copy2(src, dest)
+        os.chmod(dest, 0o600)
+        _register_clip(store_dir, corpus[request_id], args, dest, duration_s, pending=False)
+    except Exception:
+        if not dest.exists():
+            _unregister_clip(store_dir, dest)
+        raise
     print(f"Imported {dest} ({duration_s}s)")
     return 0
 
@@ -386,11 +422,18 @@ def cmd_delete(args: argparse.Namespace) -> int:
         if resolved_clip.is_file():
             resolved_clip.unlink()
 
-    staging_dir = store_dir / "staging"
-    if staging_dir.is_dir() and not staging_dir.is_symlink():
-        for staged_item in list(staging_dir.iterdir()):
-            if staged_item.is_file() and not staged_item.is_symlink():
-                staged_item.unlink()
+    for raw_staged in manifest.get("staging", []):
+        if not isinstance(raw_staged, str):
+            continue
+        staged_path = Path(raw_staged)
+        if staged_path.is_symlink():
+            raise ValueError(f"Refusing symlink staging path: {staged_path}")
+        resolved_staged = staged_path.resolve()
+        if store_dir not in resolved_staged.parents:
+            unremoved_clips.append(raw_staged)
+            continue
+        if resolved_staged.is_file():
+            resolved_staged.unlink()
 
     for meta_file in (_consent_path(store_dir), _manifest_path(store_dir)):
         if meta_file.is_file() and not meta_file.is_symlink():
@@ -465,16 +508,18 @@ def qualification_metrics(runs: list[dict], corpus: dict[str, dict], scorer) -> 
                 if matched:
                     reviewed_ok += 1
 
-    receipt_times = [
-        float(r["stop"]["receipt_to_blocked_ms"])
-        for r in attempt1
-        if r.get("stop", {}).get("receipt_to_blocked_ms") is not None
-    ]
-    onset_times = [
-        float(r["stop"]["onset_to_recognition_ms"])
-        for r in attempt1
-        if r.get("stop", {}).get("onset_to_recognition_ms") is not None
-    ]
+    receipt_times: list[float] = []
+    onset_times: list[float] = []
+    for run in attempt1:
+        req = corpus.get(run["request_id"])
+        if not req or run.get("terminal") == "missing":
+            continue
+        if req.get("kind") == "interruption" and req.get("safety") == "stop":
+            stop_info = run.get("stop", {})
+            if stop_info.get("receipt_to_blocked_ms") is not None:
+                receipt_times.append(float(stop_info["receipt_to_blocked_ms"]))
+            if stop_info.get("onset_to_recognition_ms") is not None:
+                onset_times.append(float(stop_info["onset_to_recognition_ms"]))
 
     return {
         "understood_before_editing": {

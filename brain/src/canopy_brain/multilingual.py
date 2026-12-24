@@ -71,10 +71,7 @@ def _is_explicit_command_suffix(tail: str) -> bool:
     cleaned = " ".join(tail.strip().split()).rstrip(" .,!?:।")
     if not cleaned:
         return False
-    return any(
-        pat.match(cleaned) if pat in OPEN_APP_PATTERNS else pat.search(cleaned)
-        for pat in (*OPEN_APP_PATTERNS, *UNDO_PATTERNS, *SAVE_PATTERNS, *CLEAR_OVERLAY_PATTERNS, *GUIDE_PATTERNS)
-    )
+    return any(pat.fullmatch(cleaned) for pat in OPEN_APP_PATTERNS)
 
 
 def is_urgent_stop(text: str, *, is_final: bool = True) -> bool:
