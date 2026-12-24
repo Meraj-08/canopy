@@ -12,19 +12,32 @@ struct HistoryView: View {
             sidebar
                 .frame(width: Theme.Size.historySidebar)
                 .background(Color.canopySidebar)
-            Rectangle().fill(Color.canopyHairline).frame(width: 1)
+                .overlay(alignment: .trailing) { Rectangle().fill(Color.canopyHairline).frame(width: 1) }
             detail
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.canopyCanvas)
         }
         .frame(width: Theme.Size.history.width, height: Theme.Size.history.height)
+        .background(Color.canopyCanvas)
         .task { await model.open() }
         .confirmationDialog(HistoryModel.clearQuestion, isPresented: $model.confirmClear, titleVisibility: .visible) {
             Button("Delete all", role: .destructive) { model.clearAll() }
             Button("Cancel", role: .cancel) {}
         }
-        .confirmationDialog("Also delete the records that were kept?", isPresented: $model.confirmRemoveKept, titleVisibility: .visible) {
-            Button("Delete these too", role: .destructive) { model.removeKeptRecords() }
+        .confirmationDialog("Delete this task? This can’t be undone.",
+                            isPresented: Binding(get: { model.deleteCandidate != nil }, set: { if !$0 { model.deleteCandidate = nil } }),
+                            titleVisibility: .visible) {
+            Button("Delete", role: .destructive) { model.confirmDelete() }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("Part of this task may already have happened. Fill it in again anyway? Nothing runs until you send it.",
+                            isPresented: Binding(get: { model.reuseCandidate != nil }, set: { if !$0 { model.reuseCandidate = nil } }),
+                            titleVisibility: .visible) {
+            Button("Fill it in") { model.confirmReuse() }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("Delete the record of what Pip couldn’t confirm? You won’t be able to check it afterwards.", isPresented: $model.confirmRemoveKept, titleVisibility: .visible) {
+            Button("Delete the record", role: .destructive) { model.removeKeptRecords() }
             Button("Keep them", role: .cancel) {}
         }
     }
@@ -85,6 +98,10 @@ struct HistoryView: View {
                     Spacer(minLength: 0)
                     if let entry = task.entries.last { HistoryStatus.tag(for: entry.status) }
                 }
+                if model.isPrivate {
+                    Label("Private task · Not saved", systemImage: "lock")
+                        .font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary)
+                }
             }
             .padding(.horizontal, Theme.Space.s + 2)
             .padding(.vertical, Theme.Space.s)
@@ -98,7 +115,8 @@ struct HistoryView: View {
     }
 
     private func rowDetail(_ task: Conversation) -> String {
-        [task.entries.last?.target, model.isPrivate ? "Not saved" : nil].compactMap { $0 }.joined(separator: " · ")
+        task.entries.last?.target ?? ""
+
     }
 
     // MARK: Right
@@ -110,10 +128,14 @@ struct HistoryView: View {
                 .font(.canopyBody)
                 .foregroundStyle(Color.canopyTextSecondary)
         case .unreadable:
-            EmptyState("History can’t be opened", message: "\(HistoryModel.unreadableText) Clearing it starts a fresh history; nothing else on your Mac changes.") {
+            EmptyState("Canopy couldn’t read your history", message: "Nothing was deleted. You can try again, look at the file, or clear history to start fresh.") {
                 Image(systemName: "exclamationmark.triangle").font(.system(size: 34)).foregroundStyle(Color.canopyCaution)
             } actions: {
-                Button("Clear history…") { model.confirmClear = true }.buttonStyle(.canopyDanger)
+                HStack(spacing: Theme.Space.s) {
+                    if model.canRetry { Button("Try again") { model.retry() }.buttonStyle(.canopyPrimary) }
+                    Button("Show in Finder") { model.showInFinder() }.buttonStyle(.canopySecondary)
+                    Button("Clear history…") { model.confirmClear = true }.buttonStyle(.canopyDanger)
+                }
             }
         case .ready:
             VStack(alignment: .leading, spacing: Theme.Space.m) {
@@ -138,7 +160,7 @@ struct HistoryView: View {
 
     @ViewBuilder private var banners: some View {
         if model.isPrivate {
-            MessageCard(message: "Private mode is on. Tasks you run now are not saved.", tone: .accent, symbol: "lock")
+            MessageCard(message: "Private task. Nothing you run now is saved to History.", tone: .accent, symbol: "lock")
         }
         if model.hasSaveProblem {
             MessageCard(message: HistoryModel.saveProblemText, tone: .caution)
@@ -146,7 +168,7 @@ struct HistoryView: View {
         if let warning = model.unresolvedWarning {
             MessageCard(message: warning, tone: .caution)
             if model.hasKeptRecords {
-                Button("Delete these too…") { model.confirmRemoveKept = true }.buttonStyle(.canopyQuiet)
+                Button("Delete the record…") { model.confirmRemoveKept = true }.buttonStyle(.canopyQuiet)
             }
         } else if let notice = model.notice {
             MessageCard(message: notice, tone: .caution)
@@ -158,7 +180,10 @@ struct HistoryView: View {
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 HStack(spacing: Theme.Space.s) {
                     if let entry = task.entries.last { HistoryStatus.tag(for: entry.status) }
-                    if model.isPrivate { Tag("Not saved", tone: .neutral, symbol: "lock") }
+                    if model.isPrivate {
+                        Tag("Private task", tone: .neutral, symbol: "lock")
+                        Tag("Not saved", tone: .neutral)
+                    }
                     Text(headerLine(task)).font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary)
                 }
                 Text(task.title)

@@ -1,5 +1,6 @@
 import Combine
 import CanopyEngine
+import AppKit
 import Foundation
 
 /// What the History window needs from saved tasks. Real records only; private tasks live in
@@ -26,8 +27,14 @@ final class HistoryModel: ObservableObject {
     @Published var copied = false
     @Published private(set) var unresolvedCount = 0
     @Published var confirmRemoveKept = false
+    @Published var deleteCandidate: Conversation?
+    @Published var reuseCandidate: Conversation?
     private var keptRecords: [UnresolvedEffectRecord] = []
     var hasKeptRecords: Bool { !keptRecords.isEmpty }
+    private let historyFileURL: URL
+    /// Reloads the shared saved-history store. The window supplies it; without it "Try again" is not offered.
+    var onRetry: (() -> Void)?
+    var canRetry: Bool { onRetry != nil }
 
     let store: ConversationStore
     private let archive: ReceiptArchive
@@ -40,7 +47,8 @@ final class HistoryModel: ObservableObject {
 
     init(store: ConversationStore, archive: ReceiptArchive = ReceiptArchive(),
          now: @escaping () -> Date = { Date() }, calendar: Calendar = .current,
-         center: NotificationCenter = .default) {
+         center: NotificationCenter = .default, historyFileURL: URL = ConversationHistoryFile.defaultURL) {
+        self.historyFileURL = historyFileURL
         self.store = store
         self.archive = archive
         self.now = now
@@ -53,15 +61,13 @@ final class HistoryModel: ObservableObject {
 
     /// Opening the window shows a short loading state, then whatever really is saved.
     func open() async {
-        if load != .ready {
-            load = .loading
-            await Task.yield()
-        }
+        if load == .loading { await Task.yield() }
         refresh()
     }
 
     func refresh() {
-        unresolvedCount = (try? archive.unresolvedEffects().count) ?? 0
+        keptRecords = (try? archive.unresolvedEffects()) ?? []
+        unresolvedCount = keptRecords.count
         load = store.storageError?.hasPrefix("Saved history couldn’t be opened") == true ? .unreadable : .ready
     }
 
@@ -71,7 +77,10 @@ final class HistoryModel: ObservableObject {
     var isEmpty: Bool { store.conversations.isEmpty }
 
     var unresolvedWarning: String? {
-        unresolvedCount > 0 ? ReceiptArchive.HistoryClearReport.warning(for: unresolvedCount) : nil
+        guard unresolvedCount > 0 else { return nil }
+        let steps = unresolvedCount == 1 ? "1 step" : "\(unresolvedCount) steps"
+        return "Pip couldn’t confirm \(steps). It may have changed something. Check it before deleting this record."
+
     }
 
     /// Tasks with something to show, newest first, grouped by day.
@@ -100,12 +109,49 @@ final class HistoryModel: ObservableObject {
     func select(_ id: UUID) { store.select(id) }
 
     func delete(_ task: Conversation) {
+        deleteCandidate = task
+    }
+
+    func confirmDelete() {
+        guard let task = deleteCandidate else { return }
+        deleteCandidate = nil
         store.delete(task.id)
         refresh()
     }
 
+    func retry() {
+        onRetry?()
+        refresh()
+    }
+
+    func showInFinder() {
+        let target = FileManager.default.fileExists(atPath: historyFileURL.path) ? historyFileURL : historyFileURL.deletingLastPathComponent()
+        NSWorkspace.shared.activateFileViewerSelecting([target])
+    }
+
+    /// Tasks that did not clearly finish may already have changed something on the Mac.
+    func mayHaveHappened(_ task: Conversation) -> Bool {
+        guard let entry = task.entries.last else { return false }
+        switch entry.status {
+        case .uncertain, .stopped, .interrupted, .failed: return true
+        case .completed, .refused, .blocked, .preview: return false
+        case .running: return !entry.steps.isEmpty
+        }
+    }
+
     /// The latest request of the task, ready to edit and send again.
     func doAgain(_ task: Conversation) {
+        if mayHaveHappened(task) { reuseCandidate = task; return }
+        fillPanel(with: task)
+    }
+
+    func confirmReuse() {
+        guard let task = reuseCandidate else { return }
+        reuseCandidate = nil
+        fillPanel(with: task)
+    }
+
+    private func fillPanel(with task: Conversation) {
         guard let entry = task.entries.last, let text = store.reviewForReuse(entryID: entry.id) else { return }
         onReuse(text)
     }
@@ -127,9 +173,8 @@ final class HistoryModel: ObservableObject {
         }
         if !store.isPrivate {
             do {
-                let report = try archive.clear()
-                notice = report.warning
-                keptRecords = report.preservedEffects
+                notice = nil
+                keptRecords = try archive.clear().preservedEffects
             } catch {
                 notice = "Saved tasks were deleted, but the activity records could not be cleared."
                 refresh()

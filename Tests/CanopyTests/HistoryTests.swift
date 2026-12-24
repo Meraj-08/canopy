@@ -164,7 +164,7 @@ struct HistoryTests {
         kit.model.clearAll()
         #expect(kit.model.isEmpty)
         #expect(kit.model.unresolvedCount == 1)
-        #expect(kit.model.notice == ReceiptArchive.HistoryClearReport.warning(for: 1))
+        #expect(kit.model.unresolvedWarning == "Pip couldn’t confirm 1 step. It may have changed something. Check it before deleting this record.")
         #expect(try kit.archive.unresolvedEffects().count == 1)
     }
 
@@ -191,6 +191,8 @@ struct HistoryTests {
         kit.model.refresh()
         let doomed = kit.model.visibleTasks.first { $0.title == "Delete me" }!
         kit.model.delete(doomed)
+        #expect(kit.model.visibleTasks.count == 2)
+        kit.model.confirmDelete()
         #expect(kit.model.visibleTasks.map(\.title) == ["Keep me"])
         #expect(ConversationStore(fileURL: kit.file).conversations.map(\.title) == ["Keep me"])
     }
@@ -206,6 +208,24 @@ struct HistoryTests {
         kit.model.doAgain(task)
         #expect(filled == ["Make a list"])
         #expect(kit.model.copyText(for: task) == "Make a list\nHere it is.")
+    }
+
+    @Test func doThisAgainOnAnUnsureTaskAsksFirstAndNeverRuns() {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Rename it", status: .uncertain)
+        addTask(kit.store, "Stopped one", status: .stopped)
+        kit.model.refresh()
+        var filled = [String]()
+        kit.model.onReuse = { filled.append($0) }
+        for task in kit.model.visibleTasks {
+            kit.model.doAgain(task)
+            #expect(kit.model.reuseCandidate?.id == task.id && filled.isEmpty)
+            kit.model.reuseCandidate = nil
+        }
+        kit.model.doAgain(kit.model.visibleTasks[0])
+        kit.model.confirmReuse()
+        #expect(filled.count == 1)
     }
 
     @Test func savedHistoryFromEarlierVersionsOpensWithoutLoss() throws {
@@ -329,7 +349,9 @@ struct HistoryTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
             let model = HistoryModel(store: ConversationStore(fileURL: file),
                                      archive: ReceiptArchive(directory: broken.appendingPathComponent("R")))
+            model.onRetry = {}
             model.refresh()
+            #expect(model.load == .unreadable)
             try render(model, name: "unreadable", dark: dark)
         }
     }
