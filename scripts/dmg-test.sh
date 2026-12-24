@@ -333,5 +333,20 @@ assert by_id["dmg_disk_space"]["status"] == "fail", by_id
 assert "output volume" in by_id["dmg_disk_space"]["message"], by_id
 ' "$LOW_OUT_JSON"
 
+# 14. Real bundle.sh + stage verifier failure on python=true preserves valid JSON parsing in dmg.sh.
+B_BAD_PY_META="$TMP_ROOT/bundle-bad-py-meta"
+make_stub_bundle_dir "$B_BAD_PY_META" 1 1 none
+printf '{"schema_version": 1, "python": true}\n' > "$B_BAD_PY_META/Canopy.app/Contents/Resources/runtime-manifest.json"
+DMG_BAD_META_JSON="$("$DMG_SCRIPT" --bundle-dir "$B_BAD_PY_META" --output "$TMP_ROOT/Canopy-badmeta-adhoc.dmg" --mode ad-hoc --dry-run --json || true)"
+assert_ok "dmg.sh parses structured JSON failure cleanly when runtime-manifest has python=true" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["source_bundle_verify"]["status"] == "fail", by_id
+assert "python" in by_id["source_bundle_verify"]["message"], by_id
+' "$DMG_BAD_META_JSON"
+
 echo "Offline DMG tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

@@ -638,5 +638,62 @@ assert "does not match target processor arm64" in by_id["stage_python_arch"]["me
 assert "stage_python_runtime" not in by_id, by_id
 ' "$BAD_ARCH_STAGE_JSON"
 
+# 19. Reused staged Python (--skip-runtime-copy) also checks Mach-O architecture before executing.
+STAGE_REUSED_BAD="$TMP_ROOT/stage-reused-bad/Resources"
+mkdir -p "$STAGE_REUSED_BAD/python/bin"
+cp "$BAD_ARCH_PY/bin/python3" "$STAGE_REUSED_BAD/python/bin/python3"
+chmod +x "$STAGE_REUSED_BAD/python/bin/python3"
+REUSED_BAD_JSON="$("$STAGE_SCRIPT" --repo-root "$REPO_ROOT" --dest "$STAGE_REUSED_BAD" --skip-runtime-copy --target-arch arm64 --json || true)"
+assert_ok "bundle-stage-runtime.sh checks Mach-O processor when reusing staged Python" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["stage_python_arch"]["status"] == "fail", by_id
+assert "does not match target processor arm64" in by_id["stage_python_arch"]["message"], by_id
+assert "stage_python_runtime" not in by_id, by_id
+' "$REUSED_BAD_JSON"
+assert_ok "mismatched reused Python prevents writing runtime-manifest.json" \
+    test ! -e "$STAGE_REUSED_BAD/runtime-manifest.json"
+
+# 20. Non-object python metadata in runtime-manifest.json fails with structured JSON and zero stderr traceback.
+STAGE_BAD_PY_META="$TMP_ROOT/stage-bad-py-meta/Resources"
+mkdir -p "$(dirname "$STAGE_BAD_PY_META")"
+cp -R "$STAGE_1" "$STAGE_BAD_PY_META"
+printf '{"schema_version": 1, "python": true}\n' > "$STAGE_BAD_PY_META/runtime-manifest.json"
+BAD_PY_META_ERR="$TMP_ROOT/bad-py-meta.stderr"
+BAD_PY_META_OUT="$("$STAGE_SCRIPT" --dest "$STAGE_BAD_PY_META" --verify-manifest --json 2>"$BAD_PY_META_ERR" || true)"
+assert_ok "verify-manifest rejects python=true with structured JSON naming field and empty stderr" \
+    /usr/bin/python3 -c '
+import json, sys
+from pathlib import Path
+err = Path(sys.argv[2]).read_text(encoding="utf-8")
+assert err == "", f"unexpected stderr: {err!r}"
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["manifest_verify"]["status"] == "fail", by_id
+assert "python" in by_id["manifest_verify"]["message"], by_id
+' "$BAD_PY_META_OUT" "$BAD_PY_META_ERR"
+
+BAD_BUNDLE_META="$TMP_ROOT/bad-bundle-py-meta"
+cp -R "$CLEAN_DIST" "$BAD_BUNDLE_META"
+printf '{"schema_version": 1, "python": true}\n' > "$BAD_BUNDLE_META/Canopy.app/Contents/Resources/runtime-manifest.json"
+printf 'deadbeef  runtime-manifest.json\n' > "$BAD_BUNDLE_META/Canopy.app/Contents/Resources/SHA256SUMS"
+codesign --force --sign - "$BAD_BUNDLE_META/Canopy.app" >/dev/null 2>&1
+BAD_BUNDLE_META_ERR="$TMP_ROOT/bad-bundle-py-meta.stderr"
+BAD_BUNDLE_META_OUT="$("$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$BAD_BUNDLE_META" --verify-only --verify-manifest --json 2>"$BAD_BUNDLE_META_ERR" || true)"
+assert_ok "bundle.sh --verify-manifest forwards structured python-field failure with empty stderr" \
+    /usr/bin/python3 -c '
+import json, sys
+from pathlib import Path
+err = Path(sys.argv[2]).read_text(encoding="utf-8")
+assert err == "", f"unexpected stderr: {err!r}"
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["bundle_manifest_verify"]["status"] == "fail", by_id
+assert "python" in by_id["bundle_manifest_verify"]["message"], by_id
+' "$BAD_BUNDLE_META_OUT" "$BAD_BUNDLE_META_ERR"
+
 echo "Offline packaging tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

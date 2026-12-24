@@ -229,25 +229,30 @@ mountpoint (`-nobrowse -readonly`) and detaches it on exit.
 
 Developer ID signing and Apple notarization stay **off by default**. Repository scripts never create, request, or use any Apple certificate or account, and never touch the macOS Keychain or trust settings. When an operator supplies their own certificate and notarization profile for a public release:
 
-1. **Build and sign inside-out** with your own `Developer ID Application` identity (adds `--options runtime --timestamp` on nested Mach-O libraries/binaries, `whisper-cli`, and outer bundles):
+1. **Build and sign inside-out** with your own `Developer ID Application` identity (adds `--options runtime --timestamp` on nested Mach-O libraries/binaries, `whisper-cli`, and outer bundles `Canopy.app` and `FieldNotes.app`):
    ```bash
    CANOPY_SIGN_IDENTITY="Developer ID Application: <Team Name> (<TEAMID>)" \
      ./scripts/bundle.sh --python-runtime <dir> --site-packages <dir> --check-no-mocks
    ```
-2. **Package a pre-notary release DMG** (verifies Developer ID, hardened runtime, timestamp, bundled Python, manifest, and no mocks):
+2. **Stage the release directory** (`scripts/dmg.sh` packages every `.app` in `--bundle-dir` and requires a passing stapler check on each one in `--mode release`):
+   - For a Canopy-only release DMG (recommended for end users), copy `dist/Canopy.app` alone into a clean release directory (for example `dist-release/Canopy.app`).
+   - If keeping `FieldNotes.app` alongside `Canopy.app`, run the notarization, stapling, and assessment steps on **both** `Canopy.app` and `FieldNotes.app`.
+3. **Package a pre-notary release DMG** (verifies Developer ID, hardened runtime, timestamp, bundled Python, manifest, and no mocks):
    ```bash
-   ./scripts/dmg.sh --bundle-dir dist --output dist/Canopy-<version>-pre-notary.dmg --mode release --pre-notary --json
+   ./scripts/dmg.sh --bundle-dir dist-release --output dist/Canopy-<version>-pre-notary.dmg --mode release --pre-notary --json
    ```
-3. **Submit for notarization and staple** (operator-managed Apple account & keychain profile only; Canopy never creates or reads them):
+4. **Submit for notarization, staple, and validate every included app** (operator-managed Apple account & keychain profile only; Canopy never creates or reads them):
    ```bash
+   # Notarize an archive of every included app (or submit each app zip / pre-notary DMG)
    xcrun notarytool submit dist/Canopy-<version>-pre-notary.dmg --keychain-profile "<profile>" --wait
-   xcrun stapler staple dist/Canopy.app
-   xcrun stapler validate dist/Canopy.app
-   spctl --assess --type execute --verbose dist/Canopy.app
+   # Staple and assess each .app included in --bundle-dir (repeat for FieldNotes.app if included)
+   xcrun stapler staple dist-release/Canopy.app
+   xcrun stapler validate dist-release/Canopy.app
+   spctl --assess --type execute --verbose dist-release/Canopy.app
    ```
-4. **Build and verify the final notarized release DMG**:
+5. **Build and verify the final notarized release DMG** (notarize and staple the final `.dmg` as well if distributing outside a browser quarantine flow, then verify):
    ```bash
-   ./scripts/dmg.sh --bundle-dir dist --output dist/Canopy-<version>-release.dmg --mode release --json
+   ./scripts/dmg.sh --bundle-dir dist-release --output dist/Canopy-<version>-release.dmg --mode release --json
    ```
 
 ## 8. Clean-Mac Account Human Checklist (Unverified Until Live Session)

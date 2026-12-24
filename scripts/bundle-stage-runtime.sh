@@ -169,32 +169,10 @@ copy_brain_package() {
         "Staged canopy_brain package and pyproject.toml into Contents/Resources/brain."
 }
 
-copy_python_runtime() {
-    if [[ "$SKIP_RUNTIME_COPY" -eq 1 || -z "$PYTHON_RUNTIME_DIR" ]]; then
-        if [[ -x "$DEST_DIR/python/bin/python3" ]]; then
-            PYTHON_INCLUDED=1
-            PYTHON_VERSION="$("$DEST_DIR/python/bin/python3" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}")' 2>/dev/null || true)"
-            record_check "stage_python_runtime" "pass" \
-                "Using existing staged Python runtime (version ${PYTHON_VERSION:-unknown})."
-        else
-            record_check "stage_python_runtime" "warn" \
-                "No portable Python runtime staged; bundle still requires an external Python 3.11+ runtime on clean Macs." \
-                "Pass --python-runtime <relocatable-python-dir> (or CANOPY_PYTHON_RUNTIME_DIR) for a self-contained clean-Mac build."
-        fi
-        return 0
-    fi
-
-    local src_py="$PYTHON_RUNTIME_DIR/bin/python3"
-    if [[ ! -x "$src_py" ]]; then
-        record_check "stage_python_runtime" "fail" \
-            "Python runtime missing executable bin/python3 under '$PYTHON_RUNTIME_DIR'." \
-            "Supply a relocatable Python 3.11+ runtime directory containing bin/python3."
-        return 1
-    fi
-
-    # Verify bundled Python binary processor architecture passively before executing it.
+check_python_arch() {
+    local py_bin="$1"
     local py_arch_err=""
-    py_arch_err="$(/usr/bin/python3 - "$src_py" "$TARGET_ARCH" <<'PY'
+    py_arch_err="$(/usr/bin/python3 - "$py_bin" "$TARGET_ARCH" <<'PY'
 import struct, sys
 from pathlib import Path
 
@@ -238,6 +216,44 @@ PY
             "Supply a Python 3.11+ runtime built for $TARGET_ARCH (or universal2)."
         return 1
     fi
+    return 0
+}
+
+copy_python_runtime() {
+    if [[ "$SKIP_RUNTIME_COPY" -eq 1 || -z "$PYTHON_RUNTIME_DIR" ]]; then
+        local existing_py="$DEST_DIR/python/bin/python3"
+        if [[ -x "$existing_py" ]]; then
+            check_python_arch "$existing_py" || return 1
+            local existing_ver=""
+            existing_ver="$("$existing_py" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}")' 2>/dev/null || true)"
+            if [[ -z "$existing_ver" ]] || ! version_at_least "$existing_ver" 3 11; then
+                record_check "stage_python_runtime" "fail" \
+                    "Reused staged Python version '${existing_ver:-unknown}' is below required 3.11+." \
+                    "Re-stage a Python 3.11 or newer runtime."
+                return 1
+            fi
+            PYTHON_INCLUDED=1
+            PYTHON_VERSION="$existing_ver"
+            record_check "stage_python_runtime" "pass" \
+                "Using existing staged Python runtime (version $PYTHON_VERSION)."
+        else
+            record_check "stage_python_runtime" "warn" \
+                "No portable Python runtime staged; bundle still requires an external Python 3.11+ runtime on clean Macs." \
+                "Pass --python-runtime <relocatable-python-dir> (or CANOPY_PYTHON_RUNTIME_DIR) for a self-contained clean-Mac build."
+        fi
+        return 0
+    fi
+
+    local src_py="$PYTHON_RUNTIME_DIR/bin/python3"
+    if [[ ! -x "$src_py" ]]; then
+        record_check "stage_python_runtime" "fail" \
+            "Python runtime missing executable bin/python3 under '$PYTHON_RUNTIME_DIR'." \
+            "Supply a relocatable Python 3.11+ runtime directory containing bin/python3."
+        return 1
+    fi
+
+    # Verify bundled Python binary processor architecture passively before executing it.
+    check_python_arch "$src_py" || return 1
 
     local ver=""
     ver="$("$src_py" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}")' 2>/dev/null || true)"
@@ -614,13 +630,25 @@ except Exception as exc:
     print(f"FAIL\tInvalid runtime-manifest.json: {exc}")
     sys.exit(0)
 
+if not isinstance(manifest, dict):
+    print("FAIL\tInvalid runtime-manifest.json: top-level value must be a JSON object.")
+    sys.exit(0)
+
 if manifest.get("schema_version") != 1:
     print(f"FAIL\tUnsupported runtime-manifest schema_version: {manifest.get('schema_version')}")
     sys.exit(0)
 
 manifest_arch = manifest.get("architecture")
-py_info = manifest.get("python") or {}
-if py_info.get("bundled") and isinstance(manifest_arch, str) and manifest_arch and manifest_arch != target_arch:
+if manifest_arch is not None and not isinstance(manifest_arch, str):
+    print("FAIL\tInvalid runtime-manifest.json: field 'architecture' must be a string.")
+    sys.exit(0)
+
+py_info = manifest.get("python")
+if py_info is not None and not isinstance(py_info, dict):
+    print("FAIL\tInvalid runtime-manifest.json: field 'python' must be a JSON object.")
+    sys.exit(0)
+
+if isinstance(py_info, dict) and py_info.get("bundled") is True and isinstance(manifest_arch, str) and manifest_arch and manifest_arch != target_arch:
     print(f"FAIL\tStaged Python runtime architecture '{manifest_arch}' does not match this Mac's processor '{target_arch}'.")
     sys.exit(0)
 
