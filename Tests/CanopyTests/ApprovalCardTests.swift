@@ -223,9 +223,9 @@ struct ApprovalSessionTests {
         clock.time += .seconds(1)
         // Even a press at that very moment comes too late.
         #expect(!session.canSayYes)
-        session.sayYes()
+        session.sayYes(.realClick)
         #expect(clock.answers == [.expired])
-        session.sayYes()
+        session.sayYes(.realClick)
         session.sayNo()
         session.withdraw()
         #expect(clock.answers == [.expired])
@@ -236,7 +236,7 @@ struct ApprovalSessionTests {
         #expect(session(paste, clock, deadline: clock.time + .seconds(500)).secondsLeft == 30)
         #expect(session(paste, clock, deadline: clock.time + .seconds(4)).secondsLeft == 4)
         let late = session(paste, clock, deadline: clock.time - .seconds(1))
-        late.sayYes()
+        late.sayYes(.realClick)
         #expect(clock.answers == [.expired])
     }
 
@@ -274,9 +274,9 @@ struct ApprovalSessionTests {
     @Test func yesWaitsForTheEndOfTheText() {
         let clock = Clock(), session = session(Sample.mail(Sample.long), clock)
         #expect(!session.canSayYes)
-        session.sayYes()
+        session.sayYes(.realClick)
         session.read(length: 1200, seenTo: 200, visible: 200)
-        session.sayYes()
+        session.sayYes(.realClick)
         #expect(clock.answers.isEmpty)
         session.read(length: 1200, seenTo: 1200, visible: 200)
         #expect(session.canSayYes)
@@ -286,7 +286,7 @@ struct ApprovalSessionTests {
         session.read(length: 1500, seenTo: 1200, visible: 200)
         #expect(!session.canSayYes)
         session.read(length: 1500, seenTo: 1500, visible: 200)
-        session.sayYes()
+        session.sayYes(.realClick)
         #expect(clock.answers == [.allowed])
     }
 
@@ -313,28 +313,25 @@ struct ApprovalSessionTests {
         #expect(clock.answers == [.signedIn, .checked])
     }
 
-    @Test func returnAndCanopysOwnClicksNeverApprove() throws {
-        func key(_ code: UInt16, _ time: TimeInterval) throws -> NSEvent {
-            try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: time, windowNumber: 0,
-                                          context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: code))
+    @Test func onlyARealClickAllowsAStep() throws {
+        for (name, card) in try Sample.all() {
+            let clock = Clock(), session = session(card, clock)
+            session.read(length: 100, seenTo: 100, visible: 100)
+            // What VoiceOver, or any other app, does through Accessibility.
+            session.sayYes(.other)
+            #expect(clock.answers == (card.yesAnswer == .allowed ? [] : [card.yesAnswer]), "\(name)")
+            session.sayYes(.realClick)
+            #expect(clock.answers == [card.yesAnswer], "\(name)")
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        for code in [36, 76] as [UInt16] { #expect(!ApprovalSession.canCount(try key(code, now), uptime: now)) }
-        // An old Return, from starting the task, says nothing about this press.
-        #expect(ApprovalSession.canCount(try key(36, now - 20), uptime: now))
-        #expect(ApprovalSession.canCount(nil))
-
-        let click = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: .zero, mouseButton: .left))
-        click.timestamp = UInt64(now * 1_000_000_000)
-        let own = try #require(click.copy())
-        own.setIntegerValueField(.eventSourceUserData, value: HumanTakeoverConfig().injectedEventMagicTag)
-        let real = try #require(NSEvent(cgEvent: click)), fake = try #require(NSEvent(cgEvent: own))
-        #expect(ApprovalSession.canCount(real, uptime: real.timestamp))
-        #expect(!ApprovalSession.canCount(fake, uptime: fake.timestamp))
-
-        let clock = Clock(), session = session(paste, clock)
-        session.sayYes(from: try key(36, now))
-        #expect(clock.answers.isEmpty)
+        let own = HumanTakeoverConfig().injectedEventMagicTag
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            #expect(ApprovalClickSurface.isReal(type, process: 0, tag: 0))
+            #expect(!ApprovalClickSurface.isReal(type, process: 42, tag: 0))
+            #expect(!ApprovalClickSurface.isReal(type, process: 0, tag: own))
+        }
+        for type in [NSEvent.EventType.keyDown, .keyUp, .rightMouseUp, .mouseMoved] {
+            #expect(!ApprovalClickSurface.isReal(type, process: 0, tag: 0))
+        }
     }
 }
 
@@ -426,6 +423,66 @@ struct ApprovalRenderTests {
                     #expect(height(session) == host.bounds.height)
                 }
             }
+        }
+    }
+
+    private func surface(in view: NSView) -> ApprovalClickSurface.Surface? {
+        (view as? ApprovalClickSurface.Surface) ?? view.subviews.lazy.compactMap { surface(in: $0) }.first
+    }
+
+    private func event(_ type: NSEvent.EventType, _ view: NSView, outside: Bool = false) throws -> NSEvent {
+        let window = try #require(view.window)
+        let point = view.convert(CGPoint(x: outside ? -50 : view.bounds.midX, y: view.bounds.midY), to: nil)
+        return try #require(NSEvent.mouseEvent(
+            with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+    }
+
+    @Test func pressAndReleaseOnTheButtonIsNeeded() throws {
+        let window = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 300, height: 100),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let button = ApprovalClickSurface.Surface(isReal: { _ in true })
+        button.frame = CGRect(x: 100, y: 30, width: 100, height: 34)
+        try #require(window.contentView).addSubview(button)
+        var clicks = 0
+        button.click = { clicks += 1 }
+        func use(down: Bool?, up: Bool) throws {
+            if let down { button.mouseDown(with: try event(.leftMouseDown, button, outside: !down)) }
+            button.mouseUp(with: try event(.leftMouseUp, button, outside: !up))
+        }
+        try use(down: true, up: true)
+        #expect(clicks == 0, "off")
+        button.isEnabled = true
+        try use(down: nil, up: true)
+        try use(down: true, up: false)
+        try use(down: false, up: true)
+        #expect(clicks == 0)
+        try use(down: true, up: true)
+        #expect(clicks == 1)
+        // One press never counts twice.
+        try use(down: nil, up: true)
+        #expect(clicks == 1)
+    }
+
+    @Test func aClickMadeByAProgramAllowsNothing() throws {
+        try hosted(.init(situation: .paste, app: "Notes", window: "Shopping")) { session, host in
+            let button = try #require(surface(in: host))
+            #expect(button.isEnabled)
+            #expect(button.bounds.width > 60)
+            #expect(button.acceptsFirstMouse(for: nil))
+            #expect(!button.mouseDownCanMoveWindow)
+            // These carry this process's own number, like any posted event.
+            button.mouseDown(with: try event(.leftMouseDown, button))
+            button.mouseUp(with: try event(.leftMouseUp, button))
+            #expect(session.answer == nil)
+            button.click?()
+            #expect(session.answer == .allowed)
+        }
+        try hosted(Sample.mail(Sample.long)) { _, host in
+            let button = try #require(surface(in: host))
+            #expect(!button.isEnabled)
         }
     }
 

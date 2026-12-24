@@ -8,6 +8,7 @@ import SwiftUI
 struct ApprovalCardView: View {
     static let maxHeight: CGFloat = 500
     @ObservedObject var session: ApprovalSession
+    @KitState private var pressing = false
 
     private var card: ApprovalCard { session.card }
 
@@ -25,6 +26,20 @@ struct ApprovalCardView: View {
         .canopyPanelSurface(radius: Theme.Radius.dialog)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Canopy asks")
+    }
+
+    /// The button draws itself and answers assistive tools. Clicks go to the
+    /// surface over it, which can tell where they come from.
+    private var yesButton: some View {
+        Button(card.yes) { session.sayYes() }
+            .disabled(!session.canSayYes)
+            .accessibilityHint(session.mustScroll ? "Read to the end first."
+                               : card.yesAnswer == .allowed ? "Needs a mouse or trackpad click." : "")
+            .opacity(pressing ? 0.7 : 1)
+            .overlay {
+                ApprovalClickSurface(isEnabled: session.canSayYes, pressing: { pressing = $0 },
+                                     click: { session.sayYes(.realClick) })
+            }
     }
 
     private var heading: some View {
@@ -88,9 +103,7 @@ struct ApprovalCardView: View {
                 .fixedSize()
                 .frame(height: 34)
                 Spacer(minLength: Theme.Space.s)
-                Button(card.yes) { session.sayYes(from: NSApplication.shared.currentEvent) }
-                    .disabled(!session.canSayYes)
-                    .accessibilityHint(session.mustScroll ? "Read to the end first." : "")
+                yesButton
             }
             .buttonStyle(.canopySecondary)
             .controlSize(.large)

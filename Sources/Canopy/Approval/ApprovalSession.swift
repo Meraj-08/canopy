@@ -1,5 +1,3 @@
-import AppKit
-import CanopyBrainClient
 import SwiftUI
 
 enum ApprovalAnswer: Equatable, Sendable {
@@ -90,8 +88,12 @@ final class ApprovalSession: ObservableObject {
         if next != gate { gate = next }
     }
 
-    func sayYes(from event: NSEvent? = nil) {
-        guard tick() != nil, canSayYes, Self.canCount(event) else { return }
+    enum Press { case realClick, other }
+
+    /// Only a real click allows a step. The cards that allow nothing also take
+    /// a press from VoiceOver or another assistive tool.
+    func sayYes(_ press: Press = .other) {
+        guard tick() != nil, canSayYes, press == .realClick || card.yesAnswer != .allowed else { return }
         finish(card.yesAnswer)
     }
 
@@ -103,14 +105,6 @@ final class ApprovalSession: ObservableObject {
     func withdraw() {
         guard answer == nil else { return }
         finish(.withdrawn)
-    }
-
-    /// Return, and clicks Canopy makes itself, are never a yes. An older event
-    /// did not press this button: VoiceOver presses it without any event.
-    static func canCount(_ event: NSEvent?, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        guard let event, uptime - event.timestamp < 1 else { return true }
-        if event.type == .keyDown || event.type == .keyUp, [36, 76].contains(event.keyCode) { return false }
-        return event.cgEvent?.getIntegerValueField(.eventSourceUserData) != HumanTakeoverConfig().injectedEventMagicTag
     }
 
     private func finish(_ value: ApprovalAnswer) {
