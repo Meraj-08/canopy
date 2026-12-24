@@ -649,6 +649,18 @@ struct ApprovalRenderTests {
         }
     }
 
+    @Test func visualReviewShowsTheScrollAndReadyStates() throws {
+        for (state, text) in [("scroll", Sample.long), ("ready", "Click “Next”")] {
+            for look in RenderSupport.Look.both {
+                let view = VStack { GestureDecision(text: text) { _ in Issue.record("Unexpected click") } }
+                    .frame(width: 500).padding().background(.canopyCanvas)
+                let image = try RenderSupport.image(of: view, look: look, settle: 0.15)
+                try RenderSupport.save(image, "gesture-\(state)-\(look.name)")
+                #expect(RenderSupport.colourCount(image) > 12)
+            }
+        }
+    }
+
     @Test func picturesOfEveryCard() throws {
         for (name, card) in try Sample.all() {
             let now = ContinuousClock.now

@@ -391,6 +391,8 @@ public final class ExecutionBroker {
     /// A native refusal leaves the goal available for a fresh command.
     /// The refused command and its digest remain spent.
     func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false, opensStep: Bool = false) {
+        // A duplicate reply for a stopped goal must not settle a newer pending input.
+        guard active == grant, receipts[grant.id]?.state == .dispatching else { return }
         returned(grant, verified: result.verified || result.partialChange || result.dispatchCertainty == .notSent ||
                     result.dispatchCertainty == .dispatched,
                  advanceActivation: result.verified && verifiedAppTransition)

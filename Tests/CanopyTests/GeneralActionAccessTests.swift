@@ -1,0 +1,94 @@
+import Foundation
+@testable import CanopyBrainClient
+import Testing
+@testable import Canopy
+
+@MainActor
+struct GeneralActionAccessTests {
+    private final class Wait: ApprovalWait {
+        var completion: (@MainActor (Bool) -> Void)?
+        var waiting: Bool { completion != nil }
+        func cancel() { completion = nil }
+        func allow(deadline: ContinuousClock.Instant, reply: @escaping @MainActor (Bool) -> Void) {
+            completion = reply
+        }
+    }
+
+    @Test func driveOnlyResumesAfterRest() {
+        let wait = Wait()
+        var replies: [Bool] = []
+        func answer(_ value: ApprovalAnswer, _ pointer: Wait?, deadline: ContinuousClock.Instant = .now + .seconds(10)) {
+            EditReviewPanel.resolve(value, pointer: pointer, requiresRest: true, deadline: deadline) { replies.append($0) }
+        }
+        answer(.allowed, nil)
+        answer(.declined, wait)
+        answer(.withdrawn, wait)
+        answer(.expired, wait)
+        answer(.allowed, wait, deadline: .now - .seconds(1))
+        #expect(replies == Array(repeating: false, count: 5) && !wait.waiting)
+        replies.removeAll()
+        answer(.allowed, wait)
+        #expect(replies.isEmpty && wait.waiting)
+        wait.cancel()
+        wait.completion?(true)
+        #expect(replies.isEmpty)
+        answer(.allowed, wait)
+        wait.completion?(false)
+        answer(.allowed, wait)
+        wait.completion?(true)
+        #expect(replies == [false, true])
+    }
+
+    @Test func everyMissingConditionDisablesGeneralActions() {
+        let access = GeneralActionAccess(drive: true, consent: true, localOwner: true, localTurn: true,
+                                         localPlanner: true, unpaired: true, monitor: true, risk: true,
+                                         approvals: true, outsideLesson: true, outsideWatch: true)
+        #expect(access.allowed)
+        #expect(DesktopActionExecutor.generalRiskReady)
+        let required: [WritableKeyPath<GeneralActionAccess, Bool>] = [
+            \.drive, \.consent, \.localOwner, \.localTurn, \.localPlanner, \.unpaired,
+            \.monitor, \.risk, \.approvals, \.outsideLesson, \.outsideWatch
+        ]
+        for condition in required {
+            var missing = access
+            missing[keyPath: condition] = false
+            #expect(!missing.allowed)
+        }
+    }
+
+    @Test func nativeCardPreservesTheFullTargetAndPressPosition() throws {
+        let name = String(repeating: "Long name ", count: 50) + "Send"
+        let request = ActionConfirmation(app: "Editor", title: "Press?", detail: "Draft",
+            reason: "This may send or publish something.", place: "Second row",
+            mark: CGRect(x: 10, y: 10, width: 90, height: 30), controlName: name,
+            counted: true, index: 2, total: 4)
+        let card = try #require(ApprovalCard.native(request))
+        #expect(card.cannotBeUndone && card.press?.place == "2 of 4")
+        #expect(card.control?.name == name && card.control?.row == "Second row")
+        var unmarked = request
+        unmarked.mark = nil
+        #expect(ApprovalCard.native(unmarked) == nil)
+    }
+
+    @Test func replacementCardShowsBothValues() throws {
+        let request = ActionConfirmation(app: "Editor", title: "Replace?", detail: "Draft",
+            reason: "This replaces existing text.", text: "new", controlName: "Field", before: "old")
+        let card = try #require(ApprovalCard.native(request))
+        #expect(card.situation == .replace(before: "old", after: "new"))
+        #expect(card.warnings.contains(ApprovalCard.othersMaySee))
+    }
+
+    @Test func bothEndsMustAgreeAndPairingAlwaysVetoes() {
+        for requested in [true, false] {
+            for granted in [true, false] {
+                for paired in [true, false] {
+                    for integration in BrainIntegrationMode.allCases {
+                        let allowed = DesktopActionExecutor.allowsGeneralActions(
+                            requested: requested, granted: granted, paired: paired, integration: integration)
+                        #expect(allowed == (requested && granted && !paired && integration == .canopyUsesPlanner))
+                    }
+                }
+            }
+        }
+    }
+}

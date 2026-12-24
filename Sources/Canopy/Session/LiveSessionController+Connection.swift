@@ -8,7 +8,43 @@ import Foundation
 import os
 import SwiftUI
 
+struct GeneralActionAccess {
+    var drive, consent, localOwner, localTurn, localPlanner, unpaired: Bool
+    var monitor, risk, approvals, outsideLesson, outsideWatch: Bool
+
+    var allowed: Bool {
+        drive && consent && localOwner && localTurn && localPlanner && unpaired &&
+            monitor && risk && approvals && outsideLesson && outsideWatch
+    }
+}
+
 extension LiveSessionController {
+    func generalAccess(localOwner: Bool? = nil, reviewing: Bool = false) -> GeneralActionAccess {
+        let integration = defaults.string(forKey: "canopy.integrationMode") ?? BrainIntegrationMode.canopyUsesPlanner.rawValue
+        return GeneralActionAccess(
+            drive: activeMode == .drive, consent: !preferences.unreadable && defaults.bool(forKey: "canopy.driveConsent"),
+            // On reuse only an executor enabled after the authenticated reply qualifies.
+            localOwner: localOwner ?? (connection != nil && executor?.generalActions == true),
+            localTurn: !external && currentTurn != nil && grant != nil,
+            localPlanner: integration == BrainIntegrationMode.canopyUsesPlanner.rawValue,
+            unpaired: staticMCPPairs.isEmpty && goalPort?.hasActivePairs != true,
+            monitor: authority?.isActive == true && takeoverDetector?.isMonitoring == true && takeoverDetector?.isArmed == true,
+            risk: DesktopActionExecutor.generalRiskReady,
+            approvals: defaults.object(forKey: "canopy.confirmations") as? Bool != false &&
+                (reviewing ? !NSScreen.screens.isEmpty : reviewPanel.canPresentAction),
+            outsideLesson: lesson == nil && lessonResume == nil, outsideWatch: pipWatch.phase == .closed)
+    }
+
+    private func explainLimitedDrive() {
+        let line = "Drive is limited. Pip can’t type or click outside the basic supported steps in this session."
+        statusLine = line
+        companion.transition(to: .thinking, text: line)
+        if let currentTurn {
+            conversations.recordStep(ConversationStep(id: "limited-drive", summary: line, verification: .refused),
+                                     for: currentTurn.entryID)
+        }
+    }
+
     // Do not share conversation state, reviews or undo history between clients.
     func detachSession() {
         editReviews = EditReviewAdmission()
@@ -45,6 +81,11 @@ extension LiveSessionController {
                 if connection === conn { emergencyStop(reason: "Session no longer active", interrupted: true) }
                 throw CancellationError()
             }
+            if executor?.generalActions == true && !generalAccess().allowed {
+                emergencyStop(reason: "Drive approval changed. Pip can’t type or click in this session.")
+                throw CancellationError()
+            }
+            if mode == .drive && executor?.generalActions != true { explainLimitedDrive() }
             return
         }
         if let pending = connectionAttempt { return try await pending.value }
@@ -157,6 +198,8 @@ extension LiveSessionController {
         }
         guard gate.isActive else { throw CancellationError() }
         let conn = BrainConnection(url: plan.websocketURL, ownerToken: ownerToken, authority: gate)
+        let localOwner = plan.isLoopbackHost && BrainProcessManager.isValidOwnerToken(ownerToken)
+        var general = false
         let deadline = ContinuousClock.now + .seconds(6)
         while true {
             try Task.checkCancellation()
@@ -164,10 +207,13 @@ extension LiveSessionController {
                 throw BrainProtocolError.invalidEnvelope("Local brain stopped before it was ready")
             }
             do {
+                general = mode == .drive && driveConsent && confirmations && integrationMode == .canopyUsesPlanner &&
+                    generalAccess(localOwner: localOwner).allowed
                 let revoked = drivePause.revoked
                 try await conn.connect(
                     mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                    reportTaskStarts: true, refreshVoice: true, lessons: !external, visualReview: !external,
+                    reportTaskStarts: true, refreshVoice: true, lessons: !external && !general, visualReview: !external,
+                    generalActions: general,
                     micAuthorized: micEnabled,
                     screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                     localOnly: localOnly, integrationMode: integrationMode,
@@ -192,6 +238,7 @@ extension LiveSessionController {
         }
         let handshake = await conn.routeHandshake
         let supportsSwitch = await conn.supportsPlannerSwitch
+        let granted = await conn.supportsGeneralActions
         guard gate.isActive, !Task.isCancelled else {
             await conn.stopAndDisconnect()
             throw CancellationError()
@@ -205,10 +252,15 @@ extension LiveSessionController {
                 if !providerChain.isEmpty { preferences.update { $0.savedRouteDigest = digest } }
             }
         }
-        executor = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
+        let native = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
+        native.generalActions = DesktopActionExecutor.allowsGeneralActions(
+            requested: general && generalAccess(localOwner: localOwner).allowed, granted: granted,
+            paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
+        if mode == .drive && !native.generalActions { explainLimitedDrive() }
+        executor = native
         connectedMode = mode
         self.connection = conn
-        plannerSwitchSupported = supportsSwitch && !external && integrationMode == .canopyUsesPlanner
+        plannerSwitchSupported = supportsSwitch && !native.generalActions && !external && integrationMode == .canopyUsesPlanner
         self.connectionState = .connected
 
         if mode != .drive && defaults === UserDefaults.standard {

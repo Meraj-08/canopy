@@ -218,6 +218,22 @@ struct ActionRiskTests {
         #expect(ActionRisk.ask("a").raised(to: .refuse("r")) == .refuse("r"))
     }
 
+    @MainActor @Test func onlyGeneralTypingAddsTheQuestion() {
+        let ordinary = RiskControl(role: "AXTextArea", label: "Draft", bundle: "com.example.editor")
+        #expect(ActionRisk.text("hello", into: ordinary, replaces: false) == .run)
+        for host in ["mail.google.com", "chat.google.com", "keep.google.com", "icloud.com", "linkedin.com",
+                     "instagram.com", "facebook.com", "x.com", "mail.yahoo.com", "github.com", "trello.com", "unknown.test"] {
+            let field = RiskControl(role: "AXTextArea", label: "Body", bundle: "com.apple.Safari",
+                                    web: true, page: "https://" + host)
+            #expect(GeneralAction.reviewedText("hi", into: field, replaces: false).asks)
+        }
+        for app in ["com.microsoft.Outlook", "com.readdle.smartemail-Mac", "us.zoom.xos", "org.telegram.desktop",
+                    "jp.naver.line.mac", "com.skype.skype", "com.apple.freeform", "com.example.editor"] {
+            let field = RiskControl(role: "AXTextArea", label: "Draft", bundle: app)
+            #expect(GeneralAction.reviewedText("hi", into: field, replaces: false).asks)
+        }
+    }
+
     @Test func textRunsOnlyWhenItStaysEditable() {
         func type(_ text: String, replaces: Bool = false, _ change: (inout RiskControl) -> Void = { _ in }) -> Outcome {
             var field = RiskControl(role: "AXTextArea", label: "Draft", bundle: "com.example.editor")

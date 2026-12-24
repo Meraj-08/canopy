@@ -150,6 +150,7 @@ extension ActionRisk {
 
     private struct Danger {
         let reason: String
+        var category: ActionConfirmation.Category = .other
         var exact: Set<String> = []
         var stems: [String] = []
 
@@ -164,20 +165,20 @@ extension ActionRisk {
     // because unknown button labels ask. The list matters most for links,
     // checkboxes, menus and the Show/Hide rule.
     private static let dangers: [Danger] = [
-        Danger(reason: "This may delete or discard something.",
+        Danger(reason: "This may delete or discard something.", category: .delete,
                exact: ["trash", "bin", "clear", "discard", "reset", "wipe", "format", "empty", "cut", "band",
                        "revert", "overwrite", "replace", "archive", "end", "leave", "unlink", "unpair", "डिलिट"],
                stems: ["deactiv", "disconnect", "delet", "remov", "eras", "destroy", "purg", "terminat", "eliminar", "borrar", "supprim",
                        "effacer", "loschen", "excluir", "apagar", "hata", "mita", "nikal", "khali", "radd", "cancel",
                        "हटा", "मिटा", "डिलीट", "निकाल", "खाली", "रद्द", "बंद", "रीसेट", "साफ"]),
-        Danger(reason: "This may spend or move money.",
+        Danger(reason: "This may spend or move money.", category: .pay,
                exact: ["pay", "pays", "paid", "paypal", "payment", "payments", "buy", "order", "orders", "donate",
                        "upi", "wire", "bid", "tip", "rent", "invest", "pagar", "comprar", "payer", "acheter",
                        "kaufen", "bezahlen", "paisa", "paise", "पे", "पैसा", "पैसे", "यूपीआई"],
                stems: ["purchas", "checkout", "transfer", "refund", "withdraw", "subscri", "unsubscri", "book",
                        "kharid", "khareed", "bhugtan", "jama",
                        "भुगतान", "पेमेंट", "खरीद", "ऑर्डर", "आर्डर", "ट्रांसफर", "स्थानांतर", "जमा", "सदस्यता", "दान"]),
-        Danger(reason: "This may send or publish something.",
+        Danger(reason: "This may send or publish something.", category: .send,
                exact: ["send", "sends", "sending", "resend", "post", "posts", "tweet", "reply", "share", "forward",
                        "call", "dial", "apply", "invite", "react", "vote", "report", "enviar", "envoyer", "senden",
                        "सेंड", "कॉल"],
@@ -206,6 +207,11 @@ extension ActionRisk {
 
     private static let accessPhrases = ["sign in", "sign out", "sign up", "log in", "log out", "log off", "shut down",
                                         "turn off", "turn on", "force quit", "do not", "don't"]
+
+    // For display only. The decision to ask has already been made by native policy.
+    static func category(for reason: String) -> ActionConfirmation.Category {
+        dangers.first { reason.hasSuffix($0.reason) }?.category ?? .other
+    }
 
     static func danger(in text: String) -> String? {
         let words = words(text)

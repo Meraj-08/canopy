@@ -47,6 +47,13 @@ extension LiveSessionController {
         }
         nativeActionPending = true
         defer {
+            executor.generalConsent = nil
+            executor.confirmAction = nil
+            executor.reviewGesture = nil
+            executor.passiveOverlayID = nil
+            executor.gestureConsent = nil
+        }
+        defer {
             nativeActionPending = false
             executor.interruptedEdit = nil
         }
@@ -58,8 +65,10 @@ extension LiveSessionController {
                 return emergencyStop(reason: "Visual review requires local Drive and screen sharing")
             }
             executor.passiveOverlayID = { [weak self] in self?.overlayController.passiveWindowID }
-            executor.gestureConsent = { [weak self] in
-                guard let self else { return false }
+            executor.gestureConsent = { [weak self, weak executor] in
+                guard let self, let executor, !executor.generalActions || executor.generalConsent?() == true else {
+                    return false
+                }
                 return self.connection === conn && self.authority === gate && gate.isActive &&
                     self.screenCaptureEnabled && self.activeMode == .drive &&
                     self.defaults.bool(forKey: "canopy.driveConsent") && detector.isArmed && detector.isMonitoring
@@ -76,10 +85,32 @@ extension LiveSessionController {
                 }
             }
         }
-        defer {
-            executor.reviewGesture = nil
-            executor.passiveOverlayID = nil
-            executor.gestureConsent = nil
+        if executor.generalActions {
+            guard let gate, let detector = takeoverDetector, let grant, let conversation,
+                  taskStarted, generalAccess().allowed else {
+                return emergencyStop(reason: "Local Drive approval expired. Pip can’t type or click.")
+            }
+            executor.generalConsent = { [weak self] in
+                guard let self else { return false }
+                return self.connection === conn && self.authority === gate && self.takeoverDetector === detector &&
+                    self.grant == grant && self.currentTurn === conversation && self.generation == actionGeneration &&
+                    self.taskStarted && gate.activeRevision == revision && revision != nil &&
+                    self.windowStream?.consentIsCurrent != false &&
+                    self.generalAccess(reviewing: true).allowed
+            }
+            executor.confirmAction = { [weak self, weak executor] request, valid in
+                guard let self, let executor, executor.generalConsent?() == true, valid() else { return false }
+                let line = "Review this step. To allow it, click with a mouse or trackpad."
+                self.pendingApproval = line
+                self.statusLine = line
+                self.companion.transition(to: .confirming, text: line)
+                defer { if self.connection === conn { self.pendingApproval = nil } }
+                return await self.reviewPanel.confirmAction(request, pointer: {
+                    self.approvalPointer(detector, window: $0)
+                }) {
+                    executor.generalConsent?() == true && valid()
+                }
+            }
         }
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)

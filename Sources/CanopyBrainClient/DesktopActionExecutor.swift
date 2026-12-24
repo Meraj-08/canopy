@@ -90,6 +90,9 @@ public final class DesktopActionExecutor {
     private var states: [Int: Int] = [:]
     private var presentationStates: [Int: AXPresentationControls.State] = [:]
     private var snapshots: [Int: AXElementSnapshot] = [:]
+    // The display label sent to the helper is clipped. Keep the full local
+    // identity so a changed suffix cannot inherit a previous observation.
+    private var fullNames: [Int: String] = [:]
     public private(set) var captureGeneration: UInt64 = 0
     public private(set) var captureHeld = false
     public private(set) var scopeRevoked = false
@@ -495,6 +498,7 @@ public final class DesktopActionExecutor {
         states.removeAll()
         presentationStates.removeAll()
         snapshots.removeAll()
+        fullNames.removeAll()
         app = nil
         window = nil
         focused = nil
@@ -551,7 +555,18 @@ public final class DesktopActionExecutor {
         } else {
             selectedScan = scan
         }
+        func unavailableScan() -> DesktopObservation {
+            hasSecureControl = true
+            scanStatus = .unavailable
+            boundScope = nil
+            handles.removeAll()
+            snapshots.removeAll()
+            fullNames.removeAll()
+            return .init(bundleID: bundle, elements: [], scanStatus: AXScanStatus.unavailable.rawValue)
+        }
+        let budget = AXReadBudget(deadline: generalActions ? deadline : nil)
         for element in scan.nodes {
+            guard budget.available else { return unavailableScan() }
             if let selected = tabSelection(element, role: element.string(kAXRoleAttribute)) {
                 selectedTabs[element] = selected
             }
@@ -560,7 +575,9 @@ public final class DesktopActionExecutor {
             previousTabs[tab].map { $0 != selected } == true
         }) { scopeID = UUID() }
         let found = AXWindowScan(selectedScan, root: layer.1 != .ambiguous ? layer.0 ?? win : nil, bundle: bundle,
-                                 general: generalActions, reader: reader, label: label, withinBudget: { .now < deadline })
+                                 general: generalActions, reader: budget.limiting(reader),
+                                 label: { budget.available ? self.label($0) : "" }, withinBudget: { .now < deadline })
+        guard budget.available else { return unavailableScan() }
         if let withheld = found.privateWindow {
             hasSecureControl = true
             scanStatus = .unavailable
@@ -587,6 +604,7 @@ public final class DesktopActionExecutor {
         }
         var elements: [AXElementSnapshot] = []
         for finding in found.findings {
+            guard budget.available else { return unavailableScan() }
             let element: AXUIElement
             switch finding {
             case .blocked:
@@ -620,8 +638,12 @@ public final class DesktopActionExecutor {
             }
             if controls.contains(element) {
                 let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
-                let name = label(element)
+                let raw = element.rawLabel
+                guard !generalActions || raw.isEmpty || WindowCaptureScope.allowsText(raw, words: !found.worded.contains(element))
+                else { return unavailableScan() }
+                let name = displayLabel(raw)
                 let ref = reference(for: element, role: role, label: name)
+                if generalActions { fullNames[ref] = raw }
                 let group = found.groups[name]
                 var snapshot = AXElementSnapshot(
                     ref: ref, role: role, label: name,
@@ -648,6 +670,7 @@ public final class DesktopActionExecutor {
                 elements.append(presentationStates[ref]?.shortcutObservation(wire) ?? wire)
             }
         }
+        guard budget.available else { return unavailableScan() }
         if found.blocked { hasSecureControl = true }
         // Without a scope there is no image of this window.
         if !requiresHuman, !hasSensitiveContent {
@@ -703,8 +726,11 @@ public final class DesktopActionExecutor {
         guard let before = sameLabel[ref], let name = snapshots[ref]?.label else { return snapshots[ref]?.ambiguous != true }
         let deadline = ContinuousClock.now + .milliseconds(700)
         let root = activeLayer ?? window
-        return AXWindowScan.again(root, bundle: bundle, limit: Self.generalScanLimit, reader: reader, label: label,
-                                  withinBudget: { .now < deadline }).keeps(before, named: name)
+        let budget = AXReadBudget(deadline: deadline)
+        let scan = AXWindowScan.again(root, bundle: bundle, limit: Self.generalScanLimit,
+            reader: budget.limiting(reader), label: { budget.available ? self.label($0) : "" },
+            withinBudget: { budget.available })
+        return budget.available && scan.keeps(before, named: name)
     }
 
     private func path(_ element: AXUIElement?, through ancestor: AXUIElement? = nil) -> [AXUIElement]? {
@@ -859,8 +885,10 @@ public final class DesktopActionExecutor {
     }
 
     private func label(_ element: AXUIElement) -> String {
-        let title = element.string(kAXTitleAttribute)
-        let raw = title.isEmpty ? element.string(kAXDescriptionAttribute) : title
+        displayLabel(element.rawLabel)
+    }
+
+    private func displayLabel(_ raw: String) -> String {
         // A dynamic label can change between the traversal and this read.
         guard WindowCaptureScope.allowsText(raw, words: false) else { return "" }
         return String(filter.redactSecrets(raw).redactedText.prefix(96))
@@ -961,6 +989,15 @@ public final class DesktopActionExecutor {
     }
 
     package var generalActions = false
+    package var generalConsent: (@MainActor () -> Bool)?
+    package static let generalRiskReady: Bool = {
+        // Exercise the same policy as dispatch before advertising it.
+        let button = RiskControl(role: "AXButton", bundle: "com.apple.TextEdit")
+        var field = RiskControl(role: "AXTextArea", bundle: button.bundle)
+        field.secure = true
+        guard case .refuse = ActionRisk.text("a", into: field, replaces: false) else { return false }
+        return ActionRisk.press(button).asks
+    }()
     /// Asks the user about one risky input. Absent means approvals are off.
     package var confirmAction: (@MainActor (ActionConfirmation, @escaping @MainActor () -> Bool) async -> Bool)?
     private static let generalScanLimit = 400
@@ -1196,6 +1233,9 @@ public final class DesktopActionExecutor {
             return .refused("Unsupported action or protected target.")
         }
         guard !isolated else { return .failure("Window or Accessibility unavailable") }
+        guard !generalActions || (mode == .drive && generalConsent?() == true && confirmAction != nil) else {
+            return .refused("Pip can’t type or click without local Drive approval.")
+        }
         guard let target = app, let observedTarget, target.bundleIdentifier == bundle,
               mode == .background || (target.isActive && observedTarget == DesktopTarget.foreground())
         else { return .refused("Application no longer targeted") }
@@ -1300,6 +1340,7 @@ public final class DesktopActionExecutor {
             guard let el = handles[id], let old = snapshots[id],
                   old.ambiguous != true || pressing && old.sameLabel != nil, path(el, through: activeLayer ?? window) == ancestry[id],
                   ancestry[id] != nil, old.role == el.string(kAXRoleAttribute),
+                  !generalActions || fullNames[id] == el.rawLabel,
                   old.label == label(el), old.enabled, el.bool(kAXEnabledAttribute) != false,
                   pressing ? el.sensitivity(in: bundle) != .blocking : !el.sensitive
             else { return .refused("Stale, disabled or ambiguous AX reference", refresh: true) }
@@ -1323,7 +1364,8 @@ public final class DesktopActionExecutor {
             }
         }
         let sameWindow = { [self] in
-            authority.isActive && !Task.isCancelled && !target.isTerminated && (mode == .background || target.isActive)
+            (!generalActions || generalConsent?() == true) &&
+                authority.isActive && !Task.isCancelled && !target.isTerminated && (mode == .background || target.isActive)
                 && app == target && self.window == window && documentMatches(window)
                 && (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)) == window
         }
@@ -1581,7 +1623,7 @@ public final class DesktopActionExecutor {
     }
 
     private func confirmation(_ action: DesktopAction, title: String, detail: String, place: String? = nil, mark: CGRect? = nil,
-                              text: String? = nil,
+                              text: String? = nil, controlName: String? = nil, before: String? = nil,
                               picture: ActionConfirmation.Picture? = nil,
                               in context: GeneralContext) -> ((String) async -> Bool)? {
         guard let confirmAction else { return nil }
@@ -1589,9 +1631,15 @@ public final class DesktopActionExecutor {
         let name = context.target.localizedName ?? context.bundle
         let question = context.repeated && !title.hasSuffix(" again?")
             ? String(title.dropLast(title.hasSuffix("?") ? 1 : 0)) + " again?" : title
-        return { reason in
-            let approved = await confirmAction(ActionConfirmation(app: name, title: question, detail: detail, reason: reason,
-                                                   place: place, mark: mark, text: text, picture: picture)) { [weak self] in
+        return { [weak self] reason in
+            guard let self else { return false }
+            let request = ActionConfirmation(
+                app: name, title: question, detail: detail, reason: reason,
+                place: place, mark: mark, text: text, picture: picture,
+                controlName: controlName, before: before, repeated: context.repeated,
+                counted: action.args.hasRepeat, index: action.args.repeat_index?.number,
+                total: action.args.repeat_total?.number)
+            let approved = await confirmAction(request) { [weak self] in
                 guard let self, let permit = action.permit else { return false }
                 return revision != nil && context.authority.activeRevision == revision &&
                     self.observationCurrent(identity) && permit.expiresAt > Date().timeIntervalSince1970
@@ -1606,6 +1654,7 @@ public final class DesktopActionExecutor {
                            chain: [AXUIElement], identity: UUID, in context: GeneralContext) -> Bool {
         guard context.sameFocus(), observationCurrent(identity), control.sensitivity(in: context.bundle) != .blocking,
               path(control, through: activeLayer ?? context.window) == chain,
+              !generalActions || fullNames[snapshot.ref] == label,
               control.string(kAXRoleAttribute) == snapshot.role, control.rawLabel == label,
               control.bool(kAXEnabledAttribute) != false,
               let frame = AXTreeCrawler.frameAttribute(control) else { return false }
@@ -1641,6 +1690,9 @@ public final class DesktopActionExecutor {
         let prompt = PressContext(index: action.args.repeat_index?.number, total: action.args.repeat_total?.number,
                                   repeated: context.repeated || action.args.review != nil || askAboutTwin,
                                   row: twin, frame: AXTreeCrawler.frameAttribute(control), hasFields: action.args.hasRepeat)
+        guard !(prompt.needsReview || action.args.hasRepeat) || prompt.mark != nil else {
+            return .refused("Pip couldn’t outline the button. Nothing was pressed.")
+        }
         func facts() -> RiskControl { RiskControl(control, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
         func risk() -> ActionRisk {
@@ -1680,9 +1732,9 @@ public final class DesktopActionExecutor {
             return nil
         }
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
-            confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(label) + "?",
-                                  detail: windowDetail(window, control: seen), place: prompt.place,
-                                  mark: prompt.mark, in: context),
+            confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(label, limit: .max) + "?",
+                                  detail: windowDetail(window, control: seen), place: twin?.place,
+                                  mark: prompt.mark ?? AXTreeCrawler.frameAttribute(control), controlName: label, in: context),
             current: { sameTwins && unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: {
                 before = AXChangeProbe(root: context.root, target: control)
@@ -1736,14 +1788,27 @@ public final class DesktopActionExecutor {
             return .refused("The field already has this text.", refresh: true)
         }
         let replaces = inserting ? (selection?.length ?? 0) > 0 : !prior.isEmpty
+        let before = replaces ? (inserting ? selection.map { (prior as NSString).substring(with: $0) } : prior) : nil
+        if let before, generalActions, !WindowCaptureScope.allowsText(before, words: false) {
+            return .refused("Pip can’t review private text.")
+        }
         let title = window.string(kAXTitleAttribute)
         let label = field.rawLabel
         func facts() -> RiskControl { RiskControl(field, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
         func risk() -> ActionRisk {
-            GeneralAction.recheck(seen, facts()) { .text(text, into: $0, replaces: replaces) }
+            GeneralAction.recheck(seen, facts()) {
+                generalActions ? GeneralAction.reviewedText(text, into: $0, replaces: replaces)
+                    : .text(text, into: $0, replaces: replaces)
+            }
         }
         func ready() -> Bool {
+            if generalActions && (createdDocument != nil || action.args.expect == "new_document") {
+                guard action.args.expect == "new_document", createdDocument?.window == window,
+                      createdDocument?.field == field,
+                      NewDocumentAction.blankDocument(window, field: field, root: context.root,
+                                                      pid: context.target.processIdentifier) else { return false }
+            }
             if let lease {
                 let baseline = AXEditorIdentity(pid: context.target.processIdentifier, scope: scopeID,
                     window: window, field: field, focus: focused, selection: selection, text: prior,
@@ -1760,15 +1825,15 @@ public final class DesktopActionExecutor {
         guard let revision = context.authority.activeRevision else { return .refused("Stopped") }
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             confirm: confirmation(action, title: (replaces ? "Replace text in " : "Type in ") +
-                                  ActionConfirmation.quoted(label) + "?",
-                                  detail: ActionConfirmation.detail(window: title), text: text, in: context),
+                                  ActionConfirmation.quoted(label, limit: .max) + "?",
+                                  detail: ActionConfirmation.detail(window: title), text: text, controlName: label, before: before, in: context),
             current: {
                 // Contents and selection are compared last: they are what the edit was planned against.
                 window.string(kAXTitleAttribute) == title &&
                 unchanged(field, snapshot, label: label, chain: chain, identity: identity, in: context) &&
                     field.accepts(attribute) && field.selectedRange == selection &&
                     field.editorText?.utf8.elementsEqual(prior.utf8) == true
-            }, recheck: risk, ready: ready, requireVerification: lease != nil || !generalActions, write: {
+            }, recheck: risk, ready: ready, requireVerification: true, write: {
                 guard AXUIElementSetAttributeValue(field, attribute as CFString, text as CFString) == .success
                 else { return .unknown }
                 recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision, in: context)
@@ -1878,8 +1943,8 @@ public final class DesktopActionExecutor {
         guard CGPreflightPostEventAccess() else { return .refused("Accessibility permission is needed for shortcuts") }
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
-            confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys) + "?",
-                                  detail: windowDetail(window) + (menuItem.map { " · " + ActionConfirmation.quoted($0.label) } ?? ""), in: context),
+            confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys, limit: .max) + "?",
+                                  detail: windowDetail(window) + (menuItem.map { " · " + ActionConfirmation.quoted($0.label, limit: .max) } ?? ""), in: context),
             current: { context.sameFocus() && observationCurrent(identity) && context.target.isActive },
             recheck: {
                 guard shortcutItem(keys, in: context) == menuItem else { return .refuse("The shortcut changed.") }
@@ -2011,8 +2076,8 @@ public final class DesktopActionExecutor {
         func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .press($0) } }
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
-            confirm: confirmation(action, title: "Choose " + ActionConfirmation.quoted(label) + " in the " +
-                                  ActionConfirmation.quoted(section) + " menu?",
+            confirm: confirmation(action, title: "Choose " + ActionConfirmation.quoted(label, limit: .max) + " in the " +
+                                  ActionConfirmation.quoted(section, limit: .max) + " menu?",
                                   detail: windowDetail(context.window), in: context),
             current: {
                 guard context.sameFocus(), observationCurrent(identity), let now = find() else { return false }
@@ -2055,8 +2120,8 @@ public final class DesktopActionExecutor {
         let expected = ActionRisk.press(named)
         func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .press($0).raised(to: expected) } }
         let approved = risk()
-        let ask = confirmation(action, title: "Choose " + ActionConfirmation.quoted(choice) + " for " +
-                               ActionConfirmation.quoted(label) + "?", detail: windowDetail(window), in: context)
+        let ask = confirmation(action, title: "Choose " + ActionConfirmation.quoted(choice, limit: .max) + " for " +
+                               ActionConfirmation.quoted(label, limit: .max) + "?", detail: windowDetail(window), in: context)
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: approved, repeated: context.repeated,
             confirm: ask,
@@ -2201,5 +2266,21 @@ extension AXUIElement {
 
     func set(_ key: String, _ value: CFTypeRef, authority: LiveExecutionAuthority) -> Bool {
         authority.commitWrite() && AXUIElementSetAttributeValue(self, key as CFString, value) == .success
+    }
+}
+
+/// Stop issuing Accessibility calls once the traversal budget runs out.
+/// Callers discard the whole result, including any partially read names.
+struct AXReadBudget {
+    let deadline: ContinuousClock.Instant?
+    var available: Bool { deadline.map { .now < $0 && !Task.isCancelled } ?? true }
+
+    func limiting<Node>(_ reader: AXNodeReader<Node>) -> AXNodeReader<Node> {
+        guard deadline != nil else { return reader }
+        return .init(text: { available ? reader.text($0, $1) : "" },
+                     frame: { available ? reader.frame($0) : nil },
+                     parent: { available ? reader.parent($0) : nil },
+                     children: { available ? reader.children($0, $1) : ([], .unavailable) },
+                     acceptsText: { !available || reader.acceptsText($0) })
     }
 }

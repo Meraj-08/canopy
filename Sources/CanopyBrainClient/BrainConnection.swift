@@ -360,6 +360,13 @@ public actor BrainConnection {
         )
     }
 
+    static let generalFeatures = ["act.general.v1", "act.repeat.v1", "task.progress"]
+
+    static func negotiatedGeneralActions(requested: Bool, capabilities: [String], synchronized: Bool) -> Bool {
+        requested && synchronized && generalFeatures.allSatisfy(capabilities.contains) &&
+            ["task.started", "permits.hmac", "action.execute"].allSatisfy(capabilities.contains)
+    }
+
     public func connect(
         mode: BrainExecutionMode = .dryRun,
         targetApp: String? = nil,
@@ -419,10 +426,11 @@ public actor BrainConnection {
         }
         // Native code makes the final risk decision, so this only tells the Brain
         // which commands this Mac can classify, ask about and report.
-        if generalActions, mode == .drive || mode == .background, ownerToken?.isEmpty == false,
-           var features = payload["capabilities"] as? [String] {
-            features.append("act.general.v1")
-            if mode == .drive && reportTaskStarts { features.append("task.progress") }
+        let requestGeneral = generalActions && mode == .drive && driveConsent && confirmations && reportTaskStarts &&
+            !lessons && !writtenHintOnly && integrationMode == .canopyUsesPlanner &&
+            BrainProcessManager.isValidOwnerToken(ownerToken) && BrainProcessManager.isLoopbackHost(url.host ?? "")
+        if requestGeneral, var features = payload["capabilities"] as? [String] {
+            features.append(contentsOf: Self.generalFeatures)
             payload["capabilities"] = features
         }
         let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
@@ -465,7 +473,7 @@ public actor BrainConnection {
                       Self.verifyServer(token: ownerToken, nonce: nonce, sessionID: id, proof: proof)
                 else { throw BrainProtocolError.invalidEnvelope("Brain authentication failed") }
             }
-            if (!revokedTasks.isEmpty || (generalActions && mode == .drive && reportTaskStarts)),
+            if !revokedTasks.isEmpty,
                data["revocations_processed"] as? Bool != true {
                 throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain to synchronize stopped tasks")
             }
@@ -487,7 +495,8 @@ public actor BrainConnection {
             self.routeHandshake = handshake
             supportsPlannerSwitch = (data["capabilities"] as? [String])?.contains("planner.model.switch") == true
             let capabilities = data["capabilities"] as? [String] ?? []
-            supportsGeneralActions = generalActions && ownerToken != nil && capabilities.contains("act.general.v1")
+            supportsGeneralActions = Self.negotiatedGeneralActions(
+                requested: requestGeneral, capabilities: capabilities, synchronized: data["revocations_processed"] as? Bool == true)
             voiceRefreshUnavailable = !refreshVoice || !capabilities.contains("voice.observe") ||
                 !capabilities.contains("voice.route.v1")
             if mode == .drive && authority?.isActive != true { throw CancellationError() }

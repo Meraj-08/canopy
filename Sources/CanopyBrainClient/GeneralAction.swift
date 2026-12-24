@@ -17,6 +17,14 @@ package struct ActionConfirmation: Equatable, Sendable {
     package var text: String?
     /// For a pixel click: the shared image and the exact point in it.
     package var picture: Picture?
+    package enum Category: Equatable, Sendable { case send, delete, pay, other }
+    package var category: Category { ActionRisk.category(for: reason) }
+    package var controlName: String?
+    package var before: String?
+    package var repeated = false
+    package var counted = false
+    package var index: Int?
+    package var total: Int?
 
     package struct Picture: Equatable, Sendable {
         package let jpeg: Data
@@ -25,9 +33,9 @@ package struct ActionConfirmation: Equatable, Sendable {
 
     /// The window, and for a link the address the answer is about.
     static func detail(window: String, control: RiskControl? = nil) -> String {
-        let title = quoted(window)
+        let title = quoted(window, limit: .max)
         guard let control, control.role == "AXLink" else { return title }
-        return title + "\nOpens " + (control.url.map { quoted($0, limit: 600) } ?? "an address Canopy cannot read")
+        return title + "\nOpens " + (control.url.map { quoted($0, limit: .max) } ?? "an address Canopy cannot read")
     }
 
     /// Labels are untrusted. Show them on one line, bounded and without
@@ -70,6 +78,12 @@ enum GeneralAction {
     /// The risk now, or a refusal when any fact behind the first answer moved.
     static func recheck(_ before: RiskControl, _ after: RiskControl, risk: (RiskControl) -> ActionRisk) -> ActionRisk {
         same(before, after) ? risk(after) : .refuse("The control changed.")
+    }
+
+    static func reviewedText(_ text: String, into field: RiskControl, replaces: Bool) -> ActionRisk {
+        guard RequestGuard.allows(text) else { return .refuse(RequestGuard.refusal) }
+        return ActionRisk.text(text, into: field, replaces: replaces)
+            .raised(to: .ask("Others may see this text as soon as it is typed. Review this edit before applying it."))
     }
 
     struct Timing {
@@ -217,7 +231,13 @@ struct AXChangeProbe: Equatable {
             guard !["AXProgressIndicator", "AXBusyIndicator"].contains(role) else { continue }
             hash.combine(role)
             guard let children = node.read(kAXChildrenAttribute) as? [AXUIElement] else { continue }
-            hash.combine(children.count { !["AXProgressIndicator", "AXBusyIndicator"].contains($0.string(kAXRoleAttribute)) })
+            guard children.count <= 240 else { return nil }
+            var count = 0
+            for child in children {
+                guard .now < deadline, !Task.isCancelled else { return nil }
+                if !["AXProgressIndicator", "AXBusyIndicator"].contains(child.string(kAXRoleAttribute)) { count += 1 }
+            }
+            hash.combine(count)
             queue.append(contentsOf: children.prefix(max(0, 240 - queue.count)))
         }
         return hash.finalize()
@@ -237,13 +257,13 @@ extension RiskControl {
         secure = sensitivity == .blocking
         sensitiveWord = sensitivity == .word
         focusOnly = element.editable
-        identifier = String(element.string(kAXIdentifierAttribute).prefix(512))
+        identifier = element.string(kAXIdentifierAttribute)
         var names = [element.string(kAXDescriptionAttribute), element.string(kAXHelpAttribute),
                      element.string(kAXIdentifierAttribute), element.string(kAXPlaceholderValueAttribute)]
         if let title = element.element(kAXTitleUIElementAttribute), !title.sensitive {
             names += [title.rawLabel, title.string(kAXValueAttribute)]
         }
-        hints = names.filter { !$0.isEmpty && $0 != label }.map { String($0.prefix(512)) }
+        hints = names.filter { !$0.isEmpty && $0 != label }
         // Look past the active layer. A menu or popover can sit inside a dialog.
         var ancestors = chain
         var parent = chain.last?.element(kAXParentAttribute)
