@@ -635,13 +635,15 @@ struct PipWatchTests {
         })
         watch.prepare(original)
         let before = try usage()
+        // Process CPU includes both user and kernel time, explicitly in nanoseconds.
+        let cpuStart = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID)
         let start = ContinuousClock.now
         let started = watch.startBackground(hints: false, current: { original }, allowed: { true })
         let task = try #require(started)
         await task.value
-        let after = try usage()
-        let cpu = after.ri_user_time - before.ri_user_time + after.ri_system_time - before.ri_system_time
         let wallMS = elapsed(start)
+        let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) - cpuStart
+        let after = try usage()
         let corePercent = Double(cpu) / (wallMS * 10_000)
         print("Watch waiting fixture wall ms", wallMS, "reads", reads, "CPU ns", cpu,
               "percent of one core", corePercent,
