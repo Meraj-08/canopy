@@ -1171,23 +1171,16 @@ class AntigravitySubscriptionAdapter:
         return parse_usage_payload(stdout)
 
     async def _start_acp(self, binary: str, env: Mapping[str, str]) -> None:
-        argv: list[str] = [binary, "acp", "--stdio", "--disable-telemetry"]
+        # agy 1.6.2 cannot attest that its native tools and global MCP
+        # servers are disabled. Never spawn it, even for model discovery.
+        # The injected transport is used only by offline protocol fixtures.
+        if self._process_factory is None:
+            raise SubscriptionError("tools_unverified", "Antigravity cannot verify that tools are disabled.")
+        argv = [binary, "acp", "--stdio", "--disable-telemetry", "--include-default-customizations=false"]
         if self._sandbox:
             argv.append("--sandbox")
-        cwd = self._isolated_cwd()
         try:
-            if self._process_factory is not None:
-                self._proc = await self._process_factory(argv, cwd, env)
-            else:
-                self._proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    cwd=cwd,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=dict(env),
-                    limit=_RPC_LINE_LIMIT,
-                )
+            self._proc = await self._process_factory(argv, self._isolated_cwd(), env)
         except OSError:
             raise SubscriptionError("unavailable", "Could not start Antigravity ACP server.") from None
         self._reader_task = asyncio.create_task(self._read_loop())
