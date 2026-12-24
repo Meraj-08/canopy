@@ -205,7 +205,7 @@ final class SettingsHost: ObservableObject {
         next.connected = next.eligible
         next.savedKeys = connections.savedKeys
         // OpenRouter models can't be checked yet, so a new key would do nothing. A saved one can be removed.
-        next.keyCompanies = KeySheet.companies(server: connections.server) + (connections.savedKeys.contains("OpenRouter") ? ["OpenRouter"] : [])
+        next.keyCompanies = KeySheet.companies(for: connections) + (connections.savedKeys.contains("OpenRouter") ? ["OpenRouter"] : [])
         next.droppedBackup = connections.droppedBackup
         next.retired = saved.retiredModel.map(RunReceipt.friendlyModelName)
         next.online = session.onlineConfirmation
@@ -217,7 +217,8 @@ final class SettingsHost: ObservableObject {
                 for: session.preferences.effective, chain: model.providerSpec, secrets: session.keychain) == nil
         } ?? false
         next.onlinePaused = next.online != nil && main.map(ModelIdentity.isLocal) != true
-        next.active = main.map { model in
+        next.active = main.flatMap { model -> ModelRow? in
+            if !connections.hostedSetupEnabled && LiveSessionController.isHosted(model) { return nil }
             let id = Self.row(model)
             let who = ModelIdentity(model)
             if let hosted = HostedModel(selection: model, server: saved.compatibleServer) {
