@@ -240,7 +240,7 @@ class BrainSession:
         self.voice_v1 = False
         self.pending_effect: PendingEffect | None = None
 
-        specs = providers or [parse_provider_spec("fake:demo")]
+        specs = providers or []
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
         if local_only:
             self.egress.local_only_mode = True
@@ -312,9 +312,9 @@ class BrainSession:
         self._cmd_counter += 1
         return f"{self._cmd_counter:04d}"
 
-    def route_digest(self, *, stt_backend: str = "local") -> str:
+    def route_digest(self, *, stt_backend: str = "local", legacy_placeholder: bool = False) -> str:
         base = compute_route_digest(
-            self.router.specs,
+            [ProviderSpec("fake", "demo")] if legacy_placeholder else self.router.specs,
             local_only=self.local_only,
             max_usd=self.budget.max_usd,
             stt_backend=stt_backend,
@@ -1135,6 +1135,12 @@ class BrainSession:
                             cache_read_tokens=b.cache_read_tokens, cache_creation_tokens=b.cache_creation_tokens)
         return task, self.route_digest(), usage, self.session_id, *task.checkpoint_target
 
+    def _no_model(self, task: TaskRecord) -> dict:
+        task.status = "blocked"
+        task.summary = "Pip needs a model for this"
+        return {"task": task.to_dict(), "results": [], "route": "planner",
+                "provider_error": "no_model", "budget": self.budget.report()}
+
     async def resume_task(self, saved: tuple | None, request: str) -> dict:
         def blocked():
             return dict(task=dict(status="blocked", summary="Cannot safely resume. Check the target and remaining work."))
@@ -1154,6 +1160,8 @@ class BrainSession:
                 or self.has_secure_control() or self.observation_invalidated.is_set()
                 or self.scan_status != "complete" or self.transient_layer):
             return blocked()
+        if not self.router.specs:
+            return self._no_model(task)
         goal = task.text
         if request.strip().casefold() != "resume":
             correction = re.fullmatch(r"actually,? +(.+)", request.strip(), re.I)
@@ -1281,6 +1289,10 @@ class BrainSession:
                     "budget": self.budget.report(),
                 }
 
+        request = direct_request(text) if self.mode == ExecutionMode.DRIVE and text == scrubbed_text else None
+        if request is None and not self.router.specs:
+            return self._no_model(task)
+
         # Only the preview path may use a complete batch from the model.
         if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
             if self.desktop is None:
@@ -1305,7 +1317,6 @@ class BrainSession:
                     failed_reason="unavailable",
                 )
                 return {"task": task.to_dict(), "results": [], "route": "planner"}
-            request = direct_request(text) if self.mode == ExecutionMode.DRIVE and text == scrubbed_text else None
             return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
                                        request=request)
 
@@ -1471,10 +1482,12 @@ class CanopyBrainServer:
         subscription_allow_fallback: bool = False,
         subscription_provider_billing: str | None = None,
         realtime_hints_connector: Any | None = None,
+        legacy_placeholder: bool = False,
     ) -> None:
         self.host = host
         self.port = port
-        self.providers = providers or [parse_provider_spec("fake:demo")]
+        self.providers = providers or []
+        self.legacy_placeholder = legacy_placeholder and not self.providers
         if validate_subscription_chain(self.providers):
             if host not in LOOPBACK_HOSTS:
                 raise ValueError("Subscription server routes require a loopback host.")
@@ -1583,6 +1596,10 @@ class CanopyBrainServer:
         session.screen_authorized = data.get("screen_authorized") is True
         expected_digest = data.get("expected_route_digest")
         digest = session.route_digest()
+        # Older clients pin the placeholder digest. Check all privacy and budget
+        # fields as before, without ever constructing an adapter for that route.
+        if self.legacy_placeholder and expected_digest and expected_digest != digest:
+            digest = session.route_digest(legacy_placeholder=True)
         if isinstance(expected_digest, str) and expected_digest and expected_digest != digest:
             raise PermissionError("Route configuration digest mismatch")
         reply = {
@@ -1592,6 +1609,7 @@ class CanopyBrainServer:
             "local_only": session.local_only,
             "integration_mode": session.integration_mode,
             "providers": [s.full_name for s in session.router.specs],
+            **({"provider_error": "no_model"} if not session.router.specs else {}),
             "route_digest": digest,
             "capabilities": ["ax.elements", "ax.verify", "routines", "privacy.shield", "budget.guard"],
         }

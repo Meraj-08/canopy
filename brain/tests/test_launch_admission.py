@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock
 
 from canopy_brain.instant import match_instant_command, open_conflicts_with_request
 from canopy_brain.protocol import ExecutionMode
+from canopy_brain.providers import ModelRouter, ProviderSpec
 
 if __package__:
     from .test_routine_scope import LocalPlanFixture, verified
@@ -88,6 +89,7 @@ class LaunchAdmission(LocalPlanFixture):
                 with self.subTest(goal=goal, mode=mode):
                     self.setUp()
                     self.s.mode = mode
+                    self.s.router = ModelRouter([ProviderSpec("ollama", "fixture")])
                     self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", [f'open "{name}"'], 0))
                     task = (await self.s.run_task(goal))["task"]
                     self.s.router.stream_plan.assert_awaited_once()

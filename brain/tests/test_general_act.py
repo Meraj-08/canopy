@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.providers import ProviderSpec
 from canopy_brain.commands import CommandParseError, CommandStreamGuard, parse_command
 from canopy_brain.dispatch import DesktopDispatch
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel
@@ -42,7 +43,7 @@ class GeneralActFixture(unittest.IsolatedAsyncioTestCase):
     general = True
 
     def setUp(self):
-        self.s = BrainSession(mode=ExecutionMode.DRIVE, drive_consent=True)
+        self.s = BrainSession(providers=[ProviderSpec("ollama", "fixture")], mode=ExecutionMode.DRIVE, drive_consent=True)
         self.s.active_app = APP
         self.s.update_elements([button()])
         self.commands, self.permits, self.prompts, self.systems = [], [], [], []
