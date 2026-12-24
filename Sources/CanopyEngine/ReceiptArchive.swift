@@ -80,6 +80,45 @@ public final class ReceiptArchive {
         components = [directory.lastPathComponent]
     }
 
+    package var directoryURL: URL? { components.reduce(root) { $0?.appendingPathComponent($1) } }
+
+    // A store owns the folder for its lifetime. Independent archive clients in
+    // the same app share that lease, but a new store must acquire its own.
+    package final class Ownership {
+        fileprivate let file: FileHandle
+        fileprivate init(_ fd: Int32) { file = FileHandle(fileDescriptor: fd, closeOnDealloc: true) }
+    }
+
+    private static let owners = NSMapTable<NSString, Ownership>.strongToWeakObjects()
+
+    package func claimOwnership() throws -> Ownership {
+        guard let dir = try folder(create: true) else { throw Failure.unavailable }
+        defer { Darwin.close(dir) }
+        return try Self.ownership(dir, sharing: false)
+    }
+
+    private static func ownership(_ dir: Int32, sharing: Bool) throws -> Ownership {
+        let fd = openat(dir, ".owner", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Failure.unavailable }
+        let lease = Ownership(fd)
+        let info = try checkFile(fd)
+        let key = "\(info.st_dev):\(info.st_ino)" as NSString
+        if let existing = owners.object(forKey: key) {
+            guard sharing else { throw Failure.busy }
+            return existing
+        }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
+        owners.setObject(lease, forKey: key)
+        return lease
+    }
+
+    package func withOwnership<T>(_ operation: () throws -> T) throws -> T {
+        guard let dir = try folder(create: true) else { throw Failure.unavailable }
+        defer { Darwin.close(dir) }
+        let lease = try Self.ownership(dir, sharing: true)
+        return try withExtendedLifetime(lease) { try operation() }
+    }
+
     public func list() throws -> [RunReceipt] {
         try load().receipts
     }
@@ -189,16 +228,20 @@ public final class ReceiptArchive {
 
     // The existing private lock inode is never replaced. A nonempty lock holds
     // a versioned intent, three SHA-256 fingerprints and a checksum, never text.
-    package enum ClearStage { case marked, archiveCleared, tasksCleared, restoring }
+    private static let originalFile = ".clear-original"
+    package enum ClearStage { case backedUp, marked, archiveCleared, tasksCleared, restoring, restored, truncating }
+
+    private static func writeIntent(_ kind: String, revisions: Data, to handle: FileHandle) throws {
+        let body = Data(kind.utf8) + revisions
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: body + revision(body))
+        try handle.synchronize()
+    }
+
     package func clearHistory(matching snapshot: ReadOnlySnapshot, taskRevision: Data,
                               checkpoint: (ClearStage) throws -> Void = { _ in },
                               removingTasks: () throws -> Void) throws -> Int {
-        guard taskRevision.count == 32 else { throw Failure.corrupt }
-        guard let dir = try folder(create: false) else {
-            guard snapshot.revision == Self.revision(nil) else { throw Failure.busy }
-            try removingTasks()
-            return 0
-        }
+        guard taskRevision.count == 32, let dir = try folder(create: true) else { throw Failure.unavailable }
         defer { Darwin.close(dir) }
         return try withHistoryLock(dir) { lock in
             guard try Self.checkFile(lock).st_size == 0 else { throw Failure.busy }
@@ -211,36 +254,45 @@ public final class ReceiptArchive {
             let loaded = try Self.interpret(raw.data)
             guard loaded.badLines.isEmpty else { throw Failure.corrupt }
             let kept = Loaded(effects: loaded.effects.filter { !$0.reconciled }, original: raw.info)
-            let after = try Self.encodeLines(kept)
-            let body = Data("CH01".utf8) + taskRevision + snapshot.revision + Self.revision(after)
+            let revisions = taskRevision + snapshot.revision + Self.revision(try Self.encodeLines(kept))
             let handle = FileHandle(fileDescriptor: lock, closeOnDealloc: false)
-            try handle.write(contentsOf: body + Self.revision(body))
-            try handle.synchronize()
+            try Self.replace(raw.data, in: dir, original: nil, name: Self.originalFile)
+            try checkpoint(.backedUp)
+            try Self.writeIntent("CH01", revisions: revisions, to: handle)
             try checkpoint(.marked)
             do { try Self.commit(kept, in: dir, force: true) }
             catch {
-                try Self.finishClear(handle)
+                try Self.writeIntent("UNDO", revisions: revisions, to: handle)
+                try Self.finishClear(handle, dir)
                 throw error
             }
             try checkpoint(.archiveCleared)
             do { try removingTasks() }
             catch {
+                try Self.writeIntent("UNDO", revisions: revisions, to: handle)
                 try checkpoint(.restoring)
                 let current = try Self.readRaw(dir)
-                guard Self.revision(current?.data) == Self.revision(after) else { throw Failure.busy }
+                guard Self.revision(current?.data) == revisions.suffix(32) else { throw Failure.busy }
                 try Self.replace(raw.data, in: dir, original: current?.info)
-                try Self.finishClear(handle)
+                try checkpoint(.restored)
+                try checkpoint(.truncating)
+                try Self.finishClear(handle, dir)
                 throw error
             }
             try checkpoint(.tasksCleared)
-            try Self.finishClear(handle)
+            try Self.finishClear(handle, dir)
             return kept.effects.count
         }
     }
 
-    private static func finishClear(_ handle: FileHandle) throws {
+    private static func discardOriginal(_ dir: Int32) throws {
+        if unlinkat(dir, originalFile, 0) != 0 && errno != ENOENT { throw Failure.unavailable }
+    }
+
+    private static func finishClear(_ handle: FileHandle, _ dir: Int32) throws {
         try handle.truncate(atOffset: 0)
         try handle.synchronize()
+        try discardOriginal(dir)
     }
 
     package func hasPendingClear() throws -> Bool {
@@ -257,19 +309,31 @@ public final class ReceiptArchive {
 
     /// Called before the store opens. Ordinary opens do not create a lock or write anything.
     package func recoverHistory(taskRevision: () throws -> Data?, removingTasks: () throws -> Void) throws {
-        guard try hasPendingClear(), let dir = try folder(create: false) else { return }
+        guard let dir = try folder(create: false) else { return }
+        var backup = stat()
         defer { Darwin.close(dir) }
+        guard try hasPendingClear() || fstatat(dir, Self.originalFile, &backup, AT_SYMLINK_NOFOLLOW) == 0 else { return }
         try withHistoryLock(dir) { lock in
             let handle = FileHandle(fileDescriptor: lock, closeOnDealloc: false)
             let size = try Self.checkFile(lock).st_size
-            guard size != 0 else { return }
+            guard size != 0 else { try Self.discardOriginal(dir); return }
             guard size == 132, let data = try handle.read(upToCount: 132), data.count == 132,
-                  data.prefix(4) == Data("CH01".utf8),
+                  data.prefix(4) == Data("CH01".utf8) || data.prefix(4) == Data("UNDO".utf8),
                   data.suffix(32) == Self.revision(data.prefix(100)) else { throw Failure.corrupt }
             let tasks = try taskRevision()
             guard tasks == nil || tasks == data[4..<36] else { throw Failure.busy }
             let raw = try Self.readRaw(dir)
             let current = Self.revision(raw?.data)
+            guard let backup = try Self.readRaw(dir, name: Self.originalFile),
+                  Self.revision(backup.data) == data[36..<68] else { throw Failure.corrupt }
+            if data.prefix(4) == Data("UNDO".utf8) {
+                guard current == data[36..<68] || current == data[68..<100] else { throw Failure.busy }
+                if current != data[36..<68] {
+                    try Self.replace(backup.data, in: dir, original: raw?.info)
+                }
+                try Self.finishClear(handle, dir)
+                return
+            }
             if current == data[36..<68], let raw {
                 let loaded = try Self.interpret(raw.data)
                 let kept = Loaded(effects: loaded.effects.filter { !$0.reconciled }, original: raw.info)
@@ -279,7 +343,76 @@ public final class ReceiptArchive {
                 throw Failure.busy
             }
             if tasks != nil { try removingTasks() }
-            try Self.finishClear(handle)
+            try Self.finishClear(handle, dir)
+        }
+    }
+
+    private static let previous = "Previous History"
+    private static let savedNames = ["history.json", "receipts.json", "original.json", "clear.marker", "unsaved.json"]
+
+    private static func previousDirectory(_ dir: Int32, create: Bool) throws -> Int32? {
+        if create, mkdirat(dir, previous, 0o700) != 0, errno != EEXIST { throw Failure.unavailable }
+        let fd = openat(dir, previous, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0, !create, errno == ENOENT { return nil }
+        guard fd >= 0 else { throw Failure.unavailable }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else {
+            Darwin.close(fd)
+            throw Failure.unavailable
+        }
+        return fd
+    }
+
+    /// Only after explicit confirmation. Copy every source before changing either
+    /// live file. Unreadable bytes remain available in Previous History.
+    package func startFresh(tasks: Data?, unsaved: Data? = nil, resetTasks: () throws -> Void) throws {
+        guard let dir = try folder(create: false) else { throw Failure.unavailable }
+        defer { Darwin.close(dir) }
+        try withHistoryLock(dir) { lock in
+            let handle = FileHandle(fileDescriptor: lock, closeOnDealloc: false)
+            let size = try Self.checkFile(lock).st_size
+            guard size > 0, size <= Self.maxBytes, let marker = try handle.read(upToCount: Int(size)),
+                  marker.count == size else { throw Failure.corrupt }
+            let live = try Self.readRaw(dir)
+            let original = try Self.readRaw(dir, name: Self.originalFile)
+            guard let previous = try Self.previousDirectory(dir, create: true) else { throw Failure.unavailable }
+            defer { Darwin.close(previous) }
+            let prefix = UUID().uuidString + "-"
+            for (name, data) in zip(Self.savedNames, [tasks, live?.data, original?.data, marker, unsaved]) {
+                if let data { try Self.replace(data, in: previous, original: nil, name: prefix + name, limit: 16 * Self.maxBytes) }
+            }
+            var open: [UnresolvedEffectRecord] = []
+            for bytes in [live?.data, original?.data].compactMap({ $0 }) {
+                guard let loaded = try? Self.interpret(bytes) else { continue }
+                for effect in loaded.effects where !effect.reconciled && !open.contains(effect) {
+                    open.append(effect)
+                }
+            }
+            try Self.commit(Loaded(effects: open, original: live?.info), in: dir, force: true)
+            try resetTasks()
+            try Self.finishClear(handle, dir)
+        }
+    }
+
+    /// Settings' explicit delete-all action also covers set-aside files. Never
+    /// follow a link or remove an unrelated file in the recovery folder.
+    package func removePreviousHistory() throws {
+        guard let dir = try folder(create: false) else { return }
+        defer { Darwin.close(dir) }
+        try withLock(dir) {
+            try Self.discardOriginal(dir)
+            guard let previous = try Self.previousDirectory(dir, create: false) else { return }
+            defer { Darwin.close(previous) }
+            guard let url = directoryURL?.appendingPathComponent(Self.previous) else { throw Failure.unavailable }
+            for name in try FileManager.default.contentsOfDirectory(atPath: url.path) {
+                guard name.count > 37, UUID(uuidString: String(name.prefix(36))) != nil,
+                      name.dropFirst(36).first == "-", Self.savedNames.contains(String(name.dropFirst(37))) else { continue }
+                var info = stat()
+                guard fstatat(previous, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                      info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+                      unlinkat(previous, name, 0) == 0 else { throw Failure.unavailable }
+            }
+            if unlinkat(dir, Self.previous, AT_REMOVEDIR) != 0, errno != ENOTEMPTY { throw Failure.unavailable }
         }
     }
 
@@ -619,6 +752,8 @@ public final class ReceiptArchive {
     }
 
     private func withHistoryLock<T>(_ dir: Int32, _ body: (Int32) throws -> T) throws -> T {
+        let lease = try Self.ownership(dir, sharing: true)
+        defer { withExtendedLifetime(lease) {} }
         let lock = openat(dir, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard lock >= 0 else { throw Failure.unavailable }
         defer { Darwin.close(lock) }
@@ -627,8 +762,8 @@ public final class ReceiptArchive {
         return try body(lock)
     }
 
-    private static func readRaw(_ dir: Int32) throws -> (data: Data, info: stat)? {
-        let fd = openat(dir, file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    private static func readRaw(_ dir: Int32, name: String = file) throws -> (data: Data, info: stat)? {
+        let fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             if errno == ENOENT { return nil }
             throw Failure.unavailable
@@ -667,8 +802,8 @@ public final class ReceiptArchive {
     }
 
     /// Atomic rename allows a read through an already opened descriptor.
-    private static func replace(_ data: Data, in dir: Int32, original: stat?) throws {
-        guard data.count <= maxBytes else { throw Failure.unavailable }
+    private static func replace(_ data: Data, in dir: Int32, original: stat?, name: String = file, limit: Int = maxBytes) throws {
+        guard data.count <= limit else { throw Failure.unavailable }
         let tmp = ".pending-" + UUID().uuidString
         let fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Failure.unavailable }
@@ -683,7 +818,7 @@ public final class ReceiptArchive {
             guard matches(original, in: dir),
                   renameat(dir, tmp, dir, file) == 0 else { throw Failure.unavailable }
         } else {
-            guard renameatx_np(dir, tmp, dir, file, UInt32(RENAME_EXCL)) == 0 else { throw Failure.unavailable }
+            guard renameatx_np(dir, tmp, dir, name, UInt32(RENAME_EXCL)) == 0 else { throw Failure.unavailable }
         }
     }
 

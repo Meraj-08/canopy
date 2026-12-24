@@ -386,7 +386,43 @@ struct DataRemovalServiceTests {
         try body(service, root, conversations, runHistory, archive, notesStore, keysStore)
     }
 
+    @Test func anotherOwnerPreventsSettingsDeletionAndArchiveWrites() throws {
+        try withTempStores { service, _, conversations, runHistory, archive, _, _ in
+            let owner = Darwin.open(runHistory.appendingPathComponent(".owner").path, O_RDWR | O_NOFOLLOW)
+            try #require(owner >= 0)
+            defer { Darwin.close(owner) }
+            try #require(flock(owner, LOCK_EX | LOCK_NB) == 0)
+            let before = try archive.list()
+            let confirmation = service.requestDeletion(of: .history)
+            #expect(throws: RemovalError.self) { try service.delete(.history, confirmation: confirmation) }
+            #expect(throws: ReceiptArchive.Failure.busy) { try archive.append(before[0]) }
+            #expect(FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
+            #expect(try archive.list() == before)
+        }
+    }
+
+    @Test func deletesRecoveryCopiesWithoutReplacingOwner() throws {
+        try withTempStores { service, _, _, runHistory, _, _, _ in
+            let owner = runHistory.appendingPathComponent(".owner")
+            let inode = try FileManager.default.attributesOfItem(atPath: owner.path)[.systemFileNumber] as? NSNumber
+            let previous = runHistory.appendingPathComponent("Previous History")
+            try FileManager.default.createDirectory(at: previous, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            for suffix in ["history.json", "receipts.json", "original.json", "clear.marker", "unsaved.json"] {
+                try Data("old".utf8).write(to: previous.appendingPathComponent("\(UUID().uuidString)-\(suffix)"))
+            }
+            let original = runHistory.appendingPathComponent(".clear-original")
+            try Data("old".utf8).write(to: original)
+            _ = try service.delete(.history, confirmation: service.requestDeletion(of: .history))
+            #expect(!FileManager.default.fileExists(atPath: previous.path))
+            #expect(!FileManager.default.fileExists(atPath: original.path))
+            let after = try FileManager.default.attributesOfItem(atPath: owner.path)[.systemFileNumber] as? NSNumber
+            #expect(inode != nil && inode == after)
+        }
+    }
+
     @Test func footprintListsExpectedPathsKeysAndPermissions() {
+        #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("Previous History") })
         #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("Conversations/history.json") })
         #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("RunHistory/receipts.json") })
         #expect(CanopyFootprint.filesAndFolders.contains { $0.path.contains("Library/Logs/Canopy/brain.log") })

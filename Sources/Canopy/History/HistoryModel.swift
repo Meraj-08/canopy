@@ -42,6 +42,7 @@ final class HistoryModel: ObservableObject {
     /// Browsing stays inside the window: the live session never sees it.
     @Published private var chosenID: UUID?
     @Published var confirmClear = false
+    @Published var confirmFresh = false
     @Published var copied = false
     @Published var confirmRemoveKept = false
     @Published var deleteCandidate: Conversation?
@@ -95,6 +96,11 @@ final class HistoryModel: ObservableObject {
     }
 
     func refresh() {
+        if !store.ownsHistory && !isPrivate {
+            activity = .unavailable
+            load = .unreadable
+            return
+        }
         if isPrivate {
             activity = .unavailable
             load = .ready
@@ -168,7 +174,7 @@ final class HistoryModel: ObservableObject {
         store.canChangeSelection() && !store.conversations.contains { $0.entries.contains { $0.status == .running } }
     }
 
-    var canClear: Bool { canChange && (isPrivate ? !visibleTasks.isEmpty : recordsProblem == nil && store.failure != .recovery) }
+    var canClear: Bool { canChange && (isPrivate ? !visibleTasks.isEmpty : store.ownsHistory && recordsProblem == nil && store.failure != .recovery && store.failure != .changed) }
 
     func beginClear() {
         clearScope = nil
@@ -255,8 +261,27 @@ final class HistoryModel: ObservableObject {
         refresh()
     }
 
+    func startFresh() {
+        confirmFresh = false
+        guard canChange, store.failure == .recovery else { return }
+        do {
+            try store.startFresh()
+            center.post(name: .runHistoryCleared, object: nil)
+            problem = nil
+            notice = "Started fresh. Your old files are in Previous History."
+        } catch {
+            problem = "Canopy couldn’t set the files aside. Try again."
+        }
+        refresh()
+    }
+
+    var finderTarget: URL {
+        if store.failure == .recovery, let folder = store.recoveryFolder { return folder }
+        return FileManager.default.fileExists(atPath: historyFileURL.path) ? historyFileURL : historyFileURL.deletingLastPathComponent()
+    }
+
     func showInFinder() {
-        let target = FileManager.default.fileExists(atPath: historyFileURL.path) ? historyFileURL : historyFileURL.deletingLastPathComponent()
+        let target = finderTarget
         NSWorkspace.shared.activateFileViewerSelecting([target])
     }
 
@@ -360,7 +385,7 @@ final class HistoryModel: ObservableObject {
     /// Fixes the list of records the confirmation will name.
     func beginRemovingRecords() {
         refresh()
-        guard canChange, recordsProblem == nil else { return }
+        guard store.ownsHistory, canChange, recordsProblem == nil else { return }
         pendingRemoval = bannerRecords
         confirmRemoveKept = !pendingRemoval.isEmpty
     }
@@ -372,7 +397,7 @@ final class HistoryModel: ObservableObject {
         problem = nil
         let shown = pendingRemoval
         pendingRemoval = []
-        guard !isPrivate, canChange, recordsProblem == nil, !shown.isEmpty else { return }
+        guard store.ownsHistory, !isPrivate, canChange, recordsProblem == nil, !shown.isEmpty else { return }
         do {
             let removed = try archive.removeUnresolved(matching: shown)
             notice = removed == shown.count

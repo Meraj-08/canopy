@@ -33,7 +33,7 @@ struct HistoryTests {
         let folder = folder()
         try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let file = folder.appendingPathComponent("Conversations/history.json")
-        let archiveFolder = folder.appendingPathComponent("Receipts")
+        let archiveFolder = folder.appendingPathComponent("RunHistory")
         let time = clock ?? noon
         let store = ConversationStore(fileURL: file, now: { time })
         let archive = ReceiptArchive(directory: archiveFolder)
@@ -133,6 +133,7 @@ struct HistoryTests {
         #expect(kit.model.visibleTasks.map(\.title) == ["Secret errand"])
         let onDisk = try String(contentsOf: kit.file, encoding: .utf8)
         #expect(onDisk.contains("Saved task") && !onDisk.contains("Secret errand"))
+        kit.store.close()
         let reopened = ConversationStore(fileURL: kit.file)
         #expect(reopened.conversations.map(\.title) == ["Saved task"])
     }
@@ -153,6 +154,7 @@ struct HistoryTests {
         #expect(try kit.archive.list().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: kit.archiveFolder.appendingPathComponent("receipts.json").path))
         #expect(kit.model.isEmpty && kit.model.notice == "Everything was deleted." && kit.model.problem == nil && heard == 1)
+        kit.store.close()
         #expect(ConversationStore(fileURL: kit.file).conversations.isEmpty)
     }
 
@@ -201,6 +203,7 @@ struct HistoryTests {
         #expect(kit.model.visibleTasks.count == 2)
         kit.model.confirmDelete()
         #expect(kit.model.visibleTasks.map(\.title) == ["Keep me"])
+        kit.store.close()
         #expect(ConversationStore(fileURL: kit.file).conversations.map(\.title) == ["Keep me"])
     }
 
@@ -283,6 +286,7 @@ struct HistoryTests {
         #expect(kit.model.selected?.title == "First")
         kit.model.query = ""
         #expect(changes == 0 && kit.store.selectedID == before)
+        kit.store.close()
         #expect(ConversationStore(fileURL: kit.file).selectedID == before)
     }
 
@@ -329,6 +333,7 @@ struct HistoryTests {
         #expect(kit.model.isEmpty && heard == 0)
         #expect(try kit.archive.unresolvedEffects().count == 1)
         kit.store.setPrivate(false)
+        kit.store.close()
         #expect(ConversationStore(fileURL: kit.file).conversations.map(\.title) == ["Saved task"])
     }
 
@@ -502,10 +507,11 @@ struct HistoryTests {
         addTask(kit.store, "Keep")
         kit.model.refresh()
         kit.model.beginClear()
-        try Data("not a directory".utf8).write(to: kit.archiveFolder)
+        try Data("broken".utf8).write(to: kit.archiveFolder.appendingPathComponent("receipts.json"))
         kit.model.clearAll()
         #expect(kit.model.records == nil && kit.model.recordsProblem != nil)
         #expect(!kit.model.canClear && kit.model.problem != nil)
+        kit.store.close()
         #expect(ConversationStore(fileURL: kit.file).conversations.count == 1)
     }
 
@@ -526,8 +532,7 @@ struct HistoryTests {
         #expect(kit.model.problem != nil && !kit.model.isEmpty)
         #expect(kit.store.failure == .clear && !kit.model.hasSaveProblem)
         #expect(try Data(contentsOf: file) == before)
-        let reopened = ConversationStore(fileURL: kit.file, archive: kit.archive)
-        #expect(reopened.loadState == .readable && reopened.failure == nil)
+        #expect(try !kit.archive.hasPendingClear())
         kit.model.delete(try #require(kit.model.selected))
         kit.model.confirmDelete()
         #expect(kit.store.failure == .delete && !kit.model.hasSaveProblem)
@@ -569,6 +574,7 @@ struct HistoryTests {
         let file = ConversationHistoryFile(url: kit.file)
         let contents = try file.read()
         let before = try #require(contents)
+        kit.store.close()
         try file.write(Data("broken".utf8))
         let store = ConversationStore(fileURL: kit.file, archive: kit.archive)
         let model = HistoryModel(store: store, archive: kit.archive, historyFileURL: kit.file)
@@ -587,16 +593,20 @@ struct HistoryTests {
     @Test func mixedStatusesStayVisibleAndSearchable() throws {
         let kit = kit()
         defer { try? FileManager.default.removeItem(at: kit.folder) }
-        addTask(kit.store, "Rename", status: .uncertain)
+        addTask(kit.store, "Rename", status: .uncertain, target: "TextEdit")
         let plan = try #require(kit.store.begin(goal: "Plan", mode: "Guide"))
         kit.store.finish(plan, status: .preview)
-        let response = try #require(kit.store.begin(goal: "Explain", mode: "Ask"))
+        let response = try #require(kit.store.begin(goal: "Explain", target: "Notes", mode: "Ask"))
         kit.store.recordReply("Here it is.", for: response)
         kit.store.finish(response, status: ConversationTurn.status("response"))
+        kit.store.close()
         let reopened = ConversationStore(fileURL: kit.file)
         let task = try #require(reopened.selectedConversation)
+        reopened.close()
+        kit.store.reload()
         #expect(task.entries.map(HistoryStatus.effective) == [.uncertain, .preview, .reply])
         #expect(HistoryStatus.summary(task) == .uncertain)
+        #expect(HistoryStatus.representative(task)?.target == "TextEdit")
         for term in ["Not confirmed", "Planned", "Reply"] {
             kit.model.query = term
             #expect(kit.model.selected?.id == task.id)
@@ -654,7 +664,7 @@ struct HistoryTests {
                 checkpoint: { stage in
                     if stage == point { throw Stop.simulated }
                 }, removingTasks: {
-                    if point == .restoring { throw ConversationHistoryFile.Failure.fileOperation }
+                    if [.restoring, .restored, .truncating].contains(point) { throw ConversationHistoryFile.Failure.fileOperation }
                     try ConversationHistoryFile(url: kit.file).remove()
                 })
             Issue.record("Clear should have been interrupted")
@@ -662,23 +672,33 @@ struct HistoryTests {
     }
 
     @Test func interruptedClearAndFailedRestoreRecoverExactlyOnce() throws {
-        for point: ReceiptArchive.ClearStage in [.marked, .archiveCleared, .tasksCleared, .restoring] {
+        for point: ReceiptArchive.ClearStage in [.backedUp, .marked, .archiveCleared, .tasksCleared, .restoring, .restored, .truncating] {
             let kit = kit()
             defer { try? FileManager.default.removeItem(at: kit.folder) }
             try interruptedClear(kit, at: point)
             let marker = kit.archiveFolder.appendingPathComponent(".lock")
             let bytes = try Data(contentsOf: marker)
-            #expect(bytes.count == 132 && !String(decoding: bytes, as: UTF8.self).contains("Keep task text"))
+            #expect(bytes.count == (point == .backedUp ? 0 : 132) && !String(decoding: bytes, as: UTF8.self).contains("Keep task text"))
+            if [.restoring, .restored, .truncating].contains(point) {
+                #expect(bytes.prefix(4) == Data("UNDO".utf8))
+            }
             let recovered = ConversationStore(fileURL: kit.file, archive: kit.archive)
-            #expect(recovered.loadState == .empty && recovered.failure == nil)
-            #expect(try kit.archive.list().isEmpty)
+            #expect(recovered.failure == .inUse)
+            #expect(try Data(contentsOf: marker) == bytes)
+            kit.store.close()
+            recovered.reload()
+            let restored = [.backedUp, .restoring, .restored, .truncating].contains(point)
+            #expect(recovered.loadState == (restored ? .readable : .empty) && recovered.failure == nil)
+            #expect(try kit.archive.list().count == (restored ? 1 : 0))
+            #expect(!FileManager.default.fileExists(atPath: kit.archiveFolder.appendingPathComponent(".clear-original").path))
             #expect(try kit.archive.unresolvedEffects().map(\.id) == ["keep"])
             #expect(try Data(contentsOf: marker).isEmpty)
             addTask(recovered, "New task")
             try kit.archive.append(receipt())
+            recovered.close()
             let again = ConversationStore(fileURL: kit.file, archive: kit.archive)
             #expect(again.selectedConversation?.title == "New task")
-            #expect(try kit.archive.list().count == 1)
+            #expect(try kit.archive.list().count == (restored ? 2 : 1))
         }
     }
 
@@ -689,9 +709,10 @@ struct HistoryTests {
         let other = ConversationStore(fileURL: kit.file, archive: kit.archive)
         try interruptedClear(kit, at: .restoring)
         #expect(other.begin(goal: "Do not overwrite", mode: "Ask") == nil)
-        #expect(other.failure == .recovery)
+        #expect(other.failure == .inUse)
+        kit.store.close()
         other.reload()
-        #expect(other.failure == nil && other.loadState == .empty)
+        #expect(other.failure == nil && other.loadState == .readable)
         #expect(other.begin(goal: "Ready", mode: "Ask") != nil)
     }
 
@@ -706,9 +727,10 @@ struct HistoryTests {
                 data[40] ^= 1
                 try data.write(to: marker)
             } else {
-                addTask(kit.store, "Newer task")
+                try ConversationHistoryFile(url: kit.file).write(Data("changed".utf8))
             }
             let before = try Data(contentsOf: kit.file)
+            kit.store.close()
             let store = ConversationStore(fileURL: kit.file, archive: kit.archive)
             #expect(store.failure == .recovery && store.loadState == .unreadable)
             #expect(!store.clear())
@@ -729,6 +751,145 @@ struct HistoryTests {
         #expect(HistoryView.appName("com.apple.TextEdit") == "TextEdit")
         #expect(HistoryView.appName("invalid.canopy.not-installed") == "App unavailable")
         #expect(HistoryView.appName("Notes") == "Notes")
+    }
+
+    @Test func ownershipRequiresFreshReloadAndPreventsResurrection() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        let other = ConversationStore(fileURL: kit.file)
+        #expect(other.failure == .inUse && !other.clear())
+        #expect(other.begin(goal: "Must not start", mode: "Ask") == nil)
+        addTask(kit.store, "Old")
+        let active = try #require(kit.store.begin(goal: "In progress", mode: "Act"))
+        other.reload()
+        #expect(other.failure == .inUse && !other.clear())
+        #expect(!kit.store.clear())
+        kit.store.finish(active, status: .completed)
+        kit.model.beginClear()
+        kit.model.clearAll()
+        #expect(kit.model.isEmpty)
+        kit.store.close()
+        #expect(other.begin(goal: "Still blocked", mode: "Ask") == nil)
+        other.reload()
+        #expect(other.loadState == .empty)
+        addTask(other, "New")
+        kit.store.reload()
+        #expect(kit.store.failure == .inUse && !kit.store.clear())
+        other.close()
+        kit.store.reload()
+        #expect(kit.store.conversations.map(\.title) == ["New"])
+    }
+
+    @Test func externalRevisionRefusesSaveAndClear() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Old")
+        let newer = Data(#"{"version":1,"conversations":[]}"#.utf8)
+        try ConversationHistoryFile(url: kit.file).write(newer)
+        kit.model.beginClear()
+        #expect(!kit.model.confirmClear && kit.store.failure == .changed)
+        #expect(kit.store.begin(goal: "Do not resurrect", mode: "Ask") == nil)
+        #expect(!kit.store.clear())
+        #expect(try Data(contentsOf: kit.file) == newer)
+        kit.model.retry()
+        #expect(kit.model.isEmpty && kit.store.failure == nil)
+    }
+
+    @Test func failedFinishReleasesTurnExactlyOnceAndRetryPersists() throws {
+        for quit in [false, true] {
+            let kit = kit()
+            defer { try? FileManager.default.removeItem(at: kit.folder) }
+            let id = try #require(kit.store.begin(goal: "Rename", mode: "Act"))
+            kit.store.recordStep(step("pending", .pending), for: id)
+            let receiptID = UUID()
+            try kit.archive.recordUnresolved(record("one", receipt: receiptID))
+            var completions = 0
+            let observation = kit.store.didFinishTask.sink { completions += 1 }
+            defer { observation.cancel() }
+            let directory = kit.file.deletingLastPathComponent().path
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory) }
+            kit.store.finish(id, status: .uncertain, receiptID: receiptID.uuidString)
+            kit.store.finish(id, status: .completed)
+            let entry = try #require(kit.model.selected?.entries.last)
+            #expect(completions == 1 && entry.status == .uncertain && entry.steps.first?.verification == .uncertain)
+            #expect(kit.model.canChange && kit.store.failure == .save && kit.store.unsavedFinish)
+            #expect(kit.model.unresolvedWarning?.contains("in this task") == true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory)
+            if quit { kit.store.close() }
+            kit.model.retry()
+            #expect(kit.store.failure == nil && !kit.store.unsavedFinish)
+            let recovered = try #require(kit.model.selected?.entries.last)
+            #expect(recovered.status == (quit ? .interrupted : .uncertain))
+            #expect(recovered.receiptID == (quit ? nil : receiptID.uuidString))
+            #expect(recovered.steps.first?.verification == .uncertain)
+            kit.model.beginClear()
+            kit.model.clearAll()
+            #expect(kit.model.isEmpty && kit.model.records?.count == 1)
+        }
+    }
+
+    @Test func nextSuccessfulWriteIncludesUnsavedResult() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        let id = try #require(kit.store.begin(goal: "First", mode: "Act"))
+        let directory = kit.file.deletingLastPathComponent().path
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory) }
+        kit.store.finish(id, status: .stopped)
+        #expect(kit.store.unsavedFinish)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory)
+        addTask(kit.store, "Second")
+        #expect(!kit.store.unsavedFinish)
+        kit.store.close()
+        kit.store.reload()
+        let first = kit.store.conversations.first { $0.title == "First" }
+        #expect(first?.entries.first?.status == .stopped)
+    }
+
+    @Test func failedFinishDuringRecoveryPreservesUnsavedResultWhenStartingFresh() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        let id = try #require(kit.store.begin(goal: "Keep", mode: "Act"))
+        try kit.archive.recordUnresolved(record("keep"))
+        let marker = kit.archiveFolder.appendingPathComponent(".lock")
+        try Data("damaged".utf8).write(to: marker)
+        var completions = 0
+        let observation = kit.store.didFinishTask.sink { completions += 1 }
+        defer { observation.cancel() }
+        kit.store.finish(id, status: .uncertain)
+        kit.store.finish(id, status: .completed)
+        #expect(completions == 1 && kit.store.unsavedFinish && kit.store.failure == .recovery)
+        #expect(kit.store.selectedConversation?.entries.last?.status == .uncertain)
+        #expect(!kit.store.clear())
+        kit.model.confirmFresh = true
+        kit.model.startFresh()
+        #expect(kit.model.isEmpty && kit.model.records?.count == 1 && kit.store.failure == nil)
+        let previous = kit.archiveFolder.appendingPathComponent("Previous History")
+        let names = try FileManager.default.contentsOfDirectory(atPath: previous.path)
+        let saved = try #require(names.first { $0.hasSuffix("-unsaved.json") })
+        let bytes = try Data(contentsOf: previous.appendingPathComponent(saved))
+        #expect(String(decoding: bytes, as: UTF8.self).contains("uncertain"))
+    }
+
+    @Test func missingUndoBackupRequiresExplicitFreshStart() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        try interruptedClear(kit, at: .restoring)
+        let before = try Data(contentsOf: kit.file)
+        try FileManager.default.removeItem(at: kit.archiveFolder.appendingPathComponent(".clear-original"))
+        kit.store.close()
+        kit.model.retry()
+        #expect(kit.store.failure == .recovery && kit.model.finderTarget.path == kit.archiveFolder.path)
+        #expect(try Data(contentsOf: kit.file) == before)
+        kit.model.confirmFresh = true
+        kit.model.startFresh()
+        #expect(kit.model.isEmpty && kit.model.records?.count == 1 && kit.store.failure == nil)
+        let previous = kit.archiveFolder.appendingPathComponent("Previous History")
+        let names = try FileManager.default.contentsOfDirectory(atPath: previous.path)
+        let saved = try #require(names.first { $0.hasSuffix("-history.json") })
+        #expect(try Data(contentsOf: previous.appendingPathComponent(saved)) == before)
+        #expect(kit.store.begin(goal: "Fresh task", mode: "Ask") != nil)
     }
 
     // MARK: Pictures
@@ -783,7 +944,7 @@ struct HistoryTests {
             empty.model.refresh()
             try render(empty.model, name: "empty", dark: dark)
 
-            try Data("not a directory".utf8).write(to: empty.archiveFolder)
+            try Data("broken".utf8).write(to: empty.archiveFolder.appendingPathComponent("receipts.json"))
             empty.model.refresh()
             try render(empty.model, name: "activity-error", dark: dark)
 
@@ -818,9 +979,10 @@ struct HistoryTests {
             let mixed = kit()
             defer { try? FileManager.default.removeItem(at: mixed.folder) }
             addTask(mixed.store, "Rename the report", status: .uncertain, reply: "I couldn’t confirm the change.", target: "com.apple.TextEdit")
-            let next = try #require(mixed.store.begin(goal: "What was its old name?", target: "com.apple.TextEdit", mode: "Ask"))
+            let next = try #require(mixed.store.begin(goal: "What was its old name?", target: "Notes", mode: "Ask"))
             mixed.store.recordReply("It was called Budget.", for: next)
             mixed.store.finish(next, status: .completed)
+            mixed.model.onReuse = { _, _ in }
             mixed.model.refresh()
             try render(mixed.model, name: "mixed", dark: dark)
 
@@ -841,10 +1003,25 @@ struct HistoryTests {
             defer { try? FileManager.default.removeItem(at: pending.folder) }
             try interruptedClear(pending, at: .marked)
             try Data("damaged".utf8).write(to: pending.archiveFolder.appendingPathComponent(".lock"))
+            pending.store.close()
             let recovery = HistoryModel(store: ConversationStore(fileURL: pending.file, archive: pending.archive),
                                         archive: pending.archive, historyFileURL: pending.file)
             recovery.refresh()
             try render(recovery, name: "recovery", dark: dark)
+            recovery.confirmFresh = true
+            recovery.startFresh()
+            try render(recovery, name: "fresh", dark: dark)
+            let second = HistoryModel(store: ConversationStore(fileURL: mixed.file), archive: mixed.archive)
+            second.refresh()
+            try render(second, name: "in-use", dark: dark)
+            let saving = kit()
+            defer { try? FileManager.default.removeItem(at: saving.folder) }
+            let taskID = try #require(saving.store.begin(goal: "Rename the report", mode: "Act"))
+            let directoryPath = saving.file.deletingLastPathComponent().path
+            try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directoryPath)
+            saving.store.finish(taskID, status: .uncertain)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryPath)
+            try render(saving.model, name: "unsaved", dark: dark)
         }
     }
 }

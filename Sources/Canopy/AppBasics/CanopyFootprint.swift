@@ -48,6 +48,16 @@ struct CanopyFootprint: Equatable, Sendable {
             purpose: "Saved run timings, unresolved effect records, and receipts.quarantine."
         ),
         PathItem(
+            id: "history-recovery",
+            path: "~/Library/Application Support/Canopy/RunHistory/Previous History/",
+            purpose: "Old history kept after starting fresh. Delete history removes these copies."
+        ),
+        PathItem(
+            id: "history-locks",
+            path: "~/Library/Application Support/Canopy/RunHistory/",
+            purpose: "Permanent .owner lock, .lock clear marker and temporary .clear-original recovery copy."
+        ),
+        PathItem(
             id: "writer",
             path: "~/Library/Application Support/Canopy/Writer/",
             purpose: "Action lock, receipts.json, comparison.key, and goals.sock."

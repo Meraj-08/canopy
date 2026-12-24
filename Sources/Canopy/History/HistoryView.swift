@@ -20,6 +20,12 @@ struct HistoryView: View {
         .frame(width: Theme.Size.history.width, height: Theme.Size.history.height)
         .background(Color.canopyCanvas)
         .task { await model.open() }
+        .confirmationDialog("Start fresh and keep the old files?", isPresented: $model.confirmFresh, titleVisibility: .visible) {
+            Button("Start fresh") { model.startFresh() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Canopy will keep your old files in Previous History. Steps it couldn’t confirm will stay in History when they can be read. Nothing in the old files will be lost.")
+        }
         .confirmationDialog(model.clearPrompt, isPresented: $model.confirmClear, titleVisibility: .visible) {
             Button(model.isPrivate ? "Forget them" : "Delete all", role: .destructive) { model.clearAll() }
             Button("Cancel", role: .cancel) {}
@@ -125,7 +131,7 @@ struct HistoryView: View {
     }
 
     private func rowDetail(_ task: Conversation) -> String {
-        Self.appName(task.entries.last?.target) ?? ""
+        Self.appName(HistoryStatus.representative(task)?.target) ?? ""
     }
 
     // MARK: Right
@@ -139,16 +145,25 @@ struct HistoryView: View {
         case .unreadable:
             VStack {
                 let recovering = model.store.failure == .recovery
-                EmptyState(model.problem ?? (recovering ? "Canopy couldn’t finish clearing history" : "Canopy couldn’t read your history"),
-                           message: recovering
-                            ? "Check the saved files and try again. New tasks can’t be saved until this is resolved."
-                            : "Nothing was deleted. You can try again, look at the file, or clear history to start fresh.") {
+                let busy = model.store.failure == .inUse
+                let title = busy ? "Another copy of Canopy is using your history" :
+                    (recovering ? "Canopy couldn’t finish clearing history" : "Canopy couldn’t read your history")
+                let message = busy ? "Tasks here won’t be saved. Quit the other copy, then try again." :
+                    (recovering ? "Try again or start fresh. Canopy will keep the old files in a folder named Previous History."
+                     : "Nothing was deleted. You can try again, look at the file, or clear history to start fresh.")
+                EmptyState(model.problem ?? title, message: message) {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 34)).foregroundStyle(Color.canopyCaution)
                 } actions: {
                     HStack(spacing: Theme.Space.s) {
                         Button("Try again") { model.retry() }.buttonStyle(.canopyPrimary).disabled(!model.canChange)
-                        Button("Show in Finder") { model.showInFinder() }.buttonStyle(.canopySecondary)
-                        Button("Clear history…") { model.beginClear() }.buttonStyle(.canopyDanger).disabled(!model.canClear)
+                        if !busy {
+                            Button("Show in Finder") { model.showInFinder() }.buttonStyle(.canopySecondary)
+                            if recovering {
+                                Button("Start fresh…") { model.confirmFresh = true }.buttonStyle(.canopySecondary).disabled(!model.canChange)
+                            } else {
+                                Button("Clear history…") { model.beginClear() }.buttonStyle(.canopyDanger).disabled(!model.canClear)
+                            }
+                        }
                     }
                 }
             }
@@ -180,8 +195,10 @@ struct HistoryView: View {
         if model.isPrivate {
             MessageCard(message: "Private task. Nothing you run now is saved to History.", tone: .accent, symbol: "lock")
         }
-        if model.hasSaveProblem {
-            MessageCard(message: HistoryModel.saveProblemText, tone: .caution)
+        if model.hasSaveProblem || (!model.isPrivate && model.store.failure == .changed) {
+            MessageCard(message: model.store.failure == .changed ? "History changed. Reload it before making changes." :
+                        (model.store.unsavedFinish ? "This task ended, but Canopy couldn’t save the result. If you quit now, the result will be lost." : HistoryModel.saveProblemText), tone: .caution)
+            Button("Try again") { model.retry() }.buttonStyle(.canopySecondary).disabled(!model.canChange)
         }
         if let warning = model.unresolvedWarning {
             MessageCard(message: warning, tone: .caution)
@@ -189,7 +206,7 @@ struct HistoryView: View {
                 Button(model.removeRecordsLabel) { model.beginRemovingRecords() }.buttonStyle(.canopyQuiet).disabled(!model.canClear)
             }
         }
-        if let problem = model.problem {
+        if let problem = model.problem, model.store.failure != .changed {
             MessageCard(message: problem, tone: .danger)
         }
         if let note = model.recordsProblem {
@@ -246,7 +263,7 @@ struct HistoryView: View {
     }
 
     private func headerLine(_ task: Conversation) -> String {
-        [model.time(for: task), Self.appName(task.entries.last?.target)].compactMap { $0 }.joined(separator: " · ")
+        [model.time(for: task), Self.appName(HistoryStatus.representative(task)?.target)].compactMap { $0 }.joined(separator: " · ")
     }
 
     @ViewBuilder private func entryCards(_ entry: ConversationEntry, showRequest: Bool) -> some View {
@@ -329,8 +346,12 @@ enum HistoryStatus: Int {
         }
     }
 
+    static func representative(_ task: Conversation) -> ConversationEntry? {
+        task.entries.reversed().max { effective($0).rawValue < effective($1).rawValue }
+    }
+
     static func summary(_ task: Conversation) -> HistoryStatus {
-        task.entries.map(effective).max { $0.rawValue < $1.rawValue } ?? .recorded
+        representative(task).map(effective) ?? .recorded
     }
 
     @MainActor var tag: Tag { Tag(label, tone: tone) }

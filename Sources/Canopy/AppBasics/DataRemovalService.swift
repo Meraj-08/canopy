@@ -29,7 +29,7 @@ enum RemovalCategory: String, CaseIterable, Identifiable, Sendable {
     var confirmationMessage: String {
         switch self {
         case .history:
-            "This deletes your saved tasks and run records on this Mac. Notes, API keys, and settings are not touched. This can’t be undone."
+            "This deletes your saved tasks, run records and Previous History copies on this Mac. Notes, API keys, and settings are not touched. This can’t be undone."
         case .notes:
             "This deletes your saved notes about apps from Keychain. Task history and API keys are not touched. This can’t be undone."
         case .keys:
@@ -357,6 +357,22 @@ final class DataRemovalService: ObservableObject {
         let runHistoryFD = try openVerifiedHistoryDirectory(store.runHistoryDirectory)
         if let runHistoryFD { Darwin.close(runHistoryFD) }
 
+        let archive = makeRunHistoryArchive()
+        do {
+            return try archive.withOwnership {
+                guard try !archive.hasPendingClear() else { throw ReceiptArchive.Failure.busy }
+                return try deleteOwnedHistory(conversationsFD: conversationsFD, archive: archive)
+            }
+        } catch let error as RemovalError {
+            throw error
+        } catch {
+            let message = "Canopy can’t clear history right now. Close any other copy of Canopy and check History."
+            lastError = message
+            throw RemovalError.deleteFailed(message)
+        }
+    }
+
+    private func deleteOwnedHistory(conversationsFD: Int32?, archive: ReceiptArchive) throws -> RemovalResult {
         let scan: ConversationScanResult
         if let conversationsFD {
             scan = try listConversationFiles(in: conversationsFD)
@@ -379,10 +395,10 @@ final class DataRemovalService: ObservableObject {
             }
         }
 
-        let archive = makeRunHistoryArchive()
         let report: ReceiptArchive.HistoryClearReport
         do {
             report = try archive.clear(acknowledgeUnresolved: false)
+            try archive.removePreviousHistory()
         } catch {
             let message = conversationRemoved == 0
                 ? "Couldn’t clear run history. Nothing was changed."

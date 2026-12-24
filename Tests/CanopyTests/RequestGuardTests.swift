@@ -67,12 +67,13 @@ struct RequestGuardTests {
         #expect(session.buildHandoffPackage(draftGoal: secret, mcpAttached: false, mcpStatus: nil) == nil)
         #expect(lookups == baseline)
         #expect(try Data(contentsOf: url) == initial)
-        #expect(ConversationStore(fileURL: url).conversations.flatMap(\.entries).isEmpty)
+        #expect(store.conversations.flatMap(\.entries).isEmpty)
         session.discardPausedTask()
         session.draft.load("open invoice 123456")
         try #require(session.submitDraft())
         #expect(session.activeRequest == "open invoice 123456")
         session.emergencyStop(reason: "Stopped")
+        store.close()
         #expect(ConversationStore(fileURL: url).conversations.flatMap(\.entries).count == 1)
     }
 
