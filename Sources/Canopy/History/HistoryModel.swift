@@ -17,7 +17,7 @@ final class HistoryModel: ObservableObject {
     }
 
     static let saveProblemText = "Pip couldn’t save this task to history. The task itself is not affected."
-    static let clearQuestion = "Delete all tasks saved on this Mac? This can’t be undone."
+    static let clearQuestion = "Delete current history? This can’t be undone. To remove copies in Previous History too, choose Delete history in Settings."
     static let changedText = "History changed. Check it again before deleting."
     static let runningText = "A task is running, so nothing was deleted. Stop the task first."
 
@@ -255,9 +255,17 @@ final class HistoryModel: ObservableObject {
         refresh()
     }
 
+    var hasConflictingResult: Bool {
+        !isPrivate && store.failure == .changed && store.unsavedFinish
+    }
+
     func retry() {
         problem = nil
+        let preserving = hasConflictingResult
         store.reload()
+        if preserving && !store.unsavedFinish {
+            notice = "Result saved in Previous History. To remove it, choose Delete history in Settings."
+        }
         refresh()
     }
 
@@ -268,7 +276,7 @@ final class HistoryModel: ObservableObject {
             try store.startFresh()
             center.post(name: .runHistoryCleared, object: nil)
             problem = nil
-            notice = "Started fresh. Your old files are in Previous History."
+            notice = "Started fresh. To remove the files in Previous History, choose Delete history in Settings."
         } catch {
             problem = "Canopy couldn’t set the files aside. Try again."
         }
@@ -369,8 +377,8 @@ final class HistoryModel: ObservableObject {
                 }
             }
             center.post(name: .runHistoryCleared, object: nil)
-            notice = kept == 0 ? "Everything was deleted."
-                : "Saved tasks were deleted. \(kept == 1 ? "1 step Pip couldn’t confirm was" : "\(kept) steps Pip couldn’t confirm were") kept."
+            notice = kept == 0 ? "Current history was cleared."
+                : "Current tasks were deleted. \(kept == 1 ? "1 step Pip couldn’t confirm was" : "\(kept) steps Pip couldn’t confirm were") kept."
         } catch {
             if (try? archive.hasPendingClear()) == true {
                 store.requireClearRecovery()

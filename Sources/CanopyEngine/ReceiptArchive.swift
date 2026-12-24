@@ -289,8 +289,11 @@ public final class ReceiptArchive {
         }
     }
 
-    private static func discardOriginal(_ dir: Int32) throws {
-        if unlinkat(dir, originalFile, 0) != 0 && errno != ENOENT { throw Failure.unavailable }
+    @discardableResult
+    private static func discardOriginal(_ dir: Int32) throws -> Int {
+        if unlinkat(dir, originalFile, 0) == 0 { return 1 }
+        guard errno == ENOENT else { throw Failure.unavailable }
+        return 0
     }
 
     private static func finishClear(_ handle: FileHandle, _ dir: Int32) throws {
@@ -390,8 +393,8 @@ public final class ReceiptArchive {
             let size = try Self.checkFile(lock).st_size
             guard size > 0, size <= Self.maxBytes, let marker = try handle.read(upToCount: Int(size)),
                   marker.count == size else { throw Failure.corrupt }
-            let live = try Self.readRaw(dir)
-            let original = try Self.readRaw(dir, name: Self.originalFile)
+            let live = try Self.readRaw(dir, allowEmpty: true)
+            let original = try Self.readRaw(dir, name: Self.originalFile, allowEmpty: true)
             guard let previous = try Self.previousDirectory(dir, create: true) else { throw Failure.unavailable }
             defer { Darwin.close(previous) }
             let prefix = UUID().uuidString + "-"
@@ -413,12 +416,12 @@ public final class ReceiptArchive {
 
     /// Settings' explicit delete-all action also covers set-aside files. Never
     /// follow a link or remove an unrelated file in the recovery folder.
-    package func removePreviousHistory() throws {
-        guard let dir = try folder(create: false) else { return }
+    package func removePreviousHistory() throws -> Int {
+        guard let dir = try folder(create: false) else { return 0 }
         defer { Darwin.close(dir) }
-        try withLock(dir) {
-            try Self.discardOriginal(dir)
-            guard let previous = try Self.previousDirectory(dir, create: false) else { return }
+        return try withLock(dir) {
+            var count = try Self.discardOriginal(dir)
+            guard let previous = try Self.previousDirectory(dir, create: false) else { return count }
             defer { Darwin.close(previous) }
             guard let url = directoryURL?.appendingPathComponent(Self.previous) else { throw Failure.unavailable }
             for name in try FileManager.default.contentsOfDirectory(atPath: url.path) {
@@ -428,8 +431,10 @@ public final class ReceiptArchive {
                 guard fstatat(previous, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
                       info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
                       unlinkat(previous, name, 0) == 0 else { throw Failure.unavailable }
+                count += 1
             }
             if unlinkat(dir, Self.previous, AT_REMOVEDIR) != 0, errno != ENOTEMPTY { throw Failure.unavailable }
+            return count
         }
     }
 
@@ -779,7 +784,7 @@ public final class ReceiptArchive {
         return try body(lock)
     }
 
-    private static func readRaw(_ dir: Int32, name: String = file) throws -> (data: Data, info: stat)? {
+    private static func readRaw(_ dir: Int32, name: String = file, allowEmpty: Bool = false) throws -> (data: Data, info: stat)? {
         let fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             if errno == ENOENT { return nil }
@@ -788,6 +793,7 @@ public final class ReceiptArchive {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         let info = try checkFile(fd)
+        if allowEmpty && info.st_size == 0 { return (Data(), info) }
         guard info.st_size > 0, info.st_size <= maxBytes,
               let data = try handle.read(upToCount: maxBytes + 1), data.count == info.st_size
         else { throw Failure.corrupt }
