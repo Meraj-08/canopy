@@ -25,6 +25,8 @@ extension WindowCaptureScope {
 
 package struct PairedObservationPayload: Encodable, Equatable {
     package struct Step: Codable, Equatable {
+        private enum CodingKeys: String, CodingKey { case summary, result }
+
         package let summary: String
         package let result: String?
 

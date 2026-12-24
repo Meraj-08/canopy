@@ -66,8 +66,31 @@ struct PairedObservationTests {
         #expect(own["steps"] as? [[String: String]] == [])
         #expect(own["result"] is NSNull)
         #expect(fixture.readCount == 1)
-        let fastRetry = try await fixture.observe(task)
-        #expect(fastRetry["error_code"] as? String == "not_allowed")
+    }
+
+    @Test func observationRateIsLimitedPerPair() throws {
+        let consent = PairedObservationConsent()
+        let peer = PairedObservationPeer(auditIdentity: Data([1]))
+        consent.registerPeer(peer, caller: "paired")
+        consent.setAllowed(true, for: try #require(consent.agents.first?.id))
+        let now = ContinuousClock.now
+        #expect(consent.begin(caller: "paired", peer: peer, now: now) != nil)
+        #expect(consent.begin(caller: "paired", peer: peer, now: now + .milliseconds(999)) == nil)
+        #expect(consent.begin(caller: "paired", peer: peer, now: now + .seconds(1)) != nil)
+    }
+
+    @Test func unknownTaskIsRefusedBeforeReadingAnything() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        _ = try fixture.submit()
+        _ = try await fixture.allow()
+        fixture.port.prepareObservation = { _, _, _ in
+            Issue.record("Observation tried to read a task that the agent did not start")
+            throw PairedObservationRefusal.notAllowed
+        }
+        let result = try await fixture.observe(UUID().uuidString)
+        #expect(result["error_code"] as? String == "task_unavailable")
+        #expect(result["steps"] == nil)
     }
 
     @Test func revokeAndRestoreDuringReadInvalidatesOldPermit() async throws {
