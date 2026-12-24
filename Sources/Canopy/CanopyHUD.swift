@@ -178,12 +178,23 @@ struct CanopyHUD: View {
                 .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
-                WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
-                    .frame(maxWidth: Theme.Size.panelWidth)
-                composer
-                    .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
-                    .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
-                                                   height: composerSize.height))
+                FittedPanel(maxSize: maximumExpandedSize) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
+                            .frame(maxWidth: maximumExpandedSize.width)
+                        composer
+                        if let sessionStatus {
+                            Text(sessionStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: maximumExpandedSize.width, alignment: .leading)
+                        }
+                    }
+                }
+                .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
+                .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
+                                               height: composerSize.height))
             } else if showsComposerExit || showsCompactDetails {
                 ZStack(alignment: .top) {
                     if showsComposerExit {
@@ -611,6 +622,23 @@ struct CanopyHUD: View {
 private struct ComposerMotionRequest: Equatable {
     let expanded: Bool
     let reduceMotion: Bool
+}
+
+/// Reports at most the space the assistant window has, so a long reply cannot grow past it.
+private struct FittedPanel: Layout {
+    var maxSize: CGSize
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let view = subviews.first else { return .zero }
+        let fitted = view.sizeThatFits(ProposedViewSize(width: maxSize.width, height: nil))
+        return CGSize(width: min(fitted.width, maxSize.width), height: min(fitted.height, maxSize.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let view = subviews.first else { return }
+        view.place(at: bounds.origin, anchor: .topLeading,
+                   proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
 }
 
 private struct ComposerPresentation: ViewModifier {
