@@ -85,11 +85,14 @@ public final class ReceiptArchive {
     // A store owns the folder for its lifetime. Independent archive clients in
     // the same app share that lease, but a new store must acquire its own.
     package final class Ownership {
-        fileprivate let file: FileHandle
-        fileprivate init(_ fd: Int32) { file = FileHandle(fileDescriptor: fd, closeOnDealloc: true) }
+        fileprivate let fd: Int32
+        fileprivate init(_ fd: Int32) { self.fd = fd }
+        deinit { Darwin.close(fd) }
     }
 
-    private static let owners = NSMapTable<NSString, Ownership>.strongToWeakObjects()
+    // Borrowing a lease must not keep it alive until an autorelease pool drains.
+    private struct WeakOwner { weak var value: Ownership? }
+    private static var owners: [String: WeakOwner] = [:]
 
     package func claimOwnership() throws -> Ownership {
         guard let dir = try folder(create: true) else { throw Failure.unavailable }
@@ -102,13 +105,14 @@ public final class ReceiptArchive {
         guard fd >= 0 else { throw Failure.unavailable }
         let lease = Ownership(fd)
         let info = try checkFile(fd)
-        let key = "\(info.st_dev):\(info.st_ino)" as NSString
-        if let existing = owners.object(forKey: key) {
+        let key = "\(info.st_dev):\(info.st_ino)"
+        if let existing = owners[key]?.value {
             guard sharing else { throw Failure.busy }
             return existing
         }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
-        owners.setObject(lease, forKey: key)
+        owners = owners.filter { $0.value.value != nil }
+        owners[key] = WeakOwner(value: lease)
         return lease
     }
 
