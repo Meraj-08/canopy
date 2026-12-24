@@ -19,8 +19,8 @@ struct ConversationStoreTests {
         let reopened = ConversationStore(fileURL: url)
         let entry = try #require(reopened.conversations.first?.entries.first)
         #expect(entry.target == nil && entry.reply == nil && entry.receiptID == nil)
-        #expect(entry.steps.map(\.summary) == ["Paired agent 1 viewed task steps and results",
-                                               "Paired agent 1 viewed a shared window description"])
+        #expect(entry.steps.map(\.summary) == ["Allowed paired agent 1 to read task steps and results",
+                                               "Allowed paired agent 1 to read a shared window description"])
         reopened.delete(task)
         #expect(ConversationStore(fileURL: url).conversations.isEmpty)
         reopened.setPrivate(true)

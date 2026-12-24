@@ -429,7 +429,7 @@ final class ConversationStore: ObservableObject {
         let time = now()
         let shared = view == .task ? "task steps and results" : "a shared window description"
         let step = ConversationStep(id: UUID().uuidString,
-                                    summary: "Paired agent \(agentNumber) viewed \(shared)",
+                                    summary: "Allowed paired agent \(agentNumber) to read \(shared)",
                                     verification: .verified, timestamp: time)
         if let index = next.conversations.firstIndex(where: { $0.id == task }),
            next.conversations[index].entries.count == 1,

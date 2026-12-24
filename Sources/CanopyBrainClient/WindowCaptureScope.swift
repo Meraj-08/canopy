@@ -205,6 +205,14 @@ public struct WindowCaptureScope: Sendable, Equatable {
         observedWindow: AXUIElement,
         displays: [DisplayGeometry]? = nil
     ) -> Self? {
+        focused(pid: pid, bundle: bundle, observedWindow: observedWindow, displays: displays,
+                inspect: { safeTree($0) })
+    }
+
+    @MainActor private static func focused(
+        pid: pid_t, bundle: String, observedWindow: AXUIElement, displays: [DisplayGeometry]? = nil,
+        inspect: (AXUIElement) -> Bool
+    ) -> Self? {
         guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
               let owner = NSRunningApplication(processIdentifier: pid),
               !owner.isTerminated, !owner.isHidden, owner.bundleIdentifier == bundle,
@@ -216,10 +224,48 @@ public struct WindowCaptureScope: Sendable, Equatable {
         guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
               let focused, CFEqual(focused, observedWindow),
               let bounds = AXTreeCrawler.frameAttribute(observedWindow), !bounds.isEmpty,
-              safeTree(observedWindow) else { return nil }
+              inspect(observedWindow) else { return nil }
         let availableDisplays = displays ?? WindowDisplay.currentDisplayGeometries()
         let display = DisplayGeometry.containing(windowBounds: bounds, in: availableDisplays)
         return Self(pid: pid, bundle: bundle, bounds: bounds, display: display)
+    }
+
+    package struct PairedSnapshot: Equatable, Sendable {
+        package let scope: WindowCaptureScope
+        package let name: String
+        package let description: String
+    }
+
+    @MainActor package static func pairedSnapshot(_ target: DesktopTarget) -> PairedSnapshot? {
+        guard CGPreflightScreenCaptureAccess(), let window = target.window else { return nil }
+        var fragments = [String]()
+        var controls = [(AXUIElement, String, String)]()
+        var title = ""
+        guard let scope = focused(pid: target.pid, bundle: target.bundle, observedWindow: window, inspect: { root in
+            safeTree(root) { element, role, fields in
+                fragments.append(contentsOf: fields.compactMap { $0 })
+                if CFEqual(element, root) { title = fields[0] ?? "" }
+                if AXTreeCrawler.interactiveRoles.contains(role), controls.count < 24,
+                   let label = fields[0] ?? fields[1], !label.isEmpty, label.utf8.count <= 160 {
+                    controls.append((element, role, label))
+                }
+            }
+        }), let resolved = VerifiedTarget.resolve(scope), !title.isEmpty, title.utf8.count <= 160,
+            allowsObservationText(fragments) else { return nil }
+        let lines = controls.compactMap { element, role, label -> String? in
+            guard let frame = AXTreeCrawler.frameAttribute(element), !frame.isEmpty, resolved.bounds.contains(frame)
+            else { return nil }
+            switch role {
+            case "AXButton": return "Button " + label
+            case "AXCheckBox": return "Checkbox " + label
+            case "AXTextField": return "Field " + label
+            case "AXPopUpButton", "AXComboBox": return "Menu " + label
+            default: return "Control " + label
+            }
+        }
+        let description = lines.isEmpty ? "No named controls are visible." : lines.joined(separator: "\n")
+        guard allowsObservationText([description]) else { return nil }
+        return PairedSnapshot(scope: resolved, name: title, description: description)
     }
 
     static func allowsText(_ text: String, words: Bool = true) -> Bool {
@@ -232,7 +278,8 @@ public struct WindowCaptureScope: Sendable, Equatable {
 
     /// A partial, unresponsive or oversized tree cannot establish that the
     /// target window is safe to share. Proceed with text/AX only in that case.
-    private static func safeTree(_ window: AXUIElement) -> Bool {
+    private static func safeTree(_ window: AXUIElement,
+                                 observe: ((AXUIElement, String, [String?]) -> Void)? = nil) -> Bool {
         var remaining = [window]
         var visited = 0
         let deadline = ContinuousClock.now + .milliseconds(450)
@@ -251,9 +298,9 @@ public struct WindowCaptureScope: Sendable, Equatable {
                 guard let role = try read(kAXRoleAttribute) as? String, !role.isEmpty,
                       role != kAXSheetRole, role != kAXSecureTextFieldSubrole,
                       try read(kAXSubroleAttribute) as? String != kAXSecureTextFieldSubrole else { return false }
-                for key in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
-                    if let text = try read(key) as? String, !allowsText(text) { return false }
-                }
+                let fields = try [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].map { try read($0) as? String }
+                guard fields.compactMap({ $0 }).allSatisfy({ allowsText($0) }) else { return false }
+                observe?(element, role, fields)
                 let children = try read(kAXChildrenAttribute)
                 if let children {
                     guard let list = children as? [AXUIElement],

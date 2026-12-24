@@ -46,7 +46,7 @@ package struct PairedObservationPayload: Encodable, Equatable {
         case steps, result, description
     }
 
-    private let taskID: String
+    let taskID: String
     private let steps: [Step]?
     private let result: String?
     private let description: String?
@@ -115,6 +115,7 @@ package final class PairedObservationConsent: ObservableObject {
         var id = UUID()
         let peer: PairedObservationPeer
         let number: Int
+        let label: String
         var permission: UUID?
         var nextRead: ContinuousClock.Instant?
     }
@@ -136,7 +137,8 @@ package final class PairedObservationConsent: ObservableObject {
         if let pair = pairs[caller], pair.peer == peer || pair.permission != nil { return }
         let number = pairs[caller]?.number ?? nextNumber
         if pairs[caller] == nil { nextNumber += 1 }
-        pairs[caller] = Pair(peer: peer, number: number)
+        let label = "Paired agent " + String(caller.prefix(8)).uppercased()
+        pairs[caller] = Pair(peer: peer, number: number, label: label)
         refresh()
     }
 
@@ -163,9 +165,18 @@ package final class PairedObservationConsent: ObservableObject {
         return pair.peer == permit.peer && pair.permission == permit.permission
     }
 
+    func agent(caller: String, peer: PairedObservationPeer) -> Agent? {
+        guard let pair = pairs[caller], pair.peer == peer, pair.permission != nil else { return nil }
+        return agents.first { $0.id == pair.id }
+    }
+
+    package func revision(for agent: UUID) -> UUID? {
+        pairs.values.first { $0.id == agent }?.permission
+    }
+
     private func refresh() {
         agents = pairs.values.sorted(by: { $0.number < $1.number }).map {
-            Agent(id: $0.id, label: "Paired agent \($0.number)", allowed: $0.permission != nil)
+            Agent(id: $0.id, label: $0.label, allowed: $0.permission != nil)
         }
     }
 }

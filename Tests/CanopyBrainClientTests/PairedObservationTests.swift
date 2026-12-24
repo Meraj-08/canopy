@@ -66,6 +66,8 @@ struct PairedObservationTests {
         #expect(own["steps"] as? [[String: String]] == [])
         #expect(own["result"] is NSNull)
         #expect(fixture.readCount == 1)
+        let fastRetry = try await fixture.observe(task)
+        #expect(fastRetry["error_code"] as? String == "not_allowed")
     }
 
     @Test func revokeAndRestoreDuringReadInvalidatesOldPermit() async throws {
@@ -118,5 +120,22 @@ struct PairedObservationTests {
         #expect(outcome["error_code"] as? String == (secret ? "sensitive_task" : "not_allowed"))
         #expect(outcome["steps"] == nil)
         #expect(fixture.readCount == (secret ? 0 : 1))
+    }
+
+    @Test(arguments: [true, false])
+    func windowPrivacyAndScopeAreRecheckedBeforeDelivery(privateWindow: Bool) async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let task = try fixture.submit()
+        _ = try await fixture.allow()
+        fixture.port.prepareObservation = { _, rawID, _ in
+            if privateWindow { throw PairedObservationRefusal.privateWindow }
+            await Task.yield()
+            return .init(payload: .init(taskID: rawID, description: "Save button"),
+                         isCurrent: { false }, record: { _ in Issue.record("Unexpected audit"); return true })
+        }
+        let outcome = try await fixture.observe(task, operation: "describe_window")
+        #expect(outcome["error_code"] as? String == (privateWindow ? "private_window" : "task_unavailable"))
+        #expect(outcome["description"] == nil)
     }
 }

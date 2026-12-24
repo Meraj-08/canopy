@@ -20,7 +20,13 @@ public final class LocalGoalPort {
     let agentReads = AgentReads()
     package var observationConsent = PairedObservationConsent()
     package var prepareObservation: ((UUID, String, PairedObservationView) async throws -> PreparedPairedObservation)?
-    private var observationTask: (id: UUID, peer: PairedObservationPeer)?
+    private var observationTask: (id: UUID, peer: PairedObservationPeer, caller: String)?
+
+    package func observationAgent(for task: UUID) -> PairedObservationConsent.Agent? {
+        guard let binding = observationTask, binding.id == task,
+              owner.activeTaskID(caller: binding.caller) == task else { return nil }
+        return observationConsent.agent(caller: binding.caller, peer: binding.peer)
+    }
 
     public init(owner: ExecutionBroker, pairs: Set<String> = [],
                 available: @escaping () -> Bool = { true },
@@ -94,7 +100,7 @@ public final class LocalGoalPort {
                 case .existing(let previous): receipt = previous
                 case .accepted(let grant):
                     agentReads.submitted(grant.id, by: caller)
-                    observationTask = peer.map { (grant.id, $0) }
+                    observationTask = peer.map { (grant.id, $0, caller) }
                     submit(grant, text)
                     guard let created = owner.status(caller: caller, id: grant.id) else { return ["error": "Read-only"] }
                     receipt = created
@@ -150,7 +156,9 @@ public final class LocalGoalPort {
             guard owner.activeTaskID(caller: caller) == id, prepared.isCurrent() else {
                 throw PairedObservationRefusal.taskUnavailable
             }
-            guard prepared.payload.view == view else { throw PairedObservationRefusal.notAllowed }
+            guard prepared.payload.view == view, prepared.payload.taskID == rawID else {
+                throw PairedObservationRefusal.notAllowed
+            }
             guard prepared.payload.textIsSafe else {
                 throw view == .task ? PairedObservationRefusal.sensitiveTask : .secretOnScreen
             }
@@ -223,6 +231,8 @@ public final class LocalGoalPort {
                 Task { @MainActor [data = buffer] in
                     await respond(to: data, peer: peer) { bytes, observation in
                         if observation {
+                            var frameSize: Int32 = 16_384
+                            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &frameSize, socklen_t(MemoryLayout.size(ofValue: frameSize)))
                             bytes.withUnsafeBytes { buffer in
                                 _ = Darwin.send(fd, buffer.baseAddress, buffer.count, MSG_DONTWAIT)
                             }

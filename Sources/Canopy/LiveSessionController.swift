@@ -517,6 +517,7 @@ final class LiveSessionController: ObservableObject {
     var goalPort: LocalGoalPort?
     let pairedObservationConsent = PairedObservationConsent()
     var pairedObservationSteps: [PairedObservationPayload.Step] = []
+    @Published var pairedObservationWindow: PairedObservationWindow?
     let staticMCPPairs: Set<String>
 
     init(defaults: UserDefaults = .standard,
