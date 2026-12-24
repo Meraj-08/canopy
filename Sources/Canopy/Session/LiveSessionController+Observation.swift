@@ -34,16 +34,20 @@ extension LiveSessionController {
         let mediaID = mediaGeneration
         overlayController.clearGuidance()
         let pinnedBackground = activeMode == .background && actionID != nil
-        let mediaRequirement: MediaRequirement = screenCaptureEnabled && capture ? .imageRequired : .axSufficient
+        // The window can be shared without pictures, when the company may only get text.
+        let sharesWindow = screenCaptureEnabled && capture
+        let mediaRequirement: MediaRequirement = sharesWindow && picturesAllowed ? .imageRequired : .axSufficient
         // Freeze the candidate BEFORE observing AX. Never substitute a newer
         // JPEG after crawling, including during a suspended WebSocket send.
         let stream = windowStream
         var selected: CapturedObservationFrame?
-        if mediaRequirement == .imageRequired {
+        if sharesWindow {
             guard let stream, target == stream.target, !executor.captureHeld else {
                 emergencyStop(reason: "Share the intended window again before continuing", interrupted: true)
                 throw CancellationError()
             }
+        }
+        if mediaRequirement == .imageRequired, let stream {
             selected = try? await stream.frame(since: frameSince)
             guard !Task.isCancelled, connection === conn, gate.activeRevision == turn,
                   windowStream === stream, observationID == observationGeneration,
@@ -99,6 +103,8 @@ extension LiveSessionController {
         // Intentional AX-only turn: requires neither image nor microphone.
         guard mediaRequirement == .imageRequired else {
             let axBinding = executor.currentCaptureBinding
+            let sharesText = sharesWindow && screenCaptureEnabled && windowStream === stream
+                && stream?.target == observed && textAllowed
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
@@ -106,7 +112,7 @@ extension LiveSessionController {
                     guidanceRevision: revision,
                     binding: axBinding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: false, lesson: try evidence()
+                    screenAuthorized: sharesText, sharing: taskSharing, lesson: try evidence()
                 )
             } else {
                 try await conn.sendAXElements(
@@ -116,14 +122,14 @@ extension LiveSessionController {
                     guidanceRevision: revision,
                     binding: axBinding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: false,
+                    screenAuthorized: sharesText, sharing: taskSharing,
                     observation: observation, lesson: try evidence()
                 )
             }
             return
         }
         func captureIsCurrent() -> Bool {
-            connection === conn && screenCaptureEnabled && !Task.isCancelled &&
+            connection === conn && screenCaptureEnabled && picturesAllowed && !Task.isCancelled &&
                 gate.activeRevision == turn && mediaID == mediaGeneration &&
                 observationID == observationGeneration && (pinnedBackground || foreground() == observed)
         }
@@ -144,7 +150,7 @@ extension LiveSessionController {
                     guidanceRevision: revision,
                     binding: binding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: true, lesson: try evidence()
+                    screenAuthorized: true, sharing: taskSharing, lesson: try evidence()
                 )
             } else {
                 try await conn.sendAXElements(
@@ -154,7 +160,7 @@ extension LiveSessionController {
                     guidanceRevision: revision,
                     binding: binding,
                     micAuthorized: micEnabled,
-                    screenAuthorized: true,
+                    screenAuthorized: true, sharing: taskSharing,
                     observation: observation, lesson: try evidence()
                 )
             }

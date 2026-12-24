@@ -325,6 +325,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     let preferences: Preferences
+    var sharingGate = SharingGate()
     var hasPlannerModel: Bool {
         preferredPlannerModel != nil || !preferences.value.providerChain.isEmpty
     }
@@ -501,6 +502,7 @@ final class LiveSessionController: ObservableObject {
                 (old.subscriptionAllowCloud && !next.subscriptionAllowCloud) {
                 self.plannerPrivacyChanged()
             }
+            self.savedSharingWillChange(from: old.sharing, to: next.sharing)
             self.objectWillChange.send()
         }
         voiceChoice.beforeChange = { [weak self] in

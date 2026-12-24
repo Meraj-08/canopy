@@ -59,7 +59,14 @@ struct AssistantDispatchTests {
         try await checkProviderRequests(allowOnline: false)
     }
 
-    private func checkProviderRequests(allowOnline: Bool) async throws {
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"))
+    func sharedNamesReachOnlyTheChosenCompany() async throws {
+        try await checkProviderRequests(allowOnline: true, sharingWith: .openai)
+        try await checkProviderRequests(allowOnline: true, sharingWith: .google)
+        try await checkProviderRequests(allowOnline: true, sharingWith: .anthropic)
+    }
+
+    private func checkProviderRequests(allowOnline: Bool, sharingWith company: SharingCompany? = nil) async throws {
         let capture = URL.temporaryDirectory.appending(path: UUID().uuidString)
         try Data().write(to: capture)
         defer { try? FileManager.default.removeItem(at: capture) }
@@ -72,11 +79,14 @@ struct AssistantDispatchTests {
                 try await client.connect(reportTaskStarts: true, expectedProviders: providers)
             }
             let events = await client.eventStream()
+            var sharing = SharingChoices()
+            if let company { sharing.set(.text, company, true) }
             let controls = ["AXButton", "AXLink", "AXTab", "AXMenuItem", "AXCheckBox"].enumerated().map {
                 AXElementSnapshot(ref: $0.offset + 1, role: $0.element,
                                   label: $0.offset == 0 ? "PublicButton" : "WithheldName", frame: [0, 0, 10, 10])
             }
-            try await client.sendAXElements(controls, activeApp: "com.example.app", screenAuthorized: false)
+            try await client.sendAXElements(controls, activeApp: "com.example.app",
+                                            screenAuthorized: company != nil, sharing: sharing)
             try await client.sendTextRequest("Describe the current layout")
             for await event in events {
                 if case .taskUpdated = event.lifecycleEvent { break }
@@ -100,9 +110,9 @@ struct AssistantDispatchTests {
                 return
             }
             #expect(bodies.count == 2)
-            for body in bodies {
+            for (body, recipient) in zip(bodies, [SharingCompany.openai, .google]) {
                 #expect(body.contains("PublicButton"))
-                #expect(!body.contains("WithheldName"))
+                #expect(body.contains("WithheldName") == (recipient == company))
             }
         }
     }

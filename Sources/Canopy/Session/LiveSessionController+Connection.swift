@@ -40,6 +40,7 @@ extension LiveSessionController {
     }
 
     func ensureConnected(mode: BrainExecutionMode) async throws {
+        beginSharingForTask()
         if let conn = connection, connectedMode == mode {
             guard await conn.state == .connected, connection === conn, authority?.isActive == true else {
                 if connection === conn { emergencyStop(reason: "Session no longer active", interrupted: true) }
