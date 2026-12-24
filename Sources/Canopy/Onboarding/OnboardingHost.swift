@@ -39,6 +39,7 @@ final class OnboardingHost: ObservableObject {
     private let again: Bool
     private var step: OnboardingStep
     private var asking: String?
+    private var starting: Task<Void, Never>?
     private var pending: OnboardingRequest?
     private var phase = OnboardingTask.Phase.choosing
     private var changes: Set<AnyCancellable> = []
@@ -150,7 +151,15 @@ final class OnboardingHost: ObservableObject {
         case .declinePointer:
             pending = nil
             phase = .choosing
-        case .stopTask: runner.stop()
+        case .stopTask:
+            if let starting {
+                starting.cancel()
+                self.starting = nil
+                if case .task(let shown) = phase {
+                    phase = .task(TaskView(request: shown.request, state: .ended(.stopped)))
+                }
+            }
+            runner.stop()
         case .tryAnotherTask: phase = .choosing
         case .fixAccessibility: go(.permissions)
         }
@@ -211,9 +220,13 @@ final class OnboardingHost: ObservableObject {
         pending = nil
         let waiting = TaskView(request: request.text, state: .looking)
         phase = .task(waiting)
-        Task { [weak self] in
-            guard let self else { return }
-            if await !self.runner.start(request), self.phase == .task(waiting) {
+        starting?.cancel()
+        starting = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            let started = await self.runner.start(request)
+            guard !Task.isCancelled else { return }
+            self.starting = nil
+            if !started, self.phase == .task(waiting) {
                 self.phase = .task(TaskView(request: request.text, state: .ended(.notPossible("Pip couldn’t start this task. Nothing was changed."))))
             }
             self.refresh()
@@ -262,13 +275,17 @@ struct PanelTaskRunner: FirstTaskRunning {
     let lastApp: () -> NSRunningApplication?
 
     func start(_ request: OnboardingRequest) async -> Bool {
-        guard !session.isRunning else { return false }
+        guard !Task.isCancelled, !session.isRunning else { return false }
         session.selectMode(request.mode == .guide ? .guide : .drive)
         showPanel()
         // Canopy's own window is in front, and Pip never works in Canopy.
         let app = lastApp() ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
         app?.activate()
-        for _ in 0..<20 where session.foreground() == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        for _ in 0..<20 where session.foreground() == nil {
+            do { try await Task.sleep(for: .milliseconds(100)) }
+            catch { return false }
+        }
+        guard !Task.isCancelled, !session.isRunning else { return false }
         let typed = session.draft.text
         session.draft.text = request.text
         if session.draft.readyToSubmit(isPrivate: session.conversations.isPrivate), session.submitDraft() {
