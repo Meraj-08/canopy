@@ -7,7 +7,7 @@ This document describes what leaves your Mac for each Canopy feature. Canopy has
 - **App-to-helper communication stays on this Mac:** Canopy communicates with its local helper process strictly over loopback on this Mac, authenticated with a temporary per-launch session key.
 - **Keep everything on this Mac:** When this setting is on, Canopy blocks all non-loopback hosts and rejects redirects away from this Mac.
 - **Approved online hosts:** Canopy allows connections only to the API hosts for OpenAI, Anthropic, Google Gemini, and OpenRouter.
-- **No off-device telemetry:** Timing and readiness records stay on your Mac. The readiness file stores only status fields and excludes prompts, goals, screen text, paths, endpoints, app identifiers, credentials, audio, and images.
+- **No off-device telemetry:** Timing, Activity, and readiness records stay on your Mac. Each Activity record stores only the task's finish time (whole seconds) and timing/outcome details in Application Support, shown only in Activity details, with no task text or screen content, and is removed when you clear history. The readiness file stores only status fields and excludes prompts, goals, screen text, paths, endpoints, app identifiers, credentials, audio, and images.
 
 ## What leaves your Mac, by feature
 
@@ -27,6 +27,7 @@ This document describes what leaves your Mac for each Canopy feature. Canopy has
 | **Whisper model download** | **Only when you choose to download a model** | Hugging Face (`huggingface.co`, pinned `ggerganov/whisper.cpp` models) | Downloads verified GGML model weights without cookies or credentials and checks exact size and SHA-256. No audio or user data is sent. |
 | **Open at login** | **No** | None | Uses macOS login-item management locally only when you toggle it. |
 | **Check for updates** | **Only when you click Check for updates** | GitHub Releases (`api.github.com` and `github.com/Meraj-08/canopy/releases`) | Sends a cookie-free request with only a fixed generic app name (`Canopy-UpdateCheck`). No macOS version, hardware info, locale, install ID, or usage data is sent. Never downloads or installs binaries. |
+| **Activity details** | **No** | None | Stores each task's finish time (whole seconds) locally in Application Support, shown only in Activity details, with no task text or screen content. Clearing history removes it with the record. |
 | **Copy a problem report (Advanced)** | **No** | None (clipboard / local view only) | Allowlist-only status fields. Explicitly excludes tasks, goals, screen content, paths, endpoints, app identifiers, credentials, audio, and images. |
 | **External AI tools / Claude Code (Advanced)** | **Off by default; local socket only** | Local Unix socket on this Mac | Exposes paired Canopy tools to your own local Claude Code installation only when you enable it. Canopy never passes its Keychain API keys to Claude Code. |
 
