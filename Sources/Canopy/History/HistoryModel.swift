@@ -17,8 +17,8 @@ final class HistoryModel: ObservableObject {
     }
 
     static let saveProblemText = "Pip couldn’t save this task to history. The task itself is not affected."
-    static let unreadableText = "Saved history couldn’t be opened."
     static let clearQuestion = "Delete all tasks saved on this Mac? This can’t be undone."
+    static let changedText = "History changed. Check it again before deleting."
     static let runningText = "A task is running, so nothing was deleted. Stop the task first."
 
     @Published private(set) var load = Load.loading
@@ -36,7 +36,7 @@ final class HistoryModel: ObservableObject {
         return snapshot.unresolved
     }
     private enum ClearScope {
-        case saved, transient([UUID])
+        case saved([Conversation], Data, ReceiptArchive.ReadOnlySnapshot), transient([Conversation])
     }
     private var clearScope: ClearScope?
     /// Browsing stays inside the window: the live session never sees it.
@@ -49,10 +49,6 @@ final class HistoryModel: ObservableObject {
     /// The records named in the confirmation. They are fixed when the dialog opens.
     @Published private(set) var pendingRemoval: [UnresolvedEffectRecord] = []
     private let historyFileURL: URL
-    /// Reloads the shared saved-history store. The window supplies it; without it "Try again" is not offered.
-    var onRetry: (() -> Void)?
-    var canRetry: Bool { onRetry != nil }
-
     let store: ConversationStore
     private let archive: ReceiptArchive
     private let now: () -> Date
@@ -62,6 +58,7 @@ final class HistoryModel: ObservableObject {
     /// edit and send it. The host sets it; without it the button is not offered. It never runs anything.
     var onReuse: ((_ text: String, _ isPrivate: Bool) -> Void)?
     private var changes: AnyCancellable?
+    private var completions: AnyCancellable?
     private var privacyChanges: AnyCancellable?
 
     init(store: ConversationStore, archive: ReceiptArchive = ReceiptArchive(),
@@ -73,6 +70,7 @@ final class HistoryModel: ObservableObject {
         self.now = now
         self.calendar = calendar
         self.center = center
+        completions = store.didFinishTask.sink { [weak self] in self?.refresh() }
         privacyChanges = store.$isPrivate.dropFirst().sink { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -104,24 +102,11 @@ final class HistoryModel: ObservableObject {
         }
         do { activity = .loaded(try archive.readOnlySnapshot()) }
         catch { activity = .unreadable }
-        load = store.storageError != nil && !historyFileIsReadable() ? .unreadable : .ready
-    }
-
-    private struct SavedHistory: Decodable {
-        let version: Int
-        let conversations: [Conversation]
-        let selectedID: UUID?
-    }
-
-    private func historyFileIsReadable() -> Bool {
-        do {
-            guard let data = try ConversationHistoryFile(url: historyFileURL).read() else { return true }
-            return try JSONDecoder().decode(SavedHistory.self, from: data).version == 1
-        } catch { return false }
+        load = store.loadState == .unreadable ? .unreadable : .ready
     }
 
     var isPrivate: Bool { store.isPrivate }
-    var hasSaveProblem: Bool { !isPrivate && load == .ready && store.storageError != nil }
+    var hasSaveProblem: Bool { !isPrivate && problem == nil && store.failure == .save }
     var isSearching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var isEmpty: Bool { store.conversations.isEmpty }
 
@@ -183,11 +168,21 @@ final class HistoryModel: ObservableObject {
         store.canChangeSelection() && !store.conversations.contains { $0.entries.contains { $0.status == .running } }
     }
 
-    var canClear: Bool { canChange && (isPrivate ? !visibleTasks.isEmpty : recordsProblem == nil) }
+    var canClear: Bool { canChange && (isPrivate ? !visibleTasks.isEmpty : recordsProblem == nil && store.failure != .recovery) }
 
     func beginClear() {
+        clearScope = nil
+        refresh()
         guard canClear else { return }
-        clearScope = isPrivate ? .transient(visibleTasks.map(\.id)) : .saved
+        if isPrivate {
+            clearScope = .transient(visibleTasks)
+        } else if case let .loaded(snapshot) = activity {
+            do { clearScope = .saved(store.conversations, try store.taskRevision(), snapshot) }
+            catch {
+                problem = "Canopy couldn’t check your saved tasks."
+                return
+            }
+        } else { return }
         confirmClear = true
     }
 
@@ -195,7 +190,11 @@ final class HistoryModel: ObservableObject {
 
     var clearPrompt: String {
         if isPrivate { return "Forget the private tasks shown here? Saved history isn’t touched." }
-        guard let kept = records?.count, kept > 0 else { return Self.clearQuestion }
+        let kept: Int
+        if case .saved(_, _, let snapshot) = clearScope { kept = snapshot.unresolved.count }
+        else if let count = records?.count { kept = count }
+        else { return Self.clearQuestion }
+        guard kept > 0 else { return Self.clearQuestion }
         return "\(Self.clearQuestion) \(kept == 1 ? "1 step Pip couldn’t confirm stays" : "\(kept) steps Pip couldn’t confirm stay") until you delete \(kept == 1 ? "its record" : "their records")."
     }
 
@@ -204,9 +203,9 @@ final class HistoryModel: ObservableObject {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let tasks = store.conversations
             .filter { task in
-                guard let last = task.entries.last else { return false }
+                guard !task.entries.isEmpty else { return false }
                 return term.isEmpty || task.title.localizedStandardContains(term)
-                    || HistoryStatus.label(for: HistoryStatus.effective(last)).localizedStandardContains(term)
+                    || task.entries.contains { HistoryStatus.effective($0).label.localizedStandardContains(term) }
                     || matchSnippet(for: task) != nil
             }
             .sorted { $0.updatedAt > $1.updatedAt }
@@ -231,6 +230,8 @@ final class HistoryModel: ObservableObject {
     func select(_ id: UUID) { chosenID = id }
 
     func delete(_ task: Conversation) {
+        refresh()
+        guard canChange else { return }
         deleteCandidate = task
     }
 
@@ -240,6 +241,7 @@ final class HistoryModel: ObservableObject {
         problem = nil
         notice = nil
         guard canChange else { problem = Self.runningText; return }
+        guard store.conversations.contains(task) else { problem = Self.changedText; return }
         store.delete(task.id)
         if store.conversations.contains(where: { $0.id == task.id }) {
             problem = "Couldn’t delete this task. Nothing was changed."
@@ -248,7 +250,8 @@ final class HistoryModel: ObservableObject {
     }
 
     func retry() {
-        onRetry?()
+        problem = nil
+        store.reload()
         refresh()
     }
 
@@ -259,12 +262,11 @@ final class HistoryModel: ObservableObject {
 
     /// Tasks that did not clearly finish may already have changed something on the Mac.
     func mayHaveHappened(_ task: Conversation) -> Bool {
-        guard let entry = task.entries.last else { return false }
-        if entry.steps.contains(where: { $0.verification == .pending || $0.verification == .uncertain }) { return true }
-        switch HistoryStatus.effective(entry) {
-        case .uncertain, .stopped, .interrupted, .failed: return true
-        case .completed, .refused, .blocked, .preview: return false
-        case .running: return !entry.steps.isEmpty
+        task.entries.contains { entry in
+            switch HistoryStatus.effective(entry) {
+            case .uncertain, .stopped, .interrupted, .failed: return true
+            default: return !entry.steps.isEmpty && entry.steps.contains { $0.verification != .verified }
+            }
         }
     }
 
@@ -300,6 +302,11 @@ final class HistoryModel: ObservableObject {
         return task.title == automatic ? request : task.title
     }
 
+    func copy(_ task: Conversation, write: (String) -> Bool) {
+        copied = write(copyText(for: task))
+        problem = copied ? nil : "Canopy couldn’t copy this task."
+    }
+
     func copyText(for task: Conversation) -> String {
         task.entries.map { entry in
             [entry.goal, entry.reply].compactMap { $0 }.joined(separator: "\n")
@@ -315,19 +322,24 @@ final class HistoryModel: ObservableObject {
         guard canChange else { problem = Self.runningText; refresh(); return }
         guard let scope = clearScope else { return }
         switch scope {
-        case .saved:
-            guard !isPrivate else { refresh(); return }
-        case .transient(let ids):
-            guard isPrivate else { refresh(); return }
-            for id in ids { store.delete(id) }
+        case .transient(let shown):
+            guard isPrivate, shown.allSatisfy(store.conversations.contains) else { refresh(); return }
+            for task in shown { store.delete(task.id) }
             notice = "Private tasks forgotten. Saved history wasn’t touched."
             refresh()
             return
+        case .saved(let tasks, let revision, let snapshot):
+            guard !isPrivate, tasks == store.conversations else { problem = Self.changedText; refresh(); return }
+            clearSaved(revision: revision, snapshot: snapshot)
         }
+        refresh()
+    }
+
+    private func clearSaved(revision: Data, snapshot: ReceiptArchive.ReadOnlySnapshot) {
         do {
-            let kept = try archive.clearHistory {
-                store.clear()
-                guard store.storageError == nil, store.conversations.isEmpty else {
+            guard try store.taskRevision() == revision else { problem = Self.changedText; return }
+            let kept = try archive.clearHistory(matching: snapshot, taskRevision: revision) {
+                guard try store.taskRevision() == revision, store.clear() else {
                     throw ConversationHistoryFile.Failure.fileOperation
                 }
             }
@@ -335,13 +347,19 @@ final class HistoryModel: ObservableObject {
             notice = kept == 0 ? "Everything was deleted."
                 : "Saved tasks were deleted. \(kept == 1 ? "1 step Pip couldn’t confirm was" : "\(kept) steps Pip couldn’t confirm were") kept."
         } catch {
-            problem = "Canopy couldn’t clear history. Please try again."
+            if (try? archive.hasPendingClear()) == true {
+                store.requireClearRecovery()
+            } else if error as? ReceiptArchive.Failure == .busy {
+                problem = Self.changedText
+            } else {
+                problem = "Canopy couldn’t clear history. Please try again."
+            }
         }
-        refresh()
     }
 
     /// Fixes the list of records the confirmation will name.
     func beginRemovingRecords() {
+        refresh()
         guard canChange, recordsProblem == nil else { return }
         pendingRemoval = bannerRecords
         confirmRemoveKept = !pendingRemoval.isEmpty

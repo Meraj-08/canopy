@@ -75,17 +75,17 @@ struct HistoryTests {
         let kit = kit()
         defer { try? FileManager.default.removeItem(at: kit.folder) }
         let states: [(ConversationEntry.Status, String)] = [
-            (.completed, "Completed"), (.preview, "Planned"), (.refused, "Declined"), (.blocked, "Couldn’t start"),
+            (.completed, "Reply"), (.preview, "Planned"), (.refused, "Declined"), (.blocked, "Couldn’t start"),
             (.failed, "Didn’t finish"), (.stopped, "Stopped"), (.interrupted, "Interrupted"), (.uncertain, "Not confirmed")]
         for (status, label) in states {
             addTask(kit.store, "Task \(label)", status: status)
-            #expect(HistoryStatus.label(for: status) == label)
+            #expect(HistoryStatus.effective(kit.store.selectedConversation!.entries[0]).label == label)
         }
         kit.model.refresh()
         #expect(kit.model.visibleTasks.count == states.count)
         #expect(kit.model.sections.map(\.title) == ["Today"])
         // Running is only ever shown for a task that is still going, and is never a final state.
-        #expect(HistoryStatus.label(for: .running) == "Working")
+        #expect(HistoryStatus.running.label == "Working")
     }
 
     @Test func tasksFromEarlierDaysLandInYesterdayAndEarlier() throws {
@@ -247,8 +247,8 @@ struct HistoryTests {
     @Test func statusFollowsStepEvidenceEverywhere() {
         let kit = kit()
         defer { try? FileManager.default.removeItem(at: kit.folder) }
-        let table: [(ConversationEntry.Status, [ConversationStep.Verification], ConversationEntry.Status)] = [
-            (.completed, [], .completed),
+        let table: [(ConversationEntry.Status, [ConversationStep.Verification], HistoryStatus)] = [
+            (.completed, [], .reply),
             (.completed, [.verified, .verified], .completed),
             (.completed, [.verified, .uncertain], .uncertain),
             (.completed, [.refused], .uncertain),
@@ -261,7 +261,7 @@ struct HistoryTests {
                     steps: row.1.enumerated().map { step("\(index)-\($0.offset)", $0.element) })
         }
         kit.model.query = "Completed"
-        #expect(Set(kit.model.visibleTasks.map(\.title)) == ["Task 0", "Task 1"])
+        #expect(Set(kit.model.visibleTasks.map(\.title)) == ["Task 1"])
         for task in kit.store.conversations {
             let index = Int(task.title.dropFirst(5))!
             let entry = task.entries[0]
@@ -524,7 +524,15 @@ struct HistoryTests {
         kit.model.beginClear()
         kit.model.clearAll()
         #expect(kit.model.problem != nil && !kit.model.isEmpty)
+        #expect(kit.store.failure == .clear && !kit.model.hasSaveProblem)
         #expect(try Data(contentsOf: file) == before)
+        let reopened = ConversationStore(fileURL: kit.file, archive: kit.archive)
+        #expect(reopened.loadState == .readable && reopened.failure == nil)
+        kit.model.delete(try #require(kit.model.selected))
+        kit.model.confirmDelete()
+        #expect(kit.store.failure == .delete && !kit.model.hasSaveProblem)
+        kit.store.rename(try #require(kit.store.selectedID), to: "Rename")
+        #expect(kit.store.failure == .save)
     }
 
     @Test func reuseRechecksRunningAtConfirmation() {
@@ -554,10 +562,181 @@ struct HistoryTests {
         }
     }
 
+    @Test func unreadableUntilActualReloadAndClearRefusesRunningTask() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Keep")
+        let file = ConversationHistoryFile(url: kit.file)
+        let contents = try file.read()
+        let before = try #require(contents)
+        try file.write(Data("broken".utf8))
+        let store = ConversationStore(fileURL: kit.file, archive: kit.archive)
+        let model = HistoryModel(store: store, archive: kit.archive, historyFileURL: kit.file)
+        try file.write(before)
+        model.refresh()
+        #expect(store.failure == .open && model.load == .unreadable)
+        #expect(store.begin(goal: "Do not replace", mode: "Ask") == nil)
+        model.retry()
+        #expect(store.failure == nil && store.loadState == .readable && model.selected?.title == "Keep")
+        let id = try #require(store.begin(goal: "Still working", mode: "Ask"))
+        #expect(!store.clear())
+        store.finish(id, status: .completed)
+        #expect(store.clear() && store.loadState == .empty)
+    }
+
+    @Test func mixedStatusesStayVisibleAndSearchable() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Rename", status: .uncertain)
+        let plan = try #require(kit.store.begin(goal: "Plan", mode: "Guide"))
+        kit.store.finish(plan, status: .preview)
+        let response = try #require(kit.store.begin(goal: "Explain", mode: "Ask"))
+        kit.store.recordReply("Here it is.", for: response)
+        kit.store.finish(response, status: ConversationTurn.status("response"))
+        let reopened = ConversationStore(fileURL: kit.file)
+        let task = try #require(reopened.selectedConversation)
+        #expect(task.entries.map(HistoryStatus.effective) == [.uncertain, .preview, .reply])
+        #expect(HistoryStatus.summary(task) == .uncertain)
+        for term in ["Not confirmed", "Planned", "Reply"] {
+            kit.model.query = term
+            #expect(kit.model.selected?.id == task.id)
+        }
+        kit.model.query = "Completed"
+        #expect(kit.model.selected == nil)
+        kit.model.onReuse = { _, _ in Issue.record("Reused without confirmation") }
+        kit.model.doAgain(task)
+        #expect(kit.model.reuseCandidate == task)
+        let legacy = try #require(kit.store.begin(goal: "Old request", mode: "Guide"))
+        kit.store.finish(legacy, status: .completed)
+        let last = try #require(kit.store.selectedConversation?.entries.last)
+        #expect(HistoryStatus.effective(last) == .recorded)
+    }
+
+    @Test func refreshAtFinishAndConfirmPreservesNewerRecords() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        kit.model.refresh()
+        let id = try #require(kit.store.begin(goal: "Rename", mode: "Act"))
+        try kit.archive.recordUnresolved(record("one"))
+        kit.store.finish(id, status: .uncertain)
+        #expect(kit.model.unresolvedWarning?.contains("1 step") == true)
+        try kit.archive.recordUnresolved(record("two"))
+        kit.model.beginClear()
+        #expect(kit.model.clearPrompt.contains("2 steps"))
+        try kit.archive.recordUnresolved(record("three"))
+        kit.model.refresh()
+        #expect(kit.model.clearPrompt.contains("2 steps"))
+        kit.model.clearAll()
+        #expect(kit.model.problem != nil && !kit.model.isEmpty)
+        kit.model.beginRemovingRecords()
+        #expect(kit.model.pendingRemoval.count == 3)
+        try kit.archive.recordUnresolved(record("four"))
+        kit.model.refresh()
+        kit.model.removeKeptRecords()
+        #expect(try kit.archive.unresolvedEffects().map(\.id) == ["four"])
+        let task = try #require(kit.model.selected)
+        kit.model.delete(task)
+        let followUp = try #require(kit.store.begin(goal: "New", mode: "Ask"))
+        kit.store.finish(followUp, status: .completed)
+        kit.model.confirmDelete()
+        #expect(kit.store.selectedConversation?.entries.count == 2)
+    }
+
+    private enum Stop: Error { case simulated }
+
+    private func interruptedClear(_ kit: Kit, at point: ReceiptArchive.ClearStage) throws {
+        addTask(kit.store, "Keep task text out of the marker")
+        try kit.archive.append(receipt())
+        try kit.archive.recordUnresolved(record("keep"))
+        let snapshot = try kit.archive.readOnlySnapshot()
+        do {
+            _ = try kit.archive.clearHistory(matching: snapshot, taskRevision: kit.store.taskRevision(),
+                checkpoint: { stage in
+                    if stage == point { throw Stop.simulated }
+                }, removingTasks: {
+                    if point == .restoring { throw ConversationHistoryFile.Failure.fileOperation }
+                    try ConversationHistoryFile(url: kit.file).remove()
+                })
+            Issue.record("Clear should have been interrupted")
+        } catch Stop.simulated {}
+    }
+
+    @Test func interruptedClearAndFailedRestoreRecoverExactlyOnce() throws {
+        for point: ReceiptArchive.ClearStage in [.marked, .archiveCleared, .tasksCleared, .restoring] {
+            let kit = kit()
+            defer { try? FileManager.default.removeItem(at: kit.folder) }
+            try interruptedClear(kit, at: point)
+            let marker = kit.archiveFolder.appendingPathComponent(".lock")
+            let bytes = try Data(contentsOf: marker)
+            #expect(bytes.count == 132 && !String(decoding: bytes, as: UTF8.self).contains("Keep task text"))
+            let recovered = ConversationStore(fileURL: kit.file, archive: kit.archive)
+            #expect(recovered.loadState == .empty && recovered.failure == nil)
+            #expect(try kit.archive.list().isEmpty)
+            #expect(try kit.archive.unresolvedEffects().map(\.id) == ["keep"])
+            #expect(try Data(contentsOf: marker).isEmpty)
+            addTask(recovered, "New task")
+            try kit.archive.append(receipt())
+            let again = ConversationStore(fileURL: kit.file, archive: kit.archive)
+            #expect(again.selectedConversation?.title == "New task")
+            #expect(try kit.archive.list().count == 1)
+        }
+    }
+
+    @Test func pendingClearBlocksNewWritesUntilRetry() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "First")
+        let other = ConversationStore(fileURL: kit.file, archive: kit.archive)
+        try interruptedClear(kit, at: .restoring)
+        #expect(other.begin(goal: "Do not overwrite", mode: "Ask") == nil)
+        #expect(other.failure == .recovery)
+        other.reload()
+        #expect(other.failure == nil && other.loadState == .empty)
+        #expect(other.begin(goal: "Ready", mode: "Ask") != nil)
+    }
+
+    @Test func damagedMarkerAndChangedFileNeverAuthorizeDeletion() throws {
+        for damage in [true, false] {
+            let kit = kit()
+            defer { try? FileManager.default.removeItem(at: kit.folder) }
+            try interruptedClear(kit, at: .marked)
+            if damage {
+                let marker = kit.archiveFolder.appendingPathComponent(".lock")
+                var data = try Data(contentsOf: marker)
+                data[40] ^= 1
+                try data.write(to: marker)
+            } else {
+                addTask(kit.store, "Newer task")
+            }
+            let before = try Data(contentsOf: kit.file)
+            let store = ConversationStore(fileURL: kit.file, archive: kit.archive)
+            #expect(store.failure == .recovery && store.loadState == .unreadable)
+            #expect(!store.clear())
+            #expect(try Data(contentsOf: kit.file) == before)
+            #expect(try kit.archive.list().count == 1)
+        }
+    }
+
+    @Test func appNamesAndCopyReflectActualResults() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Copy me")
+        let task = try #require(kit.model.selected)
+        kit.model.copy(task) { _ in false }
+        #expect(!kit.model.copied && kit.model.problem != nil)
+        kit.model.copy(task) { $0.contains("Copy me") }
+        #expect(kit.model.copied && kit.model.problem == nil)
+        #expect(HistoryView.appName("com.apple.TextEdit") == "TextEdit")
+        #expect(HistoryView.appName("invalid.canopy.not-installed") == "App unavailable")
+        #expect(HistoryView.appName("Notes") == "Notes")
+    }
+
     // MARK: Pictures
 
     private func render(_ model: HistoryModel, name: String, dark: Bool) throws {
         guard let path = ProcessInfo.processInfo.environment["CANOPY_HISTORY_RENDER_DIR"] else { return }
+        if let states = ProcessInfo.processInfo.environment["CANOPY_HISTORY_RENDER_STATES"],
+           !states.split(separator: ",").contains(Substring(name)) { return }
         let view = NSHostingView(rootView: HistoryView(model: model).preferredColorScheme(dark ? .dark : .light))
         view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         let size = Theme.Size.history
@@ -636,6 +815,15 @@ struct HistoryTests {
             addTask(isolated.store, "Summarize the meeting notes and include everyone’s decisions, any remaining questions, and the next steps. Group each step by owner and include the agreed due dates.")
             try render(isolated.model, name: "long", dark: dark)
 
+            let mixed = kit()
+            defer { try? FileManager.default.removeItem(at: mixed.folder) }
+            addTask(mixed.store, "Rename the report", status: .uncertain, reply: "I couldn’t confirm the change.", target: "com.apple.TextEdit")
+            let next = try #require(mixed.store.begin(goal: "What was its old name?", target: "com.apple.TextEdit", mode: "Ask"))
+            mixed.store.recordReply("It was called Budget.", for: next)
+            mixed.store.finish(next, status: .completed)
+            mixed.model.refresh()
+            try render(mixed.model, name: "mixed", dark: dark)
+
             let broken = folder()
             defer { try? FileManager.default.removeItem(at: broken) }
             let directory = broken.appendingPathComponent("Conversations")
@@ -646,10 +834,17 @@ struct HistoryTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
             let model = HistoryModel(store: ConversationStore(fileURL: file),
                                      archive: ReceiptArchive(directory: broken.appendingPathComponent("R")), historyFileURL: file)
-            model.onRetry = {}
             model.refresh()
             #expect(model.load == .unreadable)
             try render(model, name: "unreadable", dark: dark)
+            let pending = kit()
+            defer { try? FileManager.default.removeItem(at: pending.folder) }
+            try interruptedClear(pending, at: .marked)
+            try Data("damaged".utf8).write(to: pending.archiveFolder.appendingPathComponent(".lock"))
+            let recovery = HistoryModel(store: ConversationStore(fileURL: pending.file, archive: pending.archive),
+                                        archive: pending.archive, historyFileURL: pending.file)
+            recovery.refresh()
+            try render(recovery, name: "recovery", dark: dark)
         }
     }
 }

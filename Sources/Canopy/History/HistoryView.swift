@@ -102,7 +102,7 @@ struct HistoryView: View {
                 HStack(spacing: Theme.Space.s) {
                     Text(rowDetail(task)).font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary).lineLimit(1)
                     Spacer(minLength: 0)
-                    if let entry = task.entries.last { HistoryStatus.tag(for: entry) }
+                    HistoryStatus.summary(task).tag
                 }
                 if let snippet = model.matchSnippet(for: task) {
                     Text(snippet).font(.canopyCallout).foregroundStyle(Color.canopyTextSecondary)
@@ -125,7 +125,7 @@ struct HistoryView: View {
     }
 
     private func rowDetail(_ task: Conversation) -> String {
-        task.entries.last?.target ?? ""
+        Self.appName(task.entries.last?.target) ?? ""
     }
 
     // MARK: Right
@@ -138,12 +138,15 @@ struct HistoryView: View {
                 .foregroundStyle(Color.canopyTextSecondary)
         case .unreadable:
             VStack {
-                banners
-                EmptyState("Canopy couldn’t read your history", message: "Nothing was deleted. You can try again, look at the file, or clear history to start fresh.") {
+                let recovering = model.store.failure == .recovery
+                EmptyState(model.problem ?? (recovering ? "Canopy couldn’t finish clearing history" : "Canopy couldn’t read your history"),
+                           message: recovering
+                            ? "Check the saved files and try again. New tasks can’t be saved until this is resolved."
+                            : "Nothing was deleted. You can try again, look at the file, or clear history to start fresh.") {
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 34)).foregroundStyle(Color.canopyCaution)
                 } actions: {
                     HStack(spacing: Theme.Space.s) {
-                        if model.canRetry { Button("Try again") { model.retry() }.buttonStyle(.canopyPrimary) }
+                        Button("Try again") { model.retry() }.buttonStyle(.canopyPrimary).disabled(!model.canChange)
                         Button("Show in Finder") { model.showInFinder() }.buttonStyle(.canopySecondary)
                         Button("Clear history…") { model.beginClear() }.buttonStyle(.canopyDanger).disabled(!model.canClear)
                     }
@@ -201,7 +204,7 @@ struct HistoryView: View {
         let heading = model.heading(for: task)
         return VStack(alignment: .leading, spacing: Theme.Space.l) {
             HStack(spacing: Theme.Space.s) {
-                if let entry = task.entries.last { HistoryStatus.tag(for: entry) }
+                HistoryStatus.summary(task).tag
                 if model.isPrivate {
                     Tag("Private task", tone: .neutral, symbol: "lock")
                     Tag("Not saved", tone: .neutral)
@@ -222,9 +225,10 @@ struct HistoryView: View {
                 Button("Delete") { model.delete(task) }.buttonStyle(.canopyDanger).disabled(!model.canChange)
                 Spacer()
                 Button(model.copied ? "Copied" : "Copy") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(model.copyText(for: task), forType: .string)
-                    model.copied = true
+                    model.copy(task) { text in
+                        NSPasteboard.general.clearContents()
+                        return NSPasteboard.general.setString(text, forType: .string)
+                    }
                 }
                 .buttonStyle(.canopySecondary)
                 if model.canReuse(task) {
@@ -235,12 +239,19 @@ struct HistoryView: View {
         .onChange(of: task.id) { model.copied = false }
     }
 
+    static func appName(_ target: String?) -> String? {
+        guard let target, target.contains(".") else { return target }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: target) else { return "App unavailable" }
+        return url.deletingPathExtension().lastPathComponent
+    }
+
     private func headerLine(_ task: Conversation) -> String {
-        [model.time(for: task), task.entries.last?.target].compactMap { $0 }.joined(separator: " · ")
+        [model.time(for: task), Self.appName(task.entries.last?.target)].compactMap { $0 }.joined(separator: " · ")
     }
 
     @ViewBuilder private func entryCards(_ entry: ConversationEntry, showRequest: Bool) -> some View {
         if showRequest {
+            HistoryStatus.effective(entry).tag
             Text(entry.goal).font(.canopyBodyMedium).foregroundStyle(Color.canopyText)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -269,9 +280,14 @@ struct HistoryView: View {
 }
 
 /// Plain words for how a task ended.
-enum HistoryStatus {
-    static func label(for status: ConversationEntry.Status) -> String {
-        switch status {
+enum HistoryStatus: Int {
+    // Order is the priority for the conversation summary, independent of recency.
+    case recorded, reply, completed, preview, refused, blocked, running, failed, interrupted, stopped, uncertain
+
+    var label: String {
+        switch self {
+        case .recorded: "No steps recorded"
+        case .reply: "Reply"
         case .completed: "Completed"
         case .running: "Working"
         case .preview: "Planned"
@@ -284,27 +300,40 @@ enum HistoryStatus {
         }
     }
 
-    static func tone(for status: ConversationEntry.Status) -> Tone {
-        switch status {
+    var tone: Tone {
+        switch self {
         case .completed: .success
         case .running: .accent
-        case .preview: .neutral
+        case .recorded, .reply, .preview: .neutral
         case .refused, .stopped, .interrupted, .uncertain: .caution
         case .blocked, .failed: .danger
         }
     }
 
-    /// The one place that decides how a task ended: completed only when no step is unsure or unchecked.
-    static func effective(_ entry: ConversationEntry) -> ConversationEntry.Status {
-        guard entry.status == .completed else { return entry.status }
-        let unsure = entry.steps.contains { $0.verification != .verified }
-        return unsure ? .uncertain : .completed
+    static func effective(_ entry: ConversationEntry) -> HistoryStatus {
+        if entry.status != .running && entry.steps.contains(where: {
+            $0.verification == .pending || $0.verification == .uncertain
+        }) { return .uncertain }
+        switch entry.status {
+        case .completed:
+            guard !entry.steps.isEmpty else { return entry.reply?.isEmpty == false ? .reply : .recorded }
+            return entry.steps.allSatisfy { $0.verification == .verified } ? .completed : .uncertain
+        case .running: return .running
+        case .preview: return .preview
+        case .refused: return .refused
+        case .blocked: return .blocked
+        case .failed: return .failed
+        case .stopped: return .stopped
+        case .interrupted: return .interrupted
+        case .uncertain: return .uncertain
+        }
     }
 
-    @MainActor static func tag(for entry: ConversationEntry) -> Tag {
-        let status = effective(entry)
-        return Tag(label(for: status), tone: tone(for: status))
+    static func summary(_ task: Conversation) -> HistoryStatus {
+        task.entries.map(effective).max { $0.rawValue < $1.rawValue } ?? .recorded
     }
+
+    @MainActor var tag: Tag { Tag(label, tone: tone) }
 
     static func mark(for verification: ConversationStep.Verification) -> StepMark {
         switch verification {
