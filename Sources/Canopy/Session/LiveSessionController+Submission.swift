@@ -90,12 +90,12 @@ extension LiveSessionController {
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
             Self.textEditLog.info("build=\(version, privacy: .public) mode=\(mode.rawValue, privacy: .public) surface=local_composer operations=open,new_document,type")
         }
-        let confirmations = defaults.object(forKey: "canopy.confirmations") as? Bool ?? true
+        let confirmations = preferences.effective.confirmations
         if textEditEntry, mode != .dryRun {
             let failure: (code: String, message: String)?
             if mode != .drive {
                 failure = ("entry.drive_mode", "Creating and typing in a new TextEdit document requires Drive.")
-            } else if !defaults.bool(forKey: "canopy.driveConsent") {
+            } else if !preferences.effective.driveConsent {
                 failure = ("entry.drive_consent", "Drive consent is required in Settings.")
             } else if !confirmations {
                 failure = ("entry.confirmations", "Enable confirmations to review the TextEdit edit.")
@@ -117,7 +117,7 @@ extension LiveSessionController {
         guard canStart(mode, target: target) else {
             if beginTurn(goal: trimmed, target: target, mode: mode) {
                 finishTurn(.blocked, summary: statusLine)
-                if target == nil && (mode != .drive || defaults.bool(forKey: "canopy.driveConsent")) {
+                if target == nil && (mode != .drive || preferences.effective.driveConsent) {
                     taskView.blocker = .noWindow
                 }
             }
@@ -136,7 +136,8 @@ extension LiveSessionController {
         beginHandoffProgress(goal: notes == nil ? trimmed : "", mode: mode)
         lessonResume = resuming
         let correction = continuation ? pendingCorrection : nil
-        pendingCorrection = nil
+        awaitingCorrection = correction != nil
+        if !continuation { pendingCorrection = nil }
         enterTask(resuming: continuation, lessonHandoff: resuming != nil)
         pauseExpiry?.cancel()
         progressID = nil
@@ -252,6 +253,7 @@ extension LiveSessionController {
                 isRunning = taskStarted
                 if !taskStarted {
                     finishTurn(.failed, summary: statusLine)
+                    settleCorrection(accepted: false)
                     release(stopped: true)
                 }
             }

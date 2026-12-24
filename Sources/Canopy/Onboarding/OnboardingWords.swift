@@ -84,6 +84,7 @@ struct OnboardingResult: Equatable {
         isDone = false
         switch end {
         case .checked(let line): (title, text, look) = ("Done", line, .done)
+        case .reply(let line): (title, text, look) = ("Pip’s reply", line, .idle)
         case .sentNotChecked:
             (title, text, look) = ("Finished, please check", "Pip did \(steps) but could not confirm the result in \(app).", .waitingApproval)
         case .partly:

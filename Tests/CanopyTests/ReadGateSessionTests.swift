@@ -81,6 +81,9 @@ struct ReadGateSessionTests {
             #expect(session.pausedTask != nil && session.readGate.hasRead)
             session.enterTask(resuming: true)
             #expect(session.pausedTask == nil)
+            // A correction the brain refuses ends the task, but only a new request clears the gate.
+            session.awaitingCorrection = true
+            session.settleCorrection(accepted: false)
             #expect(session.readGate.hasRead && session.readGate.task == task)
         }
     }

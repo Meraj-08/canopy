@@ -427,13 +427,20 @@ public final class FirstRunSetupModel: ObservableObject {
         baseline = runtimeSnapshot()
         inputPreferences.inputAuthorityOptIn = defaults.bool(forKey: "canopy.driveConsent")
         if store.value.setupProgress == nil, let proposal = store.value.draft {
-            if let spec = proposal.model, let route = RouteCatalog.options(for: .planning).first(where: { $0.providerSpec == spec }) {
+            if let mode = proposal.mode { integrationMode = mode }
+            if let routes = proposal.routes {
+                roleRoutes.merge(routes) { _, proposed in proposed }
+            } else if let spec = proposal.model, let route = RouteCatalog.options(for: .planning).first(where: { $0.providerSpec == spec }) {
                 selectRoute(route, for: .planning)
             }
             noRemoteSharing = proposal.localOnly
             maxSpendUSD = proposal.maxSpendUSD
             inputPreferences = proposal.inputs
             inputPreferences.inputAuthorityOptIn = store.value.driveConsent
+            if let exact = proposal.page {
+                page = exact
+                return
+            }
             switch store.value.step {
             case .permissions: page = .permissions
             case .firstTask: page = .practice
