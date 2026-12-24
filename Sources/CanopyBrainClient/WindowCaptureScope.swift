@@ -65,15 +65,21 @@ public struct WindowCaptureScope: Sendable, Equatable {
                   WindowPlacement.matches(item.bounds, bounds) else {
                 return false
             }
-            if windowID != 0, item.windowID != windowID {
+            // Missing evidence cannot rule out a second candidate. Require
+            // the bound facts only after establishing uniqueness.
+            if windowID != 0, item.windowID != 0, item.windowID != windowID {
                 return false
             }
-            if let boundDisplay = display, item.display.map({ boundDisplay.matchesGeometry($0) }) != true {
+            if let boundDisplay = display, let itemDisplay = item.display,
+               !boundDisplay.matchesGeometry(itemDisplay) {
                 return false
             }
             return true
         }
-        guard indices.count == 1, let index = indices.first, !candidates[index].hasSecureContent,
+        guard indices.count == 1, let index = indices.first,
+              windowID == 0 || candidates[index].windowID != 0,
+              display == nil || candidates[index].display != nil,
+              !candidates[index].hasSecureContent,
               Self.allowsText(candidates[index].title) else { return nil }
         return index
     }

@@ -114,6 +114,13 @@ struct WindowCaptureScopeTests {
         let filter = CapturePrivacyFilter(targetAppBundleID: bundle)
         let missingID = WindowCaptureScope.Candidate(pid: 11, bundle: bundle, bounds: frame, layer: 0, display: retina)
         let missingDisplay = WindowCaptureScope.Candidate(pid: 11, bundle: bundle, bounds: frame, layer: 0, windowID: 101)
+        let known = WindowCaptureScope.Candidate(pid: 11, bundle: bundle, bounds: frame, layer: 0,
+                                                 windowID: 101, display: retina)
+        #expect(bound.match([known], filter: filter) == 0)
+        for unresolved in [missingID, missingDisplay] {
+            #expect(bound.match([known, unresolved], filter: filter) == nil)
+            #expect(bound.match([unresolved, known], filter: filter) == nil)
+        }
         #expect(bound.match([missingID], filter: filter) == nil)
         #expect(bound.diagnoseMismatch(against: [missingID], filter: filter) == .windowAmbiguousOrMissing)
         #expect(bound.match([missingDisplay], filter: filter) == nil)

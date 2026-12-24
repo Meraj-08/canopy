@@ -119,16 +119,23 @@ struct WindowFrameStreamTests {
         #expect(!buffer.matches(next, now: 2))
     }
 
-    @Test func identicalSamplesCannotRenewAnOldSelection() throws {
+    @Test func liveApprovalMayOutlastTheOriginalFrameOnlyAfterUnchangedRefresh() throws {
         let buffer = cache
         let first = frame(1, luma: 12)
-        let second = frame(2, luma: 12)
-        try #require(buffer.publishStill(first))
-        try #require(buffer.publishStill(second))
         let selected = VisualFrameBinding(first, layoutRevision: 0)
-        #expect(!buffer.matches(selected, now: 2))
-        #expect(!buffer.matches(selected, now: 2.6))
-        #expect(buffer.matches(VisualFrameBinding(second, layoutRevision: 0), now: 2.6))
+        try #require(buffer.publishStill(first))
+        #expect(!buffer.matches(selected, now: 3))
+        let refreshed = frame(3, luma: 12)
+        try #require(buffer.publishStill(refreshed))
+        #expect(buffer.matches(selected, now: 3))
+        #expect(!selected.isCurrent(generation: 8, layoutRevision: 0, sequence: refreshed.seq, now: 3))
+        try #require(buffer.publishStill(frame(4, luma: 180)))
+        #expect(!buffer.matches(selected, now: 4))
+        let swapped = WindowCaptureScope(pid: scope.pid, bundle: scope.bundle, windowID: 16,
+                                         bounds: scope.bounds, display: scope.display)
+        let other = WindowFrameCache(scope: swapped, generation: 8)
+        try #require(other.publishStill(frame(4, luma: 12, scope: swapped)))
+        #expect(!other.matches(selected, now: 4))
     }
 
     @Test func delayedJPEGFollowedByBurstCannotAuthorizeAnOldButton() {

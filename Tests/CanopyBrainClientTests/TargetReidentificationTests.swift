@@ -65,6 +65,26 @@ struct TargetReidentificationTests {
         #expect(match(row(button()), window: scope(scale: 1)) == .failure(.displayChanged))
     }
 
+    @Test func sharedLookAlikesVetoEitherScan() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appending(path: "brain/tests/fixtures/target-lookalikes.json"))
+        let pairs = try JSONDecoder().decode([[String]].self, from: data)
+        try #require(pairs.count >= 9)
+        for pair in pairs {
+            try #require(pair.count == 2)
+            for (label, competitor) in [(pair[0], pair[1]), (pair[1], pair[0])] {
+                let clean = row(button(2, label))
+                let ambiguous = clean + [button(4, competitor)]
+                for (before, after) in [(clean, ambiguous), (ambiguous, clean)] {
+                    let result = VerifiedTarget.reidentify(ref: 2, from: scan(before), in: scan(after),
+                                                           originalScope: scope(), currentScope: scope())
+                    #expect(result == .failure(.lookAlike), "Pair \(pair)")
+                }
+            }
+        }
+    }
+
     @Test func freshImageOnly() {
         let observation = scan(row(button()))
         func verify(_ time: Double, generation: UInt64 = 4, revision: UInt64 = 2,

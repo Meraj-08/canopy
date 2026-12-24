@@ -91,8 +91,7 @@ enum VerifiedTarget {
     static func button(_ title: String, in elements: [AXElementSnapshot]) -> AXElementSnapshot? {
         guard let ref = AXControlPolicy.uniqueRef(matching: title, in: elements),
               let button = elements.first(where: { $0.ref == ref }), button.enabled,
-              conflict(for: title, in: elements) == nil,
-              button.frame.allSatisfy(\.isFinite), button.role == "AXButton", button.frame.count == 4,
+              button.ambiguous != true, button.role == "AXButton", button.frame.count == 4,
               button.frame[2] > 0, button.frame[3] > 0 else { return nil }
         return button
     }
@@ -188,10 +187,34 @@ enum TargetRefusal: Error, Equatable {
 }
 
 extension VerifiedTarget {
-    // Normalization can veto a choice, never supply a match.
+    // Keep in sync with pointer/grounding.py. These keys can veto a choice,
+    // never supply a match. Both suites use target-lookalikes.json.
+    private static let lookAlikes: [Unicode.Scalar: Unicode.Scalar] = {
+        var map = [Unicode.Scalar: Unicode.Scalar]()
+        for group in ["aаАαΑ", "bвВβΒ", "cсС", "dԁ", "eеЕεΕ", "hнНηΗ", "iіІιΙ",
+                      "jјЈ", "kкКκΚ", "mмМμΜ", "nΝ", "oоОοΟՕօ", "pрРρΡ", "qԛ",
+                      "sѕЅ", "tтТτΤ", "uυ", "vν", "wԝ", "xхХχΧ", "yуУΥ", "zζΖ"] {
+            for scalar in group.unicodeScalars.dropFirst() { map[scalar] = group.unicodeScalars.first }
+        }
+        return map
+    }()
+
+    private static func comparisonKey(_ text: String) -> String {
+        var result = ""
+        for scalar in text.precomposedStringWithCompatibilityMapping.unicodeScalars {
+            switch scalar.value {
+            case 0xAD, 0x34F, 0x180E, 0x200B...0x200F, 0x202A...0x202E,
+                 0x2060...0x206F, 0xFE00...0xFE0F, 0xFEFF, 0xE0000...0xE007F:
+                continue
+            default:
+                result.unicodeScalars.append(lookAlikes[scalar] ?? scalar)
+            }
+        }
+        return result.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
     private static func conflict(for label: String, in controls: [AXElementSnapshot]) -> TargetRefusal? {
-        let filter = PromptInjectionFilter()
-        let key = filter.normalize(label)
+        let key = comparisonKey(label)
         guard !key.isEmpty else { return .unavailable }
         var refs = Set<Int>()
         var matched = false
@@ -201,7 +224,7 @@ extension VerifiedTarget {
             if item.label == label {
                 guard !matched, item.ambiguous != true, item.sameLabel == nil else { return .ambiguous }
                 matched = true
-            } else if filter.normalize(item.label) == key {
+            } else if comparisonKey(item.label) == key {
                 return .lookAlike
             }
         }

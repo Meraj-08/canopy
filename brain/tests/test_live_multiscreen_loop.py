@@ -1,6 +1,8 @@
 """Offline Mac adapter with independent target state, observation and delivery faults."""
 
 import asyncio
+import json
+from pathlib import Path
 import unittest
 from time import monotonic
 from unittest.mock import patch
@@ -447,6 +449,19 @@ class GroundingTests(unittest.IsolatedAsyncioTestCase):
             self.capture["frame_monotonic"] = stamp
             self.assertIsNone(await self.resolver.find("Search", elements=[], **self.capture))
             self.assertEqual(self.resolver.refusal, TargetRefusal.STALE)
+        self.assertEqual(self.visual.calls, 0)
+
+    async def test_shared_look_alikes(self):
+        path = Path(__file__).parent / "fixtures" / "target-lookalikes.json"
+        pairs = json.loads(path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(pairs), 9)
+        for left, right in pairs:
+            for label, competitor in ((left, right), (right, left)):
+                elements = [AXElement(7, "AXButton", label, (10, 20, 40, 40)),
+                            AXElement(8, "AXButton", competitor, (50, 20, 40, 40))]
+                for scan in (elements, elements[::-1]):
+                    self.assertIsNone(await self.resolver.find(label, elements=scan, **self.capture))
+                    self.assertEqual(self.resolver.refusal, TargetRefusal.LOOK_ALIKE)
         self.assertEqual(self.visual.calls, 0)
 
     async def test_picture_expires_while_waiting_for_hint(self):

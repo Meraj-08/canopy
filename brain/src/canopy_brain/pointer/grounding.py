@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -12,9 +14,26 @@ from time import monotonic
 from websockets.exceptions import WebSocketException
 
 from ..capture.displays import DisplayLayout
-from ..guardrails import normalize_obfuscated_text
 from ..protocol import AXElement, ExecutionMode
 from .dexter import DexterPointerClient
+
+
+# Veto only. Keep in sync with VerifiedTarget and target-lookalikes.json.
+_LOOK_ALIKES = str.maketrans({
+    char: group[0]
+    for group in ("aаАαΑ", "bвВβΒ", "cсС", "dԁ", "eеЕεΕ", "hнНηΗ", "iіІιΙ",
+                  "jјЈ", "kкКκΚ", "mмМμΜ", "nΝ", "oоОοΟՕօ", "pрРρΡ", "qԛ",
+                  "sѕЅ", "tтТτΤ", "uυ", "vν", "wԝ", "xхХχΧ", "yуУΥ", "zζΖ")
+    for char in group[1:]
+})
+_INVISIBLE = re.compile(
+    r"[\u00ad\u034f\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f]"
+)
+
+
+def _comparison_key(text: str) -> str:
+    visible = _INVISIBLE.sub("", unicodedata.normalize("NFKC", text))
+    return " ".join(visible.translate(_LOOK_ALIKES).lower().split())
 
 
 @dataclass(slots=True, frozen=True)
@@ -71,7 +90,10 @@ class TargetResolver:
         self.refusal = TargetRefusal.UNCONFIRMED
         if not description.strip() or timeout_s <= 0 or len(description) > 512:
             return None
-        key = normalize_obfuscated_text(description)
+        key = _comparison_key(description)
+
+        if not key:
+            return None
 
         def fresh() -> bool:
             return frame_monotonic is not None and 0 <= monotonic() - frame_monotonic <= 1.5
@@ -85,7 +107,7 @@ class TargetResolver:
                         self.refusal = TargetRefusal.PROTECTED
                         return None
                     matches = [e for e in elements if e.label == description]
-                    if any(e.label != description and normalize_obfuscated_text(e.label) == key
+                    if any(e.label != description and _comparison_key(e.label) == key
                            for e in elements):
                         self.refusal = TargetRefusal.LOOK_ALIKE
                         return None

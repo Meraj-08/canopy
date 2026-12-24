@@ -421,10 +421,10 @@ final class WindowFrameCache: Sendable {
     /// one lock. An AX hit test can outlast a frame or race JPEG compression.
     func matches(_ selection: VisualFrameBinding, now: Double) -> Bool {
         state.withLock {
-            guard !$0.stopped, scope == selection.scope, let latest = $0.latest,
-                  latest.timestamp == selection.timestamp, latest.imageSizePx == selection.imageSizePx,
-                  selection.isCurrent(generation: generation, layoutRevision: layoutRevision,
-                                      sequence: latest.seq, now: now) else { return false }
+            guard !$0.stopped, generation == selection.captureGeneration,
+                  layoutRevision == selection.layoutRevision, scope == selection.scope,
+                  let latest = $0.latest, latest.timestamp >= selection.timestamp,
+                  latest.timestamp <= now, now - latest.timestamp <= Self.maxAge else { return false }
             return latest.sample == selection.sample && $0.observedSample == selection.sample
         }
     }
