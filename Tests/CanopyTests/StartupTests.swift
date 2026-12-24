@@ -497,6 +497,22 @@ struct StartupTests {
         }
     }
 
+    @Test func changingCompanyWhileOnlineStaysOnlineOnlyForWhatTheSheetNamed() async throws {
+        await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            await run.connections.use("gemini:gemini-3.5-flash-lite", agreed: true)?.value
+            await run.connections.use("openai:gpt-6-luna", agreed: true)?.value
+            run.settings.refresh()
+            #expect(run.settings.content.recipients == ["OpenAI"] && !run.settings.content.onlinePaused)
+            #expect(run.session.plannerRoutes.confirmed && run.session.routeRefusal == nil)
+            #expect(mac.launch().session.plannerRoutes.confirmed)
+            // Changed without a sheet: nothing goes online.
+            run.session.preferences.update { $0.preferredPlannerModel = "gemini:gemini-3.5-flash-lite" }
+            #expect(run.session.plannerLocalOnly && run.session.needsOnlineConfirmation)
+        }
+    }
+
     @Test func aBackupTheSheetDidNotNameNeverComesOnline() async throws {
         await mac { mac in
             let run = mac.launch()

@@ -7,7 +7,7 @@ extension LiveSessionController {
     func saveChosenModel(_ model: PlannerModelSelection) -> Bool {
         let local = ModelIdentity.isLocal(model), plan = ModelIdentity.isPlan(model)
         guard local || ModelIdentity(model).isKnown, !plan || isSupportedSubscriptionModel(model) else { return false }
-        let saved = preferences.update {
+        let change: (inout Preferences.Record) -> Void = {
             let wasLocalOnly = $0.localOnly
             if !local { $0.localOnly = false }
             $0.subscriptionAllowCloud = plan
@@ -20,9 +20,8 @@ extension LiveSessionController {
             // The sheet named one company. A backup from another one must not come online with it.
             let unnamed = backup.map { wasLocalOnly && !ModelIdentity.isLocal($0) && ModelIdentity($0).company != ModelIdentity(model).company } ?? false
             if let backup, unnamed || !Self.canBackUp(model, with: backup) { $0.plannerFallback = nil }
-            $0.savedRouteDigest = nil
         }
-        guard saved, preferredPlannerModel == model else { return false }
+        guard save(change, agreeing: model), preferredPlannerModel == model else { return false }
         requiresFreshSetupPlan = true
         return true
     }
@@ -33,12 +32,29 @@ extension LiveSessionController {
             guard let main = preferredPlannerModel, Self.canBackUp(main, with: model),
                   ModelIdentity.isLocal(model) || !plannerLocalOnly else { return false }
         }
-        guard preferences.update({
-            $0.plannerFallback = model?.providerSpec
-            $0.savedRouteDigest = nil
-        }), plannerFallback == model else { return false }
+        guard save({ $0.plannerFallback = model?.providerSpec }, agreeing: model), plannerFallback == model else { return false }
         requiresFreshSetupPlan = true
         return true
+    }
+
+    /// Preferences keeps everything on this Mac when a company is new. The user just agreed to
+    /// this one on its sheet, so finish that here, but never for a company they did not see.
+    private func save(_ change: (inout Preferences.Record) -> Void, agreeing model: PlannerModelSelection?) -> Bool {
+        var wanted = preferences.effective
+        let before = wanted.localOnly ? [] : wanted.plannerRoutes.companies ?? []
+        change(&wanted)
+        // Check first, so a refusal changes nothing.
+        if !wanted.localOnly {
+            let seen = Set(before + [model.flatMap { ModelIdentity($0).company }].compactMap { $0 })
+            guard let companies = wanted.plannerRoutes.companies, Set(companies).isSubset(of: seen) else { return false }
+        }
+        guard preferences.update(change) else { return false }
+        guard !wanted.localOnly, preferences.effective.localOnly else { return true }
+        return preferences.update {
+            $0.localOnly = false
+            $0.subscriptionAllowCloud = wanted.subscriptionAllowCloud
+            $0.providerManagedPlannerModel = wanted.providerManagedPlannerModel
+        } && !preferences.effective.localOnly
     }
 
     /// Never from this Mac to an online company, and never from a plan to a paid key.
