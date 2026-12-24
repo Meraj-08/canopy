@@ -1,0 +1,543 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Canopy — Your Mac, in your words.</title>
+  <meta name="description" content="Meet Pip, the little cloud that puts Canopy within reach. Preview a Mac task in English or Hindi and decide when to run it.">
+  <link rel="icon" href="assets/pip.png">
+  <link rel="stylesheet" href="demo.css">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="demo.js"></script>
+  <script defer src="site.js"></script>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="symbols">
+  <symbol id="apple" viewBox="0 0 24 24">
+    <path d="M17.05 12.54c-.03-2.84 2.32-4.22 2.43-4.28a5.24 5.24 0 0 0-4.11-2.22c-1.73-.18-3.4 1.04-4.28 1.04-.9 0-2.25-1.02-3.71-.99a5.48 5.48 0 0 0-4.64 2.83c-2.01 3.48-.52 8.6 1.41 11.4.96 1.36 2.08 2.87 3.54 2.81 1.42-.06 1.96-.9 3.68-.9 1.71 0 2.2.9 3.69.87 1.54-.03 2.5-1.37 3.42-2.75a11.3 11.3 0 0 0 1.57-3.21 4.95 4.95 0 0 1-3-4.6ZM14.34 4.2A5.1 5.1 0 0 0 15.52.48a5.2 5.2 0 0 0-3.42 1.76 4.84 4.84 0 0 0-1.22 3.6c1.3.1 2.61-.65 3.46-1.64Z" transform="translate(.5)"/>
+  </symbol>
+  <symbol id="git" viewBox="0 0 24 24"><path d="M12 .7A11.6 11.6 0 0 0 8.33 23.3c.58.11.79-.25.79-.56v-2.17c-3.24.7-3.92-1.38-3.92-1.38-.53-1.34-1.29-1.7-1.29-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.79 1.2 1.79 1.2 1.04 1.78 2.72 1.27 3.38.97.1-.75.41-1.27.74-1.56-2.58-.29-5.3-1.29-5.3-5.74 0-1.27.46-2.3 1.2-3.12-.12-.3-.51-1.48.12-3.08 0 0 .98-.32 3.2 1.18a11.1 11.1 0 0 1 5.82 0c2.22-1.5 3.19-1.18 3.19-1.18.64 1.6.24 2.78.12 3.08a4.5 4.5 0 0 1 1.2 3.12c0 4.46-2.72 5.44-5.31 5.73.42.36.8 1.07.8 2.16v3.2c0 .31.21.68.8.56A11.6 11.6 0 0 0 12 .7Z"/></symbol>
+  <symbol id="up" viewBox="0 0 20 20"><path d="M5 15 15 5M5 5h10v10" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+</svg>
+<main>
+<div id="home">
+  <a class="skip" href="#overview">Skip to the tour</a>
+  <section class="sky" id="top" aria-label="Canopy for Mac">
+    <header class="mast">
+      <a class="brand" href="#top"><img src="assets/pip.png" alt="">Canopy</a>
+      <nav id="navigation" aria-label="Page"><a href="#demo">Demo</a><a href="#overview">How it works</a><a href="#compare">Compare</a><a href="#faq">FAQ</a></nav>
+      <div class="tools">
+        <a class="repo" href="https://github.com/Meraj-08/canopy" aria-label="Canopy on GitHub" title="Canopy on GitHub"><svg aria-hidden="true"><use href="#git"/></svg></a>
+        <button class="pill small" data-install>Get started <svg aria-hidden="true"><use href="#up"/></svg></button>
+        <button class="burger" aria-label="Navigation menu" aria-controls="navigation" aria-expanded="false"><span></span><span></span></button>
+      </div>
+    </header>
+    <div class="intro">
+      <h1>Your Mac, <em>in your words.</em></h1>
+      <p>Ask Canopy to open apps, move windows or edit text. <br>Type or speak in English or Hindi. Preview before you run.</p>
+      <div class="hero-actions">
+        <button class="pill" data-install><svg aria-hidden="true"><use href="#apple"/></svg>Build for Mac</button>
+        <button class="pill play" id="play-demo"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 4.6c0-1.4 1-2.1 2.2-1.4l9.1 5.5c1.1.65 1.1 1.95 0 2.6l-9.1 5.5C6 17.5 5 16.8 5 15.4Z"/></svg>Play demo</button>
+      </div>
+    </div>
+    <div id="demo" tabindex="-1" role="region" aria-label="Interactive Mac demo">
+      <div id="canopy-demo"></div>
+    </div>
+  </section>
+
+  <section id="overview" class="wrap tour">
+    <div class="chapter">
+      <p class="overline">Meet Pip</p>
+      <h2>One little cloud.<br><em>Right where you are.</em></h2>
+      <p>Canopy is a Mac assistant that lives in Pip, the little cloud above your work. Click Pip or press <span class="shortcut"><kbd>Control</kbd> + <kbd>Space</kbd></span> to ask for help in the app you’re using.</p>
+      <div class="choices" role="group" aria-label="Explore the preview">
+        <button data-view="0" aria-pressed="true">Command panel</button>
+        <button data-view="1" aria-pressed="false">Workspace</button>
+        <button data-view="2" aria-pressed="false">Task history</button>
+      </div>
+    </div>
+    <figure id="tour-display">
+      <button class="shot" aria-label="Enlarge command panel preview">
+        <img alt="Pip asking for review before adding a rain plan to a note" src="assets/tour/panel-review-waiting-dark.png">
+        <img hidden alt="Canopy chat with a saved conversation about planning a twilight walk" src="assets/tour/workspace-sidebar-dark.png">
+        <img hidden alt="Task history showing completed dry runs for the garden walk invitation" src="assets/tour/history-light.png">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <figcaption aria-live="polite"><b>Design preview</b><span>Check a proposed edit before it goes through. Stop is always within reach during a run.</span></figcaption>
+    </figure>
+  </section>
+
+  <section id="people" aria-labelledby="people-title" aria-roledescription="carousel">
+    <div class="wide">
+      <p class="overline">Who it’s for</p>
+      <h2 id="people-title">When your hands <em>are full.</em></h2>
+      <div class="album">
+        <button class="peek" id="back-story" aria-label="Previous story"><span></span></button>
+        <div class="portraits" aria-live="polite" aria-atomic="true">
+          <article>
+            <div>
+              <small>In the studio</small>
+              <h3>Keep the clay off your keys.</h3>
+              <p>With continuous listening on, ask Pip to scroll to the next step of a tutorial while you shape a bowl.</p>
+              <em>“Canopy, scroll down.”</em>
+            </div>
+            <span class="portrait" role="img" aria-label="A potter speaks to her laptop with both hands shaping a clay bowl"></span>
+          </article>
+          <article hidden>
+            <div>
+              <small>Learning a new app</small>
+              <h3>Find it once. Know it next time.</h3>
+              <p>When the buttons all look alike, ask Pip to point out the one you need. In Guide mode, you make the click.</p>
+              <em>“Where do I zoom in?”</em>
+            </div>
+            <span class="portrait" role="img" aria-label="A man points to the zoom controls on a map on his laptop"></span>
+          </article>
+          <article hidden>
+            <div>
+              <small>Writing at home</small>
+              <h3>Give your hands a break.</h3>
+              <p>Speak in English or Hindi. Review the transcript, then check the proposed text before approving the edit.</p>
+              <em>“Add a line to my note.”</em>
+            </div>
+            <span class="portrait" role="img" aria-label="A woman dictates a note while holding a mug in both hands"></span>
+          </article>
+          <article hidden>
+            <div>
+              <small>In the library</small>
+              <h3>Keep your sources in sight.</h3>
+              <p>Type a request to put an article beside your notes. Read on one side and write on the other.</p>
+              <em>“TextEdit left, Safari right.”</em>
+            </div>
+            <span class="portrait" role="img" aria-label="A student works with two documents side by side under a reading lamp"></span>
+          </article>
+        </div>
+        <button class="peek" id="forward-story" aria-label="Next story"><span></span></button>
+      </div>
+      <div class="pager" role="group" aria-label="Choose a story">
+        <button aria-label="Previous example">←</button>
+        <button aria-label="In the studio" aria-pressed="true"></button>
+        <button aria-label="Learning a new app" aria-pressed="false"></button>
+        <button aria-label="Writing at home" aria-pressed="false"></button>
+        <button aria-label="In the library" aria-pressed="false"></button>
+        <button aria-label="Next example">→</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="everyday" class="wide" aria-labelledby="everyday-title">
+    <p class="overline">Everyday commands</p>
+    <h2 id="everyday-title">A little help <em>at your desk.</em></h2>
+    <p class="lead">Plan a day at the lake. Try a command on this sample Mac and watch what changes.</p>
+    <div class="scenes" role="group" aria-label="Choose a desktop example">
+      <button aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M12 4v16"/></svg>Arrange<span> windows</span></button>
+      <button aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 7v4"/></svg>Scroll<span> a guide</span></button>
+      <button aria-pressed="false"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M16 4l4 4M4 20l5-1L21 7a2.83 2.83 0 0 0-4-4L5 15z"/></svg>Edit<span> a note</span></button>
+    </div>
+    <div id="desk" data-scene="0">
+      <div class="workspace" aria-hidden="true">
+        <div class="macbar"><svg aria-hidden="true"><use href="#apple"/></svg><b id="app">TextEdit</b><span>File</span><span>Edit</span><span>View</span><img src="assets/pip.png" alt=""><span>Sat 8:30 AM</span></div>
+        <div class="windows">
+          <div class="window note">
+            <div class="chrome"><i></i>TextEdit</div>
+            <div class="paper">
+              <b>Lake day</b>
+              <p>Meet at the trailhead at 9.</p>
+              <p>Pack for the walk</p>
+              <ul><li>Water bottles</li><li>Picnic blanket</li><li>Peaches</li><li id="added" hidden>Rain jackets</li></ul>
+            </div>
+          </div>
+          <div class="window guide">
+            <div class="chrome"><i></i>Safari</div>
+            <div class="article">
+              <div class="lake">
+                <svg viewBox="0 0 500 255" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="sunset" x2="0" y2="1"><stop stop-color="#ffa774"/><stop offset=".68" stop-color="#ffe3aa"/><stop offset=".68" stop-color="#ffe4b1"/><stop offset="1" stop-color="#6ab6b5"/></linearGradient>
+                    <path id="fir" d="M0 0l-7 24 4-1-9 19 6-2-12 22 14-2-1 9H4l-1-9 14 3L7 41l6 2-9-20 4 2z"/>
+                  </defs>
+                  <path fill="url(#sunset)" d="M0 0h500v255H0z"/>
+                  <circle cx="303" cy="98" r="53" fill="#fff0bd"/>
+                  <path fill="#f4885e" d="M0 97l50-30 64 33 67-37 16 9 33-15 51 47 19-7 17 12 22-11 41-24 31 17 56-10 33 20v73H0z"/>
+                  <path fill="#c95948" d="M0 85l85 11 54 26 55-22 51 17 13-6 74 45 118-47 50-4v69H0z"/>
+                  <path fill="#5c667a" d="M0 78l99 36 46 23 45 6 72 31H0zm500 2-97 22-60 46-48 26h205z"/>
+                  <path fill="#255265" d="M0 95q52 46 168 73l35 13H0zm500 13q-56 35-152 60l-22 8 174 10z"/>
+                  <path stroke="#fff1bc" stroke-width="3" d="M210 183h113m-56 9h38m-112 8h123m-105 9h60m43 4h91m-169 9h58m-101 8h100"/>
+                  <g fill="#143844"><path d="M0 171l180 68 95 16H0zm500 2-100 38-72 44h172z"/>
+                    <use href="#fir" transform="translate(58 58) scale(2.4)"/><use href="#fir" transform="translate(102 118) scale(1.6)"/><use href="#fir" x="143" y="164"/><use href="#fir" transform="translate(466 52) scale(2.3)"/><use href="#fir" x="409" y="143"/>
+                  </g>
+                  <path d="M130 48q8-1 13 5 5-8 12-8m1-13q5 0 8 4 4-5 9-5" stroke="#633f3d" stroke-width="2.5" fill="none"/>
+                </svg>
+              </div>
+              <div class="story">
+                <small>Field guide &nbsp; / &nbsp; 01</small>
+                <b>The lake trail</b>
+                <p>Follow the pines down to the lake.</p>
+              </div>
+              <div class="story more">
+                <small>Field guide &nbsp; / &nbsp; 02</small>
+                <b>At the lookout</b>
+                <p>Cross the footbridge and turn left. The meadow is a lovely spot for a picnic.</p>
+                <p>Afternoon showers are common. Bring rain jackets.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="operate">
+        <div role="status" aria-atomic="true">
+          <h3 id="request">“Open TextEdit left and Safari right.”</h3>
+          <p id="outcome">Put your packing list beside the trail guide.</p>
+        </div>
+        <div class="actions">
+          <button id="decline" hidden>Decline</button>
+          <button id="reset-scene" hidden>Reset</button>
+          <button id="run" class="pill">Arrange windows</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="guide" aria-labelledby="guide-title">
+    <div class="wide">
+      <p class="overline">Guide mode</p>
+      <h2 id="guide-title">Pip points. <em>You click.</em></h2>
+      <p class="lead">“Where do I zoom in?” Ask for a little direction. Pip can highlight a supported control and leave the click to you.</p>
+      <div class="gd-frame">
+        <div class="gd-scene" aria-hidden="true">
+          <div class="gd-window">
+            <div class="gd-tools">
+              <i></i>
+              <svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M9 4v16"/></svg>
+              <span>Coast.pdf</span>
+              <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m16 16 5 5M7 10h6"/></svg>
+              <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m16 16 5 5M7 10h6m-3-3v6"/></svg>
+              <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m6 15 4-5 3 3 2-2 3 4"/></svg>
+              <svg viewBox="0 0 24 24"><path d="M7 9H4v12h16V9h-3M12 14V2M7 7l5-5 5 5"/></svg>
+              <svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m16 16 5 5"/></svg>
+            </div>
+            <div class="gd-sheet">
+              <svg viewBox="0 0 960 430" preserveAspectRatio="xMidYMid slice">
+                <defs>
+                  <linearGradient id="gd-sky" x2="0" y2="1">
+                    <stop stop-color="#64b8d8"/><stop offset=".58" stop-color="#fae5bf"/><stop offset=".58" stop-color="#42b6b8"/><stop offset="1" stop-color="#007f92"/>
+                  </linearGradient>
+                  <path id="gd-tree" d="M0 0q-4-110 8-134 12 18 4 113L8 1z"/>
+                  <g id="gd-boat">
+                    <path fill="#fff9e4" d="M0 0l53-96-1 96zM59-72Q78-39 89 0H59z"/>
+                    <path fill="#fa7d53" d="M0 0l12-22h40V0zm59-30h20l7 16H59z"/>
+                    <path d="M-4 5h100L82 16H7z" fill="#0c3855"/>
+                    <path d="M18 25h61L3 31h40l-5 12h19l10-9 29-5z" fill="#b9e7d4" opacity=".66"/>
+                  </g>
+                </defs>
+                <path fill="url(#gd-sky)" d="M0 0h960v430H0z"/>
+                <circle cx="662" cy="148" r="83" fill="#fff2b8"/>
+                <g fill="#fff7e0">
+                  <path d="M-15 140q60-10 82-21 35-4 65 1 20-48 74-28 6-11 28-8 30 1 44 34 14-11 36 8l66 10z"/>
+                  <path d="M608 157q38-9 90-13 24-27 54-14 18-53 69-32 32-23 59 16 25-13 43 19l40 20z"/>
+                </g>
+                <path d="M0 149Q90 74 202 193L318 227 433 242 459 250H0z" fill="#75acbb"/>
+                <path d="M960 148l-96 13-40 20-65 18-72 33-88 18h361z" fill="#6ca4ae"/>
+                <path d="M0 113l120 48 62 65 73-1 50 40H0zm960 39-129 44-35 44-68 18 232 13z" fill="#287780"/>
+                <path d="M0 155l137 48 28 22 28 43 115 23 52 36L0 343z" fill="#ee9a66"/>
+                <path d="M0 190l112 42 32 53 24 14 41 3 25 22 51 10L0 351z" fill="#cf6346"/>
+                <g fill="#164b4e">
+                  <use href="#gd-tree" transform="translate(74 206) scale(1.4)"/>
+                  <use href="#gd-tree" transform="translate(102 223) scale(.95)"/>
+                  <use href="#gd-tree" transform="translate(193 270) scale(.61)"/>
+                  <use href="#gd-tree" transform="translate(209 274) scale(.82)"/>
+                  <use href="#gd-tree" transform="translate(224 278) scale(.56)"/>
+                </g>
+                <path fill="#fff3ce" d="M126 243v-50h47v61zm101 39v-34h46v44z"/>
+                <path fill="#ed6947" d="M118 194l31-19 31 19zm104 54 28-17 28 17z"/>
+                <path stroke="#174549" stroke-width="6" d="M139 204v13m19-13v13m-9 13v16m89 12v10m22-10v10"/>
+                <path d="M960 204l-78 26-41 40-103 4-29 24 251 20z" fill="#075468"/>
+                <path d="M293 338h100m-51 14h103m49-59h95m67 6h102m-97 19h52m20 26h106m-592 38h320m89-8h127m-101 26h64m-291 12h118" fill="none" stroke="#a1ded2" stroke-width="3"/>
+                <use href="#gd-boat" transform="translate(542 340) scale(1.26)"/>
+                <use href="#gd-boat" transform="translate(395 288) scale(.53)"/>
+                <path stroke="#174154" stroke-width="3" fill="none" d="M442 99q16 3 20 12 6-11 22-13m12-25q8 0 15 9 6-7 14-7m2 42q11 1 16 8 7-9 20-10"/>
+                <path d="M0 324q170 3 359 106H0zm960-20q-83 0-232 126h232z" fill="#084254"/>
+                <path fill="#fc7955" d="M74 348q-22-24-44-9 11 28 44 9zm16-2q22-38 44-23-5 29-44 23zm124 59q4-25 31-39l-5 45zm566 13q1-28 42-24-6 27-42 24zm114-54q-6-36 28-48 4 40-28 48z"/>
+              </svg>
+            </div>
+          </div>
+          <div class="gd-help">
+            <div class="gd-target">
+              <svg viewBox="0 0 80 84"><path d="M71 79Q17 78 13 13m-9 15 9-18 14 14"/></svg>
+              <div><img src="assets/pip.png" alt="">Zoom in here</div>
+            </div>
+          </div>
+          <div class="gd-rule"><span><svg viewBox="0 0 28 24"><path d="m9 6-6 6 6 6m10-12 6 6-6 6"/></svg></span></div>
+        </div>
+        <input type="range" min="0" max="100" value="64" id="gd-range"
+          aria-label="Reveal Guide highlighting Zoom In in a sample document"
+          aria-describedby="gd-hint" aria-valuetext="64% with Guide">
+      </div>
+      <div class="gd-actions">
+        <button type="button" data-reveal="100" aria-controls="gd-range">With Guide</button>
+        <span id="gd-hint">Drag to compare</span>
+        <button type="button" data-reveal="0" aria-controls="gd-range">Before</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="control" aria-labelledby="control-title">
+    <div class="wide">
+      <p class="overline">Control &amp; privacy</p>
+      <h2 id="control-title">How much help <em>is up to you.</em></h2>
+      <p class="lead">Ask Pip to “scroll down.” Explore four ways to handle that request, then choose what the planner can see.</p>
+      <div class="limits">
+        <div class="modes" role="group" aria-label="Try scroll down in four modes">
+          <button aria-pressed="true">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 16Q16-5 30 16Q16 37 2 16Z"/><circle cx="16" cy="16" r="5"/></svg>
+            <strong>Dry run</strong><span>Preview the plan</span>
+            <span class="effect">Pip previews the scroll. The article stays right where you left it.</span>
+          </button>
+          <button aria-pressed="false">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="11"/><circle cx="16" cy="16" r="4"/><path d="M16 1v6m0 18v6M1 16h6m18 0h6"/></svg>
+            <strong>Guide</strong><span>Show me where</span>
+            <span class="effect">Pip points to the scrollbar in the active window. You move it yourself.</span>
+          </button>
+          <button aria-pressed="false">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="4" width="20" height="16" rx="3"/><path d="M3 10h20M10 24v2q0 2 2 2h15q2 0 2-2V14q0-2-2-2"/></svg>
+            <strong>Background</strong><span>Keep my focus</span>
+            <span class="effect">Canopy scrolls the selected window through Accessibility if the app supports it. Your focus stays put.</span>
+          </button>
+          <button aria-pressed="false">
+            <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M7 6l18 12-8 1 5 9-4 2-5-10-6 6ZM3 2l-1-1m12 4 2-3M3 13l-2 1"/></svg>
+            <strong>Drive</strong><span>Allow direct input</span>
+            <span class="effect">Canopy can focus the window and scroll. Drive requires your consent and a working input monitor.</span>
+          </button>
+        </div>
+        <div class="receipt">
+          <h3 class="request-line">What gets shared?</h3>
+          <div class="toggles">
+            <button role="switch" aria-checked="true" id="local">Local-only</button>
+            <button role="switch" aria-checked="false" id="share">Share Window</button>
+          </div>
+          <div class="recipient" role="status" aria-atomic="true">
+            <b id="route">Local planner</b>
+            <p id="payload">Your request and available app context stay on this Mac. No window image.</p>
+          </div>
+        </div>
+      </div>
+      <p class="footnote">This example assumes a configured planner. No data is sent and no settings change here.</p>
+    </div>
+  </section>
+
+  <section id="compare" aria-labelledby="compare-title">
+    <div class="wide">
+      <div class="comparison-intro">
+        <div>
+          <p class="overline">Compare</p>
+          <h2 id="compare-title">Which Mac assistant <em>fits your work?</em></h2>
+        </div>
+        <p>Compare setup, model choice and control across Canopy, Freefall and OpenAI Skydive.</p>
+      </div>
+      <div class="matrix">
+        <table aria-label="Canopy, Freefall and OpenAI Skydive on Mac">
+          <thead>
+            <tr>
+              <td></td>
+              <th scope="col">Canopy<span>Build from source</span></th>
+              <th scope="col">Freefall<span>Mac download</span></th>
+              <th scope="col">Skydive<span>In ChatGPT</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3"/></svg>Mac support</span></th>
+              <td>macOS 14+</td><td>macOS 14+<br>Apple silicon</td><td>macOS 26+</td>
+            </tr>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0m-7 7v5m-4 0h8"/></svg>How you ask</span></th>
+              <td>Type or speak in English or Hindi</td><td>Type, hold to talk or use Live</td><td>Type or speak</td>
+            </tr>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3l10 5-10 5L2 8zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg>Models</span></th>
+              <td>Local or hosted planner</td><td>Local or hosted model</td><td>Included in eligible ChatGPT plans</td>
+            </tr>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/></svg>Before it acts</span></th>
+              <td>Dry run or Guide</td><td>Dry-run preview</td><td>On-screen guidance</td>
+            </tr>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3l15 10-7 1 4 6-3 2-4-7-5 5Z"/></svg>Taking action</span></th>
+              <td>Background or Drive</td><td>Background or Drive</td><td>Cursor control</td>
+            </tr>
+            <tr>
+              <th scope="row"><span class="key"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>Stop a task</span></th>
+              <td>Stop, or Esc twice if enabled</td><td>Press Esc twice in one second</td><td>Choose Stop</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="comparison-note">Skydive access depends on your ChatGPT plan and region. Hosted models may have separate fees.</p>
+      <div class="sources"><span>Product guides</span>
+        <a href="https://github.com/Meraj-08/canopy#how-canopy-helps">Canopy</a>
+        <a href="https://github.com/walidboulanouar/freefall">Freefall</a>
+        <a href="https://github.com/walidboulanouar/freefall/releases/tag/v0.3.0">Freefall for Mac</a>
+        <a href="https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows">Skydive</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="wide answers" id="faq">
+    <div>
+      <p class="overline">FAQ</p>
+      <h2>Before you <em>begin.</em></h2>
+      <a class="read" href="https://github.com/Meraj-08/canopy/blob/main/docs/setup.md#quick-start">Read the setup guide <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </div>
+    <div class="questions">
+      <details open>
+        <summary>What can I try without an account?</summary>
+        <p>Try the <a href="#demo">sample note on this page</a> without installing anything. In the Mac app, choose Practice with Pip in Setup for a dry run. Built-in commands like “scroll down” can act on supported controls in Background or Drive. For open-ended requests, connect a planner in Settings.</p>
+      </details>
+      <details>
+        <summary>Where do I find my past requests?</summary>
+        <p>Choose Open Workspace from Pip or the Dock menu. Search conversations or open Workspace options → Task history to check outcomes. Reusing a request puts it back in the draft for you to review.</p>
+      </details>
+      <details>
+        <summary>What does Private mode keep private?</summary>
+        <p>Private chats stay in memory and disappear when you leave Private mode. Saved receipts have separate controls. Choose Local-only to block cloud routing and remote speech recognition. <a href="#privacy-guide">See storage and sharing details</a>.</p>
+      </details>
+      <details>
+        <summary>Which permissions do I need?</summary>
+        <p>Start with a typed dry run. Accessibility lets Canopy operate supported controls. Share Window needs Screen Recording. Voice needs Microphone and may need Speech Recognition. Check grants and recipients in Settings → Diagnostics &amp; data recipients.</p>
+      </details>
+      <details>
+        <summary>How do I speak to Pip?</summary>
+        <p>Choose Voice input → Record, say “Canopy” and your request, then choose Review transcript. Edit and submit the draft yourself. English and Hindi availability depends on your recognizer. Cloud speech can send audio to its provider. Continuous listening is a separate opt-in and can run commands directly. <a href="https://github.com/Meraj-08/canopy/blob/main/docs/voice-qualification.md">Voice setup</a></p>
+      </details>
+      <details>
+        <summary>How do I stop a task?</summary>
+        <p>Choose Stop, or press Escape twice if the input monitor is available. Stop cancels pending work. Check the target before retrying an action that may already have happened. <a href="#support-guide">Get help with a task</a>.</p>
+      </details>
+      <details>
+        <summary>What if Control + Space is taken?</summary>
+        <p>Click Pip or open Shortcut in Canopy’s leaf menu to check the active key combination and choose another. <a href="#shortcuts-guide">See keyboard shortcuts</a>.</p>
+      </details>
+    </div>
+  </section>
+  <section class="closing">
+    <img src="assets/pip.png" alt="">
+    <h2>Make your Mac <em>your own.</em></h2>
+    <p>Build Canopy from source for macOS 14 or later.</p>
+    <div class="end-actions">
+      <button class="pill" data-install><svg aria-hidden="true"><use href="#apple"/></svg>Build for Mac</button>
+      <a href="https://github.com/Meraj-08/canopy#try-it-offline">Try the offline demo <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </div>
+  </section>
+</div>
+  <section id="handbook" hidden>
+    <header class="mast">
+      <a class="brand" href="#top"><img src="assets/pip.png" alt="">Canopy</a>
+      <button class="pill small" data-install>Build for Mac</button>
+    </header>
+    <div class="reading">
+      <a href="#top">← Back to Canopy</a>
+      <article id="privacy-guide" hidden>
+        <h1 tabindex="-1">Privacy <em>controls</em></h1>
+        <p>Choose where Canopy processes your request, what it can see and which conversations it saves.</p>
+        <h2>Check who receives your request</h2>
+        <p>Open <strong>Settings → Diagnostics &amp; data recipients</strong>. A hosted planner can receive your words and sanitized app labels, even in Dry run. Choose <strong>Local-only</strong> to block cloud planning and remote speech recognition. Web searches and external agents use separate connections.</p>
+        <h2>Share only what you need</h2>
+        <p>The microphone and <strong>Share Window</strong> work independently. A shared window image can reach your planner. Cloud transcription can send audio before Canopy hears its name. Keep both off around sensitive material.</p>
+        <h2>Choose what stays on your Mac</h2>
+        <p>Canopy saves conversations and task history locally. Choose <strong>Workspace options → Start private mode</strong> for a chat that disappears with its draft when you leave. Your provider settings still apply. Manage saved receipts separately.</p>
+        <p><a href="https://github.com/Meraj-08/canopy/blob/main/docs/connected-canopy.md#know-what-is-saved-and-shared">Read the storage and sharing guide</a></p>
+      </article>
+
+      <article id="support-guide" hidden>
+        <h1 tabindex="-1">Canopy <em>support</em></h1>
+        <p>Try a typed request in <strong>Dry run</strong> first. Click Pip, enter “scroll down” and choose <strong>Preview goal</strong>. The document should stay still.</p>
+        <h2>Can’t find Pip?</h2>
+        <p>Click the leaf in the Mac menu bar and choose <strong>Show Assistant</strong>. Check <strong>Shortcut</strong> there if another app uses the same keys.</p>
+        <h2>Is a task blocked?</h2>
+        <p>Bring the intended app forward, then reopen Pip. Check <strong>Workspace options → Diagnostics</strong> for the target app and missing permissions. Background actions need Accessibility access. For open-ended requests, configure a planner in Settings.</p>
+        <h2>Unsure what changed?</h2>
+        <p>Choose <strong>Stop</strong> to cancel pending work. Check <strong>Task history</strong> and inspect the document before trying again. If you report a problem, review the text from <strong>Copy support report</strong> in Diagnostics before sharing it publicly.</p>
+        <p><a href="https://github.com/Meraj-08/canopy/blob/main/docs/connected-canopy.md#recover-from-a-blocked-run">Read the troubleshooting guide</a></p>
+      </article>
+
+      <article id="shortcuts-guide" hidden>
+        <h1 tabindex="-1">Keyboard <em>shortcuts</em></h1>
+        <p>Open <strong>Shortcut</strong> in Canopy’s leaf menu to check your active keys. If macOS already uses the default, Canopy may add <kbd>Option</kbd> or <kbd>Shift</kbd>.</p>
+        <h2>Open Pip</h2>
+        <p>Tap <kbd>Control</kbd> + <kbd>Space</kbd> by default to open or collapse the command panel. You can also click Pip.</p>
+        <h2>Hold to talk</h2>
+        <p>Set up <strong>Voice input</strong>, then turn on <strong>Shortcut → Hold to talk and review</strong>. With Pip visible and idle, hold your shortcut until you see <strong>Listening</strong>. Speak, then release <kbd>Space</kbd> first. Review the draft and send it when you’re ready.</p>
+        <h2>While you work</h2>
+        <ul>
+          <li><kbd>Command</kbd> + <kbd>N</kbd> starts a new chat in Workspace.</li>
+          <li><kbd>Command</kbd> + <kbd>,</kbd> opens Settings when Canopy is active.</li>
+          <li>Press <kbd>Esc</kbd> twice to stop pending work when the input monitor is available. You can always use <strong>Stop</strong>. Check for changes already made.</li>
+        </ul>
+        <p><a href="https://github.com/Meraj-08/canopy/blob/main/docs/hold-to-talk.md">Read the hold-to-talk guide</a></p>
+      </article>
+    </div>
+  </section>
+</main>
+<footer class="nightfall">
+  <div class="foot-map">
+    <div class="foot-home">
+      <a class="brand" href="#top" aria-label="Canopy, back to top"><img src="assets/pip.png" alt="">Canopy</a>
+      <p>Your Mac, <em>in your words.</em></p>
+      <a href="https://github.com/Meraj-08/canopy"><svg aria-hidden="true"><use href="#git"/></svg>GitHub <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </div>
+    <nav aria-labelledby="foot-product">
+      <h3 id="foot-product">Product</h3>
+      <a href="#overview">How it works</a>
+      <a href="#people">Who it’s for</a>
+      <a href="#everyday">Examples</a>
+      <a href="#compare">Compare</a>
+    </nav>
+    <nav aria-labelledby="foot-guides">
+      <h3 id="foot-guides">Guides</h3>
+      <button type="button" data-install>Build for Mac</button>
+      <a href="#shortcuts-guide">Keyboard shortcuts</a>
+      <a href="#control">Control modes</a>
+      <a href="https://github.com/Meraj-08/canopy#connect-an-agent">Connect an agent <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </nav>
+    <nav aria-labelledby="foot-help">
+      <h3 id="foot-help">Help</h3>
+      <a href="#faq">FAQ</a>
+      <a href="#privacy-guide">Privacy</a>
+      <a href="#support-guide">Support</a>
+      <a href="https://github.com/Meraj-08/canopy#status-and-limits">Current limits <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </nav>
+  </div>
+</footer>
+<dialog id="install" aria-labelledby="install-title">
+  <button class="dismiss" aria-label="Close guide" autofocus>×</button>
+  <p class="overline">From source</p>
+  <h2 id="install-title">Build for Mac</h2>
+  <p>You’ll need macOS 14 or later, Git, Swift 6 and Python 3.11 or later. This developer build includes Pip, Workspace and task history.</p>
+  <h3>1. Build in Terminal</h3>
+  <p>Start in a folder without an existing canopy checkout. Use an internet connection to clone the source and install dependencies.</p>
+  <div class="terminal">
+    <pre><code id="cmd">git clone https://github.com/Meraj-08/canopy.git
+cd canopy
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install httpx websockets
+make demo
+./scripts/bundle.sh
+open dist/Canopy.app</code></pre>
+    <button id="copy">Copy commands</button>
+  </div>
+  <h3>2. Try a dry run</h3>
+  <p>Keep the app in the checkout’s <code>dist</code> folder so it can find the local service. Click Pip, choose <strong>Dry run</strong>, type <strong>scroll down</strong> and select <strong>Preview goal</strong>. You’ll see a plan while the page stays still.</p>
+  <a href="https://github.com/Meraj-08/canopy/blob/main/docs/setup.md#use-the-floating-assistant">Read the setup notes ↗</a>
+</dialog>
+<dialog id="zoom" aria-labelledby="preview-title">
+  <div class="preview-bar">
+    <h2 id="preview-title"></h2>
+    <button id="magnify" aria-controls="preview-area">Zoom in</button>
+    <button class="dismiss" aria-label="Close preview" autofocus>×</button>
+  </div>
+  <div id="preview-area" tabindex="0" role="region" aria-label="Screenshot">
+    <img alt="">
+  </div>
+</dialog>
+</body>
+</html>
