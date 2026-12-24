@@ -235,6 +235,23 @@ def _standard_agy_handler(
 
 
 class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_real_acp_process_without_tool_isolation(self):
+        from unittest.mock import patch
+        adapter = AntigravitySubscriptionAdapter()
+        with patch("asyncio.create_subprocess_exec") as launch, self.assertRaises(SubscriptionError) as error:
+            await adapter._start_acp("agy", {})
+        self.assertEqual(error.exception.code, "tools_unverified")
+        launch.assert_not_called()
+
+    async def test_usage_timeout_is_distinct(self):
+        async def slow(argv, env, timeout):
+            self.assertEqual(timeout, 30.0)
+            raise SubscriptionError("timeout", "Timed out")
+        adapter = AntigravitySubscriptionAdapter(command_runner=slow)
+        with self.assertRaises(SubscriptionError) as error:
+            await adapter._probe_usage("fake", {})
+        self.assertEqual(error.exception.code, "timeout")
+
     def test_official_docs_and_login_plans(self):
         self.assertEqual(ROUTE_ID, "antigravity-acp")
         self.assertTrue(all(url.startswith("https://antigravity.google/docs/") for url in OFFICIAL_DOCS))
@@ -406,7 +423,7 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(evidence.exact_routing)
                 self.assertEqual(len(launched), 1)
                 argv, cwd, env = launched[0]
-                self.assertEqual(argv, [binary, "acp", "--stdio", "--disable-telemetry", "--sandbox"])
+                self.assertEqual(argv, [binary, "acp", "--stdio", "--disable-telemetry", "--include-default-customizations=false", "--sandbox"])
                 self.assertNotEqual(cwd, str(tmp))
                 self.assertEqual(list(Path(cwd).iterdir()), [])
                 self.assertNotIn("GEMINI_API_KEY", env)

@@ -351,7 +351,7 @@ async def _default_command_runner(
             proc.kill()
         with suppress(Exception):
             await asyncio.wait_for(proc.wait(), timeout=2.0)
-        raise SubscriptionError("unavailable", "Antigravity CLI command timed out.") from None
+        raise SubscriptionError("timeout", "Antigravity CLI command timed out.") from None
     return (
         int(proc.returncode if proc.returncode is not None else 1),
         stdout_b.decode("utf-8", errors="replace"),
@@ -1146,9 +1146,13 @@ class AntigravitySubscriptionAdapter:
             rc, stdout, stderr = await self._command_runner(
                 (binary, "usage", "--json"),
                 env,
-                min(self._timeout, 10.0),
+                30.0,
             )
-        except (SubscriptionError, OSError):
+        except SubscriptionError as exc:
+            if exc.code == "timeout":
+                raise
+            return None
+        except OSError:
             return None
 
         combined = f"{stdout}\n{stderr}"
@@ -1167,23 +1171,16 @@ class AntigravitySubscriptionAdapter:
         return parse_usage_payload(stdout)
 
     async def _start_acp(self, binary: str, env: Mapping[str, str]) -> None:
-        argv: list[str] = [binary, "acp", "--stdio", "--disable-telemetry"]
+        # agy 1.6.2 cannot attest that its native tools and global MCP
+        # servers are disabled. Never spawn it, even for model discovery.
+        # The injected transport is used only by offline protocol fixtures.
+        if self._process_factory is None:
+            raise SubscriptionError("tools_unverified", "Antigravity cannot verify that tools are disabled.")
+        argv = [binary, "acp", "--stdio", "--disable-telemetry", "--include-default-customizations=false"]
         if self._sandbox:
             argv.append("--sandbox")
-        cwd = self._isolated_cwd()
         try:
-            if self._process_factory is not None:
-                self._proc = await self._process_factory(argv, cwd, env)
-            else:
-                self._proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    cwd=cwd,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=dict(env),
-                    limit=_RPC_LINE_LIMIT,
-                )
+            self._proc = await self._process_factory(argv, self._isolated_cwd(), env)
         except OSError:
             raise SubscriptionError("unavailable", "Could not start Antigravity ACP server.") from None
         self._reader_task = asyncio.create_task(self._read_loop())
