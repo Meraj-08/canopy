@@ -187,9 +187,10 @@ extension PanelMessage {
                       line: "Pip stays away from it. \(PanelCopy.typePasswordsYourself) Finish signing in, then continue.",
                       tone: .accent, symbol: lock, choices: [.init("Continue", .continueTask)])
         case .secretOnScreen:
+            // This window only. Whole-request routing stays in the footer.
+            let sent = line.who.map { "Pip sent nothing from it to \($0)." } ?? "Pip sent nothing from it."
             self.init(title: "There's a code or secret in this window",
-                      line: Self.join(PanelCopy.recipients(state) ?? "Pip sent nothing from it.",
-                                     "Close it or move it out of view, then continue."),
+                      line: Self.join(sent, "Close it or move it out of view, then continue."),
                       tone: .caution, symbol: lock, choices: [.init("Continue", .continueTask)] + local)
         case .secretInRequest:
             // Section 3.9: Edit request only, no Continue; text stays in the field and out of History.

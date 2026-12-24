@@ -304,7 +304,22 @@ struct PanelViewTests {
 
         let onScreen = PanelMessage(blocker: .secretOnScreen, state: Sample.idle(.secretOnScreen))
         #expect(onScreen.title == "There's a code or secret in this window")
+        #expect(onScreen.line == "Pip sent nothing from it to OpenAI. Close it or move it out of view, then continue.")
+        #expect(onScreen.line?.contains("A task may go to") != true)
         #expect(onScreen.choices.map(\.action) == [.continueTask, .useLocalModel])
+        var mixed = Sample.idle(.secretOnScreen, model: nil)
+        mixed.savedRecipients = SavedRecipients(main: .company("OpenAI"), backup: .unknown)
+        let mixedCard = PanelMessage(blocker: .secretOnScreen, state: mixed)
+        #expect(mixedCard.line == "Pip sent nothing from it to OpenAI. Close it or move it out of view, then continue.")
+        #expect(PanelCopy.recipients(mixed)?.contains("backup model whose company") == true)
+        #expect(mixedCard.line != PanelCopy.recipients(mixed))
+    }
+
+    @Test func secretOnScreenPicture() throws {
+        try shoot("blocked-secret", Sample.idle(.secretOnScreen))
+        var mixed = Sample.idle(.secretOnScreen, model: nil)
+        mixed.savedRecipients = SavedRecipients(main: .company("OpenAI"), backup: .unknown)
+        try shoot("blocked-secret-known-and-unknown", mixed)
     }
 
     @Test func ambiguousAppChoiceClampsToFivePreservesIndicesAndGuardsLifecycle() {
