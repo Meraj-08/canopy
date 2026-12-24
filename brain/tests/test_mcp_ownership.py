@@ -21,6 +21,9 @@ class TestMCPOwnership(unittest.IsolatedAsyncioTestCase):
                     json.loads(response["result"]["content"][0]["text"])["code"], "unpaired",
                 )
             read_owner.assert_not_awaited()
+            for name in ("canopy_budget", "canopy_set_mode", "canopy_act", "canopy_undo"):
+                with self.assertRaisesRegex(ValueError, "This tool is not available"):
+                    await server._dispatch_tool(name, {})
 
     async def test_paired_request_identity_outside_arguments(self):
         server = CanopyMCPServer(token="local")

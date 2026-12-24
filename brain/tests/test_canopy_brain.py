@@ -215,10 +215,12 @@ class TestRoutinesAndRouter(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("simulated outage")
                 yield ""  # pragma: no cover
 
-        router = ModelRouter([parse_provider_spec("openai:gpt-6.2-sol"), parse_provider_spec("fake:demo")])
+        from planner_fixture import FakeAdapter
+        router = ModelRouter([parse_provider_spec("openai:gpt-6.2-sol"), parse_provider_spec("ollama:fixture")])
+        router.adapters[1] = FakeAdapter(router.specs[1])
         router.adapters[0] = BrokenAdapter(router.specs[0])
         provider, lines, _ = await router.stream_plan(prompt="test failover")
-        self.assertEqual(provider, "fake:demo")
+        self.assertEqual(provider, "ollama:fixture")
         self.assertTrue(len(lines) >= 2)
 
         tight = BudgetGuard(max_usd=0.001)
@@ -242,7 +244,7 @@ class TestLiveSessionMCPAndWebSocket(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live.state, LiveState.LISTENING)
 
     async def test_mcp_server_end_to_end(self) -> None:
-        mcp = CanopyMCPServer(BrainSession(providers=[parse_provider_spec("fake:directory")]), token="")
+        mcp = CanopyMCPServer(token="")
         init_resp = await mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "canopy-brain")
 
@@ -257,6 +259,10 @@ class TestLiveSessionMCPAndWebSocket(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(call_resp["result"]["isError"])
         body = json.loads(call_resp["result"]["content"][0]["text"])
         self.assertEqual(body["code"], "unpaired")
+        budget_resp = await mcp.handle_request(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "canopy_budget", "arguments": {}}}
+        )
+        self.assertTrue(budget_resp["result"]["isError"])
 
     async def test_websocket_server_roundtrip(self) -> None:
         token = "local-owner-secret"
@@ -287,6 +293,12 @@ class TestLiveSessionMCPAndWebSocket(unittest.IsolatedAsyncioTestCase):
                 updated = Envelope.from_json(await client.recv())
                 self.assertEqual(updated.type, "task.updated")
                 self.assertEqual(updated.data["route"], "instant")
+                self.assertEqual(Envelope.from_json(await client.recv()).type, "budget.update")
+                await client.send(Envelope("input.text.append", {"text": "Describe this window"}).to_json())
+                updated = Envelope.from_json(await client.recv())
+                self.assertEqual(updated.type, "task.updated")
+                self.assertEqual(updated.data["provider_error"], "no_model")
+                self.assertEqual(updated.data["budget"]["calls"], 0)
 
     def test_telemetry_jsonl_replay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

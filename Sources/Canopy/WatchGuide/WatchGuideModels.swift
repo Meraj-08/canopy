@@ -5,13 +5,17 @@ import Foundation
 // MARK: - Watch Screen State & Actions
 
 /// What kind of long-running job Pip can watch locally in a window (SPEC 3.6).
-enum WatchKind: String, CaseIterable, Sendable, Identifiable {
-    case export = "Export"
-    case download = "Download"
-    case upload = "Upload"
-    case render = "Render"
-    case build = "Build"
+typealias WatchKind = PipWatchKind
 
+enum WatchWords {
+    static let keepOpen = "Keep the window open and don’t minimize it. If another job starts in the same window, Pip may not notice."
+    static let closerLook = "Look closer once if the status is unclear"
+    static let closerHelp = "Pip checks one changed status on this Mac, such as “Upload has finished”."
+    static let nextStep = "Suggest what to do next"
+    static let localReading = "Pip reads this window on this Mac only"
+}
+
+extension PipWatchKind: Identifiable {
     var id: String { rawValue }
     var title: String { rawValue }
     var noun: String { rawValue.lowercased() }
@@ -37,10 +41,14 @@ enum WatchKind: String, CaseIterable, Sendable, Identifiable {
         }
     }
 
-    var failedHeadline: String {
+    var failedHeadline: String { failureMessage(diskFull: false) }
+
+    func failureMessage(diskFull: Bool) -> String {
         switch self {
+        case .export where diskFull:
+            "The window says the export failed. Check the space on your disk."
         case .export, .download, .render:
-            "The window says the \(noun) failed. Check the space on your disk."
+            "The window says the \(noun) failed. Check the message there."
         case .upload:
             "The window says the upload failed. Check your connection and destination."
         case .build:
@@ -91,12 +99,15 @@ struct WatchOutcome: Equatable, Sendable {
     var window: WatchWindowCandidate
     /// Exact status detail reported by the window, when available.
     var detail: String?
+    var headline: String?
     var elapsedSeconds: Int?
 
-    init(kind: WatchKind, window: WatchWindowCandidate, detail: String? = nil, elapsedSeconds: Int? = nil) {
+    init(kind: WatchKind, window: WatchWindowCandidate, detail: String? = nil, elapsedSeconds: Int? = nil,
+         headline: String? = nil) {
         self.kind = kind
         self.window = window
         self.detail = detail
+        self.headline = headline
         self.elapsedSeconds = elapsedSeconds.map { max(0, $0) }
     }
 }
@@ -128,13 +139,20 @@ struct WatchScreenState: Equatable, Sendable {
     var failureOnly: Bool
     /// Shown once on the first Watch if macOS notifications have not been decided yet.
     var notificationNote: String?
+    var localizedNotice: String?
+
+    var needsElapsedTimer: Bool {
+        if case .watching = phase { return true }
+        return false
+    }
 
     init(phase: WatchPhase, selectedKind: WatchKind = .export,
-         failureOnly: Bool = false, notificationNote: String? = nil) {
+         failureOnly: Bool = false, notificationNote: String? = nil, localizedNotice: String? = nil) {
         self.phase = phase
         self.selectedKind = selectedKind
         self.failureOnly = failureOnly
         self.notificationNote = notificationNote
+        self.localizedNotice = localizedNotice
     }
 
     var pipExpression: MascotExpression {

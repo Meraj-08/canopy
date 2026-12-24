@@ -247,7 +247,7 @@ class OpenAIWhisperSTT:
         res = None
         est_in = max(25, len(wav_bytes) // 1000)
         if self.budget is not None:
-            res = self.budget.reserve("openai", est_in, 128, model=self.model, role="transcription")
+            res = await self.budget.reserve_recorded("openai", est_in, 128, model=self.model, role="transcription")
         try:
             async with httpx.AsyncClient(
                 timeout=30.0,

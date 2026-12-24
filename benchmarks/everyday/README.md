@@ -1,5 +1,10 @@
 # Everyday Mac trials v1
 
+For the separate supervised release, interruption and matched trials, see
+the [run sheet](../../docs/results/README.md) and
+[observer instructions](../../benchmarks/acceptance/README.md).
+The Skydive walkthrough stays outside the 180 matched attempts.
+
 This is a protocol for a later supervised comparison. There are no measured
 runner results here. The scorer only reads files. The Python tests generate
 synthetic submissions in temporary directories.
