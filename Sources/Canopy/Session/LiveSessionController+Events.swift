@@ -102,7 +102,11 @@ extension LiveSessionController {
             recordActiveProvider(model.providerSpec)
 
         case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
+        case .appNotesBypassed:
+            guard isRunning, taskStarted else { return }
+            markAppNotesBypassed()
         case .assistantText(let text):
+            guard !stopIfNotesPreviewChanged() else { return }
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             currentTurn?.receiveReply(text)
             statusLine = text
@@ -206,10 +210,11 @@ extension LiveSessionController {
             guard taskStarted, isRunning, activeMode == .drive, !external else { return }
             drivePause.resumed()
             settleCorrection(accepted: true)
-            progressID = id
+            progressID = currentTurn?.usedAppNotes == true ? nil : id
             taskSteps = steps
             taskView.steps = Self.visibleSteps(steps, running: true)
         case .taskUpdated(let status, let summary):
+            guard !stopIfNotesPreviewChanged() else { return }
             drivePause.resumed()
             progressID = nil
             let finalSteps = taskSteps
@@ -235,7 +240,7 @@ extension LiveSessionController {
                     return
                 }
             }
-            if !external && !lastGoalText.isEmpty {
+            if canKeepHandoffProgress {
                 handoffSummary = handoffDetail(summary.isEmpty ? status : summary)
                 handoffTarget = observedBundle ?? handoffTarget
             }
@@ -246,9 +251,11 @@ extension LiveSessionController {
                 noteTextEditFailure("brain.task_outcome")
             }
             let message = summary.isEmpty ? status : summary
+            let notesActionVerified = currentTurn?.usedAppNotes == true && currentTurn?.hasVerifiedAction == true
             finishTurn(outcome, summary: message, unresolved: unresolved)
             applyResult(event, status: status, summary: message, unresolved: unresolved,
-                        hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" })
+                        hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" },
+                        notesActionVerified: notesActionVerified)
             settleCorrection(accepted: ["completed", "verified", "response", "dispatched", "sent", "partial"].contains(status))
             release(stopped: status == "stopped")
             // A completed Guide preview is the marker's display interval.

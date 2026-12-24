@@ -21,6 +21,8 @@ from typing import Any
 import websockets
 
 from . import adaptive, lesson
+from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
+                        current_app_notes, read_app_notes, task_app_notes, without_app_notes)
 from .audio import route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
@@ -54,7 +56,7 @@ from .protocol import (
     decode_media_frame,
     verify_owner_proof,
 )
-from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ModelRouter, ProviderSpec, compute_route_digest,
+from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
@@ -108,6 +110,7 @@ class TaskRecord:
         }
 
 GENERAL_CAPABILITY = "act.general.v1"
+APP_NOTES_CAPABILITY = "app.notes.v1"
 REPEAT_CAPABILITY = "act.repeat.v1"
 PAUSE_SECONDS = 30 * 60
 REVIEW_AFTER_SECONDS = 5 * 60
@@ -257,7 +260,7 @@ class BrainSession:
             else "canopy_uses_planner"
         )
         self.budget = BudgetGuard(max_usd=max_cost_usd, strict_cap=True)
-        self.router = ModelRouter(
+        self.router = AppNotesRouter(
             specs, budget=self.budget, egress=self.egress, local_only=self.local_only,
             subscription_allow_cloud=subscription_allow_cloud,
             subscription_allow_fallback=subscription_allow_fallback,
@@ -1292,15 +1295,19 @@ class BrainSession:
         if any(e.role == "CanopyPrivateWindow" for e in self.elements.values()):
             return dict(task=dict(status="blocked", resumable=False, summary=PRIVATE_WINDOW), results=[])
 
-        # 2. Try 0ms multilingual instant fast-path
-        instant = match_instant_command(
-            scrubbed_text, last_app=self.last_app,
-            elements=self.elements if self.scan_status == "complete" else None,
-            followup=self.scroll_memory.receipt,
-            followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
-                                                   self._scroll_target(), time.monotonic(), self.scope_id),
-        )
-        routine = None if instant else self.routines.get(scrubbed_text)
+        notes = current_app_notes.get()
+        instant = routine = None
+        # A reviewed preview explicitly asks the planner to consider the selected notes.
+        if notes is None or not notes.reviewed:
+            instant = match_instant_command(
+                scrubbed_text, last_app=self.last_app,
+                elements=self.elements if self.scan_status == "complete" else None,
+                followup=self.scroll_memory.receipt,
+                followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
+                                                       self._scroll_target(), time.monotonic(), self.scope_id),
+            )
+            if instant is None:
+                routine = self.routines.get(scrubbed_text)
         if routine:
             for template in (routine.request_template, *(step.text for step in routine.steps)):
                 if self.privacy.scrub_request(template.replace(PLACEHOLDER, routine_param))[1]:
@@ -1314,8 +1321,9 @@ class BrainSession:
         self.tasks[task_id] = task
         self.scroll_memory = ScrollFollowupMemory()
         if only_refuses_open(scrubbed_text):
-            task.status, task.summary = "blocked", "I did not open an app. Please name only the app you want opened."
-            return dict(task=task.to_dict(), route="instant", results=[], budget=self.budget.report())
+            async with without_app_notes():
+                task.status, task.summary = "blocked", "I did not open an app. Please name only the app you want opened."
+                return dict(task=task.to_dict(), route="instant", results=[], budget=self.budget.report())
         if instant is not None:
             ctx = {
                 "goal_id": task_id,
@@ -1324,7 +1332,8 @@ class BrainSession:
                 "admission_ns": admission_ns,
                 "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
             }
-            results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
+            async with without_app_notes():
+                results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
@@ -1351,8 +1360,9 @@ class BrainSession:
                     "admission_ns": admission_ns,
                     "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
                 }
-                results = await self._execute_plan(task, resolution.commands, "routine:local",
-                                                   routine_target=routine.target_app, trace_context=ctx)
+                async with without_app_notes():
+                    results = await self._execute_plan(task, resolution.commands, "routine:local",
+                                                       routine_target=routine.target_app, trace_context=ctx)
                 return {
                     "task": task.to_dict(),
                     "route": "routine",
@@ -1363,12 +1373,15 @@ class BrainSession:
 
         request = direct_request(text) if self.mode == ExecutionMode.DRIVE and text == scrubbed_text else None
         if request is None and not self.router.specs:
-            # A model cannot help with these, so do not ask the user to connect one.
-            if (self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and self.desktop is not None
-                    and (reason := user_handoff(self, scrubbed_text))):
-                task.status, task.summary = "handoff", reason
-                return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
-            return self._no_model(task)
+            async with without_app_notes():
+                # A model cannot help with these, so do not ask the user to connect one.
+                if (self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and self.desktop is not None
+                        and (reason := user_handoff(self, scrubbed_text))):
+                    task.status, task.summary = "handoff", reason
+                    return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
+                return self._no_model(task)
+        if current_app_notes.get() is not None:
+            task.resumable = False
 
         # Only the preview path may use a complete batch from the model.
         if self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
@@ -1394,8 +1407,11 @@ class BrainSession:
                     failed_reason="unavailable",
                 )
                 return {"task": task.to_dict(), "results": [], "route": "planner"}
-            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
-                                       request=request)
+            if request is not None:
+                async with without_app_notes():
+                    return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
+                                               request=request)
+            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns)
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         full_prompt = describe(self, [], scrubbed_text)
@@ -1414,6 +1430,9 @@ class BrainSession:
                 prompt=full_prompt,
                 frame_jpeg=frame,
             )
+        except AppNotesWindowChanged:
+            task.status, task.summary = "stale", WINDOW_CHANGED
+            return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         except Exception as exc:
             fail_trace = AttemptTrace(
                 goal_id=task_id,
@@ -1725,6 +1744,10 @@ class CanopyBrainServer:
         if self.owner_token:
             key = self.owner_token.encode()
             if not text_only:
+                if (self.host in LOOPBACK_HOSTS and integration_mode == "canopy_uses_planner"
+                        and isinstance(requested, list)
+                        and all(c in requested for c in ("task.started", APP_NOTES_CAPABILITY))):
+                    reply["capabilities"].append(APP_NOTES_CAPABILITY)
                 if (len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
                         and isinstance(requested, list) and "planner.model.switch" in requested):
                     reply["capabilities"].append("planner.model.switch")
@@ -1769,6 +1792,7 @@ class CanopyBrainServer:
         revocations_processed = False
         voice: VoiceInput | None = None
         task_events = False
+        app_notes_enabled = False
         teaching = False
         current_lesson = None
         refresh_voice = False
@@ -1991,13 +2015,19 @@ class CanopyBrainServer:
         async def progress(task):
             await emit("task.progress", dict(id=task.resume_id, steps=task.steps))
 
-        async def run(text: str | None, *, resuming=False, saved=None) -> None:
+        async def notes_bypassed():
+            await emit("task.app_notes.bypassed", {})
+
+        async def run(text: str | None, *, resuming=False, saved=None, app_notes: AppNotes | None = None,
+                      app_notes_rejected=False) -> None:
             nonlocal last_active_model
             # Each new task starts at the primary on both ends of this connection.
             last_active_model = None
             if task_events:
                 await emit("task.started", {"mode": session.mode.value, "target_app": session.active_app})
             try:
+                if app_notes_rejected:
+                    await notes_bypassed()
                 if text is None:
                     result = await session.process_command(Command(CommandKind.UNDO, "undo", {"steps": 1}))
                     if not task_events:
@@ -2012,7 +2042,8 @@ class CanopyBrainServer:
                     if resuming:
                         outcome = await session.resume_task(saved, text)
                     else:
-                        outcome = await session.run_task(text)
+                        with task_app_notes(app_notes):
+                            outcome = await session.run_task(text)
                     if asyncio.current_task().cancelling():
                         return
                     if task_events:
@@ -2159,7 +2190,8 @@ class CanopyBrainServer:
                 else:
                     await run_dictation(text, dictation_context)
 
-        async def start(text: str, *, speech: bool = False) -> None:
+        async def start(text: str, *, speech: bool = False, app_notes: AppNotes | None = None,
+                        app_notes_rejected=False) -> None:
             nonlocal worker
             if speech and not session.mic_authorized:
                 return
@@ -2173,12 +2205,16 @@ class CanopyBrainServer:
                 await emit("error", {"code": "busy", "message": "A task is already running"})
             elif session.stopped or not text.strip():
                 await emit("error", {"code": "inactive", "message": "Empty command or stopped session"})
+            elif app_notes is not None and app_notes.reviewed and not current_lesson:
+                worker = asyncio.create_task(run(text, app_notes=app_notes))
             else:
                 intent = lesson.request(text)
                 if intent or current_lesson:
                     worker = asyncio.create_task(run_lesson(intent or "check", "voice" if speech else "typed", text))
                 else:
-                    worker = asyncio.create_task(run_speech(text) if speech and refresh_voice else run(text))
+                    worker = asyncio.create_task(run_speech(text) if speech and refresh_voice
+                                                 else run(text, app_notes=app_notes,
+                                                          app_notes_rejected=app_notes_rejected))
 
         def cancel_worker() -> asyncio.Task | None:
             if not worker or worker.done():
@@ -2426,6 +2462,7 @@ class CanopyBrainServer:
                         reply["revocations_processed"] = True
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
+                    app_notes_enabled = APP_NOTES_CAPABILITY in reply["capabilities"]
                     session.tracked_observations = task_events
                     if "task.progress" in reply["capabilities"]:
                         session.on_progress = progress
@@ -2779,7 +2816,11 @@ class CanopyBrainServer:
                     elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")
                     else:
-                        await start(text)
+                        has_notes = (app_notes_enabled and env.session == session.session_id
+                                     and "app_notes" in env.data)
+                        notes = (read_app_notes(env.data["app_notes"], session, on_bypass=notes_bypassed)
+                                 if has_notes else None)
+                        await start(text, app_notes=notes, app_notes_rejected=has_notes and notes is None)
                 elif env.type == "live.start":
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})

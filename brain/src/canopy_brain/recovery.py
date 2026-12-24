@@ -23,6 +23,7 @@ from .protocol import AXElement
 from .providers import (
     BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter, ModelUnavailableError, PriceUnknownError,
 )
+from .app_notes import AppNotesWindowChanged, WINDOW_CHANGED
 from .sharing import BASIC_ROLES, ScreenPrompt
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
@@ -1213,6 +1214,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     except InterruptedPlannerReply:
         return finish("failed", "Planner unavailable. The reply was cut off. Nothing more was sent. "
                       "Check the app before retrying the remaining steps.")
+    except AppNotesWindowChanged:
+        return finish("stale", WINDOW_CHANGED)
     except (RuntimeError, PermissionError):
         return finish("failed", "Planner unavailable or budget exhausted")
     return finish("blocked", "Planning turn limit reached")

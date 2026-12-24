@@ -41,8 +41,9 @@ extension LiveSessionController {
         pipWatch.dismiss()
         interruptedEdit = nil
         let unresolved = authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
+        let usedAppNotes = currentTurn?.usedAppNotes == true
         pauseExpiry?.cancel()
-        if takeover, !unresolved, taskStarted, let progressID {
+        if takeover, !usedAppNotes, !unresolved, taskStarted, let progressID {
             drivePause.hold(progressID)
             pauseExpiry = Task { [weak self] in
                 do { try await Task.sleep(for: DrivePause.lifetime) } catch { return }
@@ -58,12 +59,19 @@ extension LiveSessionController {
             taskSteps = []
             if !awaitingCorrection { pendingCorrection = nil }
         }
+        let stopReason = takeover && usedAppNotes
+            ? "This task used your app notes, so it can’t be resumed. Start it again." : reason
         let reason = unresolved
-            ? reason + ". A desktop change may have occurred. Check the target." : reason
+            ? stopReason + (stopReason.hasSuffix(".") ? "" : ".")
+                + " A desktop change may have occurred. Check the target." : stopReason
         finishTurn(interrupted ? .interrupted : .stopped, summary: reason, unresolved: unresolved)
         taskView.canUndo = false
         if takeover && !unresolved && (taskStarted || isRunning) {
-            taskView.state = .ended(pausedTask != nil ? .takenOver : .stopped)
+            if usedAppNotes {
+                taskView.state = .ended(.notPossible(stopReason))
+            } else {
+                taskView.state = .ended(pausedTask != nil ? .takenOver : .stopped)
+            }
         } else if taskState == .ended(.takenOver) && pausedTask == nil {
             taskView.state = .ended(.stopped)
         }
@@ -74,7 +82,7 @@ extension LiveSessionController {
         takeoverDetector?.disarm()
         takeoverDetector?.stopLiveMonitor()
         takeoverDetector = nil
-        if isRunning && !external && !lastGoalText.isEmpty { handoffSummary = handoffDetail(reason) }
+        if isRunning && canKeepHandoffProgress { handoffSummary = handoffDetail(reason) }
         release(stopped: true)
         generation += 1
         voiceWatch?.cancel()

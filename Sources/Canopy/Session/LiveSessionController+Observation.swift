@@ -256,9 +256,23 @@ extension LiveSessionController {
         return true
     }
 
+    func notesSurfaceIsCurrent(_ target: DesktopTarget) -> Bool {
+        guard foreground() == target, let executor, boundTarget == target,
+              executor.diagnosticObservation(background: false) == target else { return false }
+        return !executor.pollInvalidation(mode: activeMode)
+    }
+
+    func stopIfNotesPreviewChanged() -> Bool {
+        guard isRunning, activeMode == .dryRun, currentTurn?.usedAppNotes == true else { return false }
+        if let target = boundTarget, notesSurfaceIsCurrent(target) { return false }
+        emergencyStop(reason: AppNotes.windowChanged, interrupted: true)
+        return true
+    }
+
     func watchObservation() {
         observationWatch?.cancel()
-        guard let conn = connection, activeMode != .dryRun || screenCaptureEnabled else { return }
+        guard let conn = connection,
+              activeMode != .dryRun || screenCaptureEnabled || currentTurn?.usedAppNotes == true else { return }
         observationWatch = Task { [weak self] in
             var nextSample = ContinuousClock.now
             while !Task.isCancelled {
@@ -266,7 +280,10 @@ extension LiveSessionController {
                 guard !Task.isCancelled, let self, self.connection === conn, self.taskStarted else { return }
                 guard !self.stopIfSharingWithdrawn(refresh: true) else { return }
                 guard !self.nativeActionPending, let executor = self.executor else { continue }
-                var invalid = executor.pollInvalidation(mode: self.activeMode)
+                let checksNotesPreview = self.activeMode == .dryRun && self.currentTurn?.usedAppNotes == true
+                if checksNotesPreview && self.stopIfNotesPreviewChanged() { return }
+                if self.activeMode == .dryRun && !self.screenCaptureEnabled { continue }
+                var invalid = !checksNotesPreview && executor.pollInvalidation(mode: self.activeMode)
                 if !invalid, .now >= nextSample, var probe = self.frameProbe, let stream = self.windowStream {
                     nextSample = .now + .milliseconds(500)
                     invalid = !stream.owns(probe)

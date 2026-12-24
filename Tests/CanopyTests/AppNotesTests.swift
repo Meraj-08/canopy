@@ -1,6 +1,7 @@
 import ApplicationServices
 import CanopyBrainClient
 import Foundation
+import os
 import Testing
 @testable import Canopy
 
@@ -41,6 +42,131 @@ struct AppNotesTests {
                                                  target: editor, goal: goal, isPrivate: false))
         #expect(request.contains(goal) && request.contains(bundle) && request.contains(note))
         #expect(!request.contains("Unselected example"))
+        let selection = (review, Set([review.notes[0].id]))
+        func reviewedContext(_ providers: [String]) -> AppNotes.TaskContext? {
+            notes.taskContext(target: editor, currentTarget: editor, isPrivate: false,
+                              revision: notes.revision, providers: providers, selection: selection,
+                              allowedCompany: { _ in false })
+        }
+        #expect(reviewedContext(["ollama:fixture"])?.texts == [note])
+        #expect(reviewedContext(["openai:fixture"]) == nil)
+    }
+
+    @Test func normalTasksRequireSeparateOptInAndKeepHindiText() throws {
+        let store = InMemorySecretStore()
+        let id = UUID()
+        let hindi = "शीर्षक हिन्दी में रखें।"
+        let legacy = """
+        {"bundle":"example.editor","name":"Editor","enabled":true,"notes":[{"id":"\(id)","text":"\(hindi)"}]}
+        """
+        try store.setSecret(legacy, for: "app-notes-v1")
+        let notes = AppNotes(storage: store)
+        let editor = try target()
+        func context(_ current: DesktopTarget?, privateMode: Bool = false) -> AppNotes.TaskContext? {
+            notes.taskContext(target: editor, currentTarget: current, isPrivate: privateMode,
+                              revision: notes.revision, providers: ["ollama:fixture"], allowedCompany: { _ in false })
+        }
+        #expect(notes.library?.normalTasksEnabled == false && context(editor) == nil)
+        try notes.setNormalTasksEnabled(true)
+        #expect(context(editor)?.texts == [hindi])
+        #expect(context(editor)?.appName == "Editor")
+        let otherApp = try target(bundle: "example.other")
+        let otherProcess = try target(pid: 100_002)
+        #expect(context(otherApp) == nil)
+        #expect(context(otherProcess) == nil)
+        #expect(context(nil) == nil && context(editor, privateMode: true) == nil)
+        #expect(AppNotes(storage: store).library?.normalTasksEnabled == true)
+    }
+
+    @Test func normalTaskRechecksRevisionAndRevokesOnDisable() throws {
+        let notes = AppNotes(storage: InMemorySecretStore())
+        try populate(notes)
+        let editor = try target()
+        try notes.setNormalTasksEnabled(true)
+        let revision = notes.revision
+        func context() -> AppNotes.TaskContext? {
+            notes.taskContext(target: editor, currentTarget: editor, isPrivate: false,
+                              revision: revision, providers: ["ollama:fixture"], allowedCompany: { _ in false })
+        }
+        var stopped = false
+        notes.trackTask(try #require(context()), isRunning: { true }, isCurrent: { true }, revoke: { stopped = true })
+        #expect(notes.activeTaskAppName == "Editor")
+        try notes.setNormalTasksEnabled(false)
+        #expect(stopped && context() == nil && notes.activeTaskAppName == nil)
+        try notes.setNormalTasksEnabled(true)
+        #expect(context() == nil)
+    }
+
+    @Test func failedOptOutStopsUseAndCanBeSavedOnRetry() throws {
+        let storage = FailingNotesStore()
+        let notes = AppNotes(storage: storage)
+        try populate(notes)
+        try notes.setNormalTasksEnabled(true)
+        storage.failNextWrite()
+
+        #expect(throws: AppNotes.Failure.unavailable) {
+            try notes.setNormalTasksEnabled(false)
+        }
+        #expect(notes.library?.normalTasksEnabled == false && notes.normalOptOutPendingSave)
+        #expect(AppNotes(storage: storage).library?.normalTasksEnabled == true)
+
+        try notes.setNormalTasksEnabled(false)
+        #expect(!notes.normalOptOutPendingSave)
+        #expect(AppNotes(storage: storage).library?.normalTasksEnabled == false)
+    }
+
+    @Test func normalTaskRevokesWhenTheAppInFrontChanges() async throws {
+        let notes = AppNotes(storage: InMemorySecretStore())
+        try populate(notes)
+        let editor = try target()
+        var current = editor
+        try notes.setNormalTasksEnabled(true)
+        let receivedContext = notes.taskContext(
+            target: editor, currentTarget: editor, isPrivate: false, revision: notes.revision,
+            providers: ["ollama:fixture"], allowedCompany: { _ in false }
+        )
+        let context = try #require(receivedContext)
+        var stopped = false
+        notes.trackTask(context, isRunning: { true }, isCurrent: { current == editor }, revoke: { stopped = true })
+        current = try target(bundle: "example.other")
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !stopped && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(stopped && notes.activeTaskAppName == nil)
+    }
+
+    @Test func notesWithSecretsAreRefusedOnSaveAndAtDispatch() throws {
+        let store = InMemorySecretStore()
+        let example = "PIN 4821"
+        let bundle = self.bundle
+        let notes = AppNotes(storage: store)
+        #expect(throws: AppNotes.Failure.secret) {
+            try notes.save(example, id: nil, bundle: bundle, name: "Editor")
+        }
+        let old = """
+        {"bundle":"\(bundle)","name":"Editor","enabled":true,"normalTasksEnabled":true,
+         "notes":[{"id":"\(UUID())","text":"\(example)"}]}
+        """
+        try store.setSecret(old, for: "app-notes-v1")
+        let restored = AppNotes(storage: store)
+        let editor = try target()
+        #expect(restored.taskContext(target: editor, currentTarget: editor, isPrivate: false,
+                                     revision: restored.revision, providers: ["ollama:fixture"],
+                                     allowedCompany: { _ in false }) == nil)
+    }
+
+    @Test func onlineRecipientsNeedTheirOwnChoice() throws {
+        let notes = AppNotes(storage: InMemorySecretStore())
+        try populate(notes)
+        try notes.setNormalTasksEnabled(true)
+        let editor = try target()
+        func context(_ providers: [String], allowed: Set<String>) -> AppNotes.TaskContext? {
+            notes.taskContext(target: editor, currentTarget: editor, isPrivate: false,
+                              revision: notes.revision, providers: providers, allowedCompany: allowed.contains)
+        }
+        #expect(context(["openai:fixture"], allowed: []) == nil)
+        #expect(context(["openai:fixture"], allowed: ["anthropic:fixture"]) == nil)
+        #expect(context(["openai:fixture", "anthropic:fixture"], allowed: ["openai:fixture"]) == nil)
+        #expect(context(["openai:fixture", "ollama:fixture"], allowed: ["openai:fixture"])?.company == "openai")
     }
 
     @Test func editsRemovalAndClearPersistAndInvalidateReviews() throws {
@@ -165,5 +291,165 @@ struct AppNotesTests {
         let entry = try #require(store.selectedConversation?.entries.last)
         #expect(entry.reply == "Preview with app notes · Completed")
         #expect(store.reviewForReuse(entryID: entry.id, includeReply: true)?.contains(note) == false)
+    }
+
+    @Test func normalNoteEchoStaysInTheOpenTaskAndOutOfHistoryAndHandoff() async throws {
+        let domain = UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        let directory = FileManager.default.temporaryDirectory.appending(path: domain)
+        let history = directory.appending(path: "history.json")
+        defer {
+            defaults.removePersistentDomain(forName: domain)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let store = ConversationStore(fileURL: history)
+        let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
+        let editor = try target()
+        try #require(session.beginTurn(goal: goal, target: editor, mode: .drive))
+        session.beginHandoffProgress(goal: goal, mode: .drive)
+        session.activeMode = .drive
+        session.isRunning = true
+        session.markAppNotesAttached(to: session.currentTurn, appName: "Editor")
+        session.currentTurn?.record(id: "step", kind: "ax_press", verified: true, certainty: .observedEffect)
+        session.recordActionProgress(id: "step", kind: "ax_press", verified: true,
+                                     certainty: .observedEffect, evidence: note, message: note)
+        await session.handleServerEvent(.assistantText(note))
+        #expect(session.statusLine == note)
+        await session.handleServerEvent(.taskUpdated(status: "completed", summary: note))
+        #expect(session.taskState == .ended(.checked(note)))
+
+        let file = try String(contentsOf: history, encoding: .utf8)
+        #expect(!file.contains(note))
+        let handoff = try #require(session.buildHandoffPackage(draftGoal: "", mcpAttached: false, mcpStatus: nil))
+        #expect(handoff.goal == goal)
+        #expect(handoff.progressSummary.isEmpty && handoff.verifiedActions.isEmpty && handoff.unresolvedActions.isEmpty)
+        #expect(session.handoffSummary.isEmpty && session.verifiedActions.isEmpty && session.unresolvedActions.isEmpty)
+
+        store.close()
+        let reopened = ConversationStore(fileURL: history)
+        let entry = try #require(reopened.selectedConversation?.entries.last)
+        #expect(entry.goal == goal && entry.status == .completed)
+        #expect(entry.reply == "Used your notes for Editor. The reply was not saved.")
+        #expect(entry.steps.contains { $0.id == "step" && $0.verification == .verified })
+    }
+
+    @Test func notesPreviewWithholdsResultWithoutAValidObservation() async throws {
+        let domain = UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let editor = try target()
+        let store = ConversationStore(inMemory: true)
+        let session = LiveSessionController(defaults: defaults, foreground: { editor }, conversations: store)
+        try #require(session.beginTurn(goal: goal, target: editor, mode: .dryRun))
+        session.activeMode = .dryRun
+        session.isRunning = true
+        session.taskStarted = true
+        session.boundTarget = editor
+        session.markAppNotesAttached(to: session.currentTurn, appName: "Editor")
+
+        await session.handleServerEvent(.taskUpdated(status: "preview", summary: note))
+
+        #expect(session.statusLine == AppNotes.windowChanged)
+        #expect(!session.isRunning)
+        #expect(store.selectedConversation?.entries.last?.status == .interrupted)
+    }
+
+    @Test func instantBypassRestoresOrdinaryHistoryAndHandoffCapture() async throws {
+        let domain = UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let store = ConversationStore(inMemory: true)
+        let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
+        let editor = try target()
+        let goal = "select all"
+        let reply = "Selected all text"
+        try #require(session.beginTurn(goal: goal, target: editor, mode: .drive))
+        session.beginHandoffProgress(goal: goal, mode: .drive)
+        session.activeMode = .drive
+        session.isRunning = true
+        session.taskStarted = true
+        session.markAppNotesAttached(to: session.currentTurn, appName: "Editor")
+        await session.handleServerEvent(.appNotesBypassed)
+        #expect(session.currentTurn?.usedAppNotes == false)
+        #expect(session.appNotes.taskNotice == "Your notes were not used for this task.")
+        session.recordActionProgress(id: "selection", kind: "press", verified: true,
+                                     certainty: .observedEffect, evidence: reply, message: reply)
+        await session.handleServerEvent(.assistantText(reply))
+        await session.handleServerEvent(.taskUpdated(status: "completed", summary: reply))
+        #expect(store.selectedConversation?.entries.last?.reply == reply)
+        let handoff = try #require(session.buildHandoffPackage(draftGoal: "", mcpAttached: false, mcpStatus: nil))
+        #expect(handoff.verifiedActions.count == 1)
+    }
+
+    @Test func takeoverOfNotesTaskDoesNotOfferResume() async throws {
+        let domain = UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let editor = try target()
+        try #require(session.beginTurn(goal: goal, target: editor, mode: .drive))
+        session.beginHandoffProgress(goal: goal, mode: .drive)
+        session.activeMode = .drive
+        session.isRunning = true
+        session.taskStarted = true
+        session.markAppNotesAttached(to: session.currentTurn, appName: "Editor")
+        let resumeID = UUID()
+        await session.handleServerEvent(.taskProgress(resumeID, []))
+        #expect(session.progressID == nil)
+        session.emergencyStop(takeover: true)
+        #expect(session.pausedTask == nil)
+        let restart = "This task used your app notes, so it can’t be resumed. Start it again."
+        #expect(session.statusLine == restart)
+        #expect(session.taskState == .ended(.notPossible(restart)))
+    }
+
+    @Test(arguments: [true, false]) func omittedNotesSetATaskNoticeWithoutAttaching(_ hasWindow: Bool) async throws {
+        let notes = AppNotes(storage: InMemorySecretStore())
+        try populate(notes)
+        try notes.setNormalTasksEnabled(true)
+        let editor = DesktopTarget(pid: 100_001, bundle: bundle, window: hasWindow ? window : nil)
+        var attached = false
+        do {
+            try await notes.sendTask(goal, on: BrainConnection(), target: editor, revision: notes.revision,
+                                     providers: ["openai:fixture"], selection: nil, onlineAllowed: { _ in false },
+                                     isRunning: { true }, currentTarget: { hasWindow ? editor : nil }, isPrivate: { false },
+                                     willAttach: { _ in attached = true }, revoke: {})
+            Issue.record("An offline connection accepted the goal.")
+        } catch {
+            #expect(error is BrainProtocolError)
+            #expect(!attached)
+            #expect(notes.taskNotice == "Your notes were not used for this task.")
+        }
+    }
+}
+
+private final class FailingNotesStore: SecretStoring, Sendable {
+    private let storage = InMemorySecretStore()
+    private let failWrite = OSAllocatedUnfairLock(initialState: false)
+
+    func failNextWrite() {
+        failWrite.withLock { $0 = true }
+    }
+
+    func setSecret(_ value: String, for account: String) throws {
+        let shouldFail = failWrite.withLock { flag in
+            let value = flag
+            flag = false
+            return value
+        }
+        if shouldFail { throw KeychainError.invalidData }
+        try storage.setSecret(value, for: account)
+    }
+
+    func getSecret(for account: String) throws -> String? {
+        try storage.getSecret(for: account)
+    }
+
+    func deleteSecret(for account: String) throws {
+        try storage.deleteSecret(for: account)
+    }
+
+    func configuredAccounts(_ accounts: [String]) -> [String] {
+        storage.configuredAccounts(accounts)
     }
 }

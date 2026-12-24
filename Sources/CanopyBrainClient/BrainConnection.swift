@@ -62,6 +62,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case review(EditReview)
     case taskProgress(UUID, [TaskStep])
     case taskStarted(mode: BrainExecutionMode, target: String?)
+    case appNotesBypassed
     case taskBlocked(Blocker, summary: String)
     case plannerResult(status: String, summary: String)
     case taskUpdated(status: String, summary: String)
@@ -209,6 +210,8 @@ public enum BrainServerEvent: Sendable, Equatable {
             guard let raw = data["mode"] as? String, let mode = BrainExecutionMode(rawValue: raw)
             else { return .error("Invalid task mode") }
             return .taskStarted(mode: mode, target: data["target_app"] as? String)
+        case "task.app_notes.bypassed":
+            return .appNotesBypassed
         case "task.updated":
             let task = (data["task"] as? [String: Any]) ?? data
             if task["lesson_id"] != nil || data["route"] as? String == "lesson" {
@@ -314,6 +317,7 @@ public actor BrainConnection {
     public private(set) var sessionID: String?
     public private(set) var routeHandshake: BrainRouteHandshake?
     public private(set) var supportsPlannerSwitch = false
+    package private(set) var supportsAppNotes = false
     package private(set) var supportsGeneralActions = false
     private var receiveLoopTask: Task<Void, Never>?
     private var voiceRefreshUnavailable = true
@@ -423,6 +427,11 @@ public actor BrainConnection {
                 "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.switch"
             ] + (lessons ? ["lesson.v1"] : []) + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe", "voice.route.v1"] : [])
         ]
+        if reportTaskStarts, ownerToken?.isEmpty == false,
+           var features = payload["capabilities"] as? [String] {
+            features.append("app.notes.v1")
+            payload["capabilities"] = features
+        }
         if trackReservations, var features = payload["capabilities"] as? [String] {
             features.append("budget.reserve.v1")
             payload["capabilities"] = features
@@ -505,6 +514,7 @@ public actor BrainConnection {
             }
             self.routeHandshake = handshake
             supportsPlannerSwitch = capabilities.contains("planner.model.switch")
+            supportsAppNotes = ownerToken?.isEmpty == false && capabilities.contains("app.notes.v1")
             supportsGeneralActions = generalActions && ownerToken != nil && capabilities.contains("act.general.v1")
             voiceRefreshUnavailable = !refreshVoice || !capabilities.contains("voice.observe") ||
                 !capabilities.contains("voice.route.v1")
@@ -616,6 +626,21 @@ public actor BrainConnection {
 
     public func sendTextRequest(_ text: String) async throws {
         try await sendEnvelope(type: "input.text.append", data: ["text": text])
+    }
+
+    package func sendTextRequest(_ text: String, appNotesBundle: String, appNotes: [String],
+                                 appNotesCompany: String?, reviewedAppNotes: Bool,
+                                 authorized: @MainActor @Sendable () -> Bool) async throws {
+        guard supportsAppNotes, state == .connected, let id = sessionID,
+              ownerToken?.isEmpty == false, authority?.isActive == true,
+              url.scheme == "ws", let host = url.host, BrainProcessManager.isLoopbackHost(host),
+              await authorized(), state == .connected, sessionID == id, authority?.isActive == true else {
+            throw CancellationError()
+        }
+        var notes: [String: Any] = ["bundle": appNotesBundle, "notes": appNotes]
+        if let appNotesCompany { notes["company"] = appNotesCompany }
+        if reviewedAppNotes { notes["reviewed"] = true }
+        try await sendEnvelope(type: "input.text.append", data: ["text": text, "app_notes": notes])
     }
 
     public func sendAXElements(_ elements: [AXElementSnapshot], activeApp: String? = nil,
