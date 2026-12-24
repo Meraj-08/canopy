@@ -300,7 +300,7 @@ final class LiveSessionController: ObservableObject {
     @Published private(set) var unresolvedActions: [ClaudeHandoffActionRecord] = []
     @Published private(set) var preferredPlannerModel: PlannerModelSelection?
     @Published private(set) var plannerFallback: PlannerModelSelection?
-    @Published private var connectedProviders: [String] = []
+    @Published private(set) var connectedProviders: [String] = []
 
     var usesDemoPlanner: Bool {
         if let first = connectedProviders.first { return first.hasPrefix("fake:") }
@@ -1463,8 +1463,10 @@ final class LiveSessionController: ObservableObject {
                 try? await conn.sendObservationHeld(generation: held, reason: reason, scopeBundle: observation.bundleID)
             }
             if connection === conn, observationID == observationGeneration {
-                emergencyStop(reason: "Window unavailable or unsafe to share. Check the window and share again.",
-                              interrupted: true)
+                let message = observation.elements.contains { $0.role == "CanopyPrivateWindow" }
+                    ? "This window may contain a code or secret. Pip kept it private. Close it or move it out of view, then try again."
+                    : "Window unavailable or unsafe to share. Check the window and share again."
+                emergencyStop(reason: message, interrupted: true)
             }
             throw CancellationError()
         }
@@ -1785,7 +1787,7 @@ final class LiveSessionController: ObservableObject {
                     return
                 }
                 plannerSwitch.finish(id: id)
-                connectedProviders = [pending.model.providerSpec]
+                connectedProviders = [pending.model, effectiveFallback(for: pending.model)].compactMap { $0?.providerSpec }
                 persistPlannerModel(pending.model, allowProviderManagedBilling: pendingProviderManagedBilling)
             case "failed":
                 let message = switch code {
@@ -1804,7 +1806,7 @@ final class LiveSessionController: ObservableObject {
 
         case .plannerModelActive(let model):
             plannerSwitch.confirmActive(model)
-            connectedProviders = [model.providerSpec]
+            connectedProviders = [model.providerSpec] + connectedProviders.filter { $0 != model.providerSpec }
 
         case .instantReply: return // Normalized by lifecycleEvent above.
         case .assistantText(let text):

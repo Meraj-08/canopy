@@ -163,6 +163,7 @@ class WindowStops(GeneralActFixture):
                 self.assertFalse(self.commands)
 
     def test_safe_duplicate_context_survives(self):
+        self.s.local_only = True
         from canopy_brain.recovery import describe
         self.s.update_elements([button(1, "Open", same_label=SameLabel(1, 2, "Invoices", True))])
         control = json.loads(describe(self.s, [], "Check my draft"))["controls"][0]
