@@ -1,6 +1,7 @@
 //! `canopy-linux` CLI entry point supporting `--brain`, `--mode`, `--speed`, `--session`, and `--self-test`.
 
 use canopy_client_core::backend::{CursorSpeedPreset, DesktopAction, PlatformBackend};
+use canopy_client_core::live::{run_text_session, TextRun, WAYLAND_INPUT_GAP};
 use canopy_client_core::recipients::recipient_command;
 use canopy_client_core::runner::SessionRunner;
 use canopy_client_core::ws_client::parse_loopback_ws_url;
@@ -29,6 +30,9 @@ fn main() {
     let mut speed = CursorSpeedPreset::Normal;
     let mut server = LinuxDisplayServer::detect();
     let mut self_test = false;
+    let mut text: Option<String> = None;
+    let mut stop = false;
+    let mut control_consent = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -52,6 +56,18 @@ fn main() {
                     _ => LinuxDisplayServer::detect(),
                 };
                 i += 2;
+            }
+            "--text" if i + 1 < args.len() => {
+                text = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--stop" => {
+                stop = true;
+                i += 1;
+            }
+            "--consent" => {
+                control_consent = true;
+                i += 1;
             }
             "--self-test" => {
                 self_test = true;
@@ -123,12 +139,45 @@ fn main() {
         return;
     }
 
-    println!(
-        "canopy-linux ready | no connection or frame sent | --frame-recipients list | session={} | brain={} | mode={} | speed={:?} | caps={:?}",
-        server.as_str(),
-        brain_url,
-        mode.as_str(),
-        speed,
-        caps
-    );
+    let wayland_note = match server {
+        LinuxDisplayServer::Wayland => format!(" | {WAYLAND_INPUT_GAP}"),
+        LinuxDisplayServer::X11 => String::new(),
+    };
+    match std::env::var("CANOPY_OWNER_TOKEN") {
+        Ok(token) if !token.is_empty() => {
+            match run_text_session(TextRun {
+                url: brain_url,
+                token,
+                platform: "linux".into(),
+                client_name: "canopy-linux/2.0".into(),
+                mode,
+                control_consent,
+                screen_consent: false,
+                wayland: server == LinuxDisplayServer::Wayland,
+                text,
+                stop,
+            }) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => {
+            println!(
+                "canopy-linux ready | no connection or frame sent | set CANOPY_OWNER_TOKEN to connect | --frame-recipients list | session={} | brain={} | mode={} | speed={:?} | caps={:?}{}",
+                server.as_str(),
+                brain_url,
+                mode.as_str(),
+                speed,
+                caps,
+                wayland_note
+            );
+        }
+    }
 }
