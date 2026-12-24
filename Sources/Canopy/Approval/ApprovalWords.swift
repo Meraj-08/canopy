@@ -1,0 +1,226 @@
+import Foundation
+
+/// The words of section 3.4. Other apps' names appear only inside quotes or
+/// next to a label, never as a sentence of ours.
+extension ApprovalCard {
+    struct Fact: Equatable {
+        let name: String
+        /// Nil is shown as "Pip can’t read this".
+        let value: String?
+    }
+
+    enum Detail: Equatable {
+        case facts([Fact])
+        case text(String, title: String?)
+        case picture(Picture)
+        case steps([Step])
+    }
+
+    var title: String {
+        if case .request(let agent, _, _) = situation {
+            return (ApprovalText.line(agent).map(ApprovalText.quoted) ?? "Another app") + " wants Canopy to do this"
+        }
+        switch situation {
+        case .password: return "Pip doesn’t type passwords"
+        case .checkFirst: return "Check \(ApprovalText.line(app).map(ApprovalText.short) ?? "the app") first"
+        default: break
+        }
+        if let press {
+            return "Press " + (ApprovalText.line(control?.name).map(ApprovalText.quoted) ?? "this button")
+                + (press.isRepeat ? " again?" : "?") + (press.place.map { " (\($0))" } ?? "")
+        }
+        if mayHaveWorked { return "Do this again?" }
+        switch situation {
+        case .unclear: return "Is this the right button?"
+        default: return action + "?"
+        }
+    }
+
+    /// The step as a phrase, so a repeat can still say what it repeats.
+    private var action: String {
+        func named(_ text: String?, _ otherwise: String) -> String {
+            ApprovalText.line(text).map(ApprovalText.quoted) ?? otherwise
+        }
+        return switch situation {
+        case .send(let message):
+            switch message.kind {
+            case .email: "Send this email"
+            case .message: "Send this message"
+            case .post: "Post this"
+            case .invitation: "Send this invitation"
+            case .other: "Send this"
+            }
+        case .delete: "Delete this"
+        case .pay: "Allow this payment step"
+        case .replace: "Replace this"
+        case .save(let file): "Save changes to \(named(file, "this file"))"
+        case .close(let name): "Close \(named(name, "this window"))"
+        case .paste: "Paste here"
+        case .type: "Type this here"
+        case .steps(let list): "Do these \(list.steps.count) steps"
+        case .rename(let old, let new): "Rename \(named(old, "this")) to \(named(new, "an empty name"))"
+        case .position: "Click here"
+        case .unclear, .password, .request, .checkFirst: "Press " + named(control?.name, "this button")
+        }
+    }
+
+    /// App and window, always in this order.
+    var place: String? {
+        let name = ApprovalText.line(app).map(ApprovalText.short)
+        let title = ApprovalText.line(window).map(ApprovalText.short)
+        switch situation {
+        case .checkFirst: return nil
+        case .steps, .request:
+            let parts = [name, title].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        default: return (name ?? "Pip can’t read the app’s name") + " · " + (title ?? "window without a name")
+        }
+    }
+
+    var cannotBeUndone: Bool {
+        switch situation {
+        case .send, .delete, .pay: true
+        default: false
+        }
+    }
+
+    /// Stays above the buttons, whatever the rest of the card holds.
+    var warnings: [String] {
+        var lines: [String] = []
+        switch situation {
+        case .send: lines.append("This leaves your Mac. Pip can’t undo it.")
+        case .delete: lines.append("Pip can’t undo this.")
+        case .pay: lines.append("Check the amount and the seller yourself. Pip can’t undo this.")
+        case .password: lines.append("Sign in yourself, then choose Continue.")
+        case .replace: lines.append("The new text takes the place of the old text.")
+        case .save: lines.append("Saving replaces the previous version.")
+        case .close: lines.append("Unsaved changes may be lost.")
+        case .paste: lines.append("Pip can’t see what is on the clipboard.")
+        case .type(_, let isPrivate): if !isPrivate { lines.append(Self.othersMaySee) }
+        case .steps(let list): if list.steps.contains(where: \.mayBeSeen) { lines.append(Self.othersMaySee) }
+        case .unclear: lines.append("Pip isn’t sure what it does.")
+        case .checkFirst: lines.append("An earlier task may have changed something there.")
+        case .rename, .position, .request: break
+        }
+        if mayHaveWorked { lines.append("It may already have worked.") }
+        if press?.isRepeat == true { lines.append("The button may now belong to another item.") }
+        if let control {
+            if control.isOutlined {
+                let isNamed = situation == .unclear || press?.isRepeat == true
+                lines.append(isNamed ? "It is outlined on screen." : "The button is outlined on screen.")
+            } else if press != nil || situation == .unclear {
+                lines.append("Pip can’t outline it on screen.")
+            }
+        } else if press != nil || situation == .unclear {
+            lines.append("Pip can’t outline it on screen.")
+        }
+        let own = reasons.compactMap(ApprovalText.line).map(ApprovalText.shortReason)
+        for reason in own where !lines.contains(reason) { lines.append(reason) }
+        // The rest is in the scrolling part, which has to be read to the end.
+        return Array(lines.prefix(Self.warningLimit))
+    }
+
+    static let othersMaySee = "Others may see this as soon as it is typed."
+    static let warningLimit = 5
+
+    /// The scrolling part. A name that was shortened above is given in full.
+    var details: [Detail] {
+        var facts: [Fact] = []
+        func add(_ name: String, _ value: String?) { facts.append(Fact(name: name, value: ApprovalText.line(value))) }
+        func addIfLong(_ name: String, _ value: String?) {
+            if let line = ApprovalText.line(value), ApprovalText.isLong(line) { facts.append(Fact(name: name, value: line)) }
+        }
+        if mayHaveWorked, press == nil, title == "Do this again?" { facts.append(Fact(name: "Step", value: action)) }
+        var rest: [Detail] = []
+        switch situation {
+        case .send(let message):
+            add("To", message.to)
+            if case .some(let subject) = message.subject { add("Subject", subject) }
+            rest.append(.text(message.text.map(ApprovalText.exact) ?? "Pip can’t read the text.", title: nil))
+        case .delete(let item): add("Item", item)
+        case .pay(let amount, let seller):
+            add("Amount", amount)
+            add("Seller", seller)
+        case .replace(let before, let after):
+            rest = [.text(before.map(ApprovalText.exact) ?? "Pip can’t read what is there now.", title: "Before"),
+                    .text(ApprovalText.exact(after), title: "After")]
+        case .save(let file): addIfLong("File", file)
+        case .close(let name): addIfLong("Window", name)
+        case .type(let text, _): rest = [.text(ApprovalText.exact(text), title: nil)]
+        case .steps(let list): rest = [.steps(list.steps)]
+        case .rename(let old, let new):
+            addIfLong("Now", old)
+            addIfLong("New name", new)
+        case .position(let picture): rest = [.picture(picture)]
+        case .request(let agent, let text, let mode):
+            addIfLong("From", agent)
+            if let mode { add("Mode", mode) }
+            rest = [.text(ApprovalText.exact(text), title: nil)]
+        case .password, .paste, .unclear, .checkFirst: break
+        }
+        if let control {
+            if ApprovalText.line(control.name) != nil || situation == .unclear || press != nil { add("Button", control.name) }
+            if control.row != nil { add("Row", control.row) }
+        } else if situation == .unclear || press != nil {
+            add("Button", nil)
+        }
+        switch address {
+        case .known(let text): add("Address", text)
+        case .unreadable: add("Address", nil)
+        case nil: break
+        }
+        addIfLong("App", app)
+        addIfLong("In window", window)
+        for reason in reasons.compactMap(ApprovalText.line)
+        where !warnings.contains(reason) { facts.append(Fact(name: "Reason", value: reason)) }
+        return (facts.isEmpty ? [] : [.facts(facts)]) + rest
+    }
+
+    var yes: String {
+        switch situation {
+        case .password: "Continue"
+        case .checkFirst: "I checked, continue"
+        default: "Allow once"
+        }
+    }
+
+    var no: String { situation == .checkFirst ? "Not now" : "Don’t allow" }
+
+    /// What the yes button means. Continuing after a sign-in or a look at an
+    /// app allows no step.
+    var yesAnswer: ApprovalAnswer {
+        switch situation {
+        case .password: .signedIn
+        case .checkFirst: .checked
+        default: .allowed
+        }
+    }
+}
+
+extension ApprovalCard.Step {
+    var mayBeSeen: Bool { if case .type(_, _, _, isPrivate: false) = action { true } else { false } }
+
+    var title: String {
+        func name(_ text: String?, _ otherwise: String) -> String {
+            // Steps scroll, so names are never shortened here.
+            ApprovalText.line(text).map { "“\($0)”" } ?? otherwise
+        }
+        return switch action {
+        case .open: "Open " + (ApprovalText.line(app) ?? "an app without a name")
+        case .press(let label): "Press " + name(label, "a button without a name")
+        case .select(let row): "Select " + name(row, "a row without a name")
+        case .type(_, let field, _, _): "Type in " + name(field, "a field without a name")
+        }
+    }
+
+    var place: String {
+        (ApprovalText.line(app) ?? "App without a name") + " · " + (ApprovalText.line(window) ?? "window without a name")
+    }
+}
+
+extension ApprovalText {
+    /// Reasons are the Mac's own sentences and normally short.
+    static func shortReason(_ line: String) -> String {
+        line.count > 140 ? line.prefix(139) + "…" : line
+    }
+}
