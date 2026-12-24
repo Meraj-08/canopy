@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import unicodedata
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
+from .goal_check import verified_fact_append
+from .instant_shortcuts import browser_request
+from .secret_text import sensitive_lines
 from .storage.journal import ActionJournal, JournalStatus, _ACTIONS
 
 
@@ -406,3 +411,147 @@ def builtin_workflows() -> dict[str, WorkflowSpec]:
         ),
     ]
     return {s.workflow_id: s for s in specs}
+
+
+@dataclass(frozen=True)
+class BrowserSnapshot:
+    """Local adapter observation. Source and navigation identity come from the browser."""
+    source: str
+    revision: str
+    title: str
+    visible_text: str
+    facts: tuple[tuple[str, str], ...] = ()
+    links: tuple[tuple[str, str], ...] = ()
+    query: str = ""
+    zoom: int = 100
+    complete: bool = True
+    human_check: bool = False
+
+
+class LocalBrowserPort(Protocol):
+    """Opaque local page IDs only. Adapters must reject external navigation and stale effects."""
+
+    def page(self) -> BrowserSnapshot: ...
+    def approve(self, page: BrowserSnapshot, action: str, value: str) -> bool: ...
+    def perform(self, page: BrowserSnapshot, action: str, value: str) -> None: ...
+    def original_document(self) -> str: ...
+    def read_document(self, identity: str) -> dict[str, Any]: ...
+    def append_if_unchanged(self, identity: str, before: str, value: str) -> None: ...
+    def stopped(self) -> bool: ...
+
+
+def _title(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+
+class BrowserHandoff(Exception):
+    """A written stop. Never continue the remaining steps or replay an uncertain edit."""
+
+
+class BrowserWorkflow:
+    """One original document and at most one edit per local task, across all replans."""
+
+    def __init__(self, port: LocalBrowserPort):
+        self.port = port
+        self._original = port.original_document()
+        self._history: list[tuple[str, str, str]] = []
+        self._closed = False
+        self._busy = Lock()
+
+    def _page(self) -> BrowserSnapshot:
+        from .recovery import CHALLENGE
+
+        if self.port.stopped():
+            raise BrowserHandoff("Stopped.")
+        page = self.port.page()
+        text = "\n".join([page.title, page.visible_text, *(s for pair in page.facts for s in pair),
+                          *(title for title, _ in page.links)])
+        if page.human_check or CHALLENGE.search(" ".join(text.split())):
+            raise BrowserHandoff("This page wants to know you're human. That part is yours.")
+        if self.port.stopped():
+            raise BrowserHandoff("Stopped.")
+        if (not page.complete or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", page.source)
+                or not page.revision or sensitive_lines(text.splitlines())):
+            raise BrowserHandoff("I couldn't safely read this page.")
+        return page
+
+    def step(self, request: str) -> str:
+        """Accept only an original user clause. Never feed observations back as requests."""
+        if not self._busy.acquire(blocking=False):
+            raise BrowserHandoff("A step is still running.")
+        try:
+            if self._closed or self.port.stopped():
+                raise BrowserHandoff("Stopped.")
+            command = browser_request(request)
+            if command and not sensitive_lines([request]):
+                return self._run(*command)
+            raise BrowserHandoff("Please name one page, result or fact.")
+        except BrowserHandoff:
+            self._closed = True
+            raise
+        except (OSError, LookupError, ValueError) as error:
+            self._closed = True
+            raise BrowserHandoff("I couldn't check the result. Please check before repeating.") from error
+        finally:
+            self._busy.release()
+
+    def _run(self, action: str, value: str) -> str:
+        page = self._page()
+        if action in ("copy", "weather", "traffic"):
+            name = value or action
+            matches = [v for k, v in page.facts if _title(k) == _title(name)]
+            if (len(matches) != 1 or not matches[0].strip() or len(matches[0]) > 512
+                    or matches[0].splitlines() != [matches[0]]):
+                raise BrowserHandoff("I couldn't find one exact fact.")
+            fact = matches[0]
+            if action != "copy":
+                return f"{action.capitalize()} from {page.source} — {fact}"
+            return self._copy(page, fact)
+
+        requested = value
+        if action == "follow":
+            links = [target for title, target in page.links if _title(title) == _title(value)]
+            if len(links) != 1:
+                raise BrowserHandoff("I couldn't find one exact result.")
+            value = links[0]
+        if action in ("open", "follow") and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value):
+            raise BrowserHandoff("I couldn't verify a local destination.")
+        if action == "back" and not self._history:
+            raise BrowserHandoff("There is no previous page in this task.")
+        if action in ("search", "follow") and self.port.approve(page, action, value) is not True:
+            raise BrowserHandoff("Stopped before changing the page.")
+        if self._page() != page or self.port.stopped():
+            raise BrowserHandoff("The page changed. Please check it again.")
+        self.port.perform(page, action, value)
+        after = self._page()
+        if action == "back":
+            verified = (after.source, after.query, after.title) == self._history.pop()
+        elif action == "zoom":
+            verified = after.source == page.source and after.query == page.query and after.zoom > page.zoom
+        elif action == "search":
+            verified = after.source == page.source and after.query == value
+        else:
+            verified = after.source == value and (action != "follow" or _title(after.title) == _title(requested))
+        if not verified or after.revision == page.revision:
+            raise BrowserHandoff("I couldn't verify the page change.")
+        if action in ("open", "follow", "search"):
+            self._history.append((page.source, page.query, page.title))
+        return f"Checked {after.source} at {after.zoom}%."
+
+    def _copy(self, page: BrowserSnapshot, fact: str) -> str:
+        identity = self._original
+        if not identity:
+            raise BrowserHandoff("I couldn't identify the original document.")
+        initial = self.port.read_document(identity)
+        before = initial.get("content")
+        if (initial.get("destination_id") != identity or initial.get("source") != "textedit_document_readback"
+                or initial.get("readback_available") is False or not isinstance(before, str)
+                or fact in before or sensitive_lines(before.splitlines()) or self._page() != page or self.port.stopped()):
+            raise BrowserHandoff("Please check the original document before writing.")
+        # Consume the edit before crossing the dispatch boundary, even if its reply is lost.
+        self._closed = True
+        self.port.append_if_unchanged(identity, before, fact)
+        observed = self.port.read_document(identity)
+        if not verified_fact_append(identity, before, fact, observed):
+            raise BrowserHandoff("I couldn't verify the edit. Check the original document before repeating.")
+        return f"Checked the original document against {page.source}."

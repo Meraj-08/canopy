@@ -1124,3 +1124,15 @@ def layout_complete(goal: str, receipts: list[dict], app: str) -> bool:
     return (len(steps) == len(receipts)
             and all(advance_step(steps, row, i) for i, row in enumerate(receipts))
             and _evidence_covers_goal(goal, receipts, app))
+
+
+def verified_fact_append(destination: str, before: str, fact: str, readback: Mapping[str, Any]) -> bool:
+    """Require an explicit identity and preserve whitespace, including the existing prefix."""
+    if not destination or not fact or fact in before or readback.get("destination_id") != destination:
+        return False
+    expected = before + fact
+    if readback.get("content") != expected or expected.count(fact) != 1:
+        return False
+    predicate = EffectPredicate("textedit_exact_content", destination, {"content": expected},
+                                required_source="textedit_document_readback")
+    return verify_post_action_effects([predicate], {destination: readback}).verified

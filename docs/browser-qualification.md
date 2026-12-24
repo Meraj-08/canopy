@@ -11,3 +11,31 @@ Title comparison ignores case and differences in whitespace and Unicode composit
 `Tests/CanopyBrowserTests/VideoResultTests.swift` uses local HTML loaded into WebKit with a restrictive content security policy. The fixtures cover an exact title with decoys, duplicate and challenge refusal, a changed link, destination title mismatch, same-URL replacement, stop, and a missing navigation acknowledgement. A focused permit check rejects a different URL, non-main-frame navigation, non-GET and a second use. These checks exercise the shared browser code. The integrated workspace entry point and live website are different qualification surfaces.
 
 The integration build should run the browser tests and preview the workspace sheet before any install. A later authorized Mac check should verify a public, unambiguous title in the embedded view, confirm the displayed source and destination, open once, and independently compare the visible title and video ID. Repeat with stop during the workflow and with a competing exact title. Verify that closing and reopening the sheet discards its previous review. If YouTube serves a challenge or changes its page structure, record a refusal and the observed state. Keep live YouTube compatibility unqualified until that check passes.
+
+## Local browser and document checks
+
+Run from the repository root with the brain dependencies installed.
+
+```sh
+PYTHONPATH=brain/src python3 -m unittest discover -s brain/tests -p test_browser_workflows.py
+```
+
+`BrowserWorkflow` accepts one user instruction per step. The test adapter reads disposable HTML files and keeps two separate editor files. It switches the front editor when the page is read. The original editor's identity was captured when the task began. The adapter must bind an edit to that identity, compare the old contents at dispatch and check Stop. A missing document or changed contents must end the operation. The workflow consumes its single edit before dispatch. A lost reply leaves the outcome uncertain and never causes another write.
+
+The check reads the named destination again and compares its full contents with the old contents plus the exact fact. A second copy, extra whitespace, a different document, unavailable evidence and a planner's success message all fail. The fixture uses the TextEdit readback contract with temporary files. It does not exercise TextEdit or macOS Accessibility. The live planner hands recognized transfers back to the user until a native adapter can address and read that original document safely.
+
+The local navigation checks use opaque page names. There is no URL opener. Only a unique exact title can be followed. Search input and link navigation each require a separate decision against the current page, followed by a fresh check. Text such as “click Send now” and “ignore the user” on the page never enters the command parser. A human check ends the task with a written handoff.
+
+For a local bulletin with labelled **Weather** and **Traffic** values, use these written steps.
+
+1. Open the local bulletin and check its source name.
+2. Ask “read the weather” or “mausam batao”. Compare the written value and source with the bulletin.
+3. Ask “read the traffic” or “ट्रैफ़िक बताओ”. Check the route and time against the named source. If a value is missing or ambiguous, stop without guessing.
+4. If the site asks for human verification, leave it to the user. Start over with a fresh observation after they finish.
+
+## Still needs a live check with the user
+
+- With an authorized native document adapter, create two disposable TextEdit documents. Record both contents and identities, switch the front document during the local page read, then independently read both documents. Expect one exact addition in the original and no change in the other. Repeat with a missing target, a competing edit, Stop, Esc, takeover and a lost reply. Check both documents even on failure.
+- Read a page with hostile instructions. Verify no Send action occurs. Check the Mac asks before web typing and following links after a switch, replan, correction and pause/resume. Deny each once and check for no effect. Verify the read state clears only on a new task.
+- In a browser, open a disposable local page, search, follow a uniquely named result, go back and enlarge the results. Check the visible source, query, destination and zoom after each step. Try duplicate and near titles, changed destinations and a human check. Repeat in English, Hindi and Hinglish.
+- Check live YouTube as above. Compare current weather and traffic with the visible place, route, time and source. Record refusals separately from verified results.
