@@ -271,7 +271,7 @@ final class SettingsHost: ObservableObject {
         case .refresh: connections.look()
         case .check(let row):
             if ModelAccountCheck(rawValue: row.id) != nil { connections.look(askAbout: row.id) }
-            else if connections.canRetry(row.id) { connections.use(row.id, agreed: false) }
+            else if connections.canRetry(row.id) { connections.retry(row.id) }
             else { connections.look() }
         case .signIn(let row): connections.signIn(row.id)
         case .help(let row): actions.openURL(ModelHelp.page(for: row.id))
@@ -289,6 +289,7 @@ final class SettingsHost: ObservableObject {
                 notice = "Canopy can’t tell which company your saved model uses. Choose another model on the Model page."
                 return
             }
+            if on { connections.cancelOnlineChecks() }
             save { $0.localOnly = on }
         case .goOnline(let shown):
             if !session.confirmOnline(shown) { notice = "Your models changed, so nothing was turned on. Try again." }

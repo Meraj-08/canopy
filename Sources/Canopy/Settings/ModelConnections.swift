@@ -66,7 +66,7 @@ final class ModelConnections: ObservableObject {
     private var states: [String: ModelState] = [:]
     /// Exact models the user agreed to since this app was opened. Used only for Try again.
     private var agreed: Set<String> = []
-    private var reservedUSD = 0.0
+    private var retryPurpose: [String: Purpose] = [:]
     private var lookup: (id: UUID, task: Task<Void, Never>)?
     private var check: (id: UUID, row: String, task: Task<Void, Never>)?
     private var idle: AnyCancellable?
@@ -209,23 +209,30 @@ final class ModelConnections: ObservableObject {
             guard now || agreed.contains(id) else { return nil }
             agreed.insert(id)
         }
+        retryPurpose[id] = purpose
         let token = UUID(), before = entry.row.state
         failed = nil
         states[id] = .checking
         show()
-        let left = session.preferences.value.maxSpendUSD - session.spentUSD - reservedUSD
+        let left = session.remainingAllowance
+        let hold = entry.kind == .key ? left : 0
+        session.replyReservationsUSD += hold
         // Pressing Use on the sheet is the choice to go online for this check.
         let localOnly = entry.company == nil && session.plannerLocalOnly
-        let task = Task { [weak self, checks] in
+        let task = Task { [weak self, checks, session] in
             let result: Result<Double, Error>
-            do { result = .success(try await checks.reply(from: model, localOnly: localOnly, remainingUSD: left)) } catch { result = .failure(error) }
-            guard let self else { return }
+            do {
+                try Task.checkCancellation()
+                guard entry.kind != .key || left > 0 else { throw ModelReplyCheckError.rejected("budget_exceeded") }
+                result = .success(try await checks.reply(from: model, localOnly: localOnly, remainingUSD: left))
+            } catch { result = .failure(error) }
+            session.replyReservationsUSD = max(0, session.replyReservationsUSD - hold)
             // A stopped check may still have cost something.
             switch result {
-            case .success(let amount): self.reservedUSD += amount
-            case .failure(let error): self.reservedUSD += (error as? ModelReplyCheckError)?.reservedUSD ?? 0
+            case .success(let amount): session.replyReservationsUSD += amount
+            case .failure(let error): session.replyReservationsUSD += (error as? ModelReplyCheckError)?.reservedUSD ?? 0
             }
-            guard self.check?.id == token else { return }
+            guard let self, self.check?.id == token else { return }
             self.check = nil
             switch result {
             case .success:
@@ -264,6 +271,15 @@ final class ModelConnections: ObservableObject {
     }
 
     func canRetry(_ id: String) -> Bool { entry(id).map { $0.canUse && ($0.company == nil || agreed.contains(id)) } ?? false }
+
+    func retry(_ id: String) {
+        use(id, agreed: false, as: retryPurpose[id] ?? .main)
+    }
+
+    func cancelOnlineChecks() {
+        if let check, agreed.contains(check.row) { stopCheck() }
+        agreed.removeAll()
+    }
 
     func stopCheck() {
         guard let check else { return }

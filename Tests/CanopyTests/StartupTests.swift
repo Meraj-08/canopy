@@ -12,6 +12,17 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
     private var _answer: Result<Double, any Error> = .success(0)
     private var _asked: [String] = []
     private var _localOnly: [Bool] = []
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var delayReply = false
+    func pauseNextReply() { lock.withLock { delayReply = true } }
+    var isWaiting: Bool { lock.withLock { waiting != nil } }
+    func releaseReply() {
+        lock.withLock {
+            delayReply = false
+            waiting?.resume()
+            waiting = nil
+        }
+    }
     private var _budgets: [Double] = []
     init(_ findings: ModelFindings = ModelFindings()) { _findings = findings }
     var findings: ModelFindings { get { lock.withLock { _findings } } set { lock.withLock { _findings = newValue } } }
@@ -26,6 +37,12 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
     }
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
         lock.withLock { _asked.append(model.providerSpec); _localOnly.append(localOnly); _budgets.append(remainingUSD) }
+        // Simulate a reply that arrives despite cancellation.
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                if delayReply { waiting = continuation } else { continuation.resume() }
+            }
+        }
         return try answer.get()
     }
     func signIn(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("sign in " + plan.rawValue) } }
@@ -58,7 +75,17 @@ final class FakeRunner: FirstTaskRunning {
     var started: [OnboardingRequest] = []
     var works = true
     var stops = 0
-    func start(_ request: OnboardingRequest) async -> Bool { started.append(request); return works }
+    var waitForFocus = false
+    var waitingForFocus: CheckedContinuation<Void, Never>?
+    func start(_ request: OnboardingRequest) async -> Bool {
+        if waitForFocus {
+            await withCheckedContinuation { waitingForFocus = $0 }
+            waitingForFocus = nil
+            guard !Task.isCancelled else { return false }
+        }
+        started.append(request)
+        return works
+    }
     func stop() { stops += 1 }
 }
 
@@ -298,6 +325,22 @@ struct StartupTests {
         }
     }
 
+    @Test func stopWhileWaitingForFocusCancelsSubmission() async throws {
+        try await mac { mac in
+            mac.granted = [.accessibility]
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            run.runner.waitForFocus = true
+            host.send(.start(.guide))
+            try #require(await until { run.runner.waitingForFocus != nil })
+            host.send(.stopTask)
+            run.runner.waitingForFocus?.resume()
+            #expect(await until { run.runner.waitingForFocus == nil })
+            #expect(run.runner.started.isEmpty && run.runner.stops == 1)
+            #expect(!host.screen.task.isRunning)
+        }
+    }
+
     @Test func aTaskThatDidNotStartSaysSo() async throws {
         try await mac { mac in
             mac.granted = [.accessibility]
@@ -447,6 +490,69 @@ struct StartupTests {
         }
     }
 
+    @Test func localOnlyDiscardsALatePaidAnswer() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            run.settings.send(.localOnly(false))
+            run.session.committedUSD = 0.5
+            run.session.hintReservationsUSD = 0.25
+            mac.checks.answer = .success(0.25)
+            mac.checks.pauseNextReply()
+            defer { mac.checks.releaseReply() }
+            let id = "openai:gpt-6-luna"
+            let task = try #require(run.connections.use(id, agreed: true))
+            try #require(await until { mac.checks.isWaiting })
+            #expect(mac.checks.budgets == [1.25])
+            #expect(run.session.remainingAllowance == 0)
+            run.settings.send(.localOnly(true))
+            #expect(task.isCancelled && !run.connections.isChecking)
+            mac.checks.releaseReply()
+            await task.value
+            #expect(run.session.plannerLocalOnly && run.session.preferredPlannerModel == nil)
+            #expect(!run.connections.canRetry(id))
+            #expect(run.session.remainingAllowance == 1)
+            #expect(mac.launch().session.plannerLocalOnly)
+        }
+    }
+
+    @Test func retryKeepsTheBackupRole() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            let main = "gemini:gemini-4-carbon"
+            await run.connections.use(main, agreed: true)?.value
+            for backup in ["openai:gpt-6-luna", "ollama:qwen3-vl:8b"] {
+                mac.checks.answer = .failure(ModelReplyCheckError.rejected("timeout"))
+                await run.connections.use(backup, agreed: true, as: .backup)?.value
+                let entry = try #require(run.connections.entry(backup))
+                mac.checks.answer = .success(0)
+                run.settings.send(.check(entry.row))
+                #expect(await until { !run.connections.isChecking })
+                #expect(run.session.preferredPlannerModel?.providerSpec == main)
+                #expect(run.session.plannerFallback?.providerSpec == backup)
+            }
+        }
+    }
+
+    @Test func taskCannotSpendReplyReservationsTwice() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            mac.checks.answer = .success(0.5)
+            await run.connections.use("openai:gpt-6-luna", agreed: true)?.value
+            let session = run.session
+            session.connectionOffsetUSD = session.outsideTaskUSD
+            session.isRunning = true
+            let report = try #require(BrainServerEvent.parse(jsonString:
+                #"{"type":"budget.update","data":{"calls":1,"input_tokens":1,"output_tokens":1,"spent_usd":0.25,"max_usd":1.5,"remaining_usd":1.25}}"#))
+            await session.handleServerEvent(report)
+            #expect(session.remainingAllowance == 1.25)
+            await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 1.51))
+            #expect(!session.isRunning && session.blocker == .chargesUnclear(canAccept: false))
+        }
+    }
+
     @Test func eachCheckLeavesLessOfTheLimit() async throws {
         await mac { mac in
             let run = mac.launch()
@@ -457,6 +563,7 @@ struct StartupTests {
             await run.connections.use("gemini:gemini-4-carbon", agreed: true)?.value
             await run.connections.use("gemini:gemini-4-carbon", agreed: false)?.value
             #expect(mac.checks.budgets == [2, 1.5, 1.25])
+            #expect(run.session.remainingAllowance == 1)
         }
     }
 
