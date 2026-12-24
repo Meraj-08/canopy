@@ -379,7 +379,7 @@ UPG_DOC_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
     --readiness-path "$READINESS_FILE" \
     --app-bundle "$TMP_APPS/Canopy.app" \
     --json)"
-assert_ok "doctor sees preserved permissions and readiness after upgrade" \
+assert_ok "doctor parses seeded readiness snapshot permissions after upgrade (live TCC verified in clean-Mac checklist)" \
     "$BRAIN_PY" -c '
 import json, sys
 d = json.loads(sys.argv[1])
@@ -389,7 +389,105 @@ assert perms["accessibility"] is True
 assert perms["screen_recording"] is True
 ' "$UPG_DOC_JSON"
 
-# 4. Clear error messages in canopy-doctor.py for missing bundled parts, wrong arch, low disk, offline
+# 3b. Exercise the app'\''s actual Swift persistence and launch-decision code against clean and upgraded stores.
+if command -v swiftc >/dev/null 2>&1; then
+    PROBE_SRC="$TMP_ROOT/PersistenceProbe.swift"
+    PROBE_BIN="$TMP_ROOT/canopy-persistence-probe"
+    cat > "$PROBE_SRC" <<'SWIFT'
+import Foundation
+
+@main
+struct PersistenceProbe {
+    static func fail(_ message: String) -> Never {
+        fputs("PersistenceProbe failed: \(message)\n", stderr)
+        exit(1)
+    }
+
+    static func loadPlistIntoIsolatedDefaults(plistPath: String, suiteName: String) -> UserDefaults {
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            fail("could not create isolated UserDefaults suite")
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        if FileManager.default.fileExists(atPath: plistPath) {
+            guard let data = FileManager.default.contents(atPath: plistPath),
+                  let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                fail("could not decode seeded plist at \(plistPath)")
+            }
+            defaults.setPersistentDomain(dict, forName: suiteName)
+        }
+        return defaults
+    }
+
+    @MainActor
+    static func main() {
+        let args = CommandLine.arguments
+        guard args.count == 4 else {
+            fail("usage: canopy-persistence-probe <clean|upgraded> <plist-path> <history-path>")
+        }
+        let mode = args[1]
+        let plistPath = args[2]
+        let historyPath = args[3]
+        let suiteName = "canopy.install.upgrade.probe.\(UUID().uuidString)"
+        let defaults = loadPlistIntoIsolatedDefaults(plistPath: plistPath, suiteName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let historyURL = URL(fileURLWithPath: historyPath)
+        let hasPriorData = FileManager.default.fileExists(atPath: historyURL.deletingLastPathComponent().deletingLastPathComponent().path)
+        let shouldPresent = FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: hasPriorData)
+        let onboardingStore = OnboardingStore(defaults: defaults)
+        let loadedOnboarding = onboardingStore.load()
+        let conversationStore = ConversationStore(fileURL: historyURL)
+
+        switch mode {
+        case "clean":
+            guard shouldPresent else { fail("clean install should present onboarding") }
+            guard loadedOnboarding == .nothing else { fail("clean install onboarding store should be empty") }
+            guard OnboardingState().opensAtLaunch else { fail("fresh OnboardingState should open at launch") }
+            guard conversationStore.storageError == nil, conversationStore.conversations.isEmpty else {
+                fail("clean install history should be empty without errors")
+            }
+        case "upgraded":
+            guard !shouldPresent else { fail("upgraded install must not reopen FirstRunSetupModel") }
+            guard case .state(let state) = loadedOnboarding else {
+                fail("upgraded install could not load OnboardingStore state")
+            }
+            guard state.ending == .finished, !state.opensAtLaunch else {
+                fail("upgraded OnboardingState did not stay finished/closed at launch")
+            }
+            guard defaults.bool(forKey: "canopy.localOnly") == true,
+                  defaults.string(forKey: "canopy.preferredPlannerModel") == "ollama:qwen2.5" else {
+                fail("upgraded preferences were not preserved")
+            }
+            guard conversationStore.storageError == nil else {
+                fail("upgraded ConversationStore reported storageError: \(conversationStore.storageError ?? "")")
+            }
+            guard conversationStore.conversations.count == 1,
+                  let entry = conversationStore.conversations.first?.entries.first,
+                  entry.goal == "Open TextEdit, create a new blank document, and type Canopy test",
+                  entry.status == .completed,
+                  entry.steps.first?.verification == .verified else {
+                fail("upgraded ConversationStore did not preserve seeded task history")
+            }
+        default:
+            fail("unknown mode \(mode)")
+        }
+    }
+}
+SWIFT
+    assert_ok "compile Swift persistence probe from app sources" \
+        swiftc -swift-version 6 -package-name Canopy -parse-as-library \
+        "$REPO_ROOT"/Sources/CanopyBrainClient/*.swift \
+        "$REPO_ROOT/Sources/Canopy/Onboarding/OnboardingState.swift" \
+        "$REPO_ROOT/Sources/Canopy/ConversationHistoryFile.swift" \
+        "$REPO_ROOT/Sources/Canopy/ConversationStore.swift" \
+        "$PROBE_SRC" -o "$PROBE_BIN"
+    assert_ok "app persistence code opens onboarding and starts empty on clean install" \
+        "$PROBE_BIN" clean "$TMP_ROOT/nonexistent.plist" "$TMP_ROOT/no-history/Conversations/history.json"
+    assert_ok "app persistence code loads upgraded settings, keeps onboarding closed, and reads saved history" \
+        "$PROBE_BIN" upgraded "$PREFS_PLIST" "$HISTORY_FILE"
+fi
+
+# 4. Clear error messages in canopy-doctor.py for missing bundled parts (core & staged), wrong arch, low disk, offline
 BROKEN_APP="$TMP_ROOT/broken-app/Canopy.app"
 mkdir -p "$(dirname "$BROKEN_APP")"
 cp -R "$TMP_APPS/Canopy.app" "$BROKEN_APP"
@@ -407,6 +505,62 @@ by_id = {c["id"]: c for c in d["environment_checks"]}
 assert by_id["bundled_parts"]["status"] == "blocked"
 assert "Freefall-LICENSE.txt" in by_id["bundled_parts"]["message"]
 ' "$MISSING_PART_JSON"
+
+BROKEN_STAGED_PY="$TMP_ROOT/broken-staged-py/Canopy.app"
+mkdir -p "$(dirname "$BROKEN_STAGED_PY")"
+cp -R "$TMP_APPS/Canopy.app" "$BROKEN_STAGED_PY"
+rm -rf "$BROKEN_STAGED_PY/Contents/Resources/python"
+MISSING_PY_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
+    --readiness-path "$READINESS_FILE" \
+    --app-bundle "$BROKEN_STAGED_PY" \
+    --json || true)"
+assert_ok "doctor reports missing bundled python3 when runtime-manifest declares bundled python" \
+    "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "blocked", d["status"]
+by_id = {c["id"]: c for c in d["environment_checks"]}
+assert by_id["bundled_parts"]["status"] == "blocked"
+assert "python/bin/python3" in by_id["bundled_parts"]["message"]
+' "$MISSING_PY_JSON"
+
+BROKEN_STAGED_SUMS="$TMP_ROOT/broken-staged-sums/Canopy.app"
+mkdir -p "$(dirname "$BROKEN_STAGED_SUMS")"
+cp -R "$TMP_APPS/Canopy.app" "$BROKEN_STAGED_SUMS"
+rm -f "$BROKEN_STAGED_SUMS/Contents/Resources/SHA256SUMS"
+MISSING_SUMS_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
+    --readiness-path "$READINESS_FILE" \
+    --app-bundle "$BROKEN_STAGED_SUMS" \
+    --json || true)"
+assert_ok "doctor reports missing SHA256SUMS in staged runtime" \
+    "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "blocked", d["status"]
+by_id = {c["id"]: c for c in d["environment_checks"]}
+assert by_id["bundled_parts"]["status"] == "blocked"
+assert "SHA256SUMS" in by_id["bundled_parts"]["message"]
+' "$MISSING_SUMS_JSON"
+
+UNSTAGED_DEV="$TMP_ROOT/unstaged-dev/Canopy.app"
+mkdir -p "$(dirname "$UNSTAGED_DEV")"
+cp -R "$TMP_APPS/Canopy.app" "$UNSTAGED_DEV"
+rm -rf "$UNSTAGED_DEV/Contents/Resources/python" \
+       "$UNSTAGED_DEV/Contents/Resources/brain" \
+       "$UNSTAGED_DEV/Contents/Resources/runtime-manifest.json" \
+       "$UNSTAGED_DEV/Contents/Resources/SHA256SUMS"
+codesign --force --sign - "$UNSTAGED_DEV" >/dev/null 2>&1
+UNSTAGED_DEV_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
+    --readiness-path "$READINESS_FILE" \
+    --app-bundle "$UNSTAGED_DEV" \
+    --json)"
+assert_ok "doctor preserves support for unstaged developer builds" \
+    "$BRAIN_PY" -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["environment_checks"]}
+assert by_id["bundled_parts"]["status"] == "ready", by_id
+' "$UNSTAGED_DEV_JSON"
 
 WRONG_ARCH_APP="$TMP_ROOT/wrong-arch-app/Canopy.app"
 mkdir -p "$(dirname "$WRONG_ARCH_APP")"

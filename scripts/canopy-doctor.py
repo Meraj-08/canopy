@@ -172,6 +172,40 @@ def _collect_environment_checks(
             ):
                 if not (bundle / rel).exists():
                     missing_parts.append(rel)
+
+            res_dir = bundle / "Contents" / "Resources"
+            manifest_path = res_dir / "runtime-manifest.json"
+            sums_path = res_dir / "SHA256SUMS"
+            brain_dir = res_dir / "brain"
+            py_dir = res_dir / "python"
+
+            # Staged/self-contained builds must keep all staged runtime files;
+            # unstaged developer builds (with none of these artifacts) stay valid.
+            is_staged_build = any(p.exists() for p in (manifest_path, sums_path, brain_dir, py_dir))
+            if is_staged_build:
+                for rel in (
+                    "Contents/Resources/runtime-manifest.json",
+                    "Contents/Resources/SHA256SUMS",
+                    "Contents/Resources/brain/pyproject.toml",
+                    "Contents/Resources/brain/src/canopy_brain/__init__.py",
+                    "Contents/Resources/brain/src/canopy_brain/cli.py",
+                ):
+                    if not (bundle / rel).exists():
+                        missing_parts.append(rel)
+
+                py_declared_bundled = False
+                if manifest_path.is_file():
+                    try:
+                        m_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        py_declared_bundled = (m_data.get("python") or {}).get("bundled") is True
+                    except (OSError, json.JSONDecodeError):
+                        pass
+
+                if py_declared_bundled or py_dir.exists():
+                    bundled_py = py_dir / "bin" / "python3"
+                    if not (bundled_py.is_file() and os.access(bundled_py, os.X_OK)):
+                        missing_parts.append("Contents/Resources/python/bin/python3")
+
             if missing_parts:
                 add_check(
                     "bundled_parts",

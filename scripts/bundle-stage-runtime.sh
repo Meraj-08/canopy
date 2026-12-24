@@ -192,16 +192,7 @@ copy_python_runtime() {
         return 1
     fi
 
-    local ver=""
-    ver="$("$src_py" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}")' 2>/dev/null || true)"
-    if [[ -z "$ver" ]] || ! version_at_least "$ver" 3 11; then
-        record_check "stage_python_runtime" "fail" \
-            "Python runtime version '${ver:-unknown}' is below required 3.11+." \
-            "Provide a relocatable Python 3.11 or newer runtime."
-        return 1
-    fi
-
-    # Verify bundled Python binary processor architecture matches TARGET_ARCH when Mach-O.
+    # Verify bundled Python binary processor architecture passively before executing it.
     local py_arch_err=""
     py_arch_err="$(/usr/bin/python3 - "$src_py" "$TARGET_ARCH" <<'PY'
 import struct, sys
@@ -245,6 +236,15 @@ PY
         record_check "stage_python_arch" "fail" \
             "$py_arch_err" \
             "Supply a Python 3.11+ runtime built for $TARGET_ARCH (or universal2)."
+        return 1
+    fi
+
+    local ver=""
+    ver="$("$src_py" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}")' 2>/dev/null || true)"
+    if [[ -z "$ver" ]] || ! version_at_least "$ver" 3 11; then
+        record_check "stage_python_runtime" "fail" \
+            "Python runtime version '${ver:-unknown}' is below required 3.11+." \
+            "Provide a relocatable Python 3.11 or newer runtime."
         return 1
     fi
 

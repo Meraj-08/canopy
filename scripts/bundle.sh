@@ -1462,7 +1462,7 @@ PLIST
             fi
             "$SCRIPT_DIR/bundle-stage-runtime.sh" "${stage_args[@]}"
             sign_nested_runtime_binaries "$bundle/Contents/Resources/python"
-            refresh_args=(--dest "$bundle/Contents/Resources" --refresh-checksums)
+            refresh_args=(--dest "$bundle/Contents/Resources" --refresh-checksums --target-arch "$HOST_ARCH")
             if [[ "$ALLOW_DEV_PATHS" -eq 1 ]]; then
                 refresh_args+=(--allow-dev-paths)
             fi

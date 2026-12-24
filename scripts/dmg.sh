@@ -551,36 +551,69 @@ fi
 check_output_label "$OUTPUT_DMG" || true
 verify_bundle_dir "$BUNDLE_DIR" "source" || true
 
-check_dmg_disk_space() {
-    local target_dir="$1" bundle_dir="$2"
+probe_volume_info() {
+    local target_dir="$1"
     local probe_dir="$target_dir"
     while [[ ! -d "$probe_dir" && "$probe_dir" != "/" ]]; do
         probe_dir="$(dirname "$probe_dir")"
     done
+    df -Pm "$probe_dir" 2>/dev/null | awk 'NR==2 {print $1 "\t" $4}'
+}
+
+check_dmg_disk_space() {
+    local output_dir="$1" work_dir="$2" bundle_dir="$3"
     local bundle_mb=64
     if [[ -d "$bundle_dir/Canopy.app" ]]; then
         bundle_mb="$(du -sm "$bundle_dir/Canopy.app" 2>/dev/null | awk '{print $1}')"
         [[ "$bundle_mb" =~ ^[0-9]+$ ]] || bundle_mb=64
     fi
-    local need_mb="${CANOPY_MIN_FREE_MB:-$((bundle_mb * 2 + 128))}"
-    [[ "$need_mb" -ge 256 ]] || need_mb=256
-    local avail_mb=""
-    if [[ -n "${CANOPY_AVAILABLE_DISK_MB:-}" ]]; then
-        avail_mb="$CANOPY_AVAILABLE_DISK_MB"
-    else
-        avail_mb="$(df -Pm "$probe_dir" 2>/dev/null | awk 'NR==2 {print $4}')"
+    local work_need_mb="${CANOPY_MIN_FREE_MB:-$((bundle_mb * 2 + 128))}"
+    [[ "$work_need_mb" -ge 256 ]] || work_need_mb=256
+    local out_need_mb="${CANOPY_MIN_FREE_MB:-$((bundle_mb + 64))}"
+    [[ "$out_need_mb" -ge 128 ]] || out_need_mb=128
+
+    local work_info out_info work_dev out_dev work_avail_mb out_avail_mb
+    work_info="$(probe_volume_info "$work_dir")"
+    out_info="$(probe_volume_info "$output_dir")"
+    work_dev="${work_info%%$'\t'*}"
+    work_avail_mb="${work_info#*$'\t'}"
+    out_dev="${out_info%%$'\t'*}"
+    out_avail_mb="${out_info#*$'\t'}"
+
+    if [[ -n "${CANOPY_WORK_AVAILABLE_DISK_MB:-}" ]]; then
+        work_avail_mb="$CANOPY_WORK_AVAILABLE_DISK_MB"
+    elif [[ -n "${CANOPY_AVAILABLE_DISK_MB:-}" ]]; then
+        work_avail_mb="$CANOPY_AVAILABLE_DISK_MB"
     fi
-    if [[ "$avail_mb" =~ ^[0-9]+$ ]] && [[ "$avail_mb" -lt "$need_mb" ]]; then
+    if [[ -n "${CANOPY_OUTPUT_AVAILABLE_DISK_MB:-}" ]]; then
+        out_avail_mb="$CANOPY_OUTPUT_AVAILABLE_DISK_MB"
+    elif [[ -n "${CANOPY_AVAILABLE_DISK_MB:-}" ]]; then
+        out_avail_mb="$CANOPY_AVAILABLE_DISK_MB"
+    fi
+
+    if [[ "$work_avail_mb" =~ ^[0-9]+$ ]] && [[ "$work_avail_mb" -lt "$work_need_mb" ]]; then
         record_check "dmg_disk_space" "fail" \
-            "Not enough free disk space to build the disk image (${avail_mb} MB free, need at least ${need_mb} MB)." \
-            "Free disk space on this Mac and try again."
+            "Not enough free disk space on the DMG work volume (${work_avail_mb} MB free at ${work_dir}, need at least ${work_need_mb} MB)." \
+            "Free disk space on the temporary/work volume (or set TMPDIR to a volume with enough space) and try again."
         return 1
     fi
-    record_check "dmg_disk_space" "pass" \
-        "Sufficient free disk space for DMG packaging (${avail_mb:-unknown} MB free, need ${need_mb} MB)."
+
+    if [[ "$out_dev" != "$work_dev" || -n "${CANOPY_OUTPUT_AVAILABLE_DISK_MB:-}" ]]; then
+        if [[ "$out_avail_mb" =~ ^[0-9]+$ ]] && [[ "$out_avail_mb" -lt "$out_need_mb" ]]; then
+            record_check "dmg_disk_space" "fail" \
+                "Not enough free disk space on the DMG output volume (${out_avail_mb} MB free at ${output_dir}, need at least ${out_need_mb} MB)." \
+                "Free disk space on the output volume and try again."
+            return 1
+        fi
+        record_check "dmg_disk_space" "pass" \
+            "Sufficient free disk space for DMG packaging (work: ${work_avail_mb:-unknown} MB free / need ${work_need_mb} MB; output: ${out_avail_mb:-unknown} MB free / need ${out_need_mb} MB)."
+    else
+        record_check "dmg_disk_space" "pass" \
+            "Sufficient free disk space for DMG packaging (${work_avail_mb:-unknown} MB free, need ${work_need_mb} MB)."
+    fi
 }
 
-check_dmg_disk_space "$(dirname "$OUTPUT_DMG")" "$BUNDLE_DIR" || true
+check_dmg_disk_space "$(dirname "$OUTPUT_DMG")" "$TMP_WORK" "$BUNDLE_DIR" || true
 
 if [[ "$DMG_MODE" == "dry-run" ]]; then
     record_check "dry_run_no_write" "pass" "Dry run complete; no DMG created at $OUTPUT_DMG."

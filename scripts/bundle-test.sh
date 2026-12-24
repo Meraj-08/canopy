@@ -616,5 +616,27 @@ STAGE_LOW_DISK="$TMP_ROOT/stage-low-disk/Resources"
 assert_fail "low disk space fails bundle-stage-runtime.sh" \
     env CANOPY_AVAILABLE_DISK_MB=64 "$STAGE_SCRIPT" --repo-root "$REPO_ROOT" --dest "$STAGE_LOW_DISK" --skip-runtime-copy --json
 
+# 18. Passive processor check runs before executing candidate Python runtime.
+BAD_ARCH_PY="$TMP_ROOT/bad-arch-python"
+mkdir -p "$BAD_ARCH_PY/bin"
+/usr/bin/python3 - "$BAD_ARCH_PY/bin/python3" <<'PY'
+import struct, sys
+from pathlib import Path
+# Non-executable-code Mach-O header for x86_64; fails on arm64 without invoking binary.
+Path(sys.argv[1]).write_bytes(struct.pack("<IiiIIII", 0xFEEDFACF, 0x01000007, 3, 2, 0, 0, 0))
+PY
+chmod +x "$BAD_ARCH_PY/bin/python3"
+STAGE_BAD_ARCH="$TMP_ROOT/stage-bad-arch/Resources"
+BAD_ARCH_STAGE_JSON="$("$STAGE_SCRIPT" --repo-root "$REPO_ROOT" --dest "$STAGE_BAD_ARCH" --python-runtime "$BAD_ARCH_PY" --target-arch arm64 --json || true)"
+assert_ok "bundle-stage-runtime.sh checks Mach-O processor before executing Python" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["stage_python_arch"]["status"] == "fail", by_id
+assert "does not match target processor arm64" in by_id["stage_python_arch"]["message"], by_id
+assert "stage_python_runtime" not in by_id, by_id
+' "$BAD_ARCH_STAGE_JSON"
+
 echo "Offline packaging tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

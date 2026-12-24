@@ -309,5 +309,29 @@ assert by_id["dmg_disk_space"]["status"] == "fail", by_id
 assert "Not enough free disk space" in by_id["dmg_disk_space"]["message"], by_id
 ' "$LOW_DMG_JSON"
 
+LOW_WORK_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+    CANOPY_WORK_AVAILABLE_DISK_MB=64 CANOPY_OUTPUT_AVAILABLE_DISK_MB=10000 \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-lowwork-adhoc.dmg" --mode ad-hoc --dry-run --json || true)"
+assert_ok "low disk space on DMG work volume fails preflight even when output volume has space" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["dmg_disk_space"]["status"] == "fail", by_id
+assert "work volume" in by_id["dmg_disk_space"]["message"], by_id
+' "$LOW_WORK_JSON"
+
+LOW_OUT_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+    CANOPY_WORK_AVAILABLE_DISK_MB=10000 CANOPY_OUTPUT_AVAILABLE_DISK_MB=64 \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-lowout-adhoc.dmg" --mode ad-hoc --dry-run --json || true)"
+assert_ok "low disk space on DMG output volume fails preflight independently" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["dmg_disk_space"]["status"] == "fail", by_id
+assert "output volume" in by_id["dmg_disk_space"]["message"], by_id
+' "$LOW_OUT_JSON"
+
 echo "Offline DMG tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
