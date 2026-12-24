@@ -3,7 +3,7 @@
   "git": {
     "deploymentEnabled": {
       "**": false,
-      "main": true,
+      "website-live": true,
       "**/website-*": true
     }
   }
