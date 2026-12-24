@@ -480,6 +480,38 @@ fn half_upgrade_header_hits_the_same_deadline() {
 }
 
 #[test]
+fn a_continuous_burst_returns_at_the_poll_deadline() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        // One legal binary frame, written without pause. The poll must return
+        // while bytes are still arriving.
+        let mut header = vec![0x82, 127];
+        header.extend_from_slice(&4_000_000u64.to_be_bytes());
+        let _ = stream.write_all(&header);
+        let chunk = vec![0u8; 64 * 1024];
+        let until = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < until {
+            if stream.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+    });
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    session.set_read_timeout(Duration::from_millis(100)).unwrap();
+    let started = Instant::now();
+    let notice = session.poll();
+    let elapsed = started.elapsed();
+    // The frame may finish, or the poll may time out. Either way the read has
+    // to come back while the peer is still writing. A drain that waits for a
+    // quiet socket stays inside this call until the writer stops.
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "poll stayed inside the read for {elapsed:?}: {notice:?}"
+    );
+    session.disconnect();
+}
+
+#[test]
 fn bytes_shorter_than_the_poll_still_yield() {
     let url = serve(|mut stream| {
         accept_session(&mut stream, TOKEN);

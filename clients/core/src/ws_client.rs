@@ -373,14 +373,17 @@ impl LoopbackWsClient {
     }
 
     fn drain_ready(&mut self) -> io::Result<()> {
-        // A zero timeout is rejected. Non-blocking reads take bytes already queued,
-        // including a second frame that arrived with the first, then the poll timeout returns.
+        // One chunk, then the caller parses and checks the deadline. A peer that
+        // keeps the socket readable must not hold this call open.
         self.stream.set_nonblocking(true)?;
         let mut chunk = [0u8; 4096];
         let drained = loop {
             match self.stream.read(&mut chunk) {
                 Ok(0) => break Ok(()),
-                Ok(count) => self.pending.extend_from_slice(&chunk[..count]),
+                Ok(count) => {
+                    self.pending.extend_from_slice(&chunk[..count]);
+                    break Ok(());
+                }
                 Err(err) if read_timed_out(&err) => break Ok(()),
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => break Err(err),
