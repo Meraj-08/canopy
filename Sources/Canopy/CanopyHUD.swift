@@ -351,6 +351,19 @@ struct CanopyHUD: View {
                     liveSession.draft.reviewShortcut(text)
                 })
             }
+            if liveSession.voiceDraftReview.stage == .available {
+                Button("Review voice suggestion") {
+                    if liveSession.revealVoiceDraft() { focusComposer() }
+                }
+                .buttonStyle(.link)
+            }
+            if liveSession.voiceDraftReview.stage == .editing {
+                Text("Check the suggested command before submitting.")
+                    .font(.caption)
+                    .foregroundStyle(Color.commandDetail(scheme))
+                Button("Discard", action: liveSession.discardVoiceDraft)
+                    .buttonStyle(.link)
+            }
             ConnectedCommandPanel(
                 session: liveSession,
                 openPip: { expanded = true },

@@ -151,6 +151,17 @@ struct PanelSessionFactsTests {
         let prompt = panel.range(of: "You paused at least five minutes ago")
         #expect(steps != nil && prompt != nil && steps!.lowerBound < prompt!.lowerBound)
         #expect(panel.contains(".frame(maxHeight: 140)"))
+        #expect(panel.contains("if session.lessonPaused"))
+        #expect(panel.contains("session.toggleLessonPause()"))
+        #expect(panel.contains("Button(\"Pause\")"))
+        #expect(panel.contains("Button(\"You do it\")"))
+        let hud = try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "Sources/Canopy/CanopyHUD.swift"), encoding: .utf8)
+        #expect(hud.contains("Button(\"Review voice suggestion\")"))
+        #expect(hud.contains("liveSession.revealVoiceDraft()"))
+        #expect(hud.contains("Check the suggested command before submitting."))
+        #expect(hud.contains("Button(\"Discard\", action: liveSession.discardVoiceDraft)"))
     }
 
     @Test func clickToTalkStaysOffWhileHoldToTalkIsOn() {

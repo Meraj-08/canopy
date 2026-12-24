@@ -65,8 +65,11 @@ struct PanelConnection {
             pending = true
             session.emergencyStop(reason: "Stopped")
         case .continueTask:
-            // Resume is its own command. It must not replace a typed correction.
-            if session.drivePause.reviewing {
+            // A paused lesson is still running, so an ordinary Resume command is refused.
+            if session.lessonPaused {
+                session.toggleLessonPause()
+            } else if session.drivePause.reviewing {
+                // Resume is its own command. It must not replace a typed correction.
                 session.confirmPausedTask()
             } else {
                 _ = session.submitCommand("Resume", mode: session.activeMode, notes: nil)
@@ -170,6 +173,27 @@ private final class PanelTalkAttachment: @unchecked Sendable {
 }
 
 /// A permission or recognition failure from click-to-talk. Empty while the session is quiet.
+/// Pause and handoff stay reachable while a guided lesson waits for a click.
+struct LessonPanelControls: View {
+    @ObservedObject var session: LiveSessionController
+
+    var body: some View {
+        if session.waitingForLessonClick || session.canHandoffLesson {
+            HStack(spacing: 8) {
+                if session.waitingForLessonClick {
+                    Button("Pause") { session.toggleLessonPause() }
+                        .help("Pause this lesson")
+                }
+                if session.canHandoffLesson {
+                    Button("You do it") { session.requestLessonHandoff() }
+                        .help("Ask Pip to take over from this step")
+                }
+            }
+            .padding(.horizontal, 14)
+        }
+    }
+}
+
 struct VoiceFailureLine: View {
     @ObservedObject var voice: VoiceSession
 
@@ -276,6 +300,7 @@ struct ConnectedCommandPanel: View {
         let link = connection
         VStack(alignment: .leading, spacing: 4) {
             VoiceFailureLine(voice: session.reviewedVoice)
+            LessonPanelControls(session: session)
             CommandPanel(state: link.state, mode: panelMode, text: link.draftText,
                      notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
                      notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice),
