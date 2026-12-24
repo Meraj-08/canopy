@@ -47,7 +47,7 @@ struct CanopyHUD: View {
     @ComposerPoseState private var composerPose = .lowered
     @ComposerSizeState private var composerSize = .zero
     @StateObject private var appNotesEditor = AppNotesReviewEditor()
-    @State private var pipMode = PipMode.act
+    @KitState private var pipMode = PipMode.act
 
     init(liveSession: LiveSessionController, expanded: Binding<Bool>, openWorkspace: @escaping () -> Void,
          openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void,

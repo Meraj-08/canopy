@@ -55,7 +55,7 @@ private struct MenuBarHost: View {
     var openSetup: () -> Void
     var openSettings: () -> Void
     @StateObject private var presentation = MenuBarPresentation()
-    @State private var pipMode = PipMode.act
+    @KitState private var pipMode = PipMode.act
 
     var body: some View {
         VStack(spacing: 0) {

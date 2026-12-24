@@ -115,7 +115,7 @@ struct ConnectedCommandPanel: View {
     var openSettings: () -> Void
     var hidePip: () -> Void
     var closePanel: () -> Void
-    @State private var stopPending = false
+    @KitState private var stopPending = false
 
     var body: some View {
         let link = connection
@@ -150,7 +150,7 @@ struct ConnectedMenuBar: View {
     var openPip: () -> Void
     var openHistory: () -> Void
     var openSettings: () -> Void
-    @State private var stopPending = false
+    @KitState private var stopPending = false
 
     var body: some View {
         let link = PanelConnection(session: session, stopPending: stopPending, mode: mode, openPip: openPip,
