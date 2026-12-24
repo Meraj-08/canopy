@@ -32,6 +32,12 @@ struct GeneralActionAccess {
         return clean.range(of: prefix, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
+    /// Continuous speech goes straight to the helper, so the lesson capability
+    /// must be present before we know the first spoken goal.
+    static func needsTeachingConnection(idle: Bool, general: Bool, listening: Bool, goal: String) -> Bool {
+        idle && general && (listening || startsLesson(goal))
+    }
+
     enum Reuse: Equatable { case idle, ready, limited, stop }
 
     func reuse(general: Bool) -> Reuse {
@@ -49,6 +55,14 @@ struct GeneralActionAccess {
 }
 
 extension LiveSessionController {
+    /// Retire the previous socket before the caller captures its generation.
+    func prepareForTeaching(listening: Bool = false, goal: String = "") {
+        guard activeMode == .drive, GeneralActionAccess.needsTeachingConnection(
+            idle: !isRunning && !nativeActionPending && currentTurn == nil && grant == nil,
+            general: executor?.generalActions == true, listening: listening, goal: goal) else { return }
+        detachSession()
+    }
+
     func generalAccess(localOwner: Bool? = nil, reviewing: Bool = false) -> GeneralActionAccess {
         let effective = preferences.effective
         return GeneralActionAccess(

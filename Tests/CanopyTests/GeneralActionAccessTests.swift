@@ -97,6 +97,19 @@ struct GeneralActionAccessTests {
         #expect(card.warnings.contains(ApprovalCard.othersMaySee))
     }
 
+    @Test func listeningAfterGeneralDriveNeedsANewTeachingConnection() {
+        func reconnect(_ general: Bool, _ listening: Bool, _ goal: String, idle: Bool = true) -> Bool {
+            GeneralActionAccess.needsTeachingConnection(idle: idle, general: general, listening: listening, goal: goal)
+        }
+        #expect(!reconnect(true, true, "", idle: false))
+        #expect(!reconnect(true, false, "Teach me how to show the sidebar", idle: false))
+        #expect(reconnect(true, true, ""))
+        #expect(!reconnect(false, true, ""))
+        #expect(!reconnect(true, false, "Show the sidebar"))
+        #expect(reconnect(true, false, "Teach me how to show the sidebar"))
+        #expect(!reconnect(false, false, "Teach me how to show the sidebar"))
+    }
+
     @Test func driveLessonsRequireTheLimitedTeachingConnection() {
         for goal in ["Pip, teach me how to show the sidebar and toolbar in Finder",
                      "Canopy: please teach me how to remove the background in Photoshop",

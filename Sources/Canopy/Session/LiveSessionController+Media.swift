@@ -20,6 +20,7 @@ extension LiveSessionController {
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
         discardPausedTask()
+        prepareForTeaching(listening: true)
         requestedVoice = route
         micEnabled = true
         statusLine = "Confirming local \(route.modelTitle)…"

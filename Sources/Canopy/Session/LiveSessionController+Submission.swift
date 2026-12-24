@@ -126,9 +126,7 @@ extension LiveSessionController {
         selectMode(mode)
         // A general connection never negotiated lesson.v1. Retire it while
         // idle, before reserving this request or capturing its generation.
-        if mode == .drive, executor?.generalActions == true, GeneralActionAccess.startsLesson(trimmed) {
-            detachSession()
-        }
+        prepareForTeaching(goal: trimmed)
         guard beginTurn(goal: trimmed, target: target, mode: mode, transientReply: notes != nil) else { return false }
         if continuation { taskView.steps = Self.visibleSteps(taskSteps, running: false) }
         tracingTextEdit = textEditEntry
