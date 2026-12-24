@@ -136,6 +136,49 @@ struct GeneralActionAccessTests {
         session.micEnabled = false
     }
 
+    @Test(arguments: [true, false])
+    func sharingStaysLimitedWhenATypedTurnJoinsStartup(turnBeforeAttempt: Bool) async throws {
+        let domain = "MediaStartup." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
+        defer {
+            defaults.removePersistentDomain(forName: domain)
+            try? FileManager.default.removeItem(at: file)
+        }
+        let target = try #require(DesktopTarget(pid: 100_001, bundle: "test.fixture",
+                                               window: AXUIElementCreateApplication(100_001)))
+        let session = LiveSessionController(defaults: defaults, foreground: { target },
+                                            conversations: ConversationStore(fileURL: file))
+        session.activeMode = .drive
+        let previous = DesktopActionExecutor(ownerToken: "fixture")
+        previous.generalActions = true
+        session.executor = previous
+        session.prepareForTeaching(startingMedia: .screen)
+        let stream = WindowFrameStream(target: target, authorized: { false }, lostConsent: {})
+        session.windowStream = stream
+        session.screenCaptureEnabled = true
+        func join() throws {
+            let started = session.beginTurn(goal: "Show the toolbar", target: target, mode: .drive)
+            try #require(started)
+        }
+        if turnBeforeAttempt { try join() }
+        var pending = session.initialNegotiation()
+        await Task.yield()
+        if !turnBeforeAttempt { try join() }
+        #expect(pending.mediaFirst && pending.limited)
+        let retry = pending.retryLimited(requested: false, admitted: false)
+        #expect(!retry && pending.limited)
+        let executor = DesktopActionExecutor(ownerToken: "new")
+        executor.generalActions = !pending.limited
+        session.executor = executor
+        session.finishTurn(.completed, summary: "Toolbar visible")
+        session.prepareForTeaching(startingMedia: .microphone)
+        #expect(session.executor === executor && !executor.generalActions)
+        #expect(session.screenCaptureEnabled && session.windowStream === stream)
+        session.setScreenCaptureEnabled(false)
+        #expect(!session.screenCaptureEnabled && session.windowStream == nil && pending.limited)
+    }
+
     @Test func listeningAfterGeneralDriveNeedsANewTeachingConnection() {
         func reconnect(_ general: Bool, _ listening: Bool, _ goal: String, idle: Bool = true) -> Bool {
             GeneralActionAccess.needsTeachingConnection(idle: idle, general: general, startingMedia: listening ? .microphone : nil, goal: goal)

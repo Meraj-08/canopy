@@ -11,7 +11,13 @@ import SwiftUI
 /// One negotiation per connection attempt. A retry must only request the
 /// basic action set, even if the missing native condition recovers.
 struct GeneralActionNegotiation {
-    private(set) var limited = false
+    let mediaFirst: Bool
+    private(set) var limited: Bool
+
+    init(mediaFirst: Bool = false) {
+        self.mediaFirst = mediaFirst
+        limited = mediaFirst
+    }
 
     mutating func retryLimited(requested: Bool, admitted: Bool) -> Bool {
         guard requested, !admitted, !limited else { return false }
@@ -133,6 +139,12 @@ extension LiveSessionController {
             saved.providerChain == effective.providerChain && saved.preferredPlannerModel == effective.preferredPlannerModel
     }
 
+    /// Media is enabled synchronously, before its startup task is scheduled.
+    /// A typed turn can arrive before that task runs or while the helper starts.
+    func initialNegotiation() -> GeneralActionNegotiation {
+        GeneralActionNegotiation(mediaFirst: !external && (liveEnabled || currentTurn == nil))
+    }
+
     func ensureConnected(mode: BrainExecutionMode) async throws {
         if let routeRefusal { throw BrainProtocolError.invalidEnvelope(routeRefusal) }
         if !grantsStillCurrent {
@@ -162,7 +174,8 @@ extension LiveSessionController {
         if let pending = connectionAttempt { return try await pending.value }
         connectionState = .connecting
         let current = generation
-        let pending = Task { try await self.connect(mode: mode) }
+        let initial = initialNegotiation()
+        let pending = Task { try await self.connect(mode: mode, initial: initial) }
         connectionAttempt = pending
         defer {
             if generation == current {
@@ -177,7 +190,7 @@ extension LiveSessionController {
         authority === gate && gate.isActive && !Task.isCancelled && grantsStillCurrent
     }
 
-    private func connect(mode: BrainExecutionMode) async throws {
+    private func connect(mode: BrainExecutionMode, initial: GeneralActionNegotiation) async throws {
         try Task.checkCancellation()
         let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
         guard !preferences.unreadable else {
@@ -281,9 +294,8 @@ extension LiveSessionController {
             throw BrainProtocolError.invalidEnvelope("Start Canopy's authenticated local brain")
         }
         guard gate.isActive else { throw CancellationError() }
-        let startedWithoutTask = currentTurn == nil && !external
         let conn: BrainConnection
-        var negotiation = GeneralActionNegotiation()
+        var negotiation = initial
         let deadline = ContinuousClock.now + .seconds(6)
         while true {
             let candidate = BrainConnection(url: plan.websocketURL, ownerToken: ownerToken, authority: gate)
@@ -346,7 +358,7 @@ extension LiveSessionController {
                 throw CancellationError()
             }
             let native = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
-            native.startedWithoutTask = startedWithoutTask
+            native.startedWithoutTask = negotiation.mediaFirst
             native.generalActions = DesktopActionExecutor.allowsGeneralActions(
                 requested: general && generalAccess(localOwner: localOwner).allowed, granted: granted,
                 paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
@@ -359,7 +371,7 @@ extension LiveSessionController {
             }
             recordConnectedProviders(handshake?.providers ?? [])
             self.maxUSD = min(savedCap, previousSpendUSD + (handshake?.maxSpendUSD ?? maxSpendUSD))
-            if mode == .drive && !native.generalActions { explainLimitedDrive() }
+            if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
             executor = native
             connectedMode = mode
             conn = candidate
