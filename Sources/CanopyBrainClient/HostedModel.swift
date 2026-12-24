@@ -182,6 +182,10 @@ public struct HostedLaunchApproval: Sendable {
         self.revision = revision
     }
 
+    public func isCurrent(in secrets: any SecretStoring) -> Bool {
+        secrets.keyRevision(for: model.keychainAccount) == revision
+    }
+
     public func approvedModel(for record: Preferences.Record, chain: String,
                               secrets: any SecretStoring) -> HostedModel? {
         let routes = record.plannerRoutes
@@ -189,7 +193,7 @@ public struct HostedLaunchApproval: Sendable {
               routes.providers == [chain], routes.fallback == nil, routes.paired.isEmpty,
               chain == model.selection.providerSpec,
               HostedModel(selection: model.selection, server: record.compatibleServer) == model,
-              secrets.keyRevision(for: model.keychainAccount) == revision else { return nil }
+              isCurrent(in: secrets) else { return nil }
         return model
     }
 }
