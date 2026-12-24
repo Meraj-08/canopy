@@ -24,7 +24,16 @@ struct ModelReplyCheckTests {
         [ "$OPENAI_API_KEY:$ANTHROPIC_API_KEY:$GEMINI_API_KEY" = "$expected" ] || exit 3
         [ ! -f delay ] || exec /bin/sleep 5
         amount=0
-        [ "$expected" = "::" ] || amount=0.001
+        if [ "$expected" != "::" ]; then
+            amount=0.001
+            /usr/bin/grep -q '"reservation_notice":true' input || exit 4
+            /usr/bin/sed 's/^{/{"schema_version":1,"reserved_usd":0.001,"code":"reserved",/' input
+            printf '\n'
+            if [ -f stall ]; then
+                echo sent > dispatched
+                exec /bin/sleep 10
+            fi
+        fi
         /usr/bin/sed -e 's/^{/{"schema_version":1,"reserved_usd":'"$amount"',"code":"answered",/' -f edits input
         """#
         try Data(script.utf8).write(to: launcher)
@@ -107,6 +116,31 @@ struct ModelReplyCheckTests {
         #expect(refusal.localizedDescription == "Canopy can't yet confirm that Codex's own tools are off")
         await #expect(throws: refusal) {
             _ = try await service.check(online, sessionID: UUID(), localOnly: false, consent: approval(online, "OpenAI"))
+        }
+    }
+
+    @Test(arguments: ["cancelled", "timeout"])
+    func interruptedAPIStillReportsOneReservation(_ reason: String) async throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data().write(to: root.appendingPathComponent("stall"))
+        let service = ModelReplyCheckService(repoRoot: root, helperTimeout: reason == "timeout" ? 1 : 55,
+                                             keyRevision: { _ in nil }, configureAPI: { request, supply in
+            try supply(request, "one")
+        })
+        let model = PlannerModelSelection(routeID: "openai", modelID: "chat")
+        let consent = approval(model, "OpenAI")
+        let task = Task { try await service.check(model, sessionID: UUID(), localOnly: false, consent: consent) }
+        defer { task.cancel() }
+        let marker = root.appendingPathComponent("dispatched")
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !FileManager.default.fileExists(atPath: marker.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(FileManager.default.fileExists(atPath: marker.path))
+        if reason == "cancelled" { task.cancel() }
+        await #expect(throws: ModelReplyCheckError.rejected(reason, reservedUSD: 0.001)) {
+            _ = try await task.value
         }
     }
 
@@ -205,6 +239,7 @@ extension ModelReplyCheckTests {
             let proof = try await service.check(model, sessionID: session, localOnly: false,
                                                 consent: approval(model, recipient))
             #expect(proof.model == model)
+            #expect(proof.reservedUSD == 0.001)
         }
         _ = try await service.check(local, sessionID: session, localOnly: true, verifiedLocal: true)
         _ = try await service.check(online, sessionID: session, localOnly: false, consent: approval(online, "OpenAI"))

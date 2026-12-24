@@ -53,9 +53,8 @@ public final class SelectedReplyKey: @unchecked Sendable {
         }
         defer { lock.withLock { active = nil; consumed = true } }
         let proof = try await service.check(model, sessionID: session, localOnly: false, consent: consent)
-        try Task.checkCancellation()
-        guard lock.withLock({ !revoked }), proof.sessionID == session, proof.model == model else {
-            throw CancellationError()
+        guard !Task.isCancelled, lock.withLock({ !revoked }), proof.sessionID == session, proof.model == model else {
+            throw ModelReplyCheckError.rejected("cancelled", reservedUSD: proof.reservedUSD)
         }
         return proof
     }

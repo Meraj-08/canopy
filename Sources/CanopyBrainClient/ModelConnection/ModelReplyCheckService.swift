@@ -91,6 +91,11 @@ public enum ModelReplyCheckError: LocalizedError, Equatable {
     }
 }
 
+struct InterruptedReply: Error {
+    let output: Data
+    let expired: Bool
+}
+
 private struct ReplyRequest: Encodable, Sendable {
     struct Consent: Encodable, Sendable {
         let model, recipient: String
@@ -99,7 +104,7 @@ private struct ReplyRequest: Encodable, Sendable {
     }
     let request_id, session_id: UUID
     let model: String
-    let local_only, verified_local: Bool
+    let local_only, verified_local, reservation_notice: Bool
     let consent: Consent?
 }
 
@@ -119,6 +124,7 @@ public actor ModelReplyCheckService {
         ModelReplyAuthorization, (ModelReplyAuthorization, String) throws -> Void
     ) throws -> Void
     private let root: URL
+    private let helperTimeout: TimeInterval
     private let keyRevision: @Sendable (String) -> UUID?
     private let configureAPI: ConfigureAPI?
     private var active: Task<Data, Error>?
@@ -132,7 +138,13 @@ public actor ModelReplyCheckService {
 
     public init(repoRoot: URL, keyRevision: @escaping @Sendable (String) -> UUID?,
                 configureAPI: ConfigureAPI?) {
+        self.init(repoRoot: repoRoot, helperTimeout: 55, keyRevision: keyRevision, configureAPI: configureAPI)
+    }
+
+    init(repoRoot: URL, helperTimeout: TimeInterval, keyRevision: @escaping @Sendable (String) -> UUID?,
+         configureAPI: ConfigureAPI?) {
         root = repoRoot
+        self.helperTimeout = helperTimeout
         self.keyRevision = keyRevision
         self.configureAPI = configureAPI
     }
@@ -172,15 +184,16 @@ public actor ModelReplyCheckService {
         let revision = account.flatMap { keyRevision($0.rawValue) }
         let id = UUID()
         let request = ReplyRequest(request_id: id, session_id: sessionID, model: model.providerSpec,
-                                   local_only: localOnly, verified_local: local && verifiedLocal, consent: approval)
+                                   local_only: localOnly, verified_local: local && verifiedLocal,
+                                   reservation_notice: account != nil, consent: approval)
         current = id
-        let task = Task.detached(priority: .userInitiated) { [root, configureAPI] in
+        let task = Task.detached(priority: .userInitiated) { [root, configureAPI, helperTimeout] in
             let authorization = account.map {
                 ModelReplyAuthorization(model: model, account: $0, sessionID: sessionID, requestID: id)
             }
             return try await ModelConnectionService.run(
                 request, root: root, module: "canopy_brain.connection_reply",
-                authorization: authorization, configureAPI: configureAPI
+                authorization: authorization, configureAPI: configureAPI, timeout: helperTimeout
             )
         }
         active = task
@@ -188,16 +201,57 @@ public actor ModelReplyCheckService {
         let outcome = await withTaskCancellationHandler {
             await task.result
         } onCancel: { task.cancel() }
-        try Task.checkCancellation()
-        guard current == id else { throw CancellationError() }
-        let data = try outcome.get()
-        guard let result = try? JSONDecoder().decode(ReplyResult.self, from: data),
-              result.schema_version == 1, result.request_id == id, result.session_id == sessionID,
-              result.model == model.providerSpec else { throw ModelConnectionError.invalidReport }
-        let amount = result.reserved_usd ?? 0
-        guard amount.isFinite, amount >= 0, amount <= (approval?.max_usd ?? 0),
-              account == nil || result.code != "answered" || amount > 0 else {
-            throw ModelConnectionError.invalidReport
+        let data: Data
+        let interrupted: InterruptedReply?
+        switch outcome {
+        case .success(let output):
+            data = output
+            interrupted = nil
+        case .failure(let stop as InterruptedReply):
+            data = stop.output
+            interrupted = stop
+        case .failure(let error):
+            try Task.checkCancellation()
+            guard current == id else { throw CancellationError() }
+            throw error
+        }
+
+        func validated(_ line: Data) throws -> ReplyResult {
+            guard let result = try? JSONDecoder().decode(ReplyResult.self, from: line),
+                  result.schema_version == 1, result.request_id == id, result.session_id == sessionID,
+                  result.model == model.providerSpec else { throw ModelConnectionError.invalidReport }
+            let amount = result.reserved_usd ?? 0
+            guard amount.isFinite, amount >= 0, amount <= (approval?.max_usd ?? 0) else {
+                throw ModelConnectionError.invalidReport
+            }
+            return result
+        }
+
+        // API helpers flush a reservation before sending. Never add the
+        // terminal result to the same reservation or treat it as a second call.
+        let lines = data.split(separator: 0x0A, maxSplits: 1)
+        guard let first = lines.first else { throw ModelConnectionError.invalidReport }
+        let notice = try validated(first)
+        let amount = notice.reserved_usd ?? 0
+        if Task.isCancelled || current != id {
+            if amount > 0 { throw ModelReplyCheckError.rejected("cancelled", reservedUSD: amount) }
+            throw CancellationError()
+        }
+        if let interrupted {
+            throw ModelReplyCheckError.rejected(interrupted.expired ? "timeout" : "unverified", reservedUSD: amount)
+        }
+        let result: ReplyResult
+        if notice.code == "reserved" {
+            guard amount > 0 else { throw ModelConnectionError.invalidReport }
+            guard lines.count == 2, let final = try? validated(lines[1]), final.reserved_usd == amount else {
+                throw ModelReplyCheckError.rejected("unverified", reservedUSD: amount)
+            }
+            result = final
+        } else {
+            guard lines.count == 1, account == nil || notice.code != "answered" || amount > 0 else {
+                throw ModelConnectionError.invalidReport
+            }
+            result = notice
         }
         guard result.code == "answered" else {
             if result.code == "tools_unverified", let plan = ModelAccountCheck(rawValue: model.routeID) {
@@ -208,7 +262,10 @@ public actor ModelReplyCheckService {
                          "key_override_unknown", "offline", "timeout"]
             throw ModelReplyCheckError.rejected(known.contains(result.code) ? result.code : "unverified", reservedUSD: amount)
         }
-        try Task.checkCancellation()
+        if Task.isCancelled {
+            if amount > 0 { throw ModelReplyCheckError.rejected("cancelled", reservedUSD: amount) }
+            throw CancellationError()
+        }
         guard revision == account.flatMap({ keyRevision($0.rawValue) }) else {
             throw ModelReplyCheckError.rejected("key_changed", reservedUSD: amount)
         }

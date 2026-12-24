@@ -86,6 +86,23 @@ class Reply(unittest.IsolatedAsyncioTestCase):
         self.make.assert_not_called()
         self.assertFalse(self.calls)
 
+    async def test_reservation_precedes_api_dispatch_and_survives_cancellation(self):
+        import asyncio
+        req = request(OPENAI_PLANNER)
+        notices = []
+        async def cancel(_):
+            self.assertEqual(len(notices), 1)
+            raise asyncio.CancelledError
+
+        with patch.object(r.p.BaseAdapter, "api_key", return_value="fixture"):
+            with self.assertRaises(asyncio.CancelledError):
+                await r.check(req, transport=httpx.MockTransport(cancel), on_reserve=notices.append)
+        receipt, = notices
+        self.assertGreater(receipt["reserved_usd"], 0)
+        self.assertEqual(receipt, dict(schema_version=1, code="reserved", model=req["model"],
+                                       request_id=req["request_id"], session_id=req["session_id"],
+                                       reserved_usd=receipt["reserved_usd"]))
+
     async def test_api_reservation_survives_failed_or_timed_out_reply(self):
         req = request(OPENAI_PLANNER)
         self.assertNotIn("reserved_usd", await self.check(req))
@@ -108,7 +125,7 @@ class Reply(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(expired["reserved_usd"], amount)
             self.assertNotIn("private", str(expired))
 
-    @patch.object(r.connections, "plan_isolation_verified", lambda _: True)
+    @patch.object(r.p.subscription, "plan_isolation_verified", lambda _: True, create=True)
     async def test_all_plans_require_company_consent_and_never_try_saved_keys(self):
         with patch.object(r.p.BaseAdapter, "api_key", return_value="saved") as key:
             for route, recipient in [("codex-app-server", "OpenAI"), ("grok-acp", "xAI"),
@@ -151,7 +168,7 @@ class Reply(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.check(request(model, recipient)))["code"], "unverified")
         self.assertEqual(len(self.calls), 6)
 
-    @patch.object(r.connections, "plan_isolation_verified", lambda _: True)
+    @patch.object(r.p.subscription, "plan_isolation_verified", lambda _: True, create=True)
     async def test_quota_before_fixed_subscription_prompt_no_fallback(self):
         route = "codex-app-server"
         req = request(route + ":chat")
@@ -173,7 +190,7 @@ class Reply(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.make.call_count, 2)
         self.assertFalse(self.calls)
 
-    @patch.object(r.connections, "plan_isolation_verified", lambda _: True)
+    @patch.object(r.p.subscription, "plan_isolation_verified", lambda _: True, create=True)
     async def test_acp_requires_exact_offered_model_and_known_quota(self):
         for route, recipient in [("antigravity-acp", "Google"), ("grok-acp", "xAI")]:
             evidence = RouteEvidence(

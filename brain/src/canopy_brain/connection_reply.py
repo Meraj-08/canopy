@@ -53,7 +53,7 @@ def _text(spec: p.ProviderSpec, data: dict) -> str:
     return message["content"]
 
 
-async def _http_reply(adapter, transport, result: dict, reserved_usd: float) -> str:
+async def _http_reply(adapter, transport, result: dict, reserved_usd: float, on_reserve) -> str:
     spec = adapter.spec
     url = adapter.endpoint_url()
     if spec.vendor not in LOCAL_VENDORS and not adapter.api_key():
@@ -73,6 +73,10 @@ async def _http_reply(adapter, transport, result: dict, reserved_usd: float) -> 
         # Once dispatch is attempted even a transport failure can be billable.
         if reserved_usd:
             result["reserved_usd"] = reserved_usd
+            # Flush the receipt before dispatch so a killed helper cannot lose
+            # the reservation. The terminal result repeats it, never adds to it.
+            if on_reserve is not None:
+                on_reserve(dict(result, code="reserved"))
         async with client.stream("POST", url, headers=headers, json=payload) as response:
             response.raise_for_status()
             if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
@@ -85,7 +89,7 @@ async def _http_reply(adapter, transport, result: dict, reserved_usd: float) -> 
     return _text(spec, json.loads(body))
 
 
-async def check(request: dict, *, transport=None) -> dict:
+async def check(request: dict, *, transport=None, on_reserve=None) -> dict:
     """The transport parameter is for offline fixtures only, never wire input."""
     result = {"schema_version": 1, "code": "invalid_request"}
     try:
@@ -99,7 +103,8 @@ async def check(request: dict, *, transport=None) -> dict:
         local = spec.vendor in LOCAL_VENDORS
         if spec.full_name in UNAVAILABLE or (not local and spec.vendor not in _RECIPIENTS):
             return dict(result, code="unsupported")
-        if spec.vendor in p.subscription.SUBSCRIPTION_ROUTES and not connections.plan_isolation_verified(spec.vendor):
+        verify = getattr(p.subscription, "plan_isolation_verified", None)
+        if spec.vendor in p.subscription.SUBSCRIPTION_ROUTES and (verify is None or verify(spec.vendor) is not True):
             return dict(result, code="tools_unverified")
         reserved_usd = 0.0
         if local:
@@ -130,7 +135,7 @@ async def check(request: dict, *, transport=None) -> dict:
                 reply = await adapter.plan(prompt=_PROMPT, system=_SYSTEM, frame=None,
                                            before_prompt=lambda: None, allow_cloud=True, managed_billing=True)
             else:
-                reply = await _http_reply(adapter, transport, result, reserved_usd)
+                reply = await _http_reply(adapter, transport, result, reserved_usd, on_reserve)
         return dict(result, code="answered" if reply.strip() == _EXPECTED else "unverified")
     except SubscriptionError as exc:
         code = exc.code if exc.code in {"quota_exhausted", "quota_unknown", "auth_required",
@@ -161,7 +166,12 @@ async def _main() -> int:
     loop = asyncio.get_running_loop()
     loop.add_signal_handler(signal.SIGTERM, task.cancel)
     try:
-        print(json.dumps(await check(json.loads(raw))))
+        request = json.loads(raw)
+        def emit(receipt):
+            print(json.dumps(receipt), flush=True)
+
+        notify = isinstance(request, dict) and request.get("reservation_notice") is True
+        print(json.dumps(await check(request, on_reserve=emit if notify else None)))
     except (asyncio.CancelledError, ValueError):
         return 1
     finally:

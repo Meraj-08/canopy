@@ -178,8 +178,15 @@ public actor ModelConnectionService {
                 data.append(chunk)
             }
             process.waitUntilExit()
+            let expired = DispatchTime.now() >= expires
+            if authorization != nil, !data.isEmpty,
+               Task.isCancelled || expired || process.terminationStatus != 0 {
+                // Never accept a partial answer. Let the caller validate any
+                // reservation already written before the process was stopped.
+                throw InterruptedReply(output: data, expired: expired)
+            }
             try Task.checkCancellation()
-            guard DispatchTime.now() < expires else { throw ModelConnectionError.timedOut }
+            guard !expired else { throw ModelConnectionError.timedOut }
             guard process.terminationStatus == 0, !data.isEmpty else { throw ModelConnectionError.helperUnavailable }
             return data
         } onCancel: { stop() }

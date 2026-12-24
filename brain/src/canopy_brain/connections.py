@@ -66,11 +66,6 @@ _CHECKABLE = set(_NAMES) - {"claude-code"}
 _CHECK_TIMEOUT = 45
 
 
-def plan_isolation_verified(route_id: str) -> bool:
-    """Require positive evidence before either account discovery or inference."""
-    return False
-
-
 def _tools_unverified(row: Connection) -> Connection:
     return row.status("tools_unverified",
                       f"Canopy can't yet confirm that {row.name}'s own tools are off")
@@ -255,7 +250,8 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
         if route.id == "antigravity-acp" and shutil.which("gemini", path=env["PATH"]):
             return row.status("unsupported", "Gemini CLI detected. Install Antigravity to connect through Google.")
         return row.status("not_installed", f"Install {row.name} to connect.")
-    if not plan_isolation_verified(route.id):
+    verify = getattr(subscription, "plan_isolation_verified", None)
+    if verify is None or verify(route.id) is not True:
         return _tools_unverified(row)
     if route.id != check:
         return row.status("consent_required", f"Allow a status check with {row.recipient}.")
