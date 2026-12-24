@@ -94,11 +94,31 @@ struct PanelSessionFactsTests {
     }
 
     @Test func aSavedChainNamesTheCompanyWhenNoPreferredModelIsSet() {
-        let route = PanelSessionFacts.savedRoute(preferred: nil, providerChain: " anthropic:claude , openai:gpt")
-        #expect(route == "anthropic:claude")
-        let saved = PanelSessionFacts.recipients(main: route, backup: nil, localOnly: false)
+        let specs = PanelSessionFacts.savedSpecs(preferred: nil, fallback: nil,
+                                                 providerChain: " anthropic:claude , openai:gpt")
+        #expect(specs == ["anthropic:claude", "openai:gpt"])
+        let saved = PanelSessionFacts.recipients(specs: specs, localOnly: false)
         #expect(saved.main == .company("Anthropic"))
+        #expect(saved.backup == .company("OpenAI"))
+        #expect(saved.line.text == "A task may go to Anthropic or OpenAI.")
         #expect(PanelSessionFacts.savedRoute(preferred: "openai:gpt", providerChain: "anthropic:claude") == "openai:gpt")
+    }
+
+    @Test func aClosedWatchReturnsTheComposerAndATaskModeClearsThePicker() {
+        let open = PanelModeChoice(returnMode: .drive, watching: false, active: .drive, watchOpen: true)
+        #expect(open.selection == .watch)
+        #expect(!PanelPresentation(state: PanelState(), mode: open.selection).showsComposer)
+        let closed = PanelModeChoice(returnMode: .drive, watching: false, active: .drive, watchOpen: false)
+        #expect(closed.selection == .act)
+        #expect(PanelPresentation(state: PanelState(), mode: closed.selection).showsComposer)
+        #expect(closed.executionMode(for: .act) == .drive)
+    }
+
+    @Test func clickToTalkStaysOffWhileHoldToTalkIsOn() {
+        #expect(PanelVoiceClick.offers(holdToTalk: false, canRecord: true, running: false, listening: false))
+        #expect(!PanelVoiceClick.offers(holdToTalk: true, canRecord: true, running: false, listening: false))
+        #expect(PanelVoiceClick.offers(holdToTalk: false, canRecord: false, running: false, listening: true))
+        #expect(!PanelVoiceClick.offers(holdToTalk: false, canRecord: true, running: true, listening: false))
     }
 
     @Test func everyExecutionModeStaysReachableBesideTheCurrentLabel() {

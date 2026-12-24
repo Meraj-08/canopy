@@ -1,4 +1,5 @@
 import CanopyBrainClient
+import CanopySpeech
 import SwiftUI
 
 /// Facts and clicks for the panel and the menu bar. Both use the same session.
@@ -12,6 +13,8 @@ struct PanelConnection {
     var openSettings: () -> Void
     var hidePip: () -> Void
     var closePanel: () -> Void
+    var holdToTalk = true
+    var listening = false
 
     var state: PanelState {
         var state = PanelState()
@@ -26,10 +29,10 @@ struct PanelConnection {
         state.localModel = PanelSessionFacts.localModel(
             connectedProviders: session.connectedProviders, current: state.model)
         state.savedRecipients = PanelSessionFacts.recipients(
-            main: PanelSessionFacts.savedRoute(
+            specs: PanelSessionFacts.savedSpecs(
                 preferred: session.preferredPlannerModel?.providerSpec,
+                fallback: session.plannerFallback?.providerSpec,
                 providerChain: session.preferences.effective.providerChain),
-            backup: session.plannerFallback?.providerSpec,
             localOnly: session.plannerLocalOnly)
         // The session does not yet say whether a request was sent.
         state.requestSent = .unknown
@@ -39,6 +42,9 @@ struct PanelConnection {
         state.supportsPrivateTasks = true
         state.isPrivate = session.conversations.isPrivate
         state.stopPending = stopPending && state.task.isRunning
+        state.canSpeak = PanelVoiceClick.offers(holdToTalk: holdToTalk, canRecord: session.canRecord,
+                                                running: session.isRunning, listening: listening)
+        state.isListening = listening
         return state
     }
 
@@ -109,6 +115,37 @@ struct PanelConnection {
     }
 }
 
+enum PanelVoiceClick {
+    /// Click-to-record stays available when hold-to-talk is off, including while a take is in progress.
+    static func offers(holdToTalk: Bool, canRecord: Bool, running: Bool, listening: Bool) -> Bool {
+        !holdToTalk && (listening || (canRecord && !running))
+    }
+}
+
+/// Remaining steps and a staged correction, shown before an older pause can be confirmed.
+struct PauseReview: View {
+    @ObservedObject var session: LiveSessionController
+
+    var body: some View {
+        if session.drivePause.reviewing, session.pausedTask != nil {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(session.taskSteps.indices.filter { !session.taskSteps[$0].done }, id: \.self) { index in
+                    Text(verbatim: session.taskSteps[index].request)
+                        .font(.caption)
+                }
+                if let correction = session.pendingCorrection {
+                    Text(verbatim: correction).font(.caption.bold())
+                }
+                Text("You paused at least five minutes ago. Continue with the remaining steps above?")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Theme.Space.l)
+        }
+    }
+}
+
 /// The question itself stays in the approval window. This only opens it.
 private struct ApprovalArea: View {
     @ObservedObject var session: LiveSessionController
@@ -133,7 +170,9 @@ struct ConnectedCommandPanel: View {
     var availableWidth: CGFloat = Theme.Size.panelWidth
     @KitState private var stopPending = false
     @KitState private var returnMode = BrainExecutionMode.dryRun
-    @KitState private var watching = false
+    @KitState private var watchOpen = false
+    @KitState private var voiceToken: UUID?
+    @AppStorage("canopy.holdToTalk") private var holdToTalk = false
 
     var body: some View {
         let link = connection
@@ -144,20 +183,26 @@ struct ConnectedCommandPanel: View {
                                 availableWidth),
                      actTitle: actTitle,
                      perform: apply, chooseExecutionMode: chooseExecution) {
-            ApprovalArea(session: session)
+            VStack(alignment: .leading, spacing: 0) {
+                PauseReview(session: session)
+                ApprovalArea(session: session)
+            }
         }
         .onChange(of: session.taskView.state) { _, _ in clearStopIfIdle() }
         .onChange(of: session.isRunning) { _, _ in clearStopIfIdle() }
         .onChange(of: session.activeMode) { _, mode in
             if mode != .guide { returnMode = mode }
-            if mode != .guide { watching = false }
         }
-        .onAppear { if session.activeMode != .guide { returnMode = session.activeMode } }
+        .onReceive(session.pipWatch.$phase) { phase in watchOpen = phase != .closed }
+        .onAppear {
+            if session.activeMode != .guide { returnMode = session.activeMode }
+            watchOpen = session.pipWatch.phase != .closed
+        }
     }
 
     private var choice: PanelModeChoice {
-        PanelModeChoice(returnMode: returnMode, watching: watching, active: session.activeMode,
-                        watchOpen: session.pipWatch.phase != .closed)
+        PanelModeChoice(returnMode: returnMode, watching: false, active: session.activeMode,
+                        watchOpen: watchOpen)
     }
 
     private var panelMode: Binding<PipMode> {
@@ -168,30 +213,53 @@ struct ConnectedCommandPanel: View {
 
     private func applyMode(_ next: PipMode) {
         if next == .watch {
-            watching = true
             session.pipWatch.prepare(session.pipWatchTarget())
+            watchOpen = session.pipWatch.phase != .closed
             openPip()
             return
         }
-        watching = false
+        session.pipWatch.dismiss()
+        watchOpen = false
         if let mode = choice.executionMode(for: next) { session.selectMode(mode) }
     }
 
     private func chooseExecution(_ mode: BrainExecutionMode) {
-        watching = false
+        session.pipWatch.dismiss()
+        watchOpen = false
         if mode != .guide { returnMode = mode }
         session.selectMode(mode)
     }
 
     private var connection: PanelConnection {
         PanelConnection(session: session, stopPending: stopPending, mode: panelMode.wrappedValue, openPip: openPip,
-                        openHistory: openHistory, openSettings: openSettings, hidePip: hidePip, closePanel: closePanel)
+                        openHistory: openHistory, openSettings: openSettings, hidePip: hidePip, closePanel: closePanel,
+                        holdToTalk: holdToTalk, listening: voiceToken != nil || session.reviewedVoice.isActive)
     }
 
     private func apply(_ action: PanelAction) {
+        if handleVoice(action) { return }
         let next = connection.perform(action)
         stopPending = next.stopPending
         if next.mode == .guide { session.selectMode(.guide) }
+    }
+
+    private func handleVoice(_ action: PanelAction) -> Bool {
+        switch action {
+        case .speak:
+            guard PanelVoiceClick.offers(holdToTalk: holdToTalk, canRecord: session.canRecord,
+                                         running: session.isRunning, listening: false) else { return true }
+            session.workspaceRecording = false
+            voiceToken = session.reviewedVoice.beginShortcut(stillHeld: { true }) { text in
+                session.draft.reviewShortcut(text)
+            }
+            return true
+        case .stopSpeaking:
+            if let voiceToken { session.reviewedVoice.endShortcut(voiceToken, review: true) }
+            voiceToken = nil
+            return true
+        default:
+            return false
+        }
     }
 
     private func clearStopIfIdle() {
@@ -206,30 +274,40 @@ struct ConnectedMenuBar: View {
     var openSettings: () -> Void
     @KitState private var stopPending = false
     @KitState private var returnMode = BrainExecutionMode.dryRun
-    @KitState private var watching = false
+    @KitState private var watchOpen = false
+    @KitState private var voiceToken: UUID?
+    @AppStorage("canopy.holdToTalk") private var holdToTalk = false
 
     var body: some View {
         let link = PanelConnection(session: session, stopPending: stopPending, mode: panelMode.wrappedValue, openPip: openPip,
-                                   openHistory: openHistory, openSettings: openSettings, hidePip: {}, closePanel: {})
+                                   openHistory: openHistory, openSettings: openSettings, hidePip: {}, closePanel: {},
+                                   holdToTalk: holdToTalk, listening: voiceToken != nil || session.reviewedVoice.isActive)
         MenuBarPanel(state: link.state, mode: panelMode, text: link.draftText, perform: { action in
+            if handleVoice(action) { return }
             let next = link.perform(action)
             stopPending = next.stopPending
             if next.mode == .guide { session.selectMode(.guide) }
         }, notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
            notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice), actTitle: actTitle,
-           chooseExecutionMode: chooseExecution) { EmptyView() }
+           chooseExecutionMode: chooseExecution) {
+            PauseReview(session: session)
+        }
         .onChange(of: session.activeMode) { _, mode in
             if mode != .guide { returnMode = mode }
         }
-        .onAppear { if session.activeMode != .guide { returnMode = session.activeMode } }
+        .onReceive(session.pipWatch.$phase) { phase in watchOpen = phase != .closed }
+        .onAppear {
+            if session.activeMode != .guide { returnMode = session.activeMode }
+            watchOpen = session.pipWatch.phase != .closed
+        }
         .onChange(of: session.taskView.state) { _, _ in
             if !session.isRunning, !session.taskView.isRunning { stopPending = false }
         }
     }
 
     private var choice: PanelModeChoice {
-        PanelModeChoice(returnMode: returnMode, watching: watching, active: session.activeMode,
-                        watchOpen: session.pipWatch.phase != .closed)
+        PanelModeChoice(returnMode: returnMode, watching: false, active: session.activeMode,
+                        watchOpen: watchOpen)
     }
 
     private var panelMode: Binding<PipMode> { Binding(get: { choice.selection }, set: { applyMode($0) }) }
@@ -238,18 +316,39 @@ struct ConnectedMenuBar: View {
 
     private func applyMode(_ next: PipMode) {
         if next == .watch {
-            watching = true
             session.pipWatch.prepare(session.pipWatchTarget())
+            watchOpen = session.pipWatch.phase != .closed
             openPip()
             return
         }
-        watching = false
+        session.pipWatch.dismiss()
+        watchOpen = false
         if let mode = choice.executionMode(for: next) { session.selectMode(mode) }
     }
 
     private func chooseExecution(_ mode: BrainExecutionMode) {
-        watching = false
+        session.pipWatch.dismiss()
+        watchOpen = false
         if mode != .guide { returnMode = mode }
         session.selectMode(mode)
+    }
+
+    private func handleVoice(_ action: PanelAction) -> Bool {
+        switch action {
+        case .speak:
+            guard PanelVoiceClick.offers(holdToTalk: holdToTalk, canRecord: session.canRecord,
+                                         running: session.isRunning, listening: false) else { return true }
+            session.workspaceRecording = false
+            voiceToken = session.reviewedVoice.beginShortcut(stillHeld: { true }) { text in
+                session.draft.reviewShortcut(text)
+            }
+            return true
+        case .stopSpeaking:
+            if let voiceToken { session.reviewedVoice.endShortcut(voiceToken, review: true) }
+            voiceToken = nil
+            return true
+        default:
+            return false
+        }
     }
 }

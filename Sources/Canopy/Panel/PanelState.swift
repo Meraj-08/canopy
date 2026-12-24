@@ -100,8 +100,22 @@ enum SavedPlace: Equatable {
 struct SavedRecipients: Equatable {
     var main: SavedPlace = .none
     var backup: SavedPlace = .none
+    /// Companies after the backup. Empty for a one- or two-slot save.
+    var further: [SavedPlace] = []
 
-    var line: RecipientLine { RecipientLine.make(main: main, backup: backup) }
+    init(main: SavedPlace = .none, backup: SavedPlace = .none, further: [SavedPlace] = []) {
+        self.main = main
+        self.backup = backup
+        self.further = further
+    }
+
+    init(places: [SavedPlace]) {
+        main = places.first ?? .none
+        backup = places.count > 1 ? places[1] : .none
+        further = Array(places.dropFirst(2))
+    }
+
+    var line: RecipientLine { RecipientLine.make(main: main, backup: backup, further: further) }
 }
 
 /// What the panel may say about who receives a task, and whether sharing may be granted.
@@ -118,14 +132,13 @@ struct RecipientLine: Equatable {
 
     static let unknownWarning = "Canopy doesn't know every company that may receive a task."
 
-    static func make(main: SavedPlace, backup: SavedPlace) -> RecipientLine {
-        let mainCompany = company(main)
-        let backupCompany = company(backup)
+    static func make(main: SavedPlace, backup: SavedPlace, further: [SavedPlace] = []) -> RecipientLine {
+        let places = [main, backup] + further
         let mainLocal = isLocal(main)
         let backupLocal = isLocal(backup)
         let mainMissing = isUnknown(main)
-        let backupMissing = isUnknown(backup)
-        let who = PanelCopy.companyList([mainCompany, backupCompany].compactMap { $0 })
+        let backupMissing = isUnknown(backup) || further.contains(where: isUnknown)
+        let who = PanelCopy.companyList(places.compactMap(company))
         let named = who.isEmpty ? nil : who
         if mainMissing || backupMissing {
             return RecipientLine(who: named, warning: unknownWarning, mayGrant: false,

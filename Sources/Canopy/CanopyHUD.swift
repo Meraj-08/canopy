@@ -37,6 +37,7 @@ struct CanopyHUD: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage("canopy.driveConsent") private var driveConsent = false
+    @AppStorage("canopy.holdToTalk") private var holdToTalk = false
     @FocusState private var fieldFocused: Bool
     @ObservedObject private var voice: VoiceSession
     @ObservedObject var editor: HUDEditor
@@ -341,6 +342,14 @@ struct CanopyHUD: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !holdToTalk {
+                ReviewedInput(choice: liveSession.voiceChoice, voice: voice, beforeRecording: {
+                    fieldFocused = false
+                    liveSession.workspaceRecording = false
+                }, canRecord: { liveSession.canRecord }, keepTyping: {}, onCommand: { text in
+                    liveSession.draft.reviewShortcut(text)
+                })
             }
             ConnectedCommandPanel(
                 session: liveSession,

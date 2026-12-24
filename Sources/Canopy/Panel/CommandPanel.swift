@@ -137,6 +137,8 @@ struct PanelContent<Approval: View>: View {
             .padding(.horizontal, side).padding(.vertical, 14)
             if task.state == .asking, !isCompact {
                 approval.frame(width: state.approvalWidth)
+            } else {
+                approval
             }
             footer
         }

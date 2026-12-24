@@ -111,20 +111,46 @@ enum PanelSessionFacts {
     /// The company named before a task is sent. A saved model wins. Otherwise the
     /// first saved provider chain entry is the route, matching the old menu bar.
     static func savedRoute(preferred: String?, providerChain: String) -> String? {
-        let preferred = preferred?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !preferred.isEmpty { return preferred }
-        let first = providerChain.split(separator: ",").first
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
-        return first.isEmpty ? nil : first
+        savedSpecs(preferred: preferred, fallback: nil, providerChain: providerChain).first
+    }
+
+    /// Every saved company a task may reach. A preferred model is the main route
+    /// and the fallback setting is its backup. With no preferred model, each
+    /// enabled provider in the saved chain is named.
+    static func savedSpecs(preferred: String?, fallback: String?, providerChain: String) -> [String] {
+        func clean(_ raw: String?) -> String {
+            raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        var specs: [String] = []
+        func add(_ raw: String?) {
+            let text = clean(raw)
+            guard !text.isEmpty, !specs.contains(text) else { return }
+            specs.append(text)
+        }
+        let preferred = clean(preferred)
+        if !preferred.isEmpty {
+            add(preferred)
+            add(fallback)
+        } else {
+            for part in providerChain.split(separator: ",") { add(String(part)) }
+            add(fallback)
+        }
+        return specs
     }
 
     static func recipients(main: String?, backup: String?, localOnly: Bool) -> SavedRecipients {
-        var saved = SavedRecipients(main: place(providerSpec: main), backup: place(providerSpec: backup))
+        recipients(specs: [main, backup].compactMap { $0 }, localOnly: localOnly)
+    }
+
+    static func recipients(specs: [String], localOnly: Bool) -> SavedRecipients {
+        var places = specs.map { place(providerSpec: $0) }
         if localOnly {
-            if case .company = saved.main { saved.main = .onThisMac }
-            if case .company = saved.backup { saved.backup = .onThisMac }
+            places = places.map { place in
+                if case .company = place { return .onThisMac }
+                return place
+            }
         }
-        return saved
+        return SavedRecipients(places: places)
     }
 
     /// The confirmed active model, or the connected route when nothing is selected.
