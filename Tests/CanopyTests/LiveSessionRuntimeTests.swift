@@ -498,4 +498,93 @@ struct LiveSessionRuntimeTests {
         #expect(session.preferences.update { $0.maxSpendUSD = 0.5 })
         #expect(!session.canInstallConnection(gate))
     }
+
+    @Test func pairedAndPersonalRoutesShareOneConfirmation() throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let store = session.preferences
+        #expect(store.update {
+            $0.preferredPlannerModel = "ollama:local"
+            $0.providerChain = "openai:gpt"
+        })
+        session.external = true
+        #expect(!session.canStart(.dryRun, target: nil))
+        #expect(session.statusLine.contains("Confirm"))
+        let shown = try #require(session.onlineConfirmation)
+        #expect(shown.companies == ["OpenAI"])
+        #expect(session.confirmOnline(shown))
+        #expect(session.canStart(.dryRun, target: nil))
+        #expect(session.plannerRoutes.route(pairedRequest: true) == ["openai:gpt"])
+        #expect(session.plannerRoutes.route(pairedRequest: false) == ["ollama:local"])
+        #expect(store.update { $0.preferredPlannerModel = "gemini:new" })
+        #expect(session.plannerLocalOnly && !session.canStart(.dryRun, target: nil))
+        let changed = try #require(session.onlineConfirmation)
+        #expect(changed.companies == ["Google", "OpenAI"])
+        #expect(session.confirmOnline(changed))
+        #expect(store.update { $0.providerChain = "unknown:other" })
+        let unknown = try #require(session.onlineConfirmation)
+        #expect(unknown.companies == nil && !session.confirmOnline(unknown))
+        #expect(!session.canStart(.dryRun, target: nil))
+    }
+
+    @Test func terminalWarningSurvivesStopAndHideAndTakeoverNeedsToken() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.endTask(.completed, summary: "", unresolved: true)
+        session.emergencyStop()
+        session.setHUDVisible(false)
+        session.emergencyStop(takeover: true)
+        #expect(session.taskState == .ended(.mayHaveChanged))
+        for token in [nil, UUID()] {
+            session.isRunning = true
+            session.taskStarted = true
+            session.progressID = token
+            session.emergencyStop(takeover: true)
+            #expect(session.pausedTask == token)
+            #expect(session.taskState == .ended(token == nil ? .stopped : .takenOver))
+        }
+        session.emergencyStop()
+        #expect(session.taskState == .ended(.stopped) && session.pausedTask == nil)
+    }
+
+    @Test func outstandingChargeSurvivesCancellationAndMissingReport() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        for boundary in ["inFlight", "result", "helperLost", "settled"] {
+            defaults.removePersistentDomain(forName: domain)
+            let session = LiveSessionController(defaults: defaults, foreground: { nil })
+            session.isRunning = true
+            session.spentUSD = 0.10
+            let event = try #require(BrainServerEvent.parse(jsonString:
+                #"{"type":"budget.reserve","data":{"request_id":"\#(UUID())","committed_usd":0.18}}"#))
+            await session.handleServerEvent(event)
+            if boundary == "result" {
+                await session.handleServerEvent(.taskUpdated(status: "response", summary: "Answer"))
+                session.emergencyStop()
+                #expect(session.taskState == .ended(.reply("Answer")))
+            } else if boundary == "helperLost" {
+                await session.handleServerEvent(.disconnected)
+            } else if boundary == "settled" {
+                let report = try #require(BrainServerEvent.parse(jsonString:
+                    #"{"type":"budget.update","data":{"calls":1,"input_tokens":1,"output_tokens":1,"spent_usd":0.12,"max_usd":2,"remaining_usd":1.88}}"#))
+                await session.handleServerEvent(report)
+            }
+            #expect(session.preferences.update { $0.maxSpendUSD = 0.25 })
+            let liability = boundary == "settled" ? 0.12 : 0.18
+            #expect(abs(session.previousSpendUSD - liability) < 0.00001)
+            #expect(abs(session.remainingAllowance - (0.25 - liability)) < 0.00001)
+        }
+    }
+
+    @Test func missingReservationAmountStopsBeforeAcknowledgement() async {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.isRunning = true
+        await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: nil))
+        #expect(!session.isRunning && session.blocker == .chargesUnclear(canAccept: false))
+        #expect(session.statusLine.contains("cost"))
+    }
 }

@@ -183,6 +183,25 @@ class RecordedRequests(SharingFixture):
             self.assertEqual(task["status"], "blocked")
             self.assertEqual(self.requests, [])
 
+    async def test_turned_off_while_the_cost_is_being_recorded(self):
+        for on, picture in (("text", False), ("text pictures", True), ("notes", False)):
+            for vendors in (("openai",), ("openai", "gemini")):
+                self.requests.clear()
+                s = self.session(*vendors, sharing=choices(openai=on), picture=picture)
+                s.router.notes_for = lambda vendor: "Always use the blue template"
+                held = []
+
+                async def record(committed):
+                    held.append(s.budget.reservations[-1].status)
+                    s.sharing = SharingChoices()
+
+                s.router.record_spend = record
+                task = (await s.run_task("Describe this layout"))["task"]
+                self.assertEqual(held, ["pending"])  # Reserved, recorded, then checked again.
+                self.assertEqual(self.requests, [])
+                self.assertEqual(task["status"], "blocked")
+                self.assertEqual((s.budget.reservations[-1].status, s.budget.reserved_usd), ("released", 0))
+
     async def test_every_live_step_uses_the_current_choice(self):
         s = self.session("openai", mode=ExecutionMode.DRIVE, drive_consent=True, sharing=choices(openai="text"))
         self.answer = "ax_press #1\n"

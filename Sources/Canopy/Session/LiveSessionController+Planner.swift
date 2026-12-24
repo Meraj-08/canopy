@@ -62,10 +62,16 @@ extension LiveSessionController {
     }
 
     var plannerLocalOnly: Bool { preferences.effective.localOnly }
-    // Keep in sync with the brain’s local egress allowlist.
-    private func isLocalProvider(_ spec: String) -> Bool {
-        guard let model = PlannerModelSelection(providerSpec: spec) else { return false }
-        return ["ollama", "lmstudio", "vllm"].contains(model.routeID)
+    var plannerRoutes: Preferences.PlannerRoutes { preferences.effective.plannerRoutes }
+
+    var routeRefusal: String? {
+        let routes = plannerRoutes
+        let selected = routes.route(pairedRequest: external)
+        if !routes.confirmed && selected.contains(where: { !Preferences.PlannerRoutes.local($0) }),
+           external || !plannerLocalOnly {
+            return "Confirm the online companies in Settings before using this model."
+        }
+        return nil
     }
 
     struct OnlineConfirmation: Equatable {
@@ -77,24 +83,9 @@ extension LiveSessionController {
     var onlineConfirmation: OnlineConfirmation? {
         let saved = preferences.effective
         guard saved.localOnly else { return nil }
-        var providers = saved.providerChain.split(separator: ",").map(String.init)
-        if saved.integration == BrainIntegrationMode.canopyUsesPlanner.rawValue,
-           let preferred = saved.preferredPlannerModel {
-            providers = [preferred]
-            if let fallback = saved.plannerFallback { providers.append(fallback) }
-        }
-        let online = providers.filter { !isLocalProvider($0) }
-        guard !online.isEmpty else { return nil }
-        let names = ["openai": "OpenAI", "codex-acp": "OpenAI", "anthropic": "Anthropic",
-                     "gemini": "Google", "antigravity-acp": "Google", "grok-acp": "xAI"]
-        var companies: [String] = []
-        for spec in online {
-            guard let model = PlannerModelSelection(providerSpec: spec), let name = names[model.routeID] else {
-                return OnlineConfirmation(revision: saved.revision, providers: providers, companies: nil)
-            }
-            if !companies.contains(name) { companies.append(name) }
-        }
-        return OnlineConfirmation(revision: saved.revision, providers: providers, companies: companies)
+        let routes = saved.plannerRoutes
+        guard routes.companies != [] else { return nil }
+        return OnlineConfirmation(revision: saved.revision, providers: routes.providers, companies: routes.companies)
     }
 
     var needsOnlineConfirmation: Bool { onlineConfirmation != nil }
@@ -108,8 +99,8 @@ extension LiveSessionController {
     func permittedChain(_ chain: String) -> String {
         guard plannerLocalOnly else { return chain }
         let providers = chain.components(separatedBy: ",")
-        guard let primary = providers.first, isLocalProvider(primary) else { return "" }
-        return providers.filter { isLocalProvider($0) }.joined(separator: ",")
+        guard let primary = providers.first, Preferences.PlannerRoutes.local(primary) else { return "" }
+        return providers.filter { Preferences.PlannerRoutes.local($0) }.joined(separator: ",")
     }
 
     var plannerCloudConsent: Bool { preferences.effective.subscriptionAllowCloud }
@@ -179,7 +170,15 @@ extension LiveSessionController {
             if connection != nil { detachSession() }
             return
         }
-        guard let model, let conn = connection, let request = plannerSwitch.begin(model) else { return }
+        guard let model, let conn = connection else { return }
+        var proposed = preferences.effective
+        proposed.preferredPlannerModel = model.providerSpec
+        guard let companies = proposed.plannerRoutes.companies,
+              Set(companies).isSubset(of: plannerRoutes.companies ?? []) else {
+            plannerSelectionError = "Stop this task and confirm the new company in Settings first."
+            return
+        }
+        guard let request = plannerSwitch.begin(model) else { return }
         pendingProviderManagedBilling = allowProviderManagedBilling
         Task {
             guard connection === conn else { return }

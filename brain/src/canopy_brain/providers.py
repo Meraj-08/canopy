@@ -304,6 +304,7 @@ class BudgetGuard:
     price_unknown: bool = False
     subscription_plan: bool = False
     provider_managed_plan: bool = False
+    require_recorded_spend: bool = False
 
     @staticmethod
     def validate_max_usd(value: float) -> float:
@@ -354,11 +355,15 @@ class BudgetGuard:
         *,
         model: str = "",
         role: str = "planner",
+        awaits_recording: bool = False,
     ) -> BudgetReservation:
         if vendor not in LOCAL_VENDORS and vendor not in subscription.SUBSCRIPTION_ROUTES:
             self.check_api_price()
         pricing = _price_key(vendor, model, role, max_in_tok)
         est_usd = self.estimate_usd(pricing, max_in_tok, max_out_tok)
+        # A negotiated session must not acquire a second, untracked paid path.
+        if self.require_recorded_spend and est_usd > 0 and not awaits_recording:
+            raise BudgetExceededError("Cannot confirm this request's cost")
         # Never count on a hit. Reserve up to the full input at the write rate.
         if pricing in CACHE_RATES and (write := CACHE_RATES[pricing][1]) is not None:
             est_usd += max(0, max_in_tok) * (write - MODEL_PRICING_PER_1M[pricing][0]) / 1_000_000
@@ -1030,6 +1035,7 @@ class ModelRouter:
         self.cooldown_s = cooldown_s
         self._circuits: dict[str, _CircuitState] = {s.full_name: _CircuitState() for s in specs}
         self.last_timing: dict[str, Any] | None = None
+        self.record_spend: Callable[[float], Awaitable[None]] | None = None
         self.before_planner_turn: Callable[[], Awaitable[None]] | None = None
         self.on_planner_success: Callable[[str], Awaitable[None]] | None = None
 
@@ -1251,6 +1257,7 @@ class ModelRouter:
                 _MAX_OUTPUT_TOKENS,
                 model=adapter.spec.model,
                 role=role,
+                awaits_recording=self.record_spend is not None,
             )
 
             started_ns = time.monotonic_ns()
@@ -1323,6 +1330,10 @@ class ModelRouter:
                     self.budget.mark_usage_unknown(res)
 
             try:
+                if res.reserved_usd > 0 and self.record_spend:
+                    async with asyncio.timeout_at(deadline):
+                        await self.record_spend(self.budget.spent_usd + self.budget.reserved_usd)
+                    check_turn()
                 if is_subscription:
                     async with asyncio.timeout_at(deadline):
                         output = await adapter.plan(

@@ -96,19 +96,19 @@ extension LiveSessionController {
             self.external = true
             let target = self.foreground()
             self.targetBundle = target?.bundle
-            guard self.canStart(self.activeMode, target: target) else { self.declineExternal(); return }
+            guard self.canStart(self.activeMode, target: target) else { self.declineExternal(reason: self.statusLine); return }
             self.start(text, mode: self.activeMode, target: target, notes: nil)
         }
     }
 
-    private func declineExternal() {
+    private func declineExternal(reason: String? = nil) {
         pendingApproval = nil
         takeoverDetector?.setReviewWindow(nil)
         reviewPanel.dismiss()
         release(stopped: true)
         isRunning = false
-        taskView.state = .ended(.stopped)
-        statusLine = "Paired client request stopped"
+        taskView.state = .ended(reason.map(TaskEnd.notPossible) ?? .stopped)
+        statusLine = reason ?? "Paired client request stopped"
         companion.finishTask(status: "stopped", text: statusLine, listening: isLiveStreaming)
     }
 
