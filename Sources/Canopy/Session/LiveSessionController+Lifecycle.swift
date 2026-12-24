@@ -54,12 +54,16 @@ extension LiveSessionController {
             drivePause.stop()
         }
         progressID = nil
-        if pausedTask == nil { taskSteps = []; pendingCorrection = nil }
+        if pausedTask == nil {
+            taskSteps = []
+            if !awaitingCorrection { pendingCorrection = nil }
+        }
         let reason = unresolved
             ? reason + ". A desktop change may have occurred. Check the target." : reason
         finishTurn(interrupted ? .interrupted : .stopped, summary: reason, unresolved: unresolved)
         taskView.canUndo = false
-        if takeover && !unresolved { taskView.state = .ended(.takenOver) }
+        if takeover && !unresolved && taskState != .idle { taskView.state = .ended(.takenOver) }
+        settleCorrection(accepted: false)
         if reviewedVoice.isActive { reviewedVoice.stop() }
         inputMonitor.stop()
         authority = nil

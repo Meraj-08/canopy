@@ -205,7 +205,8 @@ struct LiveSessionRuntimeTests {
         session.sendCommand("Open Calculator", mode: .drive)
         #expect(session.statusLine.contains("consent"))
         #expect(HUDActivity.resolve(companion: session.companion) == .blocked)
-        defaults.set(true, forKey: "canopy.driveConsent")
+        #expect(!session.preferences.effective.driveConsent)
+        #expect(session.preferences.update { $0.driveConsent = true })
         for mode in [BrainExecutionMode.drive, .guide, .background] {
             session.sendCommand("Open Calculator", mode: mode)
             #expect(session.statusLine.contains("outside Canopy"))
@@ -295,7 +296,7 @@ struct LiveSessionRuntimeTests {
         #expect(session.taskState == .working)
         session.isRunning = true
         await session.handleServerEvent(.taskUpdated(status: "completed", summary: "Done"))
-        #expect(session.taskState == .ended(.sentNotChecked))
+        #expect(session.taskState == .ended(.reply("Done")))
         session.isRunning = true
         let event = try #require(BrainServerEvent.parse(jsonString:
             #"{"type":"task.updated","data":{"route":"planner","provider_error":"no_model","task":{"status":"blocked"}}}"#))
@@ -404,5 +405,97 @@ struct LiveSessionRuntimeTests {
         await manager.stop()
         #expect(session.connectionState == .stopped && session.companion.state == .stopped)
         #expect(await manager.isRunning == false)
+    }
+
+    @Test func onlineConfirmationNamesEverySavedCompanyAndBindsTheRoute() throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let store = session.preferences
+        #expect(store.update { $0.providerChain = "ollama:local,openai:gpt,gemini:backup,openai:other" })
+        let shown = try #require(session.onlineConfirmation)
+        #expect(shown.companies == ["OpenAI", "Google"])
+        #expect(store.update { $0.providerChain = "openai:new,unknown:other" })
+        #expect(!session.confirmOnline(shown))
+        let unknown = try #require(session.onlineConfirmation)
+        #expect(!session.confirmOnline(unknown) && store.value.localOnly)
+        #expect(store.update { $0.providerChain = "ollama:local,openai:gpt" })
+        let exact = try #require(session.onlineConfirmation)
+        #expect(exact.companies == ["OpenAI"])
+        #expect(session.confirmOnline(exact) && !session.plannerLocalOnly)
+    }
+
+    @Test func neutralResultsAndSafeError() async {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.emergencyStop()
+        #expect(session.taskState == .idle)
+        for status in ["preview", "response", "dispatched"] {
+            session.isRunning = true
+            await session.handleServerEvent(.taskUpdated(status: status, summary: "Result"))
+            #expect(session.taskState == .ended(status == "dispatched" ? .sentNotChecked : .reply("Result")))
+        }
+        session.isRunning = true
+        await session.handleServerEvent(.error("private diagnostic"))
+        #expect(!session.statusLine.contains("private diagnostic"))
+        #expect(session.taskState == .ended(.notPossible("Pip couldn’t finish this request. Please try again.")))
+    }
+
+    @Test func correctionRequiresAcceptance() async {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        for status in ["blocked", "disconnected", "completed"] {
+            let session = LiveSessionController(defaults: defaults, foreground: { nil })
+            let text = "Actually use Monday"
+            session.pendingCorrection = text
+            session.awaitingCorrection = true
+            session.isRunning = true
+            if status == "disconnected" { await session.handleServerEvent(.disconnected) }
+            else { await session.handleServerEvent(.taskUpdated(status: status, summary: "Result")) }
+            #expect(!session.awaitingCorrection && session.pendingCorrection == nil)
+            if status == "completed" { #expect(session.draft.text.isEmpty) }
+            else {
+                #expect(session.draft.text == text)
+                #expect(session.taskState == .ended(.needsWholeRequest(pending: text)))
+                #expect(!session.isRunning && session.pausedTask == nil)
+            }
+        }
+    }
+
+    @Test func loweringLimitStopsAndCarriesSpend() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        for state in ["idle", "running", "connecting"] {
+            defaults.removePersistentDomain(forName: domain)
+            let session = LiveSessionController(defaults: defaults, foreground: { nil })
+            session.spentUSD = 0.10
+            session.authority = LiveExecutionAuthority(mode: .dryRun)
+            session.connectionState = state == "connecting" ? .connecting : .connected
+            session.isRunning = state == "running"
+            if state == "connecting" { session.connectionAttempt = Task {} }
+            let attempt = session.connectionAttempt
+            #expect(session.preferences.update { $0.maxSpendUSD = 0.25 })
+            #expect(session.connectionState == (state == "idle" ? .disconnected : .stopped))
+            #expect(!session.isRunning && session.authority == nil)
+            #expect(attempt?.isCancelled != false && session.connectionAttempt == nil)
+            #expect(abs(session.remainingAllowance - 0.15) < 0.00001)
+            #expect(session.preferences.update { $0.maxSpendUSD = 3 })
+            #expect(session.maxUSD == 0.25 && session.previousSpendUSD == 0.10)
+            #expect(abs(session.remainingAllowance - 0.15) < 0.00001)
+        }
+    }
+
+    @Test func synchronousRevocationPreventsConnectionInstallation() {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let gate = LiveExecutionAuthority(mode: .dryRun)
+        #expect(gate.admit(detector: nil))
+        session.authority = gate
+        session.connectionState = .connecting
+        #expect(session.canInstallConnection(gate))
+        #expect(session.preferences.update { $0.maxSpendUSD = 0.5 })
+        #expect(!session.canInstallConnection(gate))
     }
 }

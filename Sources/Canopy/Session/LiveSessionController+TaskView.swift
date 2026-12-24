@@ -42,7 +42,10 @@ extension LiveSessionController {
         } else {
             switch status {
             case .stopped, .interrupted: end = .stopped
-            case .completed, .preview: end = .sentNotChecked
+            case .preview: end = .reply(summary)
+            case .completed:
+                end = taskView.steps.contains { $0.mark == .sent || $0.mark == .checked }
+                    ? .sentNotChecked : .reply(summary)
             default:
                 end = taskView.steps.contains { $0.mark == .checked || $0.mark == .sent }
                     ? .partly : .notPossible(summary)
@@ -61,6 +64,7 @@ extension LiveSessionController {
         }
         if case .taskBlocked(let reason, _) = event { taskView.blocker = reason }
         switch status {
+        case "preview", "response": taskView.state = .ended(.reply(summary))
         case "no_model":
             taskView.blocker = preferences.value.retiredModel.map(Blocker.modelRetired) ?? .noModel
         case "dispatched", "sent": taskView.state = .ended(.sentNotChecked)

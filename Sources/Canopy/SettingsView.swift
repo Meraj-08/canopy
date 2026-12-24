@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 private final class SettingsKeyEditorModel: ObservableObject {
     @Published var confirmOnline = false
+    var shownRoute: LiveSessionController.OnlineConfirmation?
     @Published var editedChain: String?
     @Published var selectedKey = "GEMINI_API_KEY"
     @Published var newKeyValue = ""
@@ -39,7 +40,8 @@ public struct CanopySettingsView: View {
     private var savedRouteDigest: String { store.value.savedRouteDigest ?? "" }
     private var privacyChoice: Binding<Bool> {
         Binding(get: { localOnly }, set: { value in
-            if !value && liveSession.needsOnlineConfirmation {
+            if !value, let route = liveSession.onlineConfirmation {
+                keyEditor.shownRoute = route
                 keyEditor.confirmOnline = true
             } else {
                 store.update { $0.localOnly = value }
@@ -120,10 +122,21 @@ public struct CanopySettingsView: View {
                         }
                     Toggle("Local-only privacy mode (block cloud fallbacks & remote STT)", isOn: privacyChoice)
                         .alert("Use your saved online model?", isPresented: $keyEditor.confirmOnline) {
-                            Button("Allow online access") { store.update { $0.localOnly = false } }
+                            if let route = keyEditor.shownRoute, route.companies != nil {
+                                Button("Allow online access") {
+                                    if !liveSession.confirmOnline(route) {
+                                        keyEditor.shownRoute = liveSession.onlineConfirmation
+                                        Task { @MainActor in keyEditor.confirmOnline = keyEditor.shownRoute != nil }
+                                    }
+                                }
+                            }
                             Button("Cancel", role: .cancel) {}
                         } message: {
-                            Text("Your requests and any context you choose to share may be sent to the provider of \(liveSession.plannerModelTitle).")
+                            if let names = keyEditor.shownRoute?.companies {
+                                Text("Your requests and the context you share may go to these companies, including backups: \(names.joined(separator: ", ")).")
+                            } else {
+                                Text("Pip can’t identify every company that could receive your requests. Choose a different model first.")
+                            }
                         }
                         .onChange(of: localOnly) { _, _ in
                             liveSession.plannerPrivacyChanged()

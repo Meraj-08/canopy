@@ -16,12 +16,13 @@ extension LiveSessionController {
         }
         if let chosen = preferredPlannerModel ?? plannerSwitch.active { return chosen.providerSpec }
         // Surface a catalog selection without displaying arbitrary custom endpoint text.
-        let first = preferences.value.providerChain.split(separator: ",").first
+        let first = preferences.effective.providerChain.split(separator: ",").first
         return RouteCatalog.options(for: .planning).first { !$0.providerSpec.isEmpty && $0.providerSpec == first.map(String.init) }?.providerSpec
             ?? "Configured route"
     }
 
     var plannerModelStatus: String? {
+        if preferences.effective.needsRouteSelection == true { return "Your saved models changed. Choose a model again in Settings." }
         if needsOnlineConfirmation { return "Confirm online access in Settings to use your saved model." }
         if let pending = plannerSwitch.pending { return "Switch pending: \(pending.model.providerSpec)" }
         if let error = plannerSelectionError ?? plannerSwitch.error { return error }
@@ -60,17 +61,48 @@ extension LiveSessionController {
         (plannerSwitch.pending?.model ?? preferredPlannerModel) == model
     }
 
-    var plannerLocalOnly: Bool { preferences.unreadable || Preferences.localOnly(defaults) }
+    var plannerLocalOnly: Bool { preferences.effective.localOnly }
     // Keep in sync with the brain’s local egress allowlist.
     private func isLocalProvider(_ spec: String) -> Bool {
         guard let model = PlannerModelSelection(providerSpec: spec) else { return false }
         return ["ollama", "lmstudio", "vllm"].contains(model.routeID)
     }
 
-    var needsOnlineConfirmation: Bool {
-        guard plannerLocalOnly else { return false }
-        let saved = preferredPlannerModel?.providerSpec ?? preferences.value.providerChain
-        return saved.split(separator: ",").contains { !isLocalProvider(String($0)) }
+    struct OnlineConfirmation: Equatable {
+        let revision: Int
+        let providers: [String]
+        let companies: [String]?
+    }
+
+    var onlineConfirmation: OnlineConfirmation? {
+        let saved = preferences.effective
+        guard saved.localOnly else { return nil }
+        var providers = saved.providerChain.split(separator: ",").map(String.init)
+        if saved.integration == BrainIntegrationMode.canopyUsesPlanner.rawValue,
+           let preferred = saved.preferredPlannerModel {
+            providers = [preferred]
+            if let fallback = saved.plannerFallback { providers.append(fallback) }
+        }
+        let online = providers.filter { !isLocalProvider($0) }
+        guard !online.isEmpty else { return nil }
+        let names = ["openai": "OpenAI", "codex-acp": "OpenAI", "anthropic": "Anthropic",
+                     "gemini": "Google", "antigravity-acp": "Google", "grok-acp": "xAI"]
+        var companies: [String] = []
+        for spec in online {
+            guard let model = PlannerModelSelection(providerSpec: spec), let name = names[model.routeID] else {
+                return OnlineConfirmation(revision: saved.revision, providers: providers, companies: nil)
+            }
+            if !companies.contains(name) { companies.append(name) }
+        }
+        return OnlineConfirmation(revision: saved.revision, providers: providers, companies: companies)
+    }
+
+    var needsOnlineConfirmation: Bool { onlineConfirmation != nil }
+
+    @discardableResult
+    func confirmOnline(_ shown: OnlineConfirmation) -> Bool {
+        guard shown.companies != nil, shown == onlineConfirmation else { return false }
+        return preferences.update { $0.localOnly = false }
     }
 
     func permittedChain(_ chain: String) -> String {
@@ -80,7 +112,7 @@ extension LiveSessionController {
         return providers.filter { isLocalProvider($0) }.joined(separator: ",")
     }
 
-    var plannerCloudConsent: Bool { defaults.bool(forKey: "canopy.subscriptionAllowCloud") }
+    var plannerCloudConsent: Bool { preferences.effective.subscriptionAllowCloud }
 
     func refreshPlannerModels() async {
         guard !plannerLocalOnly, !external else { return }
@@ -189,7 +221,7 @@ extension LiveSessionController {
     }
 
     func plannerPrivacyChanged() {
-        if pausedTask != nil || isRunning || liveEnabled { emergencyStop(reason: "Planner privacy settings changed") }
+        if pausedTask != nil || isRunning || liveEnabled || connectionAttempt != nil { emergencyStop(reason: "Planner privacy settings changed") }
         else if connection != nil { detachSession() }
     }
 }
