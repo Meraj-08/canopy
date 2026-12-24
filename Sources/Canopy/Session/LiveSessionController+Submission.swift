@@ -180,7 +180,7 @@ extension LiveSessionController {
 
         let requestedGeneration = generation
         let requestedTurn = currentTurn
-        Task { @MainActor [notesRevision = appNotes.revision] in
+        Task { @MainActor [self, notesRevision = appNotes.revision] in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
             var predicate = "entry.authenticated_route"
             do {
