@@ -32,12 +32,17 @@ final class LocalGoalReply: @unchecked Sendable {
                 complete()
             }
             let fd = socket.fileDescriptor
+            let flags = fcntl(fd, F_GETFL)
+            var timeout = timeval(tv_sec: 0, tv_usec: 500_000)
+            guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0,
+                  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                             socklen_t(MemoryLayout.size(ofValue: timeout))) == 0 else { return }
             let deadline = ContinuousClock.now + .milliseconds(500)
             data.withUnsafeBytes { buffer in
                 guard let base = buffer.baseAddress else { return }
                 var sent = 0
                 while sent < buffer.count, ContinuousClock.now < deadline {
-                    let count = Darwin.send(fd, base.advanced(by: sent), buffer.count - sent, MSG_DONTWAIT)
+                    let count = Darwin.send(fd, base.advanced(by: sent), buffer.count - sent, 0)
                     if count > 0 {
                         sent += count
                         continue
