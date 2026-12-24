@@ -26,6 +26,12 @@ struct RequestGuardTests {
             return nil
         }, conversations: store)
         session.setHUDVisible(true)
+        #if DEBUG
+        let steps = try JSONDecoder().decode([TaskStep].self, from: Data(
+            #"[{"request":"Choose date","condition":"Date selected","done":false}]"#.utf8))
+        session.seedPausedRequestForTesting(UUID(), steps: steps, correction: nil)
+        try #require(session.sendCommand("Actually, use Friday", mode: .drive))
+        #endif
         let baseline = lookups
         for mode in BrainExecutionMode.allCases {
             for text in ["type 4111 1111 1111 1111", "my password is blue horse 42",
@@ -39,6 +45,17 @@ struct RequestGuardTests {
                 #expect(session.activeRequest == nil)
             }
         }
+        #if DEBUG
+        #expect(session.pendingCorrection == "Actually, use Friday")
+        let paused = UUID()
+        let unsafe = "Actually, use OTP 123456"
+        session.seedPausedRequestForTesting(paused, steps: steps, correction: unsafe)
+        session.statusLine = "Ready"
+        #expect(!session.sendCommand("  ReSuMe ", mode: .drive))
+        #expect(session.statusLine == refusal)
+        #expect(session.pendingCorrection == unsafe && session.pausedTask == paused)
+        #expect(session.taskSteps == steps && session.activeRequest == nil)
+        #endif
         let secret = "my password is blue horse 42"
         session.draft.load(secret)
         session.draft.reviewingVoice = true
@@ -51,6 +68,7 @@ struct RequestGuardTests {
         #expect(lookups == baseline)
         #expect(try Data(contentsOf: url) == initial)
         #expect(ConversationStore(fileURL: url).conversations.flatMap(\.entries).isEmpty)
+        session.discardPausedTask()
         session.draft.load("open invoice 123456")
         try #require(session.submitDraft())
         #expect(session.activeRequest == "open invoice 123456")
