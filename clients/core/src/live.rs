@@ -37,7 +37,11 @@ const KNOWN_TYPES: &[&str] = &[
     "draw",
     "overlay.clear",
     "draw.clear",
+    "budget.update",
 ];
+
+/// A planner reply may take as long as the brain's provider transport.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone)]
 pub struct LiveConfig {
@@ -65,6 +69,8 @@ pub enum LiveKind {
 pub struct LiveNotice {
     pub kind: LiveKind,
     pub text: String,
+    /// The text request is finished. Later messages are not required.
+    pub finishes_request: bool,
 }
 
 pub struct LiveSession {
@@ -278,6 +284,12 @@ impl LiveSession {
         self.handle_type(kind, &value)
     }
 
+    pub fn set_read_timeout(&self, timeout: Duration) -> Result<(), String> {
+        self.socket
+            .set_read_timeout(Some(timeout))
+            .map_err(|err| connection_error(&err))
+    }
+
     pub fn disconnect(&mut self) {
         self.stopped = true;
         let _ = self.socket.close();
@@ -301,6 +313,11 @@ impl LiveSession {
                 text_field(data).unwrap_or_else(|| "Status updated.".into()),
             ))),
             "task.updated" => Ok(Some(notice(LiveKind::Status, task_summary(data)))),
+            "budget.update" => Ok(Some(LiveNotice {
+                kind: LiveKind::Status,
+                text: budget_line(data),
+                finishes_request: true,
+            })),
             "error" => {
                 let message = data
                     .and_then(|d| d.get("message"))
@@ -322,7 +339,19 @@ impl LiveSession {
 }
 
 fn notice(kind: LiveKind, text: impl Into<String>) -> LiveNotice {
-    LiveNotice { kind, text: text.into() }
+    let finishes_request = matches!(kind, LiveKind::Written | LiveKind::Refused | LiveKind::Stopped);
+    LiveNotice {
+        kind,
+        text: text.into(),
+        finishes_request,
+    }
+}
+
+fn budget_line(data: Option<&JsonValue>) -> String {
+    match data.and_then(|item| item.get("spent_usd")).and_then(|value| value.as_f64()) {
+        Some(spent) => format!("The request is finished. Spent ${spent:.4}."),
+        None => "The request is finished.".into(),
+    }
 }
 
 fn text_field(data: Option<&JsonValue>) -> Option<String> {
@@ -386,8 +415,46 @@ pub fn looks_like_secret(text: &str) -> bool {
     if text.contains("sk-") || text.contains("ghp_") || text.contains("AKIA") {
         return true;
     }
+    if has_labeled_code(&lower) {
+        return true;
+    }
     let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
     (13..=19).contains(&digits.len()) && text.chars().filter(|c| c.is_ascii_digit()).count() >= 13
+}
+
+/// `otp`, `2fa`, `passcode` or `verification code`, then a short separator and 4–8 digits.
+fn has_labeled_code(lower: &str) -> bool {
+    const LABELS: [&str; 4] = ["verification code", "passcode", "otp", "2fa"];
+    let mut rest = lower;
+    while !rest.is_empty() {
+        for label in LABELS {
+            if let Some(stripped) = rest.strip_prefix(label) {
+                let mut separators = 0;
+                let mut digits_from = 0;
+                for ch in stripped.chars() {
+                    if separators == 6 {
+                        break;
+                    }
+                    if ch.is_whitespace() || matches!(ch, '=' | ':' | '#' | '-') {
+                        separators += 1;
+                        digits_from += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if (1..=6).contains(&separators) {
+                    let tail = &stripped[digits_from..];
+                    let digits = tail.chars().take_while(|ch| ch.is_ascii_digit()).count();
+                    let boundary = tail.chars().nth(digits);
+                    if (4..=8).contains(&digits) && boundary.map(|ch| !ch.is_ascii_alphanumeric()).unwrap_or(true) {
+                        return true;
+                    }
+                }
+            }
+        }
+        rest = &rest[rest.chars().next().map(|ch| ch.len_utf8()).unwrap_or(1)..];
+    }
+    false
 }
 
 pub fn owner_proof(token: &str, nonce: &str) -> String {
@@ -488,6 +555,15 @@ pub struct TextRun {
 
 /// Connect, optionally send one request, print what came back, then close the socket.
 pub fn run_text_session(run: TextRun) -> Result<Vec<String>, String> {
+    run_text_session_with(run, REQUEST_DEADLINE, stdin_requests_stop)
+}
+
+/// Same as [`run_text_session`], with a deadline and a Stop check for the open socket.
+pub fn run_text_session_with(
+    run: TextRun,
+    deadline: Duration,
+    mut stop_input: impl FnMut() -> bool,
+) -> Result<Vec<String>, String> {
     let mut session = LiveSession::connect(LiveConfig {
         url: run.url,
         token: run.token,
@@ -502,23 +578,34 @@ pub fn run_text_session(run: TextRun) -> Result<Vec<String>, String> {
     if let Some(text) = run.text {
         if let Some(notice) = session.request_text(&text)? {
             lines.push(notice.text);
-        } else if run.stop {
+        } else if run.stop || stop_input() {
             lines.push(session.stop()?.text);
             drain(&mut session, &mut lines, 4);
         } else {
-            for _ in 0..8 {
+            session.set_read_timeout(Duration::from_millis(200))?;
+            let started = std::time::Instant::now();
+            loop {
+                if stop_input() {
+                    lines.push(session.stop()?.text);
+                    drain(&mut session, &mut lines, 4);
+                    break;
+                }
+                if started.elapsed() >= deadline {
+                    session.disconnect();
+                    return Err("The brain did not answer in time. The request was stopped.".into());
+                }
                 match session.poll() {
                     Ok(Some(notice)) => {
-                        let done = matches!(notice.kind, LiveKind::Written | LiveKind::Refused | LiveKind::Stopped);
+                        let done = notice.finishes_request;
                         lines.push(notice.text);
                         if done {
                             break;
                         }
                     }
-                    Ok(None) => break,
+                    Ok(None) => {}
                     Err(err) => {
-                        lines.push(err);
-                        break;
+                        session.disconnect();
+                        return Err(err);
                     }
                 }
             }
@@ -542,6 +629,31 @@ fn drain(session: &mut LiveSession, lines: &mut Vec<String>, limit: usize) {
             }
         }
     }
+}
+
+fn stdin_requests_stop() -> bool {
+    use std::io::BufRead;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    static LINE: OnceLock<Mutex<String>> = OnceLock::new();
+    static STARTED: OnceLock<()> = OnceLock::new();
+    let slot = LINE.get_or_init(|| Mutex::new(String::new()));
+    STARTED.get_or_init(|| {
+        std::thread::spawn(|| {
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else { break };
+                if line.trim().eq_ignore_ascii_case("stop") {
+                    if let Some(saved) = LINE.get() {
+                        *saved.lock().unwrap_or_else(|err| err.into_inner()) = "stop".into();
+                    }
+                }
+            }
+        });
+    });
+    slot.lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .eq_ignore_ascii_case("stop")
 }
 
 fn plain_io(err: &io::Error) -> String {

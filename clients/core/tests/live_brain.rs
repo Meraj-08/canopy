@@ -6,8 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use canopy_client_core::live::{
-    owner_proof, server_proof_hex, LiveConfig, LiveKind, LiveSession, ACTION_UNAVAILABLE,
-    LATE_AFTER_STOP, SECRET_REFUSAL, UNKNOWN_MESSAGE, WAYLAND_INPUT_GAP,
+    owner_proof, run_text_session_with, server_proof_hex, LiveConfig, LiveKind, LiveSession,
+    TextRun, ACTION_UNAVAILABLE, LATE_AFTER_STOP, SECRET_REFUSAL, UNKNOWN_MESSAGE, WAYLAND_INPUT_GAP,
 };
 use canopy_client_core::ws_client::{encode_client_frame, expected_accept_key, read_frame, WsMessage};
 use canopy_protocol::ExecutionMode;
@@ -255,4 +255,108 @@ fn secret_text_and_unverifiable_action_stay_local() {
     assert!(!field.text.contains(ACTION_UNAVAILABLE) || field.text.contains("password"));
     assert_eq!(session.actions_performed(), 0);
     session.disconnect();
+}
+
+fn text_run(url: String, text: &str) -> TextRun {
+    TextRun {
+        url,
+        token: TOKEN.into(),
+        platform: "linux".into(),
+        client_name: "canopy-linux/2.0".into(),
+        mode: ExecutionMode::DryRun,
+        control_consent: false,
+        screen_consent: false,
+        wayland: false,
+        text: Some(text.into()),
+        stop: false,
+    }
+}
+
+#[test]
+fn verification_code_is_not_sent() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let next = read_frame(&mut stream).unwrap();
+        match next {
+            WsMessage::Text(text) => panic!("verification code crossed the socket: {text}"),
+            WsMessage::Close => {}
+            other => panic!("expected close, got {other:?}"),
+        }
+    });
+    let mut session = LiveSession::connect(config(url)).unwrap();
+    let refused = session
+        .request_text("use verification code 482193")
+        .unwrap()
+        .unwrap();
+    assert_eq!(refused.text, SECRET_REFUSAL);
+    session.disconnect();
+}
+
+#[test]
+fn budget_update_finishes_a_normal_reply() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let request = recv_text(&mut stream);
+        assert!(request.contains("rename the note"));
+        send_text(
+            &mut stream,
+            r#"{"type":"task.updated","id":"t","session":"sess-local-1","ts":2,"data":{"task":{"status":"completed","summary":"Nothing needed changing."}}}"#,
+        );
+        send_text(
+            &mut stream,
+            r#"{"type":"budget.update","id":"b","session":"sess-local-1","ts":3,"data":{"spent_usd":0,"calls":1}}"#,
+        );
+        let close = read_frame(&mut stream).unwrap();
+        assert!(matches!(close, WsMessage::Close), "{close:?}");
+    });
+    let lines =
+        run_text_session_with(text_run(url, "rename the note"), Duration::from_secs(2), || false).unwrap();
+    let joined = lines.join("\n");
+    assert!(joined.contains("Nothing needed changing."), "{joined}");
+    assert!(joined.contains("The request is finished."), "{joined}");
+    assert!(!joined.contains(UNKNOWN_MESSAGE), "{joined}");
+}
+
+#[test]
+fn stop_typed_while_waiting_uses_the_open_socket() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let request = recv_text(&mut stream);
+        assert!(request.contains("rename the note"));
+        let stop = recv_text(&mut stream);
+        assert!(stop.contains("live.stop"), "{stop}");
+        send_text(
+            &mut stream,
+            r#"{"type":"action.execute","id":"late","session":"sess-local-1","ts":4,"data":{"action":"click","target":"Save"}}"#,
+        );
+    });
+    let mut asked = false;
+    let lines = run_text_session_with(text_run(url, "rename the note"), Duration::from_secs(2), || {
+        let ready = asked;
+        asked = true;
+        ready
+    })
+    .unwrap();
+    let joined = lines.join("\n");
+    assert!(joined.contains("Stopped."), "{joined}");
+    assert!(joined.contains(LATE_AFTER_STOP), "{joined}");
+}
+
+#[test]
+fn a_slow_planner_is_a_failure_not_a_quiet_disconnect() {
+    let url = serve(|mut stream| {
+        accept_session(&mut stream, TOKEN);
+        let _ = recv_text(&mut stream);
+        thread::sleep(Duration::from_millis(400));
+        let _ = read_frame(&mut stream);
+    });
+    let err = match run_text_session_with(
+        text_run(url, "rename the note"),
+        Duration::from_millis(150),
+        || false,
+    ) {
+        Err(err) => err,
+        Ok(lines) => panic!("slow planner looked successful: {lines:?}"),
+    };
+    assert!(err.contains("did not answer in time"), "{err}");
 }
