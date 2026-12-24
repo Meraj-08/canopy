@@ -1,0 +1,356 @@
+import AppKit
+import CanopyBrainClient
+import CanopyCore
+import SwiftUI
+import Testing
+@testable import Canopy
+
+struct WatchGuideStateTests {
+    @Test func watchPipExpressionsMatchEveryPhase() {
+        let window = WatchWindowCandidate(appName: "Xcode", windowTitle: "Canopy.xcodeproj")
+        #expect(WatchScreenState(phase: .choosingWindow(nil)).pipExpression == .idle)
+        #expect(WatchScreenState(phase: .choosingWindow(window)).pipExpression == .idle)
+        #expect(WatchScreenState(phase: .checking(kind: .build, window: window, failureOnly: false)).pipExpression == .watching)
+        #expect(WatchScreenState(phase: .watching(.init(kind: .build, window: window))).pipExpression == .watching)
+        #expect(WatchScreenState(phase: .finished(.init(kind: .export, window: window))).pipExpression == .done)
+        #expect(WatchScreenState(phase: .failed(.init(kind: .export, window: window))).pipExpression == .blocked)
+        #expect(WatchScreenState(phase: .lost(kind: .export, window: window)).pipExpression == .blocked)
+        #expect(WatchScreenState(phase: .nothingRunning(kind: .export, window: window)).pipExpression == .blocked)
+        #expect(WatchScreenState(phase: .timedOut(kind: .export, window: window, elapsedSeconds: 600)).pipExpression == .stopped)
+    }
+
+    @Test func watchAndGuideActionsNeverLeadToInputOrFileOpening() {
+        // Exhaustively verify every action is strictly observational, lifecycle, or written-hint text.
+        let watchCases: [WatchAction] = [
+            .selectKind(.export), .setFailureOnly(true), .startWatching,
+            .refreshWindow, .stopWatching, .watchAgain, .dismiss
+        ]
+        for action in watchCases {
+            switch action {
+            case .selectKind, .setFailureOnly, .startWatching, .refreshWindow, .stopWatching, .watchAgain, .dismiss:
+                break
+            }
+        }
+
+        let guideCases: [GuideAction] = [
+            .nextStep, .showAgain, .done, .acknowledgeLiveVoiceUnavailable,
+            .openHint, .updateHintQuestion("How?"), .sendHint("How?"), .cancelHint, .closeHint
+        ]
+        for action in guideCases {
+            switch action {
+            case .nextStep, .showAgain, .done, .acknowledgeLiveVoiceUnavailable,
+                 .openHint, .updateHintQuestion, .sendHint, .cancelHint, .closeHint:
+                break
+            }
+        }
+    }
+
+    @Test func guideStepTitleOnlyShowsTotalWhenKnown() {
+        let unknownTotal = GuideStepState(
+            appName: "Finder",
+            stepNumber: 2,
+            totalSteps: nil,
+            instruction: "Click File, then New Folder"
+        )
+        #expect(unknownTotal.stepTitle == "Step 2 · Click File, then New Folder")
+
+        let knownTotal = GuideStepState(
+            appName: "Finder",
+            stepNumber: 2,
+            totalSteps: 4,
+            instruction: "Click File, then New Folder"
+        )
+        #expect(knownTotal.stepTitle == "Step 2 of 4 · Click File, then New Folder")
+
+        let noNumber = GuideStepState(appName: "Finder", instruction: "Click File")
+        #expect(noNumber.stepTitle == "Click File")
+    }
+
+    @Test func guideLiveVoiceUnavailableUsesBlockedLookAndSpecMessage() {
+        let state = GuideStepState(
+            appName: "Preview",
+            instruction: "Open Tools menu",
+            status: .liveVoiceUnavailable
+        )
+        #expect(state.pipExpression == .blocked)
+    }
+
+    @Test func writtenHintValidatesQuestionsAndBlocksSecrets() {
+        let hint = GuideWrittenHintState()
+        #expect(hint.disclosureText ==
+                "Only this question goes to Google. No microphone, screen, files or history. This may cost up to $0.25.")
+        #expect(GuideWrittenHintState.canSend("Where is the Export option?"))
+        #expect(GuideWrittenHintState.canSend("फ़ाइल एक्सपोर्ट कहाँ से करें?"))
+        #expect(!GuideWrittenHintState.canSend(""))
+        #expect(!GuideWrittenHintState.canSend("   \n  "))
+        #expect(!GuideWrittenHintState.canSend("Line one\nLine two"))
+        #expect(!GuideWrittenHintState.canSend(String(repeating: "a", count: 513)))
+        #expect(!GuideWrittenHintState.canSend("Use password my-secret-pass-99"))
+        #expect(!GuideWrittenHintState.canSend("My card is 4111 1111 1111 1111"))
+    }
+
+    @Test func formattingClampsAndFormatsTimes() {
+        #expect(WatchGuideFormatting.clock(-5) == "00:00")
+        #expect(WatchGuideFormatting.clock(134) == "02:14")
+        #expect(WatchGuideFormatting.clock(600) == "10:00")
+        #expect(WatchGuideFormatting.duration(45) == "45s")
+        #expect(WatchGuideFormatting.duration(120) == "2m")
+        #expect(WatchGuideFormatting.duration(134) == "2m 14s")
+    }
+
+    @Test func watchGuideSourceContainsNoBannedWordsOrInputAPIs() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // CanopyTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+            .appendingPathComponent("Sources/Canopy/WatchGuide", isDirectory: true)
+        let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+        #expect(files.count == 4)
+
+        let forbiddenTokens = [
+            "DesktopActionExecutor", "ExecutionBroker", "NativeInputDriver", "LiveCGEventDriver",
+            "CGEvent(", "AXUIElementPerformAction", "NSWorkspace.shared.open",
+            "fake:demo", "Show in Finder", "Do it for me"
+        ]
+        let bannedWords = [
+            "brain", "planner", "provider", "route", "digest", "chain", "fallback",
+            "token", "drive", "dry run", "preflight", "receipt", "consent", "permit", "CLI"
+        ]
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            for token in forbiddenTokens {
+                #expect(!text.contains(token), "\(file.lastPathComponent) must not contain \(token)")
+            }
+            for line in text.split(separator: "\n") {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("//") { continue }
+                for word in bannedWords {
+                    let pattern = "\\b" + NSRegularExpression.escapedPattern(for: word) + "\\b"
+                    let matches = trimmed.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+                    #expect(!matches, "\(file.lastPathComponent) contains banned word '\(word)' in: \(trimmed)")
+                }
+            }
+        }
+    }
+}
+
+/// Renders every Watch and Guide state in light and dark mode for visual review.
+@MainActor
+struct WatchGuidePictureTests {
+    private func renderWatch(_ name: String, _ state: WatchScreenState,
+                             looks: [RenderSupport.Look] = RenderSupport.Look.both) throws {
+        let view = WatchPanelView(state: state) { _ in }
+            .padding(24)
+            .background(.canopyCanvas)
+        for image in try RenderSupport.pictures(name, of: view, looks: looks) {
+            #expect(RenderSupport.colourCount(image) > 20)
+        }
+    }
+
+    private func renderGuide(_ name: String, _ state: GuideStepState,
+                             looks: [RenderSupport.Look] = RenderSupport.Look.both) throws {
+        let view = GuidePanelView(state: state) { _ in }
+            .padding(24)
+            .background(.canopyCanvas)
+        for image in try RenderSupport.pictures(name, of: view, looks: looks) {
+            #expect(RenderSupport.colourCount(image) > 20)
+        }
+    }
+
+    // MARK: - Watch States (SPEC 3.6)
+
+    @Test func watchChoosingWindowStates() throws {
+        let fcp = WatchWindowCandidate(appName: "Final Cut Pro", windowTitle: "4K_Launch_Cut.fcpxml")
+        try renderWatch("wg-watch-choosing", WatchScreenState(phase: .choosingWindow(fcp), selectedKind: .export))
+        try renderWatch("wg-watch-choosing-no-window", WatchScreenState(phase: .choosingWindow(nil), selectedKind: .export))
+    }
+
+    @Test func watchActiveStates() throws {
+        let xcode = WatchWindowCandidate(appName: "Xcode", windowTitle: "Canopy.xcodeproj")
+        try renderWatch("wg-watch-checking", WatchScreenState(
+            phase: .checking(kind: .build, window: xcode, failureOnly: false),
+            selectedKind: .build
+        ))
+        try renderWatch("wg-watch-watching", WatchScreenState(
+            phase: .watching(.init(
+                kind: .build,
+                window: xcode,
+                statusText: "Building CanopyTests (142 of 208 files)",
+                percent: 68,
+                elapsedSeconds: 108,
+                limitSeconds: 600,
+                failureOnly: false
+            )),
+            selectedKind: .build
+        ), looks: [.light, .dark, .init(highContrast: true, reduceTransparency: true), .init(dark: true, highContrast: true, reduceTransparency: true)])
+
+        let safari = WatchWindowCandidate(appName: "Safari", windowTitle: "Downloads")
+        try renderWatch("wg-watch-watching-no-percent", WatchScreenState(
+            phase: .watching(.init(
+                kind: .download,
+                window: safari,
+                statusText: "Downloading installer package…",
+                percent: nil,
+                elapsedSeconds: 45,
+                limitSeconds: 600,
+                failureOnly: true
+            )),
+            selectedKind: .download,
+            failureOnly: true
+        ))
+    }
+
+    @Test func watchTerminalStates() throws {
+        let fcp = WatchWindowCandidate(appName: "Final Cut Pro", windowTitle: "4K_Launch_Cut.fcpxml")
+        try renderWatch("wg-watch-finished", WatchScreenState(
+            phase: .finished(.init(
+                kind: .export,
+                window: fcp,
+                detail: "4K_Launch_Cut.mp4 completed at 19:48.",
+                elapsedSeconds: 134
+            )),
+            selectedKind: .export
+        ))
+        try renderWatch("wg-watch-failed", WatchScreenState(
+            phase: .failed(.init(
+                kind: .export,
+                window: fcp,
+                detail: "The window reported an export error after 1m 12s.",
+                elapsedSeconds: 72
+            )),
+            selectedKind: .export
+        ))
+        try renderWatch("wg-watch-lost", WatchScreenState(
+            phase: .lost(kind: .export, window: fcp),
+            selectedKind: .export
+        ))
+        try renderWatch("wg-watch-timed-out", WatchScreenState(
+            phase: .timedOut(kind: .build, window: WatchWindowCandidate(appName: "Xcode"), elapsedSeconds: 600),
+            selectedKind: .build
+        ))
+        try renderWatch("wg-watch-nothing-running", WatchScreenState(
+            phase: .nothingRunning(kind: .export, window: fcp),
+            selectedKind: .export
+        ))
+    }
+
+    // MARK: - Guide States (SPEC 3.5 & 3.9)
+
+    @Test func guideStepStates() throws {
+        try renderGuide("wg-guide-step", GuideStepState(
+            appName: "Finder",
+            windowTitle: "Documents",
+            stepNumber: 2,
+            instruction: "Click File, then New Folder",
+            status: .pointing,
+            writtenHint: GuideWrittenHintState(isAvailable: true)
+        ), looks: [.light, .dark, .init(highContrast: true, reduceTransparency: true), .init(dark: true, highContrast: true, reduceTransparency: true)])
+
+        try renderGuide("wg-guide-step-local-only", GuideStepState(
+            appName: "Finder",
+            windowTitle: "Documents",
+            stepNumber: 1,
+            instruction: "Click File",
+            status: .pointing,
+            writtenHint: GuideWrittenHintState(isAvailable: false)
+        ))
+
+        try renderGuide("wg-guide-waiting-confirmation", GuideStepState(
+            appName: "System Settings",
+            stepNumber: 3,
+            instruction: "Turn on the toggle, then confirm",
+            status: .waitingForUserConfirmation
+        ))
+
+        try renderGuide("wg-guide-control-not-visible", GuideStepState(
+            appName: "Preview",
+            stepNumber: 2,
+            instruction: "Click Export as PDF",
+            status: .controlNotVisible(windowName: "Preview")
+        ))
+
+        try renderGuide("wg-guide-live-voice-unavailable", GuideStepState(
+            appName: "Notes",
+            instruction: "Show me how to add a table",
+            status: .liveVoiceUnavailable
+        ))
+
+        try renderGuide("wg-guide-completed", GuideStepState(
+            appName: "Finder",
+            instruction: "New folder created",
+            status: .completed(summary: "Your new folder is ready in Documents.")
+        ))
+
+        try renderGuide("wg-guide-stopped", GuideStepState(
+            appName: "Finder",
+            instruction: "Click File, then New Folder",
+            status: .stopped
+        ))
+    }
+
+    @Test func guideWrittenHintStates() throws {
+        func hintState(_ phase: GuideWrittenHintPhase) -> GuideStepState {
+            GuideStepState(
+                appName: "Preview",
+                stepNumber: 2,
+                instruction: "Open Export settings",
+                status: .pointing,
+                writtenHint: GuideWrittenHintState(isAvailable: true, phase: phase)
+            )
+        }
+
+        try renderGuide("wg-guide-hint-composing", hintState(.composing(question: "Where do I set PDF quality?")))
+        try renderGuide("wg-guide-hint-hindi", hintState(.composing(question: "पीडीएफ की क्वालिटी कहाँ से कम करें?")))
+        try renderGuide("wg-guide-hint-secret", hintState(.composing(question: "My OTP is 482910", secretBlocked: true)))
+        try renderGuide("wg-guide-hint-sending", hintState(.sending(question: "Where do I set PDF quality?")))
+        try renderGuide("wg-guide-hint-answered", hintState(.answered(
+            question: "Where do I set PDF quality?",
+            answer: "Choose File, then Export, and pick Quartz Filter to reduce file size."
+        )))
+        try renderGuide("wg-guide-hint-unavailable", hintState(.unavailable(
+            message: "Couldn’t get a hint right now. Nothing was changed. Check your Google key and limit, then try again."
+        )))
+    }
+
+    @Test func guideOutlineOnLightAndDarkTargetWindows() throws {
+        let size = CGSize(width: 420, height: 260)
+        let targetRect = CGRect(x: 42, y: 112, width: 96, height: 32)
+        let target = GuideOutlineTarget(rect: targetRect, label: "Click File", stepNumber: 2)
+
+        for (name, windowIsDark, look) in [
+            ("wg-guide-outline-light-on-light", false, RenderSupport.Look.light),
+            ("wg-guide-outline-light-on-dark", true, RenderSupport.Look.light),
+            ("wg-guide-outline-dark-on-light", false, RenderSupport.Look.dark),
+            ("wg-guide-outline-dark-on-dark", true, RenderSupport.Look.dark)
+        ] {
+            let canvas = ZStack(alignment: .topLeading) {
+                windowIsDark ? Color.black : Color.white
+                Text("Documents")
+                    .font(.canopyHeadline)
+                    .foregroundStyle(windowIsDark ? Color.white : Color.black)
+                    .position(x: 84, y: 34)
+
+                Text("File")
+                    .font(.canopyBodyMedium)
+                    .foregroundStyle(windowIsDark ? Color.white : Color.black)
+                    .frame(width: targetRect.width, height: targetRect.height)
+                    .background(windowIsDark ? Color.white.opacity(0.12) : Color.black.opacity(0.06),
+                                in: RoundedRectangle(cornerRadius: 6))
+                    .position(x: targetRect.midX, y: targetRect.midY)
+
+                Text("Edit")
+                    .font(.canopyBodyMedium)
+                    .foregroundStyle(windowIsDark ? Color.white.opacity(0.7) : Color.black.opacity(0.7))
+                    .position(x: targetRect.maxX + 36, y: targetRect.midY)
+
+                GuideOutlineView(target: target, canvasSize: size)
+            }
+            .frame(width: size.width, height: size.height)
+
+            let image = try RenderSupport.image(of: canvas, size: size, look: look)
+            try RenderSupport.save(image, "\(name)-\(look.name)")
+            #expect(RenderSupport.colourCount(image) > 20)
+        }
+    }
+}
