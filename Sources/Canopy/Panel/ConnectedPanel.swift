@@ -155,13 +155,12 @@ struct ConnectedMenuBar: View {
     var body: some View {
         let link = PanelConnection(session: session, stopPending: stopPending, mode: mode, openPip: openPip,
                                    openHistory: openHistory, openSettings: openSettings, hidePip: {}, closePanel: {})
-        MenuBarPanel(state: link.state, mode: $mode, text: link.draftText,
-                     notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
-                     notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice), perform: { action in
+        MenuBarPanel(state: link.state, mode: $mode, text: link.draftText, perform: { action in
             let next = link.perform(action)
             stopPending = next.stopPending
             mode = next.mode
-        }, approval: { EmptyView() })
+        }, notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
+           notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice)) { EmptyView() }
         .onChange(of: session.taskView.state) { _, _ in
             if !session.isRunning, !session.taskView.isRunning { stopPending = false }
         }
