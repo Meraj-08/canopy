@@ -1,4 +1,6 @@
 import CanopyBrainClient
+import CanopyEngine
+import Darwin
 import Foundation
 import Testing
 @testable import Canopy
@@ -338,7 +340,7 @@ struct AboutAndHelpContentTests {
 @MainActor
 struct DataRemovalServiceTests {
     private func withTempStores(
-        _ body: (DataRemovalService, URL, URL, URL, InMemorySecretStore, InMemorySecretStore) throws -> Void
+        _ body: (DataRemovalService, URL, URL, URL, ReceiptArchive, InMemorySecretStore, InMemorySecretStore) throws -> Void
     ) throws {
         let root = FileManager.default.temporaryDirectory
             .resolvingSymlinksInPath()
@@ -346,12 +348,25 @@ struct DataRemovalServiceTests {
         let canopy = root.appendingPathComponent("Canopy", isDirectory: true)
         let conversations = canopy.appendingPathComponent("Conversations", isDirectory: true)
         let runHistory = canopy.appendingPathComponent("RunHistory", isDirectory: true)
-        try FileManager.default.createDirectory(at: conversations, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: runHistory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: conversations, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: runHistory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: canopy.path)
         defer { try? FileManager.default.removeItem(at: root) }
 
         try Data("{}".utf8).write(to: conversations.appendingPathComponent("history.json"))
-        try Data("{}".utf8).write(to: runHistory.appendingPathComponent("receipts.json"))
+
+        let archive = ReceiptArchive(directory: runHistory)
+        let receipt = RunReceipt(
+            id: UUID(),
+            phase: .complete,
+            actions: 1,
+            observations: 1,
+            timeline: [
+                RunReceipt.Mark(index: 1, phase: .complete, milliseconds: 120)
+            ],
+            dispatchCertainty: .observedEffect
+        )
+        try archive.append(receipt)
 
         let notesStore = InMemorySecretStore()
         try notesStore.setSecret(#"{"bundle":"com.apple.Notes","name":"Notes","notes":[]}"#, for: "app-notes-v1")
@@ -368,7 +383,7 @@ struct DataRemovalServiceTests {
             apiKeysStore: keysStore
         )
         let service = DataRemovalService(store: store)
-        try body(service, root, conversations, runHistory, notesStore, keysStore)
+        try body(service, root, conversations, runHistory, archive, notesStore, keysStore)
     }
 
     @Test func footprintListsExpectedPathsKeysAndPermissions() {
@@ -383,21 +398,32 @@ struct DataRemovalServiceTests {
     }
 
     @Test func deletesHistoryNotesAndKeysSeparatelyBehindOwnConfirmations() throws {
-        try withTempStores { service, _, conversations, runHistory, notesStore, keysStore in
-            // Unrelated folders/files inside history directories must never be removed.
+        try withTempStores { service, _, conversations, runHistory, archive, notesStore, keysStore in
+            // Unrelated folders and files (.pending-notes, .lock, KeepMe/note.txt) must survive.
             let unrelatedDir = conversations.appendingPathComponent("KeepMe", isDirectory: true)
             let unrelatedFile = unrelatedDir.appendingPathComponent("note.txt")
+            let unrelatedPendingNotes = conversations.appendingPathComponent(".pending-notes")
+            let unrelatedConvLock = conversations.appendingPathComponent(".lock")
+            let unrelatedRunPendingNotes = runHistory.appendingPathComponent(".pending-notes")
             try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
             try Data("keep".utf8).write(to: unrelatedFile)
+            try Data("keep".utf8).write(to: unrelatedPendingNotes)
+            try Data("keep".utf8).write(to: unrelatedConvLock)
+            try Data("keep".utf8).write(to: unrelatedRunPendingNotes)
 
             // 1. Delete history only
             let historyConfirm = service.requestDeletion(of: .history)
             #expect(historyConfirm.category == .history)
             let historyResult = try service.delete(.history, confirmation: historyConfirm)
             #expect(historyResult.removedItems == 2)
+            #expect(historyResult.preservedUnresolvedCount == 0)
             #expect(!FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
-            #expect(!FileManager.default.fileExists(atPath: runHistory.appendingPathComponent("receipts.json").path))
+            #expect(try archive.list().isEmpty)
             #expect(FileManager.default.fileExists(atPath: unrelatedFile.path))
+            #expect(FileManager.default.fileExists(atPath: unrelatedPendingNotes.path))
+            #expect(FileManager.default.fileExists(atPath: unrelatedConvLock.path))
+            #expect(FileManager.default.fileExists(atPath: unrelatedRunPendingNotes.path))
+            #expect(FileManager.default.fileExists(atPath: runHistory.appendingPathComponent(".lock").path))
             #expect(try notesStore.getSecret(for: "app-notes-v1") != nil)
             #expect(try keysStore.getSecret(for: "OPENAI_API_KEY") != nil)
 
@@ -418,7 +444,7 @@ struct DataRemovalServiceTests {
     }
 
     @Test func mismatchedCancelledReplacedOrReusedConfirmationDeletesNothing() throws {
-        try withTempStores { service, _, conversations, _, notesStore, keysStore in
+        try withTempStores { service, _, conversations, _, _, notesStore, keysStore in
             let historyConfirm = service.requestDeletion(of: .history)
 
             #expect(throws: RemovalError.confirmationMismatch) {
@@ -450,15 +476,90 @@ struct DataRemovalServiceTests {
         }
     }
 
-    @Test func symlinkedOrWrongTypeHistoryDirectoryFailsWithoutDeletingFirstFolder() throws {
-        // 1. Symlinked ancestor redirects nothing and leaves external files untouched.
+    @Test func unresolvedRunHistorySurvivesInitialDeleteAndNeedsOwnConfirmation() throws {
+        try withTempStores { _, root, conversations, runHistory, archive, notesStore, keysStore in
+            let effect = UnresolvedEffectRecord(
+                id: "eff-1",
+                effectID: "eff-1",
+                attemptID: "att-1",
+                certainty: .possiblySent,
+                reason: "uncertain"
+            )
+            try archive.recordUnresolved(effect)
+
+            var clearedHookCount = 0
+            let store = DataRemovalStore(
+                anchorDirectory: root,
+                conversationsDirectory: conversations,
+                runHistoryDirectory: runHistory,
+                notesStore: notesStore,
+                apiKeysStore: keysStore
+            )
+            let service = DataRemovalService(
+                store: store,
+                onRunHistoryCleared: { clearedHookCount += 1 }
+            )
+
+            let confirm = service.requestDeletion(of: .history)
+            let result = try service.delete(.history, confirmation: confirm)
+            #expect(result.preservedUnresolvedCount == 1)
+            #expect(result.needsUnresolvedConfirmation)
+            #expect(result.message.contains("Kept 1 record of a step that may have changed something."))
+            #expect(try archive.unresolvedEffects().count == 1)
+            #expect(clearedHookCount == 1)
+
+            // Cannot re-use the initial confirmation or bypass the unresolved confirmation.
+            #expect(throws: RemovalError.confirmationExpired) {
+                try service.delete(.history, confirmation: confirm)
+            }
+            let secondConfirm = try #require(service.pendingUnresolvedHistoryConfirmation)
+            let secondResult = try service.confirmPendingUnresolvedHistoryDeletion()
+            #expect(secondResult.preservedUnresolvedCount == 0)
+            #expect(try archive.unresolvedEffects().isEmpty)
+            #expect(clearedHookCount == 2)
+
+            #expect(throws: RemovalError.confirmationExpired) {
+                try service.deleteUnresolvedHistory(confirmation: secondConfirm)
+            }
+        }
+    }
+
+    @Test func readdirErrorThrowsNothingChangedBeforeDeletingAnything() throws {
+        try withTempStores { _, root, conversations, runHistory, archive, notesStore, keysStore in
+            let store = DataRemovalStore(
+                anchorDirectory: root,
+                conversationsDirectory: conversations,
+                runHistoryDirectory: runHistory,
+                notesStore: notesStore,
+                apiKeysStore: keysStore
+            )
+            let service = DataRemovalService(
+                store: store,
+                readDirectoryEntry: { _ in
+                    Darwin.errno = EIO
+                    return nil
+                }
+            )
+            let confirm = service.requestDeletion(of: .history)
+            #expect(throws: RemovalError.deleteFailed("Couldn’t read Canopy’s history folder. Nothing was changed.")) {
+                try service.delete(.history, confirmation: confirm)
+            }
+            #expect(FileManager.default.fileExists(atPath: conversations.appendingPathComponent("history.json").path))
+            let listCount = try archive.list().count
+            #expect(listCount == 1)
+        }
+    }
+
+    @Test func symlinkedOrWrongTypeHistoryDirectoryFailsWithoutDeletingExternalOrFirstFolder() throws {
+        // 1. Symlinked ancestor redirects nothing when outside/Conversations/history.json exists.
         let root = FileManager.default.temporaryDirectory
             .resolvingSymlinksInPath()
             .appendingPathComponent("canopy-symlink-test-\(UUID().uuidString)", isDirectory: true)
         let outside = root.appendingPathComponent("Outside", isDirectory: true)
-        let outsideFile = outside.appendingPathComponent("history.json")
+        let outsideConversations = outside.appendingPathComponent("Conversations", isDirectory: true)
+        let outsideFile = outsideConversations.appendingPathComponent("history.json")
         let canopyLink = root.appendingPathComponent("Canopy", isDirectory: false)
-        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideConversations, withIntermediateDirectories: true)
         try Data("keep".utf8).write(to: outsideFile)
         try FileManager.default.createSymbolicLink(at: canopyLink, withDestinationURL: outside)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -477,8 +578,20 @@ struct DataRemovalServiceTests {
         }
         #expect(FileManager.default.fileExists(atPath: outsideFile.path))
 
-        // 2. Wrong-type second folder (regular file instead of directory) fails preflight before deleting first folder.
-        try withTempStores { _, tempRoot, conversations, runHistory, notesStore, keysStore in
+        // 2. Linked history.json file inside real Conversations/ does not delete outside target.
+        try withTempStores { service, tempRoot, conversations, _, _, _, _ in
+            let linkedSecret = tempRoot.appendingPathComponent("external-secret.json")
+            try Data("keep".utf8).write(to: linkedSecret)
+            let historyURL = conversations.appendingPathComponent("history.json")
+            try FileManager.default.removeItem(at: historyURL)
+            try FileManager.default.createSymbolicLink(at: historyURL, withDestinationURL: linkedSecret)
+            let confirm = service.requestDeletion(of: .history)
+            _ = try service.delete(.history, confirmation: confirm)
+            #expect(FileManager.default.fileExists(atPath: linkedSecret.path))
+        }
+
+        // 3. Wrong-type second folder (regular file instead of directory) fails preflight before deleting first folder.
+        try withTempStores { _, tempRoot, conversations, runHistory, _, notesStore, keysStore in
             try FileManager.default.removeItem(at: runHistory)
             try Data("not a directory".utf8).write(to: runHistory)
             let store = DataRemovalStore(

@@ -1,4 +1,5 @@
 import CanopyBrainClient
+import CanopyEngine
 import Darwin
 import Foundation
 
@@ -57,10 +58,48 @@ struct RemovalConfirmation: Identifiable, Equatable, Sendable {
     var cancelButtonTitle: String { "Cancel" }
 }
 
+/// Separate single-use confirmation required before clearing unresolved run-history records.
+struct UnresolvedHistoryConfirmation: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let preservedCount: Int
+
+    var title: String {
+        preservedCount == 1
+            ? "Clear 1 unresolved record?"
+            : "Clear \(preservedCount) unresolved records?"
+    }
+
+    var message: String {
+        preservedCount == 1
+            ? "Kept 1 record of a step that may have changed something. Check the app before clearing it. This can’t be undone."
+            : "Kept \(preservedCount) records of steps that may have changed something. Check the apps before clearing them. This can’t be undone."
+    }
+
+    var confirmButtonTitle: String { "Clear unresolved records" }
+    var cancelButtonTitle: String { "Cancel" }
+}
+
 struct RemovalResult: Equatable, Sendable {
     let category: RemovalCategory
     let removedItems: Int
+    let preservedUnresolvedCount: Int
     let message: String
+
+    var needsUnresolvedConfirmation: Bool {
+        preservedUnresolvedCount > 0
+    }
+
+    init(
+        category: RemovalCategory,
+        removedItems: Int,
+        preservedUnresolvedCount: Int = 0,
+        message: String
+    ) {
+        self.category = category
+        self.removedItems = removedItems
+        self.preservedUnresolvedCount = preservedUnresolvedCount
+        self.message = message
+    }
 }
 
 enum RemovalError: LocalizedError, Equatable, Sendable {
@@ -86,6 +125,7 @@ struct DataRemovalStore: Sendable {
     let anchorDirectory: URL?
     let conversationsDirectory: URL
     let runHistoryDirectory: URL
+    let usesDefaultRunHistoryArchive: Bool
     let notesStore: any SecretStoring
     let notesAccount: String
     let apiKeysStore: any SecretStoring
@@ -95,6 +135,7 @@ struct DataRemovalStore: Sendable {
         anchorDirectory: URL? = nil,
         conversationsDirectory: URL,
         runHistoryDirectory: URL,
+        usesDefaultRunHistoryArchive: Bool = false,
         notesStore: any SecretStoring,
         notesAccount: String = "app-notes-v1",
         apiKeysStore: any SecretStoring,
@@ -103,6 +144,7 @@ struct DataRemovalStore: Sendable {
         self.anchorDirectory = anchorDirectory
         self.conversationsDirectory = conversationsDirectory
         self.runHistoryDirectory = runHistoryDirectory
+        self.usesDefaultRunHistoryArchive = usesDefaultRunHistoryArchive
         self.notesStore = notesStore
         self.notesAccount = notesAccount
         self.apiKeysStore = apiKeysStore
@@ -116,6 +158,7 @@ struct DataRemovalStore: Sendable {
             anchorDirectory: home,
             conversationsDirectory: appSupport.appendingPathComponent("Conversations", isDirectory: true),
             runHistoryDirectory: appSupport.appendingPathComponent("RunHistory", isDirectory: true),
+            usesDefaultRunHistoryArchive: true,
             notesStore: KeychainStore(service: "com.canopy.app-notes"),
             apiKeysStore: KeychainStore(service: "com.canopy.brain.apikeys")
         )
@@ -125,20 +168,30 @@ struct DataRemovalStore: Sendable {
 /// Deletes saved history, app notes, and API keys independently, each behind its own confirmation.
 @MainActor
 final class DataRemovalService: ObservableObject {
+    typealias DirectoryEntryReader = (UnsafeMutablePointer<DIR>) -> UnsafeMutablePointer<dirent>?
+
     @Published private(set) var pendingConfirmation: RemovalConfirmation?
+    @Published private(set) var pendingUnresolvedHistoryConfirmation: UnresolvedHistoryConfirmation?
     @Published private(set) var lastResult: RemovalResult?
     @Published private(set) var lastError: String?
 
     private let store: DataRemovalStore
     private let onDeleted: @MainActor (RemovalCategory) -> Void
+    private let onRunHistoryCleared: @MainActor () -> Void
+    private let readDirectoryEntry: DirectoryEntryReader
     private var activeConfirmation: RemovalConfirmation?
+    private var activeUnresolvedConfirmation: UnresolvedHistoryConfirmation?
 
     init(
         store: DataRemovalStore = .live(),
-        onDeleted: @escaping @MainActor (RemovalCategory) -> Void = { _ in }
+        onDeleted: @escaping @MainActor (RemovalCategory) -> Void = { _ in },
+        onRunHistoryCleared: @escaping @MainActor () -> Void = {},
+        readDirectoryEntry: @escaping DirectoryEntryReader = { Darwin.readdir($0) }
     ) {
         self.store = store
         self.onDeleted = onDeleted
+        self.onRunHistoryCleared = onRunHistoryCleared
+        self.readDirectoryEntry = readDirectoryEntry
     }
 
     /// Starts the confirmation flow for one category (for SwiftUI `.confirmationDialog` binding).
@@ -146,6 +199,8 @@ final class DataRemovalService: ObservableObject {
     @discardableResult
     func requestDeletion(of category: RemovalCategory) -> RemovalConfirmation {
         lastError = nil
+        activeUnresolvedConfirmation = nil
+        pendingUnresolvedHistoryConfirmation = nil
         let token = RemovalConfirmation(id: UUID(), category: category)
         activeConfirmation = token
         pendingConfirmation = token
@@ -155,6 +210,8 @@ final class DataRemovalService: ObservableObject {
     func cancelPendingDeletion() {
         activeConfirmation = nil
         pendingConfirmation = nil
+        activeUnresolvedConfirmation = nil
+        pendingUnresolvedHistoryConfirmation = nil
     }
 
     @discardableResult
@@ -165,7 +222,35 @@ final class DataRemovalService: ObservableObject {
         return try delete(pending.category, confirmation: pending)
     }
 
+    /// Requests a separate confirmation to remove unresolved run-history records that
+    /// `ReceiptArchive.clear(acknowledgeUnresolved: false)` preserved.
+    @discardableResult
+    func requestUnresolvedHistoryDeletion(preservedCount: Int) -> UnresolvedHistoryConfirmation {
+        lastError = nil
+        activeConfirmation = nil
+        pendingConfirmation = nil
+        let token = UnresolvedHistoryConfirmation(id: UUID(), preservedCount: max(1, preservedCount))
+        activeUnresolvedConfirmation = token
+        pendingUnresolvedHistoryConfirmation = token
+        return token
+    }
+
+    func cancelPendingUnresolvedHistoryDeletion() {
+        activeUnresolvedConfirmation = nil
+        pendingUnresolvedHistoryConfirmation = nil
+    }
+
+    @discardableResult
+    func confirmPendingUnresolvedHistoryDeletion() throws -> RemovalResult {
+        guard let pending = pendingUnresolvedHistoryConfirmation else {
+            throw RemovalError.confirmationExpired
+        }
+        return try deleteUnresolvedHistory(confirmation: pending)
+    }
+
     /// Executes deletion for `category` only when presented with the active, unused `RemovalConfirmation`.
+    /// For `.history`, run history is cleared via `ReceiptArchive.clear(acknowledgeUnresolved: false)`,
+    /// preserving any unresolved effects behind a separate confirmation.
     @discardableResult
     func delete(_ category: RemovalCategory, confirmation: RemovalConfirmation) throws -> RemovalResult {
         guard let active = activeConfirmation, active.id == confirmation.id else {
@@ -180,64 +265,75 @@ final class DataRemovalService: ObservableObject {
         pendingConfirmation = nil
 
         lastError = nil
-        let removedCount: Int
+        let result: RemovalResult
         switch category {
         case .history:
-            removedCount = try deleteHistoryFiles()
+            result = try deleteHistory(acknowledgeUnresolved: false)
         case .notes:
-            removedCount = try deleteNotesItem()
+            let count = try deleteNotesItem()
+            result = RemovalResult(
+                category: .notes,
+                removedItems: count,
+                message: Self.completionMessage(for: .notes, removedCount: count, preservedUnresolved: 0)
+            )
         case .keys:
-            removedCount = try deleteAPIKeyItems()
+            let count = try deleteAPIKeyItems()
+            result = RemovalResult(
+                category: .keys,
+                removedItems: count,
+                message: Self.completionMessage(for: .keys, removedCount: count, preservedUnresolved: 0)
+            )
         }
 
-        let result = RemovalResult(
-            category: category,
-            removedItems: removedCount,
-            message: Self.completionMessage(for: category, removedCount: removedCount)
-        )
         lastResult = result
         onDeleted(category)
         return result
     }
 
-    private struct PinnedHistoryFolder {
-        let fd: Int32
-        let filesToUnlink: [String]
+    /// Clears unresolved run-history records only after presenting a valid, unused
+    /// `UnresolvedHistoryConfirmation`.
+    @discardableResult
+    func deleteUnresolvedHistory(confirmation: UnresolvedHistoryConfirmation) throws -> RemovalResult {
+        guard let active = activeUnresolvedConfirmation, active.id == confirmation.id else {
+            lastError = RemovalError.confirmationExpired.errorDescription
+            throw RemovalError.confirmationExpired
+        }
+        activeUnresolvedConfirmation = nil
+        pendingUnresolvedHistoryConfirmation = nil
+
+        lastError = nil
+        let result = try deleteHistory(acknowledgeUnresolved: true)
+        lastResult = result
+        onDeleted(.history)
+        return result
     }
 
-    private func deleteHistoryFiles() throws -> Int {
-        // Preflight-open and validate all history folders before unlinking any file so
-        // an invalid, symlinked, or unreadable second folder fails before anything changes.
-        var pinnedFolders: [PinnedHistoryFolder] = []
-        defer {
-            for folder in pinnedFolders {
-                Darwin.close(folder.fd)
-            }
-        }
+    private func makeRunHistoryArchive() -> ReceiptArchive {
+        store.usesDefaultRunHistoryArchive
+            ? ReceiptArchive()
+            : ReceiptArchive(directory: store.runHistoryDirectory)
+    }
 
-        let targets: [(url: URL, allow: (String) -> Bool)] = [
-            (store.conversationsDirectory, Self.isAllowedConversationFile),
-            (store.runHistoryDirectory, Self.isAllowedRunHistoryFile),
-        ]
+    private func deleteHistory(acknowledgeUnresolved: Bool) throws -> RemovalResult {
+        // Preflight-open and validate both directories before deleting anything so
+        // an invalid, symlinked, wrong-type, or unreadable path fails with nothing changed.
+        let conversationsFD = try openVerifiedHistoryDirectory(store.conversationsDirectory)
+        defer { if let conversationsFD { Darwin.close(conversationsFD) } }
 
-        for (dirURL, allowFile) in targets {
-            guard let dirFD = try openVerifiedHistoryDirectory(dirURL) else {
-                continue
-            }
-            let files: [String]
-            do {
-                files = try listRegularFiles(in: dirFD, matching: allowFile)
-            } catch {
-                Darwin.close(dirFD)
-                throw error
-            }
-            pinnedFolders.append(PinnedHistoryFolder(fd: dirFD, filesToUnlink: files))
+        let runHistoryFD = try openVerifiedHistoryDirectory(store.runHistoryDirectory)
+        if let runHistoryFD { Darwin.close(runHistoryFD) }
+
+        let conversationFiles: [String]
+        if let conversationsFD {
+            conversationFiles = try listRegularFiles(in: conversationsFD, matching: Self.isAllowedConversationFile)
+        } else {
+            conversationFiles = []
         }
 
         var removed = 0
-        for folder in pinnedFolders {
-            for name in folder.filesToUnlink {
-                if Darwin.unlinkat(folder.fd, name, 0) != 0 {
+        if let conversationsFD {
+            for name in conversationFiles {
+                if Darwin.unlinkat(conversationsFD, name, 0) != 0 {
                     if errno == ENOENT { continue }
                     let message = removed == 0
                         ? "Couldn’t delete history files. Check folder permissions and try again. Nothing was changed."
@@ -248,7 +344,41 @@ final class DataRemovalService: ObservableObject {
                 removed += 1
             }
         }
-        return removed
+
+        let archive = makeRunHistoryArchive()
+        let report: ReceiptArchive.HistoryClearReport
+        do {
+            report = try archive.clear(acknowledgeUnresolved: acknowledgeUnresolved)
+        } catch {
+            let message = removed == 0
+                ? "Couldn’t clear run history. Nothing was changed."
+                : "Deleted saved conversation history, but couldn’t clear run history. Check folder permissions and try again."
+            lastError = message
+            throw RemovalError.deleteFailed(message)
+        }
+
+        postRunHistoryClearedNotification()
+
+        removed += report.removedReceipts
+        if report.preservedUnresolved > 0 {
+            _ = requestUnresolvedHistoryDeletion(preservedCount: report.preservedUnresolved)
+        }
+        return RemovalResult(
+            category: .history,
+            removedItems: removed,
+            preservedUnresolvedCount: report.preservedUnresolved,
+            message: Self.completionMessage(
+                for: .history,
+                removedCount: removed,
+                preservedUnresolved: report.preservedUnresolved
+            )
+        )
+    }
+
+    private func postRunHistoryClearedNotification() {
+        // TODO(#99): Post RunHistory's notification once PR #99 merges `.runHistoryCleared` onto main:
+        // NotificationCenter.default.post(name: .runHistoryCleared, object: nil)
+        onRunHistoryCleared()
     }
 
     /// Walks from the anchor directory with `O_NOFOLLOW` so symlinks, non-directories,
@@ -314,7 +444,16 @@ final class DataRemovalService: ObservableObject {
         defer { Darwin.closedir(stream) }
 
         var names: [String] = []
-        while let entry = Darwin.readdir(stream) {
+        while true {
+            Darwin.errno = 0
+            guard let entry = readDirectoryEntry(stream) else {
+                if Darwin.errno != 0 {
+                    let message = "Couldn’t read Canopy’s history folder. Nothing was changed."
+                    lastError = message
+                    throw RemovalError.deleteFailed(message)
+                }
+                break
+            }
             let name = withUnsafeBytes(of: entry.pointee.d_name) { raw -> String in
                 guard let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return "" }
                 return String(cString: base)
@@ -338,10 +477,6 @@ final class DataRemovalService: ObservableObject {
 
     private static func isAllowedConversationFile(_ name: String) -> Bool {
         name == "history.json" || (name.hasPrefix(".history.") && name.utf8.count == 15)
-    }
-
-    private static func isAllowedRunHistoryFile(_ name: String) -> Bool {
-        name == "receipts.json" || name == "receipts.quarantine" || name == ".lock" || name.hasPrefix(".pending-")
     }
 
     private func deleteNotesItem() throws -> Int {
@@ -372,18 +507,28 @@ final class DataRemovalService: ObservableObject {
         return removed
     }
 
-    private static func completionMessage(for category: RemovalCategory, removedCount: Int) -> String {
+    private static func completionMessage(
+        for category: RemovalCategory,
+        removedCount: Int,
+        preservedUnresolved: Int
+    ) -> String {
         switch category {
         case .history:
-            removedCount == 0
+            if preservedUnresolved > 0 {
+                let kept = preservedUnresolved == 1
+                    ? "Kept 1 record of a step that may have changed something."
+                    : "Kept \(preservedUnresolved) records of steps that may have changed something."
+                return removedCount == 0 ? kept : "Deleted saved history on this Mac. \(kept)"
+            }
+            return removedCount == 0
                 ? "No saved history files were found."
                 : "Deleted saved history on this Mac."
         case .notes:
-            removedCount == 0
+            return removedCount == 0
                 ? "No saved notes about apps were found."
                 : "Deleted saved notes about apps."
         case .keys:
-            removedCount == 0
+            return removedCount == 0
                 ? "No saved API keys were found."
                 : "Deleted \(removedCount) saved API \(removedCount == 1 ? "key" : "keys")."
         }
