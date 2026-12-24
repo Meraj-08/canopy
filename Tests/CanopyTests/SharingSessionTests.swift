@@ -72,6 +72,47 @@ struct SharingSessionTests {
         #expect(!session.sharingChoices.allows(.text, company: "OpenAI"))
     }
 
+    @Test func anotherWriterStopsTheTaskAndNothingStaleIsUsed() throws {
+        defer { clean() }
+        for company in ["Google", "OpenAI"] {
+            clean()
+            let session = session()
+            for name in ["Google", "OpenAI"] { session.setSharing(.text, company: name, enabled: true) }
+            session.beginSharingForTask()
+            session.taskStarted = true
+            session.isRunning = true
+            #expect(!session.stopIfSharingWithdrawn() && session.textAllowed)
+
+            // A second copy of the app settings, as another process would have.
+            #expect(Preferences(defaults: settings).update { record in
+                record.sharing?.set(.text, SharingCompany(name: company)!, false)
+            })
+            #expect(!session.textAllowed) // The old copy is never trusted, whatever was changed.
+            #expect(session.sharingChoices == SharingChoices())
+            #expect(session.stopIfSharingWithdrawn())
+            #expect(!session.isRunning)
+            #expect(!session.stopIfSharingWithdrawn()) // Reported once.
+            #expect(session.statusLine.contains("OpenAI"))
+        }
+    }
+
+    @Test func aLostChoiceIsReportedOnceAndOnlyForThisTask() {
+        var saved = SharingChoices()
+        saved.set(.text, .openai, true)
+        saved.set(.pictures, .google, true)
+        var gate = SharingGate()
+        #expect(gate.newlyLost(saved: SharingChoices()) == SharingChoices())
+        gate.beginTask(saved: saved)
+        #expect(gate.newlyLost(saved: saved).companies.isEmpty)
+        var next = saved
+        next.set(.pictures, .google, false)
+        #expect(gate.newlyLost(saved: next).companies == [.google])
+        #expect(gate.newlyLost(saved: next).companies.isEmpty)
+        #expect(gate.newlyLost(saved: SharingChoices()).companies == [.openai])
+        gate.beginTask(saved: next)
+        #expect(gate.newlyLost(saved: next).companies.isEmpty)
+    }
+
     @Test func damagedChoicesAreOffAndKeepOtherSettings() throws {
         defer { clean() }
         #expect(session().setSharing(.text, company: "OpenAI", enabled: true))

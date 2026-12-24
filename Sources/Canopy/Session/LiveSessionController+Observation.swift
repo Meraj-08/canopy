@@ -24,6 +24,7 @@ extension LiveSessionController {
                                capture: Bool = true, frameSince: Double = 0) async throws {
         guard hudVisible != false, connection === conn, let executor,
               let gate = conn.authority, let turn = gate.activeRevision else { throw CancellationError() }
+        guard !stopIfSharingWithdrawn() else { throw CancellationError() }
         if actionID == nil {
             executor.resetVisualHold()
             executor.clearNewDocumentBinding()
@@ -37,18 +38,24 @@ extension LiveSessionController {
         // The window can be shared without pictures, when the company may only get text.
         let sharesWindow = screenCaptureEnabled && capture
         let mediaRequirement: MediaRequirement = sharesWindow && picturesAllowed ? .imageRequired : .axSufficient
+        let sharesText = sharesWindow && mediaRequirement == .axSufficient && textAllowed
         // Freeze the candidate BEFORE observing AX. Never substitute a newer
         // JPEG after crawling, including during a suspended WebSocket send.
         let stream = windowStream
         var selected: CapturedObservationFrame?
+        var verified: WindowCaptureScope?
         if sharesWindow {
             guard let stream, target == stream.target, !executor.captureHeld else {
                 emergencyStop(reason: "Share the intended window again before continuing", interrupted: true)
                 throw CancellationError()
             }
         }
-        if mediaRequirement == .imageRequired, let stream {
-            selected = try? await stream.frame(since: frameSince)
+        if mediaRequirement == .imageRequired || sharesText, let stream {
+            if sharesText {
+                verified = await stream.verifyForText()
+            } else {
+                selected = try? await stream.frame(since: frameSince)
+            }
             guard !Task.isCancelled, connection === conn, gate.activeRevision == turn,
                   windowStream === stream, observationID == observationGeneration,
                   mediaID == mediaGeneration else { throw CancellationError() }
@@ -59,7 +66,7 @@ extension LiveSessionController {
                                                  adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false),
               let observed = executor.observedTarget, pinnedBackground || foreground() == observed
         else {
-            if mediaRequirement == .imageRequired {
+            if mediaRequirement == .imageRequired || sharesText {
                 emergencyStop(reason: "Shared window unavailable", interrupted: true)
                 throw CancellationError()
             }
@@ -100,11 +107,47 @@ extension LiveSessionController {
             return LessonEvidence(documentID: sample.document, statusVerified: executor.lessonStatusVerified)
         }
 
+        func captureIsCurrent() -> Bool {
+            connection === conn && screenCaptureEnabled && !Task.isCancelled &&
+                (mediaRequirement == .imageRequired ? picturesAllowed : textAllowed) &&
+                gate.activeRevision == turn && mediaID == mediaGeneration &&
+                observationID == observationGeneration && (pinnedBackground || foreground() == observed)
+        }
+        func refuseSharedWindow() async throws {
+            // Do not send even the AX text of a rejected visual observation.
+            // In particular, do not submit the typed command after a failed pair.
+            stream?.pause()
+            let held = executor.holdCapture()
+            let reason: CaptureInvalidationReason = executor.hasSensitiveContent
+                ? .secureControlDetected : .windowAmbiguousOrMissing
+            if let voiceQuery {
+                try? await conn.replyToVoiceQuery(voiceQuery, observation: nil)
+            } else {
+                try? await conn.sendObservationHeld(generation: held, reason: reason, scopeBundle: observation.bundleID)
+            }
+            if connection === conn, observationID == observationGeneration {
+                let privateWindow = observation.elements.contains { $0.role == "CanopyPrivateWindow" }
+                let message = privateWindow
+                    ? "This window may contain a code or secret. Pip kept it private. Close it or move it out of view, then try again."
+                    : "Window unavailable or unsafe to share. Check the window and share again."
+                if privateWindow { taskView.blocker = .secretOnScreen }
+                emergencyStop(reason: message, interrupted: true)
+            }
+            throw CancellationError()
+        }
+
         // Intentional AX-only turn: requires neither image nor microphone.
         guard mediaRequirement == .imageRequired else {
+            func windowAllowsText() -> Bool {
+                guard let stream, let verified, windowStream === stream else { return false }
+                return stream.allowsText(of: observation.elements, from: observed,
+                                         scope: executor.captureScope(), verified: verified)
+            }
+            if sharesText {
+                guard captureIsCurrent() else { throw CancellationError() }
+                guard windowAllowsText() else { return try await refuseSharedWindow() }
+            }
             let axBinding = executor.currentCaptureBinding
-            let sharesText = sharesWindow && screenCaptureEnabled && windowStream === stream
-                && stream?.target == observed && textAllowed
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
@@ -126,12 +169,13 @@ extension LiveSessionController {
                     observation: observation, lesson: try evidence()
                 )
             }
+            guard !sharesText || (captureIsCurrent() && windowAllowsText()) else {
+                if connection === conn, observationID == observationGeneration {
+                    emergencyStop(reason: "Window changed while sharing the observation", interrupted: true)
+                }
+                throw CancellationError()
+            }
             return
-        }
-        func captureIsCurrent() -> Bool {
-            connection === conn && screenCaptureEnabled && picturesAllowed && !Task.isCancelled &&
-                gate.activeRevision == turn && mediaID == mediaGeneration &&
-                observationID == observationGeneration && (pinnedBackground || foreground() == observed)
         }
         guard captureIsCurrent() else { throw CancellationError() }
 
@@ -174,26 +218,7 @@ extension LiveSessionController {
             try await conn.sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq, timestamp: frame.timestamp)
         } else {
             guard captureIsCurrent() else { throw CancellationError() }
-            // Do not send even the AX text of a rejected visual observation.
-            // In particular, do not submit the typed command after a failed pair.
-            stream?.pause()
-            let held = executor.holdCapture()
-            let reason: CaptureInvalidationReason = executor.hasSensitiveContent
-                ? .secureControlDetected : .windowAmbiguousOrMissing
-            if let voiceQuery {
-                try? await conn.replyToVoiceQuery(voiceQuery, observation: nil)
-            } else {
-                try? await conn.sendObservationHeld(generation: held, reason: reason, scopeBundle: observation.bundleID)
-            }
-            if connection === conn, observationID == observationGeneration {
-                let privateWindow = observation.elements.contains { $0.role == "CanopyPrivateWindow" }
-                let message = privateWindow
-                    ? "This window may contain a code or secret. Pip kept it private. Close it or move it out of view, then try again."
-                    : "Window unavailable or unsafe to share. Check the window and share again."
-                if privateWindow { taskView.blocker = .secretOnScreen }
-                emergencyStop(reason: message, interrupted: true)
-            }
-            throw CancellationError()
+            try await refuseSharedWindow()
         }
     }
 
@@ -227,6 +252,7 @@ extension LiveSessionController {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled, let self, self.connection === conn, self.taskStarted else { return }
+                guard !self.stopIfSharingWithdrawn(refresh: true) else { return }
                 guard !self.nativeActionPending, let executor = self.executor else { continue }
                 var invalid = executor.pollInvalidation(mode: self.activeMode)
                 if !invalid, .now >= nextSample, var probe = self.frameProbe, let stream = self.windowStream {

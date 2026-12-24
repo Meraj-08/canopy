@@ -6,8 +6,12 @@ import Foundation
 struct SharingGate {
     private var atTaskStart = SharingChoices()
     private var withdrawn = SharingChoices()
+    private var reported = SharingChoices()
 
-    mutating func beginTask(saved: SharingChoices) { atTaskStart = choices(saved: saved) }
+    mutating func beginTask(saved: SharingChoices) {
+        atTaskStart = choices(saved: saved)
+        reported = SharingChoices()
+    }
 
     mutating func turn(_ kind: SharingKind, _ company: SharingCompany, on: Bool) {
         withdrawn.set(kind, company, !on)
@@ -15,12 +19,17 @@ struct SharingGate {
 
     func choices(saved: SharingChoices) -> SharingChoices { saved.subtracting(withdrawn) }
     func duringTask(saved: SharingChoices) -> SharingChoices { choices(saved: saved).intersection(atTaskStart) }
+    /// What this task could share when it started and no longer may. Each loss is returned once.
+    mutating func newlyLost(saved: SharingChoices) -> SharingChoices {
+        let lost = atTaskStart.subtracting(duringTask(saved: saved)).subtracting(reported)
+        reported = atTaskStart.subtracting(duringTask(saved: saved))
+        return lost
+    }
 }
 
 extension LiveSessionController {
-    private var savedSharing: SharingChoices {
-        preferences.unreadable ? SharingChoices() : preferences.value.sharing ?? SharingChoices()
-    }
+    /// Read again each time. Settings that are damaged, or changed by something else, count as off.
+    private var savedSharing: SharingChoices { preferences.effective.sharing ?? SharingChoices() }
 
     /// The user's current choices, for Settings.
     var sharingChoices: SharingChoices { sharingGate.choices(saved: savedSharing) }
@@ -57,15 +66,41 @@ extension LiveSessionController {
         sharingTurnedOff(removed.companies)
     }
 
-    private func sharingTurnedOff(_ companies: Set<SharingCompany>) {
+    /// Catches a choice that something else turned off in the saved settings.
+    /// An observation that is about to be sent carries the current choices, so it needs no refresh.
+    func stopIfSharingWithdrawn(refresh: Bool = false) -> Bool {
+        sharingTurnedOff(sharingGate.newlyLost(saved: savedSharing).companies, refresh: refresh)
+    }
+
+    /// True when the task or connection was ended.
+    @discardableResult
+    private func sharingTurnedOff(_ companies: Set<SharingCompany>, refresh: Bool = true) -> Bool {
+        guard !companies.isEmpty else { return false }
         let routes = connectedProviders + preferences.value.providerChain.split(separator: ",").map(String.init)
             + [preferredPlannerModel, plannerFallback, plannerSwitch.pending?.model].compactMap { $0?.providerSpec }
         guard let company = routes.compactMap(SharingCompany.init(providerSpec:)).first(where: companies.contains)
-        else { return }
+        else {
+            // The brain may use another company to check a step. Its last observation still carries the old choice.
+            if refresh { retireObservation() }
+            return false
+        }
         if pausedTask != nil || isRunning || liveEnabled || connectionAttempt != nil {
             emergencyStop(reason: "Pip stopped because you turned off sharing with \(company.name)")
         } else if connection != nil {
             detachSession()
+        } else {
+            return false
+        }
+        return true
+    }
+
+    private func retireObservation() {
+        guard taskStarted, let connection else { return }
+        Task {
+            do { try await connection.invalidateAXObservation() } catch {
+                guard self.connection === connection else { return }
+                emergencyStop(reason: "Pip stopped because it could not turn off sharing")
+            }
         }
     }
 
