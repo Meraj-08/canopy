@@ -221,6 +221,10 @@ extension LiveSessionController {
             taskSteps = []
             guard isRunning else {
                 if status == "stopped" { authority?.finishInterruption() }
+                if ["stopped", "completed", "verified", "failed", "refused", "blocked", "cancelled"].contains(status),
+                   agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
+                    agentCursor.dismiss(status == "stopped" ? .stopped : .hidden)
+                }
                 return
             }
             let retainsGuide = activeMode == .guide && status == "preview" &&

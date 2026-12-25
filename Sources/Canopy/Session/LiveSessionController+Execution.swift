@@ -91,11 +91,13 @@ extension LiveSessionController {
                 self.pendingApproval = "Review the marked target"
                 self.companion.transition(to: .confirming, text: "Review the marked target")
                 defer { if self.connection === conn { self.pendingApproval = nil } }
-                return await self.reviewPanel.confirmGesture(preview, pointer: {
+                let approved = await self.reviewPanel.confirmGesture(preview, pointer: {
                     self.approvalPointer(detector, window: $0)
                 }) {
                     executor.gestureConsent?() == true
                 }
+                if approved { self.showAgentCursor(for: action) }
+                return approved
             }
         }
         if executor.generalActions, action.kind != "lesson_press", lesson == nil {
@@ -119,17 +121,22 @@ extension LiveSessionController {
                 self.statusLine = line
                 self.companion.transition(to: .confirming, text: line)
                 defer { if self.connection === conn { self.pendingApproval = nil } }
-                return await self.reviewPanel.confirmAction(request, pointer: {
+                let approved = await self.reviewPanel.confirmAction(request, pointer: {
                     self.approvalPointer(detector, window: $0)
                 }) {
                     executor.generalConsent?() == true && valid()
                 }
+                if approved { self.showAgentCursor(for: action) }
+                return approved
             }
         }
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
-        showAgentCursor(for: action)
+        if executor.confirmAction == nil && executor.reviewGesture == nil {
+            showAgentCursor(for: action)
+        }
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
+        dismissAgentCursorIfNotSent(result)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp
         let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)

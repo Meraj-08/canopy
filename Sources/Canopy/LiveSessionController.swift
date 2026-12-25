@@ -268,6 +268,9 @@ final class LiveSessionController: ObservableObject {
     }
 
     func finishTurn(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false) {
+        if agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
+            agentCursor.dismiss(.hidden)
+        }
         editReviews.invalidate()
         pendingApproval = nil
         let active: Bool
@@ -533,6 +536,10 @@ final class LiveSessionController: ObservableObject {
             agentCursor.dismiss(.disabled)
             return
         }
+        guard authority?.isActive == true else {
+            agentCursor.dismiss(.stopped)
+            return
+        }
         applyAgentCursorPace(effective.actionPace)
         guard let point = Self.agentCursorPoint(for: action) else { return }
         agentCursor.show(
@@ -541,6 +548,13 @@ final class LiveSessionController: ObservableObject {
             modeIsDrive: true,
             label: action.kind
         )
+    }
+
+    func dismissAgentCursorIfNotSent(_ result: DesktopResult) {
+        if result.dispatchCertainty == .notSent,
+           agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
+            agentCursor.dismiss(.hidden)
+        }
     }
 
     var observedBundle: String? { boundTarget?.bundle }

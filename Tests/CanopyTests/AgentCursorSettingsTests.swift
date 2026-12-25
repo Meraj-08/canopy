@@ -1,4 +1,4 @@
-import CanopyBrainClient
+@testable import CanopyBrainClient
 import CanopyCursor
 import Foundation
 import Testing
@@ -151,5 +151,72 @@ struct AgentCursorSettingsTests {
         defaults.set("not-a-bool", forKey: "canopy.showAgentCursor")
         let prefs = Preferences(defaults: defaults)
         #expect(prefs.unreadable)
+    }
+
+    @Test func finishTurnDismissesActiveCursorAndPreservesEmergencyStopReason() throws {
+        let (_, conversations, session, _, folder, _) = try makeHarness()
+        defer {
+            conversations.close()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        session.authority = authority
+        session.activeMode = .drive
+        #expect(session.preferences.update { $0.driveConsent = true; $0.showAgentCursor = true })
+
+        let action = try makeAction(kind: "click", x: 240, y: 180)
+        session.showAgentCursor(for: action)
+        #expect(session.agentCursor.lifecycle.state == .click)
+
+        // Normal turn completion clears the active cursor cleanly.
+        session.finishTurn(.completed, summary: "Done")
+        #expect(!session.agentCursor.isVisible)
+        #expect(session.agentCursor.lifecycle.state == .hidden)
+        #expect(session.agentCursor.lifecycle.lastDismissReason == .hidden)
+
+        // Emergency stop reason (.takeover) must not be overwritten by finishTurn.
+        session.showAgentCursor(for: action)
+        #expect(session.agentCursor.lifecycle.state == .click)
+        session.emergencyStop(reason: "Drive stopped by human input", takeover: true)
+        #expect(session.agentCursor.lifecycle.state == .hidden)
+        #expect(session.agentCursor.lifecycle.lastDismissReason == .takeover)
+    }
+
+    @Test func showRequiresActiveAuthorityAndDismissesOnNotSent() throws {
+        let (_, conversations, session, _, folder, _) = try makeHarness()
+        defer {
+            conversations.close()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        session.activeMode = .drive
+        #expect(session.preferences.update { $0.driveConsent = true; $0.showAgentCursor = true })
+        let action = try makeAction(kind: "click", x: 240, y: 180)
+
+        // Without active authority, Drive cursor must not appear.
+        session.authority = nil
+        session.showAgentCursor(for: action)
+        #expect(!session.agentCursor.isVisible)
+        #expect(session.agentCursor.lifecycle.lastDismissReason == .stopped)
+
+        // With active authority, cursor shows and .notSent dismisses it immediately.
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        session.authority = authority
+        session.showAgentCursor(for: action)
+        #expect(session.agentCursor.lifecycle.state == .click)
+
+        session.dismissAgentCursorIfNotSent(.refused("Permit rejected"))
+        #expect(!session.agentCursor.isVisible)
+        #expect(session.agentCursor.lifecycle.state == .hidden)
+        #expect(session.agentCursor.lifecycle.lastDismissReason == .hidden)
+
+        // Observed effect leaves the cursor active until turn completion/stop.
+        session.showAgentCursor(for: action)
+        #expect(session.agentCursor.lifecycle.state == .click)
+        session.dismissAgentCursorIfNotSent(.success("Clicked"))
+        #expect(session.agentCursor.lifecycle.state == .click)
     }
 }
