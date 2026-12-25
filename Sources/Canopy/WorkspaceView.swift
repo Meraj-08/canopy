@@ -647,14 +647,20 @@ private struct WorkspaceComposer: View {
     }
 
     @ViewBuilder private var primaryAction: some View {
-        if session.correctionControlAvailable(draft.text), !capturing, (session.isRunning || session.liveEnabled) {
-            Button(action: submitGoal) { actionCircle("arrow.up", enabled: session.canSubmitDraft) }
+        let activity = session.isRunning || session.liveEnabled
+        let submitsControl = activity && !capturing && session.correctionControlAvailable(draft.text)
+        if submitsControl || (!activity && !capturing) {
+            let enabled = session.canSubmitDraft && draft.pendingTranscript == nil &&
+                (submitsControl || !needsDriveConsent)
+            let title = submitsControl ? "Submit task control" : (preview ? "Preview goal" : "Run goal")
+            Button(action: submitGoal) { actionCircle("arrow.up", enabled: enabled) }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!session.canSubmitDraft)
-                .accessibilityLabel("Submit task control")
+                .disabled(!enabled)
+                .accessibilityLabel(title)
+                .help(title + " (⌘↩)")
         }
-        if capturing || session.isRunning || session.liveEnabled {
+        if capturing || activity {
             Button(role: .destructive) {
                 if capturing { voice.stop() }
                 if session.isRunning || session.liveEnabled { session.emergencyStop(reason: "Stopped") }
@@ -663,15 +669,6 @@ private struct WorkspaceComposer: View {
             .accessibilityLabel("Stop")
             .help("Stop current activity")
             .keyboardShortcut(.cancelAction)
-        } else {
-            let enabled = session.canSubmitDraft && draft.pendingTranscript == nil && !needsDriveConsent
-            let title = preview ? "Preview goal" : "Run goal"
-            Button(action: submitGoal) { actionCircle("arrow.up", enabled: enabled) }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!enabled)
-                .accessibilityLabel(title)
-                .help(title + " (⌘↩)")
         }
     }
 
