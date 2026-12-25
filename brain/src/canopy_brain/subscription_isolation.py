@@ -86,7 +86,8 @@ class ProviderProfile:
 
     @property
     def agy_app_data_dir(self) -> Path:
-        return self.root / "app-data"
+        # agy takes this as a name relative to --gemini-dir and refuses an absolute path.
+        return self.agy_gemini_dir / "app-data"
 
     @property
     def grok_home(self) -> Path:
@@ -221,8 +222,7 @@ def ensure_provider_profile(
         if canonical == "codex-app-server":
             _open_or_create_dir_chain(root, ("home", ".codex"), private_from_index=0)
         elif canonical == "antigravity-acp":
-            _open_or_create_dir_chain(root, ("gemini",), private_from_index=0)
-            _open_or_create_dir_chain(root, ("app-data",), private_from_index=0)
+            _open_or_create_dir_chain(root, ("gemini", "app-data"), private_from_index=0)
         elif canonical == "grok-acp":
             _open_or_create_dir_chain(root, ("home", ".grok"), private_from_index=0)
 
@@ -316,14 +316,20 @@ def wipe_provider_profile(
         raise SubscriptionIsolationError("Could not safely remove the provider directory.") from exc
 
 
-def _open_lock_fd(lock_path: Path) -> int:
+def _open_lock_fd(lock_path: Path) -> int | None:
+    """None when another process was creating the file at the same moment, so try again."""
     uid = os.geteuid()
     try:
         dir_fd = _open_dir(str(lock_path.parent))
         try:
             _verify_dir_fd(dir_fd, uid)
-            fd = os.open(
-                lock_path.name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+            try:
+                fd = os.open(
+                    lock_path.name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+            except FileNotFoundError:
+                # macOS reports this when several openers create one file together. If the
+                # folder itself went away, the next try fails on opening the folder.
+                return None
         finally:
             os.close(dir_fd)
     except SubscriptionIsolationError:
@@ -352,6 +358,8 @@ def _try_lock(lock_path: Path) -> int | None:
     if fcntl is None:
         raise SubscriptionIsolationError("File locks are unavailable on this system.")
     fd = _open_lock_fd(lock_path)
+    if fd is None:
+        return None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if os.path.samestat(os.fstat(fd), os.lstat(lock_path)):

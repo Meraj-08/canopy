@@ -90,9 +90,12 @@ struct SettingsViewTests {
         #expect(data.planCompanies == ["Google", "OpenAI"])
         data.toolsUnverified = [ModelAccountCheck.codex.rawValue]
         #expect(data.planCompanies == ["Google"])
+        data.unfinishedPlans = ["xAI"]
+        #expect(data.planCompanies == ["Google", "xAI"])
+        #expect(data.canDisconnect("Google") && !data.canDisconnect("xAI"))
         // An update that Canopy hasn't checked must not strand the sign-in it still keeps.
         data.keptSignIns = ["OpenAI"]
-        #expect(data.planCompanies == ["Google", "OpenAI"])
+        #expect(data.planCompanies == ["Google", "OpenAI", "xAI"])
     }
 
     @Test func onlyTheSharedSignInWarnsAboutOtherApps() {

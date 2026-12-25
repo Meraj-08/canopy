@@ -66,8 +66,7 @@ class ProfileFolders(unittest.TestCase):
             for folder in [profile.root, *(p for p in profile.root.rglob("*") if p.is_dir())]:
                 self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700, folder)
         self.assertTrue((self.base / "Codex/home/.codex").is_dir())
-        self.assertTrue((self.base / "Antigravity/gemini").is_dir())
-        self.assertTrue((self.base / "Antigravity/app-data").is_dir())
+        self.assertTrue((self.base / "Antigravity/gemini/app-data").is_dir())
         self.assertTrue((self.base / "Grok/home/.grok").is_dir())
         self.assertEqual(iso.ensure_provider_profile("codex-acp", base_dir=self.base).root, self.base / "Codex")
         for route in ("claude-code", "openai-api", "../x", ""):
@@ -188,6 +187,34 @@ class ProviderLocks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([w.exitcode for w in workers], [0] * 4)
         self.assertEqual(counter.read_text(), "100")
         self.assertEqual(stat.S_IMODE(self.profile.lock_path.stat().st_mode), 0o600)
+
+    def test_the_first_use_can_be_simultaneous(self):
+        # macOS can fail one of several opens that create the same file together.
+        failures = []
+
+        def enter(barrier):
+            try:
+                barrier.wait(10)
+                with iso.provider_lock(self.profile, timeout_s=10, poll_interval_s=0.001):
+                    pass
+            except Exception as exc:
+                failures.append(repr(exc))
+
+        for _ in range(50):
+            self.profile.lock_path.unlink(missing_ok=True)
+            barrier = threading.Barrier(4)
+            users = [threading.Thread(target=enter, args=(barrier,)) for _ in range(4)]
+            for user in users:
+                user.start()
+            for user in users:
+                user.join(20)
+        self.assertEqual(failures, [])
+
+    def test_a_missing_folder_is_an_error_not_a_wait(self):
+        with self.assertRaises(iso.SubscriptionIsolationError) as caught:
+            with iso.provider_lock(self.base / "Missing" / ".lock", timeout_s=5):
+                pass
+        self.assertNotIsInstance(caught.exception, iso.SubscriptionLockTimeoutError)
 
     async def test_waiting_is_bounded_and_keeps_the_event_loop_free(self):
         ticks = 0

@@ -651,8 +651,14 @@ final class DataRemovalService: ObservableObject {
         let deadline = ContinuousClock.now + timeout
         while true {
             let lock = Darwin.openat(folder, ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            if lock < 0 {
+                // macOS reports this when the helper creates the file at the same moment. A folder
+                // that went away looks the same, so stop at the deadline.
+                guard errno == ENOENT, ContinuousClock.now < deadline else { throw failed }
+                usleep(20_000)
+                continue
+            }
             var held = stat(), current = stat()
-            guard lock >= 0 else { throw failed }
             guard Darwin.fstat(lock, &held) == 0, held.st_uid == Darwin.geteuid(), (held.st_mode & S_IFMT) == S_IFREG else {
                 Darwin.close(lock)
                 throw failed
