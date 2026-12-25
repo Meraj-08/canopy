@@ -185,7 +185,7 @@ struct PanelSessionFactsTests {
     }
 
     @Test func everyExecutionModeStaysReachableBesideTheCurrentLabel() {
-        #expect(PanelExecutionChoices.modes == [.dryRun, .guide, .background, .drive])
+        #expect(PanelExecutionChoices.modes == [.guide, .background, .drive])
         #expect(PanelExecutionChoices.title(.dryRun) == "Preview")
         #expect(PanelExecutionChoices.title(.background) == "Background")
         #expect(PanelExecutionChoices.title(.drive) == "Drive")

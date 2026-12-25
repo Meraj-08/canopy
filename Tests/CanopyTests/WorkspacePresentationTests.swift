@@ -14,10 +14,20 @@ struct WorkspacePresentationTests {
         history.finish(write, status: .uncertain)
         let entries = try #require(history.selectedConversation?.entries)
         #expect(entries.map(\.workspaceStatus) == ["Preview complete", "Uncertain"])
-        #expect(entries.map(\.workspaceMode) == ["Dry run", "Drive"])
+        #expect(entries.map(\.workspaceMode) == ["Preview only, nothing was changed", "Drive"])
         #expect(entries.map(\.hasUncertainEffect) == [false, true])
         #expect(entries.map(\.messageOutcome) == ["Preview complete", "Possible changes · inspect the target"])
         #expect(entries.last?.steps.first?.verification.workspaceLabel == "Uncertain")
+    }
+
+    @Test func migratesSavedDryRunModeToNonActingGuide() {
+        #expect(LiveSessionController.migratedSavedMode("dry-run") == .guide)
+        #expect(LiveSessionController.migratedSavedMode("Dry run") == .guide)
+        #expect(LiveSessionController.migratedSavedMode(nil) == .guide)
+        #expect(LiveSessionController.migratedSavedMode("unknown") == .guide)
+        #expect(LiveSessionController.migratedSavedMode("guide") == .guide)
+        #expect(LiveSessionController.migratedSavedMode("background") == .background)
+        #expect(LiveSessionController.migratedSavedMode("drive") == .drive)
     }
 
     @Test func separatesMessagesOnlyAfterMeaningfulGaps() {

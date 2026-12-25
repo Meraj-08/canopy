@@ -427,9 +427,6 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         if snapshot.localOnly {
             return "Local-only blocks cloud fallbacks and remote STT in planner path."
         }
-        if snapshot.activeMode == .dryRun && snapshot.plannerRecipient.isRemote {
-            return "Dry run can still send typed goals to the hosted planner."
-        }
         if snapshot.microphoneCapture == .active && snapshot.speechRecipient == .unknown {
             return "Active voice recipient is not confirmed by the Brain."
         }
