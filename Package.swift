@@ -29,7 +29,7 @@ let package = Package(
         .executableTarget(
             name: "Canopy",
             dependencies: [
-                "CanopyEngine", "CanopyCore", "CanopySpeech", "CanopyDesktop",
+                "CanopyEngine", "CanopyCore", "CanopyCursor", "CanopySpeech", "CanopyDesktop",
                 "CanopyBrainClient", "CanopyOverlay", "CanopyBrowser"
             ]
         ),

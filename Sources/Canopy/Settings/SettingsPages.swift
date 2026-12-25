@@ -48,7 +48,14 @@ extension SettingsScreen {
     @ViewBuilder func permission(_ item: CanopyPermission, _ reason: String) -> some View {
         switch content.permissions[item] ?? .missing {
         case .allowed:
-            SettingRow(item.rawValue, detail: reason) { Tag("Allowed", tone: .success) }
+            SettingRow(item.rawValue, detail: reason) {
+                Tag("Allowed", tone: .success)
+                if item == .screenRecording {
+                    Button("Revoke…", role: .destructive) { send(.revokeScreenPermission) }
+                        .buttonStyle(.canopyDanger)
+                        .accessibilityLabel("Manage or revoke \(item.rawValue) in System Settings")
+                }
+            }
         case .waiting(let step):
             SettingRow(item.rawValue, detail: "Waiting for you in System Settings. \(step)") {
                 Button("Open System Settings") { send(.openPermission(item)) }.accessibilityLabel("Open System Settings for \(item.rawValue)")
@@ -83,12 +90,18 @@ extension SettingsScreen {
                     .frame(width: 240)
             }
             RowDivider()
+            ToggleRow("Show Pip’s cursor",
+                      detail: "Shows a click-through cursor and action badge while Pip acts. Hidden while guiding and when you stop or take over.",
+                      isOn: $content.showAgentCursor)
+            RowDivider()
             SettingRow("Taking over", detail: SettingsContent.takeoverText) {
                 Picker("Taking over", selection: $content.steady) {
                     Text("Normal: a big pointer move takes over").tag(false)
                     Text("Steady hand: ignore small pointer shakes").tag(true)
                 }.labelsHidden().frame(maxWidth: 330)
             }
+            RowDivider()
+            permission(.screenRecording, "Status and quick access to revoke Screen Recording in System Settings")
         }
         CardSection {
             SettingRow("Stop", detail: "Press Esc twice. Always on.", symbol: "stop.circle") {
