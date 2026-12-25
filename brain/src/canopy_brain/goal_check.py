@@ -705,6 +705,8 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         elif target and re.match(r"^(?:check|verify|inspect)\b", part):
             actions = {"inspect", "verify"}
         elif re.match(r"^save\b", part):
+            if target:
+                scope = target
             # Verified save receipt may arrive before or after matching clauses (e.g., "Save a draft with subject ...").
             saved = next((r for r in receipts if r["action"] == "press" and r.get("keys") == "cmd+s"
                           and r.get("evidence") in ("Saved document matched exact text", "AX document saved state verified")

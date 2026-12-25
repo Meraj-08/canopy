@@ -151,23 +151,76 @@ public final class DesktopActionExecutor {
     var isolatedBroker: ExecutionBroker?
     private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
-    private var approvedEditDestinations: (revision: UInt64, keys: Set<String>) = (0, [])
+    private var approvedEdits: (revision: UInt64, keys: Set<ApprovedEditEntry>) = (0, [])
+    private var approvedSaves: (revision: UInt64, keys: Set<ApprovedSaveEntry>) = (0, [])
 
-    private func destinationApprovalKey(bundle: String, scope: String, window: AXUIElement) -> String {
-        let title = window.string(kAXTitleAttribute)
-        return "\(bundle)|\(scope)|\(title)"
+    private struct ApprovedEditEntry: Hashable {
+        let scope: GeneralAction.ApprovedEditScope
+        let window: AXUIElement
+        let field: AXUIElement
     }
 
-    private func isApprovedDestination(revision: UInt64, bundle: String, window: AXUIElement) -> Bool {
-        approvedEditDestinations.revision == revision &&
-            approvedEditDestinations.keys.contains(destinationApprovalKey(bundle: bundle, scope: scopeID.uuidString, window: window))
+    private struct ApprovedSaveEntry: Hashable {
+        let scope: GeneralAction.ApprovedSaveScope
+        let window: AXUIElement
     }
 
-    private func recordApprovedDestination(revision: UInt64, bundle: String, window: AXUIElement) {
-        if approvedEditDestinations.revision != revision {
-            approvedEditDestinations = (revision, [])
+    private static func documentURLString(for window: AXUIElement) -> String {
+        if let url = window.read(kAXDocumentAttribute) as? URL { return url.absoluteString }
+        if let text = window.read(kAXDocumentAttribute) as? String { return text }
+        return ""
+    }
+
+    private func editEntry(bundle: String, window: AXUIElement, field: AXUIElement, facts: RiskControl) -> ApprovedEditEntry {
+        ApprovedEditEntry(
+            scope: GeneralAction.ApprovedEditScope(
+                bundle: bundle,
+                scope: scopeID.uuidString,
+                windowTitle: window.string(kAXTitleAttribute),
+                documentURL: Self.documentURLString(for: window),
+                pageURL: facts.page ?? "",
+                role: facts.role,
+                label: facts.label,
+                identifier: facts.identifier
+            ),
+            window: window,
+            field: field
+        )
+    }
+
+    private func saveEntry(bundle: String, window: AXUIElement) -> ApprovedSaveEntry {
+        ApprovedSaveEntry(
+            scope: GeneralAction.ApprovedSaveScope(
+                bundle: bundle,
+                scope: scopeID.uuidString,
+                windowTitle: window.string(kAXTitleAttribute),
+                documentURL: Self.documentURLString(for: window)
+            ),
+            window: window
+        )
+    }
+
+    private func isApprovedEdit(revision: UInt64, bundle: String, window: AXUIElement, field: AXUIElement, facts: RiskControl) -> Bool {
+        approvedEdits.revision == revision &&
+            approvedEdits.keys.contains(editEntry(bundle: bundle, window: window, field: field, facts: facts))
+    }
+
+    private func isApprovedSave(revision: UInt64, bundle: String, window: AXUIElement) -> Bool {
+        approvedSaves.revision == revision &&
+            approvedSaves.keys.contains(saveEntry(bundle: bundle, window: window))
+    }
+
+    private func recordApprovedEdit(revision: UInt64, bundle: String, window: AXUIElement, field: AXUIElement, facts: RiskControl) {
+        if approvedEdits.revision != revision {
+            approvedEdits = (revision, [])
         }
-        approvedEditDestinations.keys.insert(destinationApprovalKey(bundle: bundle, scope: scopeID.uuidString, window: window))
+        approvedEdits.keys.insert(editEntry(bundle: bundle, window: window, field: field, facts: facts))
+        if !facts.web, ["com.apple.textedit", "com.apple.mail"].contains(bundle.lowercased()) {
+            if approvedSaves.revision != revision {
+                approvedSaves = (revision, [])
+            }
+            approvedSaves.keys.insert(saveEntry(bundle: bundle, window: window))
+        }
     }
     private var handles: [Int: AXUIElement] = [:]
     private var states: [Int: Int] = [:]
@@ -1905,6 +1958,7 @@ public final class DesktopActionExecutor {
         let inverse = [kAXButtonRole, kAXMenuButtonRole].contains(role) ? AXPresentationPolicy.inverseTitle(label) : nil
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
         let targetURL = role == "AXLink" ? seen.url : nil
+        let initialURL = role == "AXLink" ? seen.page : nil
         let createsEditor = (context.bundle == "com.apple.Notes" && label == "New Note") ||
             (context.bundle == "com.apple.reminders" && label == "New Reminder")
         let opensNoteRow = context.bundle == "com.apple.Notes" && role == kAXCellRole && !label.isEmpty
@@ -1912,7 +1966,7 @@ public final class DesktopActionExecutor {
         func proof() -> String? {
             if let targetURL, let area = Self.webArea(in: context.window),
                let currentURL = (area.read(kAXURLAttribute) as? URL)?.absoluteString,
-               currentURL == targetURL {
+               GeneralAction.verifiedLinkNavigation(initialURL: initialURL, targetURL: targetURL, currentURL: currentURL) {
                 return "AX page URL matched"
             }
             if createsEditor, let next = context.root.element(kAXFocusedUIElementAttribute),
@@ -2008,10 +2062,10 @@ public final class DesktopActionExecutor {
         }
         let label = field.rawLabel
         guard let revision = context.authority.activeRevision else { return .refused("Stopped") }
-        let approvedDest = isApprovedDestination(revision: revision, bundle: context.bundle, window: window)
         let createdBlank = createdDocument?.window == window && createdDocument?.field == field
         func facts() -> RiskControl { RiskControl(field, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
+        let approvedDest = isApprovedEdit(revision: revision, bundle: context.bundle, window: window, field: field, facts: seen)
         func risk() -> ActionRisk {
             GeneralAction.recheck(seen, facts()) {
                 generalActions ? GeneralAction.reviewedText(text, into: $0, replaces: replaces,
@@ -2070,7 +2124,7 @@ public final class DesktopActionExecutor {
                 return now.utf8.elementsEqual(prior.utf8) ? .none : .changed
             }, evidence: "Typed in the field once.")
         if result.ok, result.verified, didAsk {
-            recordApprovedDestination(revision: revision, bundle: context.bundle, window: window)
+            recordApprovedEdit(revision: revision, bundle: context.bundle, window: window, field: field, facts: seen)
         }
         return result
     }
@@ -2165,7 +2219,7 @@ public final class DesktopActionExecutor {
         let destination = editsText ? editDestination : nil
         let selection = editsText ? original?.selection : (editorKey && field?.sensitive == false ? field?.selectedRange : nil)
         let approvedDest = context.authority.activeRevision.map {
-            isApprovedDestination(revision: $0, bundle: context.bundle, window: window)
+            isApprovedSave(revision: $0, bundle: context.bundle, window: window)
         } ?? false
         func risk() -> ActionRisk {
             let owner = activeLayer ?? window

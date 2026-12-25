@@ -422,6 +422,57 @@ struct GeneralActionTests {
         #expect(GeneralAction.reviewedText(text, into: editor, replaces: false).asks)
     }
 
+    @Test func approvedEditScopeDifferentiatesFieldsDocumentsAndPages() {
+        let base = GeneralAction.ApprovedEditScope(
+            bundle: "com.apple.Safari", scope: "s1", windowTitle: "Contact",
+            documentURL: "file:///a.txt", pageURL: "https://shop.test/contact",
+            role: "AXTextField", label: "Name", identifier: "name"
+        )
+        #expect(base != GeneralAction.ApprovedEditScope(
+            bundle: "com.apple.Safari", scope: "s1", windowTitle: "Contact",
+            documentURL: "file:///a.txt", pageURL: "https://shop.test/contact",
+            role: "AXTextField", label: "Message", identifier: "name"
+        ))
+        #expect(base != GeneralAction.ApprovedEditScope(
+            bundle: "com.apple.Safari", scope: "s1", windowTitle: "Contact",
+            documentURL: "file:///a.txt", pageURL: "https://shop.test/contact",
+            role: "AXTextField", label: "Name", identifier: "other"
+        ))
+        #expect(base != GeneralAction.ApprovedEditScope(
+            bundle: "com.apple.Safari", scope: "s1", windowTitle: "Contact",
+            documentURL: "file:///b.txt", pageURL: "https://shop.test/contact",
+            role: "AXTextField", label: "Name", identifier: "name"
+        ))
+        #expect(base != GeneralAction.ApprovedEditScope(
+            bundle: "com.apple.Safari", scope: "s1", windowTitle: "Contact",
+            documentURL: "file:///a.txt", pageURL: "https://other.test/contact",
+            role: "AXTextField", label: "Name", identifier: "name"
+        ))
+        let saveA = GeneralAction.ApprovedSaveScope(
+            bundle: "com.apple.TextEdit", scope: "s1", windowTitle: "A.txt", documentURL: "file:///a.txt"
+        )
+        let saveB = GeneralAction.ApprovedSaveScope(
+            bundle: "com.apple.TextEdit", scope: "s1", windowTitle: "A.txt", documentURL: "file:///b.txt"
+        )
+        #expect(saveA != saveB)
+    }
+
+    @Test func linkNavigationProofRequiresActualURLTransition() {
+        #expect(GeneralAction.verifiedLinkNavigation(
+            initialURL: "https://shop.test/", targetURL: "https://shop.test/contact", currentURL: "https://shop.test/contact"
+        ))
+        // Self-link or unchanged URL must never verify as a completed navigation.
+        #expect(!GeneralAction.verifiedLinkNavigation(
+            initialURL: "https://shop.test/contact", targetURL: "https://shop.test/contact", currentURL: "https://shop.test/contact"
+        ))
+        #expect(!GeneralAction.verifiedLinkNavigation(
+            initialURL: "https://shop.test/", targetURL: "https://shop.test/contact", currentURL: "https://shop.test/"
+        ))
+        #expect(!GeneralAction.verifiedLinkNavigation(
+            initialURL: nil, targetURL: "https://shop.test/contact", currentURL: "https://shop.test/contact"
+        ))
+    }
+
     @Test func openingAMenuOnlyAsksAgainForANewRisk() {
         let reviewed = ActionRisk.ask("Check this page")
         #expect(!GeneralAction.needsChoiceReview(reviewed, expected: .run, approved: reviewed))

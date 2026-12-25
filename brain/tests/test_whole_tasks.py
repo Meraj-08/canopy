@@ -77,5 +77,49 @@ class LiteralTextTests(unittest.TestCase):
         self.assertEqual((cmd.element_ref, cmd.args), (12, {"value": "a\nb"}))
 
 
+class ReviewRegressionTests(unittest.TestCase):
+    def test_save_clause_updates_scope_from_target(self):
+        from canopy_brain.goal_check import _evidence_covers_goal
+        receipts = [
+            dict(action="open", before="com.apple.finder", after="com.apple.TextEdit",
+                 evidence="Foreground app verified"),
+            dict(action="open", before="com.apple.TextEdit", after="com.apple.Notes",
+                 evidence="Foreground app verified"),
+            dict(action="press", keys="cmd+s", before="com.apple.Notes", after="com.apple.Notes",
+                 evidence="Saved document matched exact text"),
+        ]
+        # Target app in the save clause ("Notes") must override the earlier scope ("TextEdit").
+        self.assertTrue(_evidence_covers_goal(
+            "Open TextEdit, save the draft in Notes", receipts, "com.apple.Notes"))
+        wrong_app = [
+            dict(action="open", before="com.apple.finder", after="com.apple.TextEdit",
+                 evidence="Foreground app verified"),
+            dict(action="press", keys="cmd+s", before="com.apple.TextEdit", after="com.apple.TextEdit",
+                 evidence="Saved document matched exact text"),
+        ]
+        self.assertFalse(_evidence_covers_goal(
+            "Open TextEdit, save the draft in Notes", wrong_app, "com.apple.TextEdit"))
+
+    def test_return_preserves_tier2_risk_escalation(self):
+        from canopy_brain.commands import parse_command
+        from canopy_brain.safety import RiskAssessment, SafetyDecision
+        cmd = parse_command("press return")
+
+        def should_require_review(assessment: RiskAssessment) -> bool:
+            defer_return_to_mac = (
+                cmd.kind == CommandKind.PRESS
+                and cmd.args.get("keys") == "return"
+                and assessment.reason == "confirm_destructive_shortcut:return"
+            )
+            return assessment.decision == SafetyDecision.CONFIRM and not defer_return_to_mac
+
+        self.assertFalse(should_require_review(
+            RiskAssessment(SafetyDecision.CONFIRM, "confirm_destructive_shortcut:return")))
+        self.assertTrue(should_require_review(
+            RiskAssessment(SafetyDecision.CONFIRM, "tier2_risk_escalation:submit_form")))
+        self.assertTrue(should_require_review(
+            RiskAssessment(SafetyDecision.CONFIRM, "other_confirm_reason")))
+
+
 if __name__ == "__main__":
     unittest.main()

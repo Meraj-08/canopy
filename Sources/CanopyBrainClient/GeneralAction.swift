@@ -88,6 +88,35 @@ enum GeneralAction {
         item != .run && item != expected && item != approved
     }
 
+    /// Exact scope for a previously approved non-sensitive edit. Separate from
+    /// save scope so approving one field cannot waive prompts for another field,
+    /// document, or page.
+    struct ApprovedEditScope: Equatable, Hashable, Sendable {
+        let bundle: String
+        let scope: String
+        let windowTitle: String
+        let documentURL: String
+        let pageURL: String
+        let role: String
+        let label: String
+        let identifier: String
+    }
+
+    /// Exact scope for a document save after an approved edit in that same document.
+    struct ApprovedSaveScope: Equatable, Hashable, Sendable {
+        let bundle: String
+        let scope: String
+        let windowTitle: String
+        let documentURL: String
+    }
+
+    /// A link navigation is verified only when the page URL actually moved to the target.
+    static func verifiedLinkNavigation(initialURL: String?, targetURL: String, currentURL: String) -> Bool {
+        guard !targetURL.isEmpty, currentURL == targetURL else { return false }
+        guard let initialURL, !initialURL.isEmpty else { return false }
+        return currentURL != initialURL
+    }
+
     static func reviewedText(_ text: String, into field: RiskControl, replaces: Bool,
                              approvedDestination: Bool = false,
                              createdBlankDocument: Bool = false) -> ActionRisk {
