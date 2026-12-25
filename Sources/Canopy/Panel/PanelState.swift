@@ -51,6 +51,8 @@ struct PanelState: Equatable {
     /// Saved main model and saved backup. Never filled from the live connection.
     /// Nil means the host has not said, which is treated as unknown.
     var savedRecipients: SavedRecipients?
+    var plannerCompanies: [String] = []
+    var checkerCompany: String?
     /// Whether the request reached a model. Steps do not decide this.
     var requestSent: RequestDelivery = .unknown
     /// The host can pause and then apply a correction. Off, so a running task
@@ -75,8 +77,9 @@ struct PanelState: Equatable {
     var liveVoiceAsked = false
 
     var recipientLine: RecipientLine {
-        savedRecipients?.line ?? RecipientLine(who: nil, warning: RecipientLine.unknownWarning, mayGrant: false,
-                                               spoken: "Canopy can't tell which company a task may go to.")
+        savedRecipients?.line(planners: plannerCompanies, checker: checkerCompany)
+            ?? RecipientLine(who: nil, warning: RecipientLine.unknownWarning, mayGrant: false,
+                             spoken: "Canopy can't tell which company a task may go to.")
     }
 
     /// Width of the question card. 480 with a picture, otherwise 440.
@@ -116,6 +119,26 @@ struct SavedRecipients: Equatable {
     }
 
     var line: RecipientLine { RecipientLine.make(main: main, backup: backup, further: further) }
+
+    /// Additional destinations never replace a saved slot or authorize a grant.
+    func line(planners: [String], checker: String?) -> RecipientLine {
+        var places = further
+        for name in planners where !([main, backup] + places).contains(.company(name)) {
+            places.append(.company(name))
+        }
+        var result = RecipientLine.make(main: main, backup: backup, further: places)
+        result.mayGrant = result.mayGrant && line.mayGrant
+        guard let checker, !([main, backup] + places).contains(.company(checker)) else { return result }
+        // A checker can receive text alongside the planner, even if the planner is local.
+        let check = "\(checker) may check steps using text on screen."
+        if let spoken = result.spoken, result.who != nil || result.warning != nil {
+            result.spoken = spoken + " " + check
+        } else {
+            result.spoken = check
+        }
+        result.who = [result.who, checker].compactMap { $0 }.joined(separator: " and ")
+        return result
+    }
 }
 
 /// What the panel may say about who receives a task, and whether sharing may be granted.
@@ -125,7 +148,7 @@ struct RecipientLine: Equatable {
     /// Set when a saved slot is unknown or blank. Grants stay off.
     var warning: String?
     var mayGrant: Bool
-    /// The one sentence the footer, the names prompt and a running correction show.
+    /// Disclosure shown in the footer, the names prompt and a running correction.
     var spoken: String?
 
     var text: String? { spoken }
@@ -188,7 +211,10 @@ struct RecipientLine: Equatable {
             return "A task may go to a backup model whose company Canopy can't tell."
         }
         if mainMissing, !backupMissing {
-            if let named, !backupLocal {
+            if let named, backupLocal {
+                return "A task may stay on this Mac, or go to \(named). Canopy can't tell every company."
+            }
+            if let named {
                 return "A task may go to a model whose company Canopy can't tell, and to \(named)."
             }
             if backupLocal {

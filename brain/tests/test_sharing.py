@@ -5,7 +5,9 @@ import base64
 import itertools
 import json
 import os
+import re
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -14,6 +16,7 @@ from canopy_brain import decider
 from canopy_brain.commands import parse_command
 from canopy_brain.decider import DecisionConfig, DecisionKind
 from canopy_brain.dispatch import DesktopDispatch
+from canopy_brain.goal_check import _FIXED_EVIDENCE, CheckNeedsText, receipt, verify_goal
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel, make_owner_proof
 from canopy_brain.provider_routes import Capability, ModelOffer
 from canopy_brain.providers import ImageRouteError, ModelRouter, SharingOffError, parse_provider_spec
@@ -304,6 +307,143 @@ class RecordedRequests(SharingFixture):
         s.live.start()
         for text, final in (("Canopy find my travel", False), ("Canopy find my travel plans", True)):
             await s.live.on_partial_transcript(text, is_final=final)
+        self.assertEqual(self.requests, [])
+
+
+class ResultCheck(SharingFixture):
+    """The final check of a task's result, on recorded requests."""
+
+    # What could name something on screen: a row, a file, a menu, a window title and selected text.
+    NAMES = ("Row about Alex", "Holiday plan.txt", "Rename Budget 2027", "Alex - Offer letter", "Dear Alex")
+    FIXED = "AX tab selected"
+    GOAL = "Show the second tab"
+
+    def rows(self, *evidence):
+        app = "com.apple.finder"
+        return [receipt(parse_command("ax_press #1"), app, app, text, self.GOAL) for text in evidence]
+
+    async def check(self, s, rows, goal=GOAL):
+        self.requests.clear()
+        self.answer = "complete\n"
+        try:
+            return (await verify_goal(s, goal, rows, {}))[0]
+        except CheckNeedsText as needed:
+            return str(needed)
+
+    def leaked(self):
+        return sorted({(vendor, name) for vendor, body in self.requests for name in self.NAMES if name.encode() in body})
+
+    async def test_with_text_off_no_name_leaves_and_the_task_is_never_done(self):
+        for vendor in ("openai", "anthropic", "gemini", "openrouter"):
+            for window, sharing in ((True, SharingChoices()), (False, choices(**{COMPANIES[vendor]: "text"})),
+                                    (True, choices(**{COMPANIES[vendor]: "pictures notes"}))):
+                with self.subTest(vendor=vendor, window=window):
+                    s = self.session(vendor, window=window, sharing=sharing)
+                    result = await self.check(s, self.rows(*(f"Selected {name}" for name in self.NAMES)))
+                    self.assertEqual(self.leaked(), [])
+                    self.assertIn("check the app", result)
+                    self.assertEqual(self.requests, [])  # Nothing useful to ask, so nothing is spent.
+
+    async def test_with_text_on_the_check_works_as_before(self):
+        s = self.session("openai", sharing=choices(openai="text"))
+        self.assertIs(await self.check(s, self.rows("Selected Holiday plan.txt")), True)
+        self.assertEqual(self.leaked(), [("openai", "Holiday plan.txt")])
+
+    async def test_fixed_words_need_no_permission(self):
+        s = self.session("openai")
+        self.assertIs(await self.check(s, self.rows(self.FIXED)), True)
+        self.assertIn(self.FIXED.encode(), self.requests[0][1])
+
+    async def test_a_backup_gets_its_own_version_and_cannot_confirm_what_it_did_not_see(self):
+        self.failing = {"openai"}
+        s = self.session("openai", "gemini", sharing=choices(openai="text"))
+        result = await self.check(s, self.rows("Selected Holiday plan.txt"))
+        self.assertEqual([v for v, _ in self.requests], ["openai", "gemini"])
+        self.assertEqual(self.leaked(), [("openai", "Holiday plan.txt")])
+        self.assertIn("check the app", result)
+        s = self.session("openai", "gemini", sharing=choices(openai="text", google="text"))
+        self.assertIs(await self.check(s, self.rows("Selected Holiday plan.txt")), True)
+
+    async def test_a_company_that_may_see_it_is_never_asked_instead(self):
+        s = self.session("openai", "gemini", sharing=choices(google="text"))
+        self.assertIn("check the app", await self.check(s, self.rows("Selected Holiday plan.txt")))
+        self.assertEqual(self.requests, [])
+
+    async def test_models_on_this_mac_are_unaffected(self):
+        for options in ({"local_only": True, "window": False}, {"window": False}, {"window": True}):
+            s = self.session("ollama", **options)
+            self.assertIs(await self.check(s, self.rows("Selected Holiday plan.txt")), True)
+            self.assertEqual(self.leaked(), [("ollama", "Holiday plan.txt")])
+
+    async def test_calculator_number_already_on_screen_stays_here(self):
+        app, goal = "com.apple.calculator", "Press 7 on the Calculator"
+        for number, sends in (("84217", False), ("7", True)):
+            s = self.session("openai")
+            s.active_app = app
+            row = receipt(parse_command(f'reviewed_click 5 5 "7" "{number}"'), app, app,
+                          "Calculator display matched the reviewed number", goal)
+            result = await self.check(s, [row], goal)
+            self.assertEqual(result is True, sends)
+            self.assertFalse(any(b"84217" in body for _, body in self.requests))
+
+    async def test_a_whole_task_asks_the_user_to_check(self):
+        for evidence, status in (("Selected Holiday plan.txt", "unverified"), (self.FIXED, "completed")):
+            self.requests.clear()
+            s = self.session("openai", mode=ExecutionMode.DRIVE, drive_consent=True)
+
+            def answer():
+                step = {1: "ax_press #1", 2: 'done "ok"'}
+                self.answer = step.get(len(self.requests), "complete") + "\n"
+
+            async def native(raw):
+                event = Envelope.from_json(raw)
+                s.update_elements(list(s.elements.values()))
+                s.desktop.receive(Envelope("action.result", dict(
+                    cmd_id=event.data["cmd_id"], ok=True, verified=True, evidence=evidence,
+                    dispatch_certainty="observed_effect"), session=s.session_id))
+
+            self.on_request = answer
+            s.desktop = DesktopDispatch(s.session_id, native, 5)
+            s.enable_general_act()
+            task = (await s.run_task(self.GOAL))["task"]
+            self.assertEqual(task["status"], status, task["summary"])
+            self.assertEqual("check the app" in task["summary"], status == "unverified")
+            self.assertEqual(len(self.requests), 2 if status == "unverified" else 3)
+
+    def test_every_message_from_the_mac_is_known(self):
+        """A new message with variable text must be judged here, before any company can get it."""
+        root = Path(__file__).resolve().parents[2] / "Sources/CanopyBrainClient"
+        found = set()
+        for name in ("AXPresentationControls", "AXDesktopEffect", "DesktopActionExecutor", "DesktopAppLauncher",
+                     "GeneralAction", "NewDocumentAction", "WindowPlacement"):
+            text = (root / f"{name}.swift").read_text(encoding="utf8")
+            for call in re.finditer(r"(?:\.success|\.verified|\.inspection|\bverify)\(", text):
+                line = text[call.end():].split("\n", 1)[0]
+                found.update(re.findall(r'"((?:[^"\\]|\\.)*)"( \+ expected)?', line))
+            found.update(re.findall(r'"((?:AX (?:tab|section|control|button)|Visible button changed)[^"]*)"()', text))
+        self.assertGreater(len(found), 20)
+        # Only the Photoshop lesson uses this one, and a lesson never reaches the result check.
+        found.discard(("New lesson control or status observed: ", " + expected"))
+        for message, _ in found:
+            example = (message.replace(r"\(binary)", "0").replace(r"\(expected) (", "com.apple.Notes (")
+                       .replace(r"\(expected)", "1").replace(r"\(preview.effect)", "75")
+                       .replace(r"\(sample.evidence)", "current Space=visible, minimized=no"))
+            if example.endswith("changed to "):
+                example += "Hide Sidebar"
+            with self.subTest(message=message):
+                self.assertRegex(example, rf"^(?:{_FIXED_EVIDENCE.pattern})$")
+
+    async def test_turned_off_just_before_sending(self):
+        s = self.session("openai", sharing=choices(openai="text"))
+        build = s.router.adapters[0]._request
+
+        def turn_off(*args):
+            s.sharing = SharingChoices()
+            return build(*args)
+
+        s.router.adapters[0]._request = turn_off
+        with self.assertRaises(SharingOffError):
+            await self.check(s, self.rows("Selected Holiday plan.txt"))
         self.assertEqual(self.requests, [])
 
 

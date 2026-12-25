@@ -9,8 +9,9 @@ from dataclasses import asdict, dataclass, field
 from itertools import count
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-from .commands import Command, CommandKind as K
+from .commands import VIEW_COMMAND, Command, CommandKind as K
 from .instant import APP_ALIASES
+from .sharing import ScreenPrompt, is_local
 from .subscription import SUBSCRIPTION_ROUTES
 
 if TYPE_CHECKING:
@@ -281,6 +282,53 @@ def receipt(
     return row
 
 
+class CheckNeedsText(Exception):
+    """The result cannot be checked without text the user has not shared. Never treat this as done."""
+
+    def __init__(self) -> None:
+        super().__init__("Pip could not check the result without sending text from the screen. Please check the app.")
+
+
+# Every message the Mac writes for a proven step. None can hold a name or text from the screen.
+# Anything else counts as text on screen. A test compares this with the Swift sources.
+_FIXED_EVIDENCE = re.compile(
+    r"AX (?:focus matched|(?:tab|row) selected|section (?:collapsed|expanded)|control changed from [01] to [01]|"
+    r"(?:button title|menu) changed to its inverse|dropdown selection matched|"
+    r"selection range matched without changing text|selection replacement matched|field value matched|"
+    r"slider value matched requested percentage|scrollbar moved in requested direction|placement already matched|"
+    r"minimized state matched|original window position and size restored|"
+    r"position and size matched(?:; Undo unavailable)?|verified a new focused blank unsaved TextEdit document)|"
+    r"Selected the reviewed text without changing the document|Reviewed slider reached \d{1,3}%|"
+    r"Calculator display matched the reviewed number|"
+    rf"(?:Visible button|Visual button title) changed to {VIEW_COMMAND.pattern}|"
+    r"Selected window inspected|Unique AX label matched|Foreground app(?:lication identity matched| verified)|"
+    r"Frontmost application verified: [\w.-]{1,120} \(current Space=[a-z ]{1,20}, minimized=[a-z]{1,8}\)")
+_PLAIN_FIELDS = frozenset({
+    "action", "before", "after", "activated", "literal_in_goal", "matching_literal_ids", "dictation_clauses",
+    "exact_document_literal", "position", "display_id", "created_app", "keys", "dy", "selection", "percent",
+    "evidence_source", "document_id", "readback_matched", "verified_geometry_matched", "matched_steps",
+})
+
+
+def without_screen_text(goal: str, rows: list[dict]) -> list[dict]:
+    """The same receipts, without anything that could repeat text from the screen."""
+    numbers = re.findall(r"\d+", goal)
+    result = []
+    for row in rows:
+        kept = {k: v for k, v in row.items() if k in _PLAIN_FIELDS}
+        if "evidence" in row:
+            fixed = isinstance(row["evidence"], str) and _FIXED_EVIDENCE.fullmatch(row["evidence"])
+            kept["evidence"] = row["evidence"] if fixed else "Checked on this Mac. The words stay there."
+        if "target" in row:
+            target, effect = str(row["target"]), str(row.get("effect", ""))
+            if (row["action"] == "reviewed_drag" or VIEW_COMMAND.fullmatch(target)
+                    # The Calculator display can hold a number the user never mentioned.
+                    or any(n.startswith(effect) for n in numbers if effect)):
+                kept.update({k: row[k] for k in ("target", "effect") if k in row})
+        result.append(kept)
+    return result
+
+
 async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
                       redactions: dict, unproven: list[dict] | None = None) -> tuple[bool, float]:
     """Require a fresh, separate assessment. Its output is never parsed as an action."""
@@ -293,6 +341,16 @@ async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
     if unproven:
         facts["unproven_steps"] = unproven
     prompt = json.dumps(facts, ensure_ascii=False)
+    withheld = False
+    if not session.local_only and not all(is_local(spec.vendor) for spec in session.router.specs):
+        basic = facts | dict(receipts=without_screen_text(goal, receipts))
+        if unproven:
+            basic["unproven_steps"] = without_screen_text(goal, unproven)
+        withheld = basic != facts
+        if withheld and not session.shares_control_context():
+            raise CheckNeedsText  # Do not pay for an answer that cannot count, or ask another company.
+        # The router picks a version for each recipient, because a backup can be another company.
+        prompt = ScreenPrompt(json.dumps(basic, ensure_ascii=False), prompt)
     # Only the current, explicitly shared observation can support visual verification.
     frame = (
         session.latest_frame_jpeg
@@ -310,7 +368,10 @@ async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
         system=REVIEW, prompt=prompt, frame_jpeg=frame, role="verification")
     if provider.partition(":")[0] not in SUBSCRIPTION_ROUTES:
         session.privacy.record_egress(provider=provider, redactions=redactions, frame_included=frame is not None,
-                                      target_app=session.active_app, char_count=len(prompt))
+                                      target_app=session.active_app,
+                                      char_count=(session.router.last_timing or {}).get("prompt_chars", len(prompt)))
+    if withheld and not (session.router.last_timing or {}).get("shared_text"):
+        raise CheckNeedsText
     return (not provider.startswith("fake:") and len(verdict) == 1 and
             verdict[0].strip().lower() == "complete"), latency
 

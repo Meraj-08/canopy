@@ -158,8 +158,17 @@ extension SettingsScreen {
         }
         if !content.recipients.isEmpty || content.backupRecipientUnknown {
             ForEach(content.recipients, id: \.self) { company in
-                OnlineSharing(company: company, text: sharing(company, \.shareText),
-                              pictures: sharing(company, \.sharePictures), nextTask: content.taskRunning, switches: content.sharingSwitches && SharingCompany(name: company) != nil)
+                if content.plannerRecipients.contains(company) {
+                    OnlineSharing(company: company, text: sharing(company, \.shareText),
+                                  pictures: sharing(company, \.sharePictures), nextTask: content.taskRunning,
+                                  switches: content.sharingSwitches && SharingCompany(name: company) != nil)
+                } else {
+                    CardSection("Step checks by \(company)") {
+                        ToggleRow("Send names and text on screen to \(company)",
+                                  detail: "Only for checking steps with window sharing on.",
+                                  isOn: sharing(company, \.shareText))
+                    }
+                }
             }
             if content.backupRecipientUnknown {
                 MessageCard("Backup model", message: "Canopy can’t tell which company your backup model uses.", tone: .caution,
@@ -169,6 +178,23 @@ extension SettingsScreen {
             }
         } else {
             MessageCard("On this Mac", message: "No online model is receiving your tasks.", tone: .success, symbol: "desktopcomputer")
+        }
+        ForEach(content.savedOnly + content.recipients, id: \.self) { company in
+            let saved = content.savedOnly.contains(company)
+            let pictures = content.sharePictures.contains(company) && !content.plannerRecipients.contains(company)
+            if saved || pictures || content.shareNotes.contains(company) {
+                CardSection("Saved choices for \(company)") {
+                    if saved && content.shareText.contains(company) {
+                        ToggleRow("Names and text on screen", isOn: sharing(company, \.shareText))
+                    }
+                    if pictures {
+                        ToggleRow("Window pictures", isOn: sharing(company, \.sharePictures))
+                    }
+                    if content.shareNotes.contains(company) {
+                        ToggleRow("App notes", isOn: sharing(company, \.shareNotes))
+                    }
+                }
+            }
         }
         CardSection("Notes about apps") {
             ForEach(content.notes, id: \.self) { name in
@@ -193,7 +219,7 @@ extension SettingsScreen {
 
     private func sharing(_ company: String, _ key: WritableKeyPath<SettingsContent, Set<String>>) -> Binding<Bool> {
         Binding(get: { content[keyPath: key].contains(company) }, set: { enabled in
-            guard content.recipients.contains(company) else { return }
+            guard content.recipients.contains(company) || (!enabled && content.savedOnly.contains(company)) else { return }
             if enabled { content[keyPath: key].insert(company) } else { content[keyPath: key].remove(company) }
         })
     }

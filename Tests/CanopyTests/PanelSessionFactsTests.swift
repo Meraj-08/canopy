@@ -107,6 +107,47 @@ struct PanelSessionFactsTests {
         #expect(session.draft.text == "keep this correction")
     }
 
+    @Test @MainActor func panelNamesCheckerBeforeRetryAndRemovesItOnRevocation() throws {
+        let domain = "PanelChecker." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let link = PanelConnection(session: session, stopPending: false, mode: .act,
+                                   openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        let model = "gemini:gemini-3.5-flash-lite"
+        #expect(session.preferences.update { $0.providerChain = model })
+        #expect(session.preferences.update { $0.localOnly = false })
+        #expect(session.setSharing(.text, company: "OpenAI", enabled: true))
+        #expect(PanelCopy.recipients(link.state) == "A task may go to Google.")
+        #expect(!session.discloseChecker(.openai, providers: [model]))
+        let message = "A task may go to Google. OpenAI may check steps using text on screen."
+        #expect(PanelCopy.recipients(link.state) == message)
+        #expect(session.discloseChecker(.openai, providers: [model]))
+        session.recordConnectedProviders([model])
+        session.checkerCompany = .openai
+        #expect(PanelCopy.recipients(link.state) == message)
+        #expect(session.setSharing(.text, company: "OpenAI", enabled: false))
+        #expect(PanelCopy.recipients(link.state) == "A task may go to Google.")
+        #expect(session.setSharing(.text, company: "OpenAI", enabled: true))
+        #expect(session.preferences.update { $0.localOnly = true })
+        #expect(PanelCopy.recipients(link.state) == "Tasks stay on this Mac.")
+    }
+
+    @Test func extraRecipientsPreserveUnknownSlotsAndDoNotGrantSharing() {
+        let saved = SavedRecipients(main: .company("Google"), backup: .unknown)
+        let line = saved.line(planners: ["Google", "Anthropic"], checker: "OpenAI")
+        #expect(!line.mayGrant && line.warning == RecipientLine.unknownWarning)
+        #expect(line.text?.contains("Google or Anthropic") == true)
+        #expect(line.text?.contains("OpenAI may check steps") == true)
+        let local = SavedRecipients(main: .onThisMac)
+        #expect(local.line(planners: [], checker: "OpenAI").text == "OpenAI may check steps using text on screen.")
+        #expect(saved.line(planners: ["Google"], checker: "Google") == saved.line)
+        #expect(!SavedRecipients().line(planners: ["Google"], checker: nil).mayGrant)
+        let unknown = SavedRecipients(main: .unknown, backup: .onThisMac)
+        let paired = unknown.line(planners: ["Google"], checker: "Google")
+        #expect(!paired.mayGrant && paired.text?.contains("Google") == true)
+    }
+
     @Test func aSavedChainNamesTheCompanyWhenNoPreferredModelIsSet() {
         let specs = PanelSessionFacts.savedSpecs(preferred: nil, fallback: nil,
                                                  providerChain: " anthropic:claude , openai:gpt")

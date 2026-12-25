@@ -34,6 +34,10 @@ struct PanelConnection {
                 fallback: session.plannerFallback?.providerSpec,
                 providerChain: session.preferences.effective.providerChain),
             localOnly: session.plannerLocalOnly)
+        if !session.plannerLocalOnly {
+            state.plannerCompanies = session.sharingPlannerCompanies
+            state.checkerCompany = session.checkerRecipient?.name
+        }
         // The session does not yet say whether a request was sent.
         state.requestSent = .unknown
         // A running correction would call submitDraft. There is no pause-then-correct path.

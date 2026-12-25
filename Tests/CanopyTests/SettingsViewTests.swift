@@ -259,6 +259,69 @@ struct SettingsViewTests {
         #expect(!session.sharingChoices.allows(.text, company: "OpenAI"))
     }
 
+    @Test func separateCheckerIsDisclosedAndRevocableBeforeAndDuringATask() throws {
+        let domain = "CheckerSharing." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let routes = ["gemini:gemini-3.5-flash-lite"]
+        #expect(session.preferences.update { $0.localOnly = false })
+        #expect(session.discloseChecker(.openai, providers: routes))
+        #expect(session.checkerRecipient == nil)
+        #expect(session.setSharing(.text, company: "OpenAI", enabled: true))
+        #expect(!session.discloseChecker(.openai, providers: routes))
+        #expect(session.statusLine.contains("OpenAI") && session.connection == nil)
+        #expect(session.taskView.state == .ended(.notPossible(session.statusLine)))
+        #expect(session.checkerRecipient == .openai)
+        var page = settings
+        page.localOnly = false
+        page.active = key
+        page.readSharing(session.sharingChoices)
+        #expect(page.savedOnly == ["OpenAI"])
+        #expect(session.discloseChecker(.openai, providers: routes))
+        session.recordConnectedProviders(routes)
+        session.checkerCompany = .openai
+        session.beginSharingForTask()
+        session.isRunning = true
+        page.readSharing(session.sharingChoices, planners: session.sharingPlannerCompanies, checker: session.checkerCompany)
+        #expect(page.recipients == ["Google", "OpenAI"] && page.savedOnly.isEmpty)
+        #expect(session.textAllowed && !session.picturesAllowed)
+        var edited = page
+        edited.shareText.remove("OpenAI")
+        #expect(edited.saveSharing(changedFrom: page, session: session) == nil)
+        #expect(!session.isRunning && !session.sharingChoices.allows(.text, company: "OpenAI"))
+        #expect(session.checkerRecipient == nil)
+        #expect(session.discloseChecker(.openai, providers: routes))
+    }
+
+    @Test func localCheckerAddsNoCompanyAndInactiveGrantsRemainRevocable() throws {
+        let domain = "LocalChecker." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        for kind in SharingKind.allCases { #expect(session.setSharing(kind, company: "OpenAI", enabled: true)) }
+        let routes = ["gemini:gemini-3.5-flash-lite"]
+        session.recordConnectedProviders(routes)
+        session.beginSharingForTask()
+        #expect(session.discloseChecker(nil, providers: routes))
+        #expect(!session.textAllowed && !session.picturesAllowed)
+        var page = settings
+        page.localOnly = false
+        page.active = key
+        page.readSharing(session.sharingChoices, planners: session.sharingPlannerCompanies, checker: session.checkerCompany)
+        #expect(page.recipients == ["Google"] && page.savedOnly == ["OpenAI"])
+        var edited = page
+        edited.shareText = []
+        edited.sharePictures = []
+        edited.shareNotes = []
+        #expect(edited.saveSharing(changedFrom: page, session: session) == nil)
+        #expect(session.sharingChoices.companies.isEmpty)
+        page.readSharing(session.sharingChoices, planners: ["Google", "Anthropic"], checker: .google)
+        #expect(page.recipients == ["Google", "Anthropic"])
+        page.localOnly = true
+        #expect(page.recipients.isEmpty)
+    }
+
     @Test func sharingIsSeparateAndOffByDefault() {
         var data = settings
         #expect(data.localOnly && data.shareText.isEmpty && data.sharePictures.isEmpty)

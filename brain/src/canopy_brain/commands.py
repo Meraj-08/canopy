@@ -105,6 +105,13 @@ GENERAL_STEPS = frozenset({CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.
                            CommandKind.PIXEL_CLICK})
 
 
+# Reversible view buttons with fixed names.
+VIEW_COMMAND = re.compile(
+    r"(?:Show|Hide) (?:Toolbar|Sidebar|Status Bar|Path Bar|Tab Bar|Ruler|Grid|"
+    r"Invisibles|Line Numbers|Preview|Bookmarks Bar|Favorites Bar|Formatting Bar|Bookmarks Sidebar|Navigator)"
+)
+
+
 def valid_gesture(kind: CommandKind, args: dict[str, Any]) -> bool:
     # dx/dy are absolute end pixels here. All four fields are already signed.
     points = ("x", "y", "dx", "dy") if kind == CommandKind.REVIEWED_DRAG else ("x", "y")

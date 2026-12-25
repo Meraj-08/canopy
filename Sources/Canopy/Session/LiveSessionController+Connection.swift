@@ -373,8 +373,13 @@ extension LiveSessionController {
                 guard canInstallConnection(gate) else { throw CancellationError() }
                 continue
             }
+            let checker = localOnly ? nil : handshake?.checkerCompany
+            guard discloseChecker(checker, providers: handshake?.providers ?? []) else {
+                await candidate.stopAndDisconnect()
+                throw CancellationError()
+            }
             recordConnectedProviders(handshake?.providers ?? [])
-            checkerCompany = handshake?.checkerCompany
+            checkerCompany = checker
             connectionOffsetUSD = offset
             self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
