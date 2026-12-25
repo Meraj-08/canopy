@@ -9,3 +9,9 @@ description = "Canopy Linux X11 + Wayland desktop client with AT-SPI2 background
 canopy-protocol = { path = "../protocol" }
 canopy-overlay = { path = "../overlay" }
 canopy-client-core = { path = "../core" }
+
+# Only a Linux build needs these. All are plain Rust, without system libraries.
+[target.'cfg(target_os = "linux")'.dependencies]
+serde = "1"
+x11rb = { version = "0.14.0", features = ["xinput", "xtest"] }
+zbus = { version = "6.8.0", default-features = false, features = ["default-rt"] }

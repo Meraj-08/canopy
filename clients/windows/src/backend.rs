@@ -2,7 +2,7 @@
 
 use crate::overlay_win32::Win32OverlayPresenter;
 use crate::uia::RawUiaElement;
-use crate::win_keys::{build_chord_sequence, HeldWinInputs};
+use crate::win_keys::HeldWinInputs;
 use canopy_client_core::backend::{
     ActionOutcome, ActiveWindowInfo, CapturedFrame, CursorSpeedPreset, DesktopAction,
     PlatformBackend,
@@ -86,56 +86,14 @@ impl PlatformBackend for WindowsBackend {
             .collect()
     }
 
+    /// This backend has no connection to a real window, so it cannot act and
+    /// must not claim that it did. `WindowsExecutor` performs actions.
     fn execute_action(
         &mut self,
-        action: &DesktopAction,
-        speed: CursorSpeedPreset,
+        _action: &DesktopAction,
+        _speed: CursorSpeedPreset,
     ) -> Result<ActionOutcome, String> {
-        match action {
-            DesktopAction::AxInvoke { node_id } => Ok(ActionOutcome {
-                ok: true,
-                message: format!("UIA InvokePattern dispatched to {}", node_id),
-                reversible_previous: None,
-            }),
-            DesktopAction::AxSetValue { node_id, text } => Ok(ActionOutcome {
-                ok: true,
-                message: format!("UIA ValuePattern set {} chars on {}", text.len(), node_id),
-                reversible_previous: Some(String::new()),
-            }),
-            DesktopAction::Click { nx, ny, double } => {
-                let (px, py) = self.displays[0].normalized_to_physical(*nx, *ny);
-                Ok(ActionOutcome {
-                    ok: true,
-                    message: format!(
-                        "SendInput {}click at ({}, {}) in {}ms",
-                        if *double { "double-" } else { "" },
-                        px,
-                        py,
-                        speed.duration_ms()
-                    ),
-                    reversible_previous: None,
-                })
-            }
-            DesktopAction::KeyChord { keys } => {
-                let (down, up) = build_chord_sequence(keys)?;
-                for vk in &down {
-                    self.held_inputs.key_down(*vk);
-                }
-                for vk in &up {
-                    self.held_inputs.key_up(*vk);
-                }
-                Ok(ActionOutcome {
-                    ok: true,
-                    message: format!("SendInput chord {:?} ({} VKs)", keys, down.len()),
-                    reversible_previous: None,
-                })
-            }
-            DesktopAction::TypeText { text } => Ok(ActionOutcome {
-                ok: true,
-                message: format!("SendInput KEYEVENTF_UNICODE typed {} chars", text.len()),
-                reversible_previous: Some(String::new()),
-            }),
-        }
+        Err("Nothing was sent. This client cannot act here.".into())
     }
 
     fn present_overlay(&mut self, surface: &SurfaceBuffer) -> Result<(), String> {
@@ -150,5 +108,22 @@ impl PlatformBackend for WindowsBackend {
     fn release_held_inputs(&mut self) -> usize {
         let (vks, btns) = self.held_inputs.release_all();
         vks.len() + btns.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_action_that_was_not_sent_is_never_reported_as_done() {
+        let mut backend = WindowsBackend::default();
+        for action in [
+            DesktopAction::AxInvoke { node_id: "1".into() },
+            DesktopAction::TypeText { text: "a".into() },
+            DesktopAction::Click { nx: 0.5, ny: 0.5, double: false },
+        ] {
+            assert!(backend.execute_action(&action, CursorSpeedPreset::Normal).is_err());
+        }
     }
 }

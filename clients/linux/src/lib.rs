@@ -4,7 +4,10 @@
 
 pub mod atspi;
 pub mod backend;
+pub mod executor;
 pub mod keysyms;
+#[cfg(target_os = "linux")]
+pub mod native;
 pub mod overlay_linux;
 pub mod pixels;
 pub mod portal;
