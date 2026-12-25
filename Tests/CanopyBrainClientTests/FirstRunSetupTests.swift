@@ -161,6 +161,14 @@ struct FirstRunSetupTests {
 
     // MARK: - Step 2: Per-Role Routes, All 6 Readiness Badges, & Handshake Confirmation
 
+    @Test func decodesLegacyOfflineSimulationOwnershipAndCostBasis() throws {
+        let decoder = JSONDecoder()
+        let ownership = try decoder.decode(RouteOwnership.self, from: Data(#""Built-in offline simulation""#.utf8))
+        let costBasis = try decoder.decode(RouteCostBasis.self, from: Data(#""$0.00 (offline simulation)""#.utf8))
+        #expect(ownership == .noModel)
+        #expect(costBasis == .zeroDirect)
+    }
+
     @Test @MainActor func step2CoversAllSixReadinessBadgesAndUnknownVersionDefault() throws {
         let (defaults, suite) = Self.makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }

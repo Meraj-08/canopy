@@ -1383,14 +1383,14 @@ make_dock_icon() (
 
 sign_path() {
     local target="$1"
-    local ent_args=()
     if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]]; then
         if [[ "$(basename "$target")" == "Canopy.app" ]]; then
             local ent_file="$REPO_ROOT/Resources/Canopy.entitlements"
             [[ -f "$ent_file" ]] || { echo "Missing entitlements file: $ent_file" >&2; exit 1; }
-            ent_args=(--entitlements "$ent_file")
+            codesign --force --options runtime --timestamp --entitlements "$ent_file" --sign "$SIGN_IDENTITY" "$target"
+        else
+            codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$target"
         fi
-        codesign --force --options runtime --timestamp "${ent_args[@]}" --sign "$SIGN_IDENTITY" "$target"
     else
         codesign --force --sign "$SIGN_IDENTITY" "$target"
     fi

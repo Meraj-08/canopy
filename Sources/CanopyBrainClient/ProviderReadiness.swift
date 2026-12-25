@@ -69,6 +69,21 @@ public enum RouteOwnership: String, CaseIterable, Codable, Sendable, Equatable {
     case localRuntime = "Local runtime (this Mac)"
     case userAPIAccount = "User API account"
     case userOwnedSubscription = "User-owned subscription host"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if let value = Self(rawValue: raw) {
+            self = value
+        } else if raw.hasPrefix("Built-in ") && raw.hasSuffix("simulation") {
+            self = .noModel
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown RouteOwnership value: \(raw)"
+            )
+        }
+    }
 }
 
 /// Cost structure disclosed before routing any request.
@@ -78,6 +93,21 @@ public enum RouteCostBasis: String, CaseIterable, Codable, Sendable, Equatable {
     case meteredAPI = "Metered API (per 1M tokens)"
     case subscriptionQuota = "User subscription quota"
     case unpriceable = "Unpriceable (unknown rate)"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if let value = Self(rawValue: raw) {
+            self = value
+        } else if raw.hasPrefix("$0.00 ") && raw.hasSuffix("(offline simulation)") {
+            self = .zeroDirect
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown RouteCostBasis value: \(raw)"
+            )
+        }
+    }
 }
 
 public struct RouteCostDetail: Codable, Sendable, Equatable {
