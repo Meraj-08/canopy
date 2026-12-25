@@ -76,12 +76,38 @@ struct SettingsViewTests {
         #expect(!data.canChoose(plan))
     }
 
+    @Test func signOutIsOfferedForUsedAndSignedInPlansOnly() {
+        var data = settings
+        func row(_ plan: ModelAccountCheck, _ state: ModelState) -> ModelRow {
+            ModelRow(id: plan.rawValue, name: plan.toolName, company: plan.recipient, state: state)
+        }
+        data.plans = Set(ModelAccountCheck.all.map(\.rawValue))
+        data.toolsUnverified = []
+        data.agreements = []
+        data.discovery = .results([row(.codex, .signedIn), row(.antigravity, .found), row(.grok, .signedOut), key])
+        #expect(data.planCompanies == ["OpenAI"])
+        data.agreements = ["Google"]
+        #expect(data.planCompanies == ["Google", "OpenAI"])
+        data.toolsUnverified = [ModelAccountCheck.codex.rawValue]
+        #expect(data.planCompanies == ["Google"])
+        // An update that Canopy hasn't checked must not strand the sign-in it still keeps.
+        data.keptSignIns = ["OpenAI"]
+        #expect(data.planCompanies == ["Google", "OpenAI"])
+    }
+
+    @Test func onlyTheSharedSignInWarnsAboutOtherApps() {
+        #expect(ModelAccountCheck.antigravity.signOutWarning.contains("also signs out the Antigravity app, IDE, and command line"))
+        for plan in [ModelAccountCheck.codex, .grok] {
+            #expect(plan.signOutWarning.contains("outside Canopy stays signed in"))
+        }
+    }
+
     @Test func plainLanguageOutsideAdvanced() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/Canopy/Settings")
         let words = #"(?i)\b(brain|planner|provider|route|digest|chain|fallback|token|drive|background mode|dry run|preflight|AX|MCP|receipt|consent|permit|CLI)\b"#
-        for file in ["SettingsScreen.swift", "SettingsPages.swift", "SettingsModels.swift"] {
+        for file in ["SettingsScreen.swift", "SettingsPages.swift", "SettingsModels.swift", "PlanSignOut.swift"] {
             let source = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
             let ordinary = source.components(separatedBy: "var advanced: some View")[0]
             for line in ordinary.split(separator: "\n") {

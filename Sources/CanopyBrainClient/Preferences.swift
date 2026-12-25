@@ -88,11 +88,11 @@ public final class Preferences: ObservableObject {
             let own = preferred == nil ? paired : [preferred?.providerSpec, fallback?.providerSpec].compactMap { $0 }
             personal = own
             providers = own + paired.filter { !own.contains($0) }
-            let names = ["openai": "OpenAI", "codex-app-server": "OpenAI", "codex-acp": "OpenAI", "anthropic": "Anthropic",
+            let names = ["openai": "OpenAI", "codex-app-server": "OpenAI", "anthropic": "Anthropic",
                          "gemini": "Google", "antigravity-acp": "Google", "grok-acp": "xAI"]
             var found: [String] = []
             for spec in providers where !Self.local(spec) {
-                guard let model = PlannerModelSelection(providerSpec: spec), let name = names[model.routeID] else {
+                guard let model = PlannerModelSelection(providerSpec: spec), let name = names[ModelAccountCheck.canonicalRoute(model.routeID)] else {
                     companies = nil
                     confirmed = false
                     return
@@ -102,7 +102,7 @@ public final class Preferences: ObservableObject {
             companies = found
             // A previous prompt could omit paired recipients. Never infer their consent.
             let legacy = own.prefix(1).compactMap {
-                PlannerModelSelection(providerSpec: $0).flatMap { names[$0.routeID] }
+                PlannerModelSelection(providerSpec: $0).flatMap { names[ModelAccountCheck.canonicalRoute($0.routeID)] }
             }
             confirmed = !record.localOnly && Set(found).isSubset(of: record.confirmedCompanies ?? legacy)
         }

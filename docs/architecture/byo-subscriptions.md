@@ -503,6 +503,15 @@ This plan sequences changes cleanly across the shared foundation, Draft PR #153 
    - Extend `DataRemovalService.swift` + Settings `removePlan` to separate **Disconnect** vs. **Sign out** (with the explicit shared-keyring warning dialog for Antigravity, and `O_NOFOLLOW` wipe of `Canopy/<Provider>/`).
    - Preserve sanitized login error reporting in `PlannerProviderUtility.run()` without breaking stdout JSON framing.
 
+**Implementation notes (Phase 0 as built):**
+
+- **The gate is a check, not a flag.** `plan_isolation_verified(route_id, binary=None)` calls the adapter's own `verify_isolation(binary) -> bool` and then the sandbox self-test. A provider without that hook stays off. No provider defines it in Phase 0.
+- **The §4.2.1 profile needed `(import "dyld-support.sb")` and `file-map-executable`.** Without them no process starts on macOS 27.3, so a self-test that only looks for a failure would pass for the wrong reason. The self-test therefore also requires an allowed read to succeed.
+- **The install prefix is not readable by default.** Only the CLI file itself is; an adapter lists more with `extra_read_subpaths`. Loopback is closed unless an adapter names a port.
+- **The lock survives a wipe.** Python and Swift take the same `.lock`, delete it last, and check that a lock they win is still the file at that path.
+- **Sign out reports what happened.** An adapter's `logout(env=...)` runs the vendor's command. For Antigravity, Canopy says it signed out only if that command confirmed it.
+- **The Keychain test never asks `/usr/bin/security` to open a Canopy key,** because macOS would show a dialog. It checks that the item's access list does not include the tool, and separately that macOS refuses a program missing from such a list.
+
 ### Phase 1 — Draft PR #153 Codex Hardening & Merge Readiness
 
 1. **Preserve PR #153's verified Keychain-free Codex design (`canopy-123`):**

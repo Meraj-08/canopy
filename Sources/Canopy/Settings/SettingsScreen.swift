@@ -50,6 +50,8 @@ struct SettingsContent {
     var active: ModelRow?
     var plans: Set<String> = [] // ModelRow IDs
     var agreements: [String] = [] // Companies
+    /// How the last Disconnect or Sign out went.
+    var planMessage: String?
     var creditNotices: [String: String] = [:]
     var savedKeys: Set<String> = []
     /// Exact models independently checked by the host, including upstream recipient checks.
@@ -61,8 +63,10 @@ struct SettingsContent {
     var localOnly = true
     var shareText: Set<String> = []
     var sharePictures: Set<String> = []
-    /// ModelRow IDs whose company tool Canopy cannot yet confirm has its own tools off.
     var codexMessage: String?
+    /// Companies whose sign-in Canopy still keeps, even if their tool can't be used now.
+    var keptSignIns: Set<String> = []
+    /// ModelRow IDs whose company tool Canopy cannot yet confirm has its own tools off.
     var toolsUnverified: Set<String> = []
     /// Why a row can't be used, in words, by ModelRow ID.
     var modelNotes: [String: String] = [:]
@@ -124,6 +128,19 @@ struct SettingsContent {
         return rows.filter { $0.state != .unsupported && !(plans.contains($0.id) && $0.company == "Anthropic") }
     }
 
+    /// Companies whose plan Canopy uses or found signed in. Each can be signed out.
+    var planCompanies: [String] {
+        let signedIn = rows.filter { row in
+            guard ModelAccountCheck(rawValue: row.id) != nil, !toolsUnverified.contains(row.id) else { return false }
+            switch row.state {
+            case .signedIn, .working, .blocked(.planUsedUp), .blocked(.chargesUnclear): return true
+            default: return false
+            }
+        }.compactMap(\.company)
+        let kept = keptSignIns.subtracting(signedIn).sorted()
+        return agreements + (signedIn + kept).filter { !agreements.contains($0) }
+    }
+
     var alternatives: [ModelRow] {
         guard let active else { return [] }
         return rows.filter {
@@ -137,8 +154,8 @@ struct SettingsContent {
 
 enum SettingsRequest {
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
-    case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String)
-    case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, signOutCodex, chooseAnotherModel
+    case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
+    case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), downloadWhisper, cancelWhisper, configureTools, previewReport, activity, restart
     case openPermission(CanopyPermission), openHelp, checkUpdates, openRelease
@@ -183,6 +200,7 @@ struct SettingsScreen: View {
         }
     }
     @KitState var deletion: Removal?
+    @KitState var signingOut: ModelAccountCheck?
     @Environment(\.accessibilityReduceTransparency) private var solid
 
     init(content: Binding<SettingsContent>, page: Page = .general,
@@ -291,5 +309,11 @@ struct SettingsScreen: View {
             Button("Delete \(item.title)", role: .destructive) { send(item.request) }
             Button("Cancel", role: .cancel) {}
         }
+        .confirmationDialog("Sign out of \(signingOut?.toolName ?? "")?",
+                            isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } }),
+                            titleVisibility: .visible, presenting: signingOut) { plan in
+            Button("Sign out of \(plan.toolName)", role: .destructive) { send(.signOut(plan)) }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text($0.signOutWarning) }
     }
 }

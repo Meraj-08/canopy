@@ -58,22 +58,24 @@ extension SettingsScreen {
         if content.codexMessage == CodexDevice.unsupportedAddress {
             MessageCard("ChatGPT plan", message: CodexDevice.unsupportedAddress, tone: .caution) {
                 Button("Choose another model") { send(.chooseAnotherModel) }
-                Button("Sign out") { send(.signOutCodex) }
+                Button("Sign out") { signingOut = .codex }
             }
         } else if let message = content.codexMessage {
             MessageCard("ChatGPT plan", message: message)
         }
-        if content.codexMessage != CodexDevice.unsupportedAddress, content.rows.contains(where: { $0.id == ModelAccountCheck.codex.rawValue && $0.state != .checking && $0.state != .signedOut }) {
-            SettingRow("ChatGPT sign-in", detail: "Remove Canopy’s private Codex sign-in from this Mac.") {
-                Button("Sign out") { send(.signOutCodex) }
-            }.canopyCard()
-        }
-        if !content.agreements.isEmpty {
-            CardSection("Plans you allowed", footer: "Removing a plan stops it immediately.") {
-                ForEach(content.agreements, id: \.self) { company in
-                    if company != content.agreements.first { RowDivider() }
+        if let message = content.planMessage { MessageCard(message: message, symbol: "info.circle") }
+        if !content.planCompanies.isEmpty {
+            CardSection("Your plans", footer: "Disconnect stops Canopy using a plan immediately. Sign out also ends the sign-in on this Mac.") {
+                ForEach(content.planCompanies, id: \.self) { company in
+                    if company != content.planCompanies.first { RowDivider() }
                     SettingRow(company) {
-                        Button("Remove") { send(.removePlan(company)) }.accessibilityLabel("Remove \(company) plan")
+                        if content.agreements.contains(company) {
+                            Button("Disconnect") { send(.removePlan(company)) }.accessibilityLabel("Disconnect \(company) plan")
+                        }
+                        if let plan = ModelAccountCheck(company: company) {
+                            Button("Sign out", role: .destructive) { signingOut = plan }.buttonStyle(.canopyDanger)
+                                .accessibilityLabel("Sign out of \(plan.toolName)")
+                        }
                     }
                 }
             }
