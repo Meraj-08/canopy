@@ -196,4 +196,41 @@ struct BrowserNavigationTests {
             _ = try await page.scrollToText("Duplicate Section")
         }
     }
+
+    @Test func ordinaryTitlesMatchingChallengePhrasesAreNotBlocked() async throws {
+        let page = makePage(routes: [
+            baseURL: """
+            <title>Search</title>
+            <a href="/article/metro-express">I'm Not a Robot</a>
+            <p>Checking Your Browser</p>
+            <p>Human Verification</p>
+            """
+        ])
+        defer { page.reset() }
+
+        page.open(baseURL)
+        #expect(await page.waitForReady(expecting: baseURL, timeout: .seconds(10)) == .ready(baseURL))
+        #expect(!page.needsCheck)
+
+        let match = try await page.findExactLink(named: "I'm Not a Robot", allowedHosts: ["example.local"])
+        #expect(match.destination == destinationURL)
+
+        let scrolled = try await page.scrollToText("Checking Your Browser")
+        #expect(scrolled.matchedText == "Checking Your Browser")
+    }
+
+    @Test func goBackNeverSetsLoadingAndWaitForReadySettles() async throws {
+        let page = makePage(routes: [
+            baseURL: "<title>SPA Page</title><p>Initial</p>"
+        ])
+        defer { page.reset() }
+
+        page.open(baseURL)
+        #expect(await page.waitForReady(expecting: baseURL, timeout: .seconds(10)) == .ready(baseURL))
+        #expect(!page.goBack())
+        #expect(!page.loading)
+        #expect(await page.waitForReady(expecting: baseURL, timeout: .seconds(5)) == .ready(baseURL))
+        #expect(!page.loading)
+        #expect(page.location == baseURL)
+    }
 }

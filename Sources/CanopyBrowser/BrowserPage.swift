@@ -78,6 +78,8 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private let scopedVideoLookup: Bool
     private let loadRequest: (WKWebView, URLRequest) -> WKNavigation?
     private var readyWaiters: [(id: UUID, continuation: CheckedContinuation<PageReadyOutcome, Never>)] = []
+    private var urlObservation: NSKeyValueObservation?
+    private var awaitingSameDocumentBack = false
 
     @Published private(set) var evidence: String?
     @Published private(set) var structuredEvidence: StructuredTableEvidence?
@@ -114,6 +116,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         navigationID = nil
         requested = nil
         mainFramePermit = false
+        awaitingSameDocumentBack = false
         invalidateEvidence()
         resolveReadyWaiters(.cancelled)
     }
@@ -133,6 +136,13 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         waiter.continuation.resume(returning: outcome)
     }
 
+    // Matches the narrower VideoResult text pattern so ordinary titles like
+    // "I'm Not a Robot" or "Checking Your Browser" are not mistaken for challenges.
+    private static let domChallengeCheckJS = #"""
+    (/verify (that )?you are (a )?human|unusual traffic from|confirm you.re not a bot/i.test((document.body?.innerText ?? '').slice(0, 8000))
+      || Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,#challenge-form')).some(visible))
+    """#
+
     private static let domChallengeScript = #"""
     (() => {
       const visible = e => {
@@ -144,9 +154,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
         return true;
       };
-      const bodyText = (document.body?.innerText ?? '').slice(0, 8000);
-      const challenge = /verify (that )?you are (a )?human|verify your humanity|unusual traffic from|confirm you.re not a bot|checking your browser|i.?m not a robot|human verification|मानव सत्यापन|आप इंसान हैं/i.test(bodyText)
-        || Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,#challenge-form')).some(visible);
+      const challenge = \#(domChallengeCheckJS);
       return JSON.stringify({ url: location.href, title: document.title || '', challenge });
     })()
     """#
@@ -185,7 +193,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             return error.map(PageReadyOutcome.failed) ?? .cancelled
         }
         var outcome: PageReadyOutcome
-        if loading || view.isLoading {
+        if loading || view.isLoading || awaitingSameDocumentBack {
             let waiterID = UUID()
             let timeoutTask = Task { @MainActor [weak self] in
                 do { try await Task.sleep(for: timeout) } catch { return }
@@ -197,7 +205,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                         continuation.resume(returning: .cancelled)
                         return
                     }
-                    if !loading && !view.isLoading {
+                    if !loading && !view.isLoading && !awaitingSameDocumentBack {
                         if let error {
                             continuation.resume(returning: .failed(error))
                         } else if needsCheck || WebTarget.humanCheck(view.url ?? location, title: view.title) {
@@ -259,14 +267,18 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         guard let view = page, view.canGoBack else { return false }
         clearVideo()
         invalidateEvidence()
-        loading = true
+        // Do not set `loading = true` here: same-document back entries (#fragment,
+        // history.pushState) never trigger didStartProvisionalNavigation/didFinish/didFail.
+        // Real navigations set `loading = true` in didStartProvisionalNavigation;
+        // same-document moves settle via the KVO observer on view.url.
         error = nil
         needsCheck = false
+        awaitingSameDocumentBack = true
         navigationID = UUID()
         requested = view.goBack()
         canGoBack = view.canGoBack
         if requested == nil {
-            loading = false
+            awaitingSameDocumentBack = false
             return false
         }
         return true
@@ -310,9 +322,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             }
             return true;
           };
-          const body = (document.body?.innerText ?? '').slice(0, 8000);
-          const challenge = /verify (that )?you are (a )?human|verify your humanity|unusual traffic from|confirm you.re not a bot|checking your browser|i.?m not a robot|human verification|मानव सत्यापन|आप इंसान हैं/i.test(body)
-            || Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,#challenge-form')).some(visible);
+          const challenge = \#(Self.domChallengeCheckJS);
           const links = [];
           const anchors = document.querySelectorAll('a[href]');
           if (!challenge && anchors.length <= 2000) {
@@ -402,10 +412,8 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
           return true;
         };
         const norm = s => (s || '').replace(/\s+/g, ' ').trim().normalize('NFC').toLowerCase();
-        const bodyText = (document.body?.innerText ?? '').slice(0, 8000);
-        const challenge = /verify (that )?you are (a )?human|verify your humanity|unusual traffic from|confirm you.re not a bot|checking your browser|i.?m not a robot|human verification|मानव सत्यापन|आप इंसान हैं/i.test(bodyText)
-          || Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,#challenge-form')).some(visible);
         const beforeY = window.scrollY || 0;
+        const challenge = \#(Self.domChallengeCheckJS);
         if (challenge) {
           return JSON.stringify({ url: location.href, title: document.title || '', challenge: true, count: 0, matched: null, beforeY, afterY: beforeY });
         }
@@ -667,6 +675,23 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             view.uiDelegate = self
             view.allowsBackForwardNavigationGestures = !scopedVideoLookup
             view.pageZoom = zoom
+            urlObservation = view.observe(\.url, options: [.new]) { [weak self] webView, _ in
+                Task { @MainActor [weak self, weak webView] in
+                    guard let self, let webView, self.page === webView else { return }
+                    let currentURL = webView.url
+                    self.location = currentURL
+                    self.canGoBack = webView.canGoBack
+                    if self.awaitingSameDocumentBack, !self.loading, let currentURL {
+                        self.awaitingSameDocumentBack = false
+                        self.needsCheck = WebTarget.humanCheck(currentURL, title: webView.title)
+                        if self.needsCheck {
+                            self.resolveReadyWaiters(.humanCheck(currentURL))
+                        } else {
+                            self.resolveReadyWaiters(.ready(currentURL))
+                        }
+                    }
+                }
+            }
             page = view
         }
         invalidateEvidence()
@@ -778,6 +803,8 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func reset() {
+        urlObservation?.invalidate()
+        urlObservation = nil
         relinquish()
         page?.navigationDelegate = nil
         page?.uiDelegate = nil
@@ -847,6 +874,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        awaitingSameDocumentBack = false
         if navigation !== requested {
             relinquish()
             if scopedVideoLookup {
@@ -869,6 +897,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !scopedVideoLookup || navigation === requested else { return }
+        awaitingSameDocumentBack = false
         loading = false
         location = webView.url
         canGoBack = webView.canGoBack
@@ -891,6 +920,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             return
         }
         loading = false
+        awaitingSameDocumentBack = false
         error = failure.localizedDescription
         resolveReadyWaiters(.failed(failure.localizedDescription))
     }
