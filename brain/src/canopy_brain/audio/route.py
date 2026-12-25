@@ -109,6 +109,25 @@ class VerifiedWhisper(LocalWhisperSTT):
                 raise ValueError
             return result
 
+    async def transcribe_partial(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int,
+        language_hint: str,
+    ) -> STTResult | None:
+        with self._lease():
+            if self.identity != self._files():
+                raise ValueError
+            result = await super().transcribe_partial(
+                pcm16, sample_rate=sample_rate, language_hint=language_hint
+            )
+            if result is None:
+                return None
+            if self.identity != self._files() or result.backend != "whisper.cpp" or not result.partial:
+                return None
+            return result
+
 
 def _probe_audio(recognizer: VerifiedWhisper) -> bytes | None:
     fixture = recognizer.binary_path.parent.parent / "Resources" / "whisper-self-test.wav"

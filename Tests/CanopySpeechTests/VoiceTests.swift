@@ -341,6 +341,83 @@ struct VoiceTests {
         #expect(VoiceLanguage.hindi.whisperCode == "hi")
         #expect(VoiceLanguage.hinglish.whisperCode == "auto")
     }
+
+    @Test func whisperPartialPreviewStabilizesAndAllowsHindiHinglishCorrections() {
+        // Monotonic growth and shorter-window flicker suppression.
+        #expect(WhisperPartialPreview.stabilize(previous: "", candidate: "Open") == "Open")
+        #expect(WhisperPartialPreview.stabilize(previous: "Open", candidate: "Open Safari") == "Open Safari")
+        #expect(WhisperPartialPreview.stabilize(previous: "Open Safari", candidate: "Open") == "Open Safari")
+        // Rejects replacement/control characters while preserving previous preview.
+        #expect(WhisperPartialPreview.stabilize(previous: "Open", candidate: "bad\u{FFFD}text") == "Open")
+        #expect(WhisperPartialPreview.stabilize(previous: "Open", candidate: "bad\u{0000}text") == "Open")
+        // Preserves Devanagari combining marks and allows substantive Hindi/Hinglish corrections.
+        #expect(WhisperPartialPreview.stabilize(previous: "Kal meeting", candidate: "कल मीटिंग") == "कल मीटिंग")
+        #expect(WhisperPartialPreview.stabilize(previous: "कैनोपी नोट्स", candidate: "कैनोपी") == "कैनोपी नोट्स")
+        #expect(WhisperPartialPreview.stabilize(previous: "खोलो", candidate: "खेलो") == "खेलो")
+    }
+
+    @Test func whisperPartialPreviewWindowGatingAndArguments() {
+        #expect(!WhisperPartialPreview.shouldRunWindow(byteCount: 8_000, lastByteCount: 0))
+        #expect(WhisperPartialPreview.shouldRunWindow(byteCount: 19_200, lastByteCount: 0))
+        #expect(!WhisperPartialPreview.shouldRunWindow(byteCount: 25_000, lastByteCount: 19_200))
+        #expect(WhisperPartialPreview.shouldRunWindow(byteCount: 38_400, lastByteCount: 19_200))
+        #expect(WhisperPartialPreview.runArguments(
+            modelPath: "/models/base.bin",
+            languageCode: "hi",
+            audioPath: "/tmp/partial.wav",
+            outputPrefix: "/tmp/partial"
+        ) == ["-m", "/models/base.bin", "-l", "hi", "-f", "/tmp/partial.wav", "-otxt", "-of", "/tmp/partial", "-nt", "-np"])
+    }
+
+    @Test func whisperPartialPreviewSnapshotPatchesWavSizesIncludingPaddingChunk() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let src = dir.appendingPathComponent("command.wav")
+        let dst = dir.appendingPathComponent("partial.wav")
+        let pcm = Data(repeating: 0x01, count: 16_000)
+
+        // Build a RIFF/WAVE header with zeroed sizes plus an intermediate FLLR chunk.
+        var wav = Data("RIFF".utf8)
+        wav.append(Data(count: 4)) // placeholder RIFF size
+        wav.append(Data("WAVE".utf8))
+        wav.append(Data("fmt ".utf8))
+        var fmtSize = UInt32(16).littleEndian
+        withUnsafeBytes(of: &fmtSize) { wav.append(contentsOf: $0) }
+        wav.append(Data(count: 16))
+        wav.append(Data("FLLR".utf8))
+        var fllrSize = UInt32(4).littleEndian
+        withUnsafeBytes(of: &fllrSize) { wav.append(contentsOf: $0) }
+        wav.append(Data(count: 4))
+        let dataChunkOffset = wav.count
+        wav.append(Data("data".utf8))
+        wav.append(Data(count: 4)) // placeholder data size
+        wav.append(pcm)
+        try wav.write(to: src)
+
+        let bytes = WhisperPartialPreview.snapshotWav(from: src, to: dst)
+        #expect(bytes == pcm.count)
+        let patched = try Data(contentsOf: dst)
+        let riffSize = patched.subdata(in: 4..<8).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
+        let dataSize = patched.subdata(in: (dataChunkOffset + 4)..<(dataChunkOffset + 8)).withUnsafeBytes {
+            $0.loadUnaligned(as: UInt32.self).littleEndian
+        }
+        #expect(Int(riffSize) == patched.count - 8)
+        #expect(Int(dataSize) == pcm.count)
+
+        // Non-WAV input fails closed cleanly.
+        let invalid = dir.appendingPathComponent("invalid.wav")
+        try Data("not a wav".utf8).write(to: invalid)
+        #expect(WhisperPartialPreview.snapshotWav(from: invalid, to: dst) == nil)
+    }
+
+    @Test func earlyStopMatchesEnglishHindiAndHinglishPartials() {
+        #expect(SpokenInterrupt.matches("Stop", isFinal: false))
+        #expect(SpokenInterrupt.matches("रुको", isFinal: false))
+        #expect(SpokenInterrupt.matches("ruko", isFinal: false))
+        #expect(SpokenInterrupt.matches("band karo", isFinal: false))
+    }
 }
 
 struct ShortcutVoiceTests {

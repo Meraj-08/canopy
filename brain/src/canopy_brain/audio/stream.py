@@ -27,7 +27,13 @@ from ..live import LiveSession, LiveState
 from ..multilingual import written_reply
 from ..providers import BudgetGuard
 from .reviewed_draft import reviewable_command
-from .stt import MAX_CLIP_SECONDS, LocalWhisperSTT, OpenAIWhisperSTT, STTResult
+from .stt import (
+    MAX_CLIP_SECONDS,
+    LocalWhisperSTT,
+    OpenAIWhisperSTT,
+    STTResult,
+    stabilize_partial_text,
+)
 from .utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .whisper_server import WhisperCppServerSTT
 from .vad import AdaptiveVAD, VADConfig
@@ -115,6 +121,8 @@ class VoiceInput:
         local_only: bool = False,
         egress: EgressPolicy | None = None,
         budget: BudgetGuard | None = None,
+        partial_min_ms: float = 400.0,
+        partial_interval_ms: float = 600.0,
     ) -> None:
         self.live = live
         self.on_command = on_command
@@ -156,8 +164,13 @@ class VoiceInput:
         self._epoch = 0
         self._jobs: set[asyncio.Task[None]] = set()
         self._recognition: asyncio.Task[None] | None = None
+        self._partial_task: asyncio.Task[None] | None = None
         self._interrupt: asyncio.Task[None] | None = None
         self._audio_deadline: asyncio.TimerHandle | None = None
+        self._partial_min_bytes = max(_WINDOW_BYTES, int((partial_min_ms / 1000.0) * _RATE * 2))
+        self._partial_step_bytes = max(_WINDOW_BYTES, int((partial_interval_ms / 1000.0) * _RATE * 2))
+        self._last_partial_bytes = 0
+        self._last_partial_text = ""
 
     @property
     def provider(self) -> str:
@@ -198,6 +211,7 @@ class VoiceInput:
             ))
 
     async def _clear_partial(self) -> None:
+        self._last_partial_text = ""
         if self._has_partial:
             self._has_partial = False
             if self.on_partial_clear is not None:
@@ -214,6 +228,13 @@ class VoiceInput:
             if reason != "voice_stop":
                 await self.on_error(message)
 
+    def _cancel_partial(self) -> None:
+        if self._partial_task is not None and not self._partial_task.cancelling():
+            self._partial_task.cancel()
+        self._partial_task = None
+        self._last_partial_bytes = 0
+        self._last_partial_text = ""
+
     def _reset_buffers(self) -> None:
         self._partial.clear()
         self._preroll.clear()
@@ -221,6 +242,7 @@ class VoiceInput:
         self._discard = False
         self._quiet_frames = 0
         self._drop_early()
+        self._cancel_partial()
         self._vad.reset()
 
     def _drop_early(self) -> None:
@@ -262,7 +284,7 @@ class VoiceInput:
         for job in jobs:
             if not job.cancelling():
                 job.cancel()
-        self._recognition = self._interrupt = None
+        self._recognition = self._partial_task = self._interrupt = None
         return jobs
 
     async def stop(self) -> None:
@@ -346,7 +368,9 @@ class VoiceInput:
                     if (self._pause_frames == _EARLY_PAUSE_FRAMES and self.on_early is not None
                             and self._early_intent is None and not self._early_sending and not self._dictating):
                         self._early_task = self._schedule_early(bytes(self._utterance), self._epoch)
+                self._maybe_schedule_partial()
         elif result.speech_ended:
+            self._cancel_partial()
             clip = bytes(self._utterance)
             self._utterance.clear()
             rms = math.sqrt(self._voiced_energy / self._voiced_frames) if self._voiced_frames else 0.0
@@ -392,6 +416,59 @@ class VoiceInput:
             return result
         except Exception:
             return None  # A guess that fails is never reported. The end of speech tries again.
+
+    def _maybe_schedule_partial(self) -> None:
+        transcribe_partial = getattr(self.stt, "transcribe_partial", None)
+        if not callable(transcribe_partial):
+            return
+        if self._partial_task is not None and not self._partial_task.done():
+            return
+        size = len(self._utterance)
+        if size < self._partial_min_bytes:
+            return
+        if size - self._last_partial_bytes < self._partial_step_bytes:
+            return
+        self._last_partial_bytes = size
+        clip = bytes(self._utterance)
+        rms = math.sqrt(self._voiced_energy / self._voiced_frames) if self._voiced_frames else 0.0
+        self._partial_task = self._schedule(
+            self._recognize_partial(clip, self._epoch, rms, self._noise_floor)
+        )
+
+    async def _recognize_partial(self, clip: bytes, epoch: int, speech_rms: float, noise_floor: float) -> None:
+        transcribe_partial = getattr(self.stt, "transcribe_partial", None)
+        if not callable(transcribe_partial) or not self._current(epoch):
+            return
+        try:
+            result = await asyncio.wait_for(
+                transcribe_partial(clip, sample_rate=_RATE, language_hint=self._language),
+                timeout=10.0,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Partial previews are best-effort; fall back cleanly to final-only.
+            return
+        if result is None or not self._current(epoch):
+            return
+        goal = self.live.goal
+        context = VoiceContext(
+            evidence=VoiceEvidence(result.confidence, speech_rms, noise_floor),
+            active_goal=bool(goal and not goal.cancelled and (goal.running or goal.pending or goal.remaining)),
+            dictating=self._dictating,
+            lesson_active=bool(self.lesson_active and self.lesson_active()),
+        )
+        intent = classify_utterance(result.text, context, is_final=False)
+        if intent.kind == VoiceIntentKind.URGENT_STOP:
+            await self._clear_partial()
+            await self._halt(intent.written_reply, reason="voice_stop")
+            return
+        stabilized = stabilize_partial_text(self._last_partial_text, result.text)
+        if stabilized and stabilized != self._last_partial_text and self._current(epoch):
+            self._last_partial_text = stabilized
+            self._has_partial = True
+            if self.on_partial is not None:
+                await self.on_partial(stabilized)
 
     async def _interrupt_previous(self) -> None:
         try:

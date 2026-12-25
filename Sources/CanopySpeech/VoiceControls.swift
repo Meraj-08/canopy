@@ -225,6 +225,101 @@ enum ReviewedTranscript: Equatable {
     }
 }
 
+/// Pure helpers for incremental Whisper CLI preview updates.
+/// Shared invariants with Python's `stabilize_partial_text` and windowed `VoiceInput`:
+/// - monotonic preview updates that suppress shorter-window truncation flicker,
+/// - real corrections (including Hindi/Hinglish revisions) are still emitted,
+/// - Unicode NFC and Devanagari combining marks are preserved,
+/// - partial WAV snapshots patch RIFF/data chunk sizes so whisper-cli can read an in-progress recording.
+package enum WhisperPartialPreview {
+    package static let minWindowBytes = 12_800   // 400 ms at 16 kHz mono PCM16
+    package static let stepWindowBytes = 19_200  // 600 ms at 16 kHz mono PCM16
+    package static let maxSnapshotBytes = 16_000 * 2 * 30 + 4_096
+
+    package static func normalize(_ raw: String) -> String? {
+        guard !raw.contains("\u{FFFD}") else { return nil }
+        let nfc = raw.precomposedStringWithCanonicalMapping
+        let collapsed = nfc.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        guard collapsed.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) else {
+            return nil
+        }
+        return collapsed
+    }
+
+    package static func stabilize(previous: String, candidate: String) -> String? {
+        let prev = normalize(previous)
+        guard let next = normalize(candidate) else { return prev }
+        guard let prev else { return next }
+        if next == prev || next.hasPrefix(prev) { return next }
+        if prev.hasPrefix(next) { return prev }
+        return next
+    }
+
+    package static func shouldRunWindow(
+        byteCount: Int,
+        lastByteCount: Int,
+        minBytes: Int = minWindowBytes,
+        stepBytes: Int = stepWindowBytes
+    ) -> Bool {
+        guard byteCount >= minBytes else { return false }
+        return byteCount - lastByteCount >= stepBytes
+    }
+
+    package static func runArguments(
+        modelPath: String,
+        languageCode: String,
+        audioPath: String,
+        outputPrefix: String
+    ) -> [String] {
+        ["-m", modelPath, "-l", languageCode, "-f", audioPath, "-otxt", "-of", outputPrefix, "-nt", "-np"]
+    }
+
+    /// Copies an in-progress 16 kHz PCM16 WAV file and patches RIFF/data sizes so whisper-cli can read it.
+    /// Returns the PCM byte count on success, or nil if the header is incomplete or non-WAV.
+    package static func snapshotWav(from source: URL, to destination: URL) -> Int? {
+        guard let data = try? Data(contentsOf: source, options: .mappedIfSafe),
+              data.count >= 44,
+              data.count <= maxSnapshotBytes,
+              data.prefix(4) == Data("RIFF".utf8),
+              data.subdata(in: 8..<12) == Data("WAVE".utf8)
+        else { return nil }
+
+        var patched = data
+        var offset = 12
+        var dataOffset: Int?
+        while offset + 8 <= patched.count {
+            let chunkID = patched.subdata(in: offset..<(offset + 4))
+            if chunkID == Data("data".utf8) {
+                dataOffset = offset
+                break
+            }
+            let size = patched.subdata(in: (offset + 4)..<(offset + 8)).withUnsafeBytes {
+                $0.loadUnaligned(as: UInt32.self).littleEndian
+            }
+            let next = offset + 8 + Int(size) + (Int(size) & 1)
+            guard next > offset else { return nil }
+            offset = next
+        }
+        guard let dataChunkOffset = dataOffset else { return nil }
+        let payloadOffset = dataChunkOffset + 8
+        let payloadLength = patched.count - payloadOffset
+        guard payloadLength > 0 else { return nil }
+
+        var riffSize = UInt32(patched.count - 8).littleEndian
+        var dataSize = UInt32(payloadLength).littleEndian
+        withUnsafeBytes(of: &riffSize) { patched.replaceSubrange(4..<8, with: $0) }
+        withUnsafeBytes(of: &dataSize) { patched.replaceSubrange((dataChunkOffset + 4)..<payloadOffset, with: $0) }
+
+        do {
+            try patched.write(to: destination, options: .atomic)
+            return payloadLength
+        } catch {
+            return nil
+        }
+    }
+}
+
 /// Reports what the existing recording flow is doing; no audio or transcript is exposed.
 public enum VoiceControlActivity: Equatable, Sendable {
     case idle, preparing, listening, transcribing, readyForReview, blocked, cancelled
@@ -273,6 +368,8 @@ package final class VoiceSession: ObservableObject {
     private var recognition: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
     private var worker: Process?
+    private var partialWorker: Process?
+    private var partialLoop: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
     private var microphoneCheck: Task<Void, Never>?
     private var continuity: MicrophoneContinuity?
@@ -294,6 +391,10 @@ package final class VoiceSession: ObservableObject {
         validContext = nil
         pressToken = nil
         timeout?.cancel()
+        partialLoop?.cancel()
+        partialLoop = nil
+        if let partialWorker, partialWorker.isRunning { partialWorker.terminate() }
+        partialWorker = nil
         microphoneCheck?.cancel()
         microphoneCheck = nil
         inputDevice.stop()
@@ -328,7 +429,9 @@ package final class VoiceSession: ObservableObject {
             stop()
             return
         }
-        liveTranscript = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let stabilized = WhisperPartialPreview.stabilize(previous: liveTranscript, candidate: text) {
+            liveTranscript = stabilized
+        }
     }
 
     private func fail(_ message: String) { cancel(message, activity: .blocked) }
@@ -475,6 +578,17 @@ package final class VoiceSession: ObservableObject {
             }
             guard state.advance(token) else { return fail("Could not start the microphone.") }
             continuity = MicrophoneContinuity(startedAt: ProcessInfo.processInfo.systemUptime)
+            if recognizer == nil, let whisper = route.helper, let model = route.model,
+               let directory, let audio {
+                startWhisperPartialLoop(
+                    token: token,
+                    whisper: whisper,
+                    model: model,
+                    languageCode: route.selection.language.whisperCode,
+                    directory: directory,
+                    audio: audio
+                )
+            }
             status = requiresWake
                 ? "Listening. Say “Canopy” followed by your request, then choose Review transcript."
                 : "Listening. Release to review the transcript."
@@ -613,6 +727,73 @@ package final class VoiceSession: ObservableObject {
         audioConverter = nil
     }
 
+    private func startWhisperPartialLoop(
+        token: UUID,
+        whisper: URL,
+        model: URL,
+        languageCode: String,
+        directory: URL,
+        audio: URL
+    ) {
+        partialLoop?.cancel()
+        partialLoop = Task { [weak self] in
+            var lastBytes = 0
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+                guard let self, self.state.id == token, self.state.phase == .recording, self.current else {
+                    return
+                }
+                if let running = self.partialWorker, running.isRunning {
+                    continue
+                }
+                let snapshotURL = directory.appendingPathComponent("partial.wav")
+                let outputPrefix = directory.appendingPathComponent("partial")
+                let outputTxt = outputPrefix.appendingPathExtension("txt")
+                guard let pcmBytes = WhisperPartialPreview.snapshotWav(from: audio, to: snapshotURL),
+                      WhisperPartialPreview.shouldRunWindow(byteCount: pcmBytes, lastByteCount: lastBytes)
+                else { continue }
+                lastBytes = pcmBytes
+                try? FileManager.default.removeItem(at: outputTxt)
+                let process = Process()
+                process.executableURL = whisper
+                process.arguments = WhisperPartialPreview.runArguments(
+                    modelPath: model.path,
+                    languageCode: languageCode,
+                    audioPath: snapshotURL.path,
+                    outputPrefix: outputPrefix.path
+                )
+                process.environment = ProcessInfo.processInfo.environment.filter {
+                    ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"].contains($0.key)
+                }
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                process.terminationHandler = { [weak self] proc in
+                    // Partial failures fall back cleanly to final-only transcription.
+                    let text = proc.terminationStatus == 0
+                        ? try? String(contentsOf: outputTxt, encoding: .utf8)
+                        : nil
+                    try? FileManager.default.removeItem(at: snapshotURL)
+                    try? FileManager.default.removeItem(at: outputTxt)
+                    Task { @MainActor in
+                        guard let self, self.state.id == token else { return }
+                        if self.partialWorker === proc { self.partialWorker = nil }
+                        if let text {
+                            self.applyPartialTranscript(text, token: token, isFinal: false)
+                        }
+                    }
+                }
+                self.partialWorker = process
+                do {
+                    try process.run()
+                } catch {
+                    self.partialWorker = nil
+                    try? FileManager.default.removeItem(at: snapshotURL)
+                    return
+                }
+            }
+        }
+    }
+
     private func microphoneIsContinuous() -> Bool {
         let recording = recorder?.isRecording ?? engine?.isRunning ?? false
         let position = recorder?.currentTime ?? streamingMicrophone?.elapsed ?? 0
@@ -638,6 +819,10 @@ package final class VoiceSession: ObservableObject {
         recorder?.stop()
         recorder = nil
         timeout?.cancel()
+        partialLoop?.cancel()
+        partialLoop = nil
+        if let partialWorker, partialWorker.isRunning { partialWorker.terminate() }
+        partialWorker = nil
         status = "Transcribing…"
         timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(45)) } catch { return }
@@ -651,8 +836,12 @@ package final class VoiceSession: ObservableObject {
             let process = Process()
             process.executableURL = whisper
             let output = directory.appendingPathComponent("transcript")
-            process.arguments = ["-m", model.path, "-l", route.selection.language.whisperCode, "-f", audio.path,
-                                 "-otxt", "-of", output.path, "-nt", "-np"]
+            process.arguments = WhisperPartialPreview.runArguments(
+                modelPath: model.path,
+                languageCode: route.selection.language.whisperCode,
+                audioPath: audio.path,
+                outputPrefix: output.path
+            )
             process.environment = ProcessInfo.processInfo.environment.filter {
                 ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"].contains($0.key)
             }
