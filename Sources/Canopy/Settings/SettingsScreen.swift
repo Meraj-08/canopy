@@ -16,7 +16,33 @@ struct SettingsContent {
     static let takeoverText = "Click, scroll or press a key to take over."
     enum Access: Equatable { case missing, waiting(String), allowed, limited, reopen, lost }
     enum Discovery { case looking, failed, results([ModelRow]) }
-    enum Speed: String, CaseIterable { case slow = "Slow", normal = "Normal", fast = "Fast" }
+    enum Speed: String, CaseIterable {
+        case quick = "Quick", standard = "Standard", calm = "Calm"
+
+        init?(storedValue: String?) {
+            guard let preset = CursorSpeedPreset.parse(storedValue) else { return nil }
+            switch preset {
+            case .quick: self = .quick
+            case .standard: self = .standard
+            case .calm: self = .calm
+            }
+        }
+
+        var preset: CursorSpeedPreset {
+            switch self {
+            case .quick: .quick
+            case .standard: .standard
+            case .calm: .calm
+            }
+        }
+
+        var summary: String { preset.summary }
+    }
+    struct PairedAgentRow: Identifiable, Equatable {
+        var id: UUID
+        var label: String
+        var allowed: Bool
+    }
     enum Speech: Hashable { case off, apple, whisper }
     enum Language: String, CaseIterable {
         case india = "English (India)", us = "English (US)", hindi = "Hindi", hinglish = "Hinglish"
@@ -35,7 +61,7 @@ struct SettingsContent {
     var saveHistory = true
     var taskRunning = false
     var pointer = false
-    var speed = Speed.normal
+    var speed = Speed.standard
     var steady = false
     var speech = Speech.off
     var appleAvailable = false
@@ -51,6 +77,8 @@ struct SettingsContent {
     var microphone: String?
     var microphoneNote: String?
     var externalTools = false
+    var pairedAgents: [PairedAgentRow] = []
+    var pairedObservationBlock: String?
     var hasActivity = false
     var notes: [String] = []
     var discovery = Discovery.looking
@@ -173,6 +201,7 @@ enum SettingsRequest {
     case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), downloadWhisper, cancelWhisper, configureTools, previewReport, activity, restart
+    case setObservation(UUID, Bool), revokeObservation(UUID)
     case openPermission(CanopyPermission), openHelp, checkUpdates, openRelease
 }
 

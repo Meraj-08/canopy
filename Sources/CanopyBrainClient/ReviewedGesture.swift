@@ -84,10 +84,12 @@ package struct GesturePreview: Sendable {
     @MainActor func approvedFrame(
         current: @MainActor () -> Bool,
         refresh: @MainActor () async -> CapturedObservationFrame?,
-        review: @MainActor (GesturePreview) async -> Bool
+        review: @MainActor (GesturePreview) async -> Bool,
+        pause: @MainActor () async -> Bool = { true }
     ) async -> CapturedObservationFrame? {
         guard current(), let before = await refresh(), unchanged(before), current(),
-              await review(self), current(), let after = await refresh(),
+              await review(self), current(), await pause(), current(),
+              let after = await refresh(),
               after.seq != before.seq, after.timestamp > before.timestamp, unchanged(after), current()
         else { return nil }
         return after

@@ -100,6 +100,8 @@ enum GeneralAction {
     }
 
     static func perform(_ action: DesktopAction, authority: LiveExecutionAuthority, risk: ActionRisk, repeated: Bool = false,
+                        pace: CursorSpeedPreset = .quick,
+                        sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                         confirm: ((String) async -> Bool)?,
                         current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
                         ready: () -> Bool = { true }, requireVerification: Bool = false,
@@ -142,6 +144,12 @@ enum GeneralAction {
         prepare()
         guard current() else { return .refused("The window changed before the action. Nothing was sent.") }
         guard recheck() == risk else { return .refused("The control changed before the action. Nothing was sent.") }
+        // Pace pauses after any user approval and before the final checks and write.
+        // Calm leaves visible time to step in; checks, readback, and Stop are never shortened.
+        guard await pace.pauseBeforeAction(using: sleep), authority.activeRevision == turn,
+              !authority.hasUnresolvedWrite else {
+            return .refused("Stopped before the action. Nothing was sent.")
+        }
         // Reading the shortcut menu can take long enough for focus to move.
         if action.kind == "press" && !current() {
             return .refused("The window changed before the shortcut. Nothing was sent.")

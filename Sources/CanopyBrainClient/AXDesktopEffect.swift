@@ -6,10 +6,17 @@ import Foundation
 enum AXDesktopEffect {
     static func apply(_ action: DesktopAction, authority: LiveExecutionAuthority, evidence: String,
                       reviewDeadline: ContinuousClock.Instant? = nil,
+                      pace: CursorSpeedPreset = .quick,
+                      sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                       current: () -> Bool, ready: () -> Bool, write: () -> Bool,
                       readback: () -> Bool) async -> DesktopResult {
         guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite,
-              current(), ready(), reviewDeadline.map({ ContinuousClock.now < $0 }) ?? true,
+              current(), ready(), reviewDeadline.map({ ContinuousClock.now < $0 }) ?? true else {
+            return .refused("Action expired, stopped or target changed. Review the current target.")
+        }
+        guard await pace.pauseBeforeAction(using: sleep), authority.activeRevision == turn,
+              !authority.hasUnresolvedWrite, current(), ready(),
+              reviewDeadline.map({ ContinuousClock.now < $0 }) ?? true,
               let permit = action.permit,
               permit.cmdID == action.id, permit.expiresAt > Date().timeIntervalSince1970,
               authority.activeRevision == turn, authority.commitWrite() else {
@@ -27,6 +34,8 @@ enum AXDesktopEffect {
     }
 
     static func scroll(_ action: DesktopAction, authority: LiveExecutionAuthority,
+                       pace: CursorSpeedPreset = .quick,
+                       sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                        current: () -> Bool, read: () -> Double?, write: (Double) -> Bool) async -> DesktopResult {
         guard action.kind == "scroll", let dy = action.args.dy, dy != 0,
               (-4000...4000).contains(dy), action.args.dx == 0,
@@ -36,6 +45,7 @@ enum AXDesktopEffect {
         let value = min(1, max(0, old - Double(dy) / 2000))
         guard value != old else { return .refused("Already at the scroll boundary") }
         return await apply(action, authority: authority, evidence: "AX scrollbar moved in requested direction",
+                           pace: pace, sleep: sleep,
                            current: current, ready: { read() == old }, write: { write(value) }) {
             guard let actual = read(), (0...1).contains(actual) else { return false }
             return dy > 0 ? actual < old : actual > old

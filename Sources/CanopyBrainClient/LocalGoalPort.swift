@@ -20,6 +20,7 @@ public final class LocalGoalPort {
     let agentReads = AgentReads()
     package var observationConsent = PairedObservationConsent()
     package var prepareObservation: ((UUID, String, PairedObservationView) async throws -> PreparedPairedObservation)?
+    package var observationGrantDropped: ((UUID) -> Void)?
     private var observationTask: (id: UUID, peer: PairedObservationPeer, caller: String)?
     private var observationReplies: [UUID: (Delivery, LocalGoalReply)] = [:]
 
@@ -149,7 +150,10 @@ public final class LocalGoalPort {
         let caller = Self.tokenHash(request.token)
         let paired = request.token.utf8.count >= 32 && isPaired(caller)
         if let peer, paired, ["submit", "observe_task", "describe_window"].contains(request.operation) {
-            observationConsent.registerPeer(peer, caller: caller)
+            if let dropped = observationConsent.registerPeer(peer, caller: caller) {
+                cancelObservationReplies(agent: dropped)
+                observationGrantDropped?(dropped)
+            }
         }
         let view: PairedObservationView
         switch request.operation {

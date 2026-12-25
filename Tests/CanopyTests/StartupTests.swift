@@ -424,7 +424,7 @@ struct StartupTests {
             check(\.saveHistory, true)
             #expect(!run.session.conversations.isPrivate)
             check(\.pointer, true)
-            check(\.speed, .fast)
+            check(\.speed, .quick)
             check(\.steady, true)
             check(\.limit, 4.5)
             check(\.language, .us)

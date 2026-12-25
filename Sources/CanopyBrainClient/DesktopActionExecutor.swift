@@ -1079,6 +1079,19 @@ public final class DesktopActionExecutor {
     }
 
     package var generalActions = false
+    /// Action pace applied consistently before clicks, typing, scrolling, shortcuts, and menus.
+    public var actionPace: CursorSpeedPreset = .standard
+    package var paceSleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+
+    nonisolated static func visualPostPauseAllowed(
+        imageMatches: Bool,
+        expectedRisk: ActionRisk,
+        currentRisk: ActionRisk,
+        allowLessonAsk: Bool
+    ) -> Bool {
+        guard imageMatches, currentRisk == expectedRisk else { return false }
+        return currentRisk == .run || (allowLessonAsk && currentRisk.asks)
+    }
     package var startedWithoutTask = false
 
     package func requiresEditDestination(_ action: DesktopAction) -> Bool {
@@ -1144,12 +1157,16 @@ public final class DesktopActionExecutor {
             authorized() && stillCurrent() && VerifiedTarget.resolve(scope) == scope &&
                 AXTreeCrawler.frameAttribute(window) == scope.bounds && stream.allowsPlan(probe)
         }
+        let pace = actionPace
+        let sleep = paceSleep
         guard let fresh = await preview.approvedFrame(current: { current() }, refresh: {
             let cutoff = Date().timeIntervalSince1970
             guard let fresh = try? await stream.frame(since: cutoff), preview.accepts(fresh, since: cutoff),
                   stream.isCurrent(fresh) else { return nil }
             return fresh
-        }, review: reviewGesture) else { return .refused("Visual review declined, expired or window changed") }
+        }, review: reviewGesture, pause: {
+            await pace.pauseBeforeAction(using: sleep)
+        }) else { return .refused("Visual review declined, expired or window changed") }
         func ready() -> Bool {
             current() && stream.isCurrent(fresh) && authorized() && !authority.hasUnresolvedWrite
         }
@@ -1517,7 +1534,7 @@ public final class DesktopActionExecutor {
                 guard action.element == nil || referenced == field else {
                     return .refused("Selection target changed.")
                 }
-                return await controls.shortcut(keys, field: field, root: root)
+                return await controls.shortcut(keys, field: field, root: root, pace: actionPace, sleep: paceSleep)
             }
             guard generalActions else { return .refused("This client cannot send keystrokes.") }
             return await shortcutGeneral(action, in: context)
@@ -1573,7 +1590,8 @@ public final class DesktopActionExecutor {
                   bar.accepts(kAXValueAttribute) else {
                 return .refused("No unambiguous, writable vertical AX scrollbar")
             }
-            return await AXDesktopEffect.scroll(action, authority: authority, current: {
+            return await AXDesktopEffect.scroll(action, authority: authority,
+                                                pace: actionPace, sleep: paceSleep, current: {
                 stillCurrent() && bar.element(kAXWindowAttribute) == window &&
                     path(bar, through: activeLayer ?? window) == chain && !bar.sensitive &&
                     bar.bool(kAXEnabledAttribute) != false &&
@@ -1626,15 +1644,56 @@ public final class DesktopActionExecutor {
                   permit.captureGeneration == captureGeneration, permit.windowID == scope.windowID,
                   target.isActive, AXIsProcessTrusted(), authority.activeRevision == revision
             else { return .refused("Window authorization expired") }
+            let initialVisual: (VisualFrameBinding, UInt64)?
             if !lesson {
                 guard let (frame, generation) = visualFrame, generation == captureGeneration,
                       visualStream?.matches(frame) == true
                 else { return .refused("Window image changed or expired") }
+                initialVisual = (frame, generation)
+            } else {
+                initialVisual = nil
             }
             let facts = RiskControl(control, chain: pathBefore, window: window, bundle: bundle)
             let risk = generalActions ? ActionRisk.drivePress(facts) : .press(facts)
             guard risk == .run || (lesson && risk.asks), stillCurrent() else {
                 return .refused("This button needs an explicit native decision.")
+            }
+            let pace = actionPace
+            let sleep = paceSleep
+            guard await pace.pauseBeforeAction(using: sleep),
+                  stillCurrent(), hit(control, point: point), control.rawLabel == button.label,
+                  !nativeLesson || nativeLessonControl(ref: id),
+                  control.bool(kAXEnabledAttribute) == true, AXTreeCrawler.frameAttribute(control) == rect,
+                  currentCaptureBinding.isActionable, !invalidated, !visualHold, !requiresHuman,
+                  permit.captureGeneration == captureGeneration, permit.windowID == scope.windowID,
+                  target.isActive, AXIsProcessTrusted(), authority.activeRevision == revision
+            else { return .refused("Window authorization expired") }
+            let freshRisk = generalActions
+                ? ActionRisk.drivePress(RiskControl(control, chain: pathBefore, window: window, bundle: bundle))
+                : ActionRisk.press(RiskControl(control, chain: pathBefore, window: window, bundle: bundle))
+            let imageStillMatches: Bool
+            if let (frame, generation) = initialVisual {
+                if let (nowFrame, nowGeneration) = visualFrame, nowGeneration == generation,
+                   nowGeneration == captureGeneration, nowFrame.seq == frame.seq,
+                   nowFrame.scope == frame.scope, nowFrame.captureGeneration == frame.captureGeneration,
+                   nowFrame.layoutRevision == frame.layoutRevision, nowFrame.timestamp == frame.timestamp,
+                   visualStream?.matches(nowFrame) == true {
+                    imageStillMatches = true
+                } else {
+                    imageStillMatches = false
+                }
+            } else {
+                imageStillMatches = true
+            }
+            guard Self.visualPostPauseAllowed(
+                imageMatches: imageStillMatches,
+                expectedRisk: risk,
+                currentRisk: freshRisk,
+                allowLessonAsk: lesson
+            ) else {
+                return .refused(imageStillMatches
+                    ? "This button needs an explicit native decision."
+                    : "Window image changed or expired")
             }
             guard permit.expiresAt > Date().timeIntervalSince1970, authority.commitWrite()
             else { return .refused("Window authorization expired") }
@@ -1845,6 +1904,7 @@ public final class DesktopActionExecutor {
             return nil
         }
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+            pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(label, limit: .max) + "?",
                                   detail: windowDetail(window), place: twin?.place,
                                   mark: prompt.mark ?? AXTreeCrawler.frameAttribute(control), controlName: label, link: seen, in: context),
@@ -1939,6 +1999,7 @@ public final class DesktopActionExecutor {
         }
         guard let revision = context.authority.activeRevision else { return .refused("Stopped") }
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+            pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: (replaces ? "Replace text in " : "Type in ") +
                                   ActionConfirmation.quoted(label, limit: .max) + "?",
                                   detail: ActionConfirmation.detail(window: title), text: text, controlName: label, before: before, in: context),
@@ -2076,6 +2137,7 @@ public final class DesktopActionExecutor {
         guard CGPreflightPostEventAccess() else { return .refused("Accessibility permission is needed for shortcuts") }
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+            pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys, limit: .max) + "?",
                                   detail: windowDetail(window) + (menuItem.map { " · " + ActionConfirmation.quoted($0.label, limit: .max) } ?? ""), in: context),
             current: {
@@ -2138,6 +2200,7 @@ public final class DesktopActionExecutor {
                                detail: windowDetail(window), link: seen, picture: picture, in: context)
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+            pace: actionPace, sleep: paceSleep,
             confirm: ask.map { ask in { reason in
                 guard await ask(reason) else { return false }
                 // The question can outlast the sample. Look at the window once more.
@@ -2213,6 +2276,7 @@ public final class DesktopActionExecutor {
         func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .drivePress($0) } }
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+            pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Choose " + ActionConfirmation.quoted(label, limit: .max) + " in the " +
                                   ActionConfirmation.quoted(section, limit: .max) + " menu?",
                                   detail: windowDetail(context.window), in: context),
@@ -2266,6 +2330,7 @@ public final class DesktopActionExecutor {
                                ActionConfirmation.quoted(label, limit: .max) + "?", detail: windowDetail(window), in: context)
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: approved, repeated: context.repeated,
+            pace: actionPace, sleep: paceSleep,
             confirm: ask,
             current: { unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: control) },

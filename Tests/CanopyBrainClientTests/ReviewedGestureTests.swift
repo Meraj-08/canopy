@@ -132,6 +132,35 @@ struct ReviewedGestureTests {
             })
             #expect((result != nil) == (interruption == "none"))
         }
+
+        // Action pace pause runs after approval and before the post-approval refresh/recheck.
+        for outcome in ["proceed", "pausedFalse", "revokedDuringPause"] {
+            let gate = LiveExecutionAuthority(mode: .drive)
+            let admitted = gate.admit(startMonitor: { { true } })
+            #expect(admitted)
+            var order: [String] = []
+            var refreshes: UInt32 = 0
+            let result = await click.approvedFrame(current: { gate.isActive }, refresh: {
+                refreshes += 1
+                order.append("refresh\(refreshes)")
+                return frame(seq: 8 + refreshes, timestamp: 10 + Double(refreshes), jpeg: original)
+            }, review: { _ in
+                order.append("review")
+                return true
+            }, pause: {
+                order.append("pause")
+                if outcome == "pausedFalse" { return false }
+                if outcome == "revokedDuringPause" { gate.revoke() }
+                return true
+            })
+            if outcome == "proceed" {
+                #expect(result != nil)
+                #expect(order == ["refresh1", "review", "pause", "refresh2"])
+            } else {
+                #expect(result == nil)
+                #expect(order == ["refresh1", "review", "pause"])
+            }
+        }
     }
 
     @Test func onlyKnownPassiveOverlayIsTransparent() throws {

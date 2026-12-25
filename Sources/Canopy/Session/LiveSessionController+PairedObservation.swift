@@ -49,12 +49,19 @@ extension LiveSessionController {
         return goalPort?.observationAgent(for: id)
     }
 
-    func setPairedObservationAllowed(_ allowed: Bool, for agent: UUID) {
+    /// Only one paired agent may observe the current task at a time.
+    /// Revoking always succeeds and immediately cancels in-flight replies and window sharing.
+    @discardableResult
+    func setPairedObservationAllowed(_ allowed: Bool, for agent: UUID) -> Bool {
+        if allowed && pairedObservationConsent.agents.contains(where: { $0.allowed && $0.id != agent }) {
+            return false
+        }
         pairedObservationConsent.setAllowed(allowed, for: agent)
         if !allowed {
             goalPort?.cancelObservationReplies(agent: agent)
             if pairedObservationWindow?.offer.agent.id == agent { stopPairedObservationWindow() }
         }
+        return true
     }
 
     /// Called by the app when presenting the local confirmation for a named window.

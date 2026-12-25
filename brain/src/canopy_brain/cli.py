@@ -27,6 +27,7 @@ from .external_claude import (
     login_official as login_external_claude,
     run_stream_bridge as run_external_claude_bridge,
 )
+from .mcp_connect import AGENTS_BY_ID as MCP_CONNECT_AGENTS, run_connect_cli
 from .mcp_server import CanopyMCPServer
 from .protocol import ExecutionMode
 from .providers import BudgetGuard, DEFAULT_KEY_ENVS, ProviderSpec, parse_provider_spec
@@ -599,6 +600,25 @@ def main(argv: list[str] | None = None) -> int:
     p_mcp = sub.add_parser("mcp", help="Start Canopy JSON-RPC 2.0 MCP server on stdio")
     p_mcp.add_argument("--status", action="store_true", help="Check the native Canopy pairing without starting MCP")
 
+    for verb, help_text in (
+        ("connect", "Register Canopy's stdio MCP server with local coding agents"),
+        ("disconnect", "Remove Canopy's stdio MCP server entry from local coding agents"),
+    ):
+        p_conn = sub.add_parser(verb, help=help_text)
+        p_conn.add_argument(
+            "--agent",
+            dest="agents",
+            action="append",
+            choices=[*MCP_CONNECT_AGENTS.keys(), "all"],
+            help="Target agent (repeat for multiple; defaults to all)",
+        )
+        p_conn.add_argument("--home", type=Path, default=None, help="Override home directory containing agent configs")
+        p_conn.add_argument("--dry-run", action="store_true", help="Show the exact config changes without writing")
+        p_conn.add_argument("--yes", action="store_true", help="Apply changes after printing the exact diff")
+        if verb == "connect":
+            p_conn.add_argument("--python", dest="python_exec", default=None, help="Python executable for the stdio launcher")
+            p_conn.add_argument("--launcher", type=Path, default=None, help="Path to scripts/claude-mcp.py")
+
     p_replay = sub.add_parser("replay", help="Print 7-clock timing table from a JSONL telemetry file")
     p_replay.add_argument("path", type=Path)
 
@@ -737,6 +757,16 @@ def main(argv: list[str] | None = None) -> int:
             return int(status["native"] != "available")
         asyncio.run(server.serve_stdio())
         return 0
+    if args.cmd in ("connect", "disconnect"):
+        return run_connect_cli(
+            action=args.cmd,
+            selected_agents=args.agents,
+            home=args.home,
+            python_exec=getattr(args, "python_exec", None),
+            launcher=getattr(args, "launcher", None),
+            dry_run=args.dry_run,
+            yes=args.yes,
+        )
     if args.cmd == "replay":
         rec = TelemetryRecorder.load_jsonl(args.path)
         print(rec.format_table())

@@ -260,7 +260,7 @@ struct RichNativeInputTests {
             sourceTarget: target,
             startPoint: CGPoint(x: 180, y: 180),
             endPoint: CGPoint(x: 700, y: 500),
-            speed: .slow,
+            speed: .calm,
             maxSteps: 20
         )
         let dragOutcome = await driver.dragAndDrop(

@@ -39,6 +39,9 @@ extension LiveSessionController {
             }
         )
         port.observationConsent = pairedObservationConsent
+        port.observationGrantDropped = { [weak self] agent in
+            if self?.pairedObservationWindow?.offer.agent.id == agent { self?.stopPairedObservationWindow() }
+        }
         port.prepareObservation = { [weak self] id, rawID, view in
             guard let self else { throw PairedObservationRefusal.notAllowed }
             return try await self.preparePairedObservation(id: id, rawID: rawID, view: view)

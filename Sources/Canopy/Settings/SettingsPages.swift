@@ -77,10 +77,10 @@ extension SettingsScreen {
                       detail: "When off, Pip works only inside the app you chose, and some tasks won’t be possible.",
                       isOn: $content.pointer)
             RowDivider()
-            SettingRow("Pointer speed") {
-                SegmentPicker("Pointer speed", selection: $content.speed,
+            SettingRow("Action pace", detail: content.speed.summary) {
+                SegmentPicker("Action pace", selection: $content.speed,
                               options: SettingsContent.Speed.allCases.map { .init($0, $0.rawValue) })
-                    .frame(width: 216)
+                    .frame(width: 240)
             }
             RowDivider()
             SettingRow("Taking over", detail: SettingsContent.takeoverText) {
@@ -223,6 +223,22 @@ extension SettingsScreen {
                 }
             }
         }
+        CardSection("Paired agent observation",
+                    footer: "Off by default. Only one paired agent can read your current task’s steps and results at a time. Everything it reads is saved in History.") {
+            if let block = content.pairedObservationBlock {
+                SettingRow("Observation paused", detail: block, symbol: "pause.circle") { EmptyView() }
+                if !content.pairedAgents.isEmpty { RowDivider() }
+            }
+            if content.pairedAgents.isEmpty {
+                SettingRow("No paired agent waiting",
+                           detail: "When a paired agent asks to observe, it appears here so you can allow or stop it.") { EmptyView() }
+            } else {
+                ForEach(content.pairedAgents) { agent in
+                    if agent.id != content.pairedAgents.first?.id { RowDivider() }
+                    pairedAgentRow(agent)
+                }
+            }
+        }
         CardSection("Diagnostics") {
             SettingRow("Copy a problem report", detail: "Review it first. No tasks, content, keys or paths.") {
                 Button("Preview report") { send(.previewReport) }
@@ -233,6 +249,30 @@ extension SettingsScreen {
             }
             RowDivider()
             SettingRow("Restart Canopy’s helper") { Button("Restart helper") { send(.restart) }.disabled(content.taskRunning) }
+        }
+    }
+
+    private func pairedAgentRow(_ agent: SettingsContent.PairedAgentRow) -> some View {
+        let other = content.pairedAgents.first { $0.allowed && $0.id != agent.id }
+        let detail = agent.allowed
+            ? "Can read steps and results for this agent’s current task."
+            : other.map { "Revoke \($0.label) first to allow this agent." }
+                ?? "Off. Turn on to let this agent read its current task."
+        return SettingRow("Let \(agent.label) see the current task", detail: detail) {
+            if agent.allowed {
+                Button("Revoke", role: .destructive) { send(.revokeObservation(agent.id)) }
+                    .buttonStyle(.canopyDanger)
+                    .accessibilityLabel("Revoke observation for \(agent.label)")
+            }
+            Toggle("Let \(agent.label) see the current task", isOn: Binding(
+                get: { agent.allowed },
+                set: { send(.setObservation(agent.id, $0)) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .tint(.canopyAccentFill)
+            .disabled(!agent.allowed && (other != nil || content.pairedObservationBlock != nil))
         }
     }
 }
