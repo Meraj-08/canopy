@@ -747,8 +747,12 @@ public final class DesktopActionExecutor {
                     states[ref] = element.binaryState
                 }
                 // Unreadable or unsupported tabs still separate their neighbors.
-                let wire = radioTab ? snapshot.asTab : snapshot
-                elements.append(presentationStates[ref]?.shortcutObservation(wire) ?? wire)
+                elements.append(Self.shapeWireSnapshot(
+                    snapshot,
+                    role: role,
+                    subrole: element.string(kAXSubroleAttribute),
+                    presentationState: presentationStates[ref]
+                ))
             }
         }
         guard budget.available else { return unavailableScan() }
@@ -806,12 +810,99 @@ public final class DesktopActionExecutor {
         return .success(snapshot)
     }
 
+    static func shapeWireSnapshot(
+        _ snapshot: AXElementSnapshot,
+        role: String,
+        subrole: String,
+        presentationState: AXPresentationControls.State?
+    ) -> AXElementSnapshot {
+        let radioTab = role == kAXRadioButtonRole && subrole == "AXTabButton"
+        let wire = radioTab ? snapshot.asTab : snapshot
+        return presentationState?.shortcutObservation(wire) ?? wire
+    }
+
+    static func reidentificationObservation<Node: Hashable>(
+        from found: AXWindowScan<Node>,
+        traversalStatus: AXScanStatus,
+        layerStatus: AXScanStatus,
+        bundle: String,
+        scopeID: UUID,
+        layerRole: String?,
+        general: Bool,
+        controlLimit: Int,
+        roleOf: (Node) -> String,
+        subroleOf: (Node) -> String,
+        rawLabelOf: (Node) -> String,
+        displayLabelOf: (String) -> String,
+        frameOf: (Node) -> CGRect,
+        enabledOf: (Node) -> Bool,
+        focusedOf: (Node) -> Bool,
+        presentationStateOf: (Node, String) -> AXPresentationControls.State?,
+        referenceFor: (Node, String, String) -> Int
+    ) -> DesktopObservation? {
+        guard found.privateWindow == nil, !found.human, !found.blocked else { return nil }
+        let allControls = found.controls
+        let controls = Array(allControls.prefix(controlLimit))
+        let listed: AXScanStatus = traversalStatus == .complete && controls.count < allControls.count
+            ? .truncated : traversalStatus
+        let status = layerStatus == .complete ? listed : layerStatus
+        guard status == .complete else { return nil }
+        let controlSet = Set(controls)
+        var elements: [AXElementSnapshot] = []
+        for finding in found.findings {
+            let node: Node
+            switch finding {
+            case .blocked, .human:
+                return nil
+            case .other:
+                continue
+            case .control(let control):
+                node = control
+            }
+            guard controlSet.contains(node) else { continue }
+            let raw = rawLabelOf(node)
+            guard !general || raw.isEmpty || WindowCaptureScope.allowsText(raw, words: !found.worded.contains(node))
+            else { return nil }
+            let role = roleOf(node)
+            let name = displayLabelOf(raw)
+            let ref = referenceFor(node, role, name)
+            let elFrame = frameOf(node)
+            let group = found.groups[name]
+            var snapshot = AXElementSnapshot(
+                ref: ref,
+                role: role,
+                label: name,
+                frame: [elFrame.minX, elFrame.minY, elFrame.width, elFrame.height],
+                enabled: enabledOf(node),
+                focused: focusedOf(node),
+                ambiguous: group != nil
+            )
+            if general, let group {
+                snapshot.sameLabel = group.place(of: node)
+            }
+            elements.append(shapeWireSnapshot(
+                snapshot,
+                role: role,
+                subrole: subroleOf(node),
+                presentationState: name.isEmpty ? nil : presentationStateOf(node, role)
+            ))
+        }
+        return DesktopObservation(
+            bundleID: bundle,
+            elements: elements,
+            scopeID: scopeID,
+            scanStatus: status.rawValue,
+            layer: layerRole
+        )
+    }
+
     private func rescanForReidentification(
         target: NSRunningApplication,
         window win: AXUIElement,
         bundle: String
     ) -> (observation: DesktopObservation, scope: WindowCaptureScope, ancestries: [Int: [AXUIElement]])? {
-        guard let currentBounds = AXTreeCrawler.frameAttribute(win) else { return nil }
+        guard !requiresHuman, !visualHold, layerStatus == .complete,
+              let currentBounds = AXTreeCrawler.frameAttribute(win) else { return nil }
         let currentDisplay = DisplayGeometry.containing(windowBounds: currentBounds,
                                                         in: WindowDisplay.currentDisplayGeometries())
         let scopeIDWindow = boundScope?.windowID ?? 0
@@ -827,49 +918,47 @@ public final class DesktopActionExecutor {
         let rootNode = activeLayer ?? win
         let scan = AXTraversal.scan([rootNode], limit: scanLimit, withinBudget: { .now < deadline }, children: children)
         guard scan.status == .complete else { return nil }
+        let budget = AXReadBudget(deadline: generalActions ? deadline : nil)
+        let found = AXWindowScan(scan, root: rootNode, bundle: bundle,
+                                 general: generalActions, reader: budget.limiting(reader),
+                                 label: { budget.available ? self.label($0) : "" },
+                                 withinBudget: { .now < deadline })
+        guard budget.available else { return nil }
         let roleLayer = activeLayer.map { $0.string(kAXRoleAttribute) }
-        var elements: [AXElementSnapshot] = []
         var ancestries: [Int: [AXUIElement]] = [:]
         var nextLocalRef = max(nextReference, (snapshots.keys.max() ?? 0) + 1)
-        for element in scan.nodes {
-            let role = element.string(kAXRoleAttribute)
-            let name = label(element)
-            let isSecure = element.sensitive
-            let elFrame = AXTreeCrawler.frameAttribute(element) ?? .zero
-            let ref: Int
-            if let existing = VerifiedTarget.previousReference(
-                for: element, role: role, label: name, sameContext: true,
-                handles: handles, snapshots: snapshots
-            ) {
-                ref = existing
-            } else {
-                ref = nextLocalRef
-                nextLocalRef += 1
-            }
-            let existingSnapshot = snapshots[ref]
-            var snapshot = AXElementSnapshot(
-                ref: ref,
-                role: role,
-                label: name,
-                frame: [elFrame.minX, elFrame.minY, elFrame.width, elFrame.height],
-                enabled: element.bool(kAXEnabledAttribute) != false,
-                focused: element == focused,
-                secure: isSecure,
-                ambiguous: existingSnapshot?.sameLabel != nil ? existingSnapshot?.ambiguous : nil
-            )
-            if let existing = existingSnapshot, existing.sameLabel != nil {
-                snapshot.sameLabel = existing.sameLabel
-            }
-            ancestries[ref] = path(element, through: rootNode)
-            elements.append(snapshot)
-        }
-        let observation = DesktopObservation(
-            bundleID: bundle,
-            elements: elements,
+        guard let observation = Self.reidentificationObservation(
+            from: found,
+            traversalStatus: scan.status,
+            layerStatus: layerStatus,
+            bundle: bundle,
             scopeID: scopeID,
-            scanStatus: scan.status.rawValue,
-            layer: roleLayer
-        )
+            layerRole: roleLayer,
+            general: generalActions,
+            controlLimit: Self.generalControlLimit,
+            roleOf: { $0.string(kAXRoleAttribute) },
+            subroleOf: { $0.string(kAXSubroleAttribute) },
+            rawLabelOf: { $0.rawLabel },
+            displayLabelOf: { self.displayLabel($0) },
+            frameOf: { AXTreeCrawler.frameAttribute($0) ?? .zero },
+            enabledOf: { $0.bool(kAXEnabledAttribute) != false },
+            focusedOf: { $0 == self.focused },
+            presentationStateOf: { AXPresentationControls.state($0, role: $1) },
+            referenceFor: { element, role, name in
+                let ref: Int
+                if let existing = VerifiedTarget.previousReference(
+                    for: element, role: role, label: name, sameContext: true,
+                    handles: self.handles, snapshots: self.snapshots
+                ) {
+                    ref = existing
+                } else {
+                    ref = nextLocalRef
+                    nextLocalRef += 1
+                }
+                ancestries[ref] = self.path(element, through: rootNode)
+                return ref
+            }
+        ) else { return nil }
         return (observation, currentScope, ancestries)
     }
 
