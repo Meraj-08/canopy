@@ -76,13 +76,14 @@ def _toml_string(value: str) -> str:
 
 
 def _json_entry(spec: AgentSpec, python_exec: str, launcher: str) -> dict[str, Any]:
+    args = ["-I", launcher, "--host", spec.id]
     if spec.id == "claude-code":
-        return {"type": "stdio", "command": python_exec, "args": ["-I", launcher]}
+        return {"type": "stdio", "command": python_exec, "args": args}
     if spec.id == "opencode":
-        return {"type": "local", "command": [python_exec, "-I", launcher], "enabled": True}
+        return {"type": "local", "command": [python_exec, *args], "enabled": True}
     if spec.id == "copilot":
-        return {"type": "local", "command": python_exec, "args": ["-I", launcher], "tools": ["*"]}
-    return {"command": python_exec, "args": ["-I", launcher]}
+        return {"type": "local", "command": python_exec, "args": args, "tools": ["*"]}
+    return {"command": python_exec, "args": args}
 
 
 def _format_json(data: dict[str, Any]) -> str:
@@ -203,6 +204,7 @@ def _is_canopy_toml_section(section: str) -> bool:
 def _strip_canopy_toml_sections(text: str) -> tuple[str, bool]:
     lines = text.splitlines(keepends=True)
     kept: list[str] = []
+    pending_comments: list[str] = []
     skipping = False
     removed = False
     for line in lines:
@@ -210,13 +212,29 @@ def _strip_canopy_toml_sections(text: str) -> tuple[str, bool]:
         if match:
             section = _normalize_toml_section(match.group(1))
             if _is_canopy_toml_section(section):
+                # Comments before the next non-Canopy header are kept once we leave Canopy.
                 skipping = True
                 removed = True
                 continue
+            if pending_comments:
+                kept.extend(pending_comments)
+                pending_comments.clear()
             skipping = False
-        if not skipping:
             kept.append(line)
-    # Collapse trailing blank lines left behind if a canopy block was removed.
+            continue
+        if skipping:
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                pending_comments.append(line)
+            elif not stripped:
+                if pending_comments:
+                    pending_comments.append(line)
+            # Non-comment assignment lines belong to the removed Canopy section.
+            continue
+        kept.append(line)
+    if pending_comments:
+        # Preserve trailing standalone comments at EOF.
+        kept.extend(pending_comments)
     result = "".join(kept)
     if removed:
         result = re.sub(r"\n{3,}", "\n\n", result)
@@ -238,6 +256,7 @@ def _without_canopy_toml(parsed: dict[str, Any]) -> dict[str, Any]:
 
 
 def _toml_transform(
+    spec: AgentSpec,
     exists: bool,
     old_text: str,
     *,
@@ -267,7 +286,8 @@ def _toml_transform(
             raise ConnectError("Refusing edit because another TOML setting would change.")
         return "remove", new_text
 
-    desired_entry = {"command": python_exec, "args": ["-I", launcher]}
+    desired_args = ["-I", launcher, "--host", spec.id]
+    desired_entry = {"command": python_exec, "args": desired_args}
     if isinstance(existing_servers, dict) and existing_servers.get(SERVER_NAME) == desired_entry:
         return "unchanged", old_text
 
@@ -281,7 +301,7 @@ def _toml_transform(
     block = (
         f"[mcp_servers.{SERVER_NAME}]\n"
         f"command = {_toml_string(python_exec)}\n"
-        f'args = ["-I", {_toml_string(launcher)}]\n'
+        f'args = ["-I", {_toml_string(launcher)}, "--host", {_toml_string(spec.id)}]\n'
     )
     if stripped and not stripped.endswith("\n"):
         stripped += "\n"
@@ -358,7 +378,7 @@ def plan_agent(
         )
     elif spec.fmt == "toml":
         status, new_text = _toml_transform(
-            exists, old_text, action=action, python_exec=py_path, launcher=launcher_path
+            spec, exists, old_text, action=action, python_exec=py_path, launcher=launcher_path
         )
     else:
         raise ConnectError(f"Unsupported config format: {spec.fmt}")
@@ -476,8 +496,9 @@ def run_connect_cli(
 
     if action == "connect":
         print(
-            "Next: run scripts/claude-mcp.py --init once to create your local pairing token, "
-            "then launch Canopy with CANOPY_MCP_PAIRS set to the printed digest.",
+            "Next: run `scripts/claude-mcp.py --init --host <agent>` once for each connected agent "
+            "to create separate local pairing tokens, then launch Canopy with CANOPY_MCP_PAIRS set "
+            "to the comma-separated digests.",
             file=out,
         )
     return 0

@@ -86,7 +86,7 @@ Apply changes (with timestamped backups saved first, changing only Canopy's own 
 PYTHONPATH=brain/src python3 -m canopy_brain.cli connect --yes
 ```
 
-Pass `--agent <name>` (`claude-code`, `codex`, `cursor`, `opencode`, `antigravity`, `copilot`) to target one agent, or use `disconnect` with the same flags to remove only Canopy's entry. The config stores only the launcher command — never a pairing token.
+Pass `--agent <name>` (`claude-code`, `codex`, `cursor`, `opencode`, `antigravity`, `copilot`) to target one agent, or use `disconnect` with the same flags to remove only Canopy's entry. Each agent is registered with `--host <name>` so it keeps a separate private pairing token (`~/.config/canopy/<name>-mcp.token`, or `claude-mcp.token` for `claude-code`). Initialize each host with `scripts/claude-mcp.py --init --host <name>` and pass the comma-separated digests in `CANOPY_MCP_PAIRS`. The config stores only the launcher command — never a pairing token.
 
 ### Pair standalone Claude Code over stdio
 

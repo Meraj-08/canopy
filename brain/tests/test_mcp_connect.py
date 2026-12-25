@@ -84,7 +84,7 @@ class TestMCPConnect(unittest.TestCase):
         self.assertEqual(json.loads(claude.read_text())["theme"], "dark")
         self.assertIn("other", json.loads(claude.read_text())["mcpServers"])
         self.assertEqual(json.loads(claude.read_text())["mcpServers"]["canopy"], {
-            "type": "stdio", "command": self.python_exec, "args": ["-I", str(LAUNCHER.resolve())],
+            "type": "stdio", "command": self.python_exec, "args": ["-I", str(LAUNCHER.resolve()), "--host", "claude-code"],
         })
         codex_text = codex.read_text()
         self.assertIn("# User comment", codex_text)
@@ -92,15 +92,17 @@ class TestMCPConnect(unittest.TestCase):
         self.assertEqual(codex_parsed["model"], "o3")
         self.assertEqual(codex_parsed["mcp_servers"]["other"], {"command": "bar", "args": ["--flag"]})
         self.assertEqual(codex_parsed["mcp_servers"]["canopy"], {
-            "command": self.python_exec, "args": ["-I", str(LAUNCHER.resolve())],
+            "command": self.python_exec, "args": ["-I", str(LAUNCHER.resolve()), "--host", "codex"],
         })
         self.assertIn("other", json.loads(cursor.read_text())["mcpServers"])
+        self.assertEqual(json.loads(cursor.read_text())["mcpServers"]["canopy"]["args"][-2:], ["--host", "cursor"])
         self.assertEqual(json.loads(opencode.read_text())["mcp"]["canopy"], {
-            "type": "local", "command": [self.python_exec, "-I", str(LAUNCHER.resolve())], "enabled": True,
+            "type": "local", "command": [self.python_exec, "-I", str(LAUNCHER.resolve()), "--host", "opencode"], "enabled": True,
         })
         self.assertIn("other", json.loads(antigravity.read_text())["mcpServers"])
+        self.assertEqual(json.loads(antigravity.read_text())["mcpServers"]["canopy"]["args"][-2:], ["--host", "antigravity"])
         self.assertEqual(json.loads(copilot.read_text())["mcpServers"]["canopy"], {
-            "type": "local", "command": self.python_exec, "args": ["-I", str(LAUNCHER.resolve())], "tools": ["*"],
+            "type": "local", "command": self.python_exec, "args": ["-I", str(LAUNCHER.resolve()), "--host", "copilot"], "tools": ["*"],
         })
 
         # Safe to run twice: no changes and no extra backups.
@@ -219,3 +221,32 @@ class TestMCPConnect(unittest.TestCase):
         cursor.write_text('{"other": true}\n')
         with self.assertRaises(ConnectError):
             apply_plan(plan)
+
+    def test_codex_preserves_comments_for_neighboring_tables_and_eof(self):
+        codex = self.home / ".codex/config.toml"
+        codex.parent.mkdir(parents=True)
+        codex.write_text(
+            '[mcp_servers.canopy]\n'
+            'command = "/old/python3"\n'
+            'args = ["-I", "/old/launcher.py"]\n'
+            '\n'
+            '# Notes for the other server\n'
+            '[mcp_servers.other]\n'
+            'command = "bar"\n'
+        )
+        code, out = self._run("connect", agents=["codex"], yes=True)
+        self.assertEqual(code, 0, out)
+        updated = codex.read_text()
+        self.assertIn("# Notes for the other server", updated)
+        parsed = tomllib.loads(updated)
+        self.assertEqual(parsed["mcp_servers"]["other"], {"command": "bar"})
+        self.assertEqual(parsed["mcp_servers"]["canopy"]["args"][-2:], ["--host", "codex"])
+
+        # Add a trailing comment after the Canopy section too and verify disconnect keeps both.
+        codex.write_text(updated + "# Trailing note\n")
+        code, disc_out = self._run("disconnect", agents=["codex"], yes=True)
+        self.assertEqual(code, 0, disc_out)
+        final_text = codex.read_text()
+        self.assertIn("# Notes for the other server", final_text)
+        self.assertIn("# Trailing note", final_text)
+        self.assertNotIn("canopy", tomllib.loads(final_text)["mcp_servers"])

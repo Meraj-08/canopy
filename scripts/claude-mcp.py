@@ -4,19 +4,36 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import re
 import secrets
 import stat
 import sys
 
 
+_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def _token_filename(host: str) -> str:
+    if host == "claude-code":
+        return "claude-mcp.token"
+    return f"{host}-mcp.token"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--host",
+        default="claude-code",
+        help="Nonsecret host identifier used to keep a separate pairing token per agent",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--init", action="store_true", help="Create a token once and print only its pairing digest")
     mode.add_argument("--status", action="store_true", help="Probe Canopy without submitting a goal")
     args = parser.parse_args()
+    if not _HOST_RE.fullmatch(args.host):
+        parser.error("Host identifier must be 1-32 lowercase letters, digits, or hyphens.")
     directory = Path.home() / ".config" / "canopy"
-    path = directory / "claude-mcp.token"
+    path = directory / _token_filename(args.host)
     if args.init:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not directory.is_dir():
