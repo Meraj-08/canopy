@@ -41,6 +41,7 @@ jobs:
       - name: Resolve version, architecture, and signing mode
         id: meta
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
@@ -59,6 +60,23 @@ jobs:
             exit 1
           fi
           tag="v${version}"
+          # Guard both push.tags and workflow_dispatch against overwriting an already-published release.
+          release_err="$(mktemp)"
+          if release_is_draft="$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>"$release_err")"; then
+            if [[ "$release_is_draft" == "false" ]]; then
+              echo "Error: Release '${tag}' is already published. Refusing to rebuild or overwrite it." >&2
+              rm -f "$release_err"
+              exit 1
+            fi
+          else
+            if ! grep -qiE 'release not found|HTTP 404' "$release_err"; then
+              echo "Error: Failed to check existing release state for '${tag}':" >&2
+              cat "$release_err" >&2
+              rm -f "$release_err"
+              exit 1
+            fi
+          fi
+          rm -f "$release_err"
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             # target_commitish is ignored for an existing tag, so fail early on mismatch.
             existing_tag_sha="$(git ls-remote --tags origin "refs/tags/${tag}" "refs/tags/${tag}^{}" | awk '
@@ -121,6 +139,9 @@ jobs:
           # Install exact hash-pinned runtime dependencies declared in brain/pyproject.toml.
           "$runtime_dir/bin/python3" -m pip install --no-input --no-deps --require-hashes --only-binary :all: \
             --target "$site_dir" -r scripts/release_brain_requirements.txt
+
+          # Remove console entry-point scripts (e.g. httpx) whose shebang embeds $RUNNER_TEMP (/Users/...).
+          rm -rf "$site_dir/bin"
 
           # Remove test suites, caches, non-certifi .pem files, and build-host direct_url.json files
           # rejected by bundle-stage-runtime.sh hygiene checks.
