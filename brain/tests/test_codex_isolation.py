@@ -371,6 +371,33 @@ class LivePathTests(unittest.IsolatedAsyncioTestCase):
         owner.cleanup()
         profile.Profile(lock_timeout_s=0).cleanup()
 
+    def test_shared_gate_needs_the_reviewed_codex_and_a_private_profile(self):
+        with patch.object(subscription, "sandbox_self_test", return_value=True):
+            for route in ("codex-app-server", "codex-acp"):
+                self.assertTrue(subscription.plan_isolation_verified(route))
+            self.assertFalse(self.support.exists(), "the check must not create anything")
+            self.support.mkdir(mode=0o755)
+            self.sign_in_fixture()
+            self.assertTrue(subscription.plan_isolation_verified("codex-app-server"))
+            (self.support / "Codex/home").chmod(0o755)
+            self.assertFalse(subscription.plan_isolation_verified("codex-app-server"))
+            (self.support / "Codex/home").chmod(0o700)
+            with patch.object(codex, "checked_binary", return_value=False):
+                self.assertFalse(subscription.plan_isolation_verified("codex-app-server"))
+        with patch.object(subscription, "sandbox_self_test", return_value=False):
+            self.assertFalse(subscription.plan_isolation_verified("codex-app-server"))
+
+    async def test_shared_sign_out_hook(self):
+        self.sign_in_fixture()
+        await codex.logout(env={"HOME": str(self.home)})
+        self.assertFalse((self.support / "Codex").exists())
+        self.configure(logout_code=1)
+        self.sign_in_fixture()
+        with self.assertRaises(subscription.SubscriptionError) as error:
+            await codex.logout(env={"HOME": str(self.home)})
+        self.assertEqual(error.exception.code, "local_only")
+        self.assertFalse((self.support / "Codex").exists())
+
     def router(self, snapshot=lambda: 0):
         return ModelRouter([parse_provider_spec("codex-app-server:gpt-5.5")], subscription_allow_cloud=True,
                            subscription_provider_billing="codex-app-server", subscription_snapshot=snapshot)

@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from .subscription import SubscriptionError, tools_unverified
+from .subscription_isolation import default_app_support_root
 
 # These are the exact bits exercised by the local sandbox and loopback tests.
 _DIGEST = "d8990e3ee7acfbc26f91265b12a1a83f0fee40d0e0f8f1f40a37d4ec21f499cf"
@@ -38,7 +39,7 @@ def checked_binary(binary: str | None) -> bool:
 
 
 def root() -> Path:
-    return Path.home() / "Library/Application Support/Canopy Plan Test"
+    return default_app_support_root()
 
 
 def private(path: Path) -> None:
@@ -46,6 +47,19 @@ def private(path: Path) -> None:
     st = path.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
         raise tools_unverified("codex-app-server")
+
+
+def profile_is_private() -> bool:
+    """Whether the profile is absent or safe to open. Reads no sign-in and creates nothing."""
+    folder = root() / "Codex"
+    for path in (folder, folder / "home", folder / "home/.codex"):
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return True
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            return False
+    return True
 
 
 def _wipe_dir_fd(dir_fd: int) -> None:
@@ -120,7 +134,11 @@ class Profile:
         self.fd: int | None = None
         self.locked = False
         base = root()
-        private(base)
+        # Canopy's shared folder may be 0755. Everything from Codex/ down must be private.
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = base.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise tools_unverified("codex-app-server")
         codex_dir = base / "Codex"
         deadline = time.monotonic() + timeout
         try:

@@ -38,14 +38,6 @@ def tools_unverified(route_id: str) -> SubscriptionError:
     return SubscriptionError("tools_unverified", f"Canopy can't yet confirm that {name}'s own tools are off")
 
 
-def plan_isolation_verified(route_id: str) -> bool:
-    if route_id not in {"codex-acp", "codex-app-server"}:
-        return False
-    from .codex_profile import checked_binary
-    from .subscription_codex import resolve_codex_binary
-    return checked_binary(resolve_codex_binary())
-
-
 class SubscriptionAdapter(Protocol):
     """One planner connection. Never authorize provider actions.
 

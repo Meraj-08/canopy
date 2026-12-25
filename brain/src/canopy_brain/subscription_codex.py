@@ -49,7 +49,7 @@ from . import codex_inventory
 from .plan_proxy import PlanProxy
 from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvidence
 
-from .codex_profile import Profile, checked_binary
+from .codex_profile import Profile, checked_binary, profile_is_private
 from .subscription import SubscriptionError, image_mime_type, plan_isolation_verified, tools_unverified
 
 
@@ -2042,15 +2042,22 @@ async def login(
         )
 
 
-async def logout(
-    route_id: str = ROUTE_ID,
-    *,
-    timeout_s: float = 10.0,
-    **adapter_kwargs: Any,
-) -> str:
-    """Run ``codex logout`` inside Canopy's isolated CODEX_HOME and wipe the Codex folder."""
-    async with make_adapter(route_id=route_id, **adapter_kwargs) as adapter:
-        return await adapter.logout(timeout_s=timeout_s)
+def verify_isolation(binary: str | None = None) -> bool:
+    """Shared-gate hook: the exact reviewed Codex and macOS, with a usable private profile.
+
+    Tool lockdown is checked on the live connection before every prompt.
+    """
+    resolved = binary or resolve_codex_binary()
+    return checked_binary(resolved) and profile_is_private()
+
+
+async def logout(*, env: Mapping[str, str] | None = None) -> None:
+    """Shared sign-out hook. The local sign-in is always removed, even when this raises."""
+    async with make_adapter(base_env=env) as adapter:
+        if await adapter.logout() != "removed":
+            raise SubscriptionError(
+                "local_only", "Removed the sign-in from this Mac. End the session in ChatGPT settings.",
+            )
 
 
 __all__ = [
@@ -2077,5 +2084,6 @@ __all__ = [
     "make_adapter",
     "parse_model_offers",
     "resolve_codex_binary",
+    "verify_isolation",
     "validate_auth_url",
 ]
