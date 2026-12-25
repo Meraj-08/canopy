@@ -502,7 +502,43 @@ struct StartupTests {
         #expect(LiveSessionController.canBackUp(key, with: model("gemini:d")))
     }
 
-    @Test func plansStayPausedAndClaudePlanIsNotListed() async {
+    @Test func codexRequiresAgreementAndWithdrawalClearsIt() async throws {
+        try await mac { mac in
+            let unsupported = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"signed_in":true,"usable":false,"code":"account_address_unsupported","detail":"fixture","models":[]}"#)
+            let blocked = try #require(ModelConnections.entries(from: ModelFindings(connections: [unsupported])).first)
+            #expect(!blocked.canUse)
+            #expect(blocked.note == CodexDevice.unsupportedAddress)
+            let locked = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"usable":false,"code":"busy","detail":"Another Codex check is running. Try again when it finishes.","models":[]}"#)
+            let busy = try #require(ModelConnections.entries(from: ModelFindings(connections: [locked])).first)
+            #expect(!busy.canUse && busy.row.state == .blocked(.busy))
+            let id = "codex-app-server"
+            let plan = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"signed_in":true,"usable":false,"code":"billing_unverified","detail":"Plan","models":["fixture"]}"#)
+            mac.checks.findings = ModelFindings(connections: [locked])
+            let run = mac.launch()
+            await run.connections.look(askAbout: id).value
+            run.settings.refresh()
+            #expect(run.settings.content.status(busy.row) == "Another Codex check is running. Try again when it finishes.")
+            mac.checks.findings = ModelFindings(connections: [plan])
+            await run.connections.look(askAbout: id).value
+            let row = try #require(run.connections.entry(id))
+            #expect(row.charge?.contains("extra credits") == true)
+            #expect(row.charge?.contains("signed-in tool list") == true)
+            #expect(row.charge?.contains("OpenAI’s servers") == true)
+            #expect(row.charge?.contains("one extra request") == true)
+            #expect(row.charge?.contains("Stop can’t undo") == true)
+            #expect(run.connections.use(id, agreed: false) == nil)
+            #expect(run.session.preferences.value.providerManagedPlannerModel == nil)
+            await run.connections.use(id, agreed: true)?.value
+            #expect(run.session.preferredPlannerModel?.providerSpec == "codex-app-server:fixture")
+            #expect(run.session.preferences.value.providerManagedPlannerModel == "codex-app-server:fixture")
+            run.connections.removePlan("OpenAI")
+            #expect(run.session.preferredPlannerModel == nil)
+            #expect(run.session.preferences.value.providerManagedPlannerModel == nil)
+            #expect(run.connections.use(id, agreed: false) == nil)
+        }
+    }
+
+    @Test func unverifiedPlansStayPausedAndClaudePlanIsNotListed() async {
         await mac { mac in
             let run = mac.launch()
             await run.connections.look().value
@@ -617,6 +653,32 @@ struct StartupTests {
             await run.connections.signOut(.grok).value
             await run.connections.signIn("codex-app-server")?.value
             #expect(shown() == ModelAccountCheck.grok.signedOutMessage)
+        }
+    }
+
+    @Test func signInDuringATaskOrLiveCaptureSaysWhatToDo() async throws {
+        await mac { mac in
+            mac.checks.findings = ModelFindings(connections: [Self.readyCodex])
+            let run = mac.launch()
+            await run.connections.look().value
+            @MainActor func shown() -> String? { run.settings.refresh(); return run.settings.content.codexMessage }
+
+            run.session.isRunning = true
+            #expect(run.connections.signIn("codex-app-server") == nil)
+            #expect(shown() == "Finish or stop the current task, then sign in to Codex.")
+            run.session.isRunning = false
+
+            for live in [\LiveSessionController.micEnabled, \.screenCaptureEnabled] {
+                run.session[keyPath: live] = true
+                #expect(run.connections.signIn("codex-app-server") == nil)
+                #expect(shown() == "Turn off live voice and screen, then sign in to Codex.")
+                run.session[keyPath: live] = false
+            }
+            #expect(mac.checks.asked.isEmpty)
+
+            await run.connections.signIn("codex-app-server")?.value
+            #expect(mac.checks.asked == ["sign in codex-app-server", "account codex-app-server"])
+            #expect(shown() == nil)
         }
     }
 

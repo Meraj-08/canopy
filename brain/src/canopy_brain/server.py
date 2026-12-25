@@ -1463,7 +1463,7 @@ class BrainSession:
             )
             if isinstance(exc, SubscriptionError):
                 task.status = "blocked"
-                task.summary = f"Subscription planner unavailable ({exc.code})."
+                task.summary = (exc.detail if exc.code == "host_refused" else f"Subscription planner unavailable ({exc.code}).")
                 return {"task": task.to_dict(), "results": [], "route": "planner",
                         "provider_error": exc.code, "budget": self.budget.report()}
             if isinstance(exc, ImageRouteError):

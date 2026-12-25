@@ -22,6 +22,12 @@ protocol ModelChecking: Sendable {
     func disconnect(_ plan: ModelAccountCheck) async throws
     /// Ends the sign-in on this Mac and removes the plan's folder. Returns anything the user should also know.
     func signOut(_ plan: ModelAccountCheck) async throws -> String?
+    /// Whether Canopy still keeps its own sign-in for a plan, even if the tool can't be used now.
+    func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool
+}
+
+extension ModelChecking {
+    func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool { false }
 }
 
 /// Finds and checks models for both the introduction and Settings. A model is saved
@@ -59,6 +65,9 @@ final class ModelConnections: ObservableObject {
     @Published private(set) var search = Search.looking
     @Published private(set) var entries: [Entry] = []
     @Published private(set) var savedKeys: Set<String> = []
+    @Published var codexMessage: String?
+    /// Companies whose sign-in Canopy still keeps on this Mac.
+    @Published private(set) var keptSignIns: Set<String> = []
     /// The row whose check just failed.
     @Published var failed: String?
     /// How the last Disconnect or Sign out went.
@@ -117,13 +126,20 @@ final class ModelConnections: ObservableObject {
         let task = Task { [weak self, checks] in
             let result: Result<ModelFindings, Error>
             do { result = .success(try await checks.look(askAbout: plan, saved: saved)) } catch { result = .failure(error) }
+            let kept = await checks.keepsSignIn(.codex)
             guard let self, self.lookup?.id == token, !Task.isCancelled else { return }
             self.lookup = nil
+            self.keptSignIns = kept ? [ModelAccountCheck.codex.recipient] : []
             if let id, plan != nil { self.states[id] = nil }
             switch result {
             case .success(let findings):
                 self.readKeys()
                 self.entries = Self.entries(from: findings)
+                if self.entry(ModelAccountCheck.codex.rawValue)?.note == CodexDevice.unsupportedAddress {
+                    self.codexMessage = CodexDevice.unsupportedAddress
+                } else if self.codexMessage == CodexDevice.unsupportedAddress {
+                    self.codexMessage = nil
+                }
                 self.search = .found
             case .failure:
                 if let id, plan != nil { self.states[id] = .blocked(.offline); self.failed = id } else { self.search = .failed }
@@ -192,6 +208,14 @@ final class ModelConnections: ObservableObject {
     private static func entry(_ connection: ModelConnection, _ plan: ModelAccountCheck, _ reason: String?) -> Entry {
         let name = ModelIdentity.plans[connection.id] ?? connection.name
         var entry = Entry(row: ModelRow(id: connection.id, name: name, company: plan.recipient, state: .found), kind: .plan)
+        // A stale sign-in or billing result cannot override the current catalog.
+        if plan == .codex, connection.code != .notInstalled,
+           let reason = PlannerModelCatalog.subscriptionProviders.first(where: { $0.id == connection.id })?.unavailableReason {
+            entry.toolsUnverified = true
+            entry.row.state = .blocked(.chargesUnclear(canAccept: false))
+            entry.note = reason
+            return entry
+        }
         switch connection.code {
         case .notInstalled: entry.row.state = .notInstalled
         case .consentRequired: break
@@ -200,17 +224,23 @@ final class ModelConnections: ObservableObject {
             entry.row.state = .blocked(.planUsedUp(resets: connection.resetAt.map { Date(timeIntervalSince1970: Double($0)) }))
         case .offline: entry.row.state = .blocked(.offline)
         case .timedOut: entry.row.state = .blocked(.busy)
+        case .busy:
+            entry.row.state = .blocked(.busy)
+            entry.note = connection.detail
+        case .accountAddressUnsupported where plan == .codex:
+            entry.row.state = .blocked(.chargesUnclear(canAccept: false))
+            entry.note = CodexDevice.unsupportedAddress
         case .toolsUnverified:
             entry.toolsUnverified = true
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
-            entry.note = "Canopy can’t yet confirm that \(SettingsContent.toolName(name))’s own tools are off."
+            entry.note = plan == .codex ? CodexDevice.unavailable : "Canopy can’t yet confirm that \(SettingsContent.toolName(name))’s own tools are off."
         case .billingUnverified, .ready:
             guard connection.needsCreditAgreement || connection.usable, let model = connection.models.first else { fallthrough }
             entry.row.state = .signedIn
             entry.row.recommended = reason
             entry.model = RunReceipt.friendlyModelName(model)
             entry.selection = PlannerModelSelection(routeID: connection.id, modelID: model)
-            entry.charge = connection.detail
+            entry.charge = plan == .codex ? "Model " + model + ". " + CodexDevice.disclosure : connection.detail
         default:
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
             entry.note = connection.detail
@@ -279,6 +309,13 @@ final class ModelConnections: ObservableObject {
                 }
                 self.session.applyModelChangeWhenIdle()
             case .failure(let error):
+                if let problem = error as? CodexDevice.Failure { self.codexMessage = problem.message }
+                if id == ModelAccountCheck.codex.rawValue, self.codexMessage == CodexDevice.unsupportedAddress {
+                    self.agreed.remove(id)
+                    self.states[id] = .blocked(.chargesUnclear(canAccept: false))
+                    self.failed = nil
+                    break
+                }
                 self.states[id] = error is CancellationError ? before : .blocked(Self.blocker(for: error, entry, limit: self.session.preferences.value.maxSpendUSD))
                 self.failed = error is CancellationError ? nil : id
             }
@@ -340,6 +377,13 @@ final class ModelConnections: ObservableObject {
     func signIn(_ id: String) -> Task<Void, Never>? {
         guard let plan = ModelAccountCheck(rawValue: id), entry(id)?.toolsUnverified == false,
               endings[plan] == nil else { return nil }
+        guard plan == .codex, states[id] != .checking else { return nil }
+        guard !session.isRunning, !session.liveEnabled else {
+            codexMessage = session.isRunning ? "Finish or stop the current task, then sign in to Codex."
+                : "Turn off live voice and screen, then sign in to Codex."
+            return nil
+        }
+        codexMessage = nil
         clearMessage(for: id)
         states[id] = .checking
         show()
@@ -350,12 +394,25 @@ final class ModelConnections: ObservableObject {
             } catch {
                 guard let self else { return }
                 self.states[id] = .signedOut
-                if let index = self.entries.firstIndex(where: { $0.id == id }) {
+                if plan == .codex {
+                    self.codexMessage = (error as? CodexDevice.Failure)?.message
+                        ?? "Sign-in stopped. Check device code login in ChatGPT security settings and try again."
+                    if self.codexMessage == CodexDevice.unsupportedAddress {
+                        self.states[id] = .blocked(.chargesUnclear(canAccept: false))
+                    }
+                } else if let index = self.entries.firstIndex(where: { $0.id == id }) {
                     self.entries[index].note = (error as? PlanProblem)?.message
                 }
                 self.show()
             }
         }
+    }
+
+    func chooseAnotherModel() {
+        let id = ModelAccountCheck.codex.rawValue
+        states[id] = nil
+        codexMessage = nil
+        look()
     }
 
     // MARK: Keys and plans
@@ -435,6 +492,7 @@ final class ModelConnections: ObservableObject {
         states[id] = nil
         failed = nil
         planMessage = nil
+        if plan == .codex { codexMessage = nil }
         messagePlan = plan
         // Listed until it works, so the button is still there for another try.
         unfinished[company, default: []].insert(ending)
@@ -468,6 +526,8 @@ final class ModelConnections: ObservableObject {
     func removePlan(_ company: String) {
         let used = [session.preferredPlannerModel, session.plannerFallback].compactMap { $0 }
             .contains { ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
+        if let id = check?.row, entry(id)?.kind == .plan, entry(id)?.company == company { stopCheck() }
+        for entry in entries where entry.kind == .plan && entry.company == company { agreed.remove(entry.id) }
         guard used else { return }
         if session.isRunning { session.emergencyStop(reason: "Plan removed in Settings") }
         session.forgetModels { ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
@@ -529,10 +589,19 @@ actor LiveModelChecks: ModelChecking {
     }
 
     func signIn(_ plan: ModelAccountCheck) async throws {
+        if plan == .codex { return try await CodexSignIn().run(root: root) }
         let report = try await PlannerProviderUtility.run(.login, routeID: plan.rawValue, repoRoot: root)
         guard report.code == "signed_in" else {
             throw PlanProblem(message: report.problem ?? "Signing in to \(plan.toolName) didn’t finish. Try again.")
         }
+    }
+
+    /// Looks only for the file, and never opens it.
+    func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool {
+        guard plan == .codex else { return false }
+        let name = ProcessInfo.processInfo.environment["CANOPY_DATA_ROOT_NAME"] ?? "Canopy"
+        return FileManager.default.fileExists(atPath: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            "Library/Application Support").appendingPathComponent(name).appendingPathComponent("Codex/home/.codex/auth.json").path)
     }
 
     func disconnect(_ plan: ModelAccountCheck) async throws {
@@ -550,11 +619,7 @@ actor LiveModelChecks: ModelChecking {
             throw PlanProblem(message: report?.problem ?? "Canopy couldn’t sign out of \(plan.toolName). You’re still signed in on this Mac.")
         }
         let removed = try await Task.detached { try DataRemovalService.removePlanFolder(plan) }.value
-        // `local_only`: the helper removed Canopy's sign-in, but the company did not confirm ending it.
-        guard report?.code == "signed_out" || report?.code == "local_only" || removed > 0 else {
-            return "Canopy has no \(plan.toolName) sign-in of its own to remove."
-        }
-        return report?.code == "local_only" ? report?.problem : nil
+        return plan.signOutMessage(code: report?.code, problem: report?.problem, removed: removed)
     }
 }
 

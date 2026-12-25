@@ -56,6 +56,7 @@ public enum ModelReplyCheckError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .toolsUnverified(let plan):
+            if plan == .codex { return CodexDevice.unavailable }
             let name = switch plan {
             case .codex: "Codex"
             case .antigravity: "Gemini via Antigravity"
@@ -96,6 +97,7 @@ private struct ReplyRequest: Encodable, Sendable {
 private struct ReplyResult: Decodable {
     let schema_version: Int
     let request_id, session_id: UUID
+    let message: String?
     let model, code: String
     let reserved_usd, usage_usd: Double?
     let recipient: String?
@@ -248,6 +250,12 @@ public actor ModelReplyCheckService {
             result = notice
         }
         guard result.code == "answered" else {
+            if result.code == "account_address_unsupported", model.routeID == ModelAccountCheck.codex.rawValue {
+                throw CodexDevice.Failure(message: CodexDevice.unsupportedAddress)
+            }
+            if result.code == "host_refused", model.routeID == ModelAccountCheck.codex.rawValue {
+                throw CodexDevice.Failure(message: CodexDevice.refusedAddress(result.message))
+            }
             if result.code == "tools_unverified", let plan = ModelAccountCheck(rawValue: model.routeID) {
                 throw ModelReplyCheckError.toolsUnverified(plan)
             }

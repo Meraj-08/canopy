@@ -131,6 +131,8 @@ final class SettingsHost: ObservableObject {
         case .found: .results(connections.entries.map(\.row))
         }
         next.plans = Set(connections.entries.filter { $0.kind == .plan }.map(\.id)).union(ModelIdentity.plans.keys)
+        next.codexMessage = connections.codexMessage
+        next.keptSignIns = connections.keptSignIns
         next.toolsUnverified = Set(connections.entries.filter(\.toolsUnverified).map(\.id))
         next.modelNotes = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.note.map { (entry.id, $0) } })
         next.creditNotices = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.charge.map { (entry.id, $0) } })
@@ -278,6 +280,7 @@ final class SettingsHost: ObservableObject {
         case .signOut(let plan): connections.signOut(plan)
         case .stopPlan:
             if let company = session.preferredPlannerModel.flatMap({ ModelIdentity($0).company }) { connections.disconnect(company) }
+        case .chooseAnotherModel: connections.chooseAnotherModel()
         case .refresh: connections.look()
         case .check(let row):
             if ModelAccountCheck(rawValue: row.id) != nil { connections.look(askAbout: row.id) }

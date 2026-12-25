@@ -113,7 +113,7 @@ struct ModelReplyCheckTests {
         try Data("s/answered/tools_unverified/\n".utf8).write(to: root.appendingPathComponent("edits"))
         let refusal = ModelReplyCheckError.toolsUnverified(.codex)
         #expect(refusal.code == "tools_unverified")
-        #expect(refusal.localizedDescription == "Canopy can't yet confirm that Codex's own tools are off")
+        #expect(refusal.localizedDescription == CodexDevice.unavailable)
         await #expect(throws: refusal) {
             _ = try await service.check(online, sessionID: UUID(), localOnly: false, consent: approval(online, "OpenAI"))
         }

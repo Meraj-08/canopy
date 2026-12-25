@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 struct PlannerModelCatalogTests {
-    @Test func catalogShowsClaudePolicyAndOffersOfficialGrokSignIn() throws {
+    @Test func catalogShowsClaudePolicyAndOffersOnlyCodexSignIn() throws {
         let catalog = PlannerModelCatalog()
         let claude = try #require(catalog.providers.first { $0.id == "claude-code" })
         #expect(!claude.canSignIn)
@@ -16,9 +16,10 @@ struct PlannerModelCatalogTests {
         #expect(policy.contains("MCP"))
 
         let grok = try #require(catalog.providers.first { $0.id == "grok-acp" })
-        #expect(grok.canSignIn)
+        #expect(!grok.canSignIn)
         #expect(grok.models.isEmpty)
-        #expect(grok.unavailableReason == nil)
+        #expect(grok.unavailableReason != nil)
+        #expect(catalog.providers.filter(\.canSignIn).map(\.id) == ["codex-app-server"])
     }
 
     @Test(arguments: ["codex-app-server", "codex-acp", " Codex-ACP "])
@@ -65,7 +66,8 @@ struct PlannerModelCatalogTests {
         #expect(PlannerModelCatalog.provider(for: "openai") == nil)
         #expect(ModelAccountCheck(route: "claude-code") == nil)
         for plan in ModelAccountCheck.all {
-            #expect(PlannerModelCatalog.provider(for: plan.rawValue)?.canSignIn == true)
+            // Antigravity and Grok stay off until their own tool checks are in.
+            #expect(PlannerModelCatalog.provider(for: plan.rawValue)?.canSignIn == (plan == .codex))
             #expect(ModelAccountCheck(company: plan.recipient) == plan)
         }
     }

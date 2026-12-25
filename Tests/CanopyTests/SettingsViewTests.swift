@@ -93,6 +93,23 @@ struct SettingsViewTests {
         data.unfinishedPlans = ["xAI"]
         #expect(data.planCompanies == ["Google", "xAI"])
         #expect(data.canDisconnect("Google") && !data.canDisconnect("xAI"))
+        // An update that Canopy hasn't checked must not strand the sign-in it still keeps.
+        data.keptSignIns = ["OpenAI"]
+        #expect(data.planCompanies == ["Google", "OpenAI", "xAI"])
+    }
+
+    @Test func onlyAConfirmedSignOutSaysSignedOut() {
+        for plan in [ModelAccountCheck.codex, .grok] {
+            #expect(plan.signOutMessage(code: "signed_out", problem: nil, removed: 3) == plan.signedOutMessage)
+            #expect(plan.signOutMessage(code: "local_only", problem: "Fixture reason.", removed: 0) == "Fixture reason.")
+            for (code, problem) in [("busy", "Close the other check."), ("host_refused", nil), ("timeout", nil), ("local_only", nil), (nil, nil)] as [(String?, String?)] {
+                let message = plan.signOutMessage(code: code, problem: problem, removed: 3)
+                #expect(message != plan.signedOutMessage && !message.contains("Signed out"))
+                #expect(message.contains("\(plan.recipient) didn’t confirm the sign-out"))
+                #expect(message.contains("End the session in"))
+            }
+            #expect(plan.signOutMessage(code: nil, problem: nil, removed: 0).contains("no \(plan.toolName) sign-in"))
+        }
     }
 
     @Test func onlyTheSharedSignInWarnsAboutOtherApps() {

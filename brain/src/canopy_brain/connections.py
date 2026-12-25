@@ -68,6 +68,8 @@ _CHECK_TIMEOUT = 45
 
 
 def _tools_unverified(row: Connection) -> Connection:
+    if row.route_id == "codex-app-server":
+        return row.status("tools_unverified", subscription.tools_unverified(row.route_id).detail)
     return row.status("tools_unverified",
                       f"Canopy can't yet confirm that {row.name}'s own tools are off")
 
@@ -287,10 +289,16 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             adapter = agy.make_adapter(binary=binary, env=env, command_runner=observed)
             return await _plan(row, adapter, managed, snapshot.group_availability)
     except subscription.SubscriptionError as error:
+        if route.id == "codex-app-server" and error.code == "account_address_unsupported":
+            return row.status(error.code, error.detail)
+        if error.code == "host_refused":
+            return row.status("model_unverified", error.detail)
         if error.code == "tools_unverified":
             return _tools_unverified(row)
         if error.code in {"timeout", "auth_timeout"}:
             return _timed_out(row)
+        if error.code == "busy":
+            return row.status("busy", f"Another {row.name} check is running. Try again when it finishes.")
         if error.code == "key_override_unknown":
             return row.status("model_unverified", "Grok has a custom settings file. Canopy can’t use this plan because the file may contain a paid API key.")
         if error.code == "auth_required":

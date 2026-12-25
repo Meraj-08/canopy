@@ -3,7 +3,8 @@ import Foundation
 public struct ModelConnection: Decodable, Identifiable, Equatable, Sendable {
     public enum Status: String, Decodable, Sendable, CaseIterable {
         case priceUnknown = "price_unknown"
-        case ready, unknown, unsupported, offline
+        case ready, unknown, unsupported, offline, busy
+        case accountAddressUnsupported = "account_address_unsupported"
         case timedOut = "timeout", toolsUnverified = "tools_unverified"
         case consentRequired = "consent_required", notInstalled = "not_installed"
         case signedOut = "signed_out", limitReached = "limit_reached", wrongVersion = "wrong_version"

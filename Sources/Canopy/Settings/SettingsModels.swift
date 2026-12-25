@@ -55,6 +55,14 @@ extension SettingsScreen {
                 }
             }
         }
+        if content.codexMessage == CodexDevice.unsupportedAddress {
+            MessageCard("ChatGPT plan", message: CodexDevice.unsupportedAddress, tone: .caution) {
+                Button("Choose another model") { send(.chooseAnotherModel) }
+                Button("Sign out") { signingOut = .codex }
+            }
+        } else if let message = content.codexMessage {
+            MessageCard("ChatGPT plan", message: message)
+        }
         if let message = content.planMessage { MessageCard(message: message, symbol: "info.circle") }
         if !content.planCompanies.isEmpty {
             CardSection("Your plans", footer: "Disconnect stops Canopy using a plan immediately. Sign out also ends the sign-in on this Mac.") {
@@ -203,6 +211,12 @@ extension SettingsContent {
 
     func status(_ row: ModelRow) -> String {
         let company = row.company ?? row.name
+        if row.id == ModelAccountCheck.codex.rawValue, codexMessage == CodexDevice.unsupportedAddress {
+            return "This account uses an unsupported address."
+        }
+        if toolsUnverified.contains(row.id), row.id == ModelAccountCheck.codex.rawValue {
+            return CodexDevice.unavailable
+        }
         if toolsUnverified.contains(row.id) { return "Canopy can’t yet confirm that \(Self.toolName(row.name))’s own tools are off." }
         if let note = modelNotes[row.id] { return note }
         switch row.state {

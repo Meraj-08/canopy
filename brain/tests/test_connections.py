@@ -179,7 +179,7 @@ class Connections(unittest.IsolatedAsyncioTestCase):
                                                stored_keys={"openai-api": True})
                 row = rows[route]
                 self.assertEqual(row.code, "tools_unverified")
-                self.assertEqual(row.detail, f"Canopy can't yet confirm that {row.name}'s own tools are off")
+                self.assertEqual(row.detail, c.subscription.tools_unverified(route).detail)
                 self.assertIsNone(row.signed_in)
                 self.assertIsNone(report.recommended)
             launched.assert_not_called()
@@ -194,6 +194,17 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row.code, "timeout")
         self.assertIn("Try again", row.detail)
         self.assertFalse(row.usable)
+
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
+    async def test_busy_plan_is_not_reported_as_offline(self):
+        busy = c.subscription.SubscriptionError("busy", "Close the other Codex check and try again.")
+        with patch.object(c, "_plan", side_effect=busy):
+            report, rows = await self.scan(check_online="codex-app-server")
+        row = rows["codex-app-server"]
+        self.assertEqual(row.code, "busy")
+        self.assertEqual(row.detail, "Another Codex check is running. Try again when it finishes.")
+        self.assertFalse(row.usable)
+        self.assertIsNone(report.recommended)
 
     # Exercise the protocol with synthetic, isolated transports only.
     @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
@@ -241,7 +252,10 @@ esac""")
         **kwargs, process_factory=fixture_process, command_runner=fixture_usage))
     async def test_grok_status_without_config(self):
         binary = self.directory / "grok"
-        binary.write_text("#!" + sys.executable + """
+        # macOS splits shebangs on spaces in an app bundle's interpreter path.
+        interpreter = self.directory / "fixture-python"
+        interpreter.symlink_to(sys.executable)
+        binary.write_text("#!" + str(interpreter) + """
 import json, sys
 if sys.argv[1:] == ["usage", "--json"]:
     print(json.dumps({"weeklyPool": {"remainingPercent": 70}}))

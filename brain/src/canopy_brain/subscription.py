@@ -3,15 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import time
-from collections.abc import Mapping, Sequence
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from importlib import import_module
-from typing import Any, AsyncIterator, Awaitable, Protocol
+from typing import Any, AsyncIterator, Awaitable, Protocol, TypeVar
 
 from .provider_routes import Billing, Identity, RouteEvidence, discover_routes
 from .subscription_isolation import canonical_route_id, sandbox_self_test
+
+T = TypeVar("T")
 
 SUBSCRIPTION_ROUTES = frozenset(
     route.id for route in discover_routes() if route.identity is Identity.SUBSCRIPTION
@@ -33,8 +33,15 @@ class SubscriptionError(RuntimeError):
         )
 
 
+def tools_unverified(route_id: str) -> SubscriptionError:
+    if route_id in {"codex-app-server", "codex-acp"}:
+        return SubscriptionError("tools_unverified", "Canopy could not verify Codex on this Mac.")
+    name = {"grok-acp": "Grok", "antigravity-acp": "Gemini via Antigravity"}.get(route_id, "Codex")
+    return SubscriptionError("tools_unverified", f"Canopy can't yet confirm that {name}'s own tools are off")
+
+
 class SubscriptionAdapter(Protocol):
-    """One provider connection with no tools, filesystem access, or desktop actions.
+    """One planner connection. Never authorize provider actions.
 
     Discovery does not send planner data or perform interactive authentication.
     Completion must verify the exact model on this connection, isolate each prompt
@@ -100,11 +107,11 @@ def _provider_environment() -> dict[str, str]:
 
 
 def make_adapter(route_id: str) -> SubscriptionAdapter:
+    if route_id not in {"codex-acp", "codex-app-server"} and route_id in SUBSCRIPTION_ROUTES:
+        raise tools_unverified(route_id)
     module = _adapter_module(route_id)
     if route_id in {"codex-acp", "codex-app-server"}:
         return module.make_adapter(route_id, base_env=_provider_environment())
-    if route_id in {"antigravity-acp", "grok-acp"}:
-        return module.make_adapter(env=_provider_environment())
     return module.make_adapter()
 
 
@@ -116,30 +123,10 @@ def image_mime_type(image: bytes) -> str | None:
     return None
 
 
-async def _interactive_login(
-    argv: Sequence[str], env: Mapping[str, str], timeout: float,
-) -> int:
-    # Login progress is for the terminal. Reserve stdout for the bridge report.
-    proc = await asyncio.create_subprocess_exec(*argv, env=dict(env), stdout=sys.stderr)
-    try:
-        async with asyncio.timeout(timeout):
-            return await proc.wait()
-    finally:
-        if proc.returncode is None:
-            with suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
-
-
 async def login(route_id: str) -> None:
-    module = _adapter_module(route_id)
-    async with asyncio.timeout(240):
-        if route_id in {"antigravity-acp", "grok-acp"}:
-            await module.login(interactive_runner=_interactive_login, env=_provider_environment())
-        elif route_id in {"codex-acp", "codex-app-server"}:
-            await module.login(route_id, base_env=_provider_environment())
-        else:
-            await module.login()
+    if route_id in {"codex-acp", "codex-app-server"}:
+        raise SubscriptionError("unsupported", "Sign in from Canopy Settings > Models.")
+    raise tools_unverified(route_id)
 
 
 async def logout(route_id: str) -> None:
@@ -152,6 +139,12 @@ async def logout(route_id: str) -> None:
     if hook is None:
         raise SubscriptionError("unsupported", "Canopy cannot sign out of this provider.")
     await hook(env=_provider_environment())
+
+
+async def within(seconds: float, work: Awaitable[T]) -> T:
+    """``asyncio.wait_for`` without its Python 3.11 bug, which loses a Stop that lands with the reply."""
+    async with asyncio.timeout(seconds):
+        return await work
 
 
 async def finish_cleanup(work: Awaitable[Any]) -> Any:
