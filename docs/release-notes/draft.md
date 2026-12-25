@@ -1,22 +1,42 @@
 # Canopy release notes
 
-## Unreleased
+## Unreleased (no release published yet)
 
-### Packaging, install checks, and release gates
-- Added an isolated offline clean-install and upgrade verification script (`scripts/bundle-install-upgrade-test.sh`) covering DMG installation into a temporary Applications folder, settings and history preservation across builds, onboarding non-recurrence after completion, and `canopy-doctor.py` environment checks.
-- Extended bundle verification (`scripts/bundle.sh`, `scripts/bundle-stage-runtime.sh`, `scripts/dmg.sh`) to reject test fixtures, sample data, and developer smoke binaries unconditionally, enforce `--check-no-mocks` for release DMGs, and report missing bundled parts, processor architecture mismatches (`arm64` vs `x86_64`), low disk space, and offline mode clearly.
-- Prepared Developer ID signing (`CANOPY_SIGN_IDENTITY`) and Apple notarization steps in [Mac packaging](../packaging.md); both stay off by default and no certificates or Keychain entries are created or used by Canopy scripts.
+### Release pipeline & installer
+- Added a draft-only GitHub Actions release workflow (`.github/workflows/release.yml`) triggered only by a `v*.*.*` tag or manual `workflow_dispatch`. Actions are pinned by full commit SHA with minimum permissions.
+- Builds and verifies the macOS DMG via existing `scripts/bundle.sh` and `scripts/dmg.sh`, generates `SHA256SUMS`, an SPDX JSON SBOM (`anchore/sbom-action`), and a GitHub build provenance attestation (`actions/attest-build-provenance`), and creates a **draft** release only.
+- Developer ID signing and Apple notarization stay optional steps gated strictly on secrets; without them, the workflow builds an honestly labeled `-adhoc.dmg` with macOS first-open steps.
+- Added `install.sh` (one-line installer) and offline test suite `scripts/install-test.sh`: downloads only from `github.com/Meraj-08/canopy/releases`, verifies `SHA256SUMS` before installing, needs no `sudo`, refuses to replace a running app silently, keeps settings/history/Keychain, and fails clearly when no release exists.
 
-### App & runtime changes on `main` (offline checks only unless noted)
-- Pip opens a command panel with progress, review, and stop controls. Canopy replies in writing and supports reviewed voice input (`Whisper` and `Apple Speech`, tagged Early pending live speaker checks).
-- Conversation history stays on this Mac (`~/Library/Application Support/Canopy/Conversations/history.json`). Private mode keeps the session in memory without writing to disk.
-- Combined offline diagnostics (`scripts/canopy-doctor.py`) separate app-owned `readiness.json` from terminal checks without making network calls or reading secrets.
-- Browser lookup previews an exact-title YouTube result in an embedded WebKit view; live YouTube compatibility remains unverified.
+### Merged on `main` since the previous draft
+- **Safety & desktop control:**
+  - General Drive actions gated on local consent and one-use native approval (#132).
+  - Reidentify controls after layout changes and refuse stale pictures (#134).
+  - Stop Pip on steady pointer movement and keep approval cards usable (#101).
+  - After-read gating and stricter action checks (#140).
+  - Displays and creative workflow support (#136).
+- **Models, privacy & app notes:**
+  - DeepSeek and address-bound compatible model services (#139).
+  - Saved sharing choices for each company (#135).
+  - Opt-in app notes in normal tasks (#137).
+  - Browser handoff before no-model selection (#145).
+- **Command panel, History & Watch:**
+  - Connected the command panel and menu bar (#144).
+  - Opened the History window from the app (#103).
+  - Watch and Guide refinements (#141).
+- **Paired agent tools (MCP):**
+  - Read-only MCP observation for paired agents (#131).
+  - Native gating and audit for paired agent observations in the Mac app (#142).
+- **Voice qualification:**
+  - Qualification kit, continuous gap feedback, and trilingual stop/corrections (#138).
+- **Packaging & CI:**
+  - Isolated offline clean-install and upgrade verification (`scripts/bundle-install-upgrade-test.sh`), unconditional fixture/sample rejection, and `--check-no-mocks` release gate (#133).
+  - Scoped CI checks on pull requests and `main` (#146, #147).
 
 ### Unverified release checks
-- Clean-Mac installation from a Developer ID signed and notarized DMG.
+- First published GitHub release, clean-Mac installation from a Developer ID signed and notarized DMG, and Gatekeeper checks.
 - macOS TCC permission persistence across an app upgrade on a clean Mac account.
 - First verified end-to-end task (`Open TextEdit, create a new blank document, and type Canopy test`) in the reworked app.
-- Live voice recognition across real speakers (English, Hindi, Hinglish), multi-display window placement, Photoshop/creative export, Watch long-run reliability, and matched competitor comparisons.
+- Live voice recognition across real speakers (English, Hindi, Hinglish), multi-display window placement, Photoshop/creative export, Watch long-run reliability, live YouTube compatibility, and matched competitor comparisons.
 
 See [Mac packaging](../packaging.md) and [Setup](../setup.md) for current instructions and limits.
