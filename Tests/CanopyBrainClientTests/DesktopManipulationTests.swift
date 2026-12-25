@@ -223,7 +223,42 @@ struct DesktopManipulationTests {
         }
         #expect(transport.events.isEmpty)
 
-        // 6. Cross-window drag where readback sees no change fails when requireVerification == true
+        // 6. Same-app cross-window drag (different documentPath or modifiers) MUST refuse when confirm is nil
+        transport.clear()
+        let diffDocCrossWinNoConfirm = await driver.dragAndDrop(
+            crossWinReq,
+            authority: authority1,
+            verifySourceTarget: { finderSource },
+            verifyDestinationTarget: { finderDest },
+            confirm: nil
+        )
+        #expect(!diffDocCrossWinNoConfirm.ok && diffDocCrossWinNoConfirm.dispatchCertainty == .notSent)
+        if case .unsafeOperation = diffDocCrossWinNoConfirm.error {} else {
+            Issue.record("Expected unsafeOperation refusal when confirm is nil for cross-document cross-window drag")
+        }
+        #expect(transport.events.isEmpty)
+
+        let sameDocModCrossWin = DragAndDropRequest(
+            sourceTarget: makeTarget(bundle: "com.apple.finder", pid: 2001, windowID: 801, bounds: finderSource.windowBounds, doc: nil, displayID: 102),
+            destinationTarget: makeTarget(bundle: "com.apple.finder", pid: 2001, windowID: 802, bounds: finderDest.windowBounds, doc: nil, displayID: 102),
+            startPoint: CGPoint(x: 180, y: 200),
+            endPoint: CGPoint(x: 780, y: 240),
+            modifiers: ["alt"]
+        )
+        let modCrossWinNoConfirm = await driver.dragAndDrop(
+            sameDocModCrossWin,
+            authority: authority1,
+            verifySourceTarget: { sameDocModCrossWin.sourceTarget },
+            verifyDestinationTarget: { sameDocModCrossWin.destinationTarget },
+            confirm: nil
+        )
+        #expect(!modCrossWinNoConfirm.ok && modCrossWinNoConfirm.dispatchCertainty == .notSent)
+        if case .unsafeOperation = modCrossWinNoConfirm.error {} else {
+            Issue.record("Expected unsafeOperation refusal when confirm is nil for modified cross-window drag")
+        }
+        #expect(transport.events.isEmpty)
+
+        // 7. Cross-window drag where readback sees no change fails when requireVerification == true
         let resUnchanged = await driver.dragAndDrop(
             crossWinReq,
             authority: authority1,
@@ -572,6 +607,17 @@ struct DesktopManipulationTests {
             "http://127.0.0.1:8080/admin",
             "http://localhost/internal",
             "http://169.254.169.254/latest/meta-data",
+            "http://[::1]:8080/admin",
+            "http://[0:0:0:0:0:0:0:1]/admin",
+            "http://[::]/",
+            "http://[fe80::1]/",
+            "http://[fe80::1%25en0]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:7f00:1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
             "https://example.com/has space",
             "mailto:not-an-email"
         ] {
@@ -579,6 +625,9 @@ struct DesktopManipulationTests {
             #expect(!res.ok && res.dispatchCertainty == .notSent, "Expected refusal for URL: \(badURL)")
         }
         #expect(openTransport.openedURLs.isEmpty)
+        // Public IPv6 literal remains allowed (parity with Python ipaddress)
+        #expect(!OpenTargetValidator.isPrivateOrLoopbackHost("2001:4860:4860::8888"))
+        #expect(!OpenTargetValidator.isPrivateOrLoopbackHost("::ffff:8.8.8.8"))
 
         // Valid HTTPS URL declined by user opens nothing
         let declinedURL = await opener.openURL("https://example.com/docs", authority: authority, confirm: { _ in false })

@@ -218,7 +218,7 @@ class SafetyGate:
             observed = _identity(active_app)
             named = _identity(named_app)
             if ((scope and observed and scope != observed)
-                    or (scope and named and cmd.kind != CommandKind.DISPLAY_FOCUS and scope != named)
+                    or (scope and named and scope != named)
                     or (named and observed and cmd.kind not in (CommandKind.OPEN, CommandKind.CROSS_DRAG, CommandKind.DISPLAY_FOCUS) and named != observed)
                     or "*" in relevant):
                 return RiskAssessment(SafetyDecision.DENY, "off_target_window: application scope changed")

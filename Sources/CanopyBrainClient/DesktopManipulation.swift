@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Darwin
 import Foundation
 
 // MARK: - 1. Cross-Window & Cross-Application Drag Safety Policy
@@ -441,17 +442,67 @@ public enum OpenTargetValidator {
     }
 
     public static func isPrivateOrLoopbackHost(_ host: String) -> Bool {
-        let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        var clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        if let zoneIndex = clean.firstIndex(of: "%") {
+            clean = String(clean[..<zoneIndex])
+        }
         if blockedHosts.contains(clean) || clean.hasSuffix(".local") || clean.hasSuffix(".internal") {
             return true
         }
-        let octets = clean.split(separator: ".").compactMap { Int($0) }
-        if octets.count == 4 && octets.allSatisfy({ (0...255).contains($0) }) {
-            let (a, b) = (octets[0], octets[1])
-            if a == 127 || a == 10 || a == 0 { return true }
-            if a == 169 && b == 254 { return true }
-            if a == 172 && (16...31).contains(b) { return true }
-            if a == 192 && b == 168 { return true }
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, clean, &ipv4) == 1 {
+            let addr = UInt32(bigEndian: ipv4.s_addr)
+            return isPrivateOrReservedIPv4(
+                UInt8((addr >> 24) & 0xff),
+                UInt8((addr >> 16) & 0xff),
+                UInt8((addr >> 8) & 0xff),
+                UInt8(addr & 0xff)
+            )
+        }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, clean, &ipv6) == 1 {
+            let bytes = withUnsafeBytes(of: ipv6) { Array($0) }
+            guard bytes.count == 16 else { return true }
+            return isPrivateOrReservedIPv6(bytes)
+        }
+        return false
+    }
+
+    private static func isPrivateOrReservedIPv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+        if a == 0 || a == 10 || a == 127 { return true }                       // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+        if a == 100 && (64...127).contains(b) { return true }                  // 100.64.0.0/10 (CGNAT)
+        if a == 169 && b == 254 { return true }                                // 169.254.0.0/16 (link-local / metadata)
+        if a == 172 && (16...31).contains(b) { return true }                   // 172.16.0.0/12
+        if a == 192 && b == 0 && (c == 0 || c == 2) { return true }            // 192.0.0.0/24, 192.0.2.0/24
+        if a == 192 && b == 168 { return true }                                // 192.168.0.0/16
+        if a == 198 && (b == 18 || b == 19) { return true }                    // 198.18.0.0/15
+        if a == 198 && b == 51 && c == 100 { return true }                     // 198.51.100.0/24
+        if a == 203 && b == 0 && c == 113 { return true }                      // 203.0.113.0/24
+        if a >= 224 { return true }                                            // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved
+        _ = d
+        return false
+    }
+
+    private static func isPrivateOrReservedIPv6(_ bytes: [UInt8]) -> Bool {
+        // :: (unspecified) and ::1 (loopback) and ::/96 (IPv4-compatible / reserved)
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+            return true
+        }
+        // ::ffff:0:0/96 (IPv4-mapped IPv6, e.g., ::ffff:127.0.0.1 or ::ffff:7f00:1)
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
+            return isPrivateOrReservedIPv4(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // fc00::/7 (unique local)
+        if (bytes[0] & 0xfe) == 0xfc { return true }
+        // fe80::/10 (link-local) and fec0::/10 (site-local)
+        if bytes[0] == 0xfe && ((bytes[1] & 0xc0) == 0x80 || (bytes[1] & 0xc0) == 0xc0) { return true }
+        // ff00::/8 (multicast)
+        if bytes[0] == 0xff { return true }
+        // 2001:db8::/32 (documentation)
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8 { return true }
+        // 2002::/16 (6to4 carrying embedded IPv4)
+        if bytes[0] == 0x20 && bytes[1] == 0x02 {
+            return isPrivateOrReservedIPv4(bytes[2], bytes[3], bytes[4], bytes[5])
         }
         return false
     }

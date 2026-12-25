@@ -381,18 +381,16 @@ public final class LiveCGEventDriver {
         }
 
         // Cross-window / cross-application safety gate.
-        let risk = CrossDragSafetyPolicy.evaluate(request, confirmationsEnabled: confirm != nil || !request.isCrossApplication)
+        let risk = CrossDragSafetyPolicy.evaluate(request, confirmationsEnabled: confirm != nil)
         switch risk {
         case .refuse(let reason):
             return .refused(.unsafeOperation(reason))
         case .ask(let reason):
-            if request.isCrossApplication || confirm != nil {
-                guard let confirm else {
-                    return .refused(.unsafeOperation(reason + " Canopy must ask first, and approvals are turned off."))
-                }
-                guard await confirm(reason) else {
-                    return .refused(.unsafeOperation("You did not approve this drag-and-drop step."))
-                }
+            guard let confirm else {
+                return .refused(.unsafeOperation(reason + " Canopy must ask first, and approvals are turned off."))
+            }
+            guard await confirm(reason) else {
+                return .refused(.unsafeOperation("You did not approve this drag-and-drop step."))
             }
         case .run:
             break

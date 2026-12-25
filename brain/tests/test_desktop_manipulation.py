@@ -234,6 +234,15 @@ class TestArea3ComplexCombosAndOpenTargets(unittest.TestCase):
             "http://127.0.0.1:8000",
             "http://localhost/admin",
             "http://169.254.169.254/latest/meta-data",
+            "http://[::1]:8080/admin",
+            "http://[0:0:0:0:0:0:0:1]/admin",
+            "http://[::]/",
+            "http://[fe80::1]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:7f00:1]/",
+            "http://[::ffff:10.0.0.1]/",
             "https://example.com/a b",
             "mailto:invalid",
         ):
@@ -362,6 +371,18 @@ class TestArea5MultiMonitorInteraction(unittest.TestCase):
         self.assertEqual(gate.evaluate(cmd, mode=ExecutionMode.BACKGROUND, active_app="com.apple.finder").decision, SafetyDecision.DENY)
         bad_focus = parse_command('display_focus "left monitor" "1Password"')
         self.assertEqual(gate.evaluate(bad_focus, mode=ExecutionMode.DRIVE, active_app="com.apple.finder").decision, SafetyDecision.DENY)
+
+        # Scoped Drive session MUST deny display_focus targeting an out-of-scope app
+        scoped_gate = SafetyGate(drive_consent=True, general=True, target_app="com.apple.finder")
+        self.assertEqual(
+            scoped_gate.evaluate(cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.finder").decision,
+            SafetyDecision.DENY,
+        )
+        in_scope_focus = parse_command('display_focus "right monitor" "Finder"')
+        self.assertEqual(
+            scoped_gate.evaluate(in_scope_focus, mode=ExecutionMode.DRIVE, active_app="com.apple.finder").decision,
+            SafetyDecision.ALLOW,
+        )
 
 
 class TestSessionDispatchAndPermitParity(unittest.IsolatedAsyncioTestCase):
