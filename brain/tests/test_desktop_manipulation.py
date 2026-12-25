@@ -251,7 +251,11 @@ class TestArea3ComplexCombosAndOpenTargets(unittest.TestCase):
             self.assertFalse(ok, bad_url)
 
         home = "/Users/tester"
-        dirs = {home, f"{home}/Documents", f"{home}/Documents/Reports", f"{home}/Library", f"{home}/.ssh", "/etc"}
+        dirs = {
+            home, f"{home}/Documents", f"{home}/Documents/Reports",
+            f"{home}/Library", f"{home}/library", f"{home}/public", f"{home}/applications",
+            f"{home}/.ssh", "/etc",
+        }
         syms = {f"{home}/Documents/Escape": "/etc"}
         pkgs = {f"{home}/Desktop/Sample.app"}
 
@@ -263,6 +267,11 @@ class TestArea3ComplexCombosAndOpenTargets(unittest.TestCase):
             "/etc",
             "~/Documents/../../etc",
             "~/Library",
+            "~/library",
+            "~/LIBRARY",
+            "~/public",
+            "~/applications",
+            "~/Applications",
             "~/.ssh",
             "~/Documents/Escape",
             "~/Desktop/Sample.app",
@@ -286,6 +295,13 @@ class TestArea3ComplexCombosAndOpenTargets(unittest.TestCase):
         self.assertEqual(gate.evaluate(bad_folder_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.finder").decision, SafetyDecision.DENY)
         etc_folder_cmd = parse_command('open_folder "/etc"')
         self.assertEqual(gate.evaluate(etc_folder_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.finder").decision, SafetyDecision.DENY)
+        for case_variant in ("~/library", "~/public", "~/applications"):
+            cmd_var = parse_command(f'open_folder "{case_variant}"')
+            self.assertEqual(
+                gate.evaluate(cmd_var, mode=ExecutionMode.DRIVE, active_app="com.apple.finder").decision,
+                SafetyDecision.DENY,
+                case_variant,
+            )
 
 
 class TestArea4CanvasManipulation(unittest.TestCase):

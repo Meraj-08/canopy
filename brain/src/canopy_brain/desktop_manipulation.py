@@ -42,6 +42,7 @@ ALLOWED_URL_SCHEMES = frozenset({"http", "https", "mailto"})
 ALLOWED_ZOOM_MODIFIERS = frozenset({"cmd", "ctrl", "alt"})
 ALLOWED_CANVAS_PAN_MODES = frozenset({"space", "middle", "scroll"})
 PROTECTED_HOME_TOP_DIRS = frozenset({"Library", "Public", "Applications"})
+_PROTECTED_HOME_TOP_DIRS_LOWER = frozenset(d.lower() for d in PROTECTED_HOME_TOP_DIRS)
 PACKAGE_EXTENSIONS = frozenset({
     ".app", ".bundle", ".pkg", ".framework", ".kext",
     ".xcodeproj", ".xcworkspace", ".photoslibrary",
@@ -625,7 +626,7 @@ def validate_open_folder(
         return False, "folder_outside_home"
     if canonical != norm_home:
         rel_parts = canonical[len(norm_home) + 1 :].split("/")
-        if rel_parts[0] in PROTECTED_HOME_TOP_DIRS:
+        if rel_parts[0].lower() in _PROTECTED_HOME_TOP_DIRS_LOWER:
             return False, f"protected_folder:{rel_parts[0]}"
         if any(part.startswith(".") for part in rel_parts):
             return False, "hidden_folder_protected"

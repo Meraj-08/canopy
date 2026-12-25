@@ -393,6 +393,7 @@ public enum OpenTargetValidator {
     public static let maxPathLength = 1024
     public static let allowedURLSchemes: Set<String> = ["http", "https", "mailto"]
     public static let protectedTopLevelHomeDirs: Set<String> = ["Library", "Public", "Applications"]
+    private static let protectedTopLevelHomeDirsLowercased: Set<String> = Set(protectedTopLevelHomeDirs.map { $0.lowercased() })
     private static let blockedHosts: Set<String> = [
         "localhost", "localhost.localdomain", "0.0.0.0", "127.0.0.1", "::1", "169.254.169.254", "metadata.google.internal"
     ]
@@ -545,7 +546,7 @@ public enum OpenTargetValidator {
         if canonical != normalizedHome {
             let relative = canonical.dropFirst(normalizedHome.count + 1)
             let parts = relative.split(separator: "/").map(String.init)
-            if let top = parts.first, protectedTopLevelHomeDirs.contains(top) {
+            if let top = parts.first, protectedTopLevelHomeDirsLowercased.contains(top.lowercased()) {
                 return .failure(.protectedLocation(canonical))
             }
             if parts.contains(where: { $0.hasPrefix(".") }) {
