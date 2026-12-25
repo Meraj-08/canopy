@@ -195,11 +195,11 @@ class PlanProxyTests(unittest.IsolatedAsyncioTestCase):
 import pathlib, signal, sys, time
 saved, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
 def term(*_):
-    if mode == "term": saved.write_text("saved"); sys.exit()
+    if mode == "term": saved.write_text("saved" + data); sys.exit()
 signal.signal(signal.SIGTERM, term)
 print("ready", flush=True)
-sys.stdin.read()
-if mode == "eof": time.sleep(0.1); saved.write_text("saved"); sys.exit()
+data = sys.stdin.read()
+if mode == "eof": time.sleep(0.1); saved.write_text("saved" + data); sys.exit()
 while True: time.sleep(1)
 """
         for mode, ending, survives in (
@@ -228,12 +228,23 @@ while True: time.sleep(1)
                         await asyncio.sleep(0.03)
                         self.assertTrue(server.active)
                         closing.cancel()
+                    elif survives:
+                        # No prompt can start while Codex finishes.
+                        for _ in range(3):
+                            await asyncio.sleep(0.02)
+                            self.assertTrue(server.active)
+                            with self.assertRaises(codex.SubscriptionError):
+                                await client.request("turn/start", {}, timeout_s=0.5)
+                            with self.assertRaises(codex.SubscriptionError):
+                                await transport.send_line("{}")
                     await asyncio.wait({closing})
                     self.assertEqual(closing.cancelled(), ending == "cancel")
                     self.assertLess(asyncio.get_running_loop().time() - started, 1.8)
                     self.assertIsNotNone(process.returncode)
                     self.assertFalse(server.active)
                     self.assertEqual(saved.exists(), survives)
+                    if survives:
+                        self.assertEqual(saved.read_text(), "saved")  # Nothing else reached Codex.
 
     async def test_session_auth_and_shutdown(self):
         async with proxy.PlanProxy() as first:
