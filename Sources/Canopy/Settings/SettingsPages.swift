@@ -132,7 +132,9 @@ extension SettingsScreen {
                 SettingRow("Input device") {
                     Picker("Input device", selection: $content.microphone) {
                         Text("System default").tag(String?.none)
-                        ForEach(content.microphones, id: \.self) { Text($0).tag(Optional($0)) }
+                        ForEach(content.microphones) { option in
+                            Text(option.name).tag(Optional(option.id))
+                        }
                     }.labelsHidden().frame(maxWidth: 245)
                 }
                 RowDivider()

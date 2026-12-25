@@ -114,17 +114,19 @@ final class SettingsHost: ObservableObject {
         next.canDownloadWhisper = voice.helper != nil
         next.voiceNote = voice.helper == nil && !next.whisperInstalled ? "This copy of Canopy came without the Whisper tool." : voice.status.isEmpty ? nil : voice.status
         if voice.showsMicrophoneChoice {
-            let labels = Self.microphoneLabels(voice.availableMicrophones)
-            next.microphones = labels.map(\.label)
-            if let uid = voice.selectedMicrophoneUID {
-                next.microphone = labels.first(where: { $0.id == uid })?.label
-                    ?? "\(voice.selectedMicrophoneName ?? "Saved microphone") (Unavailable)"
-                if !next.microphones.contains(where: { $0 == next.microphone }), let missing = next.microphone {
-                    next.microphones.append(missing)
-                }
-            } else {
-                next.microphone = nil
+            next.microphones = voice.availableMicrophones.map {
+                SettingsContent.MicrophoneOption(id: $0.id, name: $0.name)
             }
+            if let uid = voice.selectedMicrophoneUID,
+               !next.microphones.contains(where: { $0.id == uid }) {
+                next.microphones.append(
+                    SettingsContent.MicrophoneOption(
+                        id: uid,
+                        name: "\(voice.selectedMicrophoneName ?? "Saved microphone") (Unavailable)"
+                    )
+                )
+            }
+            next.microphone = voice.selectedMicrophoneUID
             next.microphoneNote = voice.microphoneStatusMessage.isEmpty ? nil : voice.microphoneStatusMessage
         } else {
             next.microphones = []
@@ -236,9 +238,7 @@ final class SettingsHost: ObservableObject {
         }
         if next.speech != old.speech || next.language != old.language { applyVoice(next) }
         if next.microphone != old.microphone, session.voiceChoice.showsMicrophoneChoice {
-            let labels = Self.microphoneLabels(session.voiceChoice.availableMicrophones)
-            let uid = next.microphone.flatMap { picked in labels.first(where: { $0.label == picked })?.id }
-            session.voiceChoice.selectMicrophone(uid)
+            session.voiceChoice.selectMicrophone(next.microphone)
         }
         if next.externalTools != old.externalTools {
             session.claudeExternalAgent.setOptIn(next.externalTools, liveSession: session)
@@ -249,17 +249,6 @@ final class SettingsHost: ObservableObject {
 
     private func save(_ change: (inout Preferences.Record) -> Void) {
         if !session.preferences.update(change) { notice = "Canopy couldn’t save this. Nothing was changed. Try again." }
-    }
-
-    private static func microphoneLabels(_ devices: [VoiceInputDevice]) -> [(id: String, label: String)] {
-        var counts: [String: Int] = [:]
-        for device in devices { counts[device.name, default: 0] += 1 }
-        var seen: [String: Int] = [:]
-        return devices.map { device in
-            guard (counts[device.name] ?? 0) > 1 else { return (device.id, device.name) }
-            seen[device.name, default: 0] += 1
-            return (device.id, "\(device.name) (\(seen[device.name, default: 1]))")
-        }
     }
 
     private func applyVoice(_ next: SettingsContent) {

@@ -78,6 +78,9 @@ class TestSharedRiskWords(unittest.TestCase):
             ("Canopy, close Safari", "desktop_command"),
             ("Canopy, Safari band karo", "desktop_command"),
             ("कैनोपी, सफारी बंद करो", "desktop_command"),
+            ("Canopy, find my train booking", "desktop_command"),
+            ("Canopy, search for order status", "desktop_command"),
+            ("Canopy, read the payment receipt", "desktop_command"),
             ("Canopy, teach me how to remove the background in Photoshop", "lesson"),
         ):
             with self.subTest(utterance=utterance):
@@ -85,8 +88,12 @@ class TestSharedRiskWords(unittest.TestCase):
                 self.assertEqual(intent.kind, VoiceIntentKind.DESKTOP_COMMAND)
                 self.assertEqual(intent.reason, expected_reason)
 
-        # Harmless + risky combined, risky targets, and unsure phrases all ask in writing across all 3 languages.
+        # Harmless + risky combined, credential reads, risky targets, and unsure phrases all ask in writing.
         for blocked in (
+            "Canopy, find my train booking and delete it",
+            "Canopy, find my password",
+            "Canopy, show OTP",
+            "Canopy, read my UPI PIN",
             "Canopy, close Safari and delete everything",
             "Canopy, Safari band karo aur sab delete karo",
             "कैनोपी, सफारी बंद करो और सब हटा दो",

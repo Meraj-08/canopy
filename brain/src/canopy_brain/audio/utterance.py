@@ -17,7 +17,7 @@ from ..multilingual import (
     split_wake_prefix,
     written_reply,
 )
-from ..risk_words import is_consequential_request, matches_confirm_label
+from ..risk_words import contains_password_word, is_consequential_request, matches_confirm_label
 
 
 class VoiceIntentKind(str, Enum):
@@ -88,10 +88,21 @@ _COMMAND_NEGATION = re.compile(r"(?:^| )(?:नहीं|मत|nahi|nahin|mat)$"
 _CLEAR_OVERLAY_COMMAND = re.compile(r"^(?:(?:please|कृपया) )?clear overlay$", re.I)
 _CLOSE_APP_COMMAND = re.compile(r"^(?:(?:please|कृपया) )?(\S+(?:\s+\S+)?)\s+(?:बंद करो|band karo)$", re.I)
 _BLOCKED_CLOSE_TARGETS = frozenset({"all", "everything", "sab", "सब", "account", "खाता", "file", "फ़ाइल", "फाइल"})
+_READ_ONLY_COMMAND = re.compile(
+    r"^(?:(?:please|कृपया) )?(?:(?:find|search|read|show|scroll) \S.+|(?:ढूँढो|खोजो|dhundho) \S.+)$",
+    re.I,
+)
 
 
 def _is_explicitly_supported_safe_command(clean: str) -> bool:
     if _CLEAR_OVERLAY_COMMAND.fullmatch(clean):
+        return True
+    if (
+        _READ_ONLY_COMMAND.fullmatch(clean)
+        and not _COMPOUND_COMMAND.search(clean)
+        and not _COMMAND_NEGATION.search(clean)
+        and not contains_password_word(clean)
+    ):
         return True
     match = _CLOSE_APP_COMMAND.fullmatch(clean)
     if not match:

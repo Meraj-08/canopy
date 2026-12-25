@@ -181,6 +181,32 @@ struct VoiceChoiceTests {
         #expect(enabled.selectedMicrophoneUID == "usb-uid")
     }
 
+    @Test func duplicateMicrophoneNamesKeepDistinctUIDs() throws {
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        let devices = [
+            VoiceInputDevice(id: "uid-usb-1", name: "USB Mic"),
+            VoiceInputDevice(id: "uid-usb-2", name: "USB Mic"),
+            VoiceInputDevice(id: "uid-usb-literal", name: "USB Mic (1)"),
+        ]
+        let options = devices.map { SettingsContent.MicrophoneOption(id: $0.id, name: $0.name) }
+        #expect(Set(options.map(\.id)).count == 3)
+        #expect(options[0].id == "uid-usb-1")
+        #expect(options[1].id == "uid-usb-2")
+        #expect(options[2].id == "uid-usb-literal")
+        #expect(options[2].name == "USB Mic (1)")
+
+        let choice = VoiceChoice(defaults: defaults, helper: nil, listMicrophones: { devices })
+        choice.selectMicrophone("uid-usb-literal")
+        #expect(choice.selectedMicrophoneUID == "uid-usb-literal")
+        #expect(choice.activeMicrophoneTitle == "USB Mic (1)")
+        choice.selectMicrophone("uid-usb-2")
+        #expect(choice.selectedMicrophoneUID == "uid-usb-2")
+        #expect(choice.activeMicrophoneTitle == "USB Mic")
+    }
+
     @Test func emergencyStopClearsLivePartialTranscript() throws {
         let name = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: name))
