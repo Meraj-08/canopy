@@ -58,7 +58,10 @@ extension LiveSessionController {
     }
 
     func isSelectedPlannerModel(_ model: PlannerModelSelection) -> Bool {
-        (plannerSwitch.pending?.model ?? preferredPlannerModel) == model
+        guard let selected = plannerSwitch.pending?.model ?? preferredPlannerModel else { return false }
+        // Older versions saved Codex under its other name.
+        return selected.modelID == model.modelID
+            && ModelAccountCheck.canonicalRoute(selected.routeID) == ModelAccountCheck.canonicalRoute(model.routeID)
     }
 
     var plannerLocalOnly: Bool { preferences.effective.localOnly }

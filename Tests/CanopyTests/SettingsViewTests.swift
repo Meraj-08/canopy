@@ -90,6 +90,9 @@ struct SettingsViewTests {
         #expect(data.planCompanies == ["Google", "OpenAI"])
         data.toolsUnverified = [ModelAccountCheck.codex.rawValue]
         #expect(data.planCompanies == ["Google"])
+        data.unfinishedPlans = ["xAI"]
+        #expect(data.planCompanies == ["Google", "xAI"])
+        #expect(data.canDisconnect("Google") && !data.canDisconnect("xAI"))
     }
 
     @Test func onlyTheSharedSignInWarnsAboutOtherApps() {
