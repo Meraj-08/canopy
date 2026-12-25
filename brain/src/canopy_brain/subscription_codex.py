@@ -51,7 +51,7 @@ from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvi
 
 from .codex_profile import Profile, checked_binary, profile_is_private
 from .subscription import (
-    SubscriptionError, finish_cleanup, image_mime_type, plan_isolation_verified, tools_unverified,
+    SubscriptionError, finish_cleanup, image_mime_type, plan_isolation_verified, tools_unverified, within,
 )
 
 
@@ -847,7 +847,7 @@ class SubprocessCodexTransport:
                 pass
         if self._proc.returncode is None:
             try:
-                await asyncio.wait_for(self._proc.wait(), timeout=0.4)
+                await within(0.4, self._proc.wait())
             except asyncio.TimeoutError:
                 try:
                     self._proc.terminate()
@@ -856,16 +856,13 @@ class SubprocessCodexTransport:
                 try:
                     # A token refresh may be finishing. Stay well inside the two seconds
                     # after which the app kills this helper and could leave Codex behind.
-                    await asyncio.wait_for(self._proc.wait(), timeout=0.6)
+                    await within(0.6, self._proc.wait())
                 except asyncio.TimeoutError:
                     _kill_process_group(self._proc)
                     await self._proc.wait()
         if self._stderr_drain is not None:
             self._stderr_drain.cancel()
-            try:
-                await self._stderr_drain
-            except BaseException:
-                pass
+            await asyncio.wait({self._stderr_drain})  # Unlike awaiting it, this never hides a Stop.
 
 
 class CodexAppServerClient:
@@ -926,7 +923,7 @@ class CodexAppServerClient:
 
         try:
             await self._send_frame(frame)
-            return await asyncio.wait_for(fut, timeout=timeout_s)
+            return await within(timeout_s, fut)
         except asyncio.TimeoutError as exc:
             self._pending.pop(req_id, None)
             raise SubscriptionError("timeout", "Codex app-server request timed out.") from exc
@@ -942,7 +939,7 @@ class CodexAppServerClient:
 
     async def next_notification(self, *, timeout_s: float) -> tuple[str, dict[str, Any]] | None:
         try:
-            return await asyncio.wait_for(self._notifications.get(), timeout=timeout_s)
+            return await within(timeout_s, self._notifications.get())
         except asyncio.TimeoutError as exc:
             raise SubscriptionError("timeout", "Codex app-server timed out waiting for event.") from exc
 
@@ -1062,10 +1059,9 @@ class CodexAppServerClient:
         self._closed = True
         self._reader_task.cancel()
         try:
-            await self._reader_task
-        except BaseException:
-            pass
-        await self._transport.aclose()
+            await asyncio.wait({self._reader_task})  # Unlike awaiting it, this never hides a Stop.
+        finally:
+            await self._transport.aclose()
 
 
 class CodexSubscriptionAdapter:
@@ -1663,7 +1659,7 @@ class CodexSubscriptionAdapter:
             start_new_session=True,
         )
         try:
-            code = await asyncio.wait_for(proc.wait(), timeout_s)
+            code = await within(timeout_s, proc.wait())
         except BaseException:
             _kill_process_group(proc)
             await finish_cleanup(proc.wait())

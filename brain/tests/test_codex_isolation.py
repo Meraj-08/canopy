@@ -170,6 +170,123 @@ class ToolLockdownTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any("result" in reply for reply in state["server_request_replies"]))
 
 
+class StopWithReplyTests(unittest.IsolatedAsyncioTestCase):
+    """Python 3.11's ``asyncio.wait_for`` drops a Stop that lands in the same moment as a reply."""
+
+    async def test_stop_that_lands_with_any_reply_never_reaches_the_prompt(self):
+        base, _ = make_standard_handler()
+        seen = []
+
+        async def count(transport, frame):
+            seen.append(frame.get("method"))
+            await base(transport, frame)
+
+        async def run(handler):
+            async def spawn(*_):
+                return FakeCodexTransport(handler)
+
+            async with codex.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+                return await adapter.complete(model="gpt-5.4", system="s", user="u", images=[],
+                                              allow_provider_managed_billing=True)
+
+        self.assertTrue(await run(count))
+        before_prompt = [method for method in seen[:seen.index("turn/start")] if method != "initialized"]
+        self.assertGreater(len(before_prompt), 6)
+
+        for index, method in enumerate(before_prompt):
+            with self.subTest(index=index, method=method):
+                handler, state = make_standard_handler()
+                calls = 0
+
+                async def stop_with_reply(transport, frame):
+                    nonlocal calls
+                    if "id" in frame:
+                        calls += 1
+                        if calls == index + 1:
+                            push = transport.push_frame
+
+                            def together(reply):
+                                # Let the reply resolve the request, and press Stop in the same step.
+                                def deliver():
+                                    pending = clients[0]._pending.pop(reply["id"])
+                                    pending.set_result(reply["result"])
+                                    task.cancel()
+                                asyncio.get_running_loop().call_later(0.002, deliver)
+
+                            transport.push_frame = together
+                            try:
+                                return await handler(transport, frame)
+                            finally:
+                                transport.push_frame = push
+                    await handler(transport, frame)
+
+                clients = []
+                create = codex.CodexAppServerClient
+
+                def remember(transport):
+                    clients.append(create(transport))
+                    return clients[-1]
+
+                with patch.object(codex, "CodexAppServerClient", remember):
+                    task = asyncio.create_task(run(stop_with_reply))
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                self.assertEqual(state["turn_starts"], [])
+
+    async def test_stop_that_lands_with_a_notification_is_kept(self):
+        for steps in range(6):
+            with self.subTest(steps=steps):
+                transport = FakeCodexTransport(AsyncMock())
+                client = codex.CodexAppServerClient(transport)
+                returned = []
+
+                async def wait():
+                    returned.append(await client.next_notification(timeout_s=5))
+                    await asyncio.sleep(5)  # Any later work. A kept Stop ends it here or sooner.
+
+                task = asyncio.create_task(wait())
+                await asyncio.sleep(0.002)
+                client._notifications.put_nowait(("turn/completed", {}))
+                for _ in range(steps):
+                    await asyncio.sleep(0)
+                task.cancel()
+                done, _ = await asyncio.wait({task}, timeout=0.5)
+                self.assertTrue(done, "the Stop was lost")
+                self.assertTrue(task.cancelled())
+                await client.aclose()
+
+    async def test_stop_that_lands_as_sign_out_ends_is_kept(self):
+        for steps in range(4):
+            with self.subTest(steps=steps):
+                exited = asyncio.get_running_loop().create_future()
+                proc = AsyncMock(returncode=0)
+
+                async def wait():
+                    return await asyncio.shield(exited)
+
+                proc.wait = wait
+                with patch.object(codex, "plan_isolation_verified", return_value=True), \
+                        patch.object(codex, "checked_binary", return_value=True), \
+                        patch.object(asyncio, "create_subprocess_exec", return_value=proc), \
+                        tempfile.TemporaryDirectory() as folder:
+                    home = Path(folder)
+                    workdir = AsyncMock(codex_home=home)
+                    workdir.name = folder
+                    adapter = codex.make_adapter(binary_path="/bin/codex")
+                    task = asyncio.create_task(adapter._run_logout(workdir, 5))
+                    await asyncio.sleep(0.01)
+                    exited.set_result(0)
+                    for _ in range(steps):
+                        if task.done():
+                            break
+                        await asyncio.sleep(0)
+                    if task.done():
+                        continue  # It finished before Stop arrived.
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+
 @unittest.skipUnless(os.name == "posix", "process groups and directory locks")
 class LivePathTests(unittest.IsolatedAsyncioTestCase):
     """The live code path with a fake executable in place of Codex."""

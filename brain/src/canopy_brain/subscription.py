@@ -6,10 +6,12 @@ import os
 import time
 from contextlib import asynccontextmanager
 from importlib import import_module
-from typing import Any, AsyncIterator, Awaitable, Protocol
+from typing import Any, AsyncIterator, Awaitable, Protocol, TypeVar
 
 from .provider_routes import Billing, Identity, RouteEvidence, discover_routes
 from .subscription_isolation import canonical_route_id, sandbox_self_test
+
+T = TypeVar("T")
 
 SUBSCRIPTION_ROUTES = frozenset(
     route.id for route in discover_routes() if route.identity is Identity.SUBSCRIPTION
@@ -137,6 +139,12 @@ async def logout(route_id: str) -> None:
     if hook is None:
         raise SubscriptionError("unsupported", "Canopy cannot sign out of this provider.")
     await hook(env=_provider_environment())
+
+
+async def within(seconds: float, work: Awaitable[T]) -> T:
+    """``asyncio.wait_for`` without its Python 3.11 bug, which loses a Stop that lands with the reply."""
+    async with asyncio.timeout(seconds):
+        return await work
 
 
 async def finish_cleanup(work: Awaitable[Any]) -> Any:
