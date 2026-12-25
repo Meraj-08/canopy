@@ -64,6 +64,13 @@ final class ModelConnections: ObservableObject {
     @Published var failed: String?
     /// How the last Disconnect or Sign out went.
     @Published private(set) var planMessage: String?
+    private(set) var messagePlan: ModelAccountCheck?
+    enum Ending { case disconnect, signOut }
+    /// What failed and can be tried again, by company. The plan itself is already off.
+    @Published private(set) var unfinished: [String: Set<Ending>] = [:]
+    /// Companies whose Disconnect or Sign out is still running.
+    var endingCompanies: Set<String> { Set(endings.keys.map(\.recipient)) }
+    @Published private var endings: [ModelAccountCheck: Task<Void, Never>] = [:]
     /// An online backup that stopped being one because the new model stays on this Mac.
     @Published var droppedBackup: String?
 
@@ -245,10 +252,12 @@ final class ModelConnections: ObservableObject {
     @discardableResult
     func use(_ id: String, agreed now: Bool, as purpose: Purpose = .main) -> Task<Void, Never>? {
         guard check == nil, let entry = entry(id), entry.canUse, let model = entry.selection else { return nil }
+        if let plan = ModelAccountCheck(rawValue: id), endings[plan] != nil { return nil }
         if entry.company != nil {
             guard now || agreed.contains(id) else { return nil }
             agreed.insert(id)
         }
+        clearMessage(for: id)
         retryPurpose[id] = purpose
         let token = UUID(), before = entry.row.state
         failed = nil
@@ -362,8 +371,10 @@ final class ModelConnections: ObservableObject {
 
     @discardableResult
     func signIn(_ id: String) -> Task<Void, Never>? {
-        guard let plan = ModelAccountCheck(rawValue: id), entry(id)?.toolsUnverified == false else { return nil }
+        guard let plan = ModelAccountCheck(rawValue: id), entry(id)?.toolsUnverified == false,
+              endings[plan] == nil else { return nil }
         guard (plan == .codex || plan == .antigravity), !session.isRunning, !session.liveEnabled, states[id] != .checking else { return nil }
+        clearMessage(for: id)
         if plan == .codex { codexMessage = nil }
         states[id] = .checking
         show()
@@ -442,18 +453,26 @@ final class ModelConnections: ObservableObject {
     @discardableResult
     func disconnect(_ company: String) -> Task<Void, Never>? {
         guard let plan = ModelAccountCheck(company: company) else { removePlan(company); return nil }
-        return end(plan, done: plan.disconnectedMessage) { try await $0.disconnect(plan); return nil }
+        return end(plan, .disconnect, done: plan.disconnectedMessage) { try await $0.disconnect(plan); return nil }
     }
 
     /// The screen asked first, because this can reach the company's other apps.
     @discardableResult
     func signOut(_ plan: ModelAccountCheck) -> Task<Void, Never> {
-        end(plan, done: plan.signedOutMessage) { try await $0.signOut(plan) }
+        end(plan, .signOut, done: plan.signedOutMessage) { try await $0.signOut(plan) }
     }
 
-    private func end(_ plan: ModelAccountCheck, done: String,
+    /// A finished message is out of date once the user signs in or chooses that plan again.
+    private func clearMessage(for id: String) {
+        guard messagePlan?.rawValue == id else { return }
+        planMessage = nil
+        messagePlan = nil
+    }
+
+    private func end(_ plan: ModelAccountCheck, _ ending: Ending, done: String,
                      _ work: @escaping @Sendable (any ModelChecking) async throws -> String?) -> Task<Void, Never> {
-        let id = plan.rawValue
+        if let running = endings[plan] { return running }
+        let id = plan.rawValue, company = plan.recipient
         if check?.row == id { stopCheck() }
         // A sign-in check still running would hold the plan's lock.
         lookup?.task.cancel()
@@ -464,10 +483,15 @@ final class ModelConnections: ObservableObject {
         failed = nil
         planMessage = nil
         if plan == .codex { codexMessage = nil }
-        return Task { [weak self, checks] in
+        messagePlan = plan
+        // Listed until it works, so the button is still there for another try.
+        unfinished[company, default: []].insert(ending)
+        let task = Task { [weak self, checks] in
             let message: String
+            var finished = false
             do {
                 message = try await work(checks) ?? done
+                finished = true
             } catch let problem as PlanProblem {
                 message = problem.message
             } catch {
@@ -475,9 +499,17 @@ final class ModelConnections: ObservableObject {
                     ?? "Canopy stopped using \(plan.toolName), but couldn’t finish. Try again."
             }
             guard let self else { return }
+            self.endings[plan] = nil
+            if finished {
+                // Signing out also covers a Disconnect that failed earlier, but not the reverse.
+                if ending == .disconnect { self.unfinished[company]?.remove(.disconnect) } else { self.unfinished[company] = nil }
+                if self.unfinished[company]?.isEmpty == true { self.unfinished[company] = nil }
+            }
             self.planMessage = message
             self.look()
         }
+        endings[plan] = task
+        return task
     }
 
     /// Stops the plan at once. Using it again shows the sheet again.
@@ -569,7 +601,11 @@ actor LiveModelChecks: ModelChecking {
         if plan == .codex {
             // Codex's own helper ends the session with OpenAI first, then removes the sign-in.
             do { try await CodexDevice.run(root: root, logout: true) { _ in } }
-            catch let error as CodexDevice.Failure { throw PlanProblem(message: error.message) }
+            catch let error as CodexDevice.Failure {
+                // The sign-in is off this Mac. Only OpenAI's side is unconfirmed, so there is nothing to retry.
+                if error.message.hasSuffix("End the session in ChatGPT settings.") { return error.message }
+                throw PlanProblem(message: error.message)
+            }
             return nil
         }
         let report = try? await PlannerProviderUtility.run(.logout, routeID: plan.rawValue, repoRoot: root)
@@ -581,7 +617,7 @@ actor LiveModelChecks: ModelChecking {
         let removed = try await Task.detached { try DataRemovalService.removePlanFolder(plan) }.value
         // `local_only`: the helper removed Canopy's sign-in, but the company did not confirm ending it.
         guard report?.code == "signed_out" || report?.code == "local_only" || removed > 0 else {
-            throw PlanProblem(message: "Canopy has no \(plan.toolName) sign-in of its own to remove.")
+            return "Canopy has no \(plan.toolName) sign-in of its own to remove."
         }
         return report?.code == "local_only" ? report?.problem : nil
     }

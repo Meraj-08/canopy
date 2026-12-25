@@ -69,12 +69,16 @@ extension SettingsScreen {
                 ForEach(content.planCompanies, id: \.self) { company in
                     if company != content.planCompanies.first { RowDivider() }
                     SettingRow(company) {
-                        if content.agreements.contains(company) {
-                            Button("Disconnect") { send(.removePlan(company)) }.accessibilityLabel("Disconnect \(company) plan")
-                        }
-                        if let plan = ModelAccountCheck(company: company) {
-                            Button("Sign out", role: .destructive) { signingOut = plan }.buttonStyle(.canopyDanger)
-                                .accessibilityLabel("Sign out of \(plan.toolName)")
+                        if content.endingPlans.contains(company) {
+                            BusyRing()
+                        } else {
+                            if content.canDisconnect(company) {
+                                Button("Disconnect") { send(.removePlan(company)) }.accessibilityLabel("Disconnect \(company) plan")
+                            }
+                            if let plan = ModelAccountCheck(company: company) {
+                                Button("Sign out", role: .destructive) { signingOut = plan }.buttonStyle(.canopyDanger)
+                                    .accessibilityLabel("Sign out of \(plan.toolName)")
+                            }
                         }
                     }
                 }

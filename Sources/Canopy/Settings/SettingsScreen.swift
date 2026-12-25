@@ -52,6 +52,10 @@ struct SettingsContent {
     var agreements: [String] = [] // Companies
     /// How the last Disconnect or Sign out went.
     var planMessage: String?
+    /// Companies whose Disconnect or Sign out is running, or failed and can be tried again.
+    var endingPlans: Set<String> = []
+    var unfinishedPlans: Set<String> = []
+    var unfinishedDisconnects: Set<String> = []
     var creditNotices: [String: String] = [:]
     var savedKeys: Set<String> = []
     /// Exact models independently checked by the host, including upstream recipient checks.
@@ -126,7 +130,7 @@ struct SettingsContent {
         return rows.filter { $0.state != .unsupported && !(plans.contains($0.id) && $0.company == "Anthropic") }
     }
 
-    /// Companies whose plan Canopy uses or found signed in. Each can be signed out.
+    /// Companies whose plan Canopy uses, found signed in, or has not finished ending. Each can be signed out.
     var planCompanies: [String] {
         let signedIn = rows.filter { row in
             guard ModelAccountCheck(rawValue: row.id) != nil, !toolsUnverified.contains(row.id) else { return false }
@@ -135,7 +139,12 @@ struct SettingsContent {
             default: return false
             }
         }.compactMap(\.company)
-        return agreements + signedIn.filter { !agreements.contains($0) }
+        let others = Set(signedIn).union(unfinishedPlans).subtracting(agreements)
+        return agreements + others.sorted()
+    }
+
+    func canDisconnect(_ company: String) -> Bool {
+        agreements.contains(company) || unfinishedDisconnects.contains(company)
     }
 
     var alternatives: [ModelRow] {

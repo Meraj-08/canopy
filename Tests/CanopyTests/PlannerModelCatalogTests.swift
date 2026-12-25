@@ -51,6 +51,11 @@ struct PlannerModelCatalogTests {
         let session = LiveSessionController(defaults: defaults, foreground: { nil }, preferences: preferences)
         // Missing this once meant a plan could skip the plan consent check.
         #expect(session.isSubscriptionModel(model) && session.isSupportedSubscriptionModel(model))
+        for name in ["codex-app-server", "codex-acp"] {
+            #expect(session.isSelectedPlannerModel(.init(routeID: name, modelID: "chat")))
+            #expect(!session.isSelectedPlannerModel(.init(routeID: name, modelID: "other")))
+        }
+        #expect(!session.isSelectedPlannerModel(.init(routeID: "openai", modelID: "chat")))
         let snapshot = CanopyDiagnosticsModel.snapshot(
             liveSession: session, defaults: defaults,
             permissions: PermissionSnapshot(screenRecording: false, accessibility: false, microphone: false, inputMonitoring: false))

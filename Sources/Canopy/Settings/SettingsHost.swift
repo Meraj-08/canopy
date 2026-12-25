@@ -141,7 +141,6 @@ final class SettingsHost: ObservableObject {
         // OpenRouter models can't be checked yet, so a new key would do nothing. A saved one can be removed.
         next.keyCompanies = KeySheet.companies + (connections.savedKeys.contains("OpenRouter") ? ["OpenRouter"] : [])
         next.droppedBackup = connections.droppedBackup
-        next.planMessage = connections.planMessage
         next.retired = saved.retiredModel.map(RunReceipt.friendlyModelName)
         next.online = session.onlineConfirmation
         next.chooseAgain = session.preferences.effective.needsRouteSelection == true
@@ -160,6 +159,12 @@ final class SettingsHost: ObservableObject {
         }
         next.agreements = Set([main, session.plannerFallback].compactMap { $0 }.filter(ModelIdentity.isPlan)
             .compactMap { ModelIdentity($0).company }).sorted()
+        // The panel's picker can choose a plan too, so check what is really in use.
+        let inUse = connections.messagePlan.map { next.agreements.contains($0.recipient) } ?? false
+        next.planMessage = inUse ? nil : connections.planMessage
+        next.endingPlans = connections.endingCompanies
+        next.unfinishedDisconnects = Set(connections.unfinished.filter { $0.value.contains(.disconnect) }.keys)
+        next.unfinishedPlans = Set(connections.unfinished.keys)
     }
 
     /// Plans have one row. Other models have one row each.
