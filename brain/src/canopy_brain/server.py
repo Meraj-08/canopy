@@ -53,6 +53,7 @@ from .protocol import (
     MediaKind,
     MediaRequirement,
     SameLabel,
+    Selection,
     decode_media_frame,
     verify_owner_proof,
 )
@@ -222,6 +223,7 @@ class BrainSession:
         self.observation_invalidated = asyncio.Event()
         self.scope_id: str | None = None
         self.scan_status: str | None = None
+        self.selections: tuple[Selection, ...] = ()
         self.transient_layer: str | None = None
         self.guidance_revision: str | None = None
         self.frame_observation = -1
@@ -548,7 +550,9 @@ class BrainSession:
         window_bounds: tuple[float, float, float, float] | None = None,
         clear_hold: bool = True,
         clear_revoked: bool = True,
+        selections: tuple[Selection, ...] = (),
     ) -> None:
+        self.selections = selections
         self.guidance_revision = None
         if self.mode == ExecutionMode.GUIDE and isinstance(guidance_revision, str):
             try:
@@ -2836,6 +2840,8 @@ class CanopyBrainServer:
                         window_bounds=bounds_tuple,  # type: ignore[arg-type]
                         clear_hold=not held_flag,
                         clear_revoked=not revoked_flag,
+                        selections=(Selection.list_from_wire(env.data.get("selections"))
+                                    if session.general_act else ()),
                     )
                     if held_flag:
                         session.hold_capture(omission_str or "capture_held", new_generation=obs_gen)

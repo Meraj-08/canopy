@@ -111,14 +111,18 @@ public struct DesktopObservation: Sendable {
     public let scopeID: UUID
     public let scanStatus: String
     public let layer: String?
+    /// Set only in general sessions. Untrusted text, never an input target.
+    public let selections: [AXSelection]
 
     init(bundleID: String, elements: [AXElementSnapshot], scopeID: UUID = UUID(),
-         scanStatus: String = AXScanStatus.complete.rawValue, layer: String? = nil) {
+         scanStatus: String = AXScanStatus.complete.rawValue, layer: String? = nil,
+         selections: [AXSelection] = []) {
         self.bundleID = bundleID
         self.elements = elements
         self.scopeID = scopeID
         self.scanStatus = scanStatus
         self.layer = layer
+        self.selections = selections
     }
 
     var focusedEditor: AXElementSnapshot? {
@@ -690,9 +694,17 @@ public final class DesktopActionExecutor {
         let current = readSurface(root: root, window: win, pid: target.processIdentifier)
         surface = current
         if previousScope != current { scopeID = UUID() }
-        let deadline = ContinuousClock.now + .milliseconds(generalActions ? 700 : 450)
+        let started = ContinuousClock.now
+        let deadline = started + .milliseconds(generalActions ? 700 : 450)
+        // Looking for more form controls must leave time to check their names.
+        let discovery = started + .milliseconds(generalActions ? 250 : 160)
         let scanLimit = generalActions ? Self.generalScanLimit : 160
-        let scan = AXTraversal.scan([win], limit: scanLimit, withinBudget: { .now < deadline }, children: children)
+        func readTree(_ node: AXUIElement) -> AXTraversal<AXUIElement> {
+            AXTraversal.scanForForms(node, limit: scanLimit, withinBudget: { .now < deadline },
+                                     withinDiscovery: { .now < discovery },
+                                     role: { $0.string(kAXRoleAttribute) }, children: children)
+        }
+        let scan = readTree(win)
         let layer = transientLayer(root: root, window: win, observed: scan, deadline: deadline)
         activeLayer = layer.0
         if let activeLayer {
@@ -702,8 +714,7 @@ public final class DesktopActionExecutor {
         layerStatus = layer.1
         let selectedScan: AXTraversal<AXUIElement>
         if let active = layer.0, scan.nodes.first != active {
-            selectedScan = AXTraversal.scan([active], limit: scanLimit, withinBudget: { .now < deadline },
-                                            children: children)
+            selectedScan = readTree(active)
         } else {
             selectedScan = scan
         }
@@ -738,7 +749,8 @@ public final class DesktopActionExecutor {
         }
         // The Brain reads at most this many. Names are still compared across all.
         let allControls = found.controls
-        let controls = Array(allControls.prefix(Self.generalControlLimit))
+        let controls = AXFormRank.choose(allControls, limit: Self.generalControlLimit, focused: focused,
+                                         role: { $0.string(kAXRoleAttribute) })
         hasSensitiveWord = !found.worded.isEmpty
         let listed: AXScanStatus = selectedScan.status == .complete && controls.count < allControls.count
             ? .truncated : selectedScan.status
@@ -845,8 +857,17 @@ public final class DesktopActionExecutor {
                   let resolved = VerifiedTarget.adaptiveAXScope(scope) {
             boundScope = resolved
         }
+        // Optional detail with its own short allowance. It never costs the observation.
+        let selections: [AXSelection]
+        if generalActions, !visualHold, !requiresHuman, !hasSecureControl {
+            let allowance = min(deadline, .now + .milliseconds(120))
+            selections = found.selections(reader: reader, withinBudget: { .now < allowance && !Task.isCancelled })
+        } else {
+            selections = []
+        }
         let observation = DesktopObservation(bundleID: bundle, elements: visualHold ? [] : elements, scopeID: scopeID,
-                                             scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole)
+                                             scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole,
+                                             selections: selections)
         if !visualHold {
             lastObservation = observation
             lastObservationScope = boundScope
@@ -1064,7 +1085,22 @@ public final class DesktopActionExecutor {
               parent: {
                   AXUIElementSetMessagingTimeout($0, 0.04)
                   return $0.element(kAXParentAttribute)
-              }, children: children, acceptsText: { $0.acceptsText })
+              }, children: children, acceptsText: { $0.acceptsText },
+              selected: { Self.selected($0, attribute: $1, limit: $2) })
+    }
+
+    private static func selected(_ element: AXUIElement, attribute: String, limit: Int) -> AXSelectedNodes<AXUIElement>? {
+        AXUIElementSetMessagingTimeout(element, 0.04)
+        var count: CFIndex = 0
+        guard AXUIElementGetAttributeValueCount(element, attribute as CFString, &count) == .success else { return nil }
+        guard count > 0, limit > 0 else { return .init(entries: [], count: max(0, count)) }
+        var values: CFArray?
+        guard AXUIElementCopyAttributeValues(element, attribute as CFString, 0, min(limit, count), &values) == .success,
+              let nodes = values as? [AXUIElement], nodes.count == min(limit, count) else { return nil }
+        return .init(entries: nodes.map { node in
+            AXUIElementSetMessagingTimeout(node, 0.04)
+            return .init(node: node, index: (node.read(kAXIndexAttribute) as? NSNumber)?.intValue)
+        }, count: count)
     }
 
     /// Look at the window again and require the same controls with the same
@@ -3021,6 +3057,7 @@ struct AXReadBudget {
                      frame: { available ? reader.frame($0) : nil },
                      parent: { available ? reader.parent($0) : nil },
                      children: { available ? reader.children($0, $1) : ([], .unavailable) },
-                     acceptsText: { !available || reader.acceptsText($0) })
+                     acceptsText: { !available || reader.acceptsText($0) },
+                     selected: { available ? reader.selected($0, $1, $2) : nil })
     }
 }

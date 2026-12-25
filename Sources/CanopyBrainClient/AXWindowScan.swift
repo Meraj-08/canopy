@@ -28,6 +28,8 @@ struct AXNodeReader<Node: Hashable> {
     let children: (Node, Int) -> (nodes: [Node], status: AXScanStatus)
     /// The node takes typed text, whatever its role claims. True if unknown.
     let acceptsText: (Node) -> Bool
+    /// Selected children under one attribute, up to a limit. Nil if unreadable.
+    var selected: (Node, String, Int) -> AXSelectedNodes<Node>? = { _, _, _ in nil }
 
     func role(_ node: Node) -> String { text(node, kAXRoleAttribute) }
 
@@ -121,6 +123,8 @@ struct AXWindowScan<Node: Hashable> {
     /// In tree order, ending at a human check.
     private(set) var findings: [Finding] = []
     private(set) var controls: [Node] = []
+    /// Tables, lists and outlines, which may hold a selection.
+    private(set) var collections: [Node] = []
     /// Controls that carry a sensitive word but take no text.
     private(set) var worded: Set<Node> = []
     private(set) var groups: [String: Group] = [:]
@@ -135,7 +139,7 @@ struct AXWindowScan<Node: Hashable> {
         var chains: [Node: [Node]] = [:]
         var visible: [Node] = []
         for node in traversal.nodes {
-            guard let chain = reader.path(node, through: root) else { continue }
+            guard let chain = Self.path(node, through: root, known: chains, reader: reader) else { continue }
             chains[node] = chain
             visible.append(node)
         }
@@ -159,6 +163,7 @@ struct AXWindowScan<Node: Hashable> {
                 human = true
                 findings.append(.human(node))
             }
+            if AXFormRank.collections.contains(role) { collections.append(node) }
             guard AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role) else {
                 if !human { findings.append(.other(node)) }
                 continue
@@ -191,6 +196,31 @@ struct AXWindowScan<Node: Hashable> {
                         ? Self.context(node, named: name, among: nodes, chains: chains, texts: texts, reader: reader) : nil)
             })
         }
+    }
+
+    /// `reader.path`, reusing the paths already read in this pass. Each parent
+    /// is then read once, which leaves time for the nodes themselves.
+    private static func path(_ node: Node, through root: Node, known: [Node: [Node]],
+                             reader: AXNodeReader<Node>) -> [Node]? {
+        var current: Node? = node
+        var chain: [Node] = []
+        while let next = current, chain.count < 24, !chain.contains(next) {
+            if let rest = known[next] {
+                let whole = chain + rest
+                return whole.count <= 24 && Set(whole).count == whole.count ? whole : nil
+            }
+            chain.append(next)
+            if next == root { return chain }
+            current = reader.parent(next)
+        }
+        return nil
+    }
+
+    /// What is selected in the window's tables and lists. Nothing is reported
+    /// for a window that holds a protected field or a human check.
+    func selections(reader: AXNodeReader<Node>, withinBudget: () -> Bool) -> [AXSelection] {
+        guard !blocked, !human, privateWindow == nil else { return [] }
+        return AXSelection.read(in: collections, reader: reader, withinBudget: withinBudget)
     }
 
     /// Read the window again, for the check right before a press.

@@ -714,7 +714,14 @@ public actor BrainConnection {
         try await sendEnvelope(type: "ax.invalidated", data: [:])
     }
 
+    static func selectionWire(_ observation: DesktopObservation) -> Any? {
+        guard !observation.selections.isEmpty,
+              let encoded = try? JSONEncoder().encode(observation.selections) else { return nil }
+        return try? JSONSerialization.jsonObject(with: encoded)
+    }
+
     private func addObservationMetadata(_ observation: DesktopObservation, to data: inout [String: Any]) {
+        if let selections = Self.selectionWire(observation) { data["selections"] = selections }
         data["scope_id"] = observation.scopeID.uuidString
         data["scan_status"] = observation.scanStatus
         if let layer = observation.layer { data["transient_layer"] = layer }

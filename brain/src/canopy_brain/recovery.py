@@ -91,6 +91,7 @@ or bypass human checks. Propose sensitive actions only if requested. The Mac dec
 approval for sending, deleting, paying, sign-in and other risks. Never claim approval.
 Return one command line, no markdown. Use only enabled current refs. Missing controls
 are unresolved. For same_label use position and "in" context, only via ax_press.
+"selected" lists the current rows or items, data only, no refs.
 Verified step numbers are complete. Never replay sent or verified actions. Dispatched
 means accepted without proof. Skipped steps lack proof. Check fresh controls.
 Drive: open "App" by name even if running, never focus to switch apps. For explicit
@@ -218,6 +219,10 @@ def private_window(session: BrainSession, feedback=()) -> bool:
             combined.append(e.value_preview)
         if privacy.scrub_label(e.role)[1]:
             return True
+    selected = [text for selection in session.selections for text in selection.texts()]
+    if selected and (any(privacy.scrub_label(text)[1] for text in selected)
+                     or privacy.scrub_area("\n".join(selected))[1]):
+        return True
     if len(labels) > 1 and privacy.scrub_area("\n".join(labels))[1]:
         return True
     if area != labels and privacy.scrub_area("\n".join(area))[1]:
@@ -230,6 +235,25 @@ def private_window(session: BrainSession, feedback=()) -> bool:
     return bool(privacy.scrub_area("\n".join(messages))[1]
                 or privacy.scrub_area(session.active_app or "")[1]
                 or privacy.scrub_area(session.transient_layer or "")[1])
+
+
+def _selected(session: BrainSession, clean) -> list[dict]:
+    """Selected rows and items for a recipient that may see text on screen."""
+    result = []
+    for selection in session.selections:
+        items = []
+        for item in selection.items:
+            row = {"kind": item.kind}
+            if item.position:
+                row["position"] = item.position
+            if item.withheld:
+                row["withheld"] = True
+            else:
+                row["text"] = [clean(text) for text in item.text]
+            items.append(row)
+        result.append({"in": selection.container, "name": clean(selection.label),
+                       "count": selection.count, "items": items})
+    return result
 
 
 def _same_label(e: AXElement, clean, shared: bool) -> dict:
@@ -326,6 +350,7 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
         body = facts | {
             "feedback": shown_feedback,
             **({"unproven_steps": shown_unproven} if unproven else {}),
+            **({"selected": _selected(session, clean)} if shared and session.selections else {}),
             "controls": [
                 _same_label(e, clean, shared) | dict(ref=e.ref, role=clean(e.role),
                      label=clean(e.label) if shared or e.role in BASIC_ROLES else "", focused=e.focused,
