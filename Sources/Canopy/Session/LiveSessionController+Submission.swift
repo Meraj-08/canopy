@@ -25,6 +25,13 @@ extension LiveSessionController {
         let arrived = ResponseTiming.uptimeMs()
         guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if notes == nil, resuming == nil, requiredReviewTarget == nil {
+            switch handleLiveCorrection(trimmed, mode: mode) {
+            case .handled: return true
+            case .reviewDraft: return false
+            case .unrecognized: break
+            }
+        }
         let continuation = trimmed.lowercased() == "resume"
         if continuation, let pendingCorrection, !admitRequest(pendingCorrection) { return false }
         if notes == nil, resuming == nil, requiredReviewTarget == nil,
@@ -50,9 +57,11 @@ extension LiveSessionController {
             }
             return true
         }
-        guard hudVisible != false, !trimmed.isEmpty, !isRunning, !nativeActionPending,
+        guard hudVisible != false, correctionPhase == .idle, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }
-        if micEnabled { emergencyStop(reason: "Switched to typed input") }
+        if micEnabled && (!isLiveStreaming || mode != activeMode || continuation) {
+            emergencyStop(reason: "Switched to typed input")
+        }
         let target = foreground()
         if let requiredReviewTarget, target != requiredReviewTarget || !voiceDraftPrivacyAllowed {
             statusLine = "Voice suggestion expired. Type a new request."
@@ -79,6 +88,7 @@ extension LiveSessionController {
                 statusLine = "Change staged. Type Resume to continue."
                 return true
             }
+            guard !reviewUnresolvedDriveIntent() else { return false }
             guard drivePause.allowsResume(confirmed: confirmedResume) else {
                 if pausedTask == nil { discardPausedTask() }
                 statusLine = pausedTask == nil ? "The paused task expired." : "Review the remaining steps before continuing."
@@ -142,7 +152,15 @@ extension LiveSessionController {
         lessonResume = resuming
         let correction = continuation ? pendingCorrection : nil
         awaitingCorrection = correction != nil
-        if !continuation { pendingCorrection = nil }
+        if !continuation {
+            pendingCorrection = nil
+            resumeLiveMicrophone = false
+        }
+        if continuation, let shared = correctionScreenTarget, target == shared,
+           PermissionManager.currentSnapshot().screenRecording {
+            configureScreenCapture(shared)
+        }
+        correctionScreenTarget = nil
         enterTask(resuming: continuation, lessonHandoff: resuming != nil)
         pauseExpiry?.cancel()
         progressID = nil
@@ -167,7 +185,7 @@ extension LiveSessionController {
     static func isMidTaskCorrection(_ text: String) -> Bool {
         let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
-        let pattern = #"^(?:(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s*,\s*\S|(?:actually|instead)\s+use\s+\S|(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s+.+(?:कर\s*दो|करो|वाला|वाली|kar\s*do|karo|wala|wali|instead)\s*[.!।]?$)"#
+        let pattern = #"^(?:(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s*,\s*\S|(?:actually|instead)\s+(?:use|make|draw|change|move|open|select|replace|skip)\s+\S|(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s+.+(?:कर\s*दो|करो|वाला|वाली|kar\s*do|karo|wala|wali|instead)\s*[.!।]?$)"#
         return lower.range(of: pattern, options: .regularExpression) != nil
     }
 
@@ -270,7 +288,7 @@ extension LiveSessionController {
                     )
                 }
             } catch {
-                guard requestedGeneration == generation, currentTurn === requestedTurn else { return }
+                guard requestedGeneration == generation, currentTurn === requestedTurn, correctionPhase == .idle else { return }
                 noteTextEditFailure(predicate)
                 if lessonResume != nil { return emergencyStop(reason: "Couldn’t resume the lesson in Drive") }
                 overlayController.clearGuidance()

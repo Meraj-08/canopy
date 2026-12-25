@@ -241,6 +241,38 @@ class DismissalReview(ReviewFixture):
         await self.status("blocked")  # No action.execute, even for inspection.
         self.session.router.stream_plan.assert_not_awaited()
 
+    async def test_live_pause_resumes_revised_goal_on_fresh_socket(self):
+        self.observe_target()
+
+        async def pending(**kw):
+            await asyncio.Future()
+
+        self.session.router.stream_plan = pending
+        self.post("input.text.append", text="Prepare a draft for Friday")
+        await self.read("task.started")
+        token = (await self.read("task.progress")).data["id"]
+        self.post("task.pause")
+        await self.read("task.pausing")
+        self.assertEqual((await self.read("task.paused")).data, {"resume_id": token, "uncertain": False})
+
+        await self.reconnect("corrected")
+        self.target["scope_id"] = "22222222-2222-2222-2222-222222222222"
+        self.post("ax.elements", **self.target)
+        planned = AsyncMock(return_value=("local:fixture", ['say "Check the draft"'], 1))
+        self.session.router.stream_plan = planned
+        self.post("task.resume", resume_id=token, text="resume", correction="Actually, use Saturday")
+        await self.read("task.started")
+        inspect = (await self.read("action.execute")).data
+        self.assertEqual(inspect["kind"], "inspect")
+        self.post("ax.elements", **self.target, cmd_id=inspect["cmd_id"])
+        self.post("action.result", cmd_id=inspect["cmd_id"], ok=True, verified=True, evidence="Fresh target")
+        progress = await self.read("task.progress")
+        self.assertNotEqual(progress.data["id"], token)
+        self.assertIn("Saturday", progress.data["steps"][0]["request"])
+        await self.read("task.updated")
+        self.assertTrue(planned.await_count)
+        self.assertNotIn(token, self.server.paused)
+
     async def test_dismiss_paused(self):
         token = await self.pause_and_reconnect()
         self.post("task.dismiss", resume_id=token)

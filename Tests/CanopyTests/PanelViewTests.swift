@@ -557,6 +557,9 @@ struct PanelViewTests {
         #expect(shown.composerCorrects)
         #expect(PanelCopy.recipients(state) == "A task may go to OpenAI, and to a backup model whose company Canopy can't tell.")
         #expect(state.recipientLine.text?.contains("OpenAI") == true)
+        state.task.state = .ended(.paused(until: Date(timeIntervalSince1970: 1_800)))
+        #expect(PanelPresentation(state: state, mode: .act).composerCorrects)
+        state.task.state = .working
         state.canCorrect = false
         state.task.blocker = .passwordOnScreen
         #expect(!PanelPresentation(state: state, mode: .act).showsComposer)

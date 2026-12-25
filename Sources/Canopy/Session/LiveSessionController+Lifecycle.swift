@@ -31,7 +31,17 @@ extension LiveSessionController {
         }
     }
 
-    func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false) {
+    func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false,
+                       preservingCorrection: Bool = false, unresolvedEffect: Bool = false) {
+        correctionTimeout?.cancel()
+        correctionTimeout = nil
+        correctionPhase = .idle
+        correctionFromText = false
+        if !preservingCorrection {
+            correctionScreenTarget = nil
+            resumeLiveMicrophone = false
+        }
+        nativeExecution?.cancel()
         authority?.revoke()
         let cursorDismissReason: AgentCursorLifecycle.DismissReason = takeover
             ? .takeover
@@ -45,9 +55,9 @@ extension LiveSessionController {
         clearLesson()
         pipWatch.dismiss()
         interruptedEdit = nil
-        let unresolved = authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
+        let unresolved = unresolvedEffect || authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
         let usedAppNotes = currentTurn?.usedAppNotes == true
-        pauseExpiry?.cancel()
+        if !preservingCorrection { pauseExpiry?.cancel() }
         if takeover, !usedAppNotes, !unresolved, taskStarted, let progressID {
             drivePause.hold(progressID)
             pauseExpiry = Task { [weak self] in
@@ -56,7 +66,7 @@ extension LiveSessionController {
                 self.discardPausedTask()
                 self.statusLine = "The paused task expired."
             }
-        } else {
+        } else if !preservingCorrection {
             drivePause.stop()
         }
         progressID = nil
@@ -77,8 +87,11 @@ extension LiveSessionController {
             } else {
                 taskView.state = .ended(pausedTask != nil ? .takenOver : .stopped)
             }
-        } else if taskState == .ended(.takenOver) && pausedTask == nil {
-            taskView.state = .ended(.stopped)
+        } else if pausedTask == nil {
+            switch taskState {
+            case .ended(.takenOver), .ended(.paused): taskView.state = .ended(.stopped)
+            default: break
+            }
         }
         settleCorrection(accepted: false)
         if reviewedVoice.isActive { reviewedVoice.stop() }

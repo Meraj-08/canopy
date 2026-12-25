@@ -741,7 +741,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         for row in task.verified_prefix:
             if not advance_step(task.steps, row, cursor):
                 task.resumable = False
-                break
+                task.status = "blocked"
+                task.summary = "The verified steps no longer match. Check the target before starting a new request."
+                return {"task": task.to_dict(), "results": []}
             cursor += 1
             receipts.append(row)
             history.append(dict(action=row["action"], status="verified", after=row["after"]))

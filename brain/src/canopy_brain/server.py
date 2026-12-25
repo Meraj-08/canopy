@@ -35,7 +35,7 @@ from .goal_check import APP_NAMES, normalize_app
 from .guardrails import PromptInjectionGuard
 from .instant import direct_request, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
-from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop
+from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop, split_wake_prefix
 from .live import LiveConfig, LiveSession, LiveState
 from .realtime.hints import DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
@@ -2289,13 +2289,61 @@ class CanopyBrainServer:
                 return None
             if session.pending_effect:
                 session.pending_effect = replace(session.pending_effect, interrupted=True)
-            worker.cancel()
+            if not worker.cancelling():
+                worker.cancel()
             if session.review:
                 session.review.invalidate()
             for task in session.tasks.values():
                 if task.status in ("running", "waiting_confirm"):
                     task.status = "stopped"
             return worker
+
+        # A paused socket can deliver settled local speech, but cannot admit another turn.
+        # Resumption uses a new socket with a fresh observation and new permits.
+        correction_paused = False
+        pause_job: asyncio.Task | None = None
+
+        def pause_for_correction() -> asyncio.Task | None:
+            nonlocal correction_paused, accept_screen, screen_binding, pause_job
+            if correction_paused or session.stopped:
+                return pause_job
+            correction_paused = True
+            accept_screen = False
+            screen_binding = None
+            session.latest_frame_jpeg = None
+            if idle_switch and not idle_switch.done():
+                idle_switch.cancel()
+            task = next(reversed(session.tasks.values()), None)
+            pending = cancel_worker()
+
+            async def settle_pause() -> None:
+                await emit("task.pausing", {})
+                if pending:
+                    await asyncio.shield(asyncio.gather(pending, return_exceptions=True))
+                if session.stopped:
+                    return
+                token = None
+                if (pending and task and task.status == "stopped" and task.resumable
+                        and task.checkpoint_target and task.steps and session.on_progress
+                        and not session.pending_effect and session.mode == ExecutionMode.DRIVE):
+                    self._pause(session, task)
+                    token = task.resume_id
+                await emit("task.paused", {"resume_id": token, "uncertain": session.pending_effect is not None})
+
+            pause_job = asyncio.create_task(settle_pause())
+            return pause_job
+
+        async def settled_correction(text: str, context: VoiceContext) -> bool:
+            if not correction_paused:
+                return False
+            if session.mic_authorized and not session.stopped:
+                command, addressed = split_wake_prefix(text)
+                if (addressed and not context.evidence.rejection_reason() and len(text) <= 2000
+                        and command.strip() and not session.privacy.scrub_request(text)[1]):
+                    await emit("live.correction", {"text": text.strip()})
+                else:
+                    await voice_feedback("Start with Canopy and repeat, or type the correction.")
+            return True
 
         async def interrupt() -> None:
             model = pending_model
@@ -2304,6 +2352,13 @@ class CanopyBrainServer:
                 await asyncio.gather(pending, return_exceptions=True)
                 if model is not None and pending_model is None:
                     await switch_result(model[0], "failed", code="cancelled")
+
+        async def correction_interrupt() -> None:
+            if current_lesson:
+                await interrupt()
+            elif (worker and not worker.done()) or correction_paused:
+                if job := pause_for_correction():
+                    await asyncio.shield(job)
 
         async def voice_error(message: str) -> None:
             await emit("error", {"code": "voice_error", "message": message})
@@ -2327,7 +2382,7 @@ class CanopyBrainServer:
             nonlocal early_step
             # The same fresh observation, permit and native checks as any spoken
             # command. Only an idle session that may act can start one early.
-            if (not session.mic_authorized or session.stopped or current_lesson or session.review is not None
+            if (correction_paused or not session.mic_authorized or session.stopped or current_lesson or session.review is not None
                     or session.pending_effect or pending_model is not None
                     or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
                     or (worker and not worker.done())):
@@ -2418,13 +2473,15 @@ class CanopyBrainServer:
                 session.live,
                 on_command=lambda text: start(text, speech=True),
                 lesson_active=lambda: current_lesson is not None,
-                on_interrupt=interrupt,
+                on_interrupt=(correction_interrupt if data.get("live_corrections") is True and selected
+                              else interrupt),
                 on_error=voice_feedback,
                 on_draft_offer=draft_offer if can_offer_draft else None,
                 on_stop=spoken_stop,
                 on_dictation=voice_dictation,
                 on_partial=voice_partial,
                 on_partial_clear=voice_partial_clear,
+                on_settled=(settled_correction if data.get("live_corrections") is True and selected else None),
                 # Local recognition only, so a pause never costs money or sends more audio out.
                 on_early=voice_early if refresh_voice and isinstance(
                     recognizer, (LocalWhisperSTT, WhisperCppServerSTT)) else None,
@@ -2452,8 +2509,8 @@ class CanopyBrainServer:
 
         async def shutdown(reason: str, *, written_reply: str | None = None) -> None:
             nonlocal voice, pending_model, current_lesson, checkpoint_on_disconnect
-            checkpoint_on_disconnect = reason == "disconnect"
-            if not checkpoint_on_disconnect:
+            checkpoint_on_disconnect = reason == "disconnect" and not correction_paused
+            if reason != "disconnect":
                 for task in session.tasks.values():
                     task.resumable = False
                     self._take_checkpoint(task.resume_id)
@@ -2482,6 +2539,9 @@ class CanopyBrainServer:
                 state = session.live.stop("voice_stop" if reason == "voice_stop" else "client_stop")
             else:
                 session.stop_all()
+            if pause_job and not pause_job.done():
+                pause_job.cancel()
+                jobs.add(pause_job)
             if pending:
                 jobs.add(pending)
             if idle_switch and not idle_switch.done():
@@ -2514,6 +2574,8 @@ class CanopyBrainServer:
                                 await shutdown("live.stop", written_reply="Invalid recording. Please repeat the request.")
                                 continue
                             await emit("error", {"code": "bad_frame", "message": "Bad media packet"})
+                            continue
+                        if correction_paused and frame.kind != MediaKind.AUDIO_IN:
                             continue
                         if frame.kind == MediaKind.AUDIO_IN:
                             if voice and session.mic_authorized:
@@ -2630,6 +2692,12 @@ class CanopyBrainServer:
                 # Live planning always requires a command-tagged snapshot, even
                 # when the client did not subscribe to task lifecycle events.
                 bind_observation = session.tracked_observations
+                if correction_paused and env.type not in ("task.dismiss", "live.stop", "budget.recorded", "budget.refused"):
+                    continue
+                if env.type == "task.pause":
+                    if self.owner_token and env.session == session.session_id and not current_lesson and not env.data:
+                        pause_for_correction()
+                    continue
                 if voice and env.type in ("input.text.append", "task.resume", "undo.request", "planner.model.switch",
                                           "observation.held", "ax.invalidated"):
                     voice.supersede()

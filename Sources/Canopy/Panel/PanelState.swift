@@ -457,7 +457,7 @@ struct PanelPresentation: Equatable {
         return true
     }
 
-    var composerCorrects: Bool { task.isRunning && state.canCorrect }
+    var composerCorrects: Bool { (task.isRunning || isPaused) && state.canCorrect }
 
     /// Opening the panel in a withheld state must not focus the field.
     var composerTakesFocus: Bool { showsComposer && activeAmbiguousApp == nil }

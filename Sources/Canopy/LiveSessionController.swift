@@ -97,6 +97,7 @@ final class LiveSessionController: ObservableObject {
     var canSubmitDraft: Bool {
         guard hudVisible != false, draft.pendingTranscript == nil, !reviewedVoice.isActive else { return false }
         if reviewedWatchSubmission?.isStop == true { return true }
+        if correctionControlAvailable(draft.text) { return true }
         return !nativeActionPending &&
             !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             (voiceDraftReview.stage != .editing || VoiceDraftCommand(draft: draft.text) != nil) &&
@@ -147,7 +148,8 @@ final class LiveSessionController: ObservableObject {
     @discardableResult
     func submitDraft() -> Bool {
         guard canSubmitDraft, admitRequest(draft.text) else { return false }
-        if reviewedWatchSubmission == nil, activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
+        if reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text),
+           activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         if voiceDraftReview.stage == .editing {
             guard let command = VoiceDraftCommand(draft: draft.text),
                   let binding = currentVoiceDraftBinding(recheckPrivacy: true),
@@ -166,7 +168,7 @@ final class LiveSessionController: ObservableObject {
 
     let unresolvedIntentPanel = UnresolvedIntentPanel()
 
-    private func reviewUnresolvedDriveIntent() -> Bool {
+    func reviewUnresolvedDriveIntent() -> Bool {
         if unresolvedIntentPanel.isPresenting {
             unresolvedIntentPanel.reveal()
             return true
@@ -298,12 +300,19 @@ final class LiveSessionController: ObservableObject {
     var pausedTask: UUID? { drivePause.id }
     private var lockObserver: AnyCancellable?
     var pauseExpiry: Task<Void, Never>?
+    var correctionTimeout: Task<Void, Never>?
+    @Published var correctionPhase: LiveCorrectionPhase = .idle
+    var nativeExecution: Task<Void, Never>?
+    var correctionScreenTarget: DesktopTarget?
+    var correctionFromText = false
+    var resumeLiveMicrophone = false
 
     func discardPausedTask() {
         pauseExpiry?.cancel()
         if pausedTask != nil { taskView.state = .ended(.stopped) }
         drivePause.stop()
         pendingCorrection = nil
+        correctionScreenTarget = nil
         taskSteps = []
     }
 
