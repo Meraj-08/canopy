@@ -678,12 +678,18 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             urlObservation = view.observe(\.url, options: [.new]) { [weak self] webView, _ in
                 Task { @MainActor [weak self, weak webView] in
                     guard let self, let webView, self.page === webView else { return }
-                    self.settleSameDocumentBack(to: webView.url, canGoBack: webView.canGoBack, title: webView.title)
+                    self.settleSameDocumentBack(
+                        to: webView.url,
+                        canGoBack: webView.canGoBack,
+                        title: webView.title,
+                        isLoading: webView.isLoading
+                    )
                 }
             }
             page = view
         }
         invalidateEvidence()
+        resolveReadyWaiters(.cancelled)
         loading = true
         error = nil
         location = url
@@ -863,7 +869,6 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        awaitingSameDocumentBack = false
         if navigation !== requested {
             relinquish()
             if scopedVideoLookup {
@@ -872,20 +877,24 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                 error = VideoError.stale.localizedDescription
                 return
             }
+            // Record whoever started this navigation (open, Back, Reload, link click, back swipe)
+            // as the single source of truth for loading, error, and waiter settlement.
+            requested = navigation
         }
+        awaitingSameDocumentBack = false
         invalidateEvidence()
         loading = true
         error = nil
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        guard !scopedVideoLookup || navigation === requested else { return }
+        guard navigation === requested else { return }
         location = webView.url
         canGoBack = webView.canGoBack
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard !scopedVideoLookup || navigation === requested else { return }
+        guard navigation === requested else { return }
         awaitingSameDocumentBack = false
         loading = false
         location = webView.url
@@ -902,17 +911,17 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
     }
 
-    func settleSameDocumentBack(to currentURL: URL?, canGoBack: Bool, title: String?) {
+    func settleSameDocumentBack(to currentURL: URL?, canGoBack: Bool, title: String?, isLoading: Bool = false) {
         location = currentURL
         self.canGoBack = canGoBack
-        if awaitingSameDocumentBack, !loading, let currentURL {
-            awaitingSameDocumentBack = false
-            needsCheck = WebTarget.humanCheck(currentURL, title: title)
-            if needsCheck {
-                resolveReadyWaiters(.humanCheck(currentURL))
-            } else {
-                resolveReadyWaiters(.ready(currentURL))
-            }
+        // Never settle a same-document move while WebKit reports a cross-document load in flight.
+        guard awaitingSameDocumentBack, !loading, !isLoading, let currentURL else { return }
+        awaitingSameDocumentBack = false
+        needsCheck = WebTarget.humanCheck(currentURL, title: title)
+        if needsCheck {
+            resolveReadyWaiters(.humanCheck(currentURL))
+        } else {
+            resolveReadyWaiters(.ready(currentURL))
         }
     }
 
@@ -928,28 +937,30 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     private func failed(_ failure: Error) {
+        loading = false
+        awaitingSameDocumentBack = false
         guard !isCancelledError(failure) else {
             resolveReadyWaiters(.cancelled)
             return
         }
-        loading = false
-        awaitingSameDocumentBack = false
         error = failure.localizedDescription
         resolveReadyWaiters(.failed(failure.localizedDescription))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        guard navigation === requested || (!scopedVideoLookup && !isCancelledError(error)) else { return }
+        guard navigation === requested else { return }
         failed(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        guard navigation === requested || (!scopedVideoLookup && !isCancelledError(error)) else { return }
+        guard navigation === requested else { return }
         failed(error)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         if scopedVideoLookup { relinquish() }
+        requested = nil
+        awaitingSameDocumentBack = false
         loading = false
         error = "The webpage closed unexpectedly. Reload to retry."
         resolveReadyWaiters(.failed("The webpage closed unexpectedly. Reload to retry."))

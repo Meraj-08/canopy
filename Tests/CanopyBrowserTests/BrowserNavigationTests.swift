@@ -287,18 +287,22 @@ struct BrowserNavigationTests {
     }
 
     @Test func nonCancelledFailureOfUnrequestedNavigationClearsLoadingAndShowsError() async throws {
-        // Trigger a non-cancelled failure for a navigation that does NOT match `requested`
-        // (while `requested` is non-nil), verifying normal panes still clear loading and show the error.
-        let nonMatchingPage = makePage(routes: [
+        // Under the single-source-of-truth design, `didStartProvisionalNavigation` records
+        // whoever started the navigation (e.g. Reload or link click) as `requested`, so its
+        // failure settles loading and displays the error.
+        let page = makePage(routes: [
             baseURL: "<title>Reloading</title><p>Pending</p>"
         ])
-        defer { nonMatchingPage.reset() }
-        nonMatchingPage.open(baseURL)
-        let reloadingView = try #require(nonMatchingPage.page)
-        #expect(nonMatchingPage.loading)
+        defer { page.reset() }
+        page.open(baseURL)
+        #expect(await page.waitForReady(expecting: baseURL, timeout: .seconds(10)) == .ready(baseURL))
+        let view = try #require(page.page)
+
+        page.webView(view, didStartProvisionalNavigation: nil)
+        #expect(page.loading)
 
         let waitTask = Task { @MainActor in
-            await nonMatchingPage.waitForReady(timeout: .seconds(5))
+            await page.waitForReady(timeout: .seconds(5))
         }
         await Task.yield()
         let offline = NSError(
@@ -306,10 +310,115 @@ struct BrowserNavigationTests {
             code: NSURLErrorNotConnectedToInternet,
             userInfo: [NSLocalizedDescriptionKey: "The Internet connection appears to be offline."]
         )
-        nonMatchingPage.webView(reloadingView, didFailProvisionalNavigation: nil, withError: offline)
+        page.webView(view, didFailProvisionalNavigation: nil, withError: offline)
 
         #expect(await waitTask.value == .failed(offline.localizedDescription))
-        #expect(!nonMatchingPage.loading)
-        #expect(nonMatchingPage.error == offline.localizedDescription)
+        #expect(!page.loading)
+        #expect(page.error == offline.localizedDescription)
+    }
+
+    @Test func navigationStateMatrixSettlesLoadingAndWaiters() async throws {
+        enum Starter: CaseIterable {
+            case open, back, reload, linkClick, backSwipe
+        }
+        enum Ending: CaseIterable {
+            case success, failure, cancelledByNewer, sameDocument, stop, processTerminated
+        }
+
+        let offline = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNotConnectedToInternet,
+            userInfo: [NSLocalizedDescriptionKey: "Offline"]
+        )
+        let cancelled = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+
+        for starter in Starter.allCases {
+            for ending in Ending.allCases {
+                // `open()` and `reload` are always document loads, never same-document changes.
+                if (starter == .open || starter == .reload) && ending == .sameDocument {
+                    continue
+                }
+
+                var lastNav: WKNavigation?
+                let page = BrowserPage(.weather) { view, request in
+                    guard let url = request.url else { return nil }
+                    view.frame = CGRect(x: 0, y: 0, width: 640, height: 320)
+                    let nav = view.loadHTMLString("""
+                    <!doctype html><meta charset="UTF-8">
+                    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+                    <title>Matrix</title><p>Body</p>
+                    """, baseURL: url)
+                    lastNav = nav
+                    return nav
+                }
+                defer { page.reset() }
+                page.open(baseURL)
+                #expect(await page.waitForReady(expecting: baseURL, timeout: .seconds(5)) == .ready(baseURL))
+                let view = try #require(page.page)
+
+                // Start the navigation under test. `open` sets `requested` directly;
+                // the other starters record whatever navigation WebKit starts in `didStartProvisionalNavigation`.
+                let currentNav: WKNavigation?
+                switch starter {
+                case .open:
+                    page.open(baseURL)
+                    currentNav = lastNav
+                case .back:
+                    page.beginSameDocumentBackForTesting()
+                    if ending != .sameDocument {
+                        page.webView(view, didStartProvisionalNavigation: nil)
+                    }
+                    currentNav = nil
+                case .reload, .linkClick, .backSwipe:
+                    if ending == .sameDocument {
+                        page.beginSameDocumentBackForTesting()
+                    } else {
+                        page.webView(view, didStartProvisionalNavigation: nil)
+                    }
+                    currentNav = nil
+                }
+
+                let waitTask = Task { @MainActor in
+                    await page.waitForReady(timeout: .seconds(5))
+                }
+                await Task.yield()
+
+                let start = ContinuousClock.now
+                switch ending {
+                case .success:
+                    page.webView(view, didFinish: currentNav)
+                    #expect(await waitTask.value == .ready(baseURL))
+                case .failure:
+                    // Stop the real fixture loadHTMLString so WebKit doesn't deliver a late
+                    // didStartProvisionalNavigation after we simulate this navigation's failure.
+                    view.stopLoading()
+                    page.webView(view, didFailProvisionalNavigation: currentNav, withError: offline)
+                    #expect(await waitTask.value == .failed(offline.localizedDescription))
+                    #expect(page.error == offline.localizedDescription)
+                case .cancelledByNewer:
+                    // A newer navigation supersedes this one and cancels the old waiter.
+                    page.open(destinationURL)
+                    #expect(await waitTask.value == .cancelled)
+                    // Late cancel from the older navigation must not disturb the newer navigation.
+                    page.webView(view, didFail: currentNav, withError: cancelled)
+                    #expect(await page.waitForReady(expecting: destinationURL, timeout: .seconds(5)) == .ready(destinationURL))
+                case .sameDocument:
+                    // While WebKit reports isLoading == true, same-document Back must NOT settle early.
+                    page.settleSameDocumentBack(to: baseURL, canGoBack: false, title: "Matrix", isLoading: true)
+                    page.settleSameDocumentBack(to: baseURL, canGoBack: false, title: "Matrix", isLoading: false)
+                    #expect(await waitTask.value == .ready(baseURL))
+                case .stop:
+                    page.cancel()
+                    #expect(await waitTask.value == .cancelled)
+                case .processTerminated:
+                    page.webViewWebContentProcessDidTerminate(view)
+                    #expect(await waitTask.value == .failed("The webpage closed unexpectedly. Reload to retry."))
+                }
+
+                let elapsed = ContinuousClock.now - start
+                #expect(!page.loading, "loading stayed true for \(starter) -> \(ending)")
+                #expect(elapsed < .seconds(2), "waiter took too long for \(starter) -> \(ending): \(elapsed)")
+            }
+        }
     }
 }

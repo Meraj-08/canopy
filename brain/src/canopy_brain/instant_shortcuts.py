@@ -419,8 +419,9 @@ _BROWSER_REQUESTS = {
     "follow": (r'(?:follow|open) (?:the )?result "([^"]+)"', r'नतीजा "([^"]+)" खोलो',
                r'result "([^"]+)" kholo'),
     "scroll": (r'scroll to "([^"]+)"', r'"([^"]+)" तक स्क्रॉल करो', r'"([^"]+)" tak scroll karo'),
-    "switch_tab": (r'(?:switch to|open) tab "([^"]+)"', r'टैब "([^"]+)" खोलो', r'tab "([^"]+)" kholo',
-                   'next tab', 'previous tab', 'अगला टैब', 'पिछला टैब', 'agla tab', 'pichla tab'),
+    "switch_tab": (r'(?:switch to|open) tab "([^"]+)"', r'टैब "([^"]+)" खोलो', r'tab "([^"]+)" kholo'),
+    "next_tab": tuple(phrase for phrase, (_, step) in _TABS.items() if step > 0),
+    "previous_tab": tuple(phrase for phrase, (_, step) in _TABS.items() if step < 0),
     "back": (r'(?:go )?back', 'वापस जाओ', 'wapas jao'),
     "zoom": tuple(phrase for phrase, (_, step) in _ZOOM.items() if step > 0),
     "zoom_out": tuple(phrase for phrase, (_, step) in _ZOOM.items() if step < 0),
@@ -442,10 +443,5 @@ def browser_request(request: str) -> tuple[str, str] | None:
                     if not value.strip():
                         return None
                     return action, value
-                if action == "switch_tab":
-                    step = _TABS.get(stripped.casefold())
-                    if step is None:
-                        return None
-                    return action, "__next__" if step[1] > 0 else "__previous__"
                 return action, ""
     return None

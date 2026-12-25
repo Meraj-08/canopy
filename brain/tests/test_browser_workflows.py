@@ -24,6 +24,7 @@ class LocalPages:
         self.active_tab = "tab-1"
         self.scroll_y = 0
         self.headings = ("Weather", "Traffic Updates")
+        self.visible_headings = ("Weather",)
         self.approve = Mock(return_value=True)
         self.approve_copy = Mock(return_value=True)
         self.stopped = Mock(return_value=False)
@@ -53,7 +54,7 @@ class LocalPages:
         return BrowserSnapshot(self.source, str(self.revision), doc.findtext("head/title"),
                                " ".join(doc.find("body").itertext()), facts, links, self.query, self.zoom,
                                tabs=self.tabs, active_tab=self.active_tab, scroll_y=self.scroll_y,
-                               headings=self.headings)
+                               headings=self.headings, visible_headings=self.visible_headings)
 
     def perform(self, page, action, value):
         assert page == self.page() and not self.stopped()
@@ -65,6 +66,7 @@ class LocalPages:
             self.zoom = max(50, self.zoom - 25)
         elif action == "scroll":
             self.scroll_y += 400
+            self.visible_headings = (value,)
         elif action == "switch_tab":
             self.active_tab = value
         elif action == "back":
@@ -360,16 +362,71 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.port.zoom, 100)
 
     def test_scroll_to_section_already_in_position_succeeds(self):
-        perform = self.port.perform
-
-        def already_visible(page, action, value):
-            perform(page, action, value)
-            if action == "scroll":
-                self.port.scroll_y = page.scroll_y
-
-        self.port.perform = already_visible
+        # No revision bump and no scroll_y change when the section is already visible.
+        self.port.visible_headings = ("Traffic Updates",)
+        self.port.perform = Mock()
         reply = self.task.step('scroll to "Traffic Updates"')
         self.assertIn("bulletin", reply)
+
+    def test_scroll_leaving_heading_offscreen_fails(self):
+        # Even if revision advances and scroll_y changes, an offscreen heading must fail verification.
+        def noop_scroll(page, action, value):
+            self.port.revision += 1
+            self.port.scroll_y += 400
+            self.port.visible_headings = ("Weather",)
+
+        self.port.perform = noop_scroll
+        with self.assertRaisesRegex(BrowserHandoff, "verify the page change"):
+            self.task.step('scroll to "Traffic Updates"')
+
+    def test_literal_next_tab_title_is_not_treated_as_relative_command(self):
+        self.port.tabs = (("Bulletin", "tab-1"), ("Adjacent", "tab-2"), ("__next__", "tab-3"))
+        self.port.active_tab = "tab-1"
+        self.task.step('switch to tab "__next__"')
+        self.assertEqual(self.port.active_tab, "tab-3")
+
+    def test_back_history_is_tracked_per_tab(self):
+        # Track independent per-tab page/query state in the adapter.
+        tab_pages = {"tab-1": ("bulletin", ""), "tab-2": ("home", "")}
+        tab_histories = {"tab-1": [], "tab-2": []}
+        orig_perform = self.port.perform
+
+        def perform_per_tab(page, action, value):
+            if action == "switch_tab":
+                tab_pages[self.port.active_tab] = (self.port.source, self.port.query)
+                self.port.active_tab = value
+                self.port.source, self.port.query = tab_pages[value]
+                self.port.revision += 1
+                self.port.actions.append((action, value))
+                return
+            if action == "back":
+                self.port.source, self.port.query = tab_histories[self.port.active_tab].pop()
+                self.port.revision += 1
+                self.port.actions.append((action, value))
+                return
+            if action in ("open", "follow", "search"):
+                tab_histories[self.port.active_tab].append((self.port.source, self.port.query))
+            orig_perform(page, action, value)
+            tab_pages[self.port.active_tab] = (self.port.source, self.port.query)
+
+        self.port.perform = perform_per_tab
+        # Navigate in tab-1: bulletin -> metro
+        self.task.step('follow result "Metro Express"')
+        self.assertEqual(self.port.source, "metro")
+        # Switch to tab-2 and navigate: home -> bulletin
+        self.task.step('switch to tab "Schedule"')
+        self.assertEqual(self.port.active_tab, "tab-2")
+        self.task.step('open local page "bulletin"')
+        self.assertEqual(self.port.source, "bulletin")
+        # Return to tab-1 and go back -> must return to tab-1's "bulletin", not tab-2's "home"
+        self.task.step('switch to tab "Bulletin"')
+        self.assertEqual(self.port.active_tab, "tab-1")
+        self.task.step("go back")
+        self.assertEqual(self.port.source, "bulletin")
+        # Return to tab-2 and go back -> must return to tab-2's "home"
+        self.task.step('switch to tab "Schedule"')
+        self.task.step("go back")
+        self.assertEqual(self.port.source, "home")
 
     def test_scroll_and_tab_refuse_near_or_duplicate_matches(self):
         with self.assertRaises(BrowserHandoff):
