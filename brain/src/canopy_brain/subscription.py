@@ -6,7 +6,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from importlib import import_module
-from typing import AsyncIterator, Protocol
+from typing import Any, AsyncIterator, Awaitable, Protocol
 
 from .provider_routes import Billing, Identity, RouteEvidence, discover_routes
 from .subscription_isolation import canonical_route_id, sandbox_self_test
@@ -135,13 +135,45 @@ async def login(route_id: str) -> None:
     raise tools_unverified(route_id)
 
 
+async def logout(route_id: str) -> None:
+    """Run the company's own local sign-out through the adapter's ``logout(*, env)``.
+
+    The hook takes the provider lock itself and raises ``SubscriptionError`` when
+    the CLI did not confirm. Removing Canopy's folder afterwards is the app's job.
+    """
+    hook = getattr(_adapter_module(canonical_route_id(route_id)), "logout", None)
+    if hook is None:
+        raise SubscriptionError("unsupported", "Canopy cannot sign out of this provider.")
+    await hook(env=_provider_environment())
+
+
+async def finish_cleanup(work: Awaitable[Any]) -> Any:
+    """Finish cleanup even if Stop arrives again, then let that Stop continue."""
+    task = asyncio.ensure_future(work)
+    stopped: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            if task.cancelled():
+                break
+            stopped = error
+        except Exception:
+            break
+    if stopped is not None:
+        if not task.cancelled():
+            task.exception()
+        raise stopped
+    return task.result()
+
+
 @asynccontextmanager
 async def open_adapter(route_id: str) -> AsyncIterator[SubscriptionAdapter]:
     adapter = make_adapter(route_id)
     try:
         yield adapter
     finally:
-        await adapter.aclose()
+        await finish_cleanup(adapter.aclose())
 
 
 async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict, int]:
@@ -163,6 +195,11 @@ async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict
         if action == "login":
             await login(route_id)
             report.update(code="signed_in", detail="Provider sign-in completed.")
+            return report, 0
+        if action == "logout":
+            async with asyncio.timeout(25):
+                await logout(route_id)
+            report.update(code="signed_out", detail="Provider sign-out completed.")
             return report, 0
         async with asyncio.timeout(50 if route_id == "antigravity-acp" else 20):
             async with open_adapter(route_id) as adapter:

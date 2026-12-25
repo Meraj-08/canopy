@@ -1,3 +1,5 @@
+import CanopyBrainClient
+import Foundation
 import Testing
 @testable import Canopy
 
@@ -18,5 +20,49 @@ struct PlannerModelCatalogTests {
         #expect(grok.models.isEmpty)
         #expect(grok.unavailableReason != nil)
         #expect(catalog.providers.filter(\.canSignIn).map(\.id) == ["codex-app-server", "antigravity-acp"])
+    }
+
+    @Test(arguments: ["codex-app-server", "codex-acp", " Codex-ACP "])
+    func everyCodexNameIsTheSamePlanEverywhere(route: String) throws {
+        let catalog = PlannerModelCatalog()
+        #expect(PlannerModelCatalog.provider(for: route)?.id == "codex-app-server")
+        #expect(PlannerModelCatalog.subscriptionProviders.filter { $0.title == "Codex" }.count == 1)
+        #expect(catalog.status(for: route) == catalog.status(for: "codex-app-server"))
+        #expect(ModelAccountCheck(route: route) == .codex)
+
+        let model = try #require(PlannerModelSelection(providerSpec: route + ":chat"))
+        #expect(PanelSessionFacts.place(providerSpec: model.providerSpec) == .company("OpenAI"))
+        #expect(ModelIdentity(model).company == "OpenAI")
+        #expect(ModelIdentity.isPlan(model))
+        #expect(MenuBarRecipientDisclosure.resolvePlannerRecipient(
+            integrationMode: .canopyUsesPlanner, connectionState: .disconnected, isRunning: false,
+            plannerModelStatus: nil, preferredPlannerModel: model, providerChain: "") == .codex)
+
+        let domain = "PlannerModelCatalogTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let preferences = Preferences(defaults: defaults)
+        #expect(preferences.update {
+            $0.localOnly = false
+            $0.subscriptionAllowCloud = true
+            $0.preferredPlannerModel = model.providerSpec
+        })
+        #expect(preferences.value.plannerRoutes.companies == ["OpenAI"])
+        let session = LiveSessionController(defaults: defaults, foreground: { nil }, preferences: preferences)
+        // Missing this once meant a plan could skip the plan consent check.
+        #expect(session.isSubscriptionModel(model) && session.isSupportedSubscriptionModel(model))
+        let snapshot = CanopyDiagnosticsModel.snapshot(
+            liveSession: session, defaults: defaults,
+            permissions: PermissionSnapshot(screenRecording: false, accessibility: false, microphone: false, inputMonitoring: false))
+        #expect(snapshot.plannerRecipient == .codex)
+    }
+
+    @Test func otherRoutesKeepTheirCompany() {
+        #expect(PlannerModelCatalog.provider(for: "openai") == nil)
+        #expect(ModelAccountCheck(route: "claude-code") == nil)
+        for plan in ModelAccountCheck.all {
+            #expect(PlannerModelCatalog.provider(for: plan.rawValue)?.canSignIn == true)
+            #expect(ModelAccountCheck(company: plan.recipient) == plan)
+        }
     }
 }

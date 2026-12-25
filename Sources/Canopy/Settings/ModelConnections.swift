@@ -18,15 +18,10 @@ protocol ModelChecking: Sendable {
     /// Sends one fixed test sentence and returns the amount to count against the spending limit.
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double
     func signIn(_ plan: ModelAccountCheck) async throws
-    func signOutCodex() async throws
-    func disconnectAntigravity() async throws
-    func signOutAntigravity() async throws
-}
-
-extension ModelChecking {
-    func signOutCodex() async throws { throw ModelConnectionError.helperUnavailable }
-    func disconnectAntigravity() async throws { throw ModelConnectionError.helperUnavailable }
-    func signOutAntigravity() async throws { throw ModelConnectionError.helperUnavailable }
+    /// Removes what Canopy keeps for a plan, never the sign-in.
+    func disconnect(_ plan: ModelAccountCheck) async throws
+    /// Ends the sign-in on this Mac and removes the plan's folder. Returns anything the user should also know.
+    func signOut(_ plan: ModelAccountCheck) async throws -> String?
 }
 
 /// Finds and checks models for both the introduction and Settings. A model is saved
@@ -65,9 +60,10 @@ final class ModelConnections: ObservableObject {
     @Published private(set) var entries: [Entry] = []
     @Published private(set) var savedKeys: Set<String> = []
     @Published var codexMessage: String?
-    @Published var antigravityMessage: String?
     /// The row whose check just failed.
     @Published var failed: String?
+    /// How the last Disconnect or Sign out went.
+    @Published private(set) var planMessage: String?
     /// An online backup that stopped being one because the new model stays on this Mac.
     @Published var droppedBackup: String?
 
@@ -376,14 +372,17 @@ final class ModelConnections: ObservableObject {
                 try await checks.signIn(plan)
                 await self?.look(askAbout: id).value
             } catch {
+                guard let self else { return }
+                self.states[id] = .signedOut
                 if plan == .codex {
-                    self?.codexMessage = (error as? CodexDevice.Failure)?.message ?? "Sign-in stopped. Check device code login in ChatGPT security settings and try again."
-                    self?.states[id] = self?.codexMessage == CodexDevice.unsupportedAddress
-                        ? .blocked(.chargesUnclear(canAccept: false)) : .signedOut
-                } else {
-                    self?.states[id] = .signedOut
+                    self.codexMessage = (error as? CodexDevice.Failure)?.message ?? "Sign-in stopped. Check device code login in ChatGPT security settings and try again."
+                    if self.codexMessage == CodexDevice.unsupportedAddress {
+                        self.states[id] = .blocked(.chargesUnclear(canAccept: false))
+                    }
+                } else if let index = self.entries.firstIndex(where: { $0.id == id }) {
+                    self.entries[index].note = (error as? PlanProblem)?.message
                 }
-                self?.show()
+                self.show()
             }
         }
     }
@@ -393,57 +392,6 @@ final class ModelConnections: ObservableObject {
         states[id] = nil
         codexMessage = nil
         look()
-    }
-
-    func signOutCodex() {
-        let id = ModelAccountCheck.codex.rawValue
-        if check?.row == id { stopCheck() }
-        agreed.remove(id)
-        removePlan("OpenAI")
-        lookup?.task.cancel()
-        lookup = nil
-        codexMessage = "Signing out…"
-        states[id] = .checking
-        show()
-        Task { [weak self, checks] in
-            do {
-                try await checks.signOutCodex()
-                self?.codexMessage = "Signed out on this Mac. To end any remote session, check ChatGPT settings."
-            } catch {
-                self?.codexMessage = (error as? CodexDevice.Failure)?.message ?? "Couldn’t confirm removal. Try Sign out again and check ChatGPT settings."
-            }
-            self?.states[id] = nil
-            self?.look()
-        }
-    }
-
-    /// Disconnect clears only Canopy's Antigravity files. Sign out also runs `agy logout`,
-    /// which signs out the Antigravity app, IDE and CLI, so Settings confirms it first.
-    @discardableResult
-    func leaveAntigravity(signOut: Bool) -> Task<Void, Never> {
-        let id = ModelAccountCheck.antigravity.rawValue
-        if check?.row == id { stopCheck() }
-        agreed.remove(id)
-        removePlan("Google")
-        lookup?.task.cancel()
-        lookup = nil
-        antigravityMessage = signOut ? "Signing out…" : "Disconnecting…"
-        states[id] = .checking
-        show()
-        return Task { [weak self, checks] in
-            do {
-                if signOut { try await checks.signOutAntigravity() } else { try await checks.disconnectAntigravity() }
-                self?.antigravityMessage = signOut
-                    ? "Signed out of Antigravity on this Mac."
-                    : "Disconnected. Antigravity’s own apps are still signed in."
-            } catch {
-                self?.antigravityMessage = signOut
-                    ? "Couldn’t sign out of Antigravity. Try again."
-                    : "Couldn’t disconnect Antigravity. Try again."
-            }
-            self?.states[id] = nil
-            self?.look()
-        }
     }
 
     // MARK: Keys and plans
@@ -488,6 +436,48 @@ final class ModelConnections: ObservableObject {
         session.requiresFreshSetupPlan = true
         session.applyModelChangeWhenIdle()
         look()
+    }
+
+    /// Stops the plan, then clears Canopy's own settings for it. The company's tool stays signed in.
+    @discardableResult
+    func disconnect(_ company: String) -> Task<Void, Never>? {
+        guard let plan = ModelAccountCheck(company: company) else { removePlan(company); return nil }
+        return end(plan, done: plan.disconnectedMessage) { try await $0.disconnect(plan); return nil }
+    }
+
+    /// The screen asked first, because this can reach the company's other apps.
+    @discardableResult
+    func signOut(_ plan: ModelAccountCheck) -> Task<Void, Never> {
+        end(plan, done: plan.signedOutMessage) { try await $0.signOut(plan) }
+    }
+
+    private func end(_ plan: ModelAccountCheck, done: String,
+                     _ work: @escaping @Sendable (any ModelChecking) async throws -> String?) -> Task<Void, Never> {
+        let id = plan.rawValue
+        if check?.row == id { stopCheck() }
+        // A sign-in check still running would hold the plan's lock.
+        lookup?.task.cancel()
+        lookup = nil
+        removePlan(plan.recipient)
+        agreed.remove(id)
+        states[id] = nil
+        failed = nil
+        planMessage = nil
+        if plan == .codex { codexMessage = nil }
+        return Task { [weak self, checks] in
+            let message: String
+            do {
+                message = try await work(checks) ?? done
+            } catch let problem as PlanProblem {
+                message = problem.message
+            } catch {
+                message = (error as? RemovalError)?.errorDescription
+                    ?? "Canopy stopped using \(plan.toolName), but couldn’t finish. Try again."
+            }
+            guard let self else { return }
+            self.planMessage = message
+            self.look()
+        }
     }
 
     /// Stops the plan at once. Using it again shows the sheet again.
@@ -561,25 +551,39 @@ actor LiveModelChecks: ModelChecking {
         case .codex:
             try await CodexSignIn().run(root: root)
         case .antigravity:
-            try await AntigravitySignIn.run(root: root, action: .login)
+            do { try await AntigravitySignIn.run(root: root) }
+            catch let error as AntigravitySignIn.Failure { throw PlanProblem(message: error.message) }
         case .grok:
             throw ModelConnectionError.helperUnavailable
         }
     }
 
-    func signOutCodex() async throws {
+    func disconnect(_ plan: ModelAccountCheck) async throws {
         proof = nil
-        try await CodexDevice.run(root: root, logout: true) { _ in }
+        guard !plan.disconnectedItems.isEmpty else { return }
+        _ = try await Task.detached { try DataRemovalService.removePlanFolder(plan, items: plan.disconnectedItems) }.value
     }
 
-    func disconnectAntigravity() async throws {
+    func signOut(_ plan: ModelAccountCheck) async throws -> String? {
         proof = nil
-        try await AntigravitySignIn.run(root: root, action: .disconnect)
-    }
-
-    func signOutAntigravity() async throws {
-        proof = nil
-        try await AntigravitySignIn.run(root: root, action: .signOut)
+        if plan == .codex {
+            // Codex's own helper ends the session with OpenAI first, then removes the sign-in.
+            do { try await CodexDevice.run(root: root, logout: true) { _ in } }
+            catch let error as CodexDevice.Failure { throw PlanProblem(message: error.message) }
+            return nil
+        }
+        let report = try? await PlannerProviderUtility.run(.logout, routeID: plan.rawValue, repoRoot: root)
+        // Without the tool's own answer a shared sign-in is still in the keychain, so never say it ended.
+        // The others live only in Canopy's folder, so removing that ends them either way.
+        guard report?.code == "signed_out" || !plan.sharesSignIn else {
+            throw PlanProblem(message: report?.problem ?? "Canopy couldn’t sign out of \(plan.toolName). You’re still signed in on this Mac.")
+        }
+        let removed = try await Task.detached { try DataRemovalService.removePlanFolder(plan) }.value
+        // `local_only`: the helper removed Canopy's sign-in, but the company did not confirm ending it.
+        guard report?.code == "signed_out" || report?.code == "local_only" || removed > 0 else {
+            throw PlanProblem(message: "Canopy has no \(plan.toolName) sign-in of its own to remove.")
+        }
+        return report?.code == "local_only" ? report?.problem : nil
     }
 }
 
@@ -592,4 +596,6 @@ struct MissingModelChecks: ModelChecking {
         throw ModelConnectionError.helperUnavailable
     }
     func signIn(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
+    func disconnect(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
+    func signOut(_ plan: ModelAccountCheck) async throws -> String? { throw ModelConnectionError.helperUnavailable }
 }

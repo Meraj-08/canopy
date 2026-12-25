@@ -1430,6 +1430,12 @@ def verify_isolation(binary: str | None) -> bool:
     return checked_binary(binary if binary is not None else resolve_agy_binary())
 
 
+async def logout(*, env: Mapping[str, str]) -> None:
+    """Shared Sign out. The profile builds its own smaller environment, so ``env`` is unused."""
+    from .agy_bridge import run_sign_out
+    await run_sign_out()
+
+
 def make_adapter(
     *,
     binary: str | None = None,

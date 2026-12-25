@@ -20,8 +20,9 @@ class DeviceTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(profile, "root", return_value=self.base))
 
     def test_closed_routes_and_changed_binary(self):
-        for route in ("claude-code", "grok-acp", "antigravity-acp"):
+        for route in ("claude-code", "grok-acp"):
             self.assertFalse(subscription.plan_isolation_verified(route))
+        self.assertFalse(subscription.plan_isolation_verified("antigravity-acp", binary="/bin/true"))
         self.assertFalse(profile.checked_binary("/bin/true"))
 
     @unittest.skipUnless(os.name == "posix", "directory locking")

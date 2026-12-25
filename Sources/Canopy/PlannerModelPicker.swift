@@ -31,7 +31,7 @@ struct PlannerModelPicker: View {
         let choices = specs.compactMap { spec -> PlannerCatalogModel? in
             guard !localOnly || localSpecs.contains(spec),
                   let selection = PlannerModelSelection(providerSpec: spec),
-                  !PlannerModelCatalog.subscriptionProviders.contains(where: { $0.id == selection.routeID }),
+                  PlannerModelCatalog.provider(for: selection.routeID) == nil,
                   seen.insert(selection).inserted else { return nil }
             let title = presets.first { $0.providerSpec == spec }?.displayName ?? spec
             return .init(selection: selection, title: title, isSelectable: true)

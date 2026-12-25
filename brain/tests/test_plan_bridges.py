@@ -19,7 +19,7 @@ from canopy_brain.agy_bridge import AntigravityToolBridge
 from canopy_brain.agy_profile import AntigravityProfile
 from canopy_brain.grok_bridge import GrokToolBridge
 from canopy_brain.grok_profile import GrokProfile
-from canopy_brain.subscription import SubscriptionError, plan_isolation_verified
+from canopy_brain.subscription import SubscriptionError, bridge as run_action, plan_isolation_verified
 from canopy_brain.subscription_antigravity import AntigravitySubscriptionAdapter
 from canopy_brain.subscription_grok import GrokSubscriptionAdapter, choose_auth_method, login
 
@@ -291,27 +291,29 @@ class SignInAndRemoval(Folder):
             code = agy_bridge.main([action])
         return code, json.loads(out.getvalue())
 
-    def leave_files(self):
-        with AntigravityProfile() as profile:
-            pass
-        (profile.root / "gemini/app-data").mkdir(parents=True)
-        (profile.root / "app-data").mkdir()
+    async def sign_out(self):
+        report, status = await run_action("logout", "antigravity-acp", allow_cloud=True)
+        return report["code"], status
 
-    def test_disconnect_clears_canopy_and_never_signs_out(self):
-        self.leave_files()
-        self.assertEqual(self.main("disconnect"), (0, {"ok": True, "code": "disconnected"}))
-        self.assertEqual([p.name for p in self.root.iterdir()], [".lock"])
-        self.assertFalse(self.calls.exists())
-        self.assertEqual(self.personal.read_text(), "personal")
-
-    def test_sign_out_runs_agy_logout_with_the_real_home(self):
-        self.leave_files()
-        self.assertEqual(self.main("logout"), (0, {"ok": True, "code": "signed_out"}))
+    async def test_sign_out_runs_only_agy_logout_with_the_real_home(self):
+        self.assertEqual(await self.sign_out(), ("signed_out", 0))
         self.assertEqual(self.calls.read_text(), f"{self.temp} logout\n")
         self.assertEqual([p.name for p in self.root.iterdir()], [".lock"])
         self.assertEqual(self.personal.read_text(), "personal")
         self.script("exit 3")
-        self.assertEqual(self.main("logout"), (1, {"ok": False, "code": "unavailable"}))
+        self.assertEqual(await self.sign_out(), ("unavailable", 1))
+
+    async def test_a_hung_sign_out_is_stopped_and_never_reported_as_done(self):
+        self.script(f"echo $$ > '{self.temp}/pid'\ntrap '' TERM\nwhile :; do /bin/sleep 0.1; done")
+        with self.assertRaises(TimeoutError):
+            await agy_bridge.run_sign_out(timeout=2)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.temp / "pid").read_text()), 0)
+
+    async def test_the_removed_helper_actions_run_nothing(self):
+        for action in ("disconnect", "logout"):
+            self.assertEqual(self.main(action)[0], 2)
+        self.assertFalse(self.calls.exists())
 
     def test_sign_in_uses_the_real_home_and_keeps_agy_output_out_of_the_reply(self):
         self.script("echo https://accounts.example.invalid; exit 0")

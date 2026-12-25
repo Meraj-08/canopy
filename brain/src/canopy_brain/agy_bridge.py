@@ -1,7 +1,8 @@
 """Runs one Canopy task in the user's unmodified Antigravity CLI (agy 1.6.2), and its sign-in.
 
-Sign-in, Disconnect and Sign out run agy's own commands. Canopy never sees the
-Google sign-in, which agy shares through the Keychain with the Antigravity app and IDE.
+Sign-in and Sign out run agy's own commands. Canopy never sees the Google sign-in,
+which agy shares through the Keychain with the Antigravity app and IDE. Disconnect
+never runs agy: the app only removes Canopy's own folder.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from .subscription import SubscriptionError
 from .subscription_antigravity import AUTH_METHOD, classify_acp_error, resolve_agy_binary
 from .tool_provider_mcp import ALLOWED_TOOLS, ToolProviderMCPServer
 
-__all__ = ["MAX_PROMPT_CHARS", "AntigravityToolBridge", "TaskRunResult", "run_disconnect", "run_isolated_login", "run_sign_out"]
+__all__ = ["MAX_PROMPT_CHARS", "AntigravityToolBridge", "TaskRunResult", "run_isolated_login", "run_sign_out"]
 
 
 class AntigravityToolBridge(AcpTaskBridge):
@@ -91,41 +92,29 @@ async def run_isolated_login(
             raise
 
 
-def run_disconnect(*, profile_base: Path | None = None) -> None:
-    """Safe Disconnect: remove Canopy's Antigravity folder contents without calling agy logout."""
-    with AntigravityProfile(profile_base) as profile:
-        profile.wipe()
-
-
-async def run_sign_out(
-    *,
-    binary: str | None = None,
-    profile_base: Path | None = None,
-    timeout: float = 30.0,
-) -> int:
-    """Explicit Sign Out: run agy logout (shared macOS Keychain) and wipe Canopy/Antigravity/."""
+async def run_sign_out(*, binary: str | None = None, profile_base: Path | None = None, timeout: float = 12.0) -> None:
+    """Run agy's own logout, which ends the sign-in all Antigravity apps share. Raises unless agy confirmed."""
     resolved = resolve_agy_binary(binary)
     if not resolved:
-        raise SubscriptionError("unavailable", "Antigravity CLI (`agy`) is not installed.")
+        raise SubscriptionError("unavailable", "Antigravity is not installed, so Canopy cannot sign out of it.")
     with await AntigravityProfile.acquire(profile_base) as profile:
-        env = profile.environment()
         proc = await asyncio.create_subprocess_exec(
             resolved,
             "logout",
             cwd=str(profile.root),
-            env=env,
+            env=profile.environment(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
             start_new_session=True,
         )
         try:
-            rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
+            code = await asyncio.wait_for(proc.wait(), timeout=timeout)
         except (TimeoutError, asyncio.CancelledError):
             await stop_group(proc)
             raise
-        profile.wipe()
-        return rc
+    if code != 0:
+        raise SubscriptionError("unavailable", "Antigravity did not confirm the sign-out. You may still be signed in.")
 
 
 async def _cancel_on_sigterm(job: Coroutine[Any, Any, int]) -> int:
@@ -142,14 +131,6 @@ def main(argv: list[str] | None = None) -> int:
         if action == "login":
             rc = asyncio.run(_cancel_on_sigterm(run_isolated_login()))
             print(json.dumps({"ok": rc == 0, "code": "signed_in" if rc == 0 else "auth_required"}))
-            return 0 if rc == 0 else 1
-        if action == "disconnect":
-            run_disconnect()
-            print(json.dumps({"ok": True, "code": "disconnected"}))
-            return 0
-        if action == "logout":
-            rc = asyncio.run(_cancel_on_sigterm(run_sign_out()))
-            print(json.dumps({"ok": rc == 0, "code": "signed_out" if rc == 0 else "unavailable"}))
             return 0 if rc == 0 else 1
         print(json.dumps({"ok": False, "code": "unsupported"}))
         return 2

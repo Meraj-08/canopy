@@ -51,7 +51,7 @@ extension LiveSessionController {
 
     func canSelectPlannerModel(_ model: PlannerModelSelection) -> Bool {
         guard model.routeID.lowercased() != "fake" else { return false }
-        if let provider = PlannerModelCatalog.subscriptionProviders.first(where: { $0.id == model.routeID }) {
+        if let provider = PlannerModelCatalog.provider(for: model.routeID) {
             return canSelectPlannerModel && provider.canSignIn
         }
         return canSelectPlannerModel && !isRunning
@@ -196,11 +196,11 @@ extension LiveSessionController {
     }
 
     func isSubscriptionModel(_ model: PlannerModelSelection) -> Bool {
-        ModelIdentity.isPlan(model)
+        PlannerModelCatalog.provider(for: model.routeID) != nil
     }
 
     func isSupportedSubscriptionModel(_ model: PlannerModelSelection) -> Bool {
-        PlannerModelCatalog.subscriptionProviders.contains { $0.id == model.routeID && $0.canSignIn }
+        PlannerModelCatalog.provider(for: model.routeID)?.canSignIn == true
     }
 
     func effectiveFallback(for model: PlannerModelSelection) -> PlannerModelSelection? {

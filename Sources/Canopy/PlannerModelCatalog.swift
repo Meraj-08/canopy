@@ -31,6 +31,12 @@ final class PlannerModelCatalog: ObservableObject {
         ),
     ]
 
+    /// The plan a saved or typed route belongs to, under either of its names.
+    static func provider(for routeID: String) -> PlannerCatalogProvider? {
+        let id = ModelAccountCheck.canonicalRoute(routeID)
+        return subscriptionProviders.first { $0.id == id }
+    }
+
     @Published private(set) var reports: [String: PlannerProviderReport] = [:]
     @Published private(set) var loggingIn: Set<String> = []
     @Published private(set) var errors: [String: String] = [:]
@@ -59,7 +65,8 @@ final class PlannerModelCatalog: ObservableObject {
     }
 
     func status(for id: String) -> String? {
-        if let reason = Self.subscriptionProviders.first(where: { $0.id == id })?.unavailableReason {
+        let id = ModelAccountCheck.canonicalRoute(id)
+        if let reason = Self.provider(for: id)?.unavailableReason {
             return reason
         }
         if loggingIn.contains(id) { return "Waiting for provider sign-in in your browser…" }
@@ -72,7 +79,7 @@ final class PlannerModelCatalog: ObservableObject {
         case "quota_exhausted": "Included usage is exhausted."
         case "access_suspended", "access_denied": ModelAccountCheck.antigravitySuspended
         case "quota_unknown", "billing_unverified": "Included usage or paid overages could not be verified."
-        case "tools_unverified": "This Codex or macOS version hasn’t passed Canopy’s safety checks."
+        case "tools_unverified": "\(Self.provider(for: id)?.title ?? "This provider") cannot verify that tools are disabled."
         case "timeout": "Provider check timed out. Try again."
         case "unsupported": "This provider does not support this operation."
         default: "Provider status unavailable."
@@ -91,13 +98,14 @@ final class PlannerModelCatalog: ObservableObject {
     }
 
     func login(_ id: String, repoRoot: URL) async {
-        guard !isRefreshing, Self.subscriptionProviders.contains(where: { $0.id == id && $0.canSignIn }),
+        let id = ModelAccountCheck.canonicalRoute(id)
+        guard !isRefreshing, Self.provider(for: id)?.canSignIn == true,
               loggingIn.insert(id).inserted else { return }
         defer { loggingIn.remove(id) }
         errors[id] = nil
         do {
             if id == "antigravity-acp" {
-                try await AntigravitySignIn.run(root: repoRoot, action: .login)
+                try await AntigravitySignIn.run(root: repoRoot)
             } else {
                 try await CodexSignIn().run(root: repoRoot)
             }

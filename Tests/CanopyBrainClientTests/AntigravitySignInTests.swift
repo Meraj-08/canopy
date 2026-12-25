@@ -3,7 +3,7 @@ import Testing
 @testable import CanopyBrainClient
 
 struct AntigravitySignInTests {
-    @Test func eachActionRunsOnlyItsOwnCommandAndReportsFailures() async throws {
+    @Test func signInRunsOnlyItsOwnCommandAndReportsFailures() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let launcher = root.appendingPathComponent(".venv/bin/python3")
@@ -19,21 +19,19 @@ struct AntigravitySignInTests {
         try Data(script.utf8).write(to: launcher)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
 
-        try await AntigravitySignIn.run(root: root, action: .login)
         // Exits at once. Repeated, because a late exit handler would wait forever.
-        for _ in 0..<20 { try await AntigravitySignIn.run(root: root, action: .disconnect) }
-        try await AntigravitySignIn.run(root: root, action: .signOut)
+        for _ in 0..<20 { try await AntigravitySignIn.run(root: root) }
         let calls = try String(contentsOf: root.appending(path: "calls"), encoding: .utf8).split(separator: "\n")
-        #expect(calls == ["login"] + Array(repeating: "disconnect", count: 20) + ["logout"])
+        #expect(calls == Array(repeating: "login", count: 20))
 
         FileManager.default.createFile(atPath: root.appending(path: "silent").path, contents: nil)
         let quiet = await #expect(throws: AntigravitySignIn.Failure.self) {
-            try await AntigravitySignIn.run(root: root, action: .signOut)
+            try await AntigravitySignIn.run(root: root)
         }
-        #expect(quiet?.message.contains("sign out") == true)
+        #expect(quiet?.message.contains("did not finish") == true)
         FileManager.default.createFile(atPath: root.appending(path: "fail").path, contents: nil)
         let busy = await #expect(throws: AntigravitySignIn.Failure.self) {
-            try await AntigravitySignIn.run(root: root, action: .disconnect)
+            try await AntigravitySignIn.run(root: root)
         }
         #expect(busy?.message == "Busy now.")
     }
