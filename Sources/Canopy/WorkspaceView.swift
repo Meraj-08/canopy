@@ -544,14 +544,15 @@ private struct WorkspaceComposer: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 addMenu
-                TextField("Send a message", text: $draft.text, axis: .vertical)
+                TextField(session.isRunning ? "Pause, resume, or correct the task" : "Send a message",
+                          text: $draft.text, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .lineLimit(1...5)
                     .padding(.vertical, 7)
                     .focused(focused)
                     .accessibilityLabel("Send a message")
-                    .disabled(session.isRunning || capturing)
+                    .disabled(capturing)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 modePicker
                 if session.pendingApproval != nil {
@@ -646,6 +647,13 @@ private struct WorkspaceComposer: View {
     }
 
     @ViewBuilder private var primaryAction: some View {
+        if session.correctionControlAvailable(draft.text), !capturing, (session.isRunning || session.liveEnabled) {
+            Button(action: submitGoal) { actionCircle("arrow.up", enabled: session.canSubmitDraft) }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!session.canSubmitDraft)
+                .accessibilityLabel("Submit task control")
+        }
         if capturing || session.isRunning || session.liveEnabled {
             Button(role: .destructive) {
                 if capturing { voice.stop() }

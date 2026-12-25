@@ -197,6 +197,19 @@ struct GeneralActionAccessTests {
         #expect(!reconnect(false, false, "Teach me how to show the sidebar"))
     }
 
+    @Test func liveCorrectionGrammarRoutesOnlyExplicitControls() {
+        func parse(_ text: String) -> LiveCorrectionCommand? {
+            LiveCorrectionCommand(text, recognizesCorrection: LiveSessionController.isMidTaskCorrection)
+        }
+        #expect(parse("Canopy, resume.") == .resume)
+        #expect(parse("Hold on") == .pause)
+        #expect(parse("Canopy, रुको") == .stop)
+        #expect(parse("redirect to draw a blue triangle") == .revise("Instead, draw a blue triangle"))
+        #expect(parse("Actually make it blue") == .revise("Actually make it blue"))
+        #expect(parse("Type stop here") == nil)
+        #expect(parse("I’ll resume after lunch") == nil)
+    }
+
     @Test func midTaskCorrectionsAcceptEnglishHindiAndHinglish() {
         for text in [
             "Actually, use Friday",

@@ -78,6 +78,9 @@ public enum BrainServerEvent: Sendable, Equatable {
     case voiceFeedback(String)
     case voiceDraftOffer(recording: UUID, command: VoiceDraftCommand)
     case liveTranscript(text: String, isFinal: Bool)
+    case taskPausing
+    case taskPaused(resumeID: UUID?, uncertain: Bool)
+    case liveCorrection(String)
     case voiceOut(pcm16: Data, seq: UInt32)
     case observationHeld(generation: UInt64, reason: String)
     case plannerModelSwitch(id: UUID, status: String, model: PlannerModelSelection?, code: String?)
@@ -276,6 +279,17 @@ public enum BrainServerEvent: Sendable, Equatable {
                   let id = data["command"] as? String, let command = VoiceDraftCommand(rawValue: id)
             else { return nil }
             return .voiceDraftOffer(recording: recording, command: command)
+        case "task.pausing":
+            guard expectedSession != nil, data.isEmpty else { return nil }
+            return .taskPausing
+        case "task.paused":
+            guard expectedSession != nil, let uncertain = data["uncertain"] as? Bool else { return nil }
+            return .taskPaused(resumeID: (data["resume_id"] as? String).flatMap(UUID.init(uuidString:)),
+                               uncertain: uncertain)
+        case "live.correction":
+            guard expectedSession != nil, let text = data["text"] as? String, !text.isEmpty,
+                  text.count <= 2000 else { return nil }
+            return .liveCorrection(text)
         case "live.transcript":
             guard let isFinal = data["final"] as? Bool else { return nil }
             if isFinal {
@@ -565,7 +579,7 @@ public actor BrainConnection {
     }
 
     /// Streams decoded text & binary server events until the WebSocket disconnects.
-    public func eventStream() -> AsyncStream<BrainServerEvent> {
+    public func eventStream(onPause: (@Sendable () async -> Void)? = nil) -> AsyncStream<BrainServerEvent> {
         AsyncStream { continuation in
             self.receiveLoopTask?.cancel()
             guard let ws = self.task else {
@@ -585,6 +599,7 @@ public actor BrainConnection {
                                 if case .sessionCreated = event { continue }
                                 let checked = voiceGate.receive(event)
                                 authority?.received(checked)
+                                if case .taskPausing = checked { await onPause?() }
                                 continuation.yield(checked)
                             }
                         case .data(let raw):
@@ -789,7 +804,7 @@ public actor BrainConnection {
     public func sendAudioPCM16(_ pcm: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
         guard case .listening = voiceGate, state == .connected, !Task.isCancelled,
-              authority?.isRevoked == false else { throw CancellationError() }
+              authority?.allowsLiveAudio == true else { throw CancellationError() }
         let frame = BinaryMediaFrame(kind: .audioIn, timestamp: timestamp, seq: seq, payload: pcm)
         try await task.send(.data(frame.encode()))
     }
@@ -830,7 +845,12 @@ public actor BrainConnection {
         try await sendEnvelope(type: "action.result", data: result.wire(id: id))
     }
 
-    public func setLive(_ enabled: Bool, route: VoiceRoute? = nil, reviewDraft: Bool = false) async throws {
+    package func pauseTask() async throws {
+        try await sendEnvelope(type: "task.pause", data: [:])
+    }
+
+    public func setLive(_ enabled: Bool, route: VoiceRoute? = nil, reviewDraft: Bool = false,
+                        liveCorrections: Bool = false) async throws {
         guard !enabled || !voiceRefreshUnavailable else {
             throw BrainProtocolError.invalidEnvelope("Update Canopy Brain to confirm the voice route before listening")
         }
@@ -843,6 +863,7 @@ public actor BrainConnection {
         }
         voiceGate = .pending(route)
         var data: [String: Any] = ["language_hint": route.language, "voice_route": route.wire]
+        if liveCorrections { data["live_corrections"] = true }
         if reviewDraft && route.language == "en" && routeHandshake?.localOnly == true {
             data["review_draft"] = true
         }

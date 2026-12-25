@@ -410,7 +410,10 @@ extension LiveSessionController {
             }
         }
 
-        let stream = await conn.eventStream()
+        let stream = await conn.eventStream(onPause: { [weak self, weak conn] in
+            guard let conn else { return }
+            await self?.beginLiveCorrection(on: conn)
+        })
         guard connection === conn, !Task.isCancelled else { return }
         eventLoopTask?.cancel()
         eventLoopTask = Task { @MainActor [weak self] in

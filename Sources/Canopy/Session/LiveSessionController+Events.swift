@@ -30,6 +30,28 @@ extension LiveSessionController {
             }
             return
         }
+        switch event {
+        case .taskPausing:
+            if let conn = connection { beginLiveCorrection(on: conn) }
+            return
+        case .taskPaused(let resumeID, let uncertain):
+            completeLiveCorrectionPause(resumeID: resumeID, uncertain: uncertain)
+            return
+        case .liveCorrection(let text):
+            guard isLiveStreaming, correctionPhase == .parked, !correctionFromText else { return }
+            if handleLiveCorrection(text, mode: activeMode, spoken: true) == .unrecognized {
+                statusLine = "Paused. Say Resume or say what to change, starting with Actually or Instead."
+            }
+            return
+        default: break
+        }
+        if correctionPhase != .idle {
+            switch event {
+            case .voiceStopped, .liveState, .voiceUnavailable, .disconnected, .budgetUpdate,
+                 .voiceFeedback, .liveTranscript, .privacyRedacted: break
+            default: return
+            }
+        }
         // Only a fresh, scoped read may follow an interrupted edit. The writer
         // remains permanently revoked, even after a matching receipt.
         if let edit = interruptedEdit {
@@ -176,12 +198,16 @@ extension LiveSessionController {
                     return
                 }
                 isRunning = true
+                progressConversation = conversations.selectedID
+                progressPrivate = conversations.isPrivate
                 beginHandoffProgress(goal: "", mode: activeMode)
                 statusLine = "Checking voice target…"
                 companion.transition(to: .thinking, text: statusLine)
                 try await observeTarget(on: conn, target: boundTarget, voiceQuery: requestID)
             } catch {
-                if connection === conn { emergencyStop(reason: "Could not refresh the voice target") }
+                if connection === conn, correctionPhase == .idle {
+                    emergencyStop(reason: "Could not refresh the voice target")
+                }
             }
 
         case .review(let review):
@@ -205,7 +231,10 @@ extension LiveSessionController {
             }
             editReviews.invalidate()
             reviewPanel.dismiss()
-            await executeServerAction(action)
+            let execution = Task { @MainActor in await executeServerAction(action) }
+            nativeExecution = execution
+            await execution.value
+            nativeExecution = nil
 
         case .taskStarted(let mode, let target):
             guard hudVisible != false, isRunning, !taskStarted, mode == activeMode,
@@ -222,6 +251,10 @@ extension LiveSessionController {
             }
             isRunning = true
             statusLine = "Working…"
+            if resumeLiveMicrophone {
+                resumeLiveMicrophone = false
+                setMicrophoneEnabled(true)
+            }
 
         case .taskProgress(let id, let steps):
             guard taskStarted, isRunning, activeMode == .drive, !external else { return }
@@ -296,6 +329,7 @@ extension LiveSessionController {
             }
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
+        case .taskPausing, .taskPaused, .liveCorrection: return
         case .budgetReservation: return // Handled before task-specific filtering.
         case .budgetUpdate(let report):
             guard report.spentUSD.isFinite, report.remainingUSD.isFinite, report.maxUSD.isFinite,

@@ -105,7 +105,8 @@ extension LiveSessionController {
                     try await conn.replyToReview(review, approval: fresh, binding: fresh == nil ? nil : binding,
                                                  revision: turn, deadline: ticket.deadline)
                 } catch {
-                    if self.connection === conn, self.currentTurn === conversation {
+                    if self.connection === conn, self.currentTurn === conversation,
+                       self.correctionPhase == .idle {
                         self.emergencyStop(reason: "Could not send edit decision")
                     }
                 }

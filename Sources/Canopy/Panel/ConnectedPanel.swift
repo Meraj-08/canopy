@@ -40,8 +40,7 @@ struct PanelConnection {
         }
         // The session does not yet say whether a request was sent.
         state.requestSent = .unknown
-        // A running correction would call submitDraft. There is no pause-then-correct path.
-        state.canCorrect = false
+        state.canCorrect = session.admitsLiveCorrections
         state.approvalNeedsPicture = false
         state.supportsPrivateTasks = true
         state.isPrivate = session.conversations.isPrivate
@@ -63,7 +62,12 @@ struct PanelConnection {
         switch action {
         case .submit(let text):
             if mode != .watch { submitReviewed(text) }
-        case .correct, .keepWaiting, .editRequest, .dismissAppChoice, .chooseApp, .speak, .stopSpeaking:
+        case .correct(let text):
+            if mode == .act, session.admitsLiveCorrections {
+                let correction = session.correctionControlAvailable(text) ? text : "Instead, " + text
+                submitReviewed(correction)
+            }
+        case .keepWaiting, .editRequest, .dismissAppChoice, .chooseApp, .speak, .stopSpeaking:
             break
         case .stop:
             pending = true
@@ -79,8 +83,11 @@ struct PanelConnection {
                 _ = session.submitCommand("Resume", mode: session.activeMode, notes: nil)
             }
         case .endTask:
-            if session.isRunning { session.emergencyStop(reason: "Stopped") }
-            else { session.discardPausedTask() }
+            if session.isRunning || session.correctionPhase != .idle {
+                session.emergencyStop(reason: "Stopped")
+            } else {
+                session.discardPausedTask()
+            }
         case .undo:
             session.requestUndo()
         case .tryAgain:
@@ -117,8 +124,12 @@ struct PanelConnection {
     /// Runs the open-draft review, then submits. A refused review keeps its notice and draft.
     private func submitReviewed(_ text: String) {
         let reviewingVoice = session.voiceDraftReview.stage == .editing
+        let interruptedWithoutCheckpoint = session.correctionPhase == .parked && session.pausedTask == nil
         PanelDraftGate.submit(text, draft: session.draft, isPrivate: session.conversations.isPrivate,
-                              keepAfterRefusal: { !(reviewingVoice && session.voiceDraftReview.stage == .idle) }) {
+                              keepAfterRefusal: {
+            !(reviewingVoice && session.voiceDraftReview.stage == .idle) &&
+                !(interruptedWithoutCheckpoint && session.correctionPhase == .idle)
+        }) {
             session.submitDraft()
         }
     }

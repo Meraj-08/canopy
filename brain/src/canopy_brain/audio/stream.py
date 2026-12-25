@@ -113,7 +113,8 @@ class VoiceInput:
         on_dictation: Callable[[str, VoiceContext], Awaitable[None]] | None = None,
         on_partial: Callable[[str], Awaitable[None]] | None = None,
         on_partial_clear: Callable[[], Awaitable[None]] | None = None,
-        on_early: Callable[[str], Awaitable[bool]] | None = None,
+        on_settled: Callable[[str, VoiceContext], Awaitable[bool]] | None = None,
+        on_early: Callable[[str, VoiceContext], Awaitable[bool]] | None = None,
         on_early_retract: Callable[[str], Awaitable[None]] | None = None,
         lesson_active: Callable[[], bool] | None = None,
         on_draft_offer: Callable[[str], Awaitable[bool]] | None = None,
@@ -132,6 +133,7 @@ class VoiceInput:
         self.on_dictation = on_dictation
         self.on_partial = on_partial
         self.on_partial_clear = on_partial_clear
+        self.on_settled = on_settled
         self._has_partial = False
         # `on_early` starts a command in the pause before speech is known to have
         # ended. Whoever accepts one must also be able to take it back.
@@ -536,6 +538,8 @@ class VoiceInput:
         if not self._current(epoch):
             return
         try:
+            if self.on_settled and await self.on_settled(result.text, context):
+                return
             if sent := self._early_intent:
                 self._early_intent = None
                 if (intent.kind == VoiceIntentKind.DESKTOP_COMMAND

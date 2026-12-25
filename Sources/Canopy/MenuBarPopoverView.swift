@@ -95,7 +95,6 @@ public struct MenuBarPopoverView: View {
                 Toggle("Continuous listening", isOn: $micEnabled)
                     .toggleStyle(.switch)
                     .controlSize(.small)
-                    .disabled(isRunning && !micEnabled)
                 Toggle("Share Window", isOn: $screenCaptureEnabled)
                     .toggleStyle(.switch)
                     .controlSize(.small)

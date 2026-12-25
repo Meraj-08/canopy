@@ -143,6 +143,11 @@ extension LiveSessionController {
             showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
         }
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
+        guard correctionPhase == .idle else {
+            conversation?.record(id: action.id, kind: action.kind, verified: result.verified,
+                                 certainty: result.dispatchCertainty)
+            return
+        }
         dismissAgentCursorIfNotSent(result)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp
@@ -221,6 +226,7 @@ extension LiveSessionController {
                 emergencyStop(reason: "Visual effect uncertain. Check the window before continuing.", interrupted: true)
             }
         } catch {
+            guard correctionPhase == .idle else { return }
             if error is CancellationError, authority?.isActive == false, executor.interruptedEdit != nil {
                 await reconcile()
             } else if connection === conn, currentTurn === conversation {
