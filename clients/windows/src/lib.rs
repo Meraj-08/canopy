@@ -6,6 +6,8 @@ pub mod backend;
 pub mod capture_dxgi;
 pub mod executor;
 pub mod hooks_win32;
+#[cfg(windows)]
+pub mod native;
 pub mod overlay_win32;
 pub mod uia;
 pub mod win32_ffi;

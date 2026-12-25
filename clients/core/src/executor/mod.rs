@@ -5,6 +5,7 @@
 
 mod authority;
 mod engine;
+mod person;
 mod platform;
 pub mod risk;
 #[doc(hidden)]
@@ -13,5 +14,6 @@ mod wire;
 
 pub use authority::{ExecutionAuthority, StopCause, WriteCommit};
 pub use engine::{ApprovalRequest, Clock, DesktopExecutor, ExecutorConfig, Observation, ObservedControl, SystemClock};
+pub use person::PersonInput;
 pub use platform::*;
 pub use wire::*;

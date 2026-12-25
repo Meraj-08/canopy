@@ -37,7 +37,8 @@ class PullRequestRuleTests(unittest.TestCase):
         self.assertEqual(pr("protocol/secret-text-v1.json"), {"python", "rust", "macos"})
         self.assertEqual(pr("scripts/score-everyday.py"), {"python"})
         self.assertEqual(pr("clients/linux/src/main.rs"), {"rust"})
-        for path in ("clients/windows/src/main.rs", "clients/Cargo.lock", "clients/core/Cargo.toml"):
+        for path in ("clients/windows/src/main.rs", "clients/core/src/executor/engine.rs", "clients/Cargo.lock",
+                     "clients/core/Cargo.toml"):
             self.assertEqual(pr(path), {"rust", "windows"}, path)
 
     def test_full_macos_suite_replaces_bridge_tests(self):

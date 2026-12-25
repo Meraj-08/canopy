@@ -88,6 +88,8 @@ fn main() {
     runner.speed = speed;
 
     if self_test {
+        // The self-test only plans. It has no window to act on.
+        runner.mode = ExecutionMode::DryRun;
         let mut permit = DispatchPermit {
             permit_id: "linux-selftest-1".into(),
             action_id: "act-1".into(),
@@ -131,7 +133,7 @@ fn main() {
         println!(
             "canopy-linux self-test OK | no connection or frame sent | session={} | mode={} | caps={:?} | overlay_frames={} | {}",
             server.as_str(),
-            mode.as_str(),
+            runner.mode.as_str(),
             caps,
             runner.backend.overlay.frames_presented,
             res.message

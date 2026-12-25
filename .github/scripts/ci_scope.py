@@ -47,6 +47,9 @@ RULES = (
     ("clients/tests/*", ("rust", "windows")),  # Included by the Windows crate's tests.
     ("clients/core/src/live.rs", ("rust", "windows")),
     ("clients/core/src/recipients.rs", ("rust", "windows")),
+    ("clients/core/src/executor/*", ("rust", "windows")),
+    ("clients/core/tests/executor.rs", ("rust", "windows")),
+    ("clients/linux/src/lib.rs", ("rust", "windows")),  # Leaves out native.rs elsewhere.
     ("clients/*Cargo.*", ("rust", "windows")),
     ("clients/*", ("rust",)),
     ("Sources/*", ("python", "macos")),  # A Python test scans every Swift file.

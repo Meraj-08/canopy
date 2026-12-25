@@ -53,6 +53,13 @@ const PROTECTED_APPS: &[&str] = &[
     "swaylock", "i3lock", "xscreensaver", "gdm", "sddm", "lightdm", "gnome-keyring", "xdg-desktop-portal",
 ];
 
+/// These run many different programs under one file name. A permit for one
+/// would cover all of them, so none is operated.
+const SHARED_HOSTS: &[&str] = &[
+    "applicationframehost", "python", "java", "electron", "node", "gjs", "gjs-console", "wine", "xdg-dbus-proxy",
+    "bwrap", "mshta", "rundll32", "dllhost", "svchost",
+];
+
 /// Typed text can run as a command, or the app may save and run it by itself.
 const COMMAND_APPS: &[&str] = &[
     "cmd", "powershell", "pwsh", "windowsterminal", "openconsole", "conhost", "wt", "mintty", "putty", "bash",
@@ -76,7 +83,10 @@ fn program(app_id: &str) -> String {
 
 pub fn protected_app(app_id: &str) -> bool {
     let id = program(app_id);
-    id.is_empty() || PROTECTED_APPS.iter().any(|name| id.starts_with(name))
+    // `python3.12`, `pythonw`, `javaw` and `wine64` are the same hosts.
+    let host = id.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let host = host.strip_suffix('w').unwrap_or(host);
+    id.is_empty() || SHARED_HOSTS.contains(&host) || PROTECTED_APPS.iter().any(|name| id.starts_with(name))
 }
 
 fn runs_commands(app_id: &str) -> bool {
@@ -275,7 +285,7 @@ mod tests {
         let secure = ControlState { secure: true, ..field("Notes") };
         assert!(matches!(text("hi", &secure, "gedit", false, true), Risk::Refuse(_)));
         assert!(matches!(press(&secure, "gedit"), Risk::Refuse(_)));
-        for app in ["consent.exe", "LogonUI.exe", "polkit-gnome-authentication-agent-1", "pinentry-gtk-2", ""] {
+        for app in ["consent.exe", "LogonUI.exe", "polkit-gnome-authentication-agent-1", "pinentry-gtk-2", "", "ApplicationFrameHost.exe", "python3.12", "javaw.exe"] {
             assert!(matches!(press(&button("Next"), app), Risk::Refuse(_)), "{app}");
             assert!(matches!(chord(&Chord::parse("home").unwrap(), None, app), Risk::Refuse(_)), "{app}");
         }

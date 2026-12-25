@@ -50,7 +50,7 @@ impl FakeLinux {
         }
     }
 
-    fn event(&mut self, name: String) -> Result<(), ()> {
+    fn event(&mut self, name: String) -> Result<(), InputLost> {
         self.events += 1;
         self.log.push(name);
         if let Some((at, authority)) = &self.stop_at {
@@ -58,7 +58,7 @@ impl FakeLinux {
                 authority.stop(StopCause::Stop);
             }
         }
-        if self.fail_event == Some(self.events) { Err(()) } else { Ok(()) }
+        if self.fail_event == Some(self.events) { Err(InputLost) } else { Ok(()) }
     }
 
     fn target(&mut self, handle: &str) -> &mut AtSpiObject {
@@ -126,13 +126,13 @@ impl LinuxDesktop for FakeLinux {
     fn keycode(&mut self, keysym: u32) -> Option<u8> {
         (self.missing_key != Some(keysym)).then_some((keysym & 0xFF) as u8)
     }
-    fn key(&mut self, keycode: u8, down: bool) -> Result<(), ()> {
+    fn key(&mut self, keycode: u8, down: bool) -> Result<(), InputLost> {
         self.event(format!("{}{keycode:02x}", if down { '+' } else { '-' }))
     }
-    fn move_pointer(&mut self, x: i32, y: i32) -> Result<(), ()> {
+    fn move_pointer(&mut self, x: i32, y: i32) -> Result<(), InputLost> {
         self.event(format!("move {x},{y}"))
     }
-    fn primary_button(&mut self, down: bool) -> Result<(), ()> {
+    fn primary_button(&mut self, down: bool) -> Result<(), InputLost> {
         self.event(if down { "+button" } else { "-button" }.into())
     }
 }

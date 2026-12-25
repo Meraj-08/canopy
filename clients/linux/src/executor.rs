@@ -63,6 +63,10 @@ pub fn states(numbers: &[u32]) -> u64 {
     numbers.iter().fold(0, |bits, number| bits | 1 << number)
 }
 
+/// An input event that may or may not have arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputLost;
+
 /// The system calls. An input method is called at most once per operation and
 /// returns only when it knows, or cannot know, what happened.
 pub trait LinuxDesktop {
@@ -91,10 +95,9 @@ pub trait LinuxDesktop {
     fn person_holds_keys(&mut self) -> bool;
     /// `None` when the current keyboard layout has no such key.
     fn keycode(&mut self, keysym: u32) -> Option<u8>;
-    /// `Err` means the event may or may not have arrived.
-    fn key(&mut self, keycode: u8, down: bool) -> Result<(), ()>;
-    fn move_pointer(&mut self, x: i32, y: i32) -> Result<(), ()>;
-    fn primary_button(&mut self, down: bool) -> Result<(), ()>;
+    fn key(&mut self, keycode: u8, down: bool) -> Result<(), InputLost>;
+    fn move_pointer(&mut self, x: i32, y: i32) -> Result<(), InputLost>;
+    fn primary_button(&mut self, down: bool) -> Result<(), InputLost>;
 }
 
 pub struct LinuxExecutor<D: LinuxDesktop> {
@@ -276,6 +279,36 @@ impl<D: LinuxDesktop> PlatformExecutor for LinuxExecutor<D> {
     }
 }
 
+/// The key that gives this symbol without Shift in the layout in use. `map`
+/// lists `per_key` symbols for every key: two for the first layout, then two
+/// for the second.
+pub fn find_keycode(map: &[u32], per_key: usize, first: u8, layout: usize, keysym: u32) -> Option<u8> {
+    if per_key == 0 || layout > 1 {
+        return None;
+    }
+    let index = map.chunks(per_key).position(|key| {
+        let own = key.get(layout * 2).copied().unwrap_or(0);
+        // A key without symbols in the second layout keeps those of the first.
+        let used = if own == 0 { key[0] } else { own };
+        used == keysym
+    })?;
+    u8::try_from(usize::from(first) + index).ok()
+}
+
+/// Programs can report positions in enlarged units. A click is only aimed when
+/// the window has about the same place and size for the X server. Shadows and
+/// title bars explain small differences.
+pub fn same_scale(reported: Bounds, actual: Bounds) -> bool {
+    let size = |one: i32, other: i32| one > 0 && other > 0 && one.abs_diff(other) <= 120 && {
+        let (one, other) = (i64::from(one), i64::from(other));
+        one * 5 < other * 6 && other * 5 < one * 6
+    };
+    size(reported.width, actual.width)
+        && size(reported.height, actual.height)
+        && reported.x.abs_diff(actual.x) <= 60
+        && reported.y.abs_diff(actual.y) <= 60
+}
+
 fn not_sent(reason: &str) -> Delivery {
     Delivery::NotSent(reason.into())
 }
@@ -448,5 +481,28 @@ mod tests {
         assert_eq!(insert_length("Gecko", "é"), 2);
         assert_eq!(insert_length("Qt", "नमस्ते"), 6);
         assert_eq!(insert_length("Qt", "😀"), 2);
+    }
+
+    #[test]
+    fn keys_are_found_in_the_layout_in_use_and_never_with_shift() {
+        // Key 8: a/A and Cyrillic. Key 9: Return in one layout. Key 10: 1/!.
+        let map = [0x61, 0x41, 0x6C6, 0x6E6, 0xFF0D, 0, 0, 0, 0x31, 0x21, 0x31, 0x21];
+        let find = |layout, keysym| find_keycode(&map, 4, 8, layout, keysym);
+        assert_eq!(find(0, 0x61), Some(8));
+        assert_eq!(find(1, 0x61), None);
+        assert_eq!(find(1, 0xFF0D), Some(9));
+        assert_eq!(find(0, 0x21), None);
+        assert_eq!(find(2, 0x61), None);
+        assert_eq!(find_keycode(&map, 0, 8, 0, 0x61), None);
+    }
+
+    #[test]
+    fn an_enlarged_or_moved_window_is_not_clicked() {
+        let at = |x, width, height| Bounds { x, y: 50, width, height };
+        assert!(same_scale(at(100, 800, 600), at(90, 852, 652)));
+        assert!(!same_scale(at(100, 800, 600), at(200, 1600, 1200)));
+        assert!(!same_scale(at(100, 80, 60), at(100, 160, 120)));
+        assert!(!same_scale(at(0, 800, 600), at(300, 800, 600)));
+        assert!(!same_scale(Bounds::default(), Bounds::default()));
     }
 }
