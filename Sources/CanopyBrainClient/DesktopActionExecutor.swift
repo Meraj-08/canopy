@@ -1161,7 +1161,7 @@ public final class DesktopActionExecutor {
                   refresh: { try await stream.frame(since: $0) }),
               binding == identity, visualFrame?.0.seq == bound.seq, visualFrame?.1 == generation,
               stream.currentLayoutRevision == appearance.revision, stream.isCurrent(frame),
-              let preview = GesturePreview(action, frame: frame), let operation = preview.operation,
+              var preview = GesturePreview(action, frame: frame), let operation = preview.operation,
               let points = preview.points, let reviewGesture else { return .refused("Missing scoped visual review") }
         let scope = frame.scope
         let probe = WindowPlanProbe(frame, layoutRevision: appearance.revision)
@@ -1179,6 +1179,16 @@ public final class DesktopActionExecutor {
         func current() -> Bool {
             authorized() && stillCurrent() && VerifiedTarget.resolve(scope) == scope &&
                 AXTreeCrawler.frameAttribute(window) == scope.bounds && stream.allowsPlan(probe)
+        }
+        // Resolve the real file and folder first, so the review shows where it goes.
+        var move: FileMove?
+        if operation == .file {
+            switch preview.fileMove(window: window, passiveOverlayID: passiveOverlayID?()) {
+            case .success(let planned):
+                move = planned
+                preview.detail = planned.detail
+            case .failure(let problem): return .refused(problem.message)
+            }
         }
         let pace = actionPace
         let sleep = paceSleep
@@ -1248,6 +1258,18 @@ public final class DesktopActionExecutor {
                 return value.minimum == slider.minimum && value.maximum == slider.maximum &&
                     abs(value.value - destination) <= slider.tolerance
             }
+        case .file:
+            guard let move, ready(),
+                  case .success(let now) = preview.fileMove(window: window, passiveOverlayID: passiveOverlayID?()),
+                  now == move, move.current, canCommitReviewedInput(), authority.commitWrite()
+            else { return .refused(FileMove.Problem.changed.message) }
+            // macOS may ask for folder access here, which must not block Stop.
+            let problem = await Task.detached { () -> FileMove.Problem? in
+                do throws(FileMove.Problem) { try move.perform() } catch { return error }
+                return nil
+            }.value
+            if let problem { return .failure(problem.message + " Check the folder before continuing.") }
+            return await verify("Moved the reviewed item into the reviewed folder") { authorized() && move.verified }
         case .digit, .toggle:
             let before = await VisualWord.read(fresh)
             let point = points[0]
@@ -2070,9 +2092,10 @@ public final class DesktopActionExecutor {
         }
     }
 
-    /// Resolve Command and Shift-Command from the active app. Never open a menu to discover a shortcut.
+    /// Resolve a Command chord, with any other modifiers, from the active app.
+    /// Never open a menu to discover a shortcut.
     private func shortcutItem(_ keys: String, in context: GeneralContext) -> RiskControl? {
-        guard ActionRisk.menuShortcuts.contains(keys),
+        guard let chord = ActionRisk.menuKey(keys),
               let focus = context.root.element(kAXFocusedUIElementAttribute),
               let chain = path(focus, through: context.window),
               chain.allSatisfy({ !["", "AXWebArea"].contains($0.string(kAXRoleAttribute)) }),
@@ -2102,10 +2125,10 @@ public final class DesktopActionExecutor {
                 let keyStatus = AXUIElementCopyAttributeValue(item, kAXMenuItemCmdCharAttribute as CFString, &value)
                 if keyStatus == .noValue || keyStatus == .attributeUnsupported { continue }
                 guard keyStatus == .success, let key = value as? String else { return nil }
-                guard key.lowercased() == String(keys.suffix(1)) ||
+                guard key.lowercased() == chord.key ||
                         (keys == "shift+cmd+=" && key == "+") else { continue }
                 guard let modifiers = item.read(kAXMenuItemCmdModifiersAttribute) as? NSNumber else { return nil }
-                guard modifiers.intValue == (keys.hasPrefix("shift+") ? 1 : 0) else { continue }
+                guard modifiers.intValue == chord.modifiers else { continue }
                 guard match == nil, item.bool(kAXEnabledAttribute) == true, !item.sensitive,
                       !item.rawLabel.isEmpty, !heading.rawLabel.isEmpty else { return nil }
                 var facts = RiskControl(item, chain: [item], window: context.window, bundle: context.bundle)
@@ -2267,26 +2290,35 @@ public final class DesktopActionExecutor {
         guard action.element == nil, let section = action.args.target, let item = action.args.value else {
             return .refused("A named menu and item are required")
         }
-        func find() -> (heading: AXUIElement, menu: AXUIElement, command: AXUIElement)? {
+        func find() -> (heading: AXUIElement, menu: AXUIElement, command: AXUIElement, parents: [AXUIElement])? {
             guard let bar = context.root.element(kAXMenuBarAttribute),
                   let heading = AXPresentationControls.child(bar, role: kAXMenuBarItemRole, title: section),
-                  let menu = AXPresentationControls.child(heading, role: kAXMenuRole),
-                  let items = menu.read(kAXChildrenAttribute) as? [AXUIElement], items.count <= 256 else { return nil }
-            // Planners often drop the ellipsis. The full native title is what gets classified.
-            func plain(_ title: String) -> String { title.trimmingCharacters(in: CharacterSet(charactersIn: ".… ")) }
-            let exact = items.filter { $0.rawLabel == item }
-            let named = exact.isEmpty ? items.filter { !plain(item).isEmpty && plain($0.rawLabel) == plain(item) } : exact
-            guard named.count == 1, let command = named.first,
-                  command.string(kAXRoleAttribute) == kAXMenuItemRole, !command.sensitive,
-                  command.bool(kAXEnabledAttribute) == true else { return nil }
-            return (heading, menu, command)
+                  var menu = AXPresentationControls.child(heading, role: kAXMenuRole) else { return nil }
+            func entry(_ title: String) -> AXUIElement? {
+                guard let items = menu.read(kAXChildrenAttribute) as? [AXUIElement], items.count <= 256,
+                      let index = MenuPath.match(title, in: items.map(\.rawLabel)) else { return nil }
+                let found = items[index]
+                return found.string(kAXRoleAttribute) == kAXMenuItemRole && !found.sensitive &&
+                    found.bool(kAXEnabledAttribute) == true ? found : nil
+            }
+            // An item can have " > " in its own name, so the whole name comes first.
+            if let command = entry(item) { return (heading, menu, command, []) }
+            guard let steps = MenuPath.steps(item) else { return nil }
+            var parents: [AXUIElement] = []
+            for step in steps.dropLast() {
+                guard let parent = entry(step),
+                      let submenu = AXPresentationControls.child(parent, role: kAXMenuRole) else { return nil }
+                parents += [menu, parent]
+                menu = submenu
+            }
+            return steps.last.flatMap(entry).map { (heading, menu, $0, parents) }
         }
-        guard let (heading, menu, command) = find() else {
+        guard let (heading, menu, command, parents) = find() else {
             return .refused("That menu item is missing, unavailable or not unique.", refresh: true)
         }
         guard AXPresentationControls.child(command, role: kAXMenuRole) == nil,
               command.supports(kAXPressAction) else {
-            return .refused("That item opens another menu. Use a control in the window instead.", refresh: true)
+            return .refused("That item opens another menu. Name the item inside it, such as \"Font > Bold\".", refresh: true)
         }
         let label = command.rawLabel, identity = binding
         let inverse = AXPresentationPolicy.inverseMenu(section: section, item: label)
@@ -2296,8 +2328,8 @@ public final class DesktopActionExecutor {
             }
         }
         func facts() -> RiskControl {
-            var control = RiskControl(command, chain: [command, menu, heading], window: context.window,
-                                      bundle: context.bundle)
+            var control = RiskControl(command, chain: [command, menu] + parents.reversed() + [heading],
+                                      window: context.window, bundle: context.bundle)
             control.menuBar = heading.rawLabel
             control.surface = .menu
             return control
@@ -2305,18 +2337,20 @@ public final class DesktopActionExecutor {
         let seen = facts()
         func risk() -> ActionRisk {
             // Found in this app's own menu bar, which no page can draw.
-            gated(GeneralAction.recheck(seen, facts()) { .drivePress($0) }, .press, on: seen,
-                  chain: [command, menu, heading, context.root])
+            gated(GeneralAction.recheck(seen, facts()) {
+                MenuPath.risk($0, parents: parents.map(\.rawLabel).filter { !$0.isEmpty })
+            }, .press, on: seen, chain: [command, menu] + parents.reversed() + [heading, context.root])
         }
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Choose " + ActionConfirmation.quoted(label, limit: .max) + " in the " +
                                   ActionConfirmation.quoted(section, limit: .max) + " menu?",
-                                  detail: windowDetail(context.window), in: context),
+                                  detail: windowDetail(context.window) + parents.map(\.rawLabel).filter { !$0.isEmpty }
+                                      .map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined(), in: context),
             current: {
                 guard context.sameFocus(), observationCurrent(identity), let now = find() else { return false }
-                return now.command == command && command.rawLabel == label
+                return now.command == command && now.parents == parents && command.rawLabel == label
             },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
             ready: context.stillCurrent, requireVerification: !generalActions, write: { command.pressOnce() }, effect: {

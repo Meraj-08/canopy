@@ -196,7 +196,7 @@ struct RichNativeInputTests {
             authority: authority,
             verifyTarget: { target }
         )
-        #expect(scrollOutcome.ok && scrollOutcome.verified && scrollOutcome.stepsExecuted == 6)
+        #expect(scrollOutcome.ok && !scrollOutcome.verified && scrollOutcome.dispatchCertainty == .dispatched && scrollOutcome.stepsExecuted == 6)
         let scrollEvents = transport.events.compactMap { record -> Int32? in
             if case .scrollWheel(_, let dy, _, let tag) = record {
                 #expect(tag == LiveCGEventDriver.defaultMagicTag)
@@ -214,7 +214,7 @@ struct RichNativeInputTests {
             authority: authority,
             verifyTarget: { target }
         )
-        #expect(chordOutcome.ok && chordOutcome.verified)
+        #expect(chordOutcome.ok && !chordOutcome.verified)
         try #require(transport.events.count == 2)
         if case .keyDown(40, _, let tag) = transport.events[0],
            case .keyUp(40, _, let upTag) = transport.events[1] {
@@ -243,7 +243,7 @@ struct RichNativeInputTests {
             verifyTarget: { target },
             invokeLeaf: { $0.id == "new" }
         )
-        #expect(menuOutcome.ok && menuOutcome.verified)
+        #expect(menuOutcome.ok && !menuOutcome.verified)
 
         // 4. Drag-and-drop interrupted mid-drag by authority revocation MUST emit mouseUp immediately
         transport.clear()

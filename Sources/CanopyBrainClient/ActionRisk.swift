@@ -371,8 +371,8 @@ extension ActionRisk {
         return control.sensitiveWord ? decision.raised(to: .ask("This mentions a password or private content.")) : decision
     }
 
-    // Until the session's read gate is connected, assume a page or picture
-    // could have been read earlier, even if sharing has since stopped.
+    // Links and page controls always ask in Drive. The session's read gate adds
+    // more questions after text or pictures were read, never fewer.
     static func drivePress(_ control: RiskControl, among twins: AXSameLabel? = nil) -> Self {
         let risk = press(control, among: twins)
         guard control.web || control.page != nil || control.role == "AXLink" || control.url != nil ||
@@ -644,7 +644,9 @@ extension ActionRisk {
 
     private static let systemKeys: Set<String> = [
         "cmd+tab", "shift+cmd+tab", "cmd+space", "alt+cmd+space", "ctrl+space", "ctrl+cmd+space", "ctrl+cmd+q",
-        "shift+cmd+3", "shift+cmd+4", "shift+cmd+5", "shift+cmd+6", "alt+cmd+escape", "shift+cmd+q", "alt+shift+cmd+q"
+        "shift+cmd+3", "shift+cmd+4", "shift+cmd+5", "shift+cmd+6", "alt+cmd+escape", "shift+cmd+q", "alt+shift+cmd+q",
+        // Mission Control and Spaces.
+        "ctrl+up", "ctrl+down", "ctrl+left", "ctrl+right", "f11"
     ]
     private static let textEditors: Set<String> = [
         "com.apple.textedit", "com.apple.notes", "com.apple.iwork.pages", "com.microsoft.word"
@@ -665,6 +667,26 @@ extension ActionRisk {
         "cmd+n", "cmd+t", "cmd+f", "cmd+c", "cmd+a", "cmd+g", "shift+cmd+g",
         "cmd+=", "shift+cmd+=", "cmd+-", "cmd+0", "cmd+z", "shift+cmd+z", "cmd+b", "cmd+i", "cmd+u"
     ]
+
+    /// The menu key and Accessibility modifier mask a Command chord must have in
+    /// the menu bar: Shift 1, Option 2, Control 4. Input is a canonical chord.
+    /// Closing, pasting and saving always ask, so no menu can answer for them.
+    static func menuKey(_ keys: String) -> (key: String, modifiers: Int)? {
+        let parts = keys.split(separator: "+").map(String.init)
+        guard parts.dropLast().contains("cmd"), let key = parts.last, key.count == 1,
+              !["cmd+v", "cmd+w", "cmd+q", "cmd+s"].contains(keys) else { return nil }
+        let mask = ["shift": 1, "alt": 2, "ctrl": 4]
+        return (key, parts.dropLast().reduce(0) { $0 | (mask[$1] ?? 0) })
+    }
+
+    /// Arrow keys only move the caret or selection in these plain editors.
+    /// In others Option-Arrow can move a line, and in a list it changes the choice.
+    static func movesCaret(_ keys: String, in field: RiskControl?) -> Bool {
+        let parts = keys.split(separator: "+").map(String.init)
+        guard let field, let key = parts.last, ["left", "right", "up", "down"].contains(key),
+              !parts.contains("ctrl"), field.role == "AXTextArea", !field.web, !field.secure else { return false }
+        return ["com.apple.textedit", "com.apple.notes"].contains(field.bundle.lowercased())
+    }
 
     // These controls use Tab to move focus. Editor fields can accept completions
     // even with only a caret, so an unknown or editable role never qualifies.
@@ -709,7 +731,11 @@ extension ActionRisk {
         case "cmd+s": return .ask("Saving replaces the previous version.")
         case "escape":
             return inMenu ? .run : .ask("Escape may discard what is open.")
-        case _ where menuShortcuts.contains(keys):
+        case _ where !inMenu && !inDialog && movesCaret(keys, in: field): return .run
+        case _ where isBrowser(bundle) && ["cmd+l", "cmd+[", "cmd+]", "shift+cmd+[", "shift+cmd+]"].contains(keys): return .run
+        // The chord means whatever this app's own menu says it means. An unknown
+        // or risky item asks under its real name, in the same words as the menu.
+        case _ where menuKey(keys) != nil:
             if ["cmd+b", "cmd+i", "cmd+u"].contains(keys), field == nil || !textEditors.contains(id) { break }
             guard !inMenu, !inDialog, !isBrowser(bundle), field?.web != true,
                   let item = menuItem, item.bundle == bundle, !item.web, item.role == "AXMenuItem",
@@ -720,7 +746,7 @@ extension ActionRisk {
         case "pageup", "pagedown", "home", "end":
             guard !terminalBundles.contains(id) else { break }
             return .run
-        case "cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab":
+        case "ctrl+tab", "ctrl+shift+tab":
             if isBrowser(bundle) { return .run }
         default: break
         }

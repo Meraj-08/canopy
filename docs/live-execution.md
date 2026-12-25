@@ -68,7 +68,9 @@ The following commands describe planner proposals in top-left JPEG pixels. The s
 - `reviewed_drag X Y END_X END_Y "selection" "sample"` selects text in a focused TextEdit text area. Aim at the first and last characters, inclusively. Canopy checks the exact range and confirms the document text stayed unchanged.
 - `reviewed_drag X Y END_X END_Y "Zoom" "75"` adjusts an accessible horizontal presentation slider from its current position to the marked percentage. Canopy reads the value back.
 
-Selection and slider changes use one Accessibility write with no held mouse button. File dragging and arbitrary pointer paths remain unsupported. Changed pixels, including a blinking caret, may invalidate a preview. A covered target, unavailable OCR, ambiguous evidence or Stop can also interrupt a request. If Canopy cannot verify a sent action, inspect the window before starting another task. The offline fixtures do not establish live compatibility with every macOS version or layout.
+- `reviewed_drag X Y END_X END_Y "report.pdf" "Archive"` in Finder moves one visible file or folder into another visible folder of the same window. Canopy asks Finder which file is under each point, shows both full locations in the review, checks them again after you allow it, then does one rename and reads both locations back. It never overwrites, copies to another disk, follows a link, or moves anything outside your home folder. Library, Public, Applications, hidden items, app contents and the main folders such as Desktop stay where they are. macOS may ask you to give Canopy access to a folder. Finder's Undo does not know about the move, so drag the item back to reverse it.
+
+Selection and slider changes use one Accessibility write, and a file move uses one rename, all with no held mouse button. Dragging between windows or apps and arbitrary pointer paths remain unsupported. The file move depends on Finder publishing the item's address through Accessibility. It has been tested with disposable folders, not yet with a live Finder window, and refuses if the address is missing. Changed pixels, including a blinking caret, may invalidate a preview. A covered target, unavailable OCR, ambiguous evidence or Stop can also interrupt a request. If Canopy cannot verify a sent action, inspect the window before starting another task. The offline fixtures do not establish live compatibility with every macOS version or layout.
 
 ### Supported actions
 
@@ -79,6 +81,9 @@ Selection and slider changes use one Accessibility write with no held mouse butt
 | `undo` | Restore verified move, resize or maximize geometry for the same unchanged window. No inverse for minimization or content edits. |
 | `press cmd+a`, `press right`, `press shift+left` | Change the selected UTF-16 range without posting global keys or modifying the text. |
 | `menu "View" "Show Toolbar"` | Requires a unique enabled item and a readable inverse title. |
+| `press ctrl+cmd+s`, `press shift+cmd+n` | Unpaired Drive sessions. Any Command chord is looked up in the app's own menu bar with its exact Shift, Option and Control keys, and gets the same answer as that menu item. Known reversible items run. Unknown, sending, deleting, saving, pasting, closing and undo keys ask. App switching, screenshots, lock, Mission Control and Spaces keys are refused. |
+| `press option+right`, `press shift+cmd+down` | Arrow keys with Option, Shift or Command run in a TextEdit or Notes text area, where they move only the caret or selection. Elsewhere they ask. |
+| `menu "Format" "Font > Bold"` | Unpaired Drive sessions. Names an item inside a submenu, up to four levels, without opening it. Only display and text style submenus can run without a question. |
 | `select #4 "Large"`, `drag #7 75` | Known dropdown choices or a size/zoom slider percentage. Element IDs must come from the current observation. |
 | `ax_press #8` | Verified view toggles, approved tabs, disclosure triangles and binary appearance settings. |
 

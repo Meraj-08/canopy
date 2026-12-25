@@ -101,8 +101,10 @@ package final class ReadContentGate {
     /// a native menu item by the shortcut rules.
     private static let quietKeys: Set<String> = ActionRisk.menuShortcuts.union([
         "tab", "shift+tab", "pageup", "pagedown", "home", "end", "escape",
-        "cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab"
-    ])
+        "cmd+l", "cmd+[", "cmd+]", "shift+cmd+[", "shift+cmd+]", "ctrl+tab", "ctrl+shift+tab"
+    ]).union(["left", "right", "up", "down"].flatMap { key in
+        ["", "alt+", "shift+", "cmd+", "alt+shift+", "shift+cmd+"].map { $0 + key }
+    })
     private static let fields: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
 
     private static func reaches(_ input: Input, _ control: RiskControl?, _ place: Place) -> Bool {

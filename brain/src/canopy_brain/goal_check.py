@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from itertools import count
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-from .commands import VIEW_COMMAND, Command, CommandKind as K
+from .commands import VIEW_COMMAND, Command, CommandKind as K, drags_file
 from .instant import APP_ALIASES
 from .sharing import ScreenPrompt, is_local
 from .subscription import SUBSCRIPTION_ROUTES
@@ -250,6 +250,8 @@ def receipt(
             i for i, match in enumerate(_QUOTED.finditer(goal)) if match[0][1:-1] == cmd.args["expect"]
         ]
         row["literal_in_goal"] = cmd.args["expect"] in goal
+    elif cmd.kind == K.REVIEWED_DRAG and drags_file(cmd.args):
+        row.update(moved=True, target=cmd.args["target"], effect=cmd.args["expect"])
     elif cmd.kind == K.REVIEWED_DRAG:
         row.update(target=cmd.args["target"], percent=int(cmd.args["expect"]))
     elif cmd.kind == K.REVIEWED_CLICK:
@@ -299,13 +301,13 @@ _FIXED_EVIDENCE = re.compile(
     r"minimized state matched|original window position and size restored|"
     r"position and size matched(?:; Undo unavailable)?|verified a new focused blank unsaved TextEdit document)|"
     r"Selected the reviewed text without changing the document|Reviewed slider reached \d{1,3}%|"
-    r"Calculator display matched the reviewed number|"
+    r"Calculator display matched the reviewed number|Moved the reviewed item into the reviewed folder|"
     rf"(?:Visible button|Visual button title) changed to {VIEW_COMMAND.pattern}|"
     r"Selected window inspected|Unique AX label matched|Foreground app(?:lication identity matched| verified)|"
     r"Frontmost application verified: [\w.-]{1,120} \(current Space=[a-z ]{1,20}, minimized=[a-z]{1,8}\)")
 _PLAIN_FIELDS = frozenset({
     "action", "before", "after", "activated", "literal_in_goal", "matching_literal_ids", "dictation_clauses",
-    "exact_document_literal", "position", "display_id", "created_app", "keys", "dy", "selection", "percent",
+    "exact_document_literal", "position", "display_id", "created_app", "keys", "dy", "selection", "percent", "moved",
     "evidence_source", "document_id", "readback_matched", "verified_geometry_matched", "matched_steps",
 })
 
@@ -321,7 +323,8 @@ def without_screen_text(goal: str, rows: list[dict]) -> list[dict]:
             kept["evidence"] = row["evidence"] if fixed else "Checked on this Mac. The words stay there."
         if "target" in row:
             target, effect = str(row["target"]), str(row.get("effect", ""))
-            if (row["action"] == "reviewed_drag" or VIEW_COMMAND.fullmatch(target)
+            named = all(name.casefold() in goal.casefold() for name in (target, effect))
+            if (row["action"] == "reviewed_drag" and (named or not row.get("moved")) or VIEW_COMMAND.fullmatch(target)
                     # The Calculator display can hold a number the user never mentioned.
                     or any(n.startswith(effect) for n in numbers if effect)):
                 kept.update({k: row[k] for k in ("target", "effect") if k in row})
@@ -540,6 +543,9 @@ def _verified_document_receipt(row: dict, document_id: str | None) -> bool:
                 and document_readback_matches(row["action"], row.get("evidence")))
 
 
+_FILE_MOVE = re.compile(r"(?:move|drag|put|drop) .+ (?:to|into|in|onto) ")
+
+
 def _matches_parameters(index: int, part: str, row: dict) -> bool:
     action = row["action"]
     if action in _WRITES:
@@ -568,7 +574,7 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
     elif action == "press":
         return row.get("keys") in {"cmd+a", "command+a"}
     elif action in {"drag", "reviewed_drag"}:
-        if row.get("selection"):
+        if row.get("selection") or row.get("moved"):
             return False
         percent = re.search(r"(?<!\d)(\d{1,3})%", part)
         return percent is not None and row.get("percent") == int(percent[1])
@@ -625,6 +631,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             return False
 
     remaining = iter(receipts)
+    quoted = [match[0][1:-1] for match in _QUOTED.finditer(goal)]
     scope = None
     document_id = None
     insertion = document_insertion(goal)
@@ -695,6 +702,15 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             actions = {"press"}
         elif re.match(r"^(?:drag|set (?:the )?(?:zoom|slider|size))\b", part) and "%" in part:
             actions = {"drag", "reviewed_drag"}
+        elif (_FILE_MOVE.match(part) and not _POSITION.search(part)
+              and any(r["action"] == "reviewed_drag" and r.get("moved") for r in receipts)):
+            # Names are compared with the words of this clause, quoted or not.
+            words = re.sub(r"\ufffc(\d{1,8})", lambda m: quoted[int(m[1])], part).casefold()
+            row = next((r for r in remaining if r.get("moved") and all(
+                re.search(rf"(?<!\w){re.escape(r[key].casefold())}(?!\w)", words) for key in ("target", "effect"))), None)
+            if row is None or words.rfind(row["target"].casefold()) > words.rfind(row["effect"].casefold()):
+                return False
+            continue
         elif re.match(r"^(?:move|place|snap|position|arrange|tile|resize)\b", part) or (
                 target and _POSITION.search(part)):
             actions = {"move_window"}

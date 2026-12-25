@@ -364,6 +364,84 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func everyModifierUsesTheMenusOwnMeaning() {
+        for (keys, key, mask) in [("cmd+n", "n", 0), ("shift+cmd+n", "n", 1), ("opt+cmd+s", "s", 2),
+                                  ("ctrl+cmd+f", "f", 4), ("cmd+ctrl+alt+shift+k", "k", 7), ("cmd+-", "-", 0)] {
+            let chord = ActionRisk.canonicalKeys(keys).flatMap(ActionRisk.menuKey)
+            #expect(chord?.key == key && chord?.modifiers == mask, "\(keys)")
+        }
+        // Without Command, or with a key the menu cannot name, there is no lookup.
+        for keys in ["ctrl+a", "alt+f", "cmd+left", "cmd+return", "cmd+v", "cmd+w", "cmd+q", "cmd+s"] {
+            #expect(ActionRisk.menuKey(keys) == nil, "\(keys)")
+        }
+        func decide(_ keys: String, _ title: String?, bundle: String = "com.example.app", field: RiskControl? = nil,
+                    dialog: Bool = false) -> ActionRisk {
+            let item = title.map { RiskControl(role: "AXMenuItem", label: $0, bundle: bundle, surface: .menu, menuBar: "View") }
+            return ActionRisk.shortcut(keys, bundle: bundle, field: field, inDialog: dialog, menuItem: item)
+        }
+        #expect(decide("ctrl+cmd+s", "Hide Sidebar") == .run)
+        #expect(decide("ctrl+cmd+f", "Enter Full Screen") == .run)
+        #expect(decide("shift+cmd+n", "New Folder", bundle: "com.apple.finder") == .run)
+        for title in ["Send", "Delete Immediately…", "Empty Trash", "Paste and Match Style", "Something New", nil] {
+            #expect(decide("alt+shift+cmd+k", title).asks, "\(title ?? "none")")
+        }
+        #expect(decide("ctrl+cmd+s", "Hide Sidebar", dialog: true).asks)
+        let page = RiskControl(role: "AXTextArea", bundle: "com.example.app", web: true)
+        #expect(decide("ctrl+cmd+s", "Hide Sidebar", field: page).asks)
+        // A friendly name never makes these run.
+        for keys in ["cmd+w", "cmd+q", "cmd+s", "cmd+v", "cmd+z", "shift+cmd+z"] { #expect(decide(keys, "Hide Sidebar").asks) }
+        for keys in ["ctrl+up", "ctrl+left", "f11", "ctrl+cmd+q", "shift+cmd+4"] {
+            #expect(!decide(keys, "Hide Sidebar").asks && decide(keys, "Hide Sidebar") != .run, "\(keys)")
+        }
+    }
+
+    @Test func arrowsMoveOnlyTheCaretOfAPlainEditor() {
+        let arrows = ["left", "right", "up", "down"]
+        let note = RiskControl(role: "AXTextArea", bundle: "com.apple.TextEdit")
+        for key in arrows {
+            for prefix in ["", "shift+", "alt+", "cmd+", "alt+shift+", "shift+cmd+"] {
+                #expect(ActionRisk.shortcut(prefix + key, bundle: note.bundle, field: note) == .run)
+                #expect(ActionRisk.shortcut(prefix + key, bundle: note.bundle, field: nil).asks)
+                #expect(ActionRisk.shortcut(prefix + key, bundle: note.bundle, field: note, inMenu: true).asks)
+                for other in ["com.microsoft.VSCode", "com.apple.Terminal", "com.apple.finder", "com.apple.Safari"] {
+                    let field = RiskControl(role: "AXTextArea", bundle: other)
+                    #expect(ActionRisk.shortcut(prefix + key, bundle: other, field: field).asks, "\(other)")
+                }
+            }
+            var web = note
+            web.web = true
+            #expect(ActionRisk.shortcut(key, bundle: note.bundle, field: web).asks)
+        }
+    }
+
+    @Test func browserOnlyKeysAskInOtherApps() {
+        for keys in ["cmd+l", "cmd+[", "cmd+]", "shift+cmd+[", "shift+cmd+]", "ctrl+tab"] {
+            #expect(ActionRisk.shortcut(keys, bundle: "com.apple.Safari", field: nil) == .run)
+            #expect(ActionRisk.shortcut(keys, bundle: "com.google.Chrome", field: nil) == .run)
+            #expect(ActionRisk.shortcut(keys, bundle: "com.example.app", field: nil).asks, "\(keys)")
+        }
+    }
+
+    @Test func nestedMenuItemsKeepTheirParentsMeaning() {
+        #expect(MenuPath.steps("Font > Bold") == ["Font", "Bold"])
+        #expect(MenuPath.steps("Bold") == nil)
+        #expect(MenuPath.steps("Font > ") == nil)
+        #expect(MenuPath.steps("a > b > c > d > e") == nil)
+        #expect(MenuPath.match("Find", in: ["Find…", "Copy"]) == 0)
+        #expect(MenuPath.match("Find…", in: ["Find", "Find…"]) == 1)
+        #expect(MenuPath.match("Copy", in: ["Copy", "Copy"]) == nil)
+        #expect(MenuPath.match("…", in: ["", "…"]) == 1)
+        let app = "com.apple.TextEdit"
+        func item(_ label: String) -> RiskControl {
+            RiskControl(role: "AXMenuItem", label: label, bundle: app, surface: .menu, menuBar: "Format")
+        }
+        #expect(MenuPath.risk(item("Bold"), parents: ["Font"]) == .run)
+        #expect(MenuPath.risk(item("Copy"), parents: ["Share"]).asks)
+        #expect(MenuPath.risk(item("Bold"), parents: ["Font", "Unknown"]).asks)
+        #expect(MenuPath.risk(item("Clear Menu"), parents: ["Open Recent"]).asks)
+        #expect(MenuPath.risk(item("Bold"), parents: ["Delete"]).asks)
+    }
+
     @Test func editingKeysAndUnknownFocusNeverRunSilently() {
         let app = "com.apple.TextEdit"
         let note = RiskControl(role: "AXTextArea", bundle: app)

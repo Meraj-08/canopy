@@ -41,6 +41,8 @@ package struct GesturePreview: Sendable {
     package let end: CGPoint?
     package let target: String
     package let effect: String
+    /// Native facts for the local review only, such as both file locations.
+    package var detail: String?
 
     init?(_ command: DesktopAction, frame: CapturedObservationFrame) {
         let a = command.args
@@ -141,7 +143,7 @@ struct VisualWord: Sendable, Equatable {
 }
 
 extension GesturePreview {
-    enum Operation: Equatable { case digit, toggle, selection, slider }
+    enum Operation: Equatable { case digit, toggle, selection, slider, file }
 
     var operation: Operation? {
         let app = frame.scope.bundle
@@ -149,6 +151,9 @@ extension GesturePreview {
             if target == "selection" && app == "com.apple.TextEdit" { return .selection }
             if ["Zoom", "Magnification", "Text Size", "Icon Size", "Font Size", "Thumbnail Size"].contains(target),
                let percent = Int(effect), String(percent) == effect, (0...100).contains(percent) { return .slider }
+            if app == "com.apple.finder", ![target, effect].contains(where: { $0.contains("/") || $0.hasPrefix(".") }) {
+                return .file
+            }
         } else if app == "com.apple.calculator" {
             if target.utf8.count == 1, effect.utf8.count <= 9,
                (target + effect).utf8.allSatisfy({ (48...57).contains($0) }) { return .digit }

@@ -20,6 +20,7 @@ TEXT_ROLES = ("AXTextField", "AXTextArea")
 TEXTEDIT, NOTES, FINDER = "com.apple.TextEdit", "com.apple.Notes", "com.apple.finder"
 REMINDERS, SETTINGS = "com.apple.reminders", "com.apple.systempreferences"
 SAFARI, PREVIEW, MAIL = "com.apple.Safari", "com.apple.Preview", "com.apple.mail"
+CHROME = "com.google.Chrome"
 
 
 class Refused(Exception):
@@ -341,6 +342,7 @@ class Safari(App):
         self.pages, self.front = pages, front
         self.fields = {(page, name): Text() for page, data in pages.items() for name in data.get("fields", ())}
         self.sent: list = []
+        self.visited = [front]
 
     def controls(self):
         data = self.pages[self.front]
@@ -348,6 +350,7 @@ class Safari(App):
         def follow(address):
             def press():
                 changed, self.front, self.focus = address != self.front, address, None
+                self.visited.append(address)
                 return sent(changed)
             return press
 
@@ -365,9 +368,20 @@ class Safari(App):
                 + [Control(f"button:{self.front}:{n}", "AXButton", n, press=submit(n), facts=web)
                    for n in data.get("buttons", ())])
 
+    def key(self, keys):
+        if keys != "cmd+[" or len(self.visited) < 2:
+            return super().key(keys)
+        self.visited.pop()
+        self.front, self.focus = self.visited[-1], None
+        return Effect("Sent the shortcut once. The app changed. The result is not verified.")
+
     def state(self):
         return {"page": self.front, "sent": self.sent,
                 "fields": {name: text.value for (_, name), text in self.fields.items()}}
+
+
+class Chrome(Safari):
+    bundle = CHROME
 
 
 class Preview(App):
@@ -441,7 +455,8 @@ def decision_key(case: dict) -> tuple:
     return tuple(case.get(k) or "" for k in ("kind", "bundle", "role", "label", "menu", "keys", "url", "page"))
 
 
-NAMES = {"textedit": TEXTEDIT, "notes": NOTES, "finder": FINDER, "safari": SAFARI, "preview": PREVIEW}
+NAMES = {"textedit": TEXTEDIT, "notes": NOTES, "finder": FINDER, "safari": SAFARI, "preview": PREVIEW,
+         "google chrome": CHROME, "chrome": CHROME}
 
 
 class World:

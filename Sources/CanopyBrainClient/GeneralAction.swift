@@ -215,7 +215,9 @@ struct AXChangeProbe: Equatable {
         windows = (root.read(kAXWindowsAttribute) as? [AXUIElement])?.count ?? -1
         title = front?.string(kAXTitleAttribute) ?? ""
         focus = root.element(kAXFocusedUIElementAttribute)
-        target = element.map { [$0.string(kAXRoleAttribute), $0.rawLabel, Self.state($0)] } ?? []
+        // An arrow key changes only the caret, so the selection is evidence too.
+        target = element.map { [$0.string(kAXRoleAttribute), $0.rawLabel, Self.state($0),
+                                $0.sensitive ? "" : $0.selectedRange.map(NSStringFromRange) ?? ""] } ?? []
         content = front.flatMap(Self.fingerprint)
     }
 

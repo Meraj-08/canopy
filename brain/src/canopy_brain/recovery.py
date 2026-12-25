@@ -43,6 +43,8 @@ in the focused TextEdit document. Use absolute start and end pixels, not deltas.
 For a visible horizontal presentation slider use reviewed_drag X Y END_X END_Y
 "Zoom" "75" with its exact label (Zoom, Magnification, Text Size, Icon Size,
 Font Size or Thumbnail Size) and final integer percentage. Avoid sensitive text.
+In Finder use reviewed_drag X Y END_X END_Y "report.pdf" "Archive" to move one visible
+file or folder into another visible folder of the same window. Use both shown names.
 """
 
 SYSTEM = """You operate a desktop one verified step at a time.
@@ -93,7 +95,7 @@ Drive: open "App" by name even if running, never focus to switch apps. For expli
 blank document creation open TextEdit then new_document, await verified creation
 before type. Preserve exact text. In quotes \\n starts a new line, \\\\ is a backslash. Commands:
 ax_press #N, focus #N, type "text", ax_set #N "text", press cmd+f, press return
-(may submit), menu "File" "New Folder", select #N "Large", drag #N 75 (zoom/size),
+(may submit), menu "File" "New Folder", menu "Format" "Font > Bold", select #N "Large", drag #N 75 (zoom/size),
 scroll 640 400 0 -420, inspect "App", verify "label", wait 500 (50-1500 ms twice
 per verified step), move_window "App" left|right|center|quadrant [on display N]
 or frame X Y W H, maximize "App", minimize "App". No global shortcuts.
