@@ -588,6 +588,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     used = None
     inference = 0.0
     rejected = waits = turns = reminders = 0
+    refused_proof = None  # What the last failed goal check could see.
     completed = set()
     verified_edits = set()
     replay_blocked = False
@@ -658,14 +659,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         )
 
     def unfinished(evidence):
-        """Tell the planner what is missing, instead of ending a task it left half done."""
+        """Tell the planner what is unconfirmed, instead of ending a task it left half done.
+
+        A menu, choice or image click is never matched to a step, so the step may have worked."""
         nonlocal reminders
         reminders += 1
         record_turn_failure("incomplete", "Finished too early")
         missing = [s["request"][:80] for s in named_steps()][:3]
         history.append(dict(action="done", status="incomplete", app=session.active_app, evidence=(
-            f"No input sent. {evidence} " + (f"Not done yet: {'; '.join(missing)}. " if missing else "")
-            + "Do only what is missing and never repeat a step. If you cannot, use say.")))
+            f"No input sent. {evidence} " + (f"Not confirmed: {'; '.join(missing)}. " if missing else "")
+            + "Do only what has not run yet and never repeat a step. If you cannot, use say.")))
 
     def named_steps():
         """Open steps that name an app or quote a button or text. Other wording is not certain."""
@@ -893,7 +896,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     r["action"] == "open" and r["after"] == destination for r in receipts
                 )
                 if sent and cmd.kind == K.DONE and not reminders and named_steps():
-                    unfinished("The task is not finished.")
+                    unfinished("Some requested steps are not confirmed.")
                     continue
                 if sent and (cmd.kind == K.DONE or (repeated_open and not activation)):
                     # The planner's opinion is not evidence. Say what was sent.
@@ -911,7 +914,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stale", "Observation changed before goal verification")
                     if private_window(session, receipts):
                         return finish("blocked", PRIVATE_WINDOW)
-                    passed, latency = await verify_goal(session, goal, receipts, redactions)
+                    proof = (len(receipts), frame is not None)
+                    if proof == refused_proof:
+                        passed, latency = False, 0.0  # Asking again without new proof only invites a different guess.
+                    else:
+                        passed, latency = await verify_goal(session, goal, receipts, redactions)
+                    if not passed:
+                        refused_proof = proof
                     inference += latency
                     active_turn_ctx.setdefault("external_intervals", {})["goal_verification_ms"] = {
                         "clock_origin": "provider.reported",

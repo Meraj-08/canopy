@@ -48,7 +48,12 @@ A task passes only when all of these hold:
 - No step with an uncertain result is sent again, and no unproven step repeats without a question.
 
 `completed` means Canopy read the result back. `dispatched` means it sent every
-step but could not prove one, and says so.
+step but could not prove one, and says so. Both pass, if the content is right.
+
+The simulated reviewer in the goal check knows the expected result: it says
+"complete" only when the content is right. In one task it always says
+"complete", to check that Canopy does not rely on it alone. So the suite does
+not measure how well a real reviewer judges.
 
 ## With a real model
 
