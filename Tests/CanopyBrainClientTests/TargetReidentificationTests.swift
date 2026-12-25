@@ -278,4 +278,68 @@ struct TargetReidentificationTests {
         // Truncated control count stops safely.
         #expect(build(cleanNodes, controlLimit: 2) == nil)
     }
+
+    @MainActor @Test func movedRadioTabKeepsRawRoleInSnapshotsAndWireRoleInObservation() {
+        struct Node: Hashable {
+            let id: Int
+            let role: String
+            let subrole: String
+            let label: String
+            let frame: CGRect
+            let parent: Int?
+            let children: [Int]
+        }
+        let nodes = [
+            Node(id: 0, role: "AXWindow", subrole: "", label: "Main",
+                 frame: CGRect(x: 0, y: 0, width: 800, height: 600), parent: nil, children: [1, 2]),
+            Node(id: 1, role: "AXButton", subrole: "", label: "Back",
+                 frame: CGRect(x: 10, y: 10, width: 80, height: 30), parent: 0, children: []),
+            Node(id: 2, role: "AXRadioButton", subrole: "AXTabButton", label: "Details",
+                 frame: CGRect(x: 180, y: 50, width: 90, height: 30), parent: 0, children: []),
+        ]
+        let byID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
+        let traversal = AXTraversal(nodes: nodes, status: .complete)
+        let reader = AXNodeReader<Node>(
+            text: { node, attr in
+                switch attr {
+                case "AXRole": node.role
+                case "AXSubrole": node.subrole
+                case "AXTitle", "AXDescription": node.label
+                default: ""
+                }
+            },
+            frame: { $0.frame },
+            parent: { $0.parent.flatMap { byID[$0] } },
+            children: { node, _ in (node.children.compactMap { byID[$0] }, .complete) },
+            acceptsText: { _ in false }
+        )
+        let found = AXWindowScan(traversal, root: nodes.first, bundle: "test.editor",
+                                 general: true, reader: reader, label: { $0.label })
+        var unshaped: [Int: AXElementSnapshot] = [:]
+        let current = DesktopActionExecutor.reidentificationObservation(
+            from: found, traversalStatus: .complete, layerStatus: .complete,
+            bundle: "test.editor", scopeID: identity, layerRole: nil,
+            general: true, controlLimit: 160,
+            roleOf: { $0.role }, subroleOf: { $0.subrole },
+            rawLabelOf: { $0.label }, displayLabelOf: { $0 },
+            frameOf: { $0.frame }, enabledOf: { _ in true },
+            focusedOf: { _ in false }, presentationStateOf: { _, _ in nil },
+            referenceFor: { node, _, _ in node.id },
+            recordUnshaped: { unshaped[$0.ref] = $0 }
+        )
+        let original = scan([
+            button(1, "Back", frame: [10, 10, 80, 30]),
+            button(2, "Details", role: "AXTab", frame: [10, 50, 90, 30]),
+        ])
+        let resolved = DesktopActionExecutor.resolveMovedControl(
+            ref: 2, original: original, current: current,
+            originalScope: scope(), currentScope: scope(), isCovered: { false }
+        )
+        #expect(resolved == .success(AXElementSnapshot(
+            ref: 2, role: "AXTab", label: "Details",
+            frame: [180, 50, 90, 30], enabled: true, focused: false, ambiguous: false
+        )))
+        #expect(unshaped[2]?.role == "AXRadioButton")
+        #expect(unshaped[2]?.frame == [180, 50, 90, 30])
+    }
 }

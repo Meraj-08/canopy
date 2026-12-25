@@ -838,7 +838,8 @@ public final class DesktopActionExecutor {
         enabledOf: (Node) -> Bool,
         focusedOf: (Node) -> Bool,
         presentationStateOf: (Node, String) -> AXPresentationControls.State?,
-        referenceFor: (Node, String, String) -> Int
+        referenceFor: (Node, String, String) -> Int,
+        recordUnshaped: ((AXElementSnapshot) -> Void)? = nil
     ) -> DesktopObservation? {
         guard found.privateWindow == nil, !found.human, !found.blocked else { return nil }
         let allControls = found.controls
@@ -880,6 +881,7 @@ public final class DesktopActionExecutor {
             if general, let group {
                 snapshot.sameLabel = group.place(of: node)
             }
+            recordUnshaped?(snapshot)
             elements.append(shapeWireSnapshot(
                 snapshot,
                 role: role,
@@ -900,7 +902,8 @@ public final class DesktopActionExecutor {
         target: NSRunningApplication,
         window win: AXUIElement,
         bundle: String
-    ) -> (observation: DesktopObservation, scope: WindowCaptureScope, ancestries: [Int: [AXUIElement]])? {
+    ) -> (observation: DesktopObservation, scope: WindowCaptureScope,
+          unshaped: [Int: AXElementSnapshot], ancestries: [Int: [AXUIElement]])? {
         guard !requiresHuman, !visualHold, layerStatus == .complete,
               let currentBounds = AXTreeCrawler.frameAttribute(win) else { return nil }
         let currentDisplay = DisplayGeometry.containing(windowBounds: currentBounds,
@@ -926,6 +929,7 @@ public final class DesktopActionExecutor {
         guard budget.available else { return nil }
         let roleLayer = activeLayer.map { $0.string(kAXRoleAttribute) }
         var ancestries: [Int: [AXUIElement]] = [:]
+        var unshaped: [Int: AXElementSnapshot] = [:]
         var nextLocalRef = max(nextReference, (snapshots.keys.max() ?? 0) + 1)
         guard let observation = Self.reidentificationObservation(
             from: found,
@@ -957,9 +961,12 @@ public final class DesktopActionExecutor {
                 }
                 ancestries[ref] = self.path(element, through: rootNode)
                 return ref
+            },
+            recordUnshaped: { snapshot in
+                unshaped[snapshot.ref] = snapshot
             }
         ) else { return nil }
-        return (observation, currentScope, ancestries)
+        return (observation, currentScope, unshaped, ancestries)
     }
 
     private func children(_ element: AXUIElement, limit: Int) -> (nodes: [AXUIElement], status: AXScanStatus) {
@@ -1676,8 +1683,11 @@ public final class DesktopActionExecutor {
                     }
                 )
                 switch resolved {
-                case .success(let movedSnapshot):
-                    snapshots[id] = movedSnapshot
+                case .success:
+                    guard let unshapedSnapshot = rescanned?.unshaped[id] else {
+                        return .refused("Control moved: \(TargetRefusal.unavailable.message)", refresh: true)
+                    }
+                    snapshots[id] = unshapedSnapshot
                     if let updatedPath = rescanned?.ancestries[id] {
                         ancestry[id] = updatedPath
                     }
