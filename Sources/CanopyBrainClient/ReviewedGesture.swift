@@ -233,6 +233,11 @@ extension AXUIElement {
 
 extension GesturePreview {
     func unobscured(at point: CGPoint, rows: [[String: Any]], passiveOverlayID: UInt32?) -> Bool {
+        Self.unobscured(at: point, rows: rows, scope: frame.scope, passiveOverlayID: passiveOverlayID)
+    }
+
+    static func unobscured(at point: CGPoint, rows: [[String: Any]], scope: WindowCaptureScope,
+                           passiveOverlayID: UInt32?) -> Bool {
         for row in rows {
             let id = row[kCGWindowNumber as String] as? UInt32
             let owner = row[kCGWindowOwnerPID as String] as? pid_t
@@ -240,7 +245,7 @@ extension GesturePreview {
                owner == ProcessInfo.processInfo.processIdentifier { continue }
             guard let bounds = row[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return false }
-            if rect.contains(point) { return id == frame.scope.windowID && owner == frame.scope.pid }
+            if rect.contains(point) { return id == scope.windowID && owner == scope.pid }
         }
         return false
     }

@@ -122,6 +122,7 @@ public struct VisualTargetVerificationSnapshot: Sendable, Equatable {
     public let hitAccessibleIsSecure: Bool
     public let framePixelsUnchanged: Bool
     public let targetIsFrontmost: Bool
+    public let matchingFrameTimestamp: Double?
 
     public init(
         currentScope: WindowCaptureScope,
@@ -134,7 +135,8 @@ public struct VisualTargetVerificationSnapshot: Sendable, Equatable {
         hitAccessibleIsInteractiveNamedControl: Bool = false,
         hitAccessibleIsSecure: Bool = false,
         framePixelsUnchanged: Bool = true,
-        targetIsFrontmost: Bool = true
+        targetIsFrontmost: Bool = true,
+        matchingFrameTimestamp: Double? = nil
     ) {
         self.currentScope = currentScope
         self.currentGeneration = currentGeneration
@@ -147,6 +149,7 @@ public struct VisualTargetVerificationSnapshot: Sendable, Equatable {
         self.hitAccessibleIsSecure = hitAccessibleIsSecure
         self.framePixelsUnchanged = framePixelsUnchanged
         self.targetIsFrontmost = targetIsFrontmost
+        self.matchingFrameTimestamp = matchingFrameTimestamp
     }
 }
 
@@ -163,6 +166,15 @@ public enum VisualCoordinateValidator {
         _ request: VisualCoordinateRequest,
         against snapshot: VisualTargetVerificationSnapshot,
         displays: [WindowDisplay]
+    ) -> Result<VisualCoordinateResolution, NativeInputError> {
+        validate(request, against: snapshot, displays: displays, verifyAppearance: true)
+    }
+
+    static func validate(
+        _ request: VisualCoordinateRequest,
+        against snapshot: VisualTargetVerificationSnapshot,
+        displays: [WindowDisplay],
+        verifyAppearance: Bool
     ) -> Result<VisualCoordinateResolution, NativeInputError> {
         guard !ActionRisk.protected(request.scope.bundle) else {
             return .failure(.unsafeOperation("Canopy does not operate protected app '\(request.scope.bundle)'."))
@@ -197,12 +209,12 @@ public enum VisualCoordinateValidator {
               snapshot.currentLayoutRevision == request.layoutRevision else {
             return .failure(.staleCaptureGeneration("Window capture generation or layout changed before dispatch."))
         }
-        guard snapshot.framePixelsUnchanged else {
+        guard !verifyAppearance || snapshot.framePixelsUnchanged else {
             return .failure(.staleCaptureGeneration("Captured window pixels changed before dispatch."))
         }
-        guard request.maxFrameAgeSeconds > 0,
-              snapshot.nowTimestamp >= request.frameTimestamp,
-              (snapshot.nowTimestamp - request.frameTimestamp) <= request.maxFrameAgeSeconds else {
+        let timestamp = snapshot.matchingFrameTimestamp ?? request.frameTimestamp
+        guard !verifyAppearance || (request.maxFrameAgeSeconds > 0 && timestamp >= request.frameTimestamp &&
+            (0...request.maxFrameAgeSeconds).contains(snapshot.nowTimestamp - timestamp)) else {
             return .failure(.staleCaptureGeneration("Captured frame expired before visual coordinate dispatch."))
         }
         if let invalidation = request.scope.invalidationReason(comparedTo: snapshot.currentScope) {

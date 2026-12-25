@@ -18,15 +18,18 @@ public final class LiveCGEventDriver {
     private let transport: any NativeEventTransport
     public let magicTag: Int64
     private let stepSleepMs: UInt64
+    private let approachTarget: Bool
 
     public init(
         transport: (any NativeEventTransport)? = nil,
         magicTag: Int64 = defaultMagicTag,
-        stepSleepMs: UInt64 = 16
+        stepSleepMs: UInt64 = 16,
+        approachTarget: Bool = true
     ) {
         self.transport = transport ?? LiveCGEventTransport()
         self.magicTag = magicTag
         self.stepSleepMs = stepSleepMs
+        self.approachTarget = approachTarget
     }
 
     /// Computes smooth ease-out cursor trajectory points from `start` to `end` based on `speed`.
@@ -177,7 +180,7 @@ public final class LiveCGEventDriver {
         }
 
         let current = transport.currentCursorLocation() ?? request.point
-        for pt in Self.interpolatePoints(from: current, to: request.point, speed: request.speed) {
+        for pt in Self.interpolatePoints(from: current, to: request.point, speed: request.speed) where approachTarget {
             guard !Task.isCancelled, authority?.isActive != false,
                   let live = verifyTarget(), request.target.validateMatch(against: live) == nil else {
                 let released = releaseAllHeldInputs()
@@ -225,6 +228,9 @@ public final class LiveCGEventDriver {
             if let mismatch = request.target.validateMatch(against: live) {
                 let released = releaseAllHeldInputs()
                 return .interrupted(mismatch, stepsExecuted: executed, releasedInputs: released)
+            }
+            guard !Task.isCancelled, authority?.isActive != false else {
+                return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: releaseAllHeldInputs())
             }
             tracker.mouseDown(request.button)
             postMouseDown(button: request.button, point: request.point, clickState: Int64(clickIndex), flagsRaw: flagsRaw)
@@ -337,11 +343,13 @@ public final class LiveCGEventDriver {
                 modifiersHeld = true
             }
 
-            let stepAnchor: CGPoint? = stepIndex == 0 ? anchor : nil
+            guard !Task.isCancelled, authority?.isActive != false else {
+                return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: releaseAllHeldInputs())
+            }
             postScrollWheel(
                 dx: Int32(delta.dx.rounded()),
                 dy: Int32(delta.dy.rounded()),
-                point: stepAnchor,
+                point: anchor,
                 flagsRaw: flagsRaw
             )
             executed += 1
@@ -366,7 +374,7 @@ public final class LiveCGEventDriver {
         verifyDestinationTarget: (@MainActor () -> InputTargetIdentity?)? = nil,
         confirm: ((String) async -> Bool)? = nil,
         verifyUnobscured: (@MainActor (CGPoint, InputTargetIdentity) -> Bool)? = nil,
-        verifyReadback: (@MainActor () -> DragDropReadback)? = nil
+        verifyReadback: (@MainActor () async -> DragDropReadback)? = nil
     ) async -> NativeInputOutcome {
         if case .failure(let error) = request.validate() {
             return .refused(error)
@@ -426,7 +434,7 @@ public final class LiveCGEventDriver {
         if let err = checkEndpoints() { return .refused(err) }
 
         let currentCursor = transport.currentCursorLocation() ?? request.startPoint
-        for pt in Self.interpolatePoints(from: currentCursor, to: request.startPoint, speed: request.speed) {
+        for pt in Self.interpolatePoints(from: currentCursor, to: request.startPoint, speed: request.speed) where approachTarget {
             guard !Task.isCancelled, authority?.isActive != false, checkEndpoints() == nil else {
                 let released = releaseAllHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
@@ -454,6 +462,9 @@ public final class LiveCGEventDriver {
             pressModifiers(parsedMods.canonical, flags: parsedMods.flags)
         }
 
+        guard !Task.isCancelled, authority?.isActive != false else {
+            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: releaseAllHeldInputs())
+        }
         tracker.mouseDown(request.button)
         postMouseDown(button: request.button, point: request.startPoint, clickState: 1, flagsRaw: flagsRaw)
         var steps = 1
@@ -470,6 +481,9 @@ public final class LiveCGEventDriver {
             if let err = checkEndpoints() {
                 let released = releaseAllHeldInputs()
                 return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
+            }
+            guard !Task.isCancelled, authority?.isActive != false else {
+                return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: releaseAllHeldInputs())
             }
             postMouseDragged(button: request.button, point: pt, flagsRaw: flagsRaw)
             steps += 1
@@ -488,6 +502,9 @@ public final class LiveCGEventDriver {
             return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
         }
 
+        guard !Task.isCancelled, authority?.isActive != false else {
+            return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: releaseAllHeldInputs())
+        }
         postMouseUp(button: request.button, point: request.endPoint, clickState: 1, flagsRaw: flagsRaw)
         tracker.mouseUp(request.button)
         if !parsedMods.canonical.isEmpty {
@@ -496,7 +513,7 @@ public final class LiveCGEventDriver {
         steps += 1
 
         if let verifyReadback {
-            switch verifyReadback() {
+            switch await verifyReadback() {
             case .verified(let proof):
                 return .verifiedSuccess(proof, steps: steps)
             case .mismatch(let reason):
@@ -522,7 +539,10 @@ public final class LiveCGEventDriver {
         displays: [WindowDisplay],
         sampleSnapshot: @MainActor () -> VisualTargetVerificationSnapshot?,
         confirm: ((String) async -> Bool)?,
-        verifyReadback: (@MainActor () -> DragDropReadback)? = nil
+        verifyReadback: (@MainActor () -> DragDropReadback)? = nil,
+        displaySelector: String? = nil,
+        displaysProvider: (@MainActor () -> [WindowDisplay])? = nil,
+        allowAppearanceChangeAfterWrite: Bool = false
     ) async -> NativeInputOutcome {
         guard authority.mode == .drive else {
             return .refused(.requiresDriveMode("Visual coordinate control requires Drive mode."))
@@ -586,7 +606,8 @@ public final class LiveCGEventDriver {
         )
         func verifyLiveTarget() -> InputTargetIdentity? {
             guard let snap = sampleSnapshot(),
-                  case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
+                  case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays,
+                    verifyAppearance: !allowAppearanceChangeAfterWrite || !authority.hasUnresolvedWrite) else {
                 return nil
             }
             return targetIdentity
@@ -598,7 +619,7 @@ public final class LiveCGEventDriver {
             let current = transport.currentCursorLocation() ?? postResolution.startAXPoint
             var steps = 0
             for pt in Self.interpolatePoints(from: current, to: postResolution.startAXPoint, speed: .standard) {
-                guard !Task.isCancelled, authority.isActive, verifyLiveTarget() != nil else {
+                guard !Task.isCancelled, verifyLiveTarget() != nil, authority.isActive else {
                     let released = releaseAllHeldInputs()
                     return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
                 }
@@ -608,6 +629,15 @@ public final class LiveCGEventDriver {
             return .dispatched("Visual pointer moved to verified coordinate", steps: steps)
 
         case .click(let button, let clickCount, let modifiers):
+            if let displaySelector, let displaysProvider {
+                let displayRequest = DisplayTargetedClickRequest(
+                    selector: displaySelector, target: targetIdentity, coordinate: .axPoint(postResolution.startAXPoint),
+                    button: button, clickCount: clickCount, modifiers: modifiers,
+                    expectedTopologyRevision: WindowDisplay.topologyRevision(for: displays),
+                    requireVerification: request.requireVerification)
+                return await clickOnDisplay(displayRequest, displaysProvider: displaysProvider, authority: authority,
+                                            verifyTarget: verifyLiveTarget, verifyReadback: verifyReadback)
+            }
             let clickReq = MouseClickRequest(
                 target: targetIdentity,
                 point: postResolution.startAXPoint,
@@ -619,13 +649,7 @@ public final class LiveCGEventDriver {
             return await click(
                 clickReq,
                 authority: authority,
-                verifyTarget: {
-                    guard let snap = sampleSnapshot(),
-                          case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
-                        return nil
-                    }
-                    return targetIdentity
-                },
+                verifyTarget: verifyLiveTarget,
                 verifyReadback: verifyReadback
             )
 
@@ -645,13 +669,7 @@ public final class LiveCGEventDriver {
             return await dragAndDrop(
                 dragReq,
                 authority: authority,
-                verifySourceTarget: {
-                    guard let snap = sampleSnapshot(),
-                          case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
-                        return nil
-                    }
-                    return targetIdentity
-                },
+                verifySourceTarget: verifyLiveTarget,
                 verifyReadback: verifyReadback
             )
 
@@ -667,13 +685,7 @@ public final class LiveCGEventDriver {
             return await smoothScroll(
                 scrollReq,
                 authority: authority,
-                verifyTarget: {
-                    guard let snap = sampleSnapshot(),
-                          case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
-                        return nil
-                    }
-                    return targetIdentity
-                }
+                verifyTarget: verifyLiveTarget
             )
         }
     }
@@ -689,7 +701,8 @@ public final class LiveCGEventDriver {
         hasSensitiveContent: Bool = false,
         verifyTarget: @MainActor () -> InputTargetIdentity?,
         confirm: ((String) async -> Bool)? = nil,
-        verifyReadback: (@MainActor () -> DragDropReadback)? = nil
+        verifyReadback: (@MainActor () -> DragDropReadback)? = nil,
+        verifyPoint: @MainActor (CGPoint) -> Bool = { _ in true }
     ) async -> NativeInputOutcome {
         if case .failure(let err) = request.validate(in: displays) {
             return .refused(err)
@@ -739,10 +752,11 @@ public final class LiveCGEventDriver {
                     points: CanvasStrokePlanner.streamingWaypoints(points), button: "left",
                     modifiers: modifiers, holdSpace: false,
                     speed: speed, requireVerification: false, label: "Canvas stroke",
-                    authority: authority, verifyLive: verifyLive, verifyReadback: nil
+                    authority: authority, verifyLive: verifyLive, verifyPoint: verifyPoint, verifyReadback: nil
                 )
                 steps += result.stepsExecuted
                 if let error = result.error {
+                    if steps == 0, result.dispatchCertainty == .notSent { return result }
                     return .interrupted(error, stepsExecuted: steps, releasedInputs: result.releasedHeldInputs)
                 }
             }
@@ -768,6 +782,7 @@ public final class LiveCGEventDriver {
                 label: "Canvas drag-draw",
                 authority: authority,
                 verifyLive: verifyLive,
+                verifyPoint: verifyPoint,
                 verifyReadback: verifyReadback
             )
 
@@ -785,6 +800,7 @@ public final class LiveCGEventDriver {
                     label: "Canvas space+drag pan",
                     authority: authority,
                     verifyLive: verifyLive,
+                    verifyPoint: verifyPoint,
                     verifyReadback: verifyReadback
                 )
             case .middleDrag:
@@ -799,6 +815,7 @@ public final class LiveCGEventDriver {
                     label: "Canvas middle-drag pan",
                     authority: authority,
                     verifyLive: verifyLive,
+                    verifyPoint: verifyPoint,
                     verifyReadback: verifyReadback
                 )
             case .scrollWheel(let steps):
@@ -838,6 +855,7 @@ public final class LiveCGEventDriver {
                 label: "Canvas resize",
                 authority: authority,
                 verifyLive: verifyLive,
+                verifyPoint: verifyPoint,
                 verifyReadback: verifyReadback
             )
 
@@ -853,6 +871,7 @@ public final class LiveCGEventDriver {
                 label: "Canvas marquee select",
                 authority: authority,
                 verifyLive: verifyLive,
+                verifyPoint: verifyPoint,
                 verifyReadback: verifyReadback
             )
         }
@@ -888,16 +907,17 @@ public final class LiveCGEventDriver {
         label: String,
         authority: LiveExecutionAuthority,
         verifyLive: () -> NativeInputError?,
+        verifyPoint: (CGPoint) -> Bool,
         verifyReadback: (@MainActor () -> DragDropReadback)?
     ) async -> NativeInputOutcome {
-        guard let start = points.first, let end = points.last, points.count >= 2 else {
+        guard let start = points.first, let end = points.last, points.count >= 2, verifyPoint(start) else {
             return .refused(.invalidBounds("\(label) requires at least two points."))
         }
         guard let parsedMods = MacKeyMapper.parseModifiers(modifiers) else {
             return .refused(.unsupportedControl("Unsupported canvas modifier keys."))
         }
         let current = transport.currentCursorLocation() ?? start
-        for pt in Self.interpolatePoints(from: current, to: start, speed: speed) {
+        for pt in Self.interpolatePoints(from: current, to: start, speed: speed) where approachTarget {
             guard !Task.isCancelled, authority.isActive else {
                 let released = releaseAllHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
@@ -921,12 +941,15 @@ public final class LiveCGEventDriver {
             pressModifiers(parsedMods.canonical, flags: parsedMods.flags)
         }
 
+        guard !Task.isCancelled, authority.isActive else {
+            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: releaseAllHeldInputs())
+        }
         tracker.mouseDown(button)
         postMouseDown(button: button, point: start, clickState: 1, flagsRaw: flagsRaw)
         var steps = 1
 
         for pt in points.dropFirst() {
-            guard !Task.isCancelled, authority.isActive else {
+            guard !Task.isCancelled, authority.isActive, verifyPoint(pt) else {
                 let released = releaseAllHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
             }
@@ -943,7 +966,7 @@ public final class LiveCGEventDriver {
             if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
         }
 
-        guard !Task.isCancelled, authority.isActive else {
+        guard !Task.isCancelled, authority.isActive, verifyPoint(end) else {
             let released = releaseAllHeldInputs()
             return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
         }
@@ -1072,7 +1095,7 @@ public final class LiveCGEventDriver {
         verifyDestinationTarget: @escaping @MainActor () -> InputTargetIdentity?,
         confirm: ((String) async -> Bool)? = nil,
         verifyUnobscured: (@MainActor (CGPoint, InputTargetIdentity) -> Bool)? = nil,
-        verifyReadback: (@MainActor () -> DragDropReadback)? = nil
+        verifyReadback: (@MainActor () async -> DragDropReadback)? = nil
     ) async -> NativeInputOutcome {
         let initialDisplays = displaysProvider()
         let srcDisplay: WindowDisplay

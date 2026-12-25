@@ -28,7 +28,8 @@ from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
-                       GENERAL_STEPS, MAX_INK_TEXT, REVIEWED_GESTURES, parse_command)
+                       GENERAL_STEPS, MANIPULATION_STEPS, MANIPULATION_IMAGE_STEPS, MANIPULATION_HANDOFF_STEPS,
+                       MAX_INK_TEXT, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
@@ -831,10 +832,15 @@ class BrainSession:
         if gesture and not gesture_ready():
             record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Current image and local gesture review required"}
-        if cmd.kind in (CommandKind.VISUAL_CLICK, CommandKind.PIXEL_CLICK, CommandKind.VISUAL_ACT) and (
+        if cmd.kind in MANIPULATION_STEPS and not general and self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            return {"ok": False, "status": "blocked", "reason": "Local general Drive actions required"}
+        if cmd.kind in (CommandKind.VISUAL_CLICK, CommandKind.PIXEL_CLICK, *MANIPULATION_IMAGE_STEPS) and (
             self.media_requirement != MediaRequirement.IMAGE_REQUIRED or not self.screen_authorized
             or not self.bound_window_id or not self.bound_display_id or not self.bound_display_scale
             or self.capture_generation <= 0 or self.latest_frame_seq <= 0 or self.is_visual_turn_blocked()
+            or (cmd.kind in MANIPULATION_IMAGE_STEPS and task is not None
+                and (gesture_frame is None or gesture_frame[0] != self.latest_frame_seq
+                     or gesture_frame[1] is not self.latest_frame_jpeg))
         ):
             record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Matched window image required"}
@@ -1116,11 +1122,15 @@ class BrainSession:
                         or (binding.window_id is not None and self.observed_window_id != binding.window_id)):
             result = dict(ok=False, status="stale", reason="Cannot verify the partially changed window")
             partial = False
+        independently_verified_drop = (cmd.kind == CommandKind.CROSS_DRAG and certainty == "observed_effect"
+                                       and result.get("evidence") == "The expected new label appeared in the destination window.")
         # A delivery acknowledgement cannot establish which app now owns focus.
         # Check even the last launch, before updating follow-up context or undo.
         if result["ok"] and self.stopped:
             result = dict(ok=False, status="stopped", reason="Stopped")
-        elif result["ok"] and (
+        elif result["ok"] and not (
+            (cmd.kind in MANIPULATION_HANDOFF_STEPS and certainty == "dispatched") or independently_verified_drop
+        ) and (
             (destination and self.observation_id <= revision)
             or self.active_app != (destination or target)
         ):
@@ -1128,7 +1138,8 @@ class BrainSession:
         acknowledged_navigation = first_party_navigation and not self.voice_v1 and not delivery_unknown
         # The Mac settles an accepted general step itself. It proves nothing about
         # the goal, and planning continues only from a fresh observation.
-        if mutation and (partial or certainty in ("not_sent", "dispatched") or acknowledged_navigation or (
+        if mutation and (partial or certainty in ("not_sent", "dispatched") or acknowledged_navigation or
+                         (independently_verified_drop and result["ok"]) or (
                 not defer_document_receipt and result["ok"]
                 and result["status"] == "verified" and certainty == "observed_effect"
                 and (not (self.voice_v1 or self.tracked_observations) or self.observation_id == revision + 1))):

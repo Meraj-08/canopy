@@ -258,9 +258,13 @@ public final class ExecutionBroker {
             self.bundle = bundle
             self.target = target
             let args = action.args
-            details = [target == nil ? action.element.map(String.init) : nil, args.text, args.value,
+            let common: [String?] = [target == nil ? action.element.map(String.init) : nil, args.text, args.value,
                        args.keys.map { ActionRisk.canonicalKeys($0) ?? $0 }, args.target] +
                 [args.x, args.y, args.dx, args.dy].map { $0.map(String.init) }
+            details = ManipulationDispatch.kinds.contains(action.kind)
+                ? common + [args.operation, args.canvas_op, args.points, args.app, args.dest_app,
+                            args.display, args.dest_display, args.modifiers, args.button, args.count.map(String.init), args.expect]
+                : common
         }
     }
 
@@ -354,8 +358,9 @@ public final class ExecutionBroker {
 
     /// Pressing "Next" twice is ordinary use of an app. The same input is new
     /// intent only after a change seen right after it, before any other input.
-    private static let steps: Set<String> = ["ax_press", "click", "press", "menu", "select", "type", "ax_set",
-                                             "focus", "scroll", "pixel_click"]
+    private static let steps: Set<String> = ManipulationDispatch.kinds.union([
+        "ax_press", "click", "press", "menu", "select", "type", "ax_set", "focus", "scroll", "pixel_click"
+    ])
 
     /// Text can not reopen itself: typing the same words again would double them.
     static func opensStep(_ action: DesktopAction, _ result: DesktopResult) -> Bool {

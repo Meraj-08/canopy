@@ -9,7 +9,8 @@ from contextlib import AsyncExitStack, aclosing
 from itertools import islice
 from typing import TYPE_CHECKING
 
-from .commands import Command, CommandKind as K, CommandParseError, GENERAL_STEPS, REVIEWED_GESTURES, parse_command
+from .commands import (Command, CommandKind as K, CommandParseError, GENERAL_STEPS, MANIPULATION_STEPS,
+                       MANIPULATION_IMAGE_STEPS, MANIPULATION_HANDOFF_STEPS, REVIEWED_GESTURES, parse_command)
 from .decider import direct_only
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
@@ -106,6 +107,27 @@ per verified step), move_window "App" left|right|center|quadrant [on display N]
 or frame X Y W H, maximize "App", minimize "App". No global shortcuts.
 With current Drive image only: visual_click X Y "Show Sidebar" "Hide Sidebar"
 for unique reversible AXButton or pixel_click X Y "target" with user review if no ref fits.
+For explicitly requested manipulation in local Drive:
+visual_act click|double|triple|right|middle|move X Y "visible target" can target a custom-rendered
+control with no suitable AX control. For click use optional left|right|middle, x2 or x3,
+mod=shift+cmd, and display="display 2" when explicitly targeting a monitor.
+With explicit display=, click also accepts coords=ax (global points), coords=display_local
+(top-left display points), coords=backing_pixel (physical monitor pixels), and coords=normalized
+(0..10000 across the display on each axis). Use these only when the requested coordinates are known.
+visual_act drag X Y END_X END_Y "visible target" [mod=...] and
+visual_act scroll X Y DX DY "visible target" [mod=...] use top-left pixels of the current window JPEG
+for points and signed deltas for scroll. Never guess a point or bypass named AX controls.
+On a visible canvas use JPEG points with canvas draw X1 Y1 X2 Y2 [... XN YN] [mod=...],
+canvas pan X1 Y1 X2 Y2 space|middle|scroll, canvas zoom X Y DELTA [mod=cmd|ctrl|alt],
+or canvas resize|marquee X1 Y1 X2 Y2 [mod=...]. Identify the actual canvas and tool first.
+display_focus "display 2" "App" focuses a unique on-screen window of the currently targeted app.
+cross_drag X1 Y1 X2 Y2 "SourceApp" "DestApp" expect="new destination label" [mod=...]
+[display="left monitor"] [dest_display="right monitor"] uses absolute desktop AX points.
+Use cross_drag only with both endpoints known, the source frontmost and a visible destination.
+Never derive the destination desktop position from the source JPEG. Require a user-specified
+new accessible label for the destination readback.
+open_url "https://example.com" or open_folder "~/Documents/Projects" opens the exact
+address or home-relative folder the user requested with local approval. This hands control back.
 For explicit sequences prefix open or type with advance 1 or advance 2 to also
 perform up to that many following requested app opens or named tab selections
 after verified results. Example: advance 2 type "Hello". Never predict refs.
@@ -1143,9 +1165,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if sensitive:
                         return finish("blocked", "Pip withheld private text.")
                     return finish("handoff", GUARD.quarantine(answer)[0][:240])
-                if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES} and not frame:
+                if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES, *MANIPULATION_IMAGE_STEPS} and not frame:
                     return finish("blocked", "Visual targeting needs the current window image")
-                if cmd.kind not in ALLOWED:
+                if cmd.kind not in ALLOWED and not (session.general_act and cmd.kind in MANIPULATION_STEPS):
                     return finish("blocked", "Unsupported planner action")
                 if cmd.kind in (K.CLICK, K.AX_PRESS, K.DRAG, K.SELECT) and cmd.element_ref is None:
                     return finish("blocked", "Use an observed control")
@@ -1298,7 +1320,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     live_turn=turn if turn.risk else None,
                     defer_document_receipt=document_action,
                     gesture_deadline=task_timeout.when(),
-                    gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES else None,
+                    gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES | MANIPULATION_IMAGE_STEPS else None,
                     repeated=repeated and not benign_next_round,
                 )
                 if general and result["ok"] and ((repeated and not benign_next_round) or result.get("approved") is True):
@@ -1317,6 +1339,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stopped", "Stopped")
                 await cleanup.aclose()
                 turn.check_stream()
+                if cmd.kind in MANIPULATION_HANDOFF_STEPS and result["ok"] and result.get("dispatch_certainty") == DispatchCertainty.DISPATCHED:
+                    return finish("dispatched", "macOS accepted the approved open request.")
+                if (cmd.kind == K.CROSS_DRAG and result["ok"] and session.observation_id == revision
+                        and result.get("dispatch_certainty") == DispatchCertainty.OBSERVED_EFFECT
+                        and result.get("evidence") == "The expected new label appeared in the destination window."):
+                    task.commands_verified += 1
+                    return finish("handoff", "The new label appeared in the destination window.")
                 fresh = (session.observation_id == revision + 1 and bool(session.active_app)
                          and not session.observation_invalidated.is_set()
                          and not session.scope_revoked and not session.capture_held)
@@ -1338,7 +1367,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # Native text steps never reopen themselves: a repeat would double the words.
                 moved = accepted and not text_step and result.get("change_observed") is True and session.active_app == app
                 if session.target_app != target or (cmd.kind not in (K.OPEN, K.NEW_DOCUMENT)
-                        and (window_changed or scope_changed) and not (minimized or selected or moved)):
+                        and (window_changed or scope_changed) and not (
+                            minimized or selected or moved or (verified and cmd.kind == K.DISPLAY_FOCUS))):
                     return finish("stale", "Authorized target changed after dispatch")
                 if not result["ok"]:
                     if not (cmd.kind not in REVIEWED_GESTURES and fresh and result.get("status") not in ("timeout", "stopped")

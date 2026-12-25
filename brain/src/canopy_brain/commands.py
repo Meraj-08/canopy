@@ -118,13 +118,19 @@ def drags_file(args: dict[str, Any]) -> bool:
 
 REVIEWED_GESTURES = frozenset({CommandKind.REVIEWED_CLICK, CommandKind.REVIEWED_DRAG})
 
+MANIPULATION_STEPS = frozenset({
+    CommandKind.CROSS_DRAG, CommandKind.VISUAL_ACT, CommandKind.CANVAS,
+    CommandKind.OPEN_URL, CommandKind.OPEN_FOLDER, CommandKind.DISPLAY_FOCUS,
+})
+MANIPULATION_IMAGE_STEPS = frozenset({CommandKind.VISUAL_ACT, CommandKind.CANVAS})
+MANIPULATION_HANDOFF_STEPS = frozenset({CommandKind.OPEN_URL, CommandKind.OPEN_FOLDER})
+
 # Steps the Mac classifies itself under act.general.v1. It may run them, ask the
 # user in place or refuse. The Brain can only ask for more care, never less.
 GENERAL_STEPS = frozenset({
     CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT,
     CommandKind.TYPE, CommandKind.AX_SET, CommandKind.PRESS, CommandKind.PIXEL_CLICK,
-    CommandKind.CROSS_DRAG, CommandKind.VISUAL_ACT, CommandKind.CANVAS,
-    CommandKind.OPEN_URL, CommandKind.OPEN_FOLDER, CommandKind.DISPLAY_FOCUS,
+    *MANIPULATION_STEPS,
 })
 
 
@@ -378,8 +384,6 @@ def parse_command(line: str) -> Command | None:
             raise CommandParseError(f"Unsupported visual_act operation: {op!r}")
         x = _parse_int(rest[1], "X")
         y = _parse_int(rest[2], "Y")
-        if x < 0 or y < 0 or x >= 100000 or y >= 100000:
-            raise CommandParseError("visual_act pixel coordinates must be in 0..99999")
         vargs: dict[str, Any] = {"operation": op, "x": x, "y": y}
         idx = 3
         if op in {"drag", "scroll"}:
@@ -410,6 +414,12 @@ def parse_command(line: str) -> Command | None:
             low = extra.lower()
             if low.startswith("mod="):
                 vargs["modifiers"] = _parse_mod_arg(extra)
+            elif low.startswith("display=") and "button" in vargs and extra[8:].strip():
+                vargs["display"] = extra[8:].strip()
+            elif low.startswith("coords=") and "button" in vargs and low[7:] in {
+                "ax", "display_local", "normalized", "backing_pixel",
+            }:
+                vargs["value"] = low[7:]
             elif low in {"left", "right", "middle"} and op == "click":
                 vargs["button"] = low
             elif (m := REPEAT_RE.match(low)) and op == "click":
@@ -419,11 +429,18 @@ def parse_command(line: str) -> Command | None:
                 vargs["count"] = c
             else:
                 raise CommandParseError(f"Unexpected visual_act option: {extra!r}")
+        space = vargs.get("value")
+        minimum = -99999 if space == "ax" else 0
+        maximum = 10000 if space == "normalized" else 99999
+        if not (minimum <= x <= maximum and minimum <= y <= maximum):
+            raise CommandParseError("visual_act point is out of range for its coordinate system")
+        if space and not vargs.get("display"):
+            raise CommandParseError("coords= requires an explicit display selector")
         return Command(CommandKind.VISUAL_ACT, stripped, vargs)
 
     if verb == "cross_drag":
         if len(rest) < 6:
-            raise CommandParseError('cross_drag expects: cross_drag X1 Y1 X2 Y2 "SourceApp" "DestApp" [mod=...] [display=...] [dest_display=...]')
+            raise CommandParseError('cross_drag expects: cross_drag X1 Y1 X2 Y2 "SourceApp" "DestApp" [mod=...] [display=...] [dest_display=...] [expect="new destination label"]')
         x1, y1 = _parse_int(rest[0], "X1"), _parse_int(rest[1], "Y1")
         x2, y2 = _parse_int(rest[2], "X2"), _parse_int(rest[3], "Y2")
         src_app, dst_app = rest[4].strip(), rest[5].strip()
@@ -439,6 +456,11 @@ def parse_command(line: str) -> Command | None:
                 if not val:
                     raise CommandParseError("display= cannot be empty")
                 cdargs["display"] = val
+            elif low.startswith("expect="):
+                label = extra[7:].strip()
+                if not label or len(label) > 96 or not label.isprintable():
+                    raise CommandParseError("expect= requires a printable destination label of at most 96 characters")
+                cdargs["expect"] = label
             elif low.startswith("dest_display="):
                 val = extra.split("=", 1)[1].strip()
                 if not val:
