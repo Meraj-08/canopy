@@ -420,9 +420,10 @@ struct DataRemovalServiceTests {
         #expect(ModelAccountCheck.codex.disconnectedItems.isEmpty && ModelAccountCheck.grok.disconnectedItems.isEmpty)
         try withPlanFolders { root, _ in
             let folder = root.appendingPathComponent("Antigravity")
-            #expect(try DataRemovalService.removePlanFolder(
-                .antigravity, items: ModelAccountCheck.antigravity.disconnectedItems, root: root) == 5)
-            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [".lock"])
+            let removed = try DataRemovalService.removePlanFolder(
+                .antigravity, items: ModelAccountCheck.antigravity.disconnectedItems, root: root)
+            let left = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            #expect(removed == 5 && left == [".lock"])
             #expect(throws: RemovalError.self) {
                 try DataRemovalService.removePlanFolder(.antigravity, items: ["../Codex"], root: root)
             }
