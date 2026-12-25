@@ -140,6 +140,7 @@ final class SettingsHost: ObservableObject {
         // OpenRouter models can't be checked yet, so a new key would do nothing. A saved one can be removed.
         next.keyCompanies = KeySheet.companies + (connections.savedKeys.contains("OpenRouter") ? ["OpenRouter"] : [])
         next.droppedBackup = connections.droppedBackup
+        next.planMessage = connections.planMessage
         next.retired = saved.retiredModel.map(RunReceipt.friendlyModelName)
         next.online = session.onlineConfirmation
         next.chooseAgain = session.preferences.effective.needsRouteSelection == true
@@ -162,7 +163,7 @@ final class SettingsHost: ObservableObject {
 
     /// Plans have one row. Other models have one row each.
     private static func row(_ model: PlannerModelSelection) -> String {
-        ModelIdentity.isPlan(model) ? model.routeID : model.providerSpec
+        ModelIdentity.isPlan(model) ? ModelAccountCheck.canonicalRoute(model.routeID) : model.providerSpec
     }
 
     private static func access(_ state: OnboardingPermission, _ permission: CanopyPermission) -> SettingsContent.Access {
@@ -268,8 +269,10 @@ final class SettingsHost: ObservableObject {
         case .clearKeys: delete(.keys)
         case .removeKey(let company):
             if !connections.removeKey(for: company) { notice = "macOS couldn’t remove this key. Try again." }
-        case .removePlan(let company): connections.removePlan(company)
-        case .stopPlan: session.preferredPlannerModel.flatMap { ModelIdentity($0).company }.map(connections.removePlan)
+        case .removePlan(let company): connections.disconnect(company)
+        case .signOut(let plan): connections.signOut(plan)
+        case .stopPlan:
+            if let company = session.preferredPlannerModel.flatMap({ ModelIdentity($0).company }) { connections.disconnect(company) }
         case .refresh: connections.look()
         case .check(let row):
             if ModelAccountCheck(rawValue: row.id) != nil { connections.look(askAbout: row.id) }

@@ -142,6 +142,18 @@ async def login(route_id: str) -> None:
             await module.login()
 
 
+async def logout(route_id: str) -> None:
+    """Run the company's own local sign-out through the adapter's ``logout(*, env)``.
+
+    The hook takes the provider lock itself and raises ``SubscriptionError`` when
+    the CLI did not confirm. Removing Canopy's folder afterwards is the app's job.
+    """
+    hook = getattr(_adapter_module(canonical_route_id(route_id)), "logout", None)
+    if hook is None:
+        raise SubscriptionError("unsupported", "Canopy cannot sign out of this provider.")
+    await hook(env=_provider_environment())
+
+
 @asynccontextmanager
 async def open_adapter(route_id: str) -> AsyncIterator[SubscriptionAdapter]:
     adapter = make_adapter(route_id)
@@ -170,6 +182,11 @@ async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict
         if action == "login":
             await login(route_id)
             report.update(code="signed_in", detail="Provider sign-in completed.")
+            return report, 0
+        if action == "logout":
+            async with asyncio.timeout(25):
+                await logout(route_id)
+            report.update(code="signed_out", detail="Provider sign-out completed.")
             return report, 0
         async with asyncio.timeout(50 if route_id == "antigravity-acp" else 20):
             async with open_adapter(route_id) as adapter:

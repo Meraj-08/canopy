@@ -561,8 +561,8 @@ def main(argv: list[str] | None = None) -> int:
         planner_parser.add_argument("--subscription-allow-fallback", action="store_true",
                                     help="Advance along the explicit subscription chain on quota exhaustion")
 
-    p_subscription = sub.add_parser("subscription", help="Inspect or sign in to a subscription provider")
-    p_subscription.add_argument("action", choices=["status", "models", "login"])
+    p_subscription = sub.add_parser("subscription", help="Inspect, sign in to or sign out of a subscription provider")
+    p_subscription.add_argument("action", choices=["status", "models", "login", "logout"])
     p_subscription.add_argument("--route", required=True, help="Subscription route ID")
     p_subscription.add_argument("--allow-cloud", action="store_true")
 

@@ -640,6 +640,18 @@ public actor BrainProcessManager {
         }
     }
 
+    static func inheritedEnvironment(
+        usesPlan: Bool, from source: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        guard usesPlan else { return source }
+        let names = PlannerProviderUtility.inheritedNames + [
+            "CANOPY_STT", "CANOPY_WHISPER_BIN", "CANOPY_WHISPER_MODEL", "CANOPY_WHISPER_SERVER_URL",
+        ]
+        var environment = source.filter { names.contains($0.key) }
+        environment["PATH"] = PlannerProviderUtility.searchPath(source["PATH"] ?? "")
+        return environment
+    }
+
     public func start(
         plan: BrainLaunchPlan,
         secrets: any SecretStoring,
@@ -658,7 +670,9 @@ public actor BrainProcessManager {
         proc.arguments = plan.arguments
         proc.currentDirectoryURL = URL(fileURLWithPath: plan.workingDirectory)
 
-        var env = ProcessInfo.processInfo.environment
+        // A plan runs a company's own tool below this process. It gets no key and nothing unlisted.
+        let usesPlan = ModelAccountCheck.usesPlan(plan.providerChain)
+        var env = Self.inheritedEnvironment(usesPlan: usesPlan)
         env["CANOPY_MCP_TOKEN"] = nil
         env["CANOPY_MCP_PAIRS"] = nil
         let brainSrc = URL(fileURLWithPath: plan.workingDirectory).appendingPathComponent("brain/src").path
@@ -676,7 +690,7 @@ public actor BrainProcessManager {
             managedVoiceRoutes: true
         )
         try Self.configureHostedAccount(in: &env, plan: plan, approved: approvedHostedModel, secrets: secrets)
-        for keyName in Self.knownKeyEnvVars where approvedHostedModel == nil {
+        for keyName in Self.knownKeyEnvVars where approvedHostedModel == nil && !usesPlan {
             if let value = try? secrets.getSecret(for: keyName), !value.isEmpty {
                 env[keyName] = value
             }

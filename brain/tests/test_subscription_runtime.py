@@ -231,6 +231,26 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(children), 100)
         self.assertTrue(all(child.returncode is not None for child in children))
 
+    async def test_sign_out_runs_only_the_providers_own_hook(self):
+        for module in (subscription_antigravity, subscription_codex, subscription_grok):
+            if not hasattr(module, "logout"):
+                report, status = await bridge("logout", {
+                    subscription_antigravity: SECONDARY, subscription_codex: PRIMARY, subscription_grok: "grok-acp",
+                }[module], allow_cloud=True)
+                self.assertEqual((report["code"], status), ("unsupported", 1))
+        hook = AsyncMock()
+        with patch.object(subscription_codex, "logout", hook, create=True):
+            report, status = await bridge("logout", PRIMARY, allow_cloud=True)
+            self.assertEqual((report["code"], report["route_id"], status), ("signed_out", PRIMARY, 0))
+            self.assertNotIn("OPENAI_API_KEY", hook.await_args.kwargs["env"])
+            self.assertEqual((await bridge("logout", PRIMARY, allow_cloud=False))[0]["code"], "cloud_consent_required")
+            hook.assert_awaited_once()
+            hook.side_effect = RuntimeError("/Users/me/.codex token")
+            report, status = await bridge("logout", PRIMARY, allow_cloud=True)
+            self.assertEqual((report["code"], status), ("unavailable", 1))
+            self.assertNotIn("token", json.dumps(report))
+        self.assertEqual((await bridge("logout", "claude-code", allow_cloud=True))[1], 1)
+
     async def test_a_status_check_waits_for_the_running_turn(self):
         with tempfile.TemporaryDirectory() as folder:
             profile = ensure_provider_profile(PRIMARY, base_dir=Path(folder) / "Canopy")

@@ -91,8 +91,8 @@ enum PanelSessionFacts {
         if Preferences.PlannerRoutes.local(spec) || selection.routeID == "local" {
             return .onThisMac
         }
-        switch selection.routeID {
-        case "openai", "codex-acp":
+        switch ModelAccountCheck.canonicalRoute(selection.routeID) {
+        case "openai", "codex-app-server":
             return .company("OpenAI")
         case "anthropic":
             return .company("Anthropic")

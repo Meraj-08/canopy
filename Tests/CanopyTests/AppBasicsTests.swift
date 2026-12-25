@@ -386,6 +386,70 @@ struct DataRemovalServiceTests {
         try body(service, root, conversations, runHistory, archive, notesStore, keysStore)
     }
 
+    /// A made-up Canopy folder with every plan signed in, next to a personal folder that must survive.
+    private func withPlanFolders(_ body: (_ root: URL, _ personal: URL) throws -> Void) throws {
+        let home = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("canopy-plans-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let root = home.appendingPathComponent("Canopy"), personal = home.appendingPathComponent(".codex")
+        for path in ["Canopy/Codex/home/.codex", "Canopy/Grok/home/.grok", "Canopy/Antigravity/gemini/config",
+                     "Canopy/Antigravity/app-data", "Canopy/Conversations", ".codex"] {
+            let folder = home.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: folder.appendingPathComponent("auth.json"))
+        }
+        try body(root, personal)
+    }
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    @Test(arguments: [ModelAccountCheck.codex, .grok, .antigravity])
+    func signOutRemovesOnlyThatPlansFolder(plan: ModelAccountCheck) throws {
+        try withPlanFolders { root, personal in
+            let folder = root.appendingPathComponent(plan.folderName)
+            try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("linked"), withDestinationURL: personal)
+            #expect(try DataRemovalService.removePlanFolder(plan, root: root) > 3)
+            #expect(!exists(folder))
+            for other in ModelAccountCheck.all where other != plan { #expect(exists(root.appendingPathComponent(other.folderName))) }
+            #expect(exists(personal.appendingPathComponent("auth.json")))
+            #expect(exists(root.appendingPathComponent("Conversations/auth.json")))
+            #expect(try DataRemovalService.removePlanFolder(plan, root: root) == 0)
+        }
+    }
+
+    @Test func disconnectKeepsSignInsAndClearsAntigravitySettings() throws {
+        #expect(ModelAccountCheck.codex.disconnectedItems.isEmpty && ModelAccountCheck.grok.disconnectedItems.isEmpty)
+        try withPlanFolders { root, _ in
+            let folder = root.appendingPathComponent("Antigravity")
+            #expect(try DataRemovalService.removePlanFolder(
+                .antigravity, items: ModelAccountCheck.antigravity.disconnectedItems, root: root) == 5)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [".lock"])
+            #expect(throws: RemovalError.self) {
+                try DataRemovalService.removePlanFolder(.antigravity, items: ["../Codex"], root: root)
+            }
+            #expect(exists(root.appendingPathComponent("Codex/home/.codex/auth.json")))
+        }
+    }
+
+    @Test func aBusyOrLinkedPlanFolderIsLeftAlone() throws {
+        try withPlanFolders { root, personal in
+            let codex = root.appendingPathComponent("Codex")
+            let lock = Darwin.open(codex.appendingPathComponent(".lock").path, O_CREAT | O_RDWR, 0o600)
+            try #require(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0)
+            let error = #expect(throws: RemovalError.self) {
+                try DataRemovalService.removePlanFolder(.codex, root: root, timeout: .milliseconds(50))
+            }
+            #expect(error?.errorDescription?.contains("still busy") == true)
+            #expect(exists(codex.appendingPathComponent("home/.codex/auth.json")))
+            Darwin.close(lock)
+
+            let grok = root.appendingPathComponent("Grok")
+            try FileManager.default.removeItem(at: grok)
+            try FileManager.default.createSymbolicLink(at: grok, withDestinationURL: personal)
+            #expect(throws: RemovalError.self) { try DataRemovalService.removePlanFolder(.grok, root: root) }
+            #expect(exists(personal.appendingPathComponent("auth.json")))
+        }
+    }
+
     @Test func anotherOwnerPreventsSettingsDeletionAndArchiveWrites() throws {
         try withTempStores { service, _, conversations, runHistory, archive, _, _ in
             let owner = Darwin.open(runHistory.appendingPathComponent(".owner").path, O_RDWR | O_NOFOLLOW)

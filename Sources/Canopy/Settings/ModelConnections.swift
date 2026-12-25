@@ -18,6 +18,10 @@ protocol ModelChecking: Sendable {
     /// Sends one fixed test sentence and returns the amount to count against the spending limit.
     func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double
     func signIn(_ plan: ModelAccountCheck) async throws
+    /// Removes what Canopy keeps for a plan, never the sign-in.
+    func disconnect(_ plan: ModelAccountCheck) async throws
+    /// Ends the sign-in on this Mac and removes the plan's folder.
+    func signOut(_ plan: ModelAccountCheck) async throws
 }
 
 /// Finds and checks models for both the introduction and Settings. A model is saved
@@ -57,6 +61,8 @@ final class ModelConnections: ObservableObject {
     @Published private(set) var savedKeys: Set<String> = []
     /// The row whose check just failed.
     @Published var failed: String?
+    /// How the last Disconnect or Sign out went.
+    @Published private(set) var planMessage: String?
     /// An online backup that stopped being one because the new model stays on this Mac.
     @Published var droppedBackup: String?
 
@@ -331,8 +337,12 @@ final class ModelConnections: ObservableObject {
                 try await checks.signIn(plan)
                 await self?.look(askAbout: id).value
             } catch {
-                self?.states[id] = .signedOut
-                self?.show()
+                guard let self else { return }
+                self.states[id] = .signedOut
+                if let index = self.entries.firstIndex(where: { $0.id == id }) {
+                    self.entries[index].note = (error as? PlanProblem)?.message
+                }
+                self.show()
             }
         }
     }
@@ -379,6 +389,48 @@ final class ModelConnections: ObservableObject {
         session.requiresFreshSetupPlan = true
         session.applyModelChangeWhenIdle()
         look()
+    }
+
+    /// Stops the plan, then clears Canopy's own settings for it. The company's tool stays signed in.
+    @discardableResult
+    func disconnect(_ company: String) -> Task<Void, Never>? {
+        guard let plan = ModelAccountCheck(company: company) else { removePlan(company); return nil }
+        return end(plan, done: plan.disconnectedMessage) { try await $0.disconnect(plan) }
+    }
+
+    /// The screen asked first, because this can reach the company's other apps.
+    @discardableResult
+    func signOut(_ plan: ModelAccountCheck) -> Task<Void, Never> {
+        end(plan, done: plan.signedOutMessage) { try await $0.signOut(plan) }
+    }
+
+    private func end(_ plan: ModelAccountCheck, done: String,
+                     _ work: @escaping @Sendable (any ModelChecking) async throws -> Void) -> Task<Void, Never> {
+        let id = plan.rawValue
+        if check?.row == id { stopCheck() }
+        // A sign-in check still running would hold the plan's lock.
+        lookup?.task.cancel()
+        lookup = nil
+        removePlan(plan.recipient)
+        agreed.remove(id)
+        states[id] = nil
+        failed = nil
+        planMessage = nil
+        return Task { [weak self, checks] in
+            let message: String
+            do {
+                try await work(checks)
+                message = done
+            } catch let problem as PlanProblem {
+                message = problem.message
+            } catch {
+                message = (error as? RemovalError)?.errorDescription
+                    ?? "Canopy stopped using \(plan.toolName), but couldn’t finish. Try again."
+            }
+            guard let self else { return }
+            self.planMessage = message
+            self.look()
+        }
     }
 
     /// Stops the plan at once. Using it again shows the sheet again.
@@ -447,7 +499,29 @@ actor LiveModelChecks: ModelChecking {
 
     func signIn(_ plan: ModelAccountCheck) async throws {
         let report = try await PlannerProviderUtility.run(.login, routeID: plan.rawValue, repoRoot: root)
-        guard report.code == "signed_in" else { throw ModelConnectionError.helperUnavailable }
+        guard report.code == "signed_in" else {
+            throw PlanProblem(message: report.problem ?? "Signing in to \(plan.toolName) didn’t finish. Try again.")
+        }
+    }
+
+    func disconnect(_ plan: ModelAccountCheck) async throws {
+        proof = nil
+        guard !plan.disconnectedItems.isEmpty else { return }
+        _ = try await Task.detached { try DataRemovalService.removePlanFolder(plan, items: plan.disconnectedItems) }.value
+    }
+
+    func signOut(_ plan: ModelAccountCheck) async throws {
+        proof = nil
+        let report = try? await PlannerProviderUtility.run(.logout, routeID: plan.rawValue, repoRoot: root)
+        // Without the tool's own answer a shared sign-in is still in the keychain, so never say it ended.
+        // The others live only in Canopy's folder, so removing that ends them either way.
+        guard report?.code == "signed_out" || !plan.sharesSignIn else {
+            throw PlanProblem(message: report?.problem ?? "Canopy couldn’t sign out of \(plan.toolName). You’re still signed in on this Mac.")
+        }
+        let removed = try await Task.detached { try DataRemovalService.removePlanFolder(plan) }.value
+        guard report?.code == "signed_out" || removed > 0 else {
+            throw PlanProblem(message: "Canopy has no \(plan.toolName) sign-in of its own to remove.")
+        }
     }
 }
 
@@ -460,4 +534,6 @@ struct MissingModelChecks: ModelChecking {
         throw ModelConnectionError.helperUnavailable
     }
     func signIn(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
+    func disconnect(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
+    func signOut(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
 }

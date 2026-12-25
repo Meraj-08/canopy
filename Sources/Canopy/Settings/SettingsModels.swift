@@ -55,12 +55,19 @@ extension SettingsScreen {
                 }
             }
         }
-        if !content.agreements.isEmpty {
-            CardSection("Plans you allowed", footer: "Removing a plan stops it immediately.") {
-                ForEach(content.agreements, id: \.self) { company in
-                    if company != content.agreements.first { RowDivider() }
+        if let message = content.planMessage { MessageCard(message: message, symbol: "info.circle") }
+        if !content.planCompanies.isEmpty {
+            CardSection("Your plans", footer: "Disconnect stops Canopy using a plan immediately. Sign out also ends the sign-in on this Mac.") {
+                ForEach(content.planCompanies, id: \.self) { company in
+                    if company != content.planCompanies.first { RowDivider() }
                     SettingRow(company) {
-                        Button("Remove") { send(.removePlan(company)) }.accessibilityLabel("Remove \(company) plan")
+                        if content.agreements.contains(company) {
+                            Button("Disconnect") { send(.removePlan(company)) }.accessibilityLabel("Disconnect \(company) plan")
+                        }
+                        if let plan = ModelAccountCheck(company: company) {
+                            Button("Sign out", role: .destructive) { signingOut = plan }.buttonStyle(.canopyDanger)
+                                .accessibilityLabel("Sign out of \(plan.toolName)")
+                        }
                     }
                 }
             }
