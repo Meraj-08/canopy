@@ -120,7 +120,10 @@ class LockedProfile:
 
     def _make(self, *folders: Path) -> None:
         for folder in folders:
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = self.root
+            for part in folder.relative_to(self.root).parts:  # mkdir(parents=True) ignores mode.
+                path /= part
+                path.mkdir(mode=0o700, exist_ok=True)
 
     def wipe(self, names: Sequence[str] | None = None) -> None:
         try:
