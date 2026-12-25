@@ -118,21 +118,26 @@ jobs:
           tar -xzf "$pbs_tar" --strip-components=1 -C "$runtime_dir"
           rm -f "$pbs_tar"
 
-          # Install runtime dependencies declared in brain/pyproject.toml.
-          "$runtime_dir/bin/python3" -m pip install --no-input --target "$site_dir" "httpx>=0.27.0" "websockets>=12.0"
+          # Install exact hash-pinned runtime dependencies declared in brain/pyproject.toml.
+          "$runtime_dir/bin/python3" -m pip install --no-input --no-deps --require-hashes --only-binary :all: \
+            --target "$site_dir" -r scripts/release_brain_requirements.txt
 
-          # Remove test suites, caches, and non-certifi .pem files rejected by bundle-stage-runtime.sh.
+          # Remove test suites, caches, non-certifi .pem files, and build-host direct_url.json files
+          # rejected by bundle-stage-runtime.sh hygiene checks.
           for root in "$runtime_dir" "$site_dir"; do
             find "$root" -type d \( -name tests -o -name test -o -name idle_test -o -name __pycache__ -o -name .pytest_cache \) -prune -exec rm -rf {} +
-            find "$root" -type f \( -name 'test_*.py' -o -name '*.pyc' -o -name '*.pyo' \) -delete
+            find "$root" -type f \( -name 'test_*.py' -o -name '*.pyc' -o -name '*.pyo' -o -name 'direct_url.json' \) -delete
             find "$root" -type f -name '*.pem' ! -path '*/certifi/*' -delete
           done
 
           # Fail if any staged Python binary or shared library links outside bundle/system paths.
+          # Skip a dylib's own LC_ID_DYLIB install-name line reported by otool -D.
           bad_deps=0
           while IFS= read -r -d '' bin_file; do
+            self_id="$(otool -D "$bin_file" 2>/dev/null | sed -n '2p' | awk '{print $1}' || true)"
             while IFS= read -r dep; do
               [[ -z "$dep" ]] && continue
+              [[ -n "$self_id" && "$dep" == "$self_id" ]] && continue
               case "$dep" in
                 @executable_path/*|@loader_path/*|@rpath/*|/usr/lib/*|/System/Library/*) ;;
                 *)

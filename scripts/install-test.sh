@@ -265,5 +265,14 @@ else
     fail "no-python3 test failed (rc=$RC9): $OUT9"
 fi
 
+# Test 10: Intel (x86_64) Mac against an arm64-only release gets a clear Apple-silicon-only message.
+OUT10="$(HOME="$HOME9" CANOPY_INSTALL_TEST_ARCH="x86_64" CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
+    bash "$INSTALL_SH" --install-dir "$INSTALL9" 2>&1)" && RC10=0 || RC10=$?
+if [[ "$RC10" -ne 0 && "$OUT10" == *"Apple silicon (arm64) only"* && "$OUT10" == *"docs/setup.md"* ]]; then
+    pass "Intel (x86_64) reports Apple-silicon-only prebuilt downloads clearly"
+else
+    fail "Intel error message test failed (rc=$RC10): $OUT10"
+fi
+
 echo "Summary: ${PASS_COUNT} pass, ${FAIL_COUNT} fail"
 [[ "$FAIL_COUNT" -eq 0 ]]

@@ -274,7 +274,7 @@ All five clean-Mac human gates above remain **unverified** until executed on a c
 ### What the workflow produces
 
 - Runs `./scripts/bundle-test.sh` and `./scripts/dmg-test.sh` first.
-- Stages a pinned, relocatable `python-build-standalone` 3.12 `arm64` runtime (verified by SHA-256), installs `httpx>=0.27.0` and `websockets>=12.0`, strips test suites/caches/non-certifi `.pem` files, and checks `otool -L` to ensure no non-relocatable library paths remain.
+- Stages a pinned, relocatable `python-build-standalone` 3.12 `arm64` runtime (verified by SHA-256), installs hash-pinned runtime dependencies from `scripts/release_brain_requirements.txt` (`--no-deps --require-hashes --only-binary :all:`), strips test suites/caches/non-certifi `.pem` files, and checks `otool -L` to ensure no non-relocatable library paths remain.
 - Passes the release version (`CANOPY_APP_VERSION`) and build number (`CANOPY_BUILD_NUMBER`) to `scripts/bundle.sh` and verifies `Info.plist` matches before packaging.
 - Builds and verifies `Canopy.app` via `scripts/bundle.sh --check-no-mocks --verify-manifest --require-python`.
 - Currently builds **Apple silicon (`arm64`)** DMGs only (`macos-15` runner); Intel (`x86_64`) Macs should build from source.

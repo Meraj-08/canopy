@@ -289,6 +289,9 @@ function run(argv) {
     }
   }
   if (!selected) {
+    if (hostArch === "x86_64") {
+      throw new Error("No Intel (x86_64) DMG was found in release '" + tag + "'. Prebuilt Canopy downloads are Apple silicon (arm64) only right now; Intel users should build from source (see docs/setup.md).");
+    }
     throw new Error("No Canopy macOS DMG for " + hostArch + " was found in release '" + tag + "'.");
   }
 
