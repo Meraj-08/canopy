@@ -508,10 +508,17 @@ struct StartupTests {
             let blocked = try #require(ModelConnections.entries(from: ModelFindings(connections: [unsupported])).first)
             #expect(!blocked.canUse)
             #expect(blocked.note == CodexDevice.unsupportedAddress)
+            let locked = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"usable":false,"code":"busy","detail":"Another Codex check is running. Try again when it finishes.","models":[]}"#)
+            let busy = try #require(ModelConnections.entries(from: ModelFindings(connections: [locked])).first)
+            #expect(!busy.canUse && busy.row.state == .blocked(.busy))
             let id = "codex-app-server"
             let plan = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"signed_in":true,"usable":false,"code":"billing_unverified","detail":"Plan","models":["fixture"]}"#)
-            mac.checks.findings = ModelFindings(connections: [plan])
+            mac.checks.findings = ModelFindings(connections: [locked])
             let run = mac.launch()
+            await run.connections.look(askAbout: id).value
+            run.settings.refresh()
+            #expect(run.settings.content.status(busy.row) == "Another Codex check is running. Try again when it finishes.")
+            mac.checks.findings = ModelFindings(connections: [plan])
             await run.connections.look(askAbout: id).value
             let row = try #require(run.connections.entry(id))
             #expect(row.charge?.contains("extra credits") == true)

@@ -46,6 +46,15 @@ extension ModelAccountCheck {
             : "Canopy no longer uses \(toolName). Its sign-in is kept until you sign out."
     }
 
+    /// What to say once Canopy's own files are gone. Only `signed_out` means the company confirmed it.
+    func signOutMessage(code: String?, problem: String?, removed: Int) -> String {
+        if code == "signed_out" { return signedOutMessage }
+        guard code == "local_only" || removed > 0 else { return "Canopy has no \(toolName) sign-in of its own to remove." }
+        if code == "local_only", let problem { return problem }
+        let settings = self == .codex ? "ChatGPT settings" : "your \(recipient) account settings"
+        return "Removed Canopy’s \(toolName) sign-in from this Mac, but \(recipient) didn’t confirm the sign-out. End the session in \(settings)."
+    }
+
     var signedOutMessage: String {
         "Signed out of \(toolName)\(sharesSignIn ? " on this Mac" : " in Canopy"). To end sessions on other devices, use your \(recipient) account settings."
     }

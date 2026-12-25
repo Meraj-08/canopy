@@ -195,6 +195,17 @@ class Connections(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Try again", row.detail)
         self.assertFalse(row.usable)
 
+    @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
+    async def test_busy_plan_is_not_reported_as_offline(self):
+        busy = c.subscription.SubscriptionError("busy", "Close the other Codex check and try again.")
+        with patch.object(c, "_plan", side_effect=busy):
+            report, rows = await self.scan(check_online="codex-app-server")
+        row = rows["codex-app-server"]
+        self.assertEqual(row.code, "busy")
+        self.assertEqual(row.detail, "Another Codex check is running. Try again when it finishes.")
+        self.assertFalse(row.usable)
+        self.assertIsNone(report.recommended)
+
     # Exercise the protocol with synthetic, isolated transports only.
     @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
     async def test_agy_api_key_mode_blocks_account_probes(self):
