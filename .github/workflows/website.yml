@@ -1,0 +1,29 @@
+name: Publish website
+
+# Vercel deploys the website-live branch (see website/vercel.json). This copies
+# website/ there only when it changed, so other merges create no deployment.
+on:
+  push:
+    branches: [ main ]
+    paths: [ "website/**" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write # Push the website-live branch.
+
+concurrency:
+  group: website-live
+
+jobs:
+  publish:
+    name: Copy website/ to website-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main # The newest version, even if this run waited.
+          fetch-depth: 0
+          filter: blob:none
+      - name: Publish when website/ differs
+        run: bash .github/scripts/publish-website.sh
