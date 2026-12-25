@@ -185,7 +185,7 @@ struct FirstRunSetupTests {
         #expect(defaultPlanning.readiness.status == .degraded)
         #expect(defaultPlanning.endpoint.isEmpty && defaultPlanning.providerSpec.isEmpty)
         #expect(!defaultPlanning.supportsText && !defaultPlanning.supportsVision)
-        #expect(defaultPlanning.ownership == .builtInOffline)
+        #expect(defaultPlanning.ownership == .noModel)
 
         // 3. blocked (selecting remote Gemini while noRemoteSharing == true)
         model.selectRoute(RouteCatalog.geminiFlash(for: .planning), for: .planning)

@@ -65,7 +65,7 @@ public enum ReadinessStatus: String, CaseIterable, Codable, Sendable, Equatable 
 
 /// Who owns and operates the selected route endpoint.
 public enum RouteOwnership: String, CaseIterable, Codable, Sendable, Equatable {
-    case builtInOffline = "Built-in offline simulation"
+    case noModel = "No model (this Mac)"
     case localRuntime = "Local runtime (this Mac)"
     case userAPIAccount = "User API account"
     case userOwnedSubscription = "User-owned subscription host"
@@ -73,7 +73,7 @@ public enum RouteOwnership: String, CaseIterable, Codable, Sendable, Equatable {
 
 /// Cost structure disclosed before routing any request.
 public enum RouteCostBasis: String, CaseIterable, Codable, Sendable, Equatable {
-    case zeroSimulation = "$0.00 (offline simulation)"
+    case zeroDirect = "$0.00 (direct commands)"
     case zeroLocalCompute = "$0.00 (local compute)"
     case meteredAPI = "Metered API (per 1M tokens)"
     case subscriptionQuota = "User subscription quota"
@@ -100,7 +100,7 @@ public struct RouteCostDetail: Codable, Sendable, Equatable {
 
     public var isPriceable: Bool {
         switch basis {
-        case .zeroSimulation, .zeroLocalCompute, .subscriptionQuota:
+        case .zeroDirect, .zeroLocalCompute, .subscriptionQuota:
             true
         case .meteredAPI:
             inputPer1MTokensUSD != nil && outputPer1MTokensUSD != nil
@@ -293,9 +293,9 @@ public enum RouteCatalog {
             endpoint: "",
             modelID: "",
             modelVersion: "",
-            ownership: .builtInOffline,
+            ownership: .noModel,
             expectedData: ["Direct commands on this Mac"],
-            costBasis: RouteCostDetail(basis: .zeroSimulation, summary: "$0.00"),
+            costBasis: RouteCostDetail(basis: .zeroDirect, summary: "$0.00"),
             fallbackDestinations: [],
             isRemoteDestination: false,
             supportsText: false,
@@ -602,7 +602,7 @@ public enum RouteReadinessEvaluator {
             return updated
         }
 
-        if route.ownership == .builtInOffline && route.providerSpec.isEmpty {
+        if route.ownership == .noModel && route.providerSpec.isEmpty {
             return stamp(
                 .degraded,
                 "No model. Connect one in Settings for other requests."
