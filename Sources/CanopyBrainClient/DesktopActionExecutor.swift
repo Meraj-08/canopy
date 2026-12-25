@@ -2433,41 +2433,45 @@ public final class DesktopActionExecutor {
               let headings = bar.read(kAXChildrenAttribute) as? [AXUIElement], headings.count <= 32 else { return nil }
         let deadline = ContinuousClock.now + .milliseconds(350)
         var remaining = 512
-        var match: RiskControl?
+        var menus: [(title: String, menu: AXUIElement)] = []
         for heading in headings {
             guard heading.string(kAXRoleAttribute) == kAXMenuBarItemRole,
-                  let menus = heading.read(kAXChildrenAttribute) as? [AXUIElement], menus.count == 1 else { return nil }
-            var pending = menus
-            while let item = pending.popLast() {
-                guard remaining > 0, ContinuousClock.now < deadline else { return nil }
-                remaining -= 1
-                let role = item.string(kAXRoleAttribute)
-                guard role == kAXMenuRole || role == kAXMenuItemRole else { return nil }
-                var children: CFTypeRef?
-                let status = AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &children)
-                if status == .success, let nodes = children as? [AXUIElement], nodes.count <= remaining {
-                    pending += nodes
-                } else if role == kAXMenuRole || ![AXError.noValue, .attributeUnsupported].contains(status) {
-                    return nil
-                }
-                guard role == kAXMenuItemRole else { continue }
-                var value: CFTypeRef?
-                let keyStatus = AXUIElementCopyAttributeValue(item, kAXMenuItemCmdCharAttribute as CFString, &value)
-                if keyStatus == .noValue || keyStatus == .attributeUnsupported { continue }
-                guard keyStatus == .success, let key = value as? String else { return nil }
-                guard key.lowercased() == chord.key ||
-                        (keys == "shift+cmd+=" && key == "+") else { continue }
-                guard let modifiers = item.read(kAXMenuItemCmdModifiersAttribute) as? NSNumber else { return nil }
-                guard modifiers.intValue == chord.modifiers else { continue }
-                guard match == nil, item.bool(kAXEnabledAttribute) == true, !item.sensitive,
-                      !item.rawLabel.isEmpty, !heading.rawLabel.isEmpty else { return nil }
-                var facts = RiskControl(item, chain: [item], window: context.window, bundle: context.bundle)
-                facts.menuBar = heading.rawLabel
-                facts.surface = .menu
-                match = facts
-            }
+                  let below = heading.read(kAXChildrenAttribute) as? [AXUIElement], below.count == 1 else { return nil }
+            menus.append((heading.rawLabel, below[0]))
         }
-        return match
+        func read(_ item: AXUIElement) -> MenuPath.Entry<AXUIElement>? {
+            guard remaining > 0, ContinuousClock.now < deadline else { return nil }
+            remaining -= 1
+            let role = item.string(kAXRoleAttribute)
+            guard role == kAXMenuRole || role == kAXMenuItemRole else { return nil }
+            var entry = MenuPath.Entry<AXUIElement>()
+            var children: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &children)
+            if status == .success, let nodes = children as? [AXUIElement], nodes.count <= remaining {
+                entry.children = nodes
+            } else if role == kAXMenuRole || ![AXError.noValue, .attributeUnsupported].contains(status) {
+                return nil
+            }
+            guard role == kAXMenuItemRole else { return entry }
+            entry.title = entry.children.isEmpty ? "" : item.rawLabel
+            var value: CFTypeRef?
+            let keyStatus = AXUIElementCopyAttributeValue(item, kAXMenuItemCmdCharAttribute as CFString, &value)
+            if keyStatus == .noValue || keyStatus == .attributeUnsupported { return entry }
+            guard keyStatus == .success, let key = value as? String else { return nil }
+            guard key.lowercased() == chord.key || (keys == "shift+cmd+=" && key == "+") else { return entry }
+            guard let modifiers = item.read(kAXMenuItemCmdModifiersAttribute) as? NSNumber else { return nil }
+            guard modifiers.intValue == chord.modifiers else { return entry }
+            guard item.bool(kAXEnabledAttribute) == true, !item.sensitive else { return nil }
+            entry.title = item.rawLabel
+            entry.matches = true
+            return entry
+        }
+        guard let found = MenuPath.only(below: menus, read: read) else { return nil }
+        var facts = RiskControl(found.item, chain: [found.item], window: context.window, bundle: context.bundle)
+        facts.menuBar = found.heading
+        facts.menuParents = found.parents
+        facts.surface = .menu
+        return facts
     }
 
     private func shortcutGeneral(_ action: DesktopAction, in context: GeneralContext) async -> DesktopResult {
@@ -2537,7 +2541,7 @@ public final class DesktopActionExecutor {
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys, limit: .max) + "?",
-                                  detail: windowDetail(window) + (menuItem.map { " · " + ActionConfirmation.quoted($0.label, limit: .max) } ?? ""), in: context),
+                                  detail: windowDetail(window) + (menuItem.map { ($0.menuParents + [$0.label]).map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined() } ?? ""), in: context),
             current: {
                 context.sameFocus() && observationCurrent(identity) && context.target.isActive &&
                     (!editorKey || (field?.string(kAXRoleAttribute) == roleAtStart && field?.selectedRange == selection)) &&

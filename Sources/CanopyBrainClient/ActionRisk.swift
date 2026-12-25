@@ -66,6 +66,8 @@ struct RiskControl: Equatable, Sendable {
     }
     /// The item sits in the app's own menu bar, below this heading.
     var menuBar: String?
+    /// The submenus between that heading and the item, outermost first.
+    var menuParents: [String] = []
     /// The item is a choice inside a pop-up button.
     var isChoice = false
 }
@@ -775,7 +777,7 @@ extension ActionRisk {
                   item.surface == .menu, item.menuBar != nil else {
                 return .ask("Canopy cannot verify what this shortcut does here.")
             }
-            return press(item)
+            return MenuPath.risk(item, parents: item.menuParents)
         case "pageup", "pagedown", "home", "end":
             guard !terminalBundles.contains(id) else { break }
             return .run

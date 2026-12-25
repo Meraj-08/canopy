@@ -442,6 +442,45 @@ struct ActionRiskTests {
         #expect(MenuPath.risk(item("Bold"), parents: ["Delete"]).asks)
     }
 
+    /// The chord and the menu command must give one item the same answer.
+    @Test func aChordKeepsTheSubmenusAboveItsItem() throws {
+        struct Node { var title: String?; var children: [Node] = []; var chord = false }
+        func submenu(_ title: String, _ items: [Node]) -> Node { Node(title: title, children: [Node(children: items)]) }
+        func find(_ headings: [(String, [Node])]) -> (item: Node, heading: String, parents: [String])? {
+            MenuPath.only(below: headings.map { (title: $0.0, menu: Node(children: $0.1)) }) {
+                MenuPath.Entry(title: $0.title, children: $0.children, matches: $0.chord)
+            }
+        }
+        let app = "com.example.app"
+        func risk(_ headings: [(String, [Node])]) throws -> ActionRisk {
+            let found = try #require(find(headings))
+            let item = RiskControl(role: "AXMenuItem", label: found.item.title ?? "", bundle: app, surface: .menu,
+                                   menuBar: found.heading, menuParents: found.parents)
+            let chord = ActionRisk.shortcut("ctrl+cmd+j", bundle: app, field: nil, menuItem: item)
+            #expect(chord == MenuPath.risk(item, parents: found.parents))
+            return chord
+        }
+        for name in ["Copy", "New Note", "Bold", "Zoom In"] {
+            let item = Node(title: name, chord: true)
+            #expect(try risk([("File", [item])]) == .run, "\(name)")
+            for parent in ["Share", "Services", "Tools"] {
+                #expect(try risk([("File", [Node(title: "Open…"), submenu(parent, [item]), Node(title: "Close")])]).asks,
+                        "\(parent) > \(name)")
+                #expect(try risk([("Format", [submenu("Font", [submenu(parent, [item])])])]).asks, "Font > \(parent) > \(name)")
+                #expect(try risk([("Format", [submenu(parent, [submenu("Font", [item])])])]).asks, "\(parent) > Font > \(name)")
+            }
+        }
+        let bold = Node(title: "Bold", chord: true)
+        #expect(try risk([("File", [submenu("Share", [Node(title: "Mail")])]), ("Format", [submenu("Font", [bold])])]) == .run)
+        let deep = try #require(find([("Format", [submenu("Font", [submenu("Tools", [bold])])])]))
+        #expect(deep.heading == "Format" && deep.parents == ["Font", "Tools"])
+        // Two matches, or a submenu with no readable name, prove nothing.
+        #expect(find([("File", [bold]), ("Format", [bold])]) == nil)
+        #expect(find([("File", [submenu("", [bold])])]) == nil)
+        #expect(find([("", [bold])]) == nil)
+        #expect(find([("File", [Node(title: "Copy")])]) == nil)
+    }
+
     @Test func editingKeysAndUnknownFocusNeverRunSilently() {
         let app = "com.apple.TextEdit"
         let note = RiskControl(role: "AXTextArea", bundle: app)

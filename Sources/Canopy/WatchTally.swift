@@ -1,4 +1,5 @@
 import CanopyBrainClient
+import Combine
 import Foundation
 
 /// How watches ended and how much work they did since the app opened. Counts and
@@ -14,10 +15,11 @@ final class WatchTally {
     private(set) var checks = 0
     private(set) var checking = Duration.zero
     private(set) var watched = Duration.zero
-    private var clearObserver: NSObjectProtocol?
+    /// Ends with this object.
+    private var clearObserver: AnyCancellable?
 
     init(center: NotificationCenter = .default) {
-        clearObserver = center.addObserver(forName: .runHistoryCleared, object: nil, queue: .main) { [weak self] _ in
+        clearObserver = center.publisher(for: .runHistoryCleared).sink { [weak self] _ in
             MainActor.assumeIsolated { self?.clear() }
         }
     }

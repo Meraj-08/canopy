@@ -248,7 +248,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
-                           liveVoice: Bool = false, transientReply: Bool = false) -> Bool {
+                           liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
         guard admitRequest(goal) else { return false }
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         targetBundle = target?.bundle
@@ -262,7 +262,7 @@ final class LiveSessionController: ObservableObject {
             return false
         }
         if liveVoice { beginSharingForTask() }
-        responseTiming.begin()
+        responseTiming.begin(at: arrivedMs)
         return true
     }
 

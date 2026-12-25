@@ -16,6 +16,31 @@ enum MenuPath {
         return named.count == 1 ? named[0] : nil
     }
 
+    /// One menu or menu item as read from the app. A menu has no title of its own.
+    struct Entry<Node> {
+        var title: String?
+        var children: [Node] = []
+        var matches = false
+    }
+
+    /// The one matching item below these headings, with every title above it.
+    /// Nil when an entry cannot be read, a title on the way is blank, or two items match.
+    static func only<Node>(below headings: [(title: String, menu: Node)],
+                           read: (Node) -> Entry<Node>?) -> (item: Node, heading: String, parents: [String])? {
+        var pending = headings.map { (node: $0.menu, path: [$0.title]) }
+        var match: (item: Node, heading: String, parents: [String])?
+        while let (node, path) = pending.popLast() {
+            guard let entry = read(node) else { return nil }
+            let below = entry.title.map { path + [$0] } ?? path
+            pending += entry.children.map { ($0, below) }
+            guard entry.matches else { continue }
+            guard match == nil, below.count > path.count,
+                  below.allSatisfy({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else { return nil }
+            match = (node, path[0], Array(path.dropFirst()))
+        }
+        return match
+    }
+
     /// A plain name can mean something else inside a submenu, such as an app
     /// under Share. Only display and text style submenus keep it plain.
     static func risk(_ item: RiskControl, parents: [String]) -> ActionRisk {

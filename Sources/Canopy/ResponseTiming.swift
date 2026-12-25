@@ -1,4 +1,5 @@
 import CanopyBrainClient
+import Combine
 import Foundation
 
 /// How quickly Pip answers, as the person at this Mac sees it. Everything is
@@ -43,7 +44,8 @@ final class ResponseTiming {
     private let afterCommit: @MainActor (@escaping @MainActor () -> Void) -> Void
     private var turn: Turn?
     private var values: [Metric: [Double?]] = [:]
-    private var clearObserver: NSObjectProtocol?
+    /// Ends with this object.
+    private var clearObserver: AnyCancellable?
 
     nonisolated static func uptimeMs() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }
 
@@ -52,7 +54,7 @@ final class ResponseTiming {
          center: NotificationCenter = .default) {
         self.clock = clock
         self.afterCommit = afterCommit
-        clearObserver = center.addObserver(forName: .runHistoryCleared, object: nil, queue: .main) { [weak self] _ in
+        clearObserver = center.publisher(for: .runHistoryCleared).sink { [weak self] _ in
             MainActor.assumeIsolated { self?.values = [:] }
         }
     }
