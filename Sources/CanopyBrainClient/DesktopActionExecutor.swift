@@ -1082,6 +1082,16 @@ public final class DesktopActionExecutor {
     /// Action pace applied consistently before clicks, typing, scrolling, shortcuts, and menus.
     public var actionPace: CursorSpeedPreset = .standard
     package var paceSleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+
+    nonisolated static func visualPostPauseAllowed(
+        imageMatches: Bool,
+        expectedRisk: ActionRisk,
+        currentRisk: ActionRisk,
+        allowLessonAsk: Bool
+    ) -> Bool {
+        guard imageMatches, currentRisk == expectedRisk else { return false }
+        return currentRisk == .run || (allowLessonAsk && currentRisk.asks)
+    }
     package var startedWithoutTask = false
 
     package func requiresEditDestination(_ action: DesktopAction) -> Bool {
@@ -1147,12 +1157,16 @@ public final class DesktopActionExecutor {
             authorized() && stillCurrent() && VerifiedTarget.resolve(scope) == scope &&
                 AXTreeCrawler.frameAttribute(window) == scope.bounds && stream.allowsPlan(probe)
         }
+        let pace = actionPace
+        let sleep = paceSleep
         guard let fresh = await preview.approvedFrame(current: { current() }, refresh: {
             let cutoff = Date().timeIntervalSince1970
             guard let fresh = try? await stream.frame(since: cutoff), preview.accepts(fresh, since: cutoff),
                   stream.isCurrent(fresh) else { return nil }
             return fresh
-        }, review: reviewGesture) else { return .refused("Visual review declined, expired or window changed") }
+        }, review: reviewGesture, pause: {
+            await pace.pauseBeforeAction(using: sleep)
+        }) else { return .refused("Visual review declined, expired or window changed") }
         func ready() -> Bool {
             current() && stream.isCurrent(fresh) && authorized() && !authority.hasUnresolvedWrite
         }
@@ -1520,7 +1534,7 @@ public final class DesktopActionExecutor {
                 guard action.element == nil || referenced == field else {
                     return .refused("Selection target changed.")
                 }
-                return await controls.shortcut(keys, field: field, root: root)
+                return await controls.shortcut(keys, field: field, root: root, pace: actionPace, sleep: paceSleep)
             }
             guard generalActions else { return .refused("This client cannot send keystrokes.") }
             return await shortcutGeneral(action, in: context)
@@ -1630,10 +1644,14 @@ public final class DesktopActionExecutor {
                   permit.captureGeneration == captureGeneration, permit.windowID == scope.windowID,
                   target.isActive, AXIsProcessTrusted(), authority.activeRevision == revision
             else { return .refused("Window authorization expired") }
+            let initialVisual: (VisualFrameBinding, UInt64)?
             if !lesson {
                 guard let (frame, generation) = visualFrame, generation == captureGeneration,
                       visualStream?.matches(frame) == true
                 else { return .refused("Window image changed or expired") }
+                initialVisual = (frame, generation)
+            } else {
+                initialVisual = nil
             }
             let facts = RiskControl(control, chain: pathBefore, window: window, bundle: bundle)
             let risk = generalActions ? ActionRisk.drivePress(facts) : .press(facts)
@@ -1650,6 +1668,33 @@ public final class DesktopActionExecutor {
                   permit.captureGeneration == captureGeneration, permit.windowID == scope.windowID,
                   target.isActive, AXIsProcessTrusted(), authority.activeRevision == revision
             else { return .refused("Window authorization expired") }
+            let freshRisk = generalActions
+                ? ActionRisk.drivePress(RiskControl(control, chain: pathBefore, window: window, bundle: bundle))
+                : ActionRisk.press(RiskControl(control, chain: pathBefore, window: window, bundle: bundle))
+            let imageStillMatches: Bool
+            if let (frame, generation) = initialVisual {
+                if let (nowFrame, nowGeneration) = visualFrame, nowGeneration == generation,
+                   nowGeneration == captureGeneration, nowFrame.seq == frame.seq,
+                   nowFrame.scope == frame.scope, nowFrame.captureGeneration == frame.captureGeneration,
+                   nowFrame.layoutRevision == frame.layoutRevision, nowFrame.timestamp == frame.timestamp,
+                   visualStream?.matches(nowFrame) == true {
+                    imageStillMatches = true
+                } else {
+                    imageStillMatches = false
+                }
+            } else {
+                imageStillMatches = true
+            }
+            guard Self.visualPostPauseAllowed(
+                imageMatches: imageStillMatches,
+                expectedRisk: risk,
+                currentRisk: freshRisk,
+                allowLessonAsk: lesson
+            ) else {
+                return .refused(imageStillMatches
+                    ? "This button needs an explicit native decision."
+                    : "Window image changed or expired")
+            }
             guard permit.expiresAt > Date().timeIntervalSince1970, authority.commitWrite()
             else { return .refused("Window authorization expired") }
             visualFrame = nil

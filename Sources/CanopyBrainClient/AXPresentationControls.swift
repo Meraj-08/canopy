@@ -145,13 +145,18 @@ struct AXPresentationControls {
         return .failure("Presentation change unverified")
     }
 
-    func shortcut(_ keys: String, field: AXUIElement, root: AXUIElement) async -> DesktopResult {
+    func shortcut(_ keys: String, field: AXUIElement, root: AXUIElement,
+                  pace: CursorSpeedPreset = .quick,
+                  sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) async -> DesktopResult {
         guard field.editable, field.element(kAXWindowAttribute) == window,
               root.element(kAXFocusedUIElementAttribute) == field,
               let value = field.read(kAXValueAttribute) as? String,
               let current = field.selectedRange,
               let selection = AXPresentationPolicy.selection(keys: keys, value: value, current: current)
         else { return .failure("No supported editor selection change") }
+        guard await pace.pauseBeforeAction(using: sleep) else {
+            return .refused("Stopped before the selection change. Nothing was sent.")
+        }
         var range = CFRange(location: selection.location, length: selection.length)
         guard let encoded = AXValueCreate(.cfRange, &range),
               stillCurrent(), field.selectedRange == current, field.editable,

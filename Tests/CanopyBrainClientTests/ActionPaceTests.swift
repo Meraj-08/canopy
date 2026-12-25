@@ -220,4 +220,25 @@ struct ActionPaceTests {
         #expect(calmPts.count > standardPts.count)
         #expect(standardPts.count > quickPts.count)
     }
+
+    @Test func visualPostPauseGuardRejectsImageChangeOrRiskEscalation() {
+        #expect(DesktopActionExecutor.visualPostPauseAllowed(
+            imageMatches: true, expectedRisk: .run, currentRisk: .run, allowLessonAsk: false
+        ))
+        #expect(!DesktopActionExecutor.visualPostPauseAllowed(
+            imageMatches: false, expectedRisk: .run, currentRisk: .run, allowLessonAsk: false
+        ))
+        #expect(!DesktopActionExecutor.visualPostPauseAllowed(
+            imageMatches: true, expectedRisk: .run, currentRisk: .ask("Changed"), allowLessonAsk: true
+        ))
+        #expect(DesktopActionExecutor.visualPostPauseAllowed(
+            imageMatches: true, expectedRisk: .ask("Lesson"), currentRisk: .ask("Lesson"), allowLessonAsk: true
+        ))
+        #expect(!DesktopActionExecutor.visualPostPauseAllowed(
+            imageMatches: true, expectedRisk: .ask("Lesson"), currentRisk: .ask("Lesson"), allowLessonAsk: false
+        ))
+        #expect(!DesktopActionExecutor.visualPostPauseAllowed(
+            imageMatches: true, expectedRisk: .run, currentRisk: .refuse("Blocked"), allowLessonAsk: true
+        ))
+    }
 }
