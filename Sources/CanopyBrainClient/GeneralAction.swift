@@ -117,6 +117,16 @@ enum GeneralAction {
         return currentURL != initialURL
     }
 
+    /// Preview page navigation is verified only when the requested page number is
+    /// a positive integer, differs from the previous page, and the read-back page matches it.
+    static func verifiedPageNavigation(requested: String?, previousPage: Int?, currentPage: Int?) -> Bool {
+        guard let requested, !requested.isEmpty, requested.allSatisfy(\.isNumber),
+              let target = Int(requested), target >= 1,
+              let currentPage, currentPage == target else { return false }
+        if let previousPage, previousPage == currentPage { return false }
+        return true
+    }
+
     static func reviewedText(_ text: String, into field: RiskControl, replaces: Bool,
                              approvedDestination: Bool = false,
                              createdBlankDocument: Bool = false) -> ActionRisk {
@@ -133,7 +143,7 @@ enum GeneralAction {
                 return .run
             }
             if id == "com.apple.preview", field.role == "AXTextField", !field.web,
-               ActionRisk.normalized(field.label) == "page", text.allSatisfy(\.isNumber) {
+               ActionRisk.normalized(field.label) == "page", !text.isEmpty, text.allSatisfy(\.isNumber) {
                 return .run
             }
         }

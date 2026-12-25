@@ -2256,6 +2256,9 @@ public final class DesktopActionExecutor {
         let textBeforeSave = keys == "cmd+s" ? field?.editorText : nil
         let committedLabel = (keys == "return" && editsText) ? textAtStart : nil
         let fieldLabelAtStart = field?.rawLabel ?? ""
+        let previewPageBefore = (keys == "return" && context.bundle.lowercased() == "com.apple.preview" &&
+                                 ActionRisk.normalized(fieldLabelAtStart) == "page")
+            ? Self.previewPageNumber(in: window) : nil
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
@@ -2309,7 +2312,12 @@ public final class DesktopActionExecutor {
                         return .verified("AX reminder item matched")
                     } else if bundleLower == "com.apple.preview",
                               ActionRisk.normalized(fieldLabelAtStart) == "page",
-                              context.root.element(kAXFocusedUIElementAttribute) != field {
+                              context.root.element(kAXFocusedUIElementAttribute) != field,
+                              GeneralAction.verifiedPageNavigation(
+                                  requested: committedLabel,
+                                  previousPage: previewPageBefore,
+                                  currentPage: Self.previewPageNumber(in: window)
+                              ) {
                         return .verified("AX page navigation matched")
                     }
                 }
@@ -2492,6 +2500,31 @@ public final class DesktopActionExecutor {
             }
         }
         return false
+    }
+
+    /// Best-effort read-back of Preview's displayed page number from the window title
+    /// (e.g. "doc.pdf (page 4 of 5)") or page indicator control.
+    private static func previewPageNumber(in window: AXUIElement) -> Int? {
+        let pattern = #/\bpage\s+(\d+)\s+of\s+\d+\b/#.ignoresCase()
+        if let match = window.string(kAXTitleAttribute).firstMatch(of: pattern),
+           let page = Int(match.1), page >= 1 {
+            return page
+        }
+        var queue = [window], offset = 0
+        while offset < queue.count, offset < 120 {
+            let node = queue[offset]; offset += 1
+            let role = node.string(kAXRoleAttribute)
+            if role == kAXStaticTextRole || role == kAXTextFieldRole {
+                let text = node.string(kAXValueAttribute)
+                if let match = text.firstMatch(of: pattern), let page = Int(match.1), page >= 1 {
+                    return page
+                }
+            }
+            if let children = node.read(kAXChildrenAttribute) as? [AXUIElement] {
+                queue.append(contentsOf: children.prefix(max(0, 120 - queue.count)))
+            }
+        }
+        return nil
     }
 
     private func controlsMenuCurrent(_ context: GeneralContext, menu: AXUIElement) -> Bool {

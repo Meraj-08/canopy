@@ -120,6 +120,30 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertTrue(should_require_review(
             RiskAssessment(SafetyDecision.CONFIRM, "other_confirm_reason")))
 
+    def test_preview_page_navigation_verification(self):
+        from world import Preview
+        preview = Preview(5)
+        # Valid navigation to a different page is verified.
+        preview.menu("Go", "Go to Page…")
+        preview.dialog.replace("4")
+        effect = preview.key("return")
+        self.assertTrue(effect.verified)
+        self.assertEqual(effect.evidence, "AX page navigation matched")
+        self.assertEqual(preview.page, 4)
+        # Unchanged page is not verified.
+        preview.menu("Go", "Go to Page…")
+        preview.dialog.replace("4")
+        effect = preview.key("return")
+        self.assertFalse(effect.verified)
+        self.assertEqual(preview.page, 4)
+        # Invalid and out-of-range values are not verified and do not change page.
+        for bad in ("abc", "", "0", "99"):
+            preview.menu("Go", "Go to Page…")
+            preview.dialog.replace(bad)
+            effect = preview.key("return")
+            self.assertFalse(effect.verified, bad)
+            self.assertEqual(preview.page, 4, bad)
+
 
 if __name__ == "__main__":
     unittest.main()

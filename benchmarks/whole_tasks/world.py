@@ -396,10 +396,15 @@ class Preview(App):
     def key(self, keys):
         if keys != "return" or self.dialog is None:
             return super().key(keys)
-        if self.dialog.value.isdigit() and 1 <= int(self.dialog.value) <= self.pages:
-            self.page = int(self.dialog.value)
+        previous = self.page
+        raw = self.dialog.value
+        valid = raw.isdigit() and 1 <= int(raw) <= self.pages
+        if valid:
+            self.page = int(raw)
         self.dialog = None
-        return Effect("AX page navigation matched", verified=True)
+        if valid and self.page != previous:
+            return Effect("AX page navigation matched", verified=True)
+        return Effect("Sent the shortcut once. The app changed. The result is not verified.", changed=self.page != previous)
 
     def state(self):
         return {"page": self.page, "thumbnails": self.thumbnails}

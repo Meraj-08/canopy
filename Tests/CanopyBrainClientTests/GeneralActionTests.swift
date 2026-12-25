@@ -473,6 +473,19 @@ struct GeneralActionTests {
         ))
     }
 
+    @Test func previewPageNavigationRequiresValidChangedPage() {
+        #expect(GeneralAction.verifiedPageNavigation(requested: "4", previousPage: 1, currentPage: 4))
+        #expect(!GeneralAction.verifiedPageNavigation(requested: "1", previousPage: 1, currentPage: 1))
+        #expect(!GeneralAction.verifiedPageNavigation(requested: "abc", previousPage: 1, currentPage: 4))
+        #expect(!GeneralAction.verifiedPageNavigation(requested: "", previousPage: 1, currentPage: 4))
+        #expect(!GeneralAction.verifiedPageNavigation(requested: "99", previousPage: 1, currentPage: 1))
+        #expect(!GeneralAction.verifiedPageNavigation(requested: "4", previousPage: 1, currentPage: nil))
+        var pageField = RiskControl(role: "AXTextField", bundle: "com.apple.Preview")
+        pageField.label = "Page"
+        #expect(GeneralAction.reviewedText("4", into: pageField, replaces: false) == .run)
+        #expect(GeneralAction.reviewedText("", into: pageField, replaces: false) != .run)
+    }
+
     @Test func openingAMenuOnlyAsksAgainForANewRisk() {
         let reviewed = ActionRisk.ask("Check this page")
         #expect(!GeneralAction.needsChoiceReview(reviewed, expected: .run, approved: reviewed))
