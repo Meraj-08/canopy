@@ -22,12 +22,19 @@ pairs = {
     '"Canopy/Writer"': '"Canopy Plan Test/Writer"',
     'Canopy/Drafts': 'Canopy Plan Test/Drafts',
     'Canopy/Exports': 'Canopy Plan Test/Exports',
+    '["CANOPY_DATA_ROOT_NAME"] ?? "Canopy"': '["CANOPY_DATA_ROOT_NAME"] ?? "Canopy Plan Test"',
 }
 for path in Path('Sources').rglob('*.swift'):
     s = path.read_text()
     for original, separate in pairs.items():
         s = s.replace(original, separate)
     path.write_text(s)
+# Plan sign-ins must never land in the installed app's folder.
+path = Path("brain/src/canopy_brain/subscription_isolation.py")
+original = '"CANOPY_DATA_ROOT_NAME", "Canopy")'
+if path.read_text().count(original) != 1:
+    raise SystemExit("The plan data folder default changed. Update this script.")
+path.write_text(path.read_text().replace(original, '"CANOPY_DATA_ROOT_NAME", "Canopy Plan Test")'))
 for name in ("mcp_server", "doctor_readiness", "whisper_model"):
     path = Path("brain/src/canopy_brain") / (name + ".py")
     path.write_text(path.read_text().replace("Application Support/Canopy", "Application Support/Canopy Plan Test")

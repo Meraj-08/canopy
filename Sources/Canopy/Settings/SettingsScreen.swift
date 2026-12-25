@@ -67,8 +67,10 @@ struct SettingsContent {
     var localOnly = true
     var shareText: Set<String> = []
     var sharePictures: Set<String> = []
-    /// ModelRow IDs whose company tool Canopy cannot yet confirm has its own tools off.
     var codexMessage: String?
+    /// Companies whose sign-in Canopy still keeps, even if their tool can't be used now.
+    var keptSignIns: Set<String> = []
+    /// ModelRow IDs whose company tool Canopy cannot yet confirm has its own tools off.
     var toolsUnverified: Set<String> = []
     /// Why a row can't be used, in words, by ModelRow ID.
     var modelNotes: [String: String] = [:]
@@ -139,7 +141,7 @@ struct SettingsContent {
             default: return false
             }
         }.compactMap(\.company)
-        let others = Set(signedIn).union(unfinishedPlans).subtracting(agreements)
+        let others = Set(signedIn).union(unfinishedPlans).union(keptSignIns).subtracting(agreements)
         return agreements + others.sorted()
     }
 

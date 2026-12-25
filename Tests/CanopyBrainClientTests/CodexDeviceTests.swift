@@ -26,27 +26,22 @@ extension CodexDeviceTests {
         [ "$*" = "-m canopy_brain.codex_device" ] || exit 2
         [ -z "$CANOPY_OWNER_TOKEN$OPENAI_API_KEY$CODEX_HOME" ] || exit 3
         read action
-        case "$action" in
-        login)
-          echo '{"page":"https://auth.openai.com/codex/device","code":"DEMO-ONLY"}'
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-              [ -e shown ] && break
-              /bin/sleep 0.2
-          done
-          [ -e shown ] || exit 4
-          echo '{"status":"signed_in"}' ;;
-        logout)
-          echo '{"status":"removed"}' ;;
-        esac
+        [ "$action" = login ] || exit 5
+        echo '{"page":"https://auth.openai.com/codex/device","code":"DEMO-ONLY"}'
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            [ -e shown ] && break
+            /bin/sleep 0.2
+        done
+        [ -e shown ] || exit 4
+        echo '{"status":"signed_in"}'
         """#
         try Data(script.utf8).write(to: launcher)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
         var shown: [String] = []
-        try await CodexDevice.run(root: root, logout: false) {
+        try await CodexDevice.run(root: root) {
             shown.append($0)
             FileManager.default.createFile(atPath: root.appending(path: "shown").path, contents: nil)
         }
-        try await CodexDevice.run(root: root, logout: true) { shown.append($0) }
         #expect(shown == ["DEMO-ONLY"])
     }
 }

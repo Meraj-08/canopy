@@ -79,6 +79,8 @@ final class PlannerModelCatalog: ObservableObject {
         case "quota_exhausted": "Included usage is exhausted."
         case "access_suspended", "access_denied": ModelAccountCheck.antigravitySuspended
         case "quota_unknown", "billing_unverified": "Included usage or paid overages could not be verified."
+        case "tools_unverified" where id == ModelAccountCheck.codex.rawValue:
+            "This Codex or macOS version hasn’t passed Canopy’s safety checks."
         case "tools_unverified": "\(Self.provider(for: id)?.title ?? "This provider") cannot verify that tools are disabled."
         case "timeout": "Provider check timed out. Try again."
         case "unsupported": "This provider does not support this operation."

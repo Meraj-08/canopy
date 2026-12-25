@@ -36,8 +36,7 @@ public enum CodexDevice {
         public let message: String
     }
 
-    public static func run(root: URL, logout: Bool,
-                           show: @escaping @MainActor @Sendable (String) -> Void) async throws {
+    public static func run(root: URL, show: @escaping @MainActor @Sendable (String) -> Void) async throws {
         let plan = try ModelConnectionService.runtimePlan(root: root)
         let process = Process(), input = Pipe(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: plan.executablePath)
@@ -51,25 +50,21 @@ public enum CodexDevice {
         guard fcntl(control.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { throw ModelConnectionError.helperUnavailable }
         try process.run()
         defer { try? control.close() }
-        try control.write(contentsOf: Data((logout ? "logout\n" : "login\n").utf8))
+        try control.write(contentsOf: Data("login\n".utf8))
         try await withTaskCancellationHandler {
             for try await line in output.fileHandleForReading.bytes.lines {
                 try Task.checkCancellation()
                 let event = try JSONDecoder().decode(Event.self, from: Data(line.utf8))
-                if !logout, let code = event.displayCode {
+                if let code = event.displayCode {
                     await show(code)
                     continue
                 }
                 switch event.status {
-                case "signed_in" where !logout, "already_signed_in" where !logout: return
-                case "removed" where logout: return
-                case "account_address_unsupported" where !logout:
+                case "signed_in", "already_signed_in": return
+                case "account_address_unsupported":
                     throw Failure(message: unsupportedAddress)
                 case "host_refused":
-                    throw Failure(message: refusedAddress(event.message) +
-                                  (logout ? " End the session in ChatGPT settings." : ""))
-                case "local_only":
-                    throw Failure(message: "Removed the sign-in from this Mac. End the session in ChatGPT settings.")
+                    throw Failure(message: refusedAddress(event.message))
                 case "tools_unverified":
                     throw Failure(message: "This Codex or macOS version hasn’t passed Canopy’s safety checks.")
                 case "busy":

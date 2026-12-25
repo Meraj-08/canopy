@@ -1300,7 +1300,8 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                         with patch.object(mod, "_sandbox_command", return_value=offline):
                             return await mod.SubprocessCodexTransport.spawn(binary, env, cwd)
 
-                    async with mod.make_adapter(binary_path=binary, transport_factory=spawn) as adapter:
+                    async with mod.make_adapter(binary_path=binary, transport_factory=spawn,
+                                                base_env={"HOME": str(root)}) as adapter:
                         client = await adapter._ensure_connected()
                         cwd = adapter._workdir.name
                         names = await adapter._server_names(client, cwd)

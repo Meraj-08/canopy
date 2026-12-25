@@ -24,7 +24,7 @@ final class CodexSignIn: ObservableObject {
             task = nil
         }
         let job = Task {
-            try await CodexDevice.run(root: root, logout: false) { [weak self] in self?.code = $0 }
+            try await CodexDevice.run(root: root) { [weak self] in self?.code = $0 }
         }
         task = job
         try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }

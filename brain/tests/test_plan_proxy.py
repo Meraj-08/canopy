@@ -5,6 +5,7 @@ import base64
 import errno
 import socket
 import ssl
+import struct
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlsplit
@@ -89,6 +90,45 @@ class PlanProxyTests(unittest.IsolatedAsyncioTestCase):
                 self.fail("Started without reserving IPv6")
         self.assertFalse(server.active)
         self.assertFalse(first.is_serving())
+
+    async def test_port_taken_on_ipv6_retries_with_a_new_port(self):
+        start = asyncio.start_server
+        for clashes in (1, proxy._BIND_ATTEMPTS):
+            with self.subTest(clashes=clashes):
+                ipv4, addresses, taken = [], [], []
+
+                async def occupied(callback, address, port, **kwargs):
+                    addresses.append(address)
+                    if address == "127.0.0.1":
+                        self.assertFalse(any(listener.is_serving() for listener in ipv4))
+                    listener = await start(callback, address, port, **kwargs)
+                    if address == "127.0.0.1":
+                        ipv4.append(listener)
+                        if len(taken) < clashes:
+                            # Another app holds the chosen port on ::1.
+                            other = socket.socket(socket.AF_INET6)
+                            self.addCleanup(other.close)
+                            other.bind(("::1", listener.sockets[0].getsockname()[1]))
+                            other.listen()
+                            taken.append(other)
+                    return listener
+
+                server = proxy.PlanProxy()
+                with patch.object(asyncio, "start_server", occupied):
+                    if clashes < proxy._BIND_ATTEMPTS:
+                        async with server:
+                            self.assertTrue(server.active)
+                            self.assertNotIn(server.port, [other.getsockname()[1] for other in taken])
+                            self.assertEqual(server._ipv6.sockets[0].getsockname()[:2], ("::1", server.port))
+                            self.assertEqual(server._server.sockets[0].getsockname(), ("127.0.0.1", server.port))
+                    else:
+                        with self.assertRaises(OSError) as failure:
+                            async with server:
+                                self.fail("Started on one address")
+                        self.assertEqual(failure.exception.errno, errno.EADDRINUSE)
+                self.assertFalse(server.active)
+                self.assertFalse(any(listener.is_serving() for listener in ipv4))
+                self.assertEqual(addresses, ["127.0.0.1", "::1"] * min(clashes + 1, proxy._BIND_ATTEMPTS))
 
     async def test_ports_held_until_process_exit(self):
         for refusal in (False, True):
@@ -303,6 +343,113 @@ class PlanProxyTests(unittest.IsolatedAsyncioTestCase):
                     writer.close()
             self.assertEqual([r.getMessage() for r in logs.records],
                              ["chatgpt.com 443 allowed", "api.openai.com 443 denied"])
+
+    async def test_failed_dial_closes_only_that_tunnel(self):
+        async def stalled(host):
+            await asyncio.sleep(30)
+
+        async def echo(reader, writer):
+            writer.write(await reader.read(65536))
+            writer.close()
+
+        async def local(host):
+            return await asyncio.open_connection("127.0.0.1", listener.sockets[0].getsockname()[1])
+
+        payload = hello("chatgpt.com")
+        async with await asyncio.start_server(echo, "127.0.0.1", 0) as listener:
+            for label, dial in (("dns", AsyncMock(side_effect=socket.gaierror(8, "no name"))),
+                                ("refused", AsyncMock(side_effect=ConnectionRefusedError())),
+                                ("timeout", stalled)):
+                with self.subTest(label=label), patch.object(proxy, "_CONNECT_TIMEOUT", 0.5):
+                    async with proxy.PlanProxy() as server:
+                        child = await server.spawn("/bin/sleep", "10")
+                        with patch.object(proxy, "_connect", dial):
+                            reader, writer, code = await request(server, b"CONNECT chatgpt.com:443")
+                            self.assertEqual(code, b"200")
+                            writer.write(payload)
+                            self.assertEqual(await asyncio.wait_for(reader.read(), 3), b"")
+                            writer.close()
+                        self.assertEqual(server.refused, set())
+                        self.assertTrue(server.active)
+                        self.assertIsNone(child.returncode)
+                        with patch.object(proxy, "_connect", local):
+                            reader, writer, _ = await request(server, b"CONNECT chatgpt.com:443")
+                            writer.write(payload)
+                            self.assertEqual(await asyncio.wait_for(reader.read(), 3), payload)
+                            writer.close()
+
+    async def test_disallowed_dns_address_ends_session(self):
+        with patch.object(proxy, "_connect", AsyncMock(side_effect=ValueError)), self.assertLogs(proxy._LOG):
+            async with proxy.PlanProxy() as server:
+                reader, writer, _ = await request(server, b"CONNECT chatgpt.com:443")
+                writer.write(hello("chatgpt.com"))
+                self.assertEqual(await asyncio.wait_for(reader.read(), 3), b"")
+                writer.close()
+                self.assertEqual(server.refused, {"chatgpt.com"})
+                self.assertFalse(server.active)
+                adapter = codex.make_adapter()
+                adapter._proxy = server
+                with self.assertRaises(codex.SubscriptionError) as failure:
+                    await adapter.aclose()
+                self.assertEqual(failure.exception.code, "host_refused")
+
+    async def test_reset_during_relay_closes_only_that_tunnel(self):
+        def reset(writer):
+            writer.get_extra_info("socket").setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            writer.transport.abort()
+
+        async def local(host):
+            return await asyncio.open_connection("127.0.0.1", listener.sockets[0].getsockname()[1])
+
+        for side in ("upstream", "client"):
+            accepted = asyncio.Queue()
+            closed = asyncio.Event()
+
+            async def answer(reader, writer):
+                try:
+                    await reader.read(65536)
+                    writer.write(b"answer")
+                    await writer.drain()
+                    accepted.put_nowait(writer)
+                    await reader.read()
+                except OSError:
+                    pass
+                finally:
+                    writer.close()
+                    closed.set()
+
+            with self.subTest(side=side):
+                async with await asyncio.start_server(answer, "127.0.0.1", 0) as listener:
+                    with patch.object(proxy, "_connect", local):
+                        async with proxy.PlanProxy() as server:
+                            child = await server.spawn("/bin/sleep", "10")
+                            tunnels = []
+                            for _ in range(2):
+                                reader, writer, _ = await request(server, b"CONNECT chatgpt.com:443")
+                                writer.write(hello("chatgpt.com"))
+                                self.assertEqual(await asyncio.wait_for(reader.readexactly(6), 3), b"answer")
+                                tunnels.append((reader, writer, await accepted.get()))
+                            (reader, writer, remote), (other, other_writer, other_remote) = tunnels
+                            reset(remote if side == "upstream" else writer)
+                            if side == "upstream":
+                                self.assertEqual(await asyncio.wait_for(reader.read(), 3), b"")
+                            await asyncio.wait_for(closed.wait(), 3)
+                            self.assertEqual(server.refused, set())
+                            self.assertTrue(server.active)
+                            self.assertIsNone(child.returncode)
+                            other_remote.write(b"more")
+                            self.assertEqual(await asyncio.wait_for(other.readexactly(4), 3), b"more")
+                            writer.close()
+                            other_writer.close()
+
+                            async def complete():
+                                async with codex.make_adapter() as adapter:
+                                    adapter._proxy = server
+                                    return "answer"
+
+                            # Closing the adapter must not discard an answer it already has.
+                            self.assertEqual(await complete(), "answer")
 
     async def test_bind_failure_prevents_launch(self):
         server = proxy.PlanProxy()

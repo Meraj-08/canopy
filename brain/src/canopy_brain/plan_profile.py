@@ -8,12 +8,12 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Self, TypeVar
+from typing import Self
 
-from .subscription import SubscriptionError, tools_unverified
+from .subscription import SubscriptionError, tools_unverified, within
 from .subscription_isolation import (
     SANDBOX_EXEC_PATH,
     SubscriptionIsolationError,
@@ -26,7 +26,6 @@ from .subscription_isolation import (
 
 TESTED_OSVERSION = b"26C62"
 LOCK_WAIT_SECONDS = 10.0
-T = TypeVar("T")
 
 
 def checked_build(binary: str | None, *, size: int, digest: str) -> bool:
@@ -65,12 +64,6 @@ def signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
     # Its pid is also its group id. The group can outlive the child itself.
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(proc.pid, sig)
-
-
-async def within(seconds: float, work: Awaitable[T]) -> T:
-    """``asyncio.wait_for`` without its Python 3.11 bug, which loses a Stop that lands with the reply."""
-    async with asyncio.timeout(seconds):
-        return await work
 
 
 async def stop_group(proc: asyncio.subprocess.Process, *, grace: float = 2.0) -> None:

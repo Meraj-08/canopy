@@ -58,7 +58,9 @@ class DeviceTests(unittest.IsolatedAsyncioTestCase):
         owner = profile.Profile()
         owner.cleanup()
         with patch.object(codex, "plan_isolation_verified", return_value=False):
-            self.assertEqual(await device.session("logout", self.fail), "local_only")
+            with self.assertRaises(subscription.SubscriptionError) as error:
+                await codex.logout(env={"HOME": str(self.base)})
+        self.assertEqual(error.exception.code, "local_only")
         self.assertFalse(Path(owner.name).exists())
 
     @unittest.skipUnless(os.name == "posix", "directory locking")

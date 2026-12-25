@@ -14,6 +14,7 @@ from contextlib import suppress
 _HOSTS = frozenset({"auth.openai.com", "chatgpt.com"})
 _LOG = logging.getLogger(__name__)
 _CONNECT_TIMEOUT = 8
+_BIND_ATTEMPTS = 5
 _MAX_HELLO = 16384
 
 
@@ -136,6 +137,17 @@ class PlanProxy:
     async def __aenter__(self):
         if self._server is not None:
             raise RuntimeError("A new session requires a new proxy")
+        for attempt in range(_BIND_ATTEMPTS):
+            try:
+                await self._bind()
+                break
+            except OSError as error:
+                # Another app can already hold the chosen port on one address.
+                if error.errno != errno.EADDRINUSE or attempt == _BIND_ATTEMPTS - 1:
+                    raise
+        return self
+
+    async def _bind(self):
         self._server = await asyncio.start_server(self._accept, "127.0.0.1", 0, limit=8192)
         # The sandbox's localhost rule includes ::1. Reserve it without accepting proxy traffic.
         try:
@@ -147,7 +159,6 @@ class PlanProxy:
             self._server.close()
             await self._server.wait_closed()
             raise
-        return self
 
     def _accept(self, reader, writer):
         if not self.active:
@@ -220,7 +231,7 @@ class PlanProxy:
         self._stop()
 
     async def _serve(self, reader, writer):
-        established = False
+        established = checked = False
         upstream = None
         relays = []
         try:
@@ -247,6 +258,7 @@ class PlanProxy:
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
                 hello = await _checked_hello(reader, host)
+                checked = True
                 remote, upstream = await _connect(host)
                 upstream.write(hello)
                 await upstream.drain()
@@ -254,8 +266,12 @@ class PlanProxy:
             relays = [asyncio.create_task(_relay(reader, upstream)),
                       asyncio.create_task(_relay(remote, writer))]
             await asyncio.gather(*relays)
-        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
-            if established:
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
+            if checked and isinstance(error, OSError):
+                # The network failed on an approved host. Close only this
+                # tunnel, so Codex can retry or report being offline.
+                _LOG.info("%s 443 connection failed", host)
+            elif established:
                 self._refuse(host)
             else:
                 writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")

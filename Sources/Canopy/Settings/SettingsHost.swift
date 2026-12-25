@@ -132,6 +132,7 @@ final class SettingsHost: ObservableObject {
         }
         next.plans = Set(connections.entries.filter { $0.kind == .plan }.map(\.id)).union(ModelIdentity.plans.keys)
         next.codexMessage = connections.codexMessage
+        next.keptSignIns = connections.keptSignIns
         next.toolsUnverified = Set(connections.entries.filter(\.toolsUnverified).map(\.id))
         next.modelNotes = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.note.map { (entry.id, $0) } })
         next.creditNotices = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.charge.map { (entry.id, $0) } })

@@ -22,6 +22,12 @@ protocol ModelChecking: Sendable {
     func disconnect(_ plan: ModelAccountCheck) async throws
     /// Ends the sign-in on this Mac and removes the plan's folder. Returns anything the user should also know.
     func signOut(_ plan: ModelAccountCheck) async throws -> String?
+    /// Whether Canopy still keeps its own sign-in for a plan, even if the tool can't be used now.
+    func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool
+}
+
+extension ModelChecking {
+    func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool { false }
 }
 
 /// Finds and checks models for both the introduction and Settings. A model is saved
@@ -60,6 +66,8 @@ final class ModelConnections: ObservableObject {
     @Published private(set) var entries: [Entry] = []
     @Published private(set) var savedKeys: Set<String> = []
     @Published var codexMessage: String?
+    /// Companies whose sign-in Canopy still keeps on this Mac.
+    @Published private(set) var keptSignIns: Set<String> = []
     /// The row whose check just failed.
     @Published var failed: String?
     /// How the last Disconnect or Sign out went.
@@ -118,8 +126,10 @@ final class ModelConnections: ObservableObject {
         let task = Task { [weak self, checks] in
             let result: Result<ModelFindings, Error>
             do { result = .success(try await checks.look(askAbout: plan, saved: saved)) } catch { result = .failure(error) }
+            let kept = await checks.keepsSignIn(.codex)
             guard let self, self.lookup?.id == token, !Task.isCancelled else { return }
             self.lookup = nil
+            self.keptSignIns = kept ? [ModelAccountCheck.codex.recipient] : []
             if let id, plan != nil { self.states[id] = nil }
             switch result {
             case .success(let findings):
@@ -386,7 +396,8 @@ final class ModelConnections: ObservableObject {
                 guard let self else { return }
                 self.states[id] = .signedOut
                 if plan == .codex {
-                    self.codexMessage = (error as? CodexDevice.Failure)?.message ?? "Sign-in stopped. Check device code login in ChatGPT security settings and try again."
+                    self.codexMessage = (error as? CodexDevice.Failure)?.message
+                        ?? "Sign-in stopped. Check device code login in ChatGPT security settings and try again."
                     if self.codexMessage == CodexDevice.unsupportedAddress {
                         self.states[id] = .blocked(.chargesUnclear(canAccept: false))
                     }
@@ -590,6 +601,14 @@ actor LiveModelChecks: ModelChecking {
         }
     }
 
+    /// Looks only for the file, and never opens it.
+    func keepsSignIn(_ plan: ModelAccountCheck) async -> Bool {
+        guard plan == .codex else { return false }
+        let name = ProcessInfo.processInfo.environment["CANOPY_DATA_ROOT_NAME"] ?? "Canopy"
+        return FileManager.default.fileExists(atPath: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            "Library/Application Support").appendingPathComponent(name).appendingPathComponent("Codex/home/.codex/auth.json").path)
+    }
+
     func disconnect(_ plan: ModelAccountCheck) async throws {
         proof = nil
         guard !plan.disconnectedItems.isEmpty else { return }
@@ -598,16 +617,6 @@ actor LiveModelChecks: ModelChecking {
 
     func signOut(_ plan: ModelAccountCheck) async throws -> String? {
         proof = nil
-        if plan == .codex {
-            // Codex's own helper ends the session with OpenAI first, then removes the sign-in.
-            do { try await CodexDevice.run(root: root, logout: true) { _ in } }
-            catch let error as CodexDevice.Failure {
-                // The sign-in is off this Mac. Only OpenAI's side is unconfirmed, so there is nothing to retry.
-                if error.message.hasSuffix("End the session in ChatGPT settings.") { return error.message }
-                throw PlanProblem(message: error.message)
-            }
-            return nil
-        }
         let report = try? await PlannerProviderUtility.run(.logout, routeID: plan.rawValue, repoRoot: root)
         // Without the tool's own answer a shared sign-in is still in the keychain, so never say it ended.
         // The others live only in Canopy's folder, so removing that ends them either way.
