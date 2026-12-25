@@ -118,7 +118,7 @@ private struct Pane: View {
 
     private var toolbar: some View {
         HStack(spacing: 5) {
-            icon("chevron.backward", "Back") { page.page?.goBack() }.disabled(!page.canGoBack)
+            icon("chevron.backward", "Back") { page.goBack() }.disabled(!page.canGoBack)
             if page.loading {
                 icon("xmark", "Stop loading") { page.cancel() }
             } else {

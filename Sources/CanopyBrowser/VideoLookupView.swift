@@ -93,23 +93,20 @@ public struct VideoLookupView: View {
         page.videoTitle = form.title
         perform {
             page.open(url)
-            let deadline = ContinuousClock.now.advanced(by: .seconds(35))
-            while page.loading || page.page?.isLoading == true {
-                guard ContinuousClock.now < deadline else {
-                    page.cancel()
-                    form.status = "Search did not finish. Inspect the request before starting a new search."
-                    return
-                }
-                do { try await Task.sleep(for: .milliseconds(100)) }
-                catch { return }
-            }
+            let outcome = await page.waitForReady(expecting: url, timeout: .seconds(35))
             guard !Task.isCancelled else { return }
-            if page.needsCheck {
+            switch outcome {
+            case .timedOut:
+                page.cancel()
+                form.status = "Search did not finish. Inspect the request before starting a new search."
+            case .humanCheck:
                 form.status = "YouTube requires a human check. This lookup stopped."
-            } else if page.error == nil, page.page?.url != url {
+            case .unexpectedAddress:
                 form.status = "The search page changed. Canopy stopped without opening a result."
-            } else {
+            case .ready:
                 await page.checkVideo(opening: nil)
+            case .failed, .cancelled:
+                break
             }
         }
     }

@@ -299,6 +299,29 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func browserNavigationShortcutsWorkAcrossSafariAndChromeFamilyWhileActionsAsk() {
+        let browsers = [
+            "com.apple.Safari",
+            "com.apple.Safari.TechnologyPreview",
+            "com.google.Chrome",
+            "com.google.Chrome.canary",
+            "org.chromium.Chromium",
+            "com.microsoft.edgemac",
+            "com.brave.Browser",
+            "com.brave.Browser.nightly",
+            "company.thebrowser.Browser"
+        ]
+        for bundle in browsers {
+            for chord in ["cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab"] {
+                #expect(ActionRisk.shortcut(chord, bundle: bundle, field: nil) == .run, "\(bundle) \(chord)")
+            }
+            for action in ["Submit", "Post", "Buy now", "Log in", "Sign in"] {
+                let button = RiskControl(role: "AXButton", label: action, bundle: bundle, web: true, form: .inside)
+                #expect(ActionRisk.press(button).asks, "\(bundle) \(action)")
+            }
+        }
+    }
+
     @Test func rootFragmentsAndDevelopmentToolsAsk() {
         for suffix in ["/#optout", "#upvote", "/?page=2#anything", "/#"] {
             let link = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari", web: true,
