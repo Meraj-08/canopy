@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CryptoKit
 import CanopyBrainClient
+import CanopyCursor
 import CanopyOverlay
 import CanopySpeech
 import Foundation
@@ -32,6 +33,10 @@ extension LiveSessionController {
 
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false) {
         authority?.revoke()
+        let cursorDismissReason: AgentCursorLifecycle.DismissReason = takeover
+            ? .takeover
+            : (reason.contains("Esc") ? .doubleEscape : .stopped)
+        agentCursor.dismiss(cursorDismissReason)
         editReviews.invalidate()
         executor?.clearReview()
         unresolvedIntentPanel.cancel()

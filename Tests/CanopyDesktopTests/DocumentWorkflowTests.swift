@@ -5,13 +5,15 @@ struct DocumentWorkflowTests {
     @Test func readerTargetsAndReferences() throws {
         for (request, app) in [("Read TextEdit", MacApp.textEdit), ("Read text edit", .textEdit),
                                ("टेक्स्ट एडिट पढ़ो", .textEdit), ("प्रीव्यू पढ़ो", .preview),
-                               ("READ PREVIEW", .preview)] {
+                               ("READ PREVIEW", .preview), ("Read Finder", .finder), ("Read Mail", .mail),
+                               ("Read Safari", .safari), ("Read Chrome", .chrome), ("Read Notes", .notes),
+                               ("Read Calendar", .calendar), ("Read Numbers", .numbers), ("Read Excel", .excel)] {
             #expect(try WorkflowPlan.parse(request + "\nInspect it") == [.read(app), .inspect(app)])
         }
     }
 
     @Test func documentReadsAreRestrictedToNamedApps() {
-        for text in ["Read Finder", "Read Calculator", "Read Safari", "Read it", "Read /tmp/report.pdf",
+        for text in ["Read Calculator", "Read it", "Read /tmp/report.pdf",
                      "Read TextEdit then open Safari", "Read Preview then save result as PDF"] {
             #expect(throws: WorkflowPlan.Failure.unsupported(line: 1)) {
                 try WorkflowPlan.parse(text, previous: .preview)

@@ -31,6 +31,8 @@ _WARNING = "The effect may have occurred. Check the destination before repeating
 _ACTIONS = {kind.value for kind in CommandKind} | {
     "app.switch", "app.open", "ax.invoke", "draw.box", "screen.capture",
     "fs.list", "fs.move", "system.dnd", "window.restore",
+    "mail.read_quotes", "spreadsheet.preview", "spreadsheet.save", "schedule.read_dates",
+    "calendar.check_availability", "calendar.preview_event", "calendar.save", "mail.preview_reply", "mail.send",
 }
 _REASONS = {
     "recorded", "verified", "not_sent", "timeout", "cancelled", "unsupported",

@@ -1097,7 +1097,7 @@ public struct PromptInjectionFilter: Sendable {
 
 /// Shared screen-text policy. Normalize for matching only. Never send the
 /// normalized copy in place of what the user saw.
-enum ScreenSecrets {
+package enum ScreenSecrets {
     private static let word = #"(?<![\p{L}\p{M}\p{N}])(?:passwords?|passcodes?|passphrases?|secrets?|pin|cvv|cvc|otp|one time(?: password)?|token|api key|private key|bearer|authorization|(?:security|verification|recovery|backup|login|access|authentication) codes?|ओटीपी|पिन|पासवर्ड|सत्यापन कोड)(?![\p{L}\p{M}\p{N}])"#
     private static let digits = #"(?<!\d)\d(?: ?\d){3,7}(?!\d)"#
     private static let marker = try! NSRegularExpression(pattern: word)
@@ -1171,7 +1171,7 @@ enum ScreenSecrets {
         return marked
     }
 
-    static func area(_ raw: String, online: Bool) -> String? {
+    package static func area(_ raw: String, online: Bool) -> String? {
         let filter = PromptInjectionFilter()
         guard !filter.scanAndQuarantine(raw).detected else { return nil }
         let lines = raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)

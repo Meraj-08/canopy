@@ -97,9 +97,170 @@ public final class LiveCGEventDriver {
         }
     }
 
+    // MARK: - Modifier Helper & Complex Mouse/Keyboard Primitives
+
+    private func pressModifiers(_ canonical: [String], flags: CGEventFlags) {
+        for mod in canonical {
+            if let code = MacKeyMapper.modifierKeyCodes[mod] {
+                tracker.keyDown(code)
+                transport.post(.keyDown(keyCode: code, flagsRaw: flags.rawValue, tag: magicTag))
+            }
+        }
+    }
+
+    private func releaseModifiers(_ canonical: [String]) {
+        for mod in canonical.reversed() {
+            if let code = MacKeyMapper.modifierKeyCodes[mod] {
+                transport.post(.keyUp(keyCode: code, flagsRaw: 0, tag: magicTag))
+                tracker.keyUp(code)
+            }
+        }
+    }
+
+    private func postMouseDown(button: String, point: CGPoint, clickState: Int64, flagsRaw: UInt64) {
+        if flagsRaw == 0 {
+            transport.post(.mouseDown(button: button, point: point, clickState: clickState, tag: magicTag))
+        } else {
+            transport.post(.mouseDownModified(button: button, point: point, clickState: clickState, flagsRaw: flagsRaw, tag: magicTag))
+        }
+    }
+
+    private func postMouseDragged(button: String, point: CGPoint, flagsRaw: UInt64) {
+        if flagsRaw == 0 {
+            transport.post(.mouseDragged(button: button, point: point, tag: magicTag))
+        } else {
+            transport.post(.mouseDraggedModified(button: button, point: point, flagsRaw: flagsRaw, tag: magicTag))
+        }
+    }
+
+    private func postMouseUp(button: String, point: CGPoint, clickState: Int64, flagsRaw: UInt64) {
+        if flagsRaw == 0 {
+            transport.post(.mouseUp(button: button, point: point, clickState: clickState, tag: magicTag))
+        } else {
+            transport.post(.mouseUpModified(button: button, point: point, clickState: clickState, flagsRaw: flagsRaw, tag: magicTag))
+        }
+    }
+
+    private func postScrollWheel(dx: Int32, dy: Int32, point: CGPoint?, flagsRaw: UInt64) {
+        if flagsRaw == 0 {
+            transport.post(.scrollWheel(dx: dx, dy: dy, point: point, tag: magicTag))
+        } else {
+            transport.post(.scrollWheelModified(dx: dx, dy: dy, point: point, flagsRaw: flagsRaw, tag: magicTag))
+        }
+    }
+
+    /// Performs a bounded, target-bound click supporting left/right/middle buttons,
+    /// single/double/triple click, and keyboard modifiers (`cmd+click`, `shift+click`, `alt+click`, `ctrl+click`).
+    public func click(
+        _ request: MouseClickRequest,
+        authority: LiveExecutionAuthority? = nil,
+        verifyTarget: @MainActor () -> InputTargetIdentity?,
+        verifyReadback: (@MainActor () -> DragDropReadback)? = nil
+    ) async -> NativeInputOutcome {
+        let parsedMods: (flags: CGEventFlags, canonicalModifiers: [String])
+        switch request.validate() {
+        case .success(let mods): parsedMods = mods
+        case .failure(let err): return .refused(err)
+        }
+        if let authority {
+            guard authority.mode == .drive else {
+                return .refused(.requiresDriveMode("Pointer click requires Drive mode."))
+            }
+            guard authority.isActive else { return .refused(.authorityRevoked) }
+        }
+        guard let initial = verifyTarget() else {
+            return .refused(.targetMismatch("Bound target window is unavailable."))
+        }
+        if let mismatch = request.target.validateMatch(against: initial) {
+            return .refused(mismatch)
+        }
+
+        let current = transport.currentCursorLocation() ?? request.point
+        for pt in Self.interpolatePoints(from: current, to: request.point, speed: request.speed) {
+            guard !Task.isCancelled, authority?.isActive != false,
+                  let live = verifyTarget(), request.target.validateMatch(against: live) == nil else {
+                let released = releaseAllHeldInputs()
+                return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
+            }
+            transport.post(.mouseMoved(point: pt, tag: magicTag))
+            if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
+        }
+
+        if stepSleepMs > 0 {
+            guard await request.speed.pauseBeforeAction() else {
+                let released = releaseAllHeldInputs()
+                return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
+            }
+        }
+        guard !Task.isCancelled, authority?.isActive != false else {
+            return .refused(.authorityRevoked)
+        }
+        guard let livePre = verifyTarget() else {
+            return .refused(.targetMismatch("Bound target window disappeared before click."))
+        }
+        if let mismatch = request.target.validateMatch(against: livePre) {
+            return .refused(mismatch)
+        }
+        if let authority, !authority.commitWrite() {
+            return .refused(.authorityRevoked)
+        }
+
+        let flagsRaw = parsedMods.flags.rawValue
+        if !parsedMods.canonicalModifiers.isEmpty {
+            pressModifiers(parsedMods.canonicalModifiers, flags: parsedMods.flags)
+        }
+
+        var executed = 0
+        for clickIndex in 1...request.clickCount {
+            guard !Task.isCancelled, authority?.isActive != false else {
+                let released = releaseAllHeldInputs()
+                return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: released)
+            }
+            guard let live = verifyTarget() else {
+                let released = releaseAllHeldInputs()
+                return .interrupted(.targetMismatch("Target window disappeared mid-click."),
+                                    stepsExecuted: executed, releasedInputs: released)
+            }
+            if let mismatch = request.target.validateMatch(against: live) {
+                let released = releaseAllHeldInputs()
+                return .interrupted(mismatch, stepsExecuted: executed, releasedInputs: released)
+            }
+            tracker.mouseDown(request.button)
+            postMouseDown(button: request.button, point: request.point, clickState: Int64(clickIndex), flagsRaw: flagsRaw)
+            postMouseUp(button: request.button, point: request.point, clickState: Int64(clickIndex), flagsRaw: flagsRaw)
+            tracker.mouseUp(request.button)
+            executed += 1
+            if clickIndex < request.clickCount && stepSleepMs > 0 {
+                try? await Task.sleep(for: .milliseconds(45))
+            }
+        }
+
+        if !parsedMods.canonicalModifiers.isEmpty {
+            releaseModifiers(parsedMods.canonicalModifiers)
+        }
+
+        if let verifyReadback {
+            switch verifyReadback() {
+            case .verified(let proof):
+                return .verifiedSuccess(proof, steps: executed)
+            case .mismatch(let reason):
+                return .interrupted(.readbackMismatch(reason), stepsExecuted: executed, releasedInputs: 0)
+            case .unchanged:
+                if request.requireVerification {
+                    return .interrupted(.readbackMismatch("Click did not produce the expected readback state."),
+                                        stepsExecuted: executed, releasedInputs: 0)
+                }
+            }
+        }
+
+        let modDesc = parsedMods.canonicalModifiers.isEmpty ? "" : parsedMods.canonicalModifiers.joined(separator: "+") + "+"
+        return .dispatched("Drive \(modDesc)\(request.button) click x\(executed) dispatched", steps: executed)
+    }
+
     // MARK: - Bounded Target-Bound Drive Primitives
 
-    /// Performs bounded, eased smooth scrolling anchored inside the verified target window.
+    /// Performs bounded, eased smooth scrolling (optionally with modifier chord, e.g. `cmd+scroll`)
+    /// anchored inside the verified target window.
     public func smoothScroll(
         _ request: SmoothScrollRequest,
         authority: LiveExecutionAuthority? = nil,
@@ -107,6 +268,9 @@ public final class LiveCGEventDriver {
     ) async -> NativeInputOutcome {
         if case .failure(let error) = request.validate() {
             return .refused(error)
+        }
+        guard let parsedMods = MacKeyMapper.parseModifiers(request.modifiers) else {
+            return .refused(.unsupportedControl("Unsupported scroll modifier keys."))
         }
         if let authority {
             guard authority.mode == .drive else {
@@ -142,6 +306,8 @@ public final class LiveCGEventDriver {
             return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
         }
         var executed = 0
+        let flagsRaw = parsedMods.flags.rawValue
+        var modifiersHeld = false
 
         for (stepIndex, delta) in deltas.enumerated() {
             guard !Task.isCancelled else {
@@ -165,32 +331,47 @@ public final class LiveCGEventDriver {
                 let released = releaseAllHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: released)
             }
+            if !modifiersHeld && !parsedMods.canonical.isEmpty {
+                pressModifiers(parsedMods.canonical, flags: parsedMods.flags)
+                modifiersHeld = true
+            }
 
             let stepAnchor: CGPoint? = stepIndex == 0 ? anchor : nil
-            transport.post(.scrollWheel(
+            postScrollWheel(
                 dx: Int32(delta.dx.rounded()),
                 dy: Int32(delta.dy.rounded()),
                 point: stepAnchor,
-                tag: magicTag
-            ))
+                flagsRaw: flagsRaw
+            )
             executed += 1
             if perStepDelayMs > 0 && stepIndex + 1 < deltas.count {
                 try? await Task.sleep(for: .milliseconds(perStepDelayMs))
             }
         }
-        return .dispatched("Drive smooth scroll dispatched \(executed) steps", steps: executed)
+        if modifiersHeld {
+            releaseModifiers(parsedMods.canonical)
+        }
+        let modPrefix = parsedMods.canonical.isEmpty ? "" : parsedMods.canonical.joined(separator: "+") + " "
+        return .dispatched("Drive \(modPrefix)smooth scroll dispatched \(executed) steps", steps: executed)
     }
 
-    /// Performs bounded, target-bound drag-and-drop in Drive mode with per-step authority
-    /// and window/document verification and guaranteed mouse-up cleanup on interruption.
+    /// Performs bounded, target-bound same-window, cross-window, or cross-application drag-and-drop
+    /// in Drive mode with modifier support, safety gates, per-step authority and source/destination
+    /// window identity checks, optional independent readback verification, and guaranteed cleanup.
     public func dragAndDrop(
         _ request: DragAndDropRequest,
         authority: LiveExecutionAuthority? = nil,
         verifySourceTarget: @MainActor () -> InputTargetIdentity?,
-        verifyDestinationTarget: (@MainActor () -> InputTargetIdentity?)? = nil
+        verifyDestinationTarget: (@MainActor () -> InputTargetIdentity?)? = nil,
+        confirm: ((String) async -> Bool)? = nil,
+        verifyUnobscured: (@MainActor (CGPoint, InputTargetIdentity) -> Bool)? = nil,
+        verifyReadback: (@MainActor () -> DragDropReadback)? = nil
     ) async -> NativeInputOutcome {
         if case .failure(let error) = request.validate() {
             return .refused(error)
+        }
+        guard let parsedMods = MacKeyMapper.parseModifiers(request.modifiers) else {
+            return .refused(.unsupportedControl("Unsupported drag modifier keys."))
         }
         if let authority {
             guard authority.mode == .drive else {
@@ -198,13 +379,46 @@ public final class LiveCGEventDriver {
             }
             guard authority.isActive else { return .refused(.authorityRevoked) }
         }
+
+        // Cross-window / cross-application safety gate.
+        let risk = CrossDragSafetyPolicy.evaluate(request, confirmationsEnabled: confirm != nil)
+        switch risk {
+        case .refuse(let reason):
+            return .refused(.unsafeOperation(reason))
+        case .ask(let reason):
+            guard let confirm else {
+                return .refused(.unsafeOperation(reason + " Canopy must ask first, and approvals are turned off."))
+            }
+            guard await confirm(reason) else {
+                return .refused(.unsafeOperation("You did not approve this drag-and-drop step."))
+            }
+        case .run:
+            break
+        }
+
         func checkEndpoints() -> NativeInputError? {
             guard let src = verifySourceTarget() else {
                 return .targetMismatch("Source window is unavailable.")
             }
             if let err = request.sourceTarget.validateMatch(against: src) { return err }
-            let dst = (verifyDestinationTarget?() ?? src)
+            let dst: InputTargetIdentity
+            if request.isCrossWindow || verifyDestinationTarget != nil {
+                guard let resolvedDst = verifyDestinationTarget?() ?? (request.isCrossWindow ? nil : src) else {
+                    return .targetMismatch("Destination window is unavailable.")
+                }
+                dst = resolvedDst
+            } else {
+                dst = src
+            }
             if let err = request.destinationTarget.validateMatch(against: dst) { return err }
+            if let verifyUnobscured {
+                guard verifyUnobscured(request.startPoint, src) else {
+                    return .modalOrSecureBlocked("Source drag point is obscured by another window.")
+                }
+                guard verifyUnobscured(request.endPoint, dst) else {
+                    return .modalOrSecureBlocked("Destination drop point is obscured by another window.")
+                }
+            }
             return nil
         }
 
@@ -234,8 +448,13 @@ public final class LiveCGEventDriver {
             return .refused(.authorityRevoked)
         }
 
+        let flagsRaw = parsedMods.flags.rawValue
+        if !parsedMods.canonical.isEmpty {
+            pressModifiers(parsedMods.canonical, flags: parsedMods.flags)
+        }
+
         tracker.mouseDown(request.button)
-        transport.post(.mouseDown(button: request.button, point: request.startPoint, clickState: 1, tag: magicTag))
+        postMouseDown(button: request.button, point: request.startPoint, clickState: 1, flagsRaw: flagsRaw)
         var steps = 1
 
         if stepSleepMs > 0 && request.holdBeforeDragMs > 0 {
@@ -251,7 +470,7 @@ public final class LiveCGEventDriver {
                 let released = releaseAllHeldInputs()
                 return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
             }
-            transport.post(.mouseDragged(button: request.button, point: pt, tag: magicTag))
+            postMouseDragged(button: request.button, point: pt, flagsRaw: flagsRaw)
             steps += 1
             if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
         }
@@ -268,10 +487,612 @@ public final class LiveCGEventDriver {
             return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
         }
 
-        transport.post(.mouseUp(button: request.button, point: request.endPoint, clickState: 1, tag: magicTag))
+        postMouseUp(button: request.button, point: request.endPoint, clickState: 1, flagsRaw: flagsRaw)
         tracker.mouseUp(request.button)
+        if !parsedMods.canonical.isEmpty {
+            releaseModifiers(parsedMods.canonical)
+        }
         steps += 1
-        return .dispatched("Drive drag-and-drop sent across \(steps) steps", steps: steps)
+
+        if let verifyReadback {
+            switch verifyReadback() {
+            case .verified(let proof):
+                return .verifiedSuccess(proof, steps: steps)
+            case .mismatch(let reason):
+                return .interrupted(.readbackMismatch(reason), stepsExecuted: steps, releasedInputs: 0)
+            case .unchanged:
+                if request.requireVerification {
+                    return .interrupted(.readbackMismatch("Drag-and-drop readback detected no expected change."),
+                                        stepsExecuted: steps, releasedInputs: 0)
+                }
+            }
+        }
+        let scopeDesc = request.isCrossApplication ? "cross-app" : (request.isCrossWindow ? "cross-window" : "Drive")
+        return .dispatched("\(scopeDesc) drag-and-drop sent across \(steps) steps", steps: steps)
+    }
+
+    // MARK: - General Visual / Coordinate Control Execution
+
+    /// Executes a visual/coordinate operation on an inaccessible or custom-rendered element
+    /// after strict frame/bounds/display/occlusion/AX-first verification and explicit user approval.
+    public func performVisualCoordinate(
+        _ request: VisualCoordinateRequest,
+        authority: LiveExecutionAuthority,
+        displays: [WindowDisplay],
+        sampleSnapshot: @MainActor () -> VisualTargetVerificationSnapshot?,
+        confirm: ((String) async -> Bool)?,
+        verifyReadback: (@MainActor () -> DragDropReadback)? = nil
+    ) async -> NativeInputOutcome {
+        guard authority.mode == .drive else {
+            return .refused(.requiresDriveMode("Visual coordinate control requires Drive mode."))
+        }
+        guard authority.isActive, !Task.isCancelled else {
+            return .refused(.authorityRevoked)
+        }
+        guard let beforeSnapshot = sampleSnapshot() else {
+            return .refused(.targetMismatch("Visual target snapshot is unavailable."))
+        }
+        let preResolution: VisualCoordinateResolution
+        switch VisualCoordinateValidator.validate(request, against: beforeSnapshot, displays: displays) {
+        case .success(let res): preResolution = res
+        case .failure(let err): return .refused(err)
+        }
+
+        let risk = ActionRisk.visualCoordinate(
+            bundle: request.scope.bundle,
+            description: request.targetDescription,
+            operation: request.operation,
+            hasSensitiveWord: !WindowCaptureScope.allowsText(request.targetDescription),
+            isSecure: beforeSnapshot.hasSecureControlInWindow || beforeSnapshot.hitAccessibleIsSecure
+        )
+        switch risk {
+        case .refuse(let reason):
+            return .refused(.unsafeOperation(reason))
+        case .ask(let reason):
+            guard let confirm else {
+                return .refused(.unsafeOperation(reason + " Canopy must ask first, and approvals are turned off."))
+            }
+            guard await confirm(reason) else {
+                return .refused(.unsafeOperation("You did not approve this visual coordinate action."))
+            }
+        case .run:
+            break
+        }
+
+        // Re-verify snapshot, frame, occlusion, and bounds immediately after approval.
+        guard !Task.isCancelled, authority.isActive else {
+            return .refused(.authorityRevoked)
+        }
+        guard let afterSnapshot = sampleSnapshot() else {
+            return .refused(.targetMismatch("Target disappeared after approval."))
+        }
+        let postResolution: VisualCoordinateResolution
+        switch VisualCoordinateValidator.validate(request, against: afterSnapshot, displays: displays) {
+        case .success(let res): postResolution = res
+        case .failure(let err): return .refused(err)
+        }
+        guard postResolution == preResolution else {
+            return .refused(.windowBoundsChanged("Visual coordinate target shifted after approval."))
+        }
+
+        let targetIdentity = InputTargetIdentity(
+            bundleID: request.scope.bundle,
+            pid: request.scope.pid,
+            windowID: request.scope.windowID,
+            windowBounds: request.scope.bounds,
+            displayID: postResolution.display.id,
+            captureGeneration: request.captureGeneration
+        )
+        func verifyLiveTarget() -> InputTargetIdentity? {
+            guard let snap = sampleSnapshot(),
+                  case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
+                return nil
+            }
+            return targetIdentity
+        }
+
+        switch request.operation {
+        case .move:
+            guard authority.commitWrite() else { return .refused(.authorityRevoked) }
+            let current = transport.currentCursorLocation() ?? postResolution.startAXPoint
+            var steps = 0
+            for pt in Self.interpolatePoints(from: current, to: postResolution.startAXPoint, speed: .standard) {
+                guard !Task.isCancelled, authority.isActive, verifyLiveTarget() != nil else {
+                    let released = releaseAllHeldInputs()
+                    return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
+                }
+                transport.post(.mouseMoved(point: pt, tag: magicTag))
+                steps += 1
+            }
+            return .dispatched("Visual pointer moved to verified coordinate", steps: steps)
+
+        case .click(let button, let clickCount, let modifiers):
+            let clickReq = MouseClickRequest(
+                target: targetIdentity,
+                point: postResolution.startAXPoint,
+                button: button,
+                clickCount: clickCount,
+                modifiers: modifiers,
+                requireVerification: request.requireVerification
+            )
+            return await click(
+                clickReq,
+                authority: authority,
+                verifyTarget: {
+                    guard let snap = sampleSnapshot(),
+                          case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
+                        return nil
+                    }
+                    return targetIdentity
+                },
+                verifyReadback: verifyReadback
+            )
+
+        case .drag(_, let modifiers, let speed):
+            guard let endAX = postResolution.endAXPoint else {
+                return .refused(.invalidBounds("Visual drag missing end coordinate."))
+            }
+            let dragReq = DragAndDropRequest(
+                sourceTarget: targetIdentity,
+                destinationTarget: targetIdentity,
+                startPoint: postResolution.startAXPoint,
+                endPoint: endAX,
+                modifiers: modifiers,
+                speed: speed,
+                requireVerification: request.requireVerification
+            )
+            return await dragAndDrop(
+                dragReq,
+                authority: authority,
+                verifySourceTarget: {
+                    guard let snap = sampleSnapshot(),
+                          case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
+                        return nil
+                    }
+                    return targetIdentity
+                },
+                verifyReadback: verifyReadback
+            )
+
+        case .scroll(let dx, let dy, let steps, let modifiers):
+            let scrollReq = SmoothScrollRequest(
+                target: targetIdentity,
+                dx: dx,
+                dy: dy,
+                steps: steps,
+                anchorPoint: postResolution.startAXPoint,
+                modifiers: modifiers
+            )
+            return await smoothScroll(
+                scrollReq,
+                authority: authority,
+                verifyTarget: {
+                    guard let snap = sampleSnapshot(),
+                          case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
+                        return nil
+                    }
+                    return targetIdentity
+                }
+            )
+        }
+    }
+
+    // MARK: - Canvas Manipulation Execution
+
+    /// Executes bounded canvas primitives (`dragDraw`, `pan`, `zoom`, `resize`, `marqueeSelect`)
+    /// strictly inside verified canvas bounds with per-step authority checks and full held-input release on Stop.
+    public func performCanvas(
+        _ request: CanvasRequest,
+        authority: LiveExecutionAuthority,
+        displays: [WindowDisplay]? = nil,
+        hasSensitiveContent: Bool = false,
+        verifyTarget: @MainActor () -> InputTargetIdentity?,
+        confirm: ((String) async -> Bool)? = nil,
+        verifyReadback: (@MainActor () -> DragDropReadback)? = nil
+    ) async -> NativeInputOutcome {
+        if case .failure(let err) = request.validate(in: displays) {
+            return .refused(err)
+        }
+        guard authority.mode == .drive else {
+            return .refused(.requiresDriveMode("Canvas manipulation requires Drive mode."))
+        }
+        guard authority.isActive, !Task.isCancelled else {
+            return .refused(.authorityRevoked)
+        }
+        let risk = ActionRisk.canvas(request, hasSensitiveContent: hasSensitiveContent)
+        switch risk {
+        case .refuse(let reason):
+            return .refused(.unsafeOperation(reason))
+        case .ask(let reason):
+            guard let confirm else {
+                return .refused(.unsafeOperation(reason + " Canopy must ask first, and approvals are turned off."))
+            }
+            guard await confirm(reason) else {
+                return .refused(.unsafeOperation("You did not approve this canvas operation."))
+            }
+        case .run:
+            break
+        }
+
+        func verifyLive() -> NativeInputError? {
+            guard let live = verifyTarget() else {
+                return .targetMismatch("Canvas target window is unavailable.")
+            }
+            return request.surface.target.validateMatch(against: live)
+        }
+        if let err = verifyLive() { return .refused(err) }
+
+        switch request.operation {
+        case .dragDraw(let points, let modifiers, let speed):
+            return await executeCanvasPolylineDrag(
+                points: points,
+                button: "left",
+                modifiers: modifiers,
+                holdSpace: false,
+                speed: speed,
+                requireVerification: request.requireVerification,
+                label: "Canvas drag-draw",
+                authority: authority,
+                verifyLive: verifyLive,
+                verifyReadback: verifyReadback
+            )
+
+        case .pan(let start, let end, let mode, let speed):
+            switch mode {
+            case .spaceDrag:
+                let pts = [start] + Self.interpolatePoints(from: start, to: end, speed: speed)
+                return await executeCanvasPolylineDrag(
+                    points: pts,
+                    button: "left",
+                    modifiers: [],
+                    holdSpace: true,
+                    speed: speed,
+                    requireVerification: request.requireVerification,
+                    label: "Canvas space+drag pan",
+                    authority: authority,
+                    verifyLive: verifyLive,
+                    verifyReadback: verifyReadback
+                )
+            case .middleDrag:
+                let pts = [start] + Self.interpolatePoints(from: start, to: end, speed: speed)
+                return await executeCanvasPolylineDrag(
+                    points: pts,
+                    button: "middle",
+                    modifiers: [],
+                    holdSpace: false,
+                    speed: speed,
+                    requireVerification: request.requireVerification,
+                    label: "Canvas middle-drag pan",
+                    authority: authority,
+                    verifyLive: verifyLive,
+                    verifyReadback: verifyReadback
+                )
+            case .scrollWheel(let steps):
+                let scrollReq = SmoothScrollRequest(
+                    target: request.surface.target,
+                    dx: Double(end.x - start.x),
+                    dy: Double(end.y - start.y),
+                    steps: steps,
+                    anchorPoint: start,
+                    speed: speed
+                )
+                let outcome = await smoothScroll(scrollReq, authority: authority, verifyTarget: verifyTarget)
+                return finalizeCanvasOutcome(outcome, requireVerification: request.requireVerification, verifyReadback: verifyReadback)
+            }
+
+        case .zoom(let anchor, let delta, let steps, let modifier):
+            let scrollReq = SmoothScrollRequest(
+                target: request.surface.target,
+                dx: 0,
+                dy: delta,
+                steps: steps,
+                anchorPoint: anchor,
+                modifiers: [modifier]
+            )
+            let outcome = await smoothScroll(scrollReq, authority: authority, verifyTarget: verifyTarget)
+            return finalizeCanvasOutcome(outcome, requireVerification: request.requireVerification, verifyReadback: verifyReadback)
+
+        case .resize(let handleStart, let handleEnd, let modifiers, let speed):
+            let pts = [handleStart] + Self.interpolatePoints(from: handleStart, to: handleEnd, speed: speed)
+            return await executeCanvasPolylineDrag(
+                points: pts,
+                button: "left",
+                modifiers: modifiers,
+                holdSpace: false,
+                speed: speed,
+                requireVerification: request.requireVerification,
+                label: "Canvas resize",
+                authority: authority,
+                verifyLive: verifyLive,
+                verifyReadback: verifyReadback
+            )
+
+        case .marqueeSelect(let origin, let end, let modifiers, let speed):
+            let pts = [origin] + Self.interpolatePoints(from: origin, to: end, speed: speed)
+            return await executeCanvasPolylineDrag(
+                points: pts,
+                button: "left",
+                modifiers: modifiers,
+                holdSpace: false,
+                speed: speed,
+                requireVerification: request.requireVerification,
+                label: "Canvas marquee select",
+                authority: authority,
+                verifyLive: verifyLive,
+                verifyReadback: verifyReadback
+            )
+        }
+    }
+
+    private func finalizeCanvasOutcome(
+        _ outcome: NativeInputOutcome,
+        requireVerification: Bool,
+        verifyReadback: (@MainActor () -> DragDropReadback)?
+    ) -> NativeInputOutcome {
+        guard outcome.ok, let verifyReadback else { return outcome }
+        switch verifyReadback() {
+        case .verified(let proof):
+            return .verifiedSuccess(proof, steps: outcome.stepsExecuted)
+        case .mismatch(let reason):
+            return .interrupted(.readbackMismatch(reason), stepsExecuted: outcome.stepsExecuted, releasedInputs: 0)
+        case .unchanged:
+            if requireVerification {
+                return .interrupted(.readbackMismatch("Canvas operation did not produce expected readback."),
+                                    stepsExecuted: outcome.stepsExecuted, releasedInputs: 0)
+            }
+            return outcome
+        }
+    }
+
+    private func executeCanvasPolylineDrag(
+        points: [CGPoint],
+        button: String,
+        modifiers: [String],
+        holdSpace: Bool,
+        speed: CursorSpeedPreset,
+        requireVerification: Bool,
+        label: String,
+        authority: LiveExecutionAuthority,
+        verifyLive: () -> NativeInputError?,
+        verifyReadback: (@MainActor () -> DragDropReadback)?
+    ) async -> NativeInputOutcome {
+        guard let start = points.first, let end = points.last, points.count >= 2 else {
+            return .refused(.invalidBounds("\(label) requires at least two points."))
+        }
+        guard let parsedMods = MacKeyMapper.parseModifiers(modifiers) else {
+            return .refused(.unsupportedControl("Unsupported canvas modifier keys."))
+        }
+        let current = transport.currentCursorLocation() ?? start
+        for pt in Self.interpolatePoints(from: current, to: start, speed: speed) {
+            guard !Task.isCancelled, authority.isActive, verifyLive() == nil else {
+                let released = releaseAllHeldInputs()
+                return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
+            }
+            transport.post(.mouseMoved(point: pt, tag: magicTag))
+            if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
+        }
+        if let err = verifyLive() { return .refused(err) }
+        guard !Task.isCancelled, authority.isActive, authority.commitWrite() else {
+            return .refused(.authorityRevoked)
+        }
+
+        let flagsRaw = parsedMods.flags.rawValue
+        let spaceCode: CGKeyCode = 49
+        if holdSpace {
+            tracker.keyDown(spaceCode)
+            transport.post(.keyDown(keyCode: spaceCode, flagsRaw: flagsRaw, tag: magicTag))
+        }
+        if !parsedMods.canonical.isEmpty {
+            pressModifiers(parsedMods.canonical, flags: parsedMods.flags)
+        }
+
+        tracker.mouseDown(button)
+        postMouseDown(button: button, point: start, clickState: 1, flagsRaw: flagsRaw)
+        var steps = 1
+
+        for pt in points.dropFirst() {
+            guard !Task.isCancelled, authority.isActive else {
+                let released = releaseAllHeldInputs()
+                return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
+            }
+            if let err = verifyLive() {
+                let released = releaseAllHeldInputs()
+                return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
+            }
+            postMouseDragged(button: button, point: pt, flagsRaw: flagsRaw)
+            steps += 1
+            if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
+        }
+
+        guard !Task.isCancelled, authority.isActive else {
+            let released = releaseAllHeldInputs()
+            return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
+        }
+        if let err = verifyLive() {
+            let released = releaseAllHeldInputs()
+            return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
+        }
+
+        postMouseUp(button: button, point: end, clickState: 1, flagsRaw: flagsRaw)
+        tracker.mouseUp(button)
+        if !parsedMods.canonical.isEmpty {
+            releaseModifiers(parsedMods.canonical)
+        }
+        if holdSpace {
+            transport.post(.keyUp(keyCode: spaceCode, flagsRaw: 0, tag: magicTag))
+            tracker.keyUp(spaceCode)
+        }
+        steps += 1
+
+        let base = NativeInputOutcome.dispatched("\(label) sent across \(steps) steps", steps: steps)
+        return finalizeCanvasOutcome(base, requireVerification: requireVerification, verifyReadback: verifyReadback)
+    }
+
+    // MARK: - Multi-Monitor Targeted Focus, Click, and Cross-Display Drag
+
+    /// Focuses a strictly identified window on an explicitly resolved monitor, verifying
+    /// display topology, Space constraints, and zero fallback to primary.
+    public func focusOnDisplay(
+        _ request: DisplayTargetedFocusRequest,
+        displays: [WindowDisplay],
+        authority: LiveExecutionAuthority,
+        verifyTarget: @MainActor () -> InputTargetIdentity?,
+        performFocus: @MainActor (InputTargetIdentity, WindowDisplay) -> Bool
+    ) -> NativeInputOutcome {
+        guard authority.mode == .drive else {
+            return .refused(.requiresDriveMode("Display-targeted focus requires Drive mode."))
+        }
+        guard authority.isActive, !Task.isCancelled else {
+            return .refused(.authorityRevoked)
+        }
+        let display: WindowDisplay
+        switch MultiDisplayCoordinateResolver.resolveTargetDisplay(
+            selector: request.selector,
+            target: request.target,
+            displays: displays,
+            expectedTopologyRevision: request.expectedTopologyRevision,
+            requiredSpaceID: request.requiredSpaceID
+        ) {
+        case .success(let d): display = d
+        case .failure(let err): return .refused(err)
+        }
+        guard let live = verifyTarget() else {
+            return .refused(.targetMismatch("Target window is unavailable on display \(display.id)."))
+        }
+        if let err = request.target.validateMatch(against: live) {
+            return .refused(err)
+        }
+        guard authority.commitWrite() else { return .refused(.authorityRevoked) }
+        guard performFocus(live, display) else {
+            return .interrupted(.readbackMismatch("Failed to focus window \(live.windowID) on display \(display.id)."),
+                                stepsExecuted: 1, releasedInputs: 0)
+        }
+        return .verifiedSuccess("Focused window \(live.windowID) on display \(display.id)")
+    }
+
+    /// Performs a display-targeted click (supporting AX, display-local, normalized, or image-pixel coordinates)
+    /// across mixed-DPI/multi-monitor setups with strict topology and notch/bounds validation.
+    public func clickOnDisplay(
+        _ request: DisplayTargetedClickRequest,
+        displaysProvider: @MainActor () -> [WindowDisplay],
+        authority: LiveExecutionAuthority,
+        verifyTarget: @MainActor () -> InputTargetIdentity?,
+        verifyReadback: (@MainActor () -> DragDropReadback)? = nil
+    ) async -> NativeInputOutcome {
+        let initialDisplays = displaysProvider()
+        let display: WindowDisplay
+        switch MultiDisplayCoordinateResolver.resolveTargetDisplay(
+            selector: request.selector,
+            target: request.target,
+            displays: initialDisplays,
+            expectedTopologyRevision: request.expectedTopologyRevision,
+            requiredSpaceID: request.requiredSpaceID
+        ) {
+        case .success(let d): display = d
+        case .failure(let err): return .refused(err)
+        }
+        let point: CGPoint
+        switch MultiDisplayCoordinateResolver.resolvePoint(request.coordinate, on: display, target: request.target) {
+        case .success(let pt): point = pt
+        case .failure(let err): return .refused(err)
+        }
+        let clickReq = MouseClickRequest(
+            target: request.target,
+            point: point,
+            button: request.button,
+            clickCount: request.clickCount,
+            modifiers: request.modifiers,
+            speed: request.speed,
+            requireVerification: request.requireVerification
+        )
+        return await click(
+            clickReq,
+            authority: authority,
+            verifyTarget: {
+                let liveDisplays = displaysProvider()
+                guard WindowDisplay.topologyRevision(for: liveDisplays) == request.expectedTopologyRevision else {
+                    return nil
+                }
+                return verifyTarget()
+            },
+            verifyReadback: verifyReadback
+        )
+    }
+
+    /// Performs a cross-display (and optionally cross-window / cross-application) drag across mixed-DPI monitors,
+    /// checking topology revision and both display/window identities on every step.
+    public func crossDisplayDrag(
+        _ request: CrossDisplayDragRequest,
+        displaysProvider: @escaping @MainActor () -> [WindowDisplay],
+        authority: LiveExecutionAuthority,
+        verifySourceTarget: @MainActor () -> InputTargetIdentity?,
+        verifyDestinationTarget: @escaping @MainActor () -> InputTargetIdentity?,
+        confirm: ((String) async -> Bool)? = nil,
+        verifyUnobscured: (@MainActor (CGPoint, InputTargetIdentity) -> Bool)? = nil,
+        verifyReadback: (@MainActor () -> DragDropReadback)? = nil
+    ) async -> NativeInputOutcome {
+        let initialDisplays = displaysProvider()
+        let srcDisplay: WindowDisplay
+        switch MultiDisplayCoordinateResolver.resolveTargetDisplay(
+            selector: request.sourceSelector,
+            target: request.sourceTarget,
+            displays: initialDisplays,
+            expectedTopologyRevision: request.expectedTopologyRevision,
+            requiredSpaceID: request.requiredSourceSpaceID
+        ) {
+        case .success(let d): srcDisplay = d
+        case .failure(let err): return .refused(err)
+        }
+        let dstDisplay: WindowDisplay
+        switch MultiDisplayCoordinateResolver.resolveTargetDisplay(
+            selector: request.destinationSelector,
+            target: request.destinationTarget,
+            displays: initialDisplays,
+            expectedTopologyRevision: request.expectedTopologyRevision,
+            requiredSpaceID: request.requiredDestinationSpaceID
+        ) {
+        case .success(let d): dstDisplay = d
+        case .failure(let err): return .refused(err)
+        }
+        let startAX: CGPoint
+        switch MultiDisplayCoordinateResolver.resolvePoint(request.sourceCoordinate, on: srcDisplay, target: request.sourceTarget) {
+        case .success(let pt): startAX = pt
+        case .failure(let err): return .refused(err)
+        }
+        let endAX: CGPoint
+        switch MultiDisplayCoordinateResolver.resolvePoint(request.destinationCoordinate, on: dstDisplay, target: request.destinationTarget) {
+        case .success(let pt): endAX = pt
+        case .failure(let err): return .refused(err)
+        }
+        let dragReq = DragAndDropRequest(
+            sourceTarget: request.sourceTarget,
+            destinationTarget: request.destinationTarget,
+            startPoint: startAX,
+            endPoint: endAX,
+            modifiers: request.modifiers,
+            speed: request.speed,
+            allowCrossApplication: request.allowCrossApplication,
+            requireVerification: request.requireVerification
+        )
+        return await dragAndDrop(
+            dragReq,
+            authority: authority,
+            verifySourceTarget: {
+                guard WindowDisplay.topologyRevision(for: displaysProvider()) == request.expectedTopologyRevision else {
+                    return nil
+                }
+                return verifySourceTarget()
+            },
+            verifyDestinationTarget: {
+                guard WindowDisplay.topologyRevision(for: displaysProvider()) == request.expectedTopologyRevision else {
+                    return nil
+                }
+                return verifyDestinationTarget()
+            },
+            confirm: confirm,
+            verifyUnobscured: verifyUnobscured,
+            verifyReadback: verifyReadback
+        )
     }
 
     /// Dispatches a bounded, target-bound key-chord shortcut in Drive mode with strict

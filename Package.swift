@@ -9,7 +9,7 @@ let package = Package(
         .testTarget(name: "CanopyEngineTests", dependencies: ["CanopyEngine"]),
         .target(name: "CanopyBrowser"),
         .testTarget(name: "CanopyBrowserTests", dependencies: ["CanopyBrowser"]),
-        .target(name: "CanopyDesktop"),
+        .target(name: "CanopyDesktop", dependencies: ["CanopyBrainClient"]),
         .testTarget(name: "CanopyDesktopTests", dependencies: ["CanopyDesktop"]),
         .target(name: "CanopyCamera"),
         .testTarget(name: "CanopyCameraTests", dependencies: ["CanopyCamera"]),
@@ -29,7 +29,7 @@ let package = Package(
         .executableTarget(
             name: "Canopy",
             dependencies: [
-                "CanopyEngine", "CanopyCore", "CanopySpeech", "CanopyDesktop",
+                "CanopyEngine", "CanopyCore", "CanopyCursor", "CanopySpeech", "CanopyDesktop",
                 "CanopyBrainClient", "CanopyOverlay", "CanopyBrowser"
             ]
         ),

@@ -24,9 +24,12 @@ public enum LessonWorkflow: String, Codable, Sendable, CaseIterable {
     case showPreview = "show_preview", hidePreview = "hide_preview"
     case showRuler = "show_ruler", hideRuler = "hide_ruler"
     case showWorkspace = "show_workspace"
+    case slideTextBox = "slide_text_box", formField = "form_field"
 
     public func supports(_ bundle: String) -> Bool {
         switch self {
+        case .slideTextBox: ["com.microsoft.Powerpoint", "com.apple.iWork.Keynote"].contains(bundle)
+        case .formField: ["com.apple.Safari", "com.google.Chrome"].contains(bundle)
         case .photoshop: bundle == "com.adobe.Photoshop"
         case .showSidebar, .hideSidebar, .showWorkspace:
             ["com.apple.finder", "com.apple.Preview", "com.apple.Safari"].contains(bundle)
@@ -38,7 +41,9 @@ public enum LessonWorkflow: String, Codable, Sendable, CaseIterable {
         }
     }
 
-    public var allowsReviewedPress: Bool { self != .showWorkspace }
+    public var isManualPack: Bool { self == .slideTextBox || self == .formField }
+
+    public var allowsReviewedPress: Bool { self != .showWorkspace && !isManualPack }
 
     public var buttons: [LessonStep] {
         if self == .showWorkspace { return [.showToolbar, .showSidebar] }
@@ -55,7 +60,7 @@ public enum LessonStep: String, Sendable, CaseIterable {
 
     case showPreview = "show_preview", hidePreview = "hide_preview"
     case showRuler = "show_ruler", hideRuler = "hide_ruler"
-    case adaptive
+    case adaptive, slideInsert, slideTextBox, formField
 
     public var inverse: Self? {
         switch self {
@@ -89,7 +94,9 @@ public enum LessonStep: String, Sendable, CaseIterable {
         case .hidePreview: "Hide Preview"
         case .showRuler: "Show Ruler"
         case .hideRuler: "Hide Ruler"
-        case .adaptive: ""
+        case .slideInsert: "Insert"
+        case .slideTextBox: "Text Box"
+        case .formField, .adaptive: ""
         }
     }
 

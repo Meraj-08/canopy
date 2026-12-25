@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CryptoKit
 import CanopyBrainClient
+import CanopyDesktop
 import CanopyOverlay
 import CanopySpeech
 import Foundation
@@ -61,7 +62,7 @@ extension LiveSessionController {
                   mediaID == mediaGeneration else { throw CancellationError() }
         }
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
-              let observation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
+              let rawObservation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
                                                  allowWindowChange: allowWindowChange,
                                                  adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false),
               let observed = executor.observedTarget, pinnedBackground || foreground() == observed
@@ -85,6 +86,7 @@ extension LiveSessionController {
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
         boundTarget = observed
+        let observation = executor.lessonObservation(rawObservation, workflow: lesson?.workflow)
         // A voice query can be the initial observation for dictation. Its
         // entry is created before the helper announces that the task started.
         if !external, activeMode == .drive, actionID == nil,
@@ -147,13 +149,34 @@ extension LiveSessionController {
         guard mediaRequirement == .imageRequired else {
             func windowAllowsText() -> Bool {
                 guard let stream, let verified, windowStream === stream else { return false }
-                return stream.allowsText(of: observation.elements, from: observed,
+                return stream.allowsText(of: rawObservation.elements, from: observed,
                                          scope: executor.captureScope(), verified: verified)
             }
             if sharesText {
                 guard captureIsCurrent() else { throw CancellationError() }
                 guard windowAllowsText() else { return try await refuseSharedWindow() }
             }
+            var windowText: String?
+            if sharesText, !pinnedBackground, let target = observed.readTarget,
+               let app = MacApp.allCases.first(where: { $0.bundle == observed.bundle }), WindowReader.supports(app) {
+                let task = readGate.task
+                let binding = executor.currentCaptureBinding
+                let text: String?
+                do {
+                    text = try await WindowReader.read(app, boundTo: target)
+                } catch WindowReader.Failure.unsafe {
+                    guard captureIsCurrent() else { throw CancellationError() }
+                    return try await refuseSharedWindow()
+                } catch {
+                    text = nil
+                }
+                guard captureIsCurrent(), executor.currentCaptureBinding == binding else { throw CancellationError() }
+                guard windowAllowsText() else { return try await refuseSharedWindow() }
+                if let text, readGate.isConnected(to: executor) {
+                    windowText = readGate.release(text, for: task)?.text
+                }
+            }
+            let releasedWindowText = windowText
             let axBinding = executor.currentCaptureBinding
             var verifiedAfterSend = true
             if let voiceQuery {
@@ -165,7 +188,8 @@ extension LiveSessionController {
                         guidanceRevision: revision,
                         binding: axBinding,
                         micAuthorized: self.micEnabled,
-                        screenAuthorized: sharesText, windowShared: sharesWindow, sharing: choices, lesson: lessonEvidence
+                        screenAuthorized: sharesText, windowShared: sharesWindow, sharing: choices, lesson: lessonEvidence,
+                        windowText: releasedWindowText
                     )
                 }
                 if sharesText {
@@ -184,7 +208,7 @@ extension LiveSessionController {
                     binding: axBinding,
                     micAuthorized: micEnabled,
                     screenAuthorized: sharesText, windowShared: sharesWindow, sharing: sharingForBrain(),
-                    observation: observation, lesson: try evidence()
+                    observation: observation, lesson: try evidence(), windowText: releasedWindowText
                 )
             }
             guard verifiedAfterSend, !sharesText || (captureIsCurrent() && windowAllowsText()) else {
@@ -199,7 +223,7 @@ extension LiveSessionController {
 
         let scope = executor.captureScope()
         if let frame = selected, let stream, stream.target == observed, let scope,
-           !WindowCaptureScope.containsSecureControl(in: observation.elements),
+           !WindowCaptureScope.containsSecureControl(in: rawObservation.elements),
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
             executor.bindVisualFrame(frame, stream: stream)
             let binding = executor.currentCaptureBinding

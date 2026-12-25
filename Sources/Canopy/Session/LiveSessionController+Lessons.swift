@@ -69,7 +69,7 @@ extension LiveSessionController {
               executor.lessonDocumentID == sample.document, !executor.hasSensitiveContent,
               executor.currentCaptureBinding.windowID == sample.window,
               executor.captureGeneration == sample.generation,
-              sample.liveControlsMatch({ executor.lessonGuidanceFrame(ref: $0) }),
+              sample.liveControlsMatch({ executor.lessonGuidanceFrame(ref: $0, workflow: sample.workflow) }),
               windowStream?.consentIsCurrent != false else { return false }
         return true
     }
@@ -94,7 +94,7 @@ extension LiveSessionController {
                 guard let self, self.connection === conn, self.lesson?.sample == sample,
                       self.waitingForLessonClick, self.lessonTargetCurrent(sample), self.lessonCueCurrent(sample),
                       let next = sample.clickedStep(at: point), let clicked = sample.clickTargets[next],
-                      self.executor?.lessonGuidanceFrame(ref: clicked.ref) == LessonSample.frame(of: clicked),
+                      self.executor?.lessonGuidanceFrame(ref: clicked.ref, workflow: sample.workflow) == LessonSample.frame(of: clicked),
                       self.lesson?.click(window: window, point: point) == true else { return }
                 self.stopWaitingForClick()
                 self.overlayController.clearGuidance()
@@ -102,11 +102,19 @@ extension LiveSessionController {
                 self.statusLine = "Checking what changed…"
                 self.lessonWatch = Task { @MainActor in
                     do {
-                        guard self.connection === conn, let executor = self.executor,
-                              let expected = sample.expectedEffect(after: next),
-                              await executor.waitForLessonEffect(expected, replacing: clicked.label) != nil,
-                              self.connection === conn, let id = self.lesson?.id, self.lesson?.phase == .clicked
-                        else { throw CancellationError() }
+                        guard self.connection === conn, let executor = self.executor else { throw CancellationError() }
+                        let observed: DesktopObservation?
+                        if sample.workflow.isManualPack {
+                            observed = await executor.waitForLessonObservation { fresh in
+                                self.lessonSample(fresh, executor)?.verifiesManualAdvance(from: sample) == true
+                            }
+                        } else if let expected = sample.expectedEffect(after: next) {
+                            observed = await executor.waitForLessonEffect(expected, replacing: clicked.label)
+                        } else {
+                            observed = nil
+                        }
+                        guard observed != nil, self.connection === conn, let id = self.lesson?.id,
+                              self.lesson?.phase == .clicked else { throw CancellationError() }
                         try await conn.checkLesson(id)
                     } catch {
                         if self.connection === conn { self.emergencyStop(reason: "I couldn’t verify the effect. Check the target before continuing.") }
@@ -228,10 +236,11 @@ extension LiveSessionController {
         guard let workflow = lesson?.workflow, workflow.supports(observation.bundleID), observation.scanStatus == "complete",
               observation.layer == nil, let document = executor.lessonDocumentID,
               let sample = LessonSample(scope: observation.scopeID, document: document,
-                                        binding: executor.currentCaptureBinding, elements: observation.elements,
+                                        binding: executor.currentCaptureBinding,
+                                        elements: executor.lessonObservation(observation, workflow: workflow).elements,
                                         statusVerified: executor.lessonStatusVerified, workflow: workflow,
                                         bundle: observation.bundleID),
-              sample.liveControlsMatch({ executor.lessonGuidanceFrame(ref: $0) }) else { return nil }
+              sample.liveControlsMatch({ executor.lessonGuidanceFrame(ref: $0, workflow: sample.workflow) }) else { return nil }
         return sample
     }
 
@@ -387,10 +396,13 @@ extension LiveSessionController {
                                                            phase: done ? .verified : .waitingForClick,
                                                            caption: sample.cue)
             guard sample.canContinue(cueShown: showedCue) else { return stop() }
-            statusLine = done
-                ? (sample.workflow == .photoshop ? "Photoshop reports that the background was removed."
-                                                : "Verified in the same window.")
-                : sample.waitingMessage
+            let completedMessage = switch sample.workflow {
+            case .photoshop: "Photoshop reports that the background was removed."
+            case .slideTextBox: "The text box has focus. You can type your slide text now."
+            case .formField: "The field has focus. Read its label, help text, and any example before entering a value."
+            default: "Verified in the same window."
+            }
+            statusLine = done ? completedMessage : sample.waitingMessage
             if done {
                 clearLesson()
                 finishTurn(.completed, summary: statusLine)

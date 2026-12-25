@@ -65,4 +65,134 @@ struct CursorGeometryTests {
         }
         #expect(CursorPlacement.resolve(axFrame: primary, screens: []) == nil)
     }
+
+    @Test func testAgentCursorStatesHaveDistinctBadges() {
+        #expect(!AgentCursorState.hidden.isActive)
+        #expect(AgentCursorState.hidden.badgeText == nil)
+        #expect(AgentCursorState.moving.isActive)
+        #expect(AgentCursorState.moving.badgeText == nil)
+        let badges: [AgentCursorState: String] = [
+            .click: "Click",
+            .drag: "Drag",
+            .scroll: "Scroll",
+            .type: "Type"
+        ]
+        #expect(Set(badges.values).count == 4)
+        for (state, expected) in badges {
+            #expect(state.isActive)
+            #expect(state.badgeText == expected)
+        }
+    }
+
+    @Test func testLifecycleTracksCoordinatesAndDismissesImmediately() throws {
+        var lifecycle = AgentCursorLifecycle()
+        #expect(!lifecycle.isVisible)
+        #expect(lifecycle.state == .hidden)
+
+        for (action, point) in [
+            (AgentCursorState.click, CGPoint(x: 200, y: 150)),
+            (.drag, CGPoint(x: 420, y: 310)),
+            (.scroll, CGPoint(x: 640, y: 400)),
+            (.type, CGPoint(x: 800, y: 220))
+        ] {
+            let before = lifecycle.generation
+            let shown = lifecycle.show(
+                axPoint: point,
+                screens: [primary],
+                action: action,
+                modeIsDrive: true,
+                label: action.rawValue
+            )
+            #expect(shown)
+            #expect(lifecycle.isVisible)
+            #expect(lifecycle.state == action)
+            #expect(lifecycle.label == action.rawValue)
+            #expect(lifecycle.lastDismissReason == nil)
+            #expect(lifecycle.generation > before)
+            let placement = try #require(lifecycle.placement)
+            #expect(placement.frame.minX + placement.tip.x == point.x)
+            #expect(placement.frame.minY + placement.tip.y == primary.maxY - point.y)
+        }
+
+        for reason in [
+            AgentCursorLifecycle.DismissReason.stopped,
+            .doubleEscape,
+            .takeover,
+            .screenChanged
+        ] {
+            let reshown = lifecycle.show(
+                axPoint: CGPoint(x: 300, y: 300),
+                screens: [primary],
+                action: .click,
+                modeIsDrive: true,
+                label: "click"
+            )
+            #expect(reshown)
+            let before = lifecycle.generation
+            lifecycle.dismiss(reason)
+            #expect(!lifecycle.isVisible)
+            #expect(lifecycle.state == .hidden)
+            #expect(lifecycle.placement == nil)
+            #expect(lifecycle.label == nil)
+            #expect(lifecycle.lastDismissReason == reason)
+            #expect(lifecycle.generation > before)
+        }
+    }
+
+    @Test func testGuideModeAndVisibilityPreferenceBlockCursor() {
+        var lifecycle = AgentCursorLifecycle(isEnabled: true)
+        let guideShown = lifecycle.show(
+            axPoint: CGPoint(x: 250, y: 250),
+            screens: [primary],
+            action: .click,
+            modeIsDrive: false,
+            label: "click"
+        )
+        #expect(!guideShown)
+        #expect(!lifecycle.isVisible)
+        #expect(lifecycle.lastDismissReason == .guideMode)
+
+        let dragShown = lifecycle.show(
+            axPoint: CGPoint(x: 250, y: 250),
+            screens: [primary],
+            action: .drag,
+            modeIsDrive: true,
+            label: "drag"
+        )
+        #expect(dragShown)
+        #expect(lifecycle.isVisible)
+
+        lifecycle.setEnabled(false)
+        #expect(!lifecycle.isVisible)
+        #expect(lifecycle.lastDismissReason == .disabled)
+        let disabledShown = lifecycle.show(
+            axPoint: CGPoint(x: 250, y: 250),
+            screens: [primary],
+            action: .click,
+            modeIsDrive: true,
+            label: "click"
+        )
+        #expect(!disabledShown)
+        #expect(lifecycle.lastDismissReason == .disabled)
+
+        lifecycle.setEnabled(true)
+        let scrollShown = lifecycle.show(
+            axPoint: CGPoint(x: 250, y: 250),
+            screens: [primary],
+            action: .scroll,
+            modeIsDrive: true,
+            label: "scroll"
+        )
+        #expect(scrollShown)
+        #expect(lifecycle.isVisible)
+    }
+
+    @Test @MainActor func testCursorOverlayIsClickThroughAndNonActivating() {
+        let overlay = CursorOverlay()
+        #expect(overlay.isClickThroughAndNonActivating)
+        #expect(!overlay.isVisible)
+        overlay.dismiss(.takeover)
+        #expect(overlay.lifecycle.lastDismissReason == .takeover)
+        #expect(overlay.currentState == .hidden)
+    }
 }
