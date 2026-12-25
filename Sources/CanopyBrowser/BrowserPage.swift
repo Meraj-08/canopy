@@ -922,9 +922,13 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         needsCheck = false
     }
 
+    private func isCancelledError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+
     private func failed(_ failure: Error) {
-        let nsError = failure as NSError
-        guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) else {
+        guard !isCancelledError(failure) else {
             resolveReadyWaiters(.cancelled)
             return
         }
@@ -935,12 +939,12 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        guard navigation === requested else { return }
+        guard navigation === requested || (!scopedVideoLookup && !isCancelledError(error)) else { return }
         failed(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        guard navigation === requested else { return }
+        guard navigation === requested || (!scopedVideoLookup && !isCancelledError(error)) else { return }
         failed(error)
     }
 

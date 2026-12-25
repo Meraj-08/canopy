@@ -285,4 +285,31 @@ struct BrowserNavigationTests {
         #expect(await waitTask.value == .ready(baseURL))
         #expect(page.error == nil)
     }
+
+    @Test func nonCancelledFailureOfUnrequestedNavigationClearsLoadingAndShowsError() async throws {
+        // Trigger a non-cancelled failure for a navigation that does NOT match `requested`
+        // (while `requested` is non-nil), verifying normal panes still clear loading and show the error.
+        let nonMatchingPage = makePage(routes: [
+            baseURL: "<title>Reloading</title><p>Pending</p>"
+        ])
+        defer { nonMatchingPage.reset() }
+        nonMatchingPage.open(baseURL)
+        let reloadingView = try #require(nonMatchingPage.page)
+        #expect(nonMatchingPage.loading)
+
+        let waitTask = Task { @MainActor in
+            await nonMatchingPage.waitForReady(timeout: .seconds(5))
+        }
+        await Task.yield()
+        let offline = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNotConnectedToInternet,
+            userInfo: [NSLocalizedDescriptionKey: "The Internet connection appears to be offline."]
+        )
+        nonMatchingPage.webView(reloadingView, didFailProvisionalNavigation: nil, withError: offline)
+
+        #expect(await waitTask.value == .failed(offline.localizedDescription))
+        #expect(!nonMatchingPage.loading)
+        #expect(nonMatchingPage.error == offline.localizedDescription)
+    }
 }
