@@ -11,6 +11,7 @@ from importlib import import_module
 from typing import AsyncIterator, Protocol
 
 from .provider_routes import Billing, Identity, RouteEvidence, discover_routes
+from .subscription_isolation import canonical_route_id, sandbox_self_test
 
 SUBSCRIPTION_ROUTES = frozenset(
     route.id for route in discover_routes() if route.identity is Identity.SUBSCRIPTION
@@ -69,6 +70,23 @@ def _adapter_module(route_id: str):
         if exc.name != f"{__package__}.{name}":
             raise
         raise SubscriptionError("unavailable", "Subscription adapter is not installed.") from None
+
+
+def plan_isolation_verified(route_id: str, *, binary: str | None = None) -> bool:
+    """Whether this provider's own checks and the macOS sandbox both hold right now.
+
+    An adapter opts in by defining ``verify_isolation(binary: str | None) -> bool``,
+    which must check its tool lockdown, its private profile and the exact CLI build.
+    Without that hook, or on any error, the plan stays unavailable.
+    """
+    canonical = canonical_route_id(route_id)
+    if canonical not in SUBSCRIPTION_ROUTES or canonical == "claude-code":
+        return False
+    try:
+        verify = getattr(_adapter_module(canonical), "verify_isolation", None)
+        return verify is not None and verify(binary) is True and sandbox_self_test() is True
+    except Exception:
+        return False
 
 
 def _provider_environment() -> dict[str, str]:
