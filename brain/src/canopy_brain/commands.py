@@ -170,6 +170,15 @@ VALID_COLORS = frozenset({
 
 MAX_INK_COORDS = 512
 MAX_INK_TEXT = 200
+MIN_HANDWRITING_PX = 16
+
+
+def valid_ink_text(text: Any) -> bool:
+    """Text a pen can write: some ink, bounded, and no hidden control characters."""
+    # Emoji and Indic text use joiners, which isprintable() rejects.
+    return (isinstance(text, str) and bool(text.strip()) and len(text) <= MAX_INK_TEXT
+            and text.replace("\u200c", "").replace("\u200d", "").isprintable())
+
 
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
 DRAW_ID_RE = re.compile(r"^@([A-Za-z0-9_-]{1,24})$")
@@ -472,7 +481,7 @@ def parse_command(line: str) -> Command | None:
 
     if verb == "canvas":
         if not rest:
-            raise CommandParseError("canvas expects: canvas draw|pan|zoom|resize|marquee ...")
+            raise CommandParseError("canvas expects: canvas draw|handwriting|pan|zoom|resize|marquee ...")
         op = rest[0].lower()
         tail = rest[1:]
         if op == "draw":
@@ -495,6 +504,18 @@ def parse_command(line: str) -> Command | None:
             if mods:
                 cargs["modifiers"] = mods
             return Command(CommandKind.CANVAS, stripped, cargs)
+        if op == "handwriting":
+            if len(tail) != 5:
+                raise CommandParseError('canvas handwriting expects: canvas handwriting X1 Y1 X2 Y2 "text"')
+            x1, y1, x2, y2 = (_parse_int(tail[i], f"coord{i}") for i in range(4))
+            if abs(x2 - x1) < MIN_HANDWRITING_PX or abs(y2 - y1) < MIN_HANDWRITING_PX:
+                raise CommandParseError(f"canvas handwriting needs an area of at least {MIN_HANDWRITING_PX} by {MIN_HANDWRITING_PX} pixels")
+            if not valid_ink_text(tail[4]):
+                raise CommandParseError(f"canvas handwriting expects 1..{MAX_INK_TEXT} printable characters")
+            return Command(CommandKind.CANVAS, stripped, {
+                "canvas_op": "handwriting", "x": min(x1, x2), "y": min(y1, y2),
+                "dx": max(x1, x2), "dy": max(y1, y2), "value": tail[4],
+            })
         if op == "pan":
             if len(tail) not in (4, 5):
                 raise CommandParseError("canvas pan expects: canvas pan X1 Y1 X2 Y2 [space|middle|scroll]")

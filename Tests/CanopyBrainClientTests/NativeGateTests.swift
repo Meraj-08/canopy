@@ -81,7 +81,9 @@ struct NativeGateTests {
         "display_ax", "display_local", "display_normalized", "display_backing_pixel",
         "draw", "resize", "marquee", "zoom", "pan_space", "pan_middle", "pan_scroll",
         "cross_window", "cross_app", "unverified_drop", "display_focus", "open_url", "open_folder",
-        "stop", "stop_before_button", "display_drift", "ax_first", "image_drift", "wrong_display", "decline", "unsafe_url"
+        "stop", "stop_before_button", "display_drift", "ax_first", "image_drift", "wrong_display", "decline", "unsafe_url",
+        "handwriting", "handwriting_stop", "handwriting_cancel", "handwriting_covered", "handwriting_declined",
+        "handwriting_off_canvas", "handwriting_too_long", "bench_triangle", "bench_wave"
     ])
     func signedManipulationUsesProductionDispatch(_ primitive: String) async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -117,12 +119,22 @@ struct NativeGateTests {
         var refreshed = 0
         var drop = false
         var focused = false
-        executor.confirmAction = { _, valid in
+        var covered = false
+        var penDowns = 0
+        var execution: Task<DesktopResult, Never>?
+        executor.confirmAction = { confirmation, valid in
             #expect(valid())
             approved += 1
-            return primitive != "decline"
+            if primitive.hasPrefix("handwriting") { #expect(confirmation.detail.contains("Hi!")) }
+            return primitive != "decline" && primitive != "handwriting_declined"
         }
         transport.onPost = { event, _ in
+            if case .mouseDown = event { penDowns += 1 }
+            if case .mouseDragged = event, penDowns == 2 {
+                if primitive == "handwriting_stop" { authority.revoke() }
+                if primitive == "handwriting_cancel" { execution?.cancel() }
+                if primitive == "handwriting_covered" { covered = true }
+            }
             switch event {
             case .mouseDown, .mouseDownModified:
                 if primitive == "stop" { authority.revoke() }
@@ -138,7 +150,10 @@ struct NativeGateTests {
             identity: InputTargetIdentity(bundleID: bundle, pid: 100, windowID: 51, windowBounds: bounds,
                                           displayID: 101, captureGeneration: generation),
             title: "Source", current: { true },
-            hit: { _ in .init(namedControl: primitive == "ax_first", canvas: bounds.insetBy(dx: 10, dy: 10)) },
+            hit: { point in
+                if covered || (primitive == "handwriting_off_canvas" && point.y > 140) { return nil }
+                return .init(namedControl: primitive == "ax_first", canvas: bounds.insetBy(dx: 10, dy: 10))
+            },
             containsLabel: { _ in false }, focus: { false })
         let destination = ManipulationBoundary.Window(
             identity: InputTargetIdentity(bundleID: primitive == "cross_app" ? "com.example.destination" : bundle,
@@ -176,6 +191,17 @@ struct NativeGateTests {
             args["value"] = primitive.hasPrefix("stop") ? "space" : primitive.replacingOccurrences(of: "pan_", with: "")
             if primitive == "draw" { args["points"] = "80,100;100,125;230,240" }
             if primitive == "zoom" { args["dy"] = 100; args["modifiers"] = "cmd" }
+        case let name where name.hasPrefix("handwriting"):
+            kind = "canvas"
+            args = ["canvas_op": "handwriting", "x": 80, "y": 100, "dx": 230, "dy": 240,
+                    "value": name == "handwriting_too_long" ? String(repeating: "Hi! many words ", count: 12) : "Hi!"]
+        case "bench_triangle", "bench_wave":
+            // The two drawings from the paired benchmark, scaled into this window.
+            kind = "canvas"
+            let points = primitive == "bench_triangle" ? [(110, 240), (185, 115), (260, 240), (110, 240)]
+                : [(50, 170), (110, 120), (170, 190), (230, 120)]
+            args = ["canvas_op": "draw", "x": points[0].0, "y": points[0].1, "dx": points[3].0, "dy": points[3].1,
+                    "points": points.map { "\($0.0),\($0.1)" }.joined(separator: ";")]
         default:
             kind = "visual_act"
             args["operation"] = ["drag", "scroll", "move", "double", "triple", "right", "middle"].contains(primitive)
@@ -195,8 +221,41 @@ struct NativeGateTests {
             }
         }
         let command = try signed(kind, args: args, bundle: bundle, bound: true)
-        let result = await executor.execute(command, sessionID: "ss", mode: .drive, grant: grant)
+        execution = Task { await executor.execute(command, sessionID: "ss", mode: .drive, grant: grant) }
+        let result = try #require(await execution?.value)
+        // Everything is up before the call returns, which P0.5 waits for.
+        let ups = transport.events.count { if case .mouseUp = $0 { true } else { false } }
+        if primitive.hasPrefix("handwriting") || primitive.hasPrefix("bench") { #expect(ups == penDowns) }
         switch primitive {
+        case "handwriting":
+            #expect(result.dispatchCertainty == .dispatched && !result.verified && approved == 1, "\(result)")
+            // JPEG (80, 100)-(230, 240) is this rectangle in desktop points, less a 1 pt edge.
+            let area = CGRect(x: -410, y: 100, width: 75, height: 70).insetBy(dx: 0.99, dy: 0.99)
+            let strokes = try CanvasStrokePlanner.handwriting("Hi!", in: area.insetBy(dx: 0.01, dy: 0.01))
+            let starts = transport.events.compactMap { event -> CGPoint? in
+                if case .mouseDown(_, let point, _, _) = event { return point }
+                return nil
+            }
+            #expect(starts.count == strokes.count && zip(starts, strokes).allSatisfy {
+                hypot($0.x - $1[0].x, $0.y - $1[0].y) < 0.01
+            })
+            #expect(transport.events.allSatisfy {
+                if case .mouseDragged(_, let point, _) = $0 { return area.contains(point) }
+                return true
+            })
+        case "handwriting_stop", "handwriting_cancel", "handwriting_covered":
+            #expect(result.dispatchCertainty == .possiblySent && !result.verified && penDowns == 2, "\(result)")
+            let count = transport.events.count
+            if case .mouseUp = transport.events[count - 1] {} else { Issue.record("The pen must lift last.") }
+            try await Task.sleep(for: .milliseconds(40))
+            #expect(transport.events.count == count)
+        case "handwriting_declined", "handwriting_off_canvas", "handwriting_too_long":
+            #expect(result.dispatchCertainty == .notSent && transport.events.isEmpty, "\(result)")
+            #expect(approved == (primitive == "handwriting_declined" ? 1 : 0))
+        case "bench_triangle", "bench_wave":
+            #expect(result.dispatchCertainty == .dispatched && approved == 1 && penDowns == 1, "\(result)")
+            let drawn = transport.events.count { if case .mouseDragged = $0 { true } else { false } }
+            #expect(drawn == 3)
         case "ax_first", "image_drift", "wrong_display", "decline", "unsafe_url":
             #expect(result.dispatchCertainty == .notSent, "\(result)")
             #expect(transport.events.isEmpty && opens.openedURLs.isEmpty && opens.openedFolders.isEmpty)

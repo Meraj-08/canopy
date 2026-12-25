@@ -153,7 +153,7 @@ extension LiveSessionController {
 
         case .drawInk(let ink):
             guard taskStarted, activeMode == .guide, guidanceObservationIsCurrent(),
-                  let frame = executor?.guidanceFrame(ref: ink.ref),
+                  let frame = guidanceFrame(ink.ref),
                   let anchor = overlayController.elementRect(frame, revision: ink.revision) else { return }
             var note: String?
             if case .handwriting(let text) = ink.content { note = text }

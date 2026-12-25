@@ -490,6 +490,7 @@ final class LiveSessionController: ObservableObject {
         return false
     }
     var executor: DesktopActionExecutor?
+    lazy var guidanceFrame: (Int) -> CGRect? = { [weak self] in self?.executor?.guidanceFrame(ref: $0) }
     /// Lightweight click-through agent cursor shown only during Drive actions.
     let agentCursor = CursorOverlay()
     /// Outlives every executor and connection. See ReadContentGate.

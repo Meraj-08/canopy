@@ -39,6 +39,8 @@ struct ManipulationBoundary {
 enum ManipulationDispatch {
     nonisolated static let kinds: Set<String> = ["visual_act", "canvas", "cross_drag", "display_focus", "open_url", "open_folder"]
     static let imageKinds: Set<String> = ["visual_act", "canvas"]
+    /// The 16 ms pace of the driver plus its live window and hit tests.
+    private static let secondsPerWaypoint = 0.035
 
     static func run(
         _ action: DesktopAction, boundary os: ManipulationBoundary, authority: LiveExecutionAuthority,
@@ -239,12 +241,33 @@ enum ManipulationDispatch {
                     guard display.containsPointSafely(point), let hit = source.hit(point) else { return false }
                     return hit.canvas == bounds && !hit.namedControl
                 }
-                guard points.allSatisfy(onCanvas) else { return .refused("Gesture leaves the unobscured canvas.") }
-                outcome = await os.driver.performCanvas(request, authority: authority, displays: displays,
+                var writingTime = 0.0
+                if case .drawStrokes(let strokes, _, _) = gesture {
+                    writingTime = Double(strokes.reduce(0) { $0 + CanvasStrokePlanner.streamingWaypoints($1).count })
+                        * secondsPerWaypoint
+                }
+                // The permit covers the whole drawing. Never start words it cannot finish.
+                func timeAllows() -> Bool { Date().timeIntervalSince1970 + writingTime < permit.expiresAt }
+                let tooLong = "This is too much handwriting for one approval. Use a shorter phrase."
+                guard timeAllows() else { return .refused(tooLong) }
+                for (index, point) in points.enumerated() {
+                    // Hit tests are slow. Let Stop and takeover run between them.
+                    if index % 16 == 15 { await Task.yield() }
+                    guard current(), onCanvas(point) else { return .refused("Gesture leaves the unobscured canvas.") }
+                }
+                var expired = false
+                let timedAsk: (String) async -> Bool = { reason in
+                    guard await ask(reason) else { return false }
+                    expired = !timeAllows()
+                    return !expired
+                }
+                let drawn = await os.driver.performCanvas(request, authority: authority, displays: displays,
                     verifyTarget: {
                         ready() && points.first.map(onCanvas) == true && points.last.map(onCanvas) == true
                             ? source.identity : nil
-                    }, confirm: ask, verifyPoint: onCanvas)
+                    }, confirm: timedAsk, verifyPoint: onCanvas)
+                if expired { return .refused("The approval left too little time to finish writing. Ask again.") }
+                outcome = drawn
             }
         default:
             return .refused("Unsupported manipulation.")
@@ -321,6 +344,12 @@ enum ManipulationDispatch {
             }
             guard points.count == pairs.count, points.first == start, points.last == end else { return nil }
             return (.dragDraw(points: points, modifiers: mods, speed: speed), points)
+        case "handwriting":
+            guard mods.isEmpty, let text = a.value, text.count <= OverlayInk.maxCharacters else { return nil }
+            let area = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
+                              width: abs(end.x - start.x), height: abs(end.y - start.y)).insetBy(dx: 1, dy: 1)
+            guard !area.isNull, let strokes = try? CanvasStrokePlanner.handwriting(text, in: area) else { return nil }
+            return (.drawStrokes(strokes: strokes, speed: speed), strokes.flatMap { $0 })
         case "pan":
             guard mods.isEmpty else { return nil }
             let mode: CanvasPanMode

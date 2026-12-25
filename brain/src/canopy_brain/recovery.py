@@ -118,6 +118,8 @@ visual_act drag X Y END_X END_Y "visible target" [mod=...] and
 visual_act scroll X Y DX DY "visible target" [mod=...] use top-left pixels of the current window JPEG
 for points and signed deltas for scroll. Never guess a point or bypass named AX controls.
 On a visible canvas use JPEG points with canvas draw X1 Y1 X2 Y2 [... XN YN] [mod=...],
+canvas handwriting X1 Y1 X2 Y2 "words" to write the exact requested words by pen inside that box
+(select a pen or brush tool first and keep to a short phrase, never use it to fill a text field),
 canvas pan X1 Y1 X2 Y2 space|middle|scroll, canvas zoom X Y DELTA [mod=cmd|ctrl|alt],
 or canvas resize|marquee X1 Y1 X2 Y2 [mod=...]. Identify the actual canvas and tool first.
 display_focus "display 2" "App" focuses a unique on-screen window of the currently targeted app.

@@ -113,6 +113,10 @@ class GeneralPlanTests(GeneralActFixture):
             ("Drag the custom swatch with Shift", 'visual_act drag 80 100 230 240 "Custom swatch" mod=shift'),
             ("Scroll with Command over the custom swatch", 'visual_act scroll 80 100 0 120 "Custom swatch" mod=cmd'),
             ("Draw a short stroke on the canvas", "canvas draw 80 100 100 125 230 240"),
+            # The two drawing commands from the paired benchmark, which the brain used to refuse.
+            ("Draw a triangle on the canvas.", "canvas draw 220 480 370 230 520 480 220 480"),
+            ("Draw a zigzag on the canvas.", "canvas draw 100 340 220 240 340 380 460 240"),
+            ("Write Hello नमस्ते on the canvas", 'canvas handwriting 80 100 380 240 "Hello नमस्ते"'),
             ("Pan the canvas with Space", "canvas pan 80 100 230 240 space"),
             ("Pan the canvas with middle drag", "canvas pan 80 100 230 240 middle"),
             ("Pan the canvas with wheel scroll", "canvas pan 80 100 230 240 scroll"),
@@ -153,6 +157,33 @@ class GeneralPlanTests(GeneralActFixture):
                 if cmd.kind.value == "visual_act":
                     self.assertEqual(wire["args"]["review"], "required")
                 self.assertEqual(len(wire["action_proof"]), 64)
+
+    async def test_canvas_drawing_without_a_matched_image_or_general_access_is_never_sent(self):
+        for plan in ("canvas draw 220 480 370 230 520 480 220 480", 'canvas handwriting 80 100 380 240 "Hello"'):
+            for general in (True, False):
+                with self.subTest(plan=plan, general=general):
+                    self.setUp()
+                    self.s.general_act = general and self.s.general_act
+                    task = await self.run_goal([plan], [], "Draw on the canvas")
+                    self.assertEqual(task["status"], "blocked", task)
+                    self.assertEqual(self.commands, [])
+
+    def test_handwriting_is_bounded_and_always_asks(self):
+        cmd = parse_command('canvas handwriting 380 240 80 100 "Hi 👩\u200d💻"')
+        self.assertEqual(cmd.args, {"canvas_op": "handwriting", "x": 80, "y": 100, "dx": 380, "dy": 240,
+                                    "value": "Hi 👩\u200d💻"})
+        for bad in ('1 2 3', '0 0 10 200 "Hi"', '0 0 200 200 "  "', f'0 0 200 200 "{"x" * 201}"',
+                    '0 0 200 200 "Hi" mod=cmd', '0 0 200 200 "a\u202eb"'):
+            with self.subTest(bad=bad), self.assertRaises(CommandParseError):
+                parse_command("canvas handwriting " + bad)
+        gate = SafetyGate(general=True, drive_consent=True, target_app=APP)
+        def decide(command, **kw):
+            return gate.evaluate(command, mode=kw.pop("mode", ExecutionMode.DRIVE), active_app=APP, **kw).decision
+        self.assertEqual(decide(cmd), SafetyDecision.CONFIRM)
+        self.assertEqual(decide(cmd, mode=ExecutionMode.GUIDE), SafetyDecision.DENY)
+        self.assertEqual(decide(cmd, elements={1: button(secure=True)}), SafetyDecision.DENY)
+        cmd.args["value"] = ""
+        self.assertEqual(decide(cmd), SafetyDecision.DENY)
 
     async def test_manipulation_open_and_cross_app_drop_can_hand_back_without_rebinding(self):
         drop_proof = "The expected new label appeared in the destination window."

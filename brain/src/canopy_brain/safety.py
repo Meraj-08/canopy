@@ -21,7 +21,7 @@ from enum import Enum
 from typing import Any
 
 from .commands import (VIEW_COMMAND, Command, CommandKind, REVIEWED_GESTURES, SLIDER_LABELS,
-                       SLIDER_PERCENT, drags_file, is_selection_shortcut, valid_gesture)
+                       SLIDER_PERCENT, drags_file, is_selection_shortcut, valid_gesture, valid_ink_text)
 from .desktop_manipulation import (
     is_protected_app,
     parse_modifiers,
@@ -265,14 +265,17 @@ class SafetyGate:
                 if mode != ExecutionMode.DRIVE or not active_app or any(e.secure for e in (elements or {}).values()):
                     return RiskAssessment(SafetyDecision.DENY, "canvas_requires_drive_and_no_secure_fields")
                 canvas_op = cmd.args.get("canvas_op")
-                if canvas_op not in {"draw", "pan", "zoom", "resize", "marquee"}:
+                if canvas_op not in {"draw", "handwriting", "pan", "zoom", "resize", "marquee"}:
                     return RiskAssessment(SafetyDecision.DENY, "unknown_canvas_op")
                 if mods := cmd.args.get("modifiers"):
                     try:
                         parse_modifiers(mods)
                     except ValueError:
                         return RiskAssessment(SafetyDecision.DENY, "invalid_canvas_modifiers")
-                if canvas_op in {"draw", "resize"}:
+                if canvas_op == "handwriting" and (
+                        not valid_ink_text(cmd.args.get("value")) or cmd.args.get("modifiers")):
+                    return RiskAssessment(SafetyDecision.DENY, "invalid_canvas_handwriting")
+                if canvas_op in {"draw", "handwriting", "resize"}:
                     if not self.confirmations_enabled:
                         return RiskAssessment(SafetyDecision.DENY, "canvas_mutation_requires_confirmation")
                     return RiskAssessment(SafetyDecision.CONFIRM, f"confirm_canvas_{canvas_op}", risk_score=0.75, countdown_s=30)
