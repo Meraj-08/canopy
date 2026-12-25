@@ -20,6 +20,26 @@ struct LiveSessionRuntimeTests {
         #expect(!LiveSessionController.isNewTextEditSubmission("Open TextEdit"))
     }
 
+    @Test func travelTrialUsesOrdinaryComposerAndStopRevokesQueuedWork() async throws {
+        let defaults = settings
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.setHUDVisible(true)
+        let request = "Open a blank TextEdit document. Find the departure time on the local travel page "
+            + "and put it in that document. Wait for my correction before saving."
+        session.draft.load(request)
+        try #require(session.submitDraft())
+        #expect(session.activeRequest == request && session.isRunning)
+        // Stop on the same main-actor turn, while submission is queued and before it can open a transport.
+        session.draft.load("Stop")
+        try #require(session.submitDraft())
+        await Task.yield()
+        #expect(!session.isRunning && session.activeRequest == nil && session.connection == nil)
+        #expect(session.pendingApproval == nil && session.verifiedActions.isEmpty)
+        let entry = try #require(session.conversations.selectedConversation?.entries.last)
+        #expect(entry.status == .stopped && entry.reply == "Stopped")
+    }
+
     @Test func watchEntryRoutesBeforeBrainAcrossTheRolloutFlag() {
         typealias Route = LiveSessionController.WatchSubmission
         #expect(Route.classify(" Stop! ", mode: .dryRun, enabled: false) == .stopAll)

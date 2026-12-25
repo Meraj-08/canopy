@@ -1,3 +1,4 @@
+import CanopyBrainClient
 import Foundation
 
 enum OnboardingStep: Int, CaseIterable, Codable, Sendable {
@@ -79,5 +80,29 @@ struct OnboardingStore {
         guard load() != .unreadable, let data = try? JSONEncoder().encode(Record(state: state)) else { return false }
         defaults.set(data, forKey: Self.key)
         return load() == .state(state)
+    }
+}
+
+extension OnboardingStore {
+    @MainActor
+    func placeAtLaunch(preferences: Preferences) -> OnboardingStep? {
+        guard !preferences.unreadable else { return nil }
+        if case .state(var state) = load(), state.returnsOnce {
+            state.didOpen()
+            save(state)
+            return state.step
+        }
+        return preferences.value.step == .finished ? nil : OnboardingStep(preferences.value.step)
+    }
+}
+
+extension OnboardingStep {
+    init(_ saved: Preferences.Step) {
+        self = switch saved {
+        case .meet, .finished: .welcome
+        case .model: .model
+        case .permissions: .permissions
+        case .firstTask: .firstTask
+        }
     }
 }

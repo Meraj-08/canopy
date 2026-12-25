@@ -2,6 +2,9 @@
 
 [User run sheet](../../docs/results/README.md) · [Matched protocol](../everyday/README.md)
 
+For the ordinary command-panel fixtures and automated release gates, see the
+[offline release checks](release.md).
+
 The Python 3.11+ recorder only writes local fixtures and a ledger. It never
 opens an app or submits a request. Use a separate observer terminal and private
 storage outside the runner snapshot. Expose just the current start folder to

@@ -56,11 +56,13 @@ FAIL=0
 assert_ok() {
     local label="$1"
     shift
-    if "$@" >/dev/null 2>&1; then
+    local output
+    if output="$("$@" 2>&1)"; then
         echo "[PASS] $label"
         PASS=$((PASS + 1))
     else
         echo "[FAIL] $label (expected exit 0)"
+        printf '%s\n' "$output" >&2
         FAIL=$((FAIL + 1))
     fi
 }
@@ -402,8 +404,24 @@ if [[ "$RUN_SWIFT_PROBE" -eq 1 ]] && command -v swiftc >/dev/null 2>&1; then
     PROBE_SRC="$TMP_ROOT/PersistenceProbe.swift"
     PROBE_BIN="$TMP_ROOT/canopy-persistence-probe"
     cat > "$PROBE_SRC" <<'SWIFT'
+import CanopyBrainClient
 import CanopyEngine
 import Foundation
+
+private final class ProbeDefaults: UserDefaults, @unchecked Sendable {
+    var values: [String: Any] = [:]
+
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func dictionaryRepresentation() -> [String: Any] { values }
+    override func bool(forKey key: String) -> Bool { values[key] as? Bool ?? false }
+    override func double(forKey key: String) -> Double { values[key] as? Double ?? 0 }
+    override func string(forKey key: String) -> String? { values[key] as? String }
+    override func data(forKey key: String) -> Data? { values[key] as? Data }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func set(_ value: Bool, forKey key: String) { values[key] = value }
+    override func set(_ value: Double, forKey key: String) { values[key] = value }
+    override func removeObject(forKey key: String) { values.removeValue(forKey: key) }
+}
 
 @main
 struct PersistenceProbe {
@@ -413,16 +431,15 @@ struct PersistenceProbe {
     }
 
     static func loadPlistIntoVolatileDefaults(plistPath: String, suiteName: String) -> UserDefaults {
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
+        guard let defaults = ProbeDefaults(suiteName: suiteName) else {
             fail("could not create isolated UserDefaults suite")
         }
-        defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
         if FileManager.default.fileExists(atPath: plistPath) {
             guard let data = FileManager.default.contents(atPath: plistPath),
                   let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
                 fail("could not decode seeded plist at \(plistPath)")
             }
-            defaults.setVolatileDomain(dict, forName: UserDefaults.argumentDomain)
+            defaults.values = dict
         }
         return defaults
     }
@@ -439,7 +456,6 @@ struct PersistenceProbe {
         let prefix = ProcessInfo.processInfo.environment["CANOPY_PROBE_SUITE_PREFIX"] ?? "canopy.install.upgrade.probe"
         let suiteName = "\(prefix).\(UUID().uuidString)"
         let defaults = loadPlistIntoVolatileDefaults(plistPath: plistPath, suiteName: suiteName)
-        defer { defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain) }
 
         let unexpectedPlist = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Preferences/\(suiteName).plist").path
@@ -449,8 +465,9 @@ struct PersistenceProbe {
 
         let historyURL = URL(fileURLWithPath: historyPath)
         let hasPriorData = FileManager.default.fileExists(atPath: historyURL.deletingLastPathComponent().deletingLastPathComponent().path)
-        let shouldPresent = FirstRunSetupModel.shouldPresentSetup(defaults: defaults, hasPriorData: hasPriorData)
+        let preferences = Preferences(defaults: defaults, hasPriorData: hasPriorData)
         let onboardingStore = OnboardingStore(defaults: defaults)
+        let shouldPresent = onboardingStore.placeAtLaunch(preferences: preferences) != nil
         let loadedOnboarding = onboardingStore.load()
         let cleanArchive = mode == "clean"
             ? ReceiptArchive(directory: historyURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("clean-run-history"))
@@ -466,15 +483,15 @@ struct PersistenceProbe {
                 fail("clean install history should be empty without errors (storageError=\(conversationStore.storageError ?? "nil"))")
             }
         case "upgraded":
-            guard !shouldPresent else { fail("upgraded install must not reopen FirstRunSetupModel") }
+            guard !shouldPresent else { fail("upgraded install must not reopen onboarding") }
             guard case .state(let state) = loadedOnboarding else {
                 fail("upgraded install could not load OnboardingStore state")
             }
             guard state.ending == .finished, !state.opensAtLaunch else {
                 fail("upgraded OnboardingState did not stay finished/closed at launch")
             }
-            guard defaults.bool(forKey: "canopy.localOnly") == true,
-                  defaults.string(forKey: "canopy.preferredPlannerModel") == "ollama:qwen2.5" else {
+            guard preferences.value.localOnly,
+                  preferences.value.preferredPlannerModel == "ollama:qwen2.5" else {
                 fail("upgraded preferences were not preserved")
             }
             guard conversationStore.storageError == nil else {
@@ -503,10 +520,14 @@ SWIFT
         "$REPO_ROOT"/Sources/CanopyEngine/*.swift \
         -emit-module-path "$TMP_ROOT/CanopyEngine.swiftmodule" \
         -o "$TMP_ROOT/CanopyEngine.o"
+    assert_ok "compile CanopyBrainClient module for Swift persistence probe" \
+        swiftc -swift-version 6 -package-name Canopy -parse-as-library -whole-module-optimization \
+        -emit-module -emit-object -module-name CanopyBrainClient \
+        "${CLIENT_SRCS[@]}" -emit-module-path "$TMP_ROOT/CanopyBrainClient.swiftmodule" \
+        -o "$TMP_ROOT/CanopyBrainClient.o"
     assert_ok "compile Swift persistence probe from app sources" \
         swiftc -swift-version 6 -package-name Canopy -parse-as-library \
-        -I "$TMP_ROOT" "$TMP_ROOT/CanopyEngine.o" \
-        "${CLIENT_SRCS[@]}" \
+        -I "$TMP_ROOT" "$TMP_ROOT/CanopyEngine.o" "$TMP_ROOT/CanopyBrainClient.o" \
         "$REPO_ROOT/Sources/Canopy/Onboarding/OnboardingState.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationHistoryFile.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationStore.swift" \
@@ -518,6 +539,8 @@ SWIFT
         env HOME="$TMP_HOME" CANOPY_PROBE_SUITE_PREFIX="$PROBE_PREFIX" "$PROBE_BIN" upgraded "$PREFS_PLIST" "$HISTORY_FILE"
     assert_ok "Swift persistence probe creates no persistent suite plist in host or temp Preferences" \
         test -z "$(find "$HOME/Library/Preferences" "$TMP_HOME/Library/Preferences" -maxdepth 1 -name "${PROBE_PREFIX}.*" 2>/dev/null)"
+elif [[ "$RUN_SWIFT_PROBE" -eq 1 ]]; then
+    echo "[SKIP] Swift persistence probe requires swiftc."
 fi
 
 # 4. Clear error messages in canopy-doctor.py for missing bundled parts (core & staged), wrong arch, low disk, offline
