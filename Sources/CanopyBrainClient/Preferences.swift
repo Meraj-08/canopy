@@ -36,6 +36,8 @@ public final class Preferences: ObservableObject {
         var savedInputs: Data?
         var savedRoutes: Data?
         public var cursorSpeed: String?
+        public var showAgentCursor: Bool?
+        public var agentCursorVisible: Bool { showAgentCursor ?? true }
         public var actionPace: CursorSpeedPreset {
             CursorSpeedPreset.parse(cursorSpeed) ?? .standard
         }
@@ -159,6 +161,7 @@ public final class Preferences: ObservableObject {
             record.step = .finished
         }
         record.autoStartBrain = defaults.object(forKey: "canopy.autoStartBrain") as? Bool
+        record.showAgentCursor = defaults.object(forKey: "canopy.showAgentCursor") as? Bool
         record.cursorSpeed = defaults.string(forKey: "canopy.cursorSpeed").map {
             CursorSpeedPreset.parse($0)?.rawValue ?? $0
         }
@@ -213,7 +216,7 @@ public final class Preferences: ObservableObject {
     }
 
     private static func legacyTypesAreValid(_ defaults: UserDefaults) -> Bool {
-        for key in ["autoStartBrain", "setup.completed", "driveConsent", "confirmations", "localOnly", "subscriptionAllowCloud"] {
+        for key in ["autoStartBrain", "showAgentCursor", "setup.completed", "driveConsent", "confirmations", "localOnly", "subscriptionAllowCloud"] {
             if let value = defaults.object(forKey: "canopy." + key),
                CFGetTypeID(value as CFTypeRef) != CFBooleanGetTypeID() { return false }
         }
@@ -411,6 +414,7 @@ public final class Preferences: ObservableObject {
         if consumingDraft { defaults.removeObject(forKey: Self.draftKey) }
         // Compatibility mirrors until the onboarding and Settings screens switch.
         defaults.set(record.autoStartBrain, forKey: "canopy.autoStartBrain")
+        defaults.set(record.showAgentCursor, forKey: "canopy.showAgentCursor")
         defaults.set(record.cursorSpeed, forKey: "canopy.cursorSpeed")
         defaults.set(record.savedInputs, forKey: FirstRunSetupModel.inputPrefsDefaultsKey)
         defaults.set(record.savedRoutes, forKey: FirstRunSetupModel.roleRoutesDefaultsKey)

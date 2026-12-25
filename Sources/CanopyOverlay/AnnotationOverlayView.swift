@@ -134,14 +134,126 @@ public struct AnnotationOverlayView: View {
             .position(x: item.rect.midX, y: item.rect.midY)
 
         case .line, .arrow, .stroke, .pen, .marker:
-            Path { path in
-                path.move(to: item.rect.origin)
-                let end = item.endPoint ?? CGPoint(x: item.rect.maxX, y: item.rect.maxY)
-                path.addLine(to: end)
+            let end = item.endPoint ?? CGPoint(x: item.rect.maxX, y: item.rect.maxY)
+            ZStack(alignment: .topLeading) {
+                Path { path in
+                    path.move(to: item.rect.origin)
+                    path.addLine(to: end)
+                }
+                .stroke(tint, style: StrokeStyle(lineWidth: item.kind == .marker ? 10 : 3, lineCap: .round))
+                .opacity(item.kind == .marker ? 0.35 : 0.95)
+                if item.kind == .stroke, let label = item.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                    let mid = CGPoint(x: (item.rect.origin.x + end.x) / 2, y: (item.rect.origin.y + end.y) / 2)
+                    Text(label)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(tint.opacity(0.92), in: Capsule())
+                        .shadow(color: .black.opacity(0.3), radius: 3, y: 1)
+                        .position(x: mid.x, y: mid.y - 16)
+                }
             }
-            .stroke(tint, style: StrokeStyle(lineWidth: item.kind == .marker ? 10 : 3, lineCap: .round))
-            .opacity(item.kind == .marker ? 0.35 : 0.95)
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(item.accessibilityLabel)
+
+        case .callout:
+            calloutView(for: item, tint: tint)
+
+        case .fieldOutline:
+            fieldOutlineView(for: item, tint: tint)
         }
+    }
+
+    @ViewBuilder
+    private func calloutView(for item: ScreenAnnotation, tint: Color) -> some View {
+        let trimmed = item.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if let stepNumber = item.stepNumber {
+                    Text("\(stepNumber)")
+                        .font(.caption2.bold())
+                        .frame(width: 18, height: 18)
+                        .background(tint, in: Circle())
+                        .foregroundStyle(.white)
+                } else {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 7, height: 7)
+                }
+                Text("Guide Note")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(tint)
+            }
+            if !trimmed.isEmpty {
+                Text(trimmed)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.96))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(4)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: 260, alignment: .leading)
+        .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(tint.opacity(0.85), lineWidth: 1.5)
+        )
+        .shadow(color: .black.opacity(0.32), radius: 6, y: 2)
+        .position(x: item.rect.midX, y: item.rect.midY)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.accessibilityLabel)
+    }
+
+    @ViewBuilder
+    private func fieldOutlineView(for item: ScreenAnnotation, tint: Color) -> some View {
+        let width = max(item.rect.width, 28)
+        let height = max(item.rect.height, 20)
+        let trimmed = item.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(tint.opacity(0.3), lineWidth: 5)
+                .frame(width: width + 4, height: height + 4)
+            RoundedRectangle(cornerRadius: 6)
+                .fill(tint.opacity(0.06))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(tint, style: StrokeStyle(lineWidth: 2, dash: [6, 3]))
+                )
+                .frame(width: width, height: height)
+                .overlay(alignment: .topLeading) {
+                    if item.stepNumber != nil || !trimmed.isEmpty {
+                        HStack(spacing: 4) {
+                            if let stepNumber = item.stepNumber {
+                                Text("\(stepNumber)")
+                                    .font(.caption2.bold())
+                                    .frame(width: 16, height: 16)
+                                    .background(Color.white, in: Circle())
+                                    .foregroundStyle(tint)
+                            }
+                            if !trimmed.isEmpty {
+                                Text(trimmed)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(tint.opacity(0.95), in: Capsule())
+                        .shadow(color: .black.opacity(0.28), radius: 2, y: 1)
+                        .offset(y: -22)
+                    }
+                }
+        }
+        .position(x: item.rect.midX, y: item.rect.midY)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.accessibilityLabel)
     }
 
     @ViewBuilder

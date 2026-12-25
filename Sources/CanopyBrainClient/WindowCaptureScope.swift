@@ -347,10 +347,12 @@ public struct WindowCaptureScope: Sendable, Equatable {
                                  observe: ((AXUIElement, String, [String?]) -> Void)? = nil) -> Bool {
         var remaining = [window]
         var visited = 0
+        // Paired descriptions have a separate, smaller observation contract.
+        let nodeLimit = withheld == nil ? 2_048 : 192
         let deadline = ContinuousClock.now + .milliseconds(450)
         while let element = remaining.popLast() {
             visited += 1
-            guard !Task.isCancelled, visited <= 192, ContinuousClock.now < deadline else { return false }
+            guard !Task.isCancelled, visited <= nodeLimit, ContinuousClock.now < deadline else { return false }
             func read(_ key: String) throws -> CFTypeRef? {
                 var value: CFTypeRef?
                 switch AXUIElementCopyAttributeValue(element, key as CFString, &value) {
@@ -368,8 +370,11 @@ public struct WindowCaptureScope: Sendable, Equatable {
                     withheld?(.secretOnScreen)
                     return false
                 }
+                for key in ["AXPrivate", "AXProtectedContent"] {
+                    if let flag = try read(key), flag as? Bool != false { return false }
+                }
                 let fields = try [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].map { try read($0) as? String }
-                if withheld != nil, let refusal = pairedWindowRestriction(
+                if let refusal = pairedWindowRestriction(
                     role: role, subrole: subrole, title: fields[0] ?? "", description: fields[1] ?? ""
                 ) {
                     withheld?(refusal)
@@ -380,14 +385,22 @@ public struct WindowCaptureScope: Sendable, Equatable {
                     return false
                 }
                 observe?(element, role, fields)
-                let children = try read(kAXChildrenAttribute)
-                if let children {
-                    guard let list = children as? [AXUIElement],
-                          visited + remaining.count + list.count <= 192 else { return false }
-                    if (role == kAXWindowRole || role == "AXWebArea") && list.isEmpty { return false }
-                    remaining.append(contentsOf: list)
-                } else if role == kAXWindowRole || role == "AXWebArea" {
-                    return false
+                var count = 0
+                switch AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count) {
+                case .success: break
+                case .attributeUnsupported, .noValue: break
+                default: return false
+                }
+                guard count >= 0, count <= nodeLimit - visited - remaining.count,
+                      count > 0 || (role != kAXWindowRole && role != "AXWebArea") else { return false }
+                for offset in stride(from: 0, to: count, by: 16) {
+                    guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+                    let length = min(16, count - offset)
+                    var children: CFArray?
+                    guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString,
+                            offset, length, &children) == .success,
+                          let page = children as? [AXUIElement], page.count == length else { return false }
+                    remaining.append(contentsOf: page)
                 }
             } catch { return false }
         }

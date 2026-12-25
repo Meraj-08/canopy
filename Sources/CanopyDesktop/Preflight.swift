@@ -84,8 +84,8 @@ public enum Preflight {
                 }
                 if case .read = step {
                     requireAccessibility()
-                    if app != .textEdit && app != .preview {
-                        report("Only TextEdit and Preview support document reading.", blocked: true)
+                    if !WindowReader.supports(app) {
+                        report("Reading is unavailable for this app.", blocked: true)
                     }
                     report("Reads a visible excerpt locally. Check the intended document is selected.")
                 } else if !environment.accessibility {

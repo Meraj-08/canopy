@@ -67,6 +67,14 @@ package struct EditDestination<Window: Equatable>: Equatable {
     }
 }
 
+/// A retained AX handle for read-only comparison off the main actor.
+package struct WindowReadTarget: @unchecked Sendable {
+    package let pid: pid_t
+    fileprivate let window: AXUIElement
+
+    package func matches(_ candidate: AXUIElement) -> Bool { CFEqual(window, candidate) }
+}
+
 /// A submission binds to a process and an AX window, never just a bundle name.
 /// A missing window can identify an app for Open but cannot authorize field edits.
 public struct DesktopTarget: Equatable {
@@ -82,6 +90,8 @@ public struct DesktopTarget: Equatable {
         self.bundle = bundle
         self.window = window
     }
+
+    package var readTarget: WindowReadTarget? { window.map { WindowReadTarget(pid: pid, window: $0) } }
 
     @MainActor public static func foreground() -> Self? {
         guard let app = NSWorkspace.shared.frontmostApplication, app.isActive, !app.isTerminated,
@@ -335,6 +345,18 @@ public final class DesktopActionExecutor {
     /// Poll for an effect, never repeat the input. A missing or changed
     /// document, transient layer or unsafe scan ends the wait immediately.
     package func waitForLessonEffect(_ expected: String, replacing prior: String? = nil) async -> DesktopObservation? {
+        await waitForLessonObservation { fresh in
+            if let prior, fresh.bundleID != VerifiedTarget.photoshop {
+                return !fresh.elements.contains(where: { $0.label == prior }) &&
+                    VerifiedTarget.button(expected, in: fresh.elements).map { lessonGuidanceFrame(ref: $0.ref) != nil } == true
+            }
+            return fresh.elements.contains(where: { $0.label == expected })
+        }
+    }
+
+    package func waitForLessonObservation(
+        matching effect: (DesktopObservation) -> Bool
+    ) async -> DesktopObservation? {
         guard let target = observedTarget, let document = lessonDocumentID, let scope = boundScope,
               let authority, let revision = authority.activeRevision else { return nil }
         let identity = scopeID
@@ -347,13 +369,7 @@ public final class DesktopActionExecutor {
                   fresh.scopeID == identity, lessonDocumentID == document, boundScope == scope,
                   !hasSecureControl, !requiresHuman, activeLayer == nil,
                   DesktopTarget.foreground() == target, authority.activeRevision == revision else { return nil }
-            if let prior, scope.bundle != VerifiedTarget.photoshop {
-                if !fresh.elements.contains(where: { $0.label == prior }),
-                   let inverse = VerifiedTarget.button(expected, in: fresh.elements),
-                   lessonGuidanceFrame(ref: inverse.ref) != nil { return fresh }
-            } else if fresh.elements.contains(where: { $0.label == expected }) {
-                return fresh
-            }
+            if effect(fresh) { return fresh }
         } while .now < deadline
         return nil
     }
@@ -398,13 +414,19 @@ public final class DesktopActionExecutor {
         return VerifiedTarget.nativeLessonAncestry(chain.map { $0.string(kAXRoleAttribute) })
     }
 
-    private func adaptiveLessonControl(ref: Int, in scope: WindowCaptureScope) -> Bool {
+    private func adaptiveLessonControl(ref: Int, in scope: WindowCaptureScope, manual: LessonWorkflow? = nil) -> Bool {
         guard scanStatus == .complete, let app, let window,
               let handle = handles[ref], let snapshot = snapshots[ref],
               handle.rawLabel == snapshot.label, handle.element(kAXWindowAttribute) == window,
               AXTreeCrawler.frameAttribute(window) == scope.bounds,
               let chain = path(handle, through: window), chain == ancestry[ref],
-              VerifiedTarget.adaptiveLessonAncestry(chain.map { $0.string(kAXRoleAttribute) }) else { return false }
+              VerifiedTarget.lessonGuidanceAncestry(chain.map { $0.string(kAXRoleAttribute) },
+                                                    workflow: manual, bundle: scope.bundle) else { return false }
+        if manual != nil {
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            guard snapshot.focused == (root.element(kAXFocusedUIElementAttribute) == handle),
+                  handle.bool(kAXEnabledAttribute) != false else { return false }
+        }
         return chain.allSatisfy { element in
             var pid: pid_t = 0
             return AXUIElementGetPid(element, &pid) == .success && pid == app.processIdentifier &&
@@ -584,14 +606,26 @@ public final class DesktopActionExecutor {
         return frame
     }
 
-    package func lessonGuidanceFrame(ref: Int) -> CGRect? {
+    package func lessonObservation(_ observation: DesktopObservation, workflow: LessonWorkflow?) -> DesktopObservation {
+        guard workflow == .formField, !hasSecureControl, !requiresHuman else { return observation }
+        let elements = observation.elements.filter { element in
+            guard element.role == "AXTextField", !element.secure else { return true }
+            return ancestry[element.ref]?.contains(where: { $0.string(kAXRoleAttribute) == "AXWebArea" }) == true
+        }
+        return DesktopObservation(bundleID: observation.bundleID, elements: elements, scopeID: observation.scopeID,
+                                  scanStatus: observation.scanStatus, layer: observation.layer)
+    }
+
+    package func lessonGuidanceFrame(ref: Int, workflow: LessonWorkflow? = nil) -> CGRect? {
         guard let frame = guidanceFrame(ref: ref), let scope = boundScope,
               app?.isActive == true, activeLayer == nil, !requiresHuman,
               currentCaptureBinding.isActionable, scope.bounds.contains(frame) else { return nil }
         if snapshots[ref]?.role == kAXButtonRole {
             guard let handle = handles[ref], handle.bool(kAXEnabledAttribute) == true else { return nil }
         }
-        guard scope.bundle == VerifiedTarget.photoshop || adaptiveLessonControl(ref: ref, in: scope) else { return nil }
+        guard scope.bundle == VerifiedTarget.photoshop ||
+                adaptiveLessonControl(ref: ref, in: scope, manual: workflow?.isManualPack == true ? workflow : nil)
+        else { return nil }
         return frame
     }
 

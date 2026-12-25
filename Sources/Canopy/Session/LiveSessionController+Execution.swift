@@ -91,11 +91,13 @@ extension LiveSessionController {
                 self.pendingApproval = "Review the marked target"
                 self.companion.transition(to: .confirming, text: "Review the marked target")
                 defer { if self.connection === conn { self.pendingApproval = nil } }
-                return await self.reviewPanel.confirmGesture(preview, pointer: {
+                let approved = await self.reviewPanel.confirmGesture(preview, pointer: {
                     self.approvalPointer(detector, window: $0)
                 }) {
                     executor.gestureConsent?() == true
                 }
+                if approved { self.showAgentCursor(for: action) }
+                return approved
             }
         }
         if executor.generalActions, action.kind != "lesson_press", lesson == nil {
@@ -114,21 +116,26 @@ extension LiveSessionController {
             executor.confirmAction = { [weak self, weak executor] request, valid in
                 guard let self, let executor, executor.generalConsent?() == true, valid() else { return false }
                 if executor.requiresEditDestination(action), !self.checkEditDestination(executor) { return false }
+                self.agentCursor.dismiss(.hidden)
                 let line = "Review this step. To allow it, click with a mouse or trackpad."
                 self.pendingApproval = line
                 self.statusLine = line
                 self.companion.transition(to: .confirming, text: line)
                 defer { if self.connection === conn { self.pendingApproval = nil } }
-                return await self.reviewPanel.confirmAction(request, pointer: {
+                let approved = await self.reviewPanel.confirmAction(request, pointer: {
                     self.approvalPointer(detector, window: $0)
                 }) {
                     executor.generalConsent?() == true && valid()
                 }
+                if approved { self.showAgentCursor(for: action) }
+                return approved
             }
         }
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
+        showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
+        dismissAgentCursorIfNotSent(result)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp
         let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)

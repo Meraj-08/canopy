@@ -49,6 +49,37 @@ struct LessonSample: Equatable {
             (step, control) = (candidate, element)
             evidenceControls.append(element)
             if candidate != .completed { clickTargets[candidate] = element }
+        } else if workflow.isManualPack {
+            func unique(_ roles: Set<String>, label: String? = nil, in candidates: [AXElementSnapshot]) -> AXElementSnapshot? {
+                let matches = candidates.filter { label == nil ? roles.contains($0.role) : $0.label == label }
+                guard matches.count == 1, let item = matches.first, roles.contains(item.role), item.enabled,
+                      !item.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      item.ref > 0, item.ambiguous != true, item.frame.count == 4,
+                      item.frame.allSatisfy(\.isFinite), item.frame[2] > 0, item.frame[3] > 0 else { return nil }
+                return item
+            }
+            if workflow == .formField {
+                guard let field = unique(["AXTextField"], in: elements) else { return nil }
+                (step, control) = (field.focused ? .completed : .formField, field)
+            } else {
+                let editors = elements.filter { $0.role == "AXTextArea" && $0.label == "Text Box" }
+                let buttons = elements.filter { $0.role == "AXButton" && $0.label == "Text Box" }
+                if editors.contains(where: \.focused) {
+                    guard let editor = unique(["AXTextArea"], label: "Text Box", in: editors) else { return nil }
+                    (step, control) = (.completed, editor)
+                } else if !buttons.isEmpty {
+                    guard let button = unique(["AXButton"], label: "Text Box", in: buttons) else { return nil }
+                    (step, control) = (.slideTextBox, button)
+                } else if bundle == "com.apple.iWork.Keynote" {
+                    guard let button = unique(["AXButton"], label: "Text", in: elements) else { return nil }
+                    (step, control) = (.slideTextBox, button)
+                } else {
+                    guard let button = unique(["AXButton", "AXTab", "AXRadioButton"], label: "Insert", in: elements) else { return nil }
+                    (step, control) = (.slideInsert, button)
+                }
+            }
+            evidenceControls.append(control)
+            if step != .completed { clickTargets[step] = control }
         } else {
             let buttons = workflow.buttons
             var controls: [LessonStep: AXElementSnapshot] = [:]
@@ -99,6 +130,18 @@ struct LessonSample: Equatable {
 
     var expectedEffect: String? { expectedEffect(after: step) }
 
+    func verifiesManualAdvance(from previous: Self) -> Bool {
+        guard workflow.isManualPack, workflow == previous.workflow, scope == previous.scope,
+              bundle == previous.bundle, document == previous.document, window == previous.window,
+              generation > previous.generation else { return false }
+        switch (previous.step, step) {
+        case (.slideInsert, .slideTextBox), (.slideTextBox, .completed): return true
+        case (.formField, .completed):
+            return control.ref == previous.control.ref && control.label == previous.control.label && frame == previous.frame
+        default: return false
+        }
+    }
+
     static func frame(of control: AXElementSnapshot) -> CGRect {
         CGRect(x: control.frame[0], y: control.frame[1], width: control.frame[2], height: control.frame[3])
     }
@@ -127,6 +170,7 @@ struct LessonSample: Equatable {
         case .properties: "Open Properties"
         case .quickActions: "Expand Quick Actions"
         case .removeBackground: "Remove Background"
+        case .formField, .slideTextBox: control.label
         case .completed: "Verified"
         default: step.label
         }
@@ -134,7 +178,14 @@ struct LessonSample: Equatable {
 
     var waitingMessage: String {
         if workflow == .photoshop { return "\(cue). I’ll wait for \(expectedEffect ?? "the result")." }
-        return "Click \(cue). I’ll check the change."
+        switch step {
+        case .slideInsert: return "Open Insert. I’ll look for Text Box."
+        case .slideTextBox:
+            return control.label == "Text" ? "Click Text to add a box to the slide."
+                                           : "Click Text Box and place it on the slide."
+        case .formField: return "Click “\(control.label)”. I’ll check where focus lands."
+        default: return "Click \(cue). I’ll check the change."
+        }
     }
 
     /// A click needs a visible target. A verified result can stand on its own.
@@ -192,6 +243,8 @@ struct PhotoshopLesson {
             case .clicked, .dispatched:
                 if workflow == .photoshop {
                     guard fresh.step == previous.step.next else { return false }
+                } else if workflow.isManualPack {
+                    guard phase == .clicked, fresh.verifiesManualAdvance(from: previous) else { return false }
                 } else {
                     if phase == .dispatched {
                         guard workflow.allowsReviewedPress, fresh.step == .completed,
@@ -248,7 +301,7 @@ struct PhotoshopLesson {
     }
 
     mutating func recheck(_ fresh: LessonSample) -> Bool {
-        guard phase == .waiting, let previous = sample, previous.scope == fresh.scope,
+        guard !workflow.isManualPack, phase == .waiting, let previous = sample, previous.scope == fresh.scope,
               previous.bundle == fresh.bundle, previous.document == fresh.document,
               previous.window == fresh.window, previous.generation < fresh.generation,
               previous.workflow == fresh.workflow, fresh.step != .completed,

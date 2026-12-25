@@ -94,6 +94,53 @@ public enum MacKeyMapper {
         "left": 123, "right": 124, "down": 125, "up": 126,
     ]
 
+    /// Modifier virtual keycodes on macOS (left-side modifier keys).
+    public static let modifierKeyCodes: [String: CGKeyCode] = [
+        "cmd": 55,
+        "shift": 56,
+        "alt": 58,
+        "ctrl": 59,
+    ]
+
+    /// Canonicalizes and parses a list of modifier names (`cmd`, `shift`, `alt`/`opt`, `ctrl`)
+    /// into combined `CGEventFlags` and ordered canonical names. Rejects unknown or duplicate modifiers.
+    public static func parseModifiers(_ modifiers: [String]) -> (flags: CGEventFlags, canonical: [String])? {
+        var flags: CGEventFlags = []
+        var seen: Set<String> = []
+        for raw in modifiers {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty else { return nil }
+            let canonical: String
+            switch trimmed {
+            case "cmd", "command", "meta", "super":
+                canonical = "cmd"
+                flags.insert(.maskCommand)
+            case "shift":
+                canonical = "shift"
+                flags.insert(.maskShift)
+            case "alt", "opt", "option":
+                canonical = "alt"
+                flags.insert(.maskAlternate)
+            case "ctrl", "control":
+                canonical = "ctrl"
+                flags.insert(.maskControl)
+            default:
+                return nil
+            }
+            guard seen.insert(canonical).inserted else { return nil }
+        }
+        let ordered = ["ctrl", "alt", "shift", "cmd"].filter(seen.contains)
+        return (flags, ordered)
+    }
+
+    public static func parseModifierString(_ raw: String?) -> (flags: CGEventFlags, canonical: [String])? {
+        guard let raw else { return ([], []) }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return ([], []) }
+        let parts = trimmed.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
+        return parseModifiers(parts)
+    }
+
     public static func parseChord(_ chord: String) -> KeyStrokeSpec? {
         let parts = chord
             .lowercased()
@@ -385,6 +432,7 @@ public struct SmoothScrollRequest: Sendable, Equatable {
     public let durationMs: Int
     public let anchorPoint: CGPoint?
     public let speed: CursorSpeedPreset
+    public let modifiers: [String]
 
     public init(
         target: InputTargetIdentity,
@@ -393,7 +441,8 @@ public struct SmoothScrollRequest: Sendable, Equatable {
         steps: Int = 12,
         durationMs: Int = 240,
         anchorPoint: CGPoint? = nil,
-        speed: CursorSpeedPreset = .standard
+        speed: CursorSpeedPreset = .standard,
+        modifiers: [String] = []
     ) {
         self.target = target
         self.dx = dx
@@ -402,11 +451,15 @@ public struct SmoothScrollRequest: Sendable, Equatable {
         self.durationMs = durationMs
         self.anchorPoint = anchorPoint
         self.speed = speed
+        self.modifiers = modifiers
     }
 
     public func validate() -> Result<Void, NativeInputError> {
         guard target.hasStrictIdentity else {
             return .failure(.processOnlyFallbackForbidden("Smooth scroll requires strict window/document identity."))
+        }
+        guard MacKeyMapper.parseModifiers(modifiers) != nil else {
+            return .failure(.unsupportedControl("Unsupported or duplicate scroll modifier keys."))
         }
         guard dx.isFinite, dy.isFinite, (dx != 0 || dy != 0),
               abs(dx) <= Self.maxDeltaPt, abs(dy) <= Self.maxDeltaPt else {
@@ -454,6 +507,68 @@ public struct SmoothScrollRequest: Sendable, Equatable {
     }
 }
 
+/// Independent post-drag readback result for cross-window, cross-app, and canvas drags.
+public enum DragDropReadback: Sendable, Equatable {
+    case verified(String)
+    case unchanged
+    case mismatch(String)
+}
+
+/// Bounded target-bound mouse click supporting left/right/middle buttons, single/double/triple clicks,
+/// and keyboard modifier combinations (`cmd+click`, `shift+click`, `alt+click`, `ctrl+click`).
+public struct MouseClickRequest: Sendable, Equatable {
+    public static let allowedButtons: Set<String> = ["left", "right", "middle"]
+    public static let maxClickCount: Int = 3
+
+    public let target: InputTargetIdentity
+    public let point: CGPoint
+    public let button: String
+    public let clickCount: Int
+    public let modifiers: [String]
+    public let speed: CursorSpeedPreset
+    public let requireVerification: Bool
+
+    public init(
+        target: InputTargetIdentity,
+        point: CGPoint,
+        button: String = "left",
+        clickCount: Int = 1,
+        modifiers: [String] = [],
+        speed: CursorSpeedPreset = .standard,
+        requireVerification: Bool = false
+    ) {
+        self.target = target
+        self.point = point
+        self.button = button.lowercased()
+        self.clickCount = clickCount
+        self.modifiers = modifiers
+        self.speed = speed
+        self.requireVerification = requireVerification
+    }
+
+    public func validate() -> Result<(flags: CGEventFlags, canonicalModifiers: [String]), NativeInputError> {
+        guard target.hasStrictIdentity else {
+            return .failure(.processOnlyFallbackForbidden("Mouse click requires strict window/document identity."))
+        }
+        guard !ActionRisk.protected(target.bundleID) else {
+            return .failure(.unsafeOperation("Canopy does not operate protected app '\(target.bundleID)'."))
+        }
+        guard Self.allowedButtons.contains(button) else {
+            return .failure(.unsupportedControl("Unsupported mouse button '\(button)'."))
+        }
+        guard (1...Self.maxClickCount).contains(clickCount) else {
+            return .failure(.invalidBounds("Click count must be in 1...\(Self.maxClickCount)."))
+        }
+        guard point.x.isFinite, point.y.isFinite, target.windowBounds.contains(point) else {
+            return .failure(.invalidBounds("Click point lies outside bound target window."))
+        }
+        guard let parsed = MacKeyMapper.parseModifiers(modifiers) else {
+            return .failure(.unsupportedControl("Unsupported or duplicate click modifier keys."))
+        }
+        return .success((flags: parsed.flags, canonicalModifiers: parsed.canonical))
+    }
+}
+
 public struct DragAndDropRequest: Sendable, Equatable {
     public static let maxDistancePt: Double = 6000
     public static let maxSteps: Int = 180
@@ -464,10 +579,29 @@ public struct DragAndDropRequest: Sendable, Equatable {
     public let startPoint: CGPoint
     public let endPoint: CGPoint
     public let button: String
+    public let modifiers: [String]
     public let speed: CursorSpeedPreset
     public let holdBeforeDragMs: Int
     public let holdBeforeDropMs: Int
     public let maxSteps: Int
+    public let allowCrossApplication: Bool
+    public let requireVerification: Bool
+
+    public var isCrossWindow: Bool {
+        sourceTarget.windowID != destinationTarget.windowID || sourceTarget.pid != destinationTarget.pid
+    }
+
+    public var isCrossApplication: Bool {
+        sourceTarget.bundleID.caseInsensitiveCompare(destinationTarget.bundleID) != .orderedSame ||
+            sourceTarget.pid != destinationTarget.pid
+    }
+
+    public var isCrossDisplay: Bool {
+        if let srcDisplay = sourceTarget.displayID, let dstDisplay = destinationTarget.displayID {
+            return srcDisplay != dstDisplay
+        }
+        return false
+    }
 
     public init(
         sourceTarget: InputTargetIdentity,
@@ -475,28 +609,43 @@ public struct DragAndDropRequest: Sendable, Equatable {
         startPoint: CGPoint,
         endPoint: CGPoint,
         button: String = "left",
+        modifiers: [String] = [],
         speed: CursorSpeedPreset = .standard,
         holdBeforeDragMs: Int = 40,
         holdBeforeDropMs: Int = 40,
-        maxSteps: Int = 60
+        maxSteps: Int = 60,
+        allowCrossApplication: Bool = false,
+        requireVerification: Bool = false
     ) {
         self.sourceTarget = sourceTarget
         self.destinationTarget = destinationTarget ?? sourceTarget
         self.startPoint = startPoint
         self.endPoint = endPoint
         self.button = button
+        self.modifiers = modifiers
         self.speed = speed
         self.holdBeforeDragMs = holdBeforeDragMs
         self.holdBeforeDropMs = holdBeforeDropMs
         self.maxSteps = maxSteps
+        self.allowCrossApplication = allowCrossApplication
+        self.requireVerification = requireVerification
     }
 
     public func validate() -> Result<Void, NativeInputError> {
         guard sourceTarget.hasStrictIdentity, destinationTarget.hasStrictIdentity else {
             return .failure(.processOnlyFallbackForbidden("Drag-and-drop requires strict source and destination window identities."))
         }
+        guard !ActionRisk.protected(sourceTarget.bundleID), !ActionRisk.protected(destinationTarget.bundleID) else {
+            return .failure(.unsafeOperation("Drag-and-drop involving a protected application is forbidden."))
+        }
+        if isCrossApplication && !allowCrossApplication {
+            return .failure(.unsafeOperation("Cross-application drag-and-drop requires explicit cross-application authorization."))
+        }
         guard button == "left" else {
             return .failure(.unsafeOperation("Only left-button drag-and-drop is permitted."))
+        }
+        guard MacKeyMapper.parseModifiers(modifiers) != nil else {
+            return .failure(.unsupportedControl("Unsupported or duplicate drag modifier keys."))
         }
         guard startPoint.x.isFinite, startPoint.y.isFinite,
               endPoint.x.isFinite, endPoint.y.isFinite else {
@@ -639,9 +788,45 @@ public enum NativeEventRecord: Sendable, Equatable {
     case mouseDragged(button: String, point: CGPoint, tag: Int64)
     case mouseUp(button: String, point: CGPoint, clickState: Int64, tag: Int64)
     case scrollWheel(dx: Int32, dy: Int32, point: CGPoint?, tag: Int64)
+    case mouseDownModified(button: String, point: CGPoint, clickState: Int64, flagsRaw: UInt64, tag: Int64)
+    case mouseDraggedModified(button: String, point: CGPoint, flagsRaw: UInt64, tag: Int64)
+    case mouseUpModified(button: String, point: CGPoint, clickState: Int64, flagsRaw: UInt64, tag: Int64)
+    case scrollWheelModified(dx: Int32, dy: Int32, point: CGPoint?, flagsRaw: UInt64, tag: Int64)
     case keyDown(keyCode: CGKeyCode, flagsRaw: UInt64, tag: Int64)
     case keyUp(keyCode: CGKeyCode, flagsRaw: UInt64, tag: Int64)
     case unicodeScalar(utf16: UInt16, keyDown: Bool, tag: Int64)
+
+    public var flagsRaw: UInt64 {
+        switch self {
+        case .mouseDownModified(_, _, _, let f, _),
+             .mouseDraggedModified(_, _, let f, _),
+             .mouseUpModified(_, _, _, let f, _),
+             .scrollWheelModified(_, _, _, let f, _),
+             .keyDown(_, let f, _),
+             .keyUp(_, let f, _):
+            f
+        default:
+            0
+        }
+    }
+
+    public var magicTag: Int64 {
+        switch self {
+        case .mouseMoved(_, let tag),
+             .mouseDown(_, _, _, let tag),
+             .mouseDragged(_, _, let tag),
+             .mouseUp(_, _, _, let tag),
+             .scrollWheel(_, _, _, let tag),
+             .mouseDownModified(_, _, _, _, let tag),
+             .mouseDraggedModified(_, _, _, let tag),
+             .mouseUpModified(_, _, _, _, let tag),
+             .scrollWheelModified(_, _, _, _, let tag),
+             .keyDown(_, _, let tag),
+             .keyUp(_, _, let tag),
+             .unicodeScalar(_, _, let tag):
+            tag
+        }
+    }
 }
 
 @MainActor
@@ -658,6 +843,17 @@ public final class LiveCGEventTransport: NativeEventTransport {
         CGEvent(source: nil)?.location
     }
 
+    private static func mouseTypes(for button: String) -> (down: CGEventType, dragged: CGEventType, up: CGEventType, cgButton: CGMouseButton) {
+        switch button {
+        case "right":
+            return (.rightMouseDown, .rightMouseDragged, .rightMouseUp, .right)
+        case "middle":
+            return (.otherMouseDown, .otherMouseDragged, .otherMouseUp, .center)
+        default:
+            return (.leftMouseDown, .leftMouseDragged, .leftMouseUp, .left)
+        }
+    }
+
     public func post(_ record: NativeEventRecord) {
         switch record {
         case .mouseMoved(let pt, let tag):
@@ -666,38 +862,21 @@ public final class LiveCGEventTransport: NativeEventTransport {
                 ev.post(tap: .cghidEventTap)
             }
         case .mouseDown(let button, let pt, let clickState, let tag):
-            let type: CGEventType = button == "right" ? .rightMouseDown : .leftMouseDown
-            let btn: CGMouseButton = button == "right" ? .right : .left
-            if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
-                ev.setIntegerValueField(.mouseEventClickState, value: clickState)
-                ev.setIntegerValueField(.eventSourceUserData, value: tag)
-                ev.post(tap: .cghidEventTap)
-            }
+            postMouseDown(button: button, pt: pt, clickState: clickState, flagsRaw: 0, tag: tag)
+        case .mouseDownModified(let button, let pt, let clickState, let flagsRaw, let tag):
+            postMouseDown(button: button, pt: pt, clickState: clickState, flagsRaw: flagsRaw, tag: tag)
         case .mouseDragged(let button, let pt, let tag):
-            let type: CGEventType = button == "right" ? .rightMouseDragged : .leftMouseDragged
-            let btn: CGMouseButton = button == "right" ? .right : .left
-            if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
-                ev.setIntegerValueField(.eventSourceUserData, value: tag)
-                ev.post(tap: .cghidEventTap)
-            }
+            postMouseDragged(button: button, pt: pt, flagsRaw: 0, tag: tag)
+        case .mouseDraggedModified(let button, let pt, let flagsRaw, let tag):
+            postMouseDragged(button: button, pt: pt, flagsRaw: flagsRaw, tag: tag)
         case .mouseUp(let button, let pt, let clickState, let tag):
-            let type: CGEventType = button == "right" ? .rightMouseUp : .leftMouseUp
-            let btn: CGMouseButton = button == "right" ? .right : .left
-            if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) {
-                ev.setIntegerValueField(.mouseEventClickState, value: clickState)
-                ev.setIntegerValueField(.eventSourceUserData, value: tag)
-                ev.post(tap: .cghidEventTap)
-            }
+            postMouseUp(button: button, pt: pt, clickState: clickState, flagsRaw: 0, tag: tag)
+        case .mouseUpModified(let button, let pt, let clickState, let flagsRaw, let tag):
+            postMouseUp(button: button, pt: pt, clickState: clickState, flagsRaw: flagsRaw, tag: tag)
         case .scrollWheel(let dx, let dy, let pt, let tag):
-            if let pt,
-               let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-                move.setIntegerValueField(.eventSourceUserData, value: tag)
-                move.post(tap: .cghidEventTap)
-            }
-            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
-                ev.setIntegerValueField(.eventSourceUserData, value: tag)
-                ev.post(tap: .cghidEventTap)
-            }
+            postScroll(dx: dx, dy: dy, pt: pt, flagsRaw: 0, tag: tag)
+        case .scrollWheelModified(let dx, let dy, let pt, let flagsRaw, let tag):
+            postScroll(dx: dx, dy: dy, pt: pt, flagsRaw: flagsRaw, tag: tag)
         case .keyDown(let code, let flagsRaw, let tag):
             if let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
                 ev.flags = CGEventFlags(rawValue: flagsRaw)
@@ -718,6 +897,48 @@ public final class LiveCGEventTransport: NativeEventTransport {
             }
         }
     }
+
+    private func postMouseDown(button: String, pt: CGPoint, clickState: Int64, flagsRaw: UInt64, tag: Int64) {
+        let spec = Self.mouseTypes(for: button)
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: spec.down, mouseCursorPosition: pt, mouseButton: spec.cgButton) {
+            if flagsRaw != 0 { ev.flags = CGEventFlags(rawValue: flagsRaw) }
+            ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+            ev.setIntegerValueField(.eventSourceUserData, value: tag)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postMouseDragged(button: String, pt: CGPoint, flagsRaw: UInt64, tag: Int64) {
+        let spec = Self.mouseTypes(for: button)
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: spec.dragged, mouseCursorPosition: pt, mouseButton: spec.cgButton) {
+            if flagsRaw != 0 { ev.flags = CGEventFlags(rawValue: flagsRaw) }
+            ev.setIntegerValueField(.eventSourceUserData, value: tag)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postMouseUp(button: String, pt: CGPoint, clickState: Int64, flagsRaw: UInt64, tag: Int64) {
+        let spec = Self.mouseTypes(for: button)
+        if let ev = CGEvent(mouseEventSource: nil, mouseType: spec.up, mouseCursorPosition: pt, mouseButton: spec.cgButton) {
+            if flagsRaw != 0 { ev.flags = CGEventFlags(rawValue: flagsRaw) }
+            ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+            ev.setIntegerValueField(.eventSourceUserData, value: tag)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func postScroll(dx: Int32, dy: Int32, pt: CGPoint?, flagsRaw: UInt64, tag: Int64) {
+        if let pt,
+           let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+            move.setIntegerValueField(.eventSourceUserData, value: tag)
+            move.post(tap: .cghidEventTap)
+        }
+        if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+            if flagsRaw != 0 { ev.flags = CGEventFlags(rawValue: flagsRaw) }
+            ev.setIntegerValueField(.eventSourceUserData, value: tag)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
 }
 
 @MainActor
@@ -735,10 +956,16 @@ public final class RecordingEventTransport: NativeEventTransport {
     public func post(_ record: NativeEventRecord) {
         events.append(record)
         switch record {
-        case .mouseMoved(let pt, _), .mouseDown(_, let pt, _, _),
-             .mouseDragged(_, let pt, _), .mouseUp(_, let pt, _, _):
+        case .mouseMoved(let pt, _),
+             .mouseDown(_, let pt, _, _),
+             .mouseDragged(_, let pt, _),
+             .mouseUp(_, let pt, _, _),
+             .mouseDownModified(_, let pt, _, _, _),
+             .mouseDraggedModified(_, let pt, _, _),
+             .mouseUpModified(_, let pt, _, _, _):
             cursorLocation = pt
-        case .scrollWheel(_, _, let pt, _):
+        case .scrollWheel(_, _, let pt, _),
+             .scrollWheelModified(_, _, let pt, _, _):
             if let pt { cursorLocation = pt }
         default:
             break

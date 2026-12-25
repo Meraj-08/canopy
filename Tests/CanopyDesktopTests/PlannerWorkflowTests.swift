@@ -20,14 +20,14 @@ struct PlannerWorkflowTests {
     }
 
     @Test func documentAndLookupDataFlow() throws {
-        for plan in ["Read Preview\nSave result to TextEdit", "टेक्स्ट एडिट पढ़ो\nपीडीएफ में सेव करो",
+        for plan in ["Open Safari\nRead Safari", "Read Preview\nSave result to TextEdit", "टेक्स्ट एडिट पढ़ो\nपीडीएफ में सेव करो",
                      "Weather in Delhi\nSave result as PDF", "Create PDF: नमस्ते\nInspect it"] {
             #expect(try LocalPlanner.validated(encode(plan)) == plan)
         }
     }
 
     @Test func rejectsUnsupportedOrAmbiguousPlans() throws {
-        for plan in ["Open Safari\nRead Safari", "Inspect it", "Read TextEdit\nOpen Calculator\nSave result as PDF",
+        for plan in ["Open Calculator\nRead Calculator", "Inspect it", "Read TextEdit\nOpen Calculator\nSave result as PDF",
                      "Create PDF: {{input}}", "Draft in TextEdit: x\u{2028}Open Notes", "\tOpen Notes", "Open Notes\r",
                      "Open Calendar\nOpen Notes\nOpen Calculator\nOpen Safari\nWeather in Pune then save result as PDF",
                      "Draft in TextEdit: " + String(repeating: "é", count: 250)] {

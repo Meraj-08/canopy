@@ -29,6 +29,7 @@ class WorkflowStep:
     max_retries: int = 1
     rollback_action: str | None = None
     verify_key: str | None = None
+    mandatory_confirm: bool = False  # Explicit approval even with automatic continuation enabled.
 
 
 @dataclass(frozen=True)
@@ -158,7 +159,7 @@ class WorkflowRunner:
             automatic = self._auto_approve_confirm and (
                 self._journal is None or self._journal.automatic_continuation
             )
-            if step.requires_confirm and not automatic and index != approved_index:
+            if index != approved_index and (step.mandatory_confirm or (step.requires_confirm and not automatic)):
                 report.succeeded = False
                 report.records.append(
                     StepExecutionRecord(
@@ -411,6 +412,48 @@ def builtin_workflows() -> dict[str, WorkflowSpec]:
             ),
         ),
     ]
+    for mail in ("Mail", "Gmail"):
+        for spreadsheet in ("Excel", "Numbers", "Sheets"):
+            specs.append(WorkflowSpec(
+                workflow_id=f"{mail.lower()}-quotes-{spreadsheet.lower()}",
+                name=f"{mail} quotes to {spreadsheet}",
+                description="Read quotes, draft a comparison table, and review before saving.",
+                tags=("cross-app", "spreadsheet"),
+                steps=(
+                    WorkflowStep("quotes", "Read selected quotes", "mail.read_quotes", {"app": mail}),
+                    WorkflowStep("table", "Prepare quote table preview", "spreadsheet.preview", {
+                        "app": spreadsheet, "source": "quotes",
+                        "columns": ("Vendor", "Item", "Quantity", "Unit price", "Currency", "Source"),
+                    }),
+                    WorkflowStep("save", "Save reviewed spreadsheet", "spreadsheet.save",
+                                 {"app": spreadsheet, "source": "table"}, mandatory_confirm=True),
+                ),
+            ))
+
+    for source in ("Mail", "Gmail", "Notes"):
+        steps = (
+            WorkflowStep("dates", "Read the selected date reference", "schedule.read_dates", {"app": source}),
+            WorkflowStep("availability", "Cross-check the proposed date and time zone", "calendar.check_availability",
+                         {"app": "Calendar", "source": "dates"}),
+            WorkflowStep("event", "Preview event with the checked date", "calendar.preview_event",
+                         {"app": "Calendar", "source": "availability"}),
+            WorkflowStep("save", "Save reviewed event without notifying attendees", "calendar.save",
+                         {"app": "Calendar", "source": "event", "notify": False}, mandatory_confirm=True),
+        )
+        if source != "Notes":
+            steps += (
+                WorkflowStep("reply", "Preview invitation from the saved event", "mail.preview_reply",
+                             {"app": source, "source": "save"}),
+                WorkflowStep("send", "Send reviewed invitation", "mail.send",
+                             {"app": source, "source": "reply"}, mandatory_confirm=True),
+            )
+        specs.append(WorkflowSpec(
+            workflow_id=f"{source.lower()}-calendar-schedule",
+            name=f"{source} and Calendar scheduling",
+            description="Compare a date reference with Calendar and review the event before saving.",
+            tags=("cross-app", "scheduling"),
+            steps=steps,
+        ))
     return {s.workflow_id: s for s in specs}
 
 

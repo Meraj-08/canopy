@@ -14,18 +14,23 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from .desktop_manipulation import ALLOWED_CANVAS_PAN_MODES, ALLOWED_ZOOM_MODIFIERS, parse_modifiers
+
 
 class CommandKind(str, Enum):
     # Pointer & mouse
     MOVE = "move"
     CLICK = "click"
     VISUAL_CLICK = "visual_click"
+    VISUAL_ACT = "visual_act"
     REVIEWED_CLICK = "reviewed_click"
     REVIEWED_DRAG = "reviewed_drag"
     LESSON_PRESS = "lesson_press"
     PIXEL_CLICK = "pixel_click"
     DOUBLE = "double"
     DRAG = "drag"
+    CROSS_DRAG = "cross_drag"
+    CANVAS = "canvas"
     SCROLL = "scroll"
     HOLD_MOUSE = "hold_mouse"
     RELEASE_MOUSE = "release_mouse"
@@ -45,6 +50,9 @@ class CommandKind(str, Enum):
 
     # Window, app & control
     OPEN = "open"
+    OPEN_URL = "open_url"
+    OPEN_FOLDER = "open_folder"
+    DISPLAY_FOCUS = "display_focus"
     NEW_DOCUMENT = "new_document"
     MINIMIZE = "minimize"
     MAXIMIZE = "maximize"
@@ -112,9 +120,12 @@ REVIEWED_GESTURES = frozenset({CommandKind.REVIEWED_CLICK, CommandKind.REVIEWED_
 
 # Steps the Mac classifies itself under act.general.v1. It may run them, ask the
 # user in place or refuse. The Brain can only ask for more care, never less.
-GENERAL_STEPS = frozenset({CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT,
-                           CommandKind.TYPE, CommandKind.AX_SET, CommandKind.PRESS,
-                           CommandKind.PIXEL_CLICK})
+GENERAL_STEPS = frozenset({
+    CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT,
+    CommandKind.TYPE, CommandKind.AX_SET, CommandKind.PRESS, CommandKind.PIXEL_CLICK,
+    CommandKind.CROSS_DRAG, CommandKind.VISUAL_ACT, CommandKind.CANVAS,
+    CommandKind.OPEN_URL, CommandKind.OPEN_FOLDER, CommandKind.DISPLAY_FOCUS,
+})
 
 
 # Reversible view buttons with fixed names.
@@ -224,6 +235,17 @@ class Command:
 
 class CommandParseError(ValueError):
     pass
+
+
+def _parse_mod_arg(tok: str) -> str:
+    raw = tok.split("=", 1)[1]
+    try:
+        canon = parse_modifiers(raw)
+    except ValueError as exc:
+        raise CommandParseError(str(exc)) from exc
+    if not canon:
+        raise CommandParseError("mod= requires at least one modifier")
+    return "+".join(canon)
 
 
 def _parse_int(tok: str, label: str) -> int:
@@ -345,6 +367,160 @@ def parse_command(line: str) -> Command | None:
         return Command(CommandKind.VISUAL_CLICK, stripped,
                        dict(x=int(rest[0]), y=int(rest[1]), target=rest[2], expect=rest[3]))
 
+    if verb == "visual_act":
+        if len(rest) < 4:
+            raise CommandParseError('visual_act expects: visual_act OP X Y [X2 Y2|DX DY] "description" [mod=...]')
+        op = rest[0].lower()
+        if op not in {"click", "double", "triple", "right", "middle", "move", "drag", "scroll"}:
+            raise CommandParseError(f"Unsupported visual_act operation: {op!r}")
+        x = _parse_int(rest[1], "X")
+        y = _parse_int(rest[2], "Y")
+        if x < 0 or y < 0 or x >= 100000 or y >= 100000:
+            raise CommandParseError("visual_act pixel coordinates must be in 0..99999")
+        vargs: dict[str, Any] = {"operation": op, "x": x, "y": y}
+        idx = 3
+        if op in {"drag", "scroll"}:
+            if len(rest) < 6:
+                raise CommandParseError(f'visual_act {op} expects X Y X2/DX Y2/DY "description"')
+            vargs["dx"] = _parse_int(rest[3], "X2/DX")
+            vargs["dy"] = _parse_int(rest[4], "Y2/DY")
+            if op == "drag" and (vargs["dx"] < 0 or vargs["dy"] < 0 or (vargs["dx"], vargs["dy"]) == (x, y)):
+                raise CommandParseError("visual_act drag requires distinct non-negative end pixels")
+            idx = 5
+        desc = rest[idx]
+        if not desc.strip() or len(desc) > 96 or not desc.isprintable():
+            raise CommandParseError("visual_act requires a non-empty printable target description (<=96 chars)")
+        vargs["target"] = desc
+        if op == "double":
+            vargs["button"] = "left"
+            vargs["count"] = 2
+        elif op == "triple":
+            vargs["button"] = "left"
+            vargs["count"] = 3
+        elif op in {"right", "middle"}:
+            vargs["button"] = op
+            vargs["count"] = 1
+        elif op == "click":
+            vargs["button"] = "left"
+            vargs["count"] = 1
+        for extra in rest[idx + 1 :]:
+            low = extra.lower()
+            if low.startswith("mod="):
+                vargs["modifiers"] = _parse_mod_arg(extra)
+            elif low in {"left", "right", "middle"} and op == "click":
+                vargs["button"] = low
+            elif (m := REPEAT_RE.match(low)) and op == "click":
+                c = int(m.group(1))
+                if not 1 <= c <= 3:
+                    raise CommandParseError("visual_act click count must be 1..3")
+                vargs["count"] = c
+            else:
+                raise CommandParseError(f"Unexpected visual_act option: {extra!r}")
+        return Command(CommandKind.VISUAL_ACT, stripped, vargs)
+
+    if verb == "cross_drag":
+        if len(rest) < 6:
+            raise CommandParseError('cross_drag expects: cross_drag X1 Y1 X2 Y2 "SourceApp" "DestApp" [mod=...] [display=...] [dest_display=...]')
+        x1, y1 = _parse_int(rest[0], "X1"), _parse_int(rest[1], "Y1")
+        x2, y2 = _parse_int(rest[2], "X2"), _parse_int(rest[3], "Y2")
+        src_app, dst_app = rest[4].strip(), rest[5].strip()
+        if not src_app or not dst_app or (x1, y1) == (x2, y2):
+            raise CommandParseError("cross_drag requires distinct coordinates and non-empty source/destination apps")
+        cdargs: dict[str, Any] = {"x": x1, "y": y1, "dx": x2, "dy": y2, "app": src_app, "dest_app": dst_app}
+        for extra in rest[6:]:
+            low = extra.lower()
+            if low.startswith("mod="):
+                cdargs["modifiers"] = _parse_mod_arg(extra)
+            elif low.startswith("display="):
+                val = extra.split("=", 1)[1].strip()
+                if not val:
+                    raise CommandParseError("display= cannot be empty")
+                cdargs["display"] = val
+            elif low.startswith("dest_display="):
+                val = extra.split("=", 1)[1].strip()
+                if not val:
+                    raise CommandParseError("dest_display= cannot be empty")
+                cdargs["dest_display"] = val
+            else:
+                raise CommandParseError(f"Unexpected cross_drag option: {extra!r}")
+        return Command(CommandKind.CROSS_DRAG, stripped, cdargs)
+
+    if verb == "canvas":
+        if not rest:
+            raise CommandParseError("canvas expects: canvas draw|pan|zoom|resize|marquee ...")
+        op = rest[0].lower()
+        tail = rest[1:]
+        if op == "draw":
+            mods = None
+            if tail and tail[-1].lower().startswith("mod="):
+                mods = _parse_mod_arg(tail[-1])
+                tail = tail[:-1]
+            if len(tail) < 4 or len(tail) % 2 != 0 or len(tail) > 512:
+                raise CommandParseError("canvas draw expects an even number of 4..512 coordinates")
+            nums = [_parse_int(t, "coord") for t in tail]
+            pts = [f"{nums[i]},{nums[i + 1]}" for i in range(0, len(nums), 2)]
+            cargs: dict[str, Any] = {
+                "canvas_op": "draw",
+                "x": nums[0],
+                "y": nums[1],
+                "dx": nums[-2],
+                "dy": nums[-1],
+                "points": ";".join(pts),
+            }
+            if mods:
+                cargs["modifiers"] = mods
+            return Command(CommandKind.CANVAS, stripped, cargs)
+        if op == "pan":
+            if len(tail) not in (4, 5):
+                raise CommandParseError("canvas pan expects: canvas pan X1 Y1 X2 Y2 [space|middle|scroll]")
+            x1, y1, x2, y2 = (_parse_int(tail[i], f"coord{i}") for i in range(4))
+            mode = tail[4].lower() if len(tail) == 5 else "space"
+            if mode not in ALLOWED_CANVAS_PAN_MODES:
+                raise CommandParseError(f"Invalid canvas pan mode: {mode!r}")
+            return Command(CommandKind.CANVAS, stripped, {
+                "canvas_op": "pan", "x": x1, "y": y1, "dx": x2, "dy": y2, "value": mode,
+            })
+        if op == "zoom":
+            if len(tail) not in (3, 4):
+                raise CommandParseError("canvas zoom expects: canvas zoom X Y DELTA [mod=cmd|ctrl|alt]")
+            x, y, delta = _parse_int(tail[0], "X"), _parse_int(tail[1], "Y"), _parse_int(tail[2], "DELTA")
+            mod = _parse_mod_arg(tail[3]) if len(tail) == 4 and tail[3].lower().startswith("mod=") else "cmd"
+            if len(tail) == 4 and not tail[3].lower().startswith("mod="):
+                raise CommandParseError("canvas zoom optional 4th argument must be mod=cmd|ctrl|alt")
+            if mod not in ALLOWED_ZOOM_MODIFIERS or delta == 0 or abs(delta) > 2000:
+                raise CommandParseError("canvas zoom requires non-zero delta within +-2000 and mod in cmd|ctrl|alt")
+            return Command(CommandKind.CANVAS, stripped, {
+                "canvas_op": "zoom", "x": x, "y": y, "dy": delta, "modifiers": mod,
+            })
+        if op in {"resize", "marquee"}:
+            mods = None
+            if tail and tail[-1].lower().startswith("mod="):
+                mods = _parse_mod_arg(tail[-1])
+                tail = tail[:-1]
+            if len(tail) != 4:
+                raise CommandParseError(f"canvas {op} expects: canvas {op} X1 Y1 X2 Y2 [mod=...]")
+            x1, y1, x2, y2 = (_parse_int(tail[i], f"coord{i}") for i in range(4))
+            cargs = {"canvas_op": op, "x": x1, "y": y1, "dx": x2, "dy": y2}
+            if mods:
+                cargs["modifiers"] = mods
+            return Command(CommandKind.CANVAS, stripped, cargs)
+        raise CommandParseError(f"Unknown canvas operation: {op!r}")
+
+    if verb == "open_url":
+        if len(rest) != 1 or not rest[0].strip():
+            raise CommandParseError('open_url expects: open_url "https://..."')
+        return Command(CommandKind.OPEN_URL, stripped, {"target": rest[0].strip()})
+
+    if verb == "open_folder":
+        if len(rest) != 1 or not rest[0].strip():
+            raise CommandParseError('open_folder expects: open_folder "~/Documents/..."')
+        return Command(CommandKind.OPEN_FOLDER, stripped, {"target": rest[0].strip()})
+
+    if verb == "display_focus":
+        if len(rest) != 2 or not rest[0].strip() or not rest[1].strip():
+            raise CommandParseError('display_focus expects: display_focus "DISPLAY_SELECTOR" "APP"')
+        return Command(CommandKind.DISPLAY_FOCUS, stripped, {"display": rest[0].strip(), "app": rest[1].strip()})
+
     if verb == "click":
         if not rest:
             raise CommandParseError("click expects coordinates or #N element ref")
@@ -353,7 +529,7 @@ def parse_command(line: str) -> Command | None:
         args: dict[str, Any] = {"button": "left", "count": 1}
         if ref is None:
             if len(rest) < 2:
-                raise CommandParseError("click expects: click X Y [left|right|middle] [xN]")
+                raise CommandParseError("click expects: click X Y [left|right|middle] [xN] [mod=...]")
             args["x"] = _parse_int(rest[0], "X")
             args["y"] = _parse_int(rest[1], "Y")
         for extra in rest[idx:]:
@@ -361,7 +537,12 @@ def parse_command(line: str) -> Command | None:
             if low in {"left", "right", "middle"}:
                 args["button"] = low
             elif m := REPEAT_RE.match(low):
-                args["count"] = int(m.group(1))
+                count = int(m.group(1))
+                if not 1 <= count <= 3:
+                    raise CommandParseError("click repeat count must be x1..x3")
+                args["count"] = count
+            elif low.startswith("mod="):
+                args["modifiers"] = _parse_mod_arg(extra)
             else:
                 raise CommandParseError(f"Unexpected click modifier: {extra!r}")
         return Command(CommandKind.CLICK, stripped, args, element_ref=ref)
@@ -379,32 +560,34 @@ def parse_command(line: str) -> Command | None:
             if not SLIDER_PERCENT.fullmatch(percent):
                 raise CommandParseError("drag #N requires a percentage from 0 to 100")
             return Command(CommandKind.DRAG, stripped, {"value": percent}, element_ref=ref)
-        if len(rest) != 4:
-            raise CommandParseError("drag expects: drag #N PERCENT or drag X1 Y1 X2 Y2")
-        return Command(
-            CommandKind.DRAG,
-            stripped,
-            {
-                "x1": _parse_int(rest[0], "X1"),
-                "y1": _parse_int(rest[1], "Y1"),
-                "x2": _parse_int(rest[2], "X2"),
-                "y2": _parse_int(rest[3], "Y2"),
-            },
-        )
+        if len(rest) not in (4, 5):
+            raise CommandParseError("drag expects: drag #N PERCENT or drag X1 Y1 X2 Y2 [mod=...]")
+        dargs: dict[str, Any] = {
+            "x1": _parse_int(rest[0], "X1"),
+            "y1": _parse_int(rest[1], "Y1"),
+            "x2": _parse_int(rest[2], "X2"),
+            "y2": _parse_int(rest[3], "Y2"),
+        }
+        if len(rest) == 5:
+            if not rest[4].lower().startswith("mod="):
+                raise CommandParseError("drag optional 5th argument must be mod=...")
+            dargs["modifiers"] = _parse_mod_arg(rest[4])
+        return Command(CommandKind.DRAG, stripped, dargs)
 
     if verb == "scroll":
-        if len(rest) != 4:
-            raise CommandParseError("scroll expects: scroll X Y DX DY")
-        return Command(
-            CommandKind.SCROLL,
-            stripped,
-            {
-                "x": _parse_int(rest[0], "X"),
-                "y": _parse_int(rest[1], "Y"),
-                "dx": _parse_int(rest[2], "DX"),
-                "dy": _parse_int(rest[3], "DY"),
-            },
-        )
+        if len(rest) not in (4, 5):
+            raise CommandParseError("scroll expects: scroll X Y DX DY [mod=...]")
+        sargs: dict[str, Any] = {
+            "x": _parse_int(rest[0], "X"),
+            "y": _parse_int(rest[1], "Y"),
+            "dx": _parse_int(rest[2], "DX"),
+            "dy": _parse_int(rest[3], "DY"),
+        }
+        if len(rest) == 5:
+            if not rest[4].lower().startswith("mod="):
+                raise CommandParseError("scroll optional 5th argument must be mod=...")
+            sargs["modifiers"] = _parse_mod_arg(rest[4])
+        return Command(CommandKind.SCROLL, stripped, sargs)
 
     if verb == "hold":
         if rest and rest[0].lower() == "mouse":
@@ -707,9 +890,13 @@ class CommandStreamGuard:
         """Return (allowed, rejection_reason)."""
         t = time.monotonic() if now is None else now
 
-        # Deduplicate mutating pointer/AX clicks within the retry window
-        if cmd.kind in {CommandKind.CLICK, CommandKind.VISUAL_CLICK, CommandKind.PIXEL_CLICK, CommandKind.DOUBLE,
-                        CommandKind.AX_PRESS, *REVIEWED_GESTURES}:
+        # Deduplicate mutating pointer/AX clicks and manipulation gestures within the retry window
+        if cmd.kind in {
+            CommandKind.CLICK, CommandKind.VISUAL_CLICK, CommandKind.VISUAL_ACT,
+            CommandKind.PIXEL_CLICK, CommandKind.DOUBLE, CommandKind.AX_PRESS,
+            CommandKind.CROSS_DRAG, CommandKind.CANVAS, CommandKind.OPEN_URL,
+            CommandKind.OPEN_FOLDER, *REVIEWED_GESTURES,
+        }:
             fp = cmd.fingerprint
             prev = self._recent_actions.get(fp)
             if prev is not None and (t - prev) < self.dedupe_window_s:
