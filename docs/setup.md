@@ -6,7 +6,7 @@
 
 > **No published release exists yet.** Until a release is published on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), `install.sh` exits with a clear message pointing back to [Build from source](#build-from-source).
 
-Once a release exists, install on macOS 14+ without `sudo`:
+Once a release exists, install on **macOS 14+ (Apple silicon `arm64`)** without `sudo` or developer tools (Intel `x86_64` Macs should [build from source](#build-from-source) until an Intel release build is added):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Meraj-08/canopy/main/install.sh | bash

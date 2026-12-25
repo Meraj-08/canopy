@@ -22,6 +22,8 @@ PYTHON_RUNTIME_DIR="${CANOPY_PYTHON_RUNTIME_DIR:-}"
 SITE_PACKAGES_DIR="${CANOPY_SITE_PACKAGES_DIR:-}"
 SIGN_IDENTITY="${CANOPY_SIGN_IDENTITY:--}"
 BUNDLE_ID_PREFIX="${CANOPY_BUNDLE_ID_PREFIX:-dev.canopy}"
+APP_VERSION="${CANOPY_APP_VERSION:-0.1}"
+BUILD_NUMBER="${CANOPY_BUILD_NUMBER:-1}"
 WHISPER_HELPER_ONLY="${CANOPY_WHISPER_HELPER_ONLY:-0}"
 WHISPER_HELPER_DIR="${CANOPY_WHISPER_HELPER_DIR:-}"
 WHISPER_EXPECTED_SHA256="${CANOPY_WHISPER_SHA256:-}"
@@ -64,6 +66,8 @@ Options:
 Environment variables:
   CANOPY_SIGN_IDENTITY       Signing identity (default: "-" for ad-hoc).
   CANOPY_BUNDLE_ID_PREFIX    Bundle identifier prefix (default: "dev.canopy").
+  CANOPY_APP_VERSION         CFBundleShortVersionString & runtime manifest version (default: "0.1").
+  CANOPY_BUILD_NUMBER        CFBundleVersion build number (default: "1").
   CANOPY_PYTHON_RUNTIME_DIR  Optional relocatable Python 3.11+ runtime directory.
   CANOPY_SITE_PACKAGES_DIR   Optional offline site-packages directory.
   CANOPY_STAGE_BRAIN         Set to 1 to stage brain/ into Canopy.app/Contents/Resources/brain.
@@ -1463,8 +1467,8 @@ for name in Canopy FieldNotes; do
 <key>CFBundleIdentifier</key><string>${BUNDLE_ID_PREFIX}.$name</string>
 <key>CFBundleName</key><string>$name</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
+<key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
@@ -1484,7 +1488,7 @@ PLIST
                 --repo-root "$REPO_ROOT"
                 --dest "$bundle/Contents/Resources"
                 --bundle-id "${BUNDLE_ID_PREFIX}.Canopy"
-                --bundle-version "0.1"
+                --bundle-version "$APP_VERSION"
                 --signing-class "$SIGN_CLASS"
                 --target-arch "$HOST_ARCH"
             )

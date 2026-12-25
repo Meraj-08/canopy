@@ -26,7 +26,7 @@
 
 > **No published release exists yet.** Until the first release is published, the installer reports that no release is available and points to [building from source](#build-and-verify-from-source).
 
-When a release is published on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), install Canopy on **macOS 14+** (Apple silicon or Intel) without `sudo`:
+When a release is published on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), install Canopy on **macOS 14+ (Apple silicon `arm64`)** without `sudo` or developer tools (Intel `x86_64` Macs should [build from source](#build-and-verify-from-source) until an Intel release build is added):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Meraj-08/canopy/main/install.sh | bash

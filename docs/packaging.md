@@ -274,15 +274,17 @@ All five clean-Mac human gates above remain **unverified** until executed on a c
 ### What the workflow produces
 
 - Runs `./scripts/bundle-test.sh` and `./scripts/dmg-test.sh` first.
-- Stages a relocatable Python 3.12 runtime with `httpx>=0.27.0` and `websockets>=12.0`.
+- Stages a pinned, relocatable `python-build-standalone` 3.12 `arm64` runtime (verified by SHA-256), installs `httpx>=0.27.0` and `websockets>=12.0`, strips test suites/caches/non-certifi `.pem` files, and checks `otool -L` to ensure no non-relocatable library paths remain.
+- Passes the release version (`CANOPY_APP_VERSION`) and build number (`CANOPY_BUILD_NUMBER`) to `scripts/bundle.sh` and verifies `Info.plist` matches before packaging.
 - Builds and verifies `Canopy.app` via `scripts/bundle.sh --check-no-mocks --verify-manifest --require-python`.
+- Currently builds **Apple silicon (`arm64`)** DMGs only (`macos-15` runner); Intel (`x86_64`) Macs should build from source.
 - Packages and verifies the DMG via `scripts/dmg.sh`:
   - `Canopy-<version>-<arch>.dmg` when Developer ID signing secrets are set (`--mode release`).
   - `Canopy-<version>-<arch>-adhoc.dmg` when signing secrets are absent (`--mode ad-hoc`), with honest first-open instructions in the draft release notes.
 - Generates an SPDX JSON SBOM (`Canopy-<version>-<arch>.spdx.json`) via `anchore/sbom-action`.
 - Generates and checks `SHA256SUMS` covering the DMG and SBOM.
 - Attests build provenance for the DMG, SBOM, and `SHA256SUMS` via `actions/attest-build-provenance`.
-- Creates a **draft** release (`draft: true`).
+- Creates a **draft** release (`draft: true`) pinned to `target_commitish: ${{ github.sha }}` (and fails early on manual runs if the tag already exists on a different commit).
 
 ### Optional signing and notarization secrets
 

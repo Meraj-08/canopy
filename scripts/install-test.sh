@@ -245,5 +245,25 @@ else
     fail "non-loopback base URL test failed (rc=$RC8): $OUT8"
 fi
 
+# Test 9: Installer does not depend on python3 (simulates clean Mac stub failure).
+STUB_BIN="$TMP_ROOT/stub-bin"
+mkdir -p "$STUB_BIN"
+cat > "$STUB_BIN/python3" <<'EOF'
+#!/bin/sh
+echo "xcode-select: note: No developer tools were found" >&2
+exit 1
+EOF
+chmod +x "$STUB_BIN/python3"
+HOME9="$TMP_ROOT/home9"
+INSTALL9="$HOME9/Applications"
+mkdir -p "$HOME9"
+OUT9="$(PATH="$STUB_BIN:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$HOME9" CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
+    bash "$INSTALL_SH" --install-dir "$INSTALL9" 2>&1)" && RC9=0 || RC9=$?
+if [[ "$RC9" -eq 0 && -f "$INSTALL9/Canopy.app/Contents/Resources/version.txt" ]]; then
+    pass "installs cleanly without python3 (uses built-in macOS tools only)"
+else
+    fail "no-python3 test failed (rc=$RC9): $OUT9"
+fi
+
 echo "Summary: ${PASS_COUNT} pass, ${FAIL_COUNT} fail"
 [[ "$FAIL_COUNT" -eq 0 ]]

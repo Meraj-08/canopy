@@ -212,78 +212,92 @@ if [[ ! "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
     exit 1
 fi
 
-# Parse release metadata and strictly validate asset URLs belong to this repo's releases.
+# Parse release metadata using built-in macOS JXA (no Xcode/CLT python3 stub required).
 PARSED_FILE="$TMP_WORK/parsed.tsv"
-/usr/bin/python3 - "$META_FILE" "$HOST_ARCH" "$DOWNLOAD_PREFIX" > "$PARSED_FILE" <<'PY'
-import json, sys
+if ! /usr/bin/osascript -l JavaScript - "$META_FILE" "$HOST_ARCH" "$DOWNLOAD_PREFIX" > "$PARSED_FILE" <<'JXA'
+ObjC.import("Foundation");
 
-meta_path, host_arch, allowed_prefix = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    with open(meta_path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-except Exception as exc:
-    print(f"Error: Could not parse release metadata: {exc}", file=sys.stderr)
-    sys.exit(1)
+function run(argv) {
+  var metaPath = argv[0];
+  var hostArch = argv[1];
+  var allowedPrefix = argv[2];
 
-if not isinstance(data, dict):
-    print("Error: Invalid release metadata format.", file=sys.stderr)
-    sys.exit(1)
+  var nsData = $.NSData.dataWithContentsOfFile(metaPath);
+  if (!nsData) {
+    throw new Error("Could not read release metadata file.");
+  }
+  var nsStr = $.NSString.alloc.initWithDataEncoding(nsData, $.NSUTF8StringEncoding);
+  var rawText = ObjC.unwrap(nsStr);
+  var data;
+  try {
+    data = JSON.parse(rawText);
+  } catch (e) {
+    throw new Error("Could not parse release metadata: " + e.message);
+  }
 
-if data.get("draft") is True:
-    print("No published Canopy release exists yet (only a draft was returned).", file=sys.stderr)
-    sys.exit(1)
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("Invalid release metadata format.");
+  }
+  if (data.draft === true) {
+    throw new Error("No published Canopy release exists yet (only a draft was returned).");
+  }
 
-tag = str(data.get("tag_name") or "").strip()
-assets = data.get("assets") or []
-if not isinstance(assets, list) or not assets:
-    print("No downloadable release files were found in the latest Canopy release.", file=sys.stderr)
-    sys.exit(1)
+  var tag = String(data.tag_name || "").trim();
+  var assets = data.assets;
+  if (!Array.isArray(assets) || assets.length === 0) {
+    throw new Error("No downloadable release files were found in the latest Canopy release.");
+  }
 
-dmg_candidates = []
-checksums_asset = None
-for asset in assets:
-    if not isinstance(asset, dict):
-        continue
-    name = str(asset.get("name") or "")
-    url = str(asset.get("browser_download_url") or "")
-    if not name or not url:
-        continue
-    if "/" in name or "\\" in name or ".." in name:
-        print(f"Error: Refusing unsafe asset filename '{name}'.", file=sys.stderr)
-        sys.exit(1)
-    if not url.startswith(allowed_prefix):
-        print(f"Error: Refusing download URL outside Canopy releases: {url}", file=sys.stderr)
-        sys.exit(1)
-    if name == "SHA256SUMS":
-        checksums_asset = (name, url)
-    elif name.lower().endswith(".dmg"):
-        dmg_candidates.append((name, url))
+  var dmgCandidates = [];
+  var checksumsAsset = null;
+  for (var i = 0; i < assets.length; i++) {
+    var asset = assets[i];
+    if (!asset || typeof asset !== "object") continue;
+    var name = String(asset.name || "");
+    var url = String(asset.browser_download_url || "");
+    if (!name || !url) continue;
+    if (name.indexOf("/") !== -1 || name.indexOf("\\") !== -1 || name.indexOf("..") !== -1) {
+      throw new Error("Refusing unsafe asset filename '" + name + "'.");
+    }
+    if (url.indexOf(allowedPrefix) !== 0) {
+      throw new Error("Refusing download URL outside Canopy releases: " + url);
+    }
+    if (name === "SHA256SUMS") {
+      checksumsAsset = { name: name, url: url };
+    } else if (name.toLowerCase().endsWith(".dmg")) {
+      dmgCandidates.push({ name: name, url: url });
+    }
+  }
 
-if not checksums_asset:
-    print("Error: Release is missing SHA256SUMS. Refusing to install without checksum verification.", file=sys.stderr)
-    sys.exit(1)
+  if (!checksumsAsset) {
+    throw new Error("Release is missing SHA256SUMS. Refusing to install without checksum verification.");
+  }
 
-# Prefer matching architecture DMG, then universal DMG.
-selected = None
-for name, url in dmg_candidates:
-    low = name.lower()
-    if host_arch in low:
-        selected = (name, url)
-        break
-if selected is None:
-    for name, url in dmg_candidates:
-        if "universal" in name.lower():
-            selected = (name, url)
-            break
+  var selected = null;
+  for (var j = 0; j < dmgCandidates.length; j++) {
+    if (dmgCandidates[j].name.toLowerCase().indexOf(hostArch) !== -1) {
+      selected = dmgCandidates[j];
+      break;
+    }
+  }
+  if (!selected) {
+    for (var k = 0; k < dmgCandidates.length; k++) {
+      if (dmgCandidates[k].name.toLowerCase().indexOf("universal") !== -1) {
+        selected = dmgCandidates[k];
+        break;
+      }
+    }
+  }
+  if (!selected) {
+    throw new Error("No Canopy macOS DMG for " + hostArch + " was found in release '" + tag + "'.");
+  }
 
-if selected is None:
-    print(f"Error: No Canopy macOS DMG for {host_arch} was found in release '{tag}'.", file=sys.stderr)
-    sys.exit(1)
-
-dmg_name, dmg_url = selected
-sum_name, sum_url = checksums_asset
-print(f"{tag}\t{dmg_name}\t{dmg_url}\t{sum_name}\t{sum_url}")
-PY
+  return [tag, selected.name, selected.url, checksumsAsset.name, checksumsAsset.url].join("\t");
+}
+JXA
+then
+    exit 1
+fi
 
 IFS=$'\t' read -r TAG DMG_NAME DMG_URL SUM_NAME SUM_URL < "$PARSED_FILE"
 
@@ -301,28 +315,35 @@ if ! "$CURL_BIN" -fsSL "${PROTO_ARGS[@]}" --max-redirs 5 --connect-timeout 15 --
     exit 1
 fi
 
-EXPECTED_SHA="$(/usr/bin/python3 - "$SUM_PATH" "$DMG_NAME" <<'PY'
-import re, sys
-sum_path, target = sys.argv[1], sys.argv[2]
-found = []
-with open(sum_path, "r", encoding="utf-8") as fh:
-    for raw in fh:
-        line = raw.strip()
-        if not line:
-            continue
-        m = re.match(r'^([0-9a-fA-F]{64})\s+\*?(.+)$', line)
-        if not m:
-            print("Error: Malformed SHA256SUMS line.", file=sys.stderr)
-            sys.exit(1)
-        digest, name = m.group(1).lower(), m.group(2).strip()
-        if name == target:
-            found.append(digest)
-if len(found) != 1:
-    print(f"Error: Expected exactly one SHA-256 entry for '{target}' in SHA256SUMS (found {len(found)}).", file=sys.stderr)
-    sys.exit(1)
-print(found[0])
-PY
-)"
+EXPECTED_SHA="$(awk -v target="$DMG_NAME" '
+    {
+        sub(/\r$/, "")
+        if ($0 ~ /^[[:space:]]*$/) next
+        line = $0
+        if (line !~ /^[0-9a-fA-F]{64}[[:space:]]+\*?[^[:space:]].*$/) {
+            print "Error: Malformed SHA256SUMS line." > "/dev/stderr"
+            bad = 1
+            exit 1
+        }
+        digest = tolower(substr(line, 1, 64))
+        rest = substr(line, 65)
+        sub(/^[[:space:]]+/, "", rest)
+        sub(/^\*/, "", rest)
+        sub(/[[:space:]]+$/, "", rest)
+        if (rest == target) {
+            count++
+            match_digest = digest
+        }
+    }
+    END {
+        if (bad) exit 1
+        if (count != 1) {
+            printf "Error: Expected exactly one SHA-256 entry for \x27%s\x27 in SHA256SUMS (found %d).\n", target, count > "/dev/stderr"
+            exit 1
+        }
+        print match_digest
+    }
+' "$SUM_PATH")"
 
 echo "Downloading ${DMG_NAME}..."
 DMG_PATH="$TMP_WORK/$DMG_NAME"

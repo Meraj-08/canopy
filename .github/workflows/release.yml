@@ -58,6 +58,19 @@ jobs:
             echo "Invalid version '$raw_version'. Expected semantic version such as 0.1.0 or v0.1.0." >&2
             exit 1
           fi
+          tag="v${version}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            # target_commitish is ignored for an existing tag, so fail early on mismatch.
+            existing_tag_sha="$(git ls-remote --tags origin "refs/tags/${tag}" "refs/tags/${tag}^{}" | awk '
+              /\^\{\}$/ { peeled=$1 }
+              !/\^\{\}$/ { direct=$1 }
+              END { print (peeled != "" ? peeled : direct) }
+            ')"
+            if [[ -n "$existing_tag_sha" && "$existing_tag_sha" != "$GITHUB_SHA" ]]; then
+              echo "Error: Tag '${tag}' already exists at ${existing_tag_sha}, which differs from ${GITHUB_SHA}." >&2
+              exit 1
+            fi
+          fi
           arch="$(uname -m)"
           if [[ "$HAS_CERT" == "true" ]]; then
             sign_mode="release"
@@ -70,7 +83,7 @@ jobs:
           mkdir -p dist-release
           {
             echo "version=${version}"
-            echo "tag=v${version}"
+            echo "tag=${tag}"
             echo "arch=${arch}"
             echo "has_signing=${HAS_CERT}"
             echo "has_notary=${HAS_NOTARY}"
@@ -87,14 +100,51 @@ jobs:
       - name: Stage relocatable Python runtime and dependencies
         run: |
           set -euo pipefail
-          py_prefix="$(python3 -c 'import sys; print(sys.base_prefix)')"
+          pbs_url="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only.tar.gz"
+          pbs_sha256="8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4"
+          pbs_tar="$RUNNER_TEMP/cpython-3.12-arm64.tar.gz"
           runtime_dir="$RUNNER_TEMP/python-runtime"
           site_dir="$RUNNER_TEMP/site-packages"
-          rm -rf "$runtime_dir" "$site_dir"
-          cp -R "$py_prefix" "$runtime_dir"
-          mkdir -p "$site_dir"
-          python3 -m pip install --no-input --upgrade pip
-          python3 -m pip install --no-input --target "$site_dir" "httpx>=0.27.0" "websockets>=12.0"
+          rm -rf "$runtime_dir" "$site_dir" "$pbs_tar"
+          curl -fsSL --proto '=https' --proto-redir '=https' -o "$pbs_tar" "$pbs_url"
+          actual_sha256="$(shasum -a 256 "$pbs_tar" | awk '{print tolower($1)}')"
+          if [[ "$actual_sha256" != "$pbs_sha256" ]]; then
+            echo "Error: SHA-256 mismatch for python-build-standalone archive." >&2
+            echo "  Expected: $pbs_sha256" >&2
+            echo "  Actual:   $actual_sha256" >&2
+            exit 1
+          fi
+          mkdir -p "$runtime_dir" "$site_dir"
+          tar -xzf "$pbs_tar" --strip-components=1 -C "$runtime_dir"
+          rm -f "$pbs_tar"
+
+          # Install runtime dependencies declared in brain/pyproject.toml.
+          "$runtime_dir/bin/python3" -m pip install --no-input --target "$site_dir" "httpx>=0.27.0" "websockets>=12.0"
+
+          # Remove test suites, caches, and non-certifi .pem files rejected by bundle-stage-runtime.sh.
+          for root in "$runtime_dir" "$site_dir"; do
+            find "$root" -type d \( -name tests -o -name test -o -name idle_test -o -name __pycache__ -o -name .pytest_cache \) -prune -exec rm -rf {} +
+            find "$root" -type f \( -name 'test_*.py' -o -name '*.pyc' -o -name '*.pyo' \) -delete
+            find "$root" -type f -name '*.pem' ! -path '*/certifi/*' -delete
+          done
+
+          # Fail if any staged Python binary or shared library links outside bundle/system paths.
+          bad_deps=0
+          while IFS= read -r -d '' bin_file; do
+            while IFS= read -r dep; do
+              [[ -z "$dep" ]] && continue
+              case "$dep" in
+                @executable_path/*|@loader_path/*|@rpath/*|/usr/lib/*|/System/Library/*) ;;
+                *)
+                  echo "Error: Non-relocatable library reference in ${bin_file}: ${dep}" >&2
+                  bad_deps=1
+                  ;;
+              esac
+            done < <(otool -L "$bin_file" 2>/dev/null | tail -n +2 | awk '{print $1}')
+          done < <(find "$runtime_dir" "$site_dir" -type f \( -path '*/bin/python*' -o -name '*.dylib' -o -name '*.so' \) -print0)
+          if [[ "$bad_deps" -ne 0 ]]; then
+            exit 1
+          fi
 
       - name: Import Developer ID certificate into temporary keychain
         if: ${{ steps.meta.outputs.has_signing == 'true' }}
@@ -122,6 +172,8 @@ jobs:
         env:
           HAS_SIGNING: ${{ steps.meta.outputs.has_signing }}
           APPLE_DEVELOPER_ID_APPLICATION: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           if [[ "$HAS_SIGNING" == "true" ]]; then
@@ -129,6 +181,8 @@ jobs:
           else
             export CANOPY_SIGN_IDENTITY="-"
           fi
+          export CANOPY_APP_VERSION="$VERSION"
+          export CANOPY_BUILD_NUMBER="$BUILD_NUMBER"
           ./scripts/bundle.sh \
             --python-runtime "$RUNNER_TEMP/python-runtime" \
             --site-packages "$RUNNER_TEMP/site-packages" \
@@ -136,6 +190,12 @@ jobs:
           rm -rf "$RUNNER_TEMP/release-bundle"
           mkdir -p "$RUNNER_TEMP/release-bundle"
           ditto dist/Canopy.app "$RUNNER_TEMP/release-bundle/Canopy.app"
+          actual_short_ver="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$RUNNER_TEMP/release-bundle/Canopy.app/Contents/Info.plist")"
+          actual_build_num="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$RUNNER_TEMP/release-bundle/Canopy.app/Contents/Info.plist")"
+          if [[ "$actual_short_ver" != "$VERSION" || "$actual_build_num" != "$BUILD_NUMBER" ]]; then
+            echo "Error: Built Info.plist version mismatch (expected ${VERSION} (${BUILD_NUMBER}), got ${actual_short_ver} (${actual_build_num}))." >&2
+            exit 1
+          fi
           ./scripts/bundle.sh \
             --verify-only \
             --bundle-dir "$RUNNER_TEMP/release-bundle" \
@@ -270,6 +330,7 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: Canopy ${{ steps.meta.outputs.tag }}
           draft: true
           prerelease: false
