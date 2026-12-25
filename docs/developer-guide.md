@@ -26,7 +26,7 @@ For integration runs see the [Makefile](../Makefile) and [Swift wrapper](../scri
 
 In [this macOS run](https://github.com/Meraj-08/canopy/actions/runs/50769389873/job/156668018398), two [engine probes](../Tests/CanopyEngineTests/EngineTests.swift) finished after 12.96 seconds with one observation each. Check the first blocked event against the [goal deadline](../Sources/CanopyEngine/Engine.swift) before debugging downstream action counts. The [offline HUD test](../Tests/CanopyTests/LiveSessionRuntimeTests.swift) separately reached its 15-second wait with a request still running. A shared cause remains unconfirmed.
 
-The [macOS workflow](../.github/workflows/ci.yml) now uses one build job and serial tests. Keep the goal deadlines intact. With the Brain environment active, isolate the failing cases, then compare with the full suite. Without the Python executable the HUD test skips.
+The [macOS workflow](../.github/workflows/ci.yml) runs its tests serially. Keep the goal deadlines intact. With the Brain environment active, isolate the failing cases, then compare with the full suite. Without the Python executable the HUD test skips.
 
 ```sh
 export PYTHONPATH=brain/src
