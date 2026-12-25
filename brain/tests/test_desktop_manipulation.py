@@ -238,6 +238,7 @@ class TestArea3ComplexCombosAndOpenTargets(unittest.TestCase):
             "http://[0:0:0:0:0:0:0:1]/admin",
             "http://[::]/",
             "http://[fe80::1]/",
+            "http://[fe80::1%25en0]/",
             "http://[fc00::1]/",
             "http://[fd12:3456::1]/",
             "http://[::ffff:127.0.0.1]/",
@@ -276,6 +277,8 @@ class TestArea3ComplexCombosAndOpenTargets(unittest.TestCase):
         self.assertEqual(gate.evaluate(url_cmd, mode=ExecutionMode.BACKGROUND, active_app="com.apple.Safari").decision, SafetyDecision.DENY)
         bad_url_cmd = parse_command('open_url "javascript:alert(1)"')
         self.assertEqual(gate.evaluate(bad_url_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.Safari").decision, SafetyDecision.DENY)
+        zone_url_cmd = parse_command('open_url "http://[fe80::1%25en0]/"')
+        self.assertEqual(gate.evaluate(zone_url_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.Safari").decision, SafetyDecision.DENY)
 
         folder_cmd = parse_command('open_folder "~/Documents/Reports"')
         self.assertEqual(gate.evaluate(folder_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.finder").decision, SafetyDecision.CONFIRM)

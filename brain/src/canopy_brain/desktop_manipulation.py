@@ -550,7 +550,7 @@ class MultiDisplayLayout:
 
 
 def is_private_or_loopback_host(host: str) -> bool:
-    clean = host.strip().strip("[]").lower()
+    clean = host.strip().strip("[]").lower().split("%", 1)[0]
     if clean in _BLOCKED_HOSTS or clean.endswith(".local") or clean.endswith(".internal"):
         return True
     try:
