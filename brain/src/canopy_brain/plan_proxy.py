@@ -220,7 +220,7 @@ class PlanProxy:
         self._stop()
 
     async def _serve(self, reader, writer):
-        established = False
+        established = checked = False
         upstream = None
         relays = []
         try:
@@ -247,6 +247,7 @@ class PlanProxy:
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
                 hello = await _checked_hello(reader, host)
+                checked = True
                 remote, upstream = await _connect(host)
                 upstream.write(hello)
                 await upstream.drain()
@@ -254,8 +255,12 @@ class PlanProxy:
             relays = [asyncio.create_task(_relay(reader, upstream)),
                       asyncio.create_task(_relay(remote, writer))]
             await asyncio.gather(*relays)
-        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
-            if established:
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
+            if checked and isinstance(error, OSError):
+                # The network failed on an approved host. Close only this
+                # tunnel, so Codex can retry or report being offline.
+                _LOG.info("%s 443 connection failed", host)
+            elif established:
                 self._refuse(host)
             else:
                 writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
