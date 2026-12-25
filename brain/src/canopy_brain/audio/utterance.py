@@ -10,6 +10,7 @@ from enum import Enum
 from ..guardrails import VoiceEvidence
 from ..instant import match_instant_command
 from ..multilingual import correction_date, detect_language, is_urgent_stop, split_wake_prefix, written_reply
+from ..risk_words import is_consequential_request
 
 
 class VoiceIntentKind(str, Enum):
@@ -75,9 +76,6 @@ _UNRESOLVED_TARGET = re.compile(
     r"(?:it|this|that|something|things?|whatever|the (?:app|button|file|window|thing))|"
     r"(?:ये|वो|इसे|उसे|यह|वह|ye|woh|isko|usko) (?:खोलो|दिखाओ|kholo|dikhao))$", re.I,
 )
-_CONSEQUENTIAL_REQUEST = re.compile(
-    r"^(?:please[, ]+)?(?:send|publish|post|delete|buy|purchase|pay|transfer|submit)\s+\S", re.I,
-)
 _COMMAND_NEGATION = re.compile(r"(?:^| )(?:नहीं|मत|nahi|nahin|mat)$", re.I)
 
 
@@ -128,7 +126,8 @@ def classify_utterance(
     # An exact risky verb or unresolved target can only tighten the route.
     # Dictation without an address remains literal and still needs full evidence.
     if (awake or context.push_to_talk) and (
-        _UNRESOLVED_TARGET.fullmatch(clean) or _CONSEQUENTIAL_REQUEST.match(clean)
+        _UNRESOLVED_TARGET.fullmatch(clean)
+        or (not _DICTATION_PREFIX.match(text) and is_consequential_request(clean))
     ):
         return confirm("requires_written_confirmation")
     if reason := context.evidence.rejection_reason():

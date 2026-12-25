@@ -25,7 +25,8 @@ CLOUD = DecisionConfig("openai:gpt-6-luna", allow_text=True, allow_paid=True)
 STRUCTURED = DecisionConfig("structured:vllm:fixture/model", allow_text=True)
 SPEECH = {"transcript": "Canopy open Notes"}
 CLAIM = {"expect": "Notes", "actual": "Canopy opened Notes"}
-ACTION = {"line": "click #1", "element_label": "Share"}
+# Share is now caught locally by Tier-1 risk rules, so use an ambiguous label to exercise Tier-2.
+ACTION = {"line": "click #1", "element_label": "Export"}
 
 
 def decisions(answer):

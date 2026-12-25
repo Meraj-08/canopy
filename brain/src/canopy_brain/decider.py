@@ -20,6 +20,7 @@ from .egress import EgressPolicy
 from .guardrails import PrivacyShieldScrubber, normalize_obfuscated_text
 from .multilingual import correction_date, is_urgent_stop
 from .providers import BudgetExceededError, BudgetGuard, SharingOffError
+from .risk_words import HighRiskTextMatcher
 from .safety import PrivacyShield
 
 
@@ -55,10 +56,7 @@ ACTIONABLE_SPEECH_RE = re.compile(
     re.IGNORECASE,
 )
 
-HIGH_RISK_TEXT_RE = re.compile(
-    r"\b(delete|erase|rm\s+-rf|send\s+(email|message)|transfer|pay|purchase|wire|submit\s+order|drop\s+table)\b",
-    re.IGNORECASE,
-)
+HIGH_RISK_TEXT_RE = HighRiskTextMatcher()
 
 
 # Never add IS_FOR_ME. Speech that may not be meant for Pip is only judged on this Mac.
