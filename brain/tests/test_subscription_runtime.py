@@ -19,7 +19,7 @@ from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, make_owner
 from canopy_brain.provider_routes import AcpSession, Billing, Capability, Identity, ModelOffer, RouteEvidence
 from canopy_brain.providers import ImageRouteError, ModelRouter, PriceUnknownError, parse_provider_spec
 from canopy_brain.server import BrainSession, CanopyBrainServer
-from canopy_brain.subscription import SubscriptionError, bridge
+from canopy_brain.subscription import SubscriptionError, bridge, open_adapter
 from canopy_brain.subscription_isolation import async_provider_lock, ensure_provider_profile
 
 PRIMARY = "codex-acp"
@@ -230,6 +230,33 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompts, [])
         self.assertEqual(len(children), 100)
         self.assertTrue(all(child.returncode is not None for child in children))
+
+    async def test_stop_during_cleanup_still_finishes_the_cleanup(self):
+        closing, release, closed = asyncio.Event(), asyncio.Event(), []
+        mock = adapter(PRIMARY)
+
+        async def aclose():
+            closing.set()
+            await release.wait()
+            closed.append(1)
+
+        mock.aclose.side_effect = aclose
+
+        async def use():
+            async with open_adapter(PRIMARY):
+                pass
+
+        with patch("canopy_brain.subscription.make_adapter", return_value=mock):
+            task = asyncio.create_task(use())
+            await closing.wait()
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(closed, [1])
 
     async def test_sign_out_runs_only_the_providers_own_hook(self):
         for module in (subscription_antigravity, subscription_codex, subscription_grok):
