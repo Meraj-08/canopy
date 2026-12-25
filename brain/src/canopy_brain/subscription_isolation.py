@@ -86,7 +86,8 @@ class ProviderProfile:
 
     @property
     def agy_app_data_dir(self) -> Path:
-        return self.root / "app-data"
+        # agy takes this as a name relative to --gemini-dir and refuses an absolute path.
+        return self.agy_gemini_dir / "app-data"
 
     @property
     def grok_home(self) -> Path:
@@ -221,8 +222,7 @@ def ensure_provider_profile(
         if canonical == "codex-app-server":
             _open_or_create_dir_chain(root, ("home", ".codex"), private_from_index=0)
         elif canonical == "antigravity-acp":
-            _open_or_create_dir_chain(root, ("gemini",), private_from_index=0)
-            _open_or_create_dir_chain(root, ("app-data",), private_from_index=0)
+            _open_or_create_dir_chain(root, ("gemini", "app-data"), private_from_index=0)
         elif canonical == "grok-acp":
             _open_or_create_dir_chain(root, ("home", ".grok"), private_from_index=0)
 
