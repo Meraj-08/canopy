@@ -511,6 +511,26 @@ class PlannerFeedbackSharing(SharingFixture):
         self.assertEqual(vendor, "ollama")
         self.assertIn(b"Holiday plan.txt", body)
 
+    async def test_unsent_prefix_and_goal_incomplete_feedback(self):
+        s = self.session("openai")
+        rows = [
+            dict(action="ax_press", ref=2, status="stale",
+                 evidence="No input sent. Blocked on Holiday plan.txt"),
+            dict(action="done", status="incomplete",
+                 evidence=("No input sent. Some requested steps are not confirmed. "
+                           "Not confirmed: Open the draft. "
+                           "Do only what has not run yet and never repeat a step. If you cannot, use say.")),
+            dict(action="done", status="incomplete",
+                 evidence=("No input sent. Some requested steps are not confirmed. "
+                           "Not confirmed: Holiday plan.txt. "
+                           "Do only what has not run yet and never repeat a step. If you cannot, use say.")),
+        ]
+        await self.send(s, rows)
+        _, body = self.requests[0]
+        self.assertIn(b"No input sent. Checked on this Mac. The words stay there.", body)
+        self.assertIn(b"Not confirmed: Open the draft.", body)
+        self.assertNotIn(b"Holiday plan.txt", body)
+
 
 class AppNotes(SharingFixture):
     NOTE = "Always use the blue template"

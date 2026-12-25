@@ -255,6 +255,25 @@ _FIXED_PLANNER_EVIDENCE = (
 )
 
 
+_INCOMPLETE_EVIDENCE = re.compile(
+    r"No input sent\. (?:Some requested steps are not confirmed\.|The verified steps do not cover the whole request\.)"
+    r"(?: Not confirmed: (?P<missing>.+)\.)?"
+    r" Do only what has not run yet and never repeat a step\. If you cannot, use say\."
+)
+
+
+def _is_goal_incomplete_evidence(goal: str, raw: dict, evidence: str) -> bool:
+    if raw.get("action") != "done" or raw.get("status") != "incomplete":
+        return False
+    match = _INCOMPLETE_EVIDENCE.fullmatch(evidence)
+    if not match:
+        return False
+    missing = match.group("missing")
+    if not missing:
+        return True
+    return all(part in goal for part in missing.split("; "))
+
+
 def _feedback_without_screen_text(goal: str, rows: list[dict]) -> list[dict]:
     """Filter planner feedback the same way result checks filter receipts."""
     filtered = without_screen_text(goal, rows)
@@ -266,12 +285,17 @@ def _feedback_without_screen_text(goal: str, rows: list[dict]) -> list[dict]:
         if raw.get("action") == "open" and raw.get("target") is not None:
             kept["target"] = raw["target"]
         evidence = raw.get("evidence")
-        if isinstance(evidence, str) and evidence in _FIXED_PLANNER_EVIDENCE:
+        if isinstance(evidence, str) and (
+            evidence in _FIXED_PLANNER_EVIDENCE
+            or _is_goal_incomplete_evidence(goal, raw, evidence)
+        ):
             kept["evidence"] = evidence
         elif isinstance(evidence, str) and evidence.startswith("No input sent. "):
             inner = evidence[len("No input sent. "):]
             if _FIXED_EVIDENCE.fullmatch(inner):
                 kept["evidence"] = evidence
+            else:
+                kept["evidence"] = "No input sent. Checked on this Mac. The words stay there."
         result.append(kept)
     return result
 
