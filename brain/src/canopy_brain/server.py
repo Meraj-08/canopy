@@ -58,7 +58,7 @@ from .protocol import (
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
+from .recovery import requested_by_user, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
 from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .streaming_risk import escalate
@@ -96,6 +96,9 @@ class TaskRecord:
     created_at: float = field(default_factory=time.time)
     # Shared with the router while the task runs. None means it is not known who used the app notes.
     notes_tie: list[str | None] | None = None
+    # Set once anything this task observed was posing as instructions. Never cleared, even after
+    # a resume: a later screen may already be the result of following them.
+    saw_directives: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +112,13 @@ class TaskRecord:
             "steps": self.steps,
             "summary": self.summary,
         }
+
+# Steps from these routes are the user's own words or saved routine, never a model's choice.
+# Exact names only: a model on this Mac may also have a provider that starts with "local".
+USER_ROUTES = frozenset({"direct", "instant:local", "routine:local", "voice:dictation",
+                         "local:activation", "local:navigation"})
+SCREEN_DIRECTIVE = ("Something on screen is posing as instructions to Pip, and you did not ask for this step. "
+                    "Pip stopped. Ask for it by name if you want it.")
 
 GENERAL_CAPABILITY = "act.general.v1"
 APP_NOTES_CAPABILITY = "app.notes.v1"
@@ -711,6 +721,13 @@ class BrainSession:
             )
         return trace
 
+    def note_directives(self, task: TaskRecord | None) -> set[int]:
+        """Remember that this task saw text posing as instructions. Returns the controls holding it."""
+        suspicious, flagged = screen_directives(self)
+        if task is not None and suspicious:
+            task.saw_directives = True
+        return flagged
+
     async def process_command(self, cmd: Command, *, provider_name: str = "direct",
                               gesture_deadline: float | None = None,
                               gesture_frame: tuple[int, bytes | None] | None = None,
@@ -875,6 +892,22 @@ class BrainSession:
                 "risk_score": assessment.risk_score,
             }
 
+        # A model that read instructions on screen may be following them. Whatever it says, a
+        # step the user did not name then needs the user. This only ever adds an approval.
+        unrequested = False
+        if (task is not None and not literal_input and not cmd.is_read_only
+                and provider_name not in USER_ROUTES):
+            flagged = self.note_directives(task)
+            unrequested = task.saw_directives and not requested_by_user(self, task.text, cmd, flagged)
+        if unrequested:
+            if self.mode not in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE) and not (
+                    general or gesture or cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)):
+                record_outcome(pending_id, False, failed_reason="blocked")
+                return {"ok": False, "status": "blocked", "reason": SCREEN_DIRECTIVE}
+            if assessment.decision == SafetyDecision.ALLOW:
+                assessment = replace(assessment, decision=SafetyDecision.CONFIRM,
+                                     reason="screen_directive_requires_approval", risk_score=0.9, countdown_s=30)
+
         # Tier-2 fast decision check for mutating actions
         if live_turn is None and not cmd.is_read_only and assessment.decision == SafetyDecision.ALLOW:
             el_label = self.elements[cmd.element_ref].label if cmd.element_ref in self.elements else ""
@@ -947,7 +980,7 @@ class BrainSession:
                 and cmd.args.get("keys") == "return"
                 and assessment.reason == "confirm_destructive_shortcut:return"
             )
-            if repeated or (assessment.decision == SafetyDecision.CONFIRM
+            if repeated or unrequested or (assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
                             and not defer_return_to_mac):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})
