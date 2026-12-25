@@ -338,6 +338,44 @@ public final class DesktopActionExecutor {
         gestureAppearance = GestureAppearance(frame, revision: stream.currentLayoutRevision)
     }
 
+    /// Identifies the observation that a later picture belongs to.
+    package var visualScopeID: UUID? { visualFrame?.1 == captureGeneration ? lastObservation?.scopeID : nil }
+
+    /// A later picture may stand in for the bound one only while the window still has the same
+    /// controls and nothing private. Looks at Accessibility again without changing any reference.
+    package func canReplaceVisualFrame(with frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
+        func scopeIsCurrent() -> Bool {
+            captureScope()?.invalidationReason(comparedTo: frame.scope) == nil && captureScope() != nil
+        }
+        guard canAdvance(to: frame, stream: stream), scopeIsCurrent(), let app, let window,
+              let bundle = app.bundleIdentifier, let before = lastObservation,
+              let fresh = rescanForReidentification(target: app, window: window, bundle: bundle),
+              !fresh.sensitive else { return false }
+        return Self.describesSameControls(before, fresh.observation) && scopeIsCurrent()
+            && canAdvance(to: frame, stream: stream)
+    }
+
+    static func describesSameControls(_ before: DesktopObservation, _ after: DesktopObservation) -> Bool {
+        before.bundleID == after.bundleID && before.scopeID == after.scopeID
+            && before.scanStatus == AXScanStatus.complete.rawValue && after.scanStatus == before.scanStatus
+            && before.layer == after.layer && before.elements == after.elements
+    }
+
+    /// Keep the capture generation: the Brain accepted this picture for the same binding.
+    package func replaceVisualFrame(with frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
+        guard canAdvance(to: frame, stream: stream) else { return false }
+        visualFrame = (VisualFrameBinding(frame, layoutRevision: stream.currentLayoutRevision), captureGeneration)
+        gestureAppearance = GestureAppearance(frame, revision: stream.currentLayoutRevision)
+        return true
+    }
+
+    private func canAdvance(to frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
+        guard let (bound, generation) = visualFrame, generation == captureGeneration, visualStream === stream,
+              !captureHeld, !scopeRevoked, !invalidated, !visualHold, !requiresHuman, !hasSensitiveContent,
+              mediaRequirement == .imageRequired, frame.scope == boundScope else { return false }
+        return bound.canAdvance(to: frame, layoutRevision: stream.currentLayoutRevision)
+    }
+
     /// Poll for an effect, never repeat the input. A missing or changed
     /// document, transient layer or unsafe scan ends the wait immediately.
     package func waitForLessonEffect(_ expected: String, replacing prior: String? = nil) async -> DesktopObservation? {
@@ -1008,7 +1046,7 @@ public final class DesktopActionExecutor {
         window win: AXUIElement,
         bundle: String
     ) -> (observation: DesktopObservation, scope: WindowCaptureScope,
-          unshaped: [Int: AXElementSnapshot], ancestries: [Int: [AXUIElement]])? {
+          unshaped: [Int: AXElementSnapshot], ancestries: [Int: [AXUIElement]], sensitive: Bool)? {
         guard !requiresHuman, !visualHold, layerStatus == .complete,
               let currentBounds = AXTreeCrawler.frameAttribute(win) else { return nil }
         let currentDisplay = DisplayGeometry.containing(windowBounds: currentBounds,
@@ -1071,7 +1109,7 @@ public final class DesktopActionExecutor {
                 unshaped[snapshot.ref] = snapshot
             }
         ) else { return nil }
-        return (observation, currentScope, unshaped, ancestries)
+        return (observation, currentScope, unshaped, ancestries, !found.worded.isEmpty)
     }
 
     private func children(_ element: AXUIElement, limit: Int) -> (nodes: [AXUIElement], status: AXScanStatus) {

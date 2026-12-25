@@ -20,6 +20,13 @@ struct VisualFrameBinding: Sendable {
             (0...WindowFrameCache.maxAge).contains(now - timestamp)
     }
 
+    /// Same window, source and layout, and strictly newer.
+    func canAdvance(to frame: CapturedObservationFrame, layoutRevision: UInt64) -> Bool {
+        self.layoutRevision == layoutRevision && frame.captureGeneration == captureGeneration
+            && frame.scope == scope && frame.seq > seq && frame.timestamp > timestamp
+            && frame.imageSizePx == imageSizePx && !frame.jpeg.isEmpty && frame.sample.count == 256
+    }
+
     init(_ frame: CapturedObservationFrame, layoutRevision: UInt64) {
         seq = frame.seq
         scope = frame.scope

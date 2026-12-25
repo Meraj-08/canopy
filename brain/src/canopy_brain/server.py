@@ -27,6 +27,7 @@ from .audio import LocalWhisperSTT, WhisperCppServerSTT, route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
+from .capture.vision import VISION_CAPABILITY, VisualMemory
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
                        GENERAL_STEPS, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
@@ -47,6 +48,7 @@ from .realtime import (
 )
 from .protocol import (
     AXElement,
+    BinaryFrame,
     CaptureBinding,
     DisplayInfo,
     Envelope,
@@ -232,6 +234,7 @@ class BrainSession:
         self.frame_observation = -1
         self.latest_frame_seq: int = 0
         self.latest_frame_jpeg: bytes | None = None
+        self.vision = VisualMemory()
         self.mic_authorized: bool = False
         self.screen_authorized: bool = False
         self.window_shared = False  # For guidance only. Never grants access to an observation.
@@ -479,6 +482,7 @@ class BrainSession:
         invalidate_review: bool = True,
     ) -> int:
         self.window_text = None
+        self.vision.clear()
         self.capture_held = True
         self.capture_hold_reason = reason
         self.capture_generation = max(self.capture_generation + 1, int(new_generation or 0))
@@ -502,6 +506,7 @@ class BrainSession:
     def revoke_capture_scope(self, reason: str = "scope_revoked") -> int:
         self.scroll_memory = ScrollFollowupMemory()
         self.window_text = None
+        self.vision.clear()
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
@@ -655,6 +660,10 @@ class BrainSession:
             self.omission_reason = omission_reason
         else:
             self.omission_reason = omission_reason
+        # Earlier pictures live only while every observation still allows pictures.
+        if (not self.screen_authorized or self.omission_reason or self.scope_revoked or self.capture_held
+                or self.media_requirement != MediaRequirement.IMAGE_REQUIRED):
+            self.vision.clear()
 
     def guide_markers(self, outcome: dict[str, Any], observation: int, revision: str | None):
         """Return only approved Guide previews anchored to the original AX snapshot."""
@@ -705,8 +714,54 @@ class BrainSession:
             self.frame_observation = self.observation_id
             self.latest_frame_seq = frame.seq
             self.latest_frame_jpeg = frame.payload
+            if scope := self._vision_scope():
+                self.vision.remember(seq=frame.seq, ts=frame.ts, jpeg=frame.payload, scope=scope,
+                                     now=time.monotonic(), later=False)
             return {"kind": "screen_frame", "seq": frame.seq, "bytes": len(frame.payload)}
         return {"kind": frame.kind.name.lower(), "seq": frame.seq, "bytes": len(frame.payload)}
+
+    def _vision_scope(self) -> tuple | None:
+        """The one shared window that pictures may be compared across."""
+        if not (self.vision.enabled and self.active_app and self.scope_id and self.visual_binding_complete
+                and self.screen_authorized):
+            return None
+        return self.active_app, self.scope_id, self.observed_window_id, self.bound_display_id
+
+    def ingest_later_frame(self, frame: BinaryFrame, meta: dict[str, Any]) -> str | None:
+        """Replace the picture of the current observation. Returns why it was refused, or None.
+
+        The Accessibility binding stays as it is, so nothing here can widen the shared window
+        or authorize an action. A decision made from the previous picture is retired instead.
+        """
+        def reason() -> str | None:
+            if not self.vision.enabled:
+                return "unsupported"
+            if (self.stopped or self.capture_held or self.scope_revoked or self.has_secure_control()
+                    or self.omission_reason is not None or not self.screen_authorized or not self.window_shared
+                    or self.media_requirement != MediaRequirement.IMAGE_REQUIRED
+                    or self.live.state == LiveState.STOPPED or private_window(self)):
+                return "capture_blocked"
+            if (self.observation_invalidated.is_set() or self._vision_scope() is None
+                    or self.frame_observation != self.observation_id or not self.latest_frame_jpeg
+                    or any(type(meta.get(key)) is not type(value) or meta[key] != value for key, value in (
+                        ("scope_id", self.scope_id), ("capture_generation", self.capture_generation),
+                        ("window_id", self.observed_window_id), ("display_id", self.bound_display_id),
+                        ("base_seq", self.latest_frame_seq)))):
+                return "stale_observation"
+            # The Mac is acting on, or asking about, the picture it already bound.
+            pending = getattr(self.desktop, "pending", None)
+            if self.pending_effect or self.review or (pending and not pending[1].done()):
+                return "action_pending"
+            return self.vision.refusal(seq=frame.seq, ts=frame.ts, jpeg=frame.payload,
+                                       latest_seq=self.latest_frame_seq, wall=time.time(), now=time.monotonic())
+
+        if refused := reason():
+            return self.vision.drop(refused)
+        self.latest_frame_seq = frame.seq
+        self.latest_frame_jpeg = frame.payload
+        self.vision.remember(seq=frame.seq, ts=frame.ts, jpeg=frame.payload, scope=self._vision_scope(),
+                             now=time.monotonic(), later=True)
+        return None
 
     def _make_trace(
         self,
@@ -824,6 +879,8 @@ class BrainSession:
             return {"ok": False, "status": "blocked", "reason": "Matched window image required"}
         proposed_mode = self.mode
         proposed_revision = (self.observation_id, self.active_app, proposed_mode, self.scope_id, self.target_app)
+        # The permit names the newest picture, so it must still be the one this step was decided from.
+        proposed_picture = self.vision.revision
         binding = self.current_capture_binding()
         if "snapshot_readiness" not in trace.events and (self.active_app or self.elements):
             trace.mark("snapshot_readiness")
@@ -960,7 +1017,8 @@ class BrainSession:
             if (assessment.decision != SafetyDecision.CONFIRM or not gesture_ready()
                     or target != self.active_app or cmd != parse_command(cmd.raw)):
                 record_outcome(pending_id, False, failed_reason="stale")
-                return {"ok": False, "status": "stale", "reason": "Gesture review context changed"}
+                return {"ok": False, "status": "stale", "reason": "Gesture review context changed",
+                        "superseded": self.vision.revision != proposed_picture}
             cmd_id = self.next_cmd_id()
         elif lesson_press:
             # Only Lesson.press can supply this local, expiring decision. The
@@ -1025,6 +1083,10 @@ class BrainSession:
                 or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
+        if not cmd.is_read_only and self.vision.revision != proposed_picture:
+            record_outcome(cmd_id, False, failed_reason="stale")
+            return {"ok": False, "status": "stale", "reason": "The window image changed before dispatch",
+                    "superseded": True}
         # Check after all awaited policy work, immediately before signing.
         if not cmd.is_read_only and self.pending_effect:
             record_outcome(cmd_id, False, failed_reason="handoff")
@@ -1304,6 +1366,7 @@ class BrainSession:
         screened, redactions = self.privacy.scrub_request(goal)
         if redactions:
             return self.private_request_stop()
+        self.vision.forget_earlier()
         task.text = screened
         task.resume_id = str(uuid.uuid4())
         task.status = "running"
@@ -1324,9 +1387,12 @@ class BrainSession:
         except BudgetExceededError:
             task.status, task.summary = "blocked", "User spend or token limit reached"
             return dict(task=task.to_dict())
-        with self.router.task_scope(notes_company) as task.notes_tie:
-            return await run_live_plan(self, task, task.text, redactions,
-                                       max_turns=128 - task.attempts, deadline=1200 - task.active_seconds, resuming=True)
+        try:
+            with self.router.task_scope(notes_company) as task.notes_tie:
+                return await run_live_plan(self, task, task.text, redactions, max_turns=128 - task.attempts,
+                                           deadline=1200 - task.active_seconds, resuming=True)
+        finally:
+            self.vision.forget_earlier()
 
     @staticmethod
     def private_request_stop() -> dict:
@@ -1336,8 +1402,11 @@ class BrainSession:
 
     async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:
         """Run an end-to-end user request through instant, routine, and planner paths."""
-        with self.router.task_scope():
-            return await self._run_task(text, routine_param=routine_param)
+        try:
+            with self.router.task_scope():
+                return await self._run_task(text, routine_param=routine_param)
+        finally:
+            self.vision.forget_earlier()
 
     async def _run_task(self, text: str, *, routine_param: str) -> dict[str, Any]:
         admission_ns = now_monotonic_ns()
@@ -1367,6 +1436,7 @@ class BrainSession:
                 if self.privacy.scrub_request(template.replace(PLACEHOLDER, routine_param))[1]:
                     return self.private_request_stop()
         self.stream_guard.begin_turn()
+        self.vision.forget_earlier()
         task_id = f"task_{uuid.uuid4().hex[:8]}"
         task = TaskRecord(task_id=task_id, text=scrubbed_text, mode=self.mode.value,
                           notes_tie=self.router.notes_tie)
@@ -1819,6 +1889,11 @@ class CanopyBrainServer:
                         and isinstance(requested, list) and "planner.model.switch" in requested):
                     reply["capabilities"].append("planner.model.switch")
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
+                        and all(c in requested for c in ("task.started", "capture.invalidation", VISION_CAPABILITY))
+                        and integration_mode == "canopy_uses_planner"):
+                    session.vision.enabled = True
+                    reply["capabilities"].append(VISION_CAPABILITY)
+                if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
                         and "budget.reserve.v1" in requested):
                     reply["capabilities"].append("budget.reserve.v1")
                 # No verified Live route currently supports the required written-only
@@ -1874,6 +1949,8 @@ class CanopyBrainServer:
         last_observed_command = None
         accept_screen = False
         accept_screen_gen: int | None = None
+        # The one announced later picture whose bytes have not arrived yet.
+        later_frame: dict[str, Any] | None = None
         switch_enabled = False
         hints_enabled = False
         text_only_hints = False
@@ -1903,6 +1980,27 @@ class CanopyBrainServer:
                         raise BudgetExceededError("The app declined the reservation")
             finally:
                 pending_spend.pop(key, None)
+
+        async def emit_frame_reply(seq: int, refused: str | None) -> None:
+            await emit("media.frame.ack", {"seq": seq, "accepted": refused is None,
+                                           **({"reason": refused} if refused else {})})
+
+        async def push_hint_frame(jpeg: bytes) -> None:
+            if not (hints and hints.config.allow_screen_frames and session.screen_authorized
+                    and session.allowed_to_receive(vendor_of(hints.config.provider))[1]):
+                return
+            try:
+                hints.push_frame(
+                    jpeg,
+                    screen_authorized=True,
+                    observation_id=session.scope_id,
+                    capture_held=session.capture_held,
+                    scope_revoked=session.scope_revoked,
+                    has_secure_control=session.has_secure_control(),
+                )
+            except (ValueError, BudgetExceededError):
+                await emit_hints_error("input_rejected", "Hint frame exceeded the limit.")
+                await stop_hints("input_rejected")
 
         async def emit_hint(event: RealtimeHintEvent) -> None:
             if hints is None or session.stopped:
@@ -2473,6 +2571,7 @@ class CanopyBrainServer:
             hints_stop_task = asyncio.create_task(stop_hints(reason)) if hints is not None else None
             if hints_stop_task is not None:
                 jobs.add(hints_stop_task)
+            session.vision.clear()
             session.latest_frame_jpeg = None
             session.latest_frame_seq = 0
             live_stop = reason in ("live.stop", "voice_stop")
@@ -2531,27 +2630,23 @@ class CanopyBrainServer:
                                 except (ValueError, BudgetExceededError):
                                     await emit_hints_error("input_rejected", "Hint audio exceeded the limit.")
                                     await stop_hints("input_rejected")
+                        elif (frame.kind == MediaKind.SCREEN_FRAME and later_frame is not None
+                              and later_frame["seq"] == frame.seq):
+                            # Never let a late picture stand in for the first one of a newer observation.
+                            meta, later_frame = later_frame, None
+                            refused = ("stale_observation" if voice_ready is not None
+                                       else session.ingest_later_frame(frame, meta))
+                            if refused is None:
+                                await push_hint_frame(frame.payload)
+                            await emit_frame_reply(frame.seq, refused)
                         elif frame.kind == MediaKind.SCREEN_FRAME and voice_ready is not None:
                             if not voice_ready.done() and frame.seq == voice_frame:
                                 result = session.ingest_binary_frame(message, expected_generation=voice_frame_gen)
                                 voice_ready.set_result(result["kind"] == "screen_frame")
                         elif frame.kind == MediaKind.SCREEN_FRAME and accept_screen:
                             ingested = session.ingest_binary_frame(message, expected_generation=accept_screen_gen)
-                            if (hints and hints.config.allow_screen_frames and session.screen_authorized
-                                    and session.allowed_to_receive(vendor_of(hints.config.provider))[1]
-                                    and ingested.get("kind") == "screen_frame"):
-                                try:
-                                    hints.push_frame(
-                                        frame.payload,
-                                        screen_authorized=True,
-                                        observation_id=session.scope_id,
-                                        capture_held=session.capture_held,
-                                        scope_revoked=session.scope_revoked,
-                                        has_secure_control=session.has_secure_control(),
-                                    )
-                                except (ValueError, BudgetExceededError):
-                                    await emit_hints_error("input_rejected", "Hint frame exceeded the limit.")
-                                    await stop_hints("input_rejected")
+                            if ingested.get("kind") == "screen_frame":
+                                await push_hint_frame(frame.payload)
                     continue
                 try:
                     env = Envelope.from_json(message)
@@ -2669,6 +2764,14 @@ class CanopyBrainServer:
                     pending = pending_spend.get(key) if isinstance(key, str) else None
                     if env.session == session.session_id and pending and not pending.done():
                         pending.set_result(env.type == "budget.recorded" and set(env.data) == {"request_id"})
+                elif env.type == "media.frame.meta":
+                    seq = env.data.get("seq")
+                    if not session.vision.enabled or env.session != session.session_id or type(seq) is not int \
+                            or not 0 < seq <= 0xFFFFFFFF:
+                        await emit("error", {"code": "bad_frame", "message": "Unexpected picture"})
+                    else:
+                        # One slot. A newer announcement replaces a picture that never came.
+                        later_frame = env.data
                 elif env.type == "planner.model.switch":
                     await request_model_switch(env)
                 elif env.type == "confirm.reply":

@@ -352,6 +352,7 @@ extension LiveSessionController {
             let handshake = await candidate.routeHandshake
             let supportsSwitch = await candidate.supportsPlannerSwitch
             let granted = await candidate.supportsGeneralActions
+            let vision = await candidate.supportsContinuousVision
             guard gate.isActive, !Task.isCancelled else {
                 await candidate.stopAndDisconnect()
                 throw CancellationError()
@@ -395,6 +396,8 @@ extension LiveSessionController {
             self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
             executor = native
+            continuousVision = vision && !external
+            refreshNeedsPicture = false
             native.connect(to: readGate)
             connectedMode = mode
             conn = candidate

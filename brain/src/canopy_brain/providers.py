@@ -23,6 +23,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+from .capture.vision import captioned_images, earlier_frames
 from .compatible import CompatibleServer
 from .egress.catalog import DECISIONS_RATE, MODEL_CATALOG, UNAVAILABLE
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
@@ -635,6 +636,11 @@ class BaseAdapter:
         raise NotImplementedError
 
 
+# Companies whose models accept several pictures in one request. Every other
+# route, including models on this Mac, gets only the current picture.
+_MULTI_IMAGE_VENDORS = frozenset({"openai", "anthropic", "gemini", *subscription.SUBSCRIPTION_ROUTES})
+
+
 # One bounded turn. Count wire bytes (including comments and framing) separately
 # from planner text, which uses the same estimate as the budget reservation.
 _MAX_STREAM_BYTES = 1 << 20
@@ -804,11 +810,12 @@ class OpenAICompatibleAdapter(_SSEAdapter):
 
         user_content: Any
         if frame_jpeg:
-            b64 = base64.b64encode(frame_jpeg).decode("ascii")
-            user_content = [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-            ]
+            user_content = [{"type": "text", "text": prompt}]
+            for caption, jpeg in captioned_images(frame_jpeg):
+                if caption:
+                    user_content.append({"type": "text", "text": caption})
+                b64 = base64.b64encode(jpeg).decode("ascii")
+                user_content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
         else:
             user_content = prompt
 
@@ -878,14 +885,16 @@ class AnthropicAdapter(_SSEAdapter):
             "content-type": "application/json",
         }
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-        if frame_jpeg:
+        for caption, jpeg in captioned_images(frame_jpeg) if frame_jpeg else ():
+            if caption:
+                content.append({"type": "text", "text": caption})
             content.append(
                 {
                     "type": "image",
                     "source": {
                         "type": "base64",
                         "media_type": "image/jpeg",
-                        "data": base64.b64encode(frame_jpeg).decode("ascii"),
+                        "data": base64.b64encode(jpeg).decode("ascii"),
                     },
                 }
             )
@@ -941,12 +950,14 @@ class GeminiAdapter(_SSEAdapter):
         if not key:
             raise RuntimeError("Missing GEMINI_API_KEY")
         parts: list[dict[str, Any]] = [{"text": prompt}]
-        if frame_jpeg:
+        for caption, jpeg in captioned_images(frame_jpeg) if frame_jpeg else ():
+            if caption:
+                parts.append({"text": caption})
             parts.append(
                 {
                     "inline_data": {
                         "mime_type": "image/jpeg",
-                        "data": base64.b64encode(frame_jpeg).decode("ascii"),
+                        "data": base64.b64encode(jpeg).decode("ascii"),
                     }
                 }
             )
@@ -1022,12 +1033,15 @@ class SubscriptionPlannerAdapter(BaseAdapter):
         async with asyncio.timeout(30):
             async with subscription.open_adapter(self.spec.vendor) as adapter:
                 await self._check(adapter, image=frame is not None, allow_cloud=allow_cloud, managed_billing=managed_billing)
-                if frame is not None and subscription.image_mime_type(frame) is None:
+                images = captioned_images(frame) if frame is not None else []
+                if any(subscription.image_mime_type(image) is None for _, image in images):
                     raise subscription.SubscriptionError("unsupported", "Subscription planner images must be JPEG or PNG.")
                 before_prompt()
+                # These hosts take pictures as a plain list, so number the captions.
+                captions = [f"Image {i}: {caption}" for i, (caption, _) in enumerate(images, 1) if caption]
                 return await adapter.complete(
-                    model=self.spec.model, system=system, user=prompt,
-                    images=[frame] if frame is not None else [],
+                    model=self.spec.model, system=system, user="\n".join([prompt, *captions]),
+                    images=[image for _, image in images],
                     **({"allow_provider_managed_billing": True} if managed_billing else {}),
                 )
 
@@ -1307,6 +1321,10 @@ class ModelRouter:
         if frame_jpeg:
             # https://api-docs.deepseek.com/guides/vision/#token-usage
             image_allowance = 1024 if adapters[0].spec.vendor == "deepseek" else 256
+            if adapters[0].spec.vendor not in _MULTI_IMAGE_VENDORS:
+                frame_jpeg = bytes(frame_jpeg)
+            # Every earlier picture adds its own tokens and a caption.
+            image_allowance += 512 * len(earlier_frames(frame_jpeg))
         start = self._task_route.get() or 0
         end = len(adapters)
         if self.has_subscription and not self.subscription_allow_fallback:
