@@ -556,7 +556,7 @@ struct StartupTests {
         await mac { mac in
             let run = mac.launch()
             await run.connections.look().value
-            func refreshed() -> SettingsContent { run.settings.refresh(); return run.settings.content }
+            @MainActor func refreshed() -> SettingsContent { run.settings.refresh(); return run.settings.content }
             #expect(run.session.preferences.update {
                 $0.localOnly = false
                 $0.subscriptionAllowCloud = true
@@ -589,7 +589,7 @@ struct StartupTests {
             mac.checks.findings = ModelFindings(connections: [Self.readyCodex])
             let run = mac.launch()
             await run.connections.look().value
-            func shown() -> String? { run.settings.refresh(); return run.settings.content.planMessage }
+            @MainActor func shown() -> String? { run.settings.refresh(); return run.settings.content.planMessage }
 
             await run.connections.signOut(.codex).value
             await run.connections.look().value
