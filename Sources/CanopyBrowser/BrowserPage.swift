@@ -78,7 +78,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private let scopedVideoLookup: Bool
     private let loadRequest: (WKWebView, URLRequest) -> WKNavigation?
     private var readyWaiters: [(id: UUID, continuation: CheckedContinuation<PageReadyOutcome, Never>)] = []
-    private var urlObservation: NSKeyValueObservation?
+    private var webObservations: [NSKeyValueObservation] = []
     private var awaitingSameDocumentBack = false
 
     @Published private(set) var evidence: String?
@@ -267,6 +267,12 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         guard let view = page, view.canGoBack else { return false }
         clearVideo()
         invalidateEvidence()
+        // A same-document Back gets no didFinish of its own, and replacing `requested`
+        // drops the in-flight load's, so end that load first.
+        if loading || view.isLoading {
+            view.stopLoading()
+            loading = false
+        }
         // Do not set `loading = true` here: same-document back entries (#fragment,
         // history.pushState) never trigger didStartProvisionalNavigation/didFinish/didFail.
         // Real navigations set `loading = true` in didStartProvisionalNavigation;
@@ -675,7 +681,9 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             view.uiDelegate = self
             view.allowsBackForwardNavigationGestures = !scopedVideoLookup
             view.pageZoom = zoom
-            urlObservation = view.observe(\.url, options: [.new]) { [weak self] webView, _ in
+            // WebKit can report a same-document Back's URL while `isLoading` is still true,
+            // so check again when either one changes.
+            let settle: @Sendable (WKWebView) -> Void = { [weak self] webView in
                 Task { @MainActor [weak self, weak webView] in
                     guard let self, let webView, self.page === webView else { return }
                     self.settleSameDocumentBack(
@@ -686,6 +694,10 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                     )
                 }
             }
+            webObservations = [
+                view.observe(\.url) { webView, _ in settle(webView) },
+                view.observe(\.isLoading) { webView, _ in settle(webView) },
+            ]
             page = view
         }
         invalidateEvidence()
@@ -798,8 +810,8 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func reset() {
-        urlObservation?.invalidate()
-        urlObservation = nil
+        webObservations.forEach { $0.invalidate() }
+        webObservations = []
         relinquish()
         page?.navigationDelegate = nil
         page?.uiDelegate = nil

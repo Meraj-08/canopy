@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 import WebKit
 @testable import CanopyBrowser
@@ -266,6 +267,47 @@ struct BrowserNavigationTests {
         }
     }
 
+    @Test func sameDocumentBackSettlesWhetherOrNotTheLoadIsInFlight() async throws {
+        // A local socket that accepts and never answers keeps the page's image, and so the load, in flight.
+        let listener = try NWListener(using: .tcp, on: .any)
+        let held = HeldConnections()
+        listener.newConnectionHandler = { held.keep($0) }
+        listener.start(queue: .global())
+        defer { listener.cancel(); held.cancel() }
+        for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        let port = try #require(listener.port?.rawValue)
+        #expect(port != 0)
+
+        let scripts = ["history.pushState({}, '', '/results/step-2')", "location.hash = 'details'"]
+        for (script, inFlight) in scripts.flatMap({ [($0, true), ($0, false)] }) {
+            let image = inFlight ? "<img src=\"https://127.0.0.1:\(port)/hang\">" : ""
+            // `loadSimulatedRequest`, unlike `loadHTMLString`, populates the back-forward list.
+            let page = BrowserPage(.weather) { view, request in
+                view.frame = CGRect(x: 0, y: 0, width: 640, height: 320)
+                return view.loadSimulatedRequest(request, responseHTML: """
+                <!doctype html><title>Slow</title><p>Body</p>
+                \(image)
+                """)
+            }
+            defer { page.reset() }
+            page.open(baseURL)
+            let view = try #require(page.page)
+            for _ in 0..<500 where view.title != "Slow" || (!inFlight && page.loading) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            _ = try await view.evaluateJavaScript(script + "; 1")
+            for _ in 0..<500 where !view.canGoBack || view.url == baseURL {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(page.loading == inFlight, "load state before Back: \(script)")
+
+            #expect(page.goBack())
+            #expect(await page.waitForReady(expecting: baseURL, timeout: .seconds(5)) == .ready(baseURL), "\(script) inFlight=\(inFlight)")
+            #expect(!page.loading, "\(script) inFlight=\(inFlight)")
+            #expect(page.location == baseURL, "\(script) inFlight=\(inFlight)")
+        }
+    }
+
     @Test func staleCancellationDoesNotEndNewerWait() async throws {
         let page = makePage(routes: [
             baseURL: "<title>Page B</title><p>Loaded</p>"
@@ -421,5 +463,19 @@ struct BrowserNavigationTests {
                 #expect(elapsed < .seconds(2), "waiter took too long for \(starter) -> \(ending): \(elapsed)")
             }
         }
+    }
+}
+
+private final class HeldConnections: @unchecked Sendable {
+    private let lock = NSLock()
+    private var connections: [NWConnection] = []
+
+    func keep(_ connection: NWConnection) {
+        lock.withLock { connections.append(connection) }
+        connection.start(queue: .global())
+    }
+
+    func cancel() {
+        lock.withLock { connections.forEach { $0.cancel() } }
     }
 }
