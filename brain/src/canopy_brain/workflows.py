@@ -505,6 +505,11 @@ class BrowserWorkflow:
         self._closed = False
         self._busy = Lock()
 
+    @property
+    def original_document(self) -> str:
+        """The destination document bound when this workflow started."""
+        return self._original
+
     def close(self) -> None:
         self._closed = True
         self._history.clear()

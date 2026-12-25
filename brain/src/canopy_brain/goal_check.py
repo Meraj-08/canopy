@@ -321,7 +321,7 @@ def without_screen_text(goal: str, rows: list[dict]) -> list[dict]:
             kept["evidence"] = row["evidence"] if fixed else "Checked on this Mac. The words stay there."
         if "target" in row:
             target, effect = str(row["target"]), str(row.get("effect", ""))
-            if (row["action"] == "reviewed_drag" or VIEW_COMMAND.fullmatch(target)
+            if (row.get("action") == "reviewed_drag" or VIEW_COMMAND.fullmatch(target)
                     # The Calculator display can hold a number the user never mentioned.
                     or any(n.startswith(effect) for n in numbers if effect)):
                 kept.update({k: row[k] for k in ("target", "effect") if k in row})

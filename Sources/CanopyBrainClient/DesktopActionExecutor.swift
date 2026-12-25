@@ -224,6 +224,8 @@ public final class DesktopActionExecutor {
     private var usedReviews = Set<String>()
     private var visualFrame: (VisualFrameBinding, UInt64)?
     private weak var visualStream: WindowFrameStream?
+    private var lastObservation: DesktopObservation?
+    private var lastObservationScope: WindowCaptureScope?
     package private(set) var lessonStatusVerified = false
 
     package var editDestination: EditDestination<AXUIElement>? {
@@ -570,6 +572,8 @@ public final class DesktopActionExecutor {
         sameLabel.removeAll()
         scopeRevoked = false
         boundScope = nil
+        lastObservation = nil
+        lastObservationScope = nil
         let previousSnapshots = snapshots
         handles.removeAll()
         states.removeAll()
@@ -743,8 +747,12 @@ public final class DesktopActionExecutor {
                     states[ref] = element.binaryState
                 }
                 // Unreadable or unsupported tabs still separate their neighbors.
-                let wire = radioTab ? snapshot.asTab : snapshot
-                elements.append(presentationStates[ref]?.shortcutObservation(wire) ?? wire)
+                elements.append(Self.shapeWireSnapshot(
+                    snapshot,
+                    role: role,
+                    subrole: element.string(kAXSubroleAttribute),
+                    presentationState: presentationStates[ref]
+                ))
             }
         }
         guard budget.available else { return unavailableScan() }
@@ -766,8 +774,199 @@ public final class DesktopActionExecutor {
                   let resolved = VerifiedTarget.adaptiveAXScope(scope) {
             boundScope = resolved
         }
-        return .init(bundleID: bundle, elements: visualHold ? [] : elements, scopeID: scopeID,
-                     scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole)
+        let observation = DesktopObservation(bundleID: bundle, elements: visualHold ? [] : elements, scopeID: scopeID,
+                                             scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole)
+        if !visualHold {
+            lastObservation = observation
+            lastObservationScope = boundScope
+        }
+        return observation
+    }
+
+    /// Re-identify a control that moved after observation without rotating
+    /// the executor's binding or capture generation. Returns `.failure(.covered)`
+    /// when a hit-test shows another element covers the control.
+    static func resolveMovedControl(
+        ref: Int,
+        original: DesktopObservation?,
+        current: DesktopObservation?,
+        originalScope: WindowCaptureScope?,
+        currentScope: WindowCaptureScope?,
+        isCovered: () -> Bool
+    ) -> Result<AXElementSnapshot, TargetRefusal> {
+        guard let original, let current, let originalScope, let currentScope else {
+            return .failure(.unavailable)
+        }
+        let matched = VerifiedTarget.reidentify(
+            ref: ref, from: original, in: current,
+            originalScope: originalScope, currentScope: currentScope
+        )
+        guard case .success(let snapshot) = matched else {
+            return matched
+        }
+        if isCovered() {
+            return .failure(.covered)
+        }
+        return .success(snapshot)
+    }
+
+    static func shapeWireSnapshot(
+        _ snapshot: AXElementSnapshot,
+        role: String,
+        subrole: String,
+        presentationState: AXPresentationControls.State?
+    ) -> AXElementSnapshot {
+        let radioTab = role == kAXRadioButtonRole && subrole == "AXTabButton"
+        let wire = radioTab ? snapshot.asTab : snapshot
+        return presentationState?.shortcutObservation(wire) ?? wire
+    }
+
+    static func reidentificationObservation<Node: Hashable>(
+        from found: AXWindowScan<Node>,
+        traversalStatus: AXScanStatus,
+        layerStatus: AXScanStatus,
+        bundle: String,
+        scopeID: UUID,
+        layerRole: String?,
+        general: Bool,
+        controlLimit: Int,
+        roleOf: (Node) -> String,
+        subroleOf: (Node) -> String,
+        rawLabelOf: (Node) -> String,
+        displayLabelOf: (String) -> String,
+        frameOf: (Node) -> CGRect,
+        enabledOf: (Node) -> Bool,
+        focusedOf: (Node) -> Bool,
+        presentationStateOf: (Node, String) -> AXPresentationControls.State?,
+        referenceFor: (Node, String, String) -> Int,
+        recordUnshaped: ((AXElementSnapshot) -> Void)? = nil
+    ) -> DesktopObservation? {
+        guard found.privateWindow == nil, !found.human, !found.blocked else { return nil }
+        let allControls = found.controls
+        let controls = Array(allControls.prefix(controlLimit))
+        let listed: AXScanStatus = traversalStatus == .complete && controls.count < allControls.count
+            ? .truncated : traversalStatus
+        let status = layerStatus == .complete ? listed : layerStatus
+        guard status == .complete else { return nil }
+        let controlSet = Set(controls)
+        var elements: [AXElementSnapshot] = []
+        for finding in found.findings {
+            let node: Node
+            switch finding {
+            case .blocked, .human:
+                return nil
+            case .other:
+                continue
+            case .control(let control):
+                node = control
+            }
+            guard controlSet.contains(node) else { continue }
+            let raw = rawLabelOf(node)
+            guard !general || raw.isEmpty || WindowCaptureScope.allowsText(raw, words: !found.worded.contains(node))
+            else { return nil }
+            let role = roleOf(node)
+            let name = displayLabelOf(raw)
+            let ref = referenceFor(node, role, name)
+            let elFrame = frameOf(node)
+            let group = found.groups[name]
+            var snapshot = AXElementSnapshot(
+                ref: ref,
+                role: role,
+                label: name,
+                frame: [elFrame.minX, elFrame.minY, elFrame.width, elFrame.height],
+                enabled: enabledOf(node),
+                focused: focusedOf(node),
+                ambiguous: group != nil
+            )
+            if general, let group {
+                snapshot.sameLabel = group.place(of: node)
+            }
+            recordUnshaped?(snapshot)
+            elements.append(shapeWireSnapshot(
+                snapshot,
+                role: role,
+                subrole: subroleOf(node),
+                presentationState: name.isEmpty ? nil : presentationStateOf(node, role)
+            ))
+        }
+        return DesktopObservation(
+            bundleID: bundle,
+            elements: elements,
+            scopeID: scopeID,
+            scanStatus: status.rawValue,
+            layer: layerRole
+        )
+    }
+
+    private func rescanForReidentification(
+        target: NSRunningApplication,
+        window win: AXUIElement,
+        bundle: String
+    ) -> (observation: DesktopObservation, scope: WindowCaptureScope,
+          unshaped: [Int: AXElementSnapshot], ancestries: [Int: [AXUIElement]])? {
+        guard !requiresHuman, !visualHold, layerStatus == .complete,
+              let currentBounds = AXTreeCrawler.frameAttribute(win) else { return nil }
+        let currentDisplay = DisplayGeometry.containing(windowBounds: currentBounds,
+                                                        in: WindowDisplay.currentDisplayGeometries())
+        let scopeIDWindow = boundScope?.windowID ?? 0
+        let currentScope = WindowCaptureScope(
+            pid: target.processIdentifier,
+            bundle: bundle,
+            windowID: scopeIDWindow,
+            bounds: currentBounds,
+            display: currentDisplay
+        )
+        let deadline = ContinuousClock.now + .milliseconds(generalActions ? 700 : 450)
+        let scanLimit = generalActions ? Self.generalScanLimit : 160
+        let rootNode = activeLayer ?? win
+        let scan = AXTraversal.scan([rootNode], limit: scanLimit, withinBudget: { .now < deadline }, children: children)
+        guard scan.status == .complete else { return nil }
+        let budget = AXReadBudget(deadline: generalActions ? deadline : nil)
+        let found = AXWindowScan(scan, root: rootNode, bundle: bundle,
+                                 general: generalActions, reader: budget.limiting(reader),
+                                 label: { budget.available ? self.label($0) : "" },
+                                 withinBudget: { .now < deadline })
+        guard budget.available else { return nil }
+        let roleLayer = activeLayer.map { $0.string(kAXRoleAttribute) }
+        var ancestries: [Int: [AXUIElement]] = [:]
+        var unshaped: [Int: AXElementSnapshot] = [:]
+        var nextLocalRef = max(nextReference, (snapshots.keys.max() ?? 0) + 1)
+        guard let observation = Self.reidentificationObservation(
+            from: found,
+            traversalStatus: scan.status,
+            layerStatus: layerStatus,
+            bundle: bundle,
+            scopeID: scopeID,
+            layerRole: roleLayer,
+            general: generalActions,
+            controlLimit: Self.generalControlLimit,
+            roleOf: { $0.string(kAXRoleAttribute) },
+            subroleOf: { $0.string(kAXSubroleAttribute) },
+            rawLabelOf: { $0.rawLabel },
+            displayLabelOf: { self.displayLabel($0) },
+            frameOf: { AXTreeCrawler.frameAttribute($0) ?? .zero },
+            enabledOf: { $0.bool(kAXEnabledAttribute) != false },
+            focusedOf: { $0 == self.focused },
+            presentationStateOf: { AXPresentationControls.state($0, role: $1) },
+            referenceFor: { element, role, name in
+                let ref: Int
+                if let existing = VerifiedTarget.previousReference(
+                    for: element, role: role, label: name, sameContext: true,
+                    handles: self.handles, snapshots: self.snapshots
+                ) {
+                    ref = existing
+                } else {
+                    ref = nextLocalRef
+                    nextLocalRef += 1
+                }
+                ancestries[ref] = self.path(element, through: rootNode)
+                return ref
+            },
+            recordUnshaped: { snapshot in
+                unshaped[snapshot.ref] = snapshot
+            }
+        ) else { return nil }
+        return (observation, currentScope, unshaped, ancestries)
     }
 
     private func children(_ element: AXUIElement, limit: Int) -> (nodes: [AXUIElement], status: AXScanStatus) {
@@ -1471,8 +1670,33 @@ public final class DesktopActionExecutor {
                   pressing ? el.sensitivity(in: bundle) != .blocking : !el.sensitive
             else { return .refused("Stale, disabled or ambiguous AX reference", refresh: true) }
             let frame = AXTreeCrawler.frameAttribute(el) ?? .zero
-            guard old.frame == [frame.minX, frame.minY, frame.width, frame.height] else {
-                return .refused("Control moved", refresh: true)
+            if old.frame != [frame.minX, frame.minY, frame.width, frame.height] {
+                let rescanned = rescanForReidentification(target: target, window: window, bundle: bundle)
+                let resolved = Self.resolveMovedControl(
+                    ref: id,
+                    original: lastObservation,
+                    current: rescanned?.observation,
+                    originalScope: lastObservationScope,
+                    currentScope: rescanned?.scope,
+                    isCovered: {
+                        mode == .drive && !self.hit(el, point: CGPoint(x: frame.midX, y: frame.midY))
+                    }
+                )
+                switch resolved {
+                case .success:
+                    guard let unshapedSnapshot = rescanned?.unshaped[id] else {
+                        return .refused("Control moved: \(TargetRefusal.unavailable.message)", refresh: true)
+                    }
+                    snapshots[id] = unshapedSnapshot
+                    if let updatedPath = rescanned?.ancestries[id] {
+                        ancestry[id] = updatedPath
+                    }
+                    if let fresh = rescanned?.observation {
+                        lastObservation = fresh
+                    }
+                case .failure(let refusal):
+                    return .refused("Control moved: \(refusal.message)", refresh: true)
+                }
             }
             referenced = el
         }
