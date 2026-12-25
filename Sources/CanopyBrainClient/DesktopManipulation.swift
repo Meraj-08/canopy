@@ -454,15 +454,26 @@ public enum OpenTargetValidator {
             || clean.hasSuffix(".local") || clean.hasSuffix(".internal") || clean.hasSuffix(".localhost") {
             return true
         }
+        if let addr = parseNonCanonicalIPv4(clean),
+           isPrivateOrReservedIPv4(
+               UInt8((addr >> 24) & 0xff),
+               UInt8((addr >> 16) & 0xff),
+               UInt8((addr >> 8) & 0xff),
+               UInt8(addr & 0xff)
+           ) {
+            return true
+        }
         var ipv4 = in_addr()
         if inet_pton(AF_INET, clean, &ipv4) == 1 {
             let addr = UInt32(bigEndian: ipv4.s_addr)
-            return isPrivateOrReservedIPv4(
+            if isPrivateOrReservedIPv4(
                 UInt8((addr >> 24) & 0xff),
                 UInt8((addr >> 16) & 0xff),
                 UInt8((addr >> 8) & 0xff),
                 UInt8(addr & 0xff)
-            )
+            ) {
+                return true
+            }
         }
         var ipv6 = in6_addr()
         if inet_pton(AF_INET6, clean, &ipv6) == 1 {
@@ -471,6 +482,42 @@ public enum OpenTargetValidator {
             return isPrivateOrReservedIPv6(bytes)
         }
         return false
+    }
+
+    /// Parses WHATWG / BSD `inet_aton` 1–4 part decimal, octal (`0...`), or hex (`0x...`) IPv4 literals.
+    private static func parseNonCanonicalIPv4(_ host: String) -> UInt32? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...4).contains(parts.count), parts.allSatisfy({ !$0.isEmpty }) else { return nil }
+        var numbers: [UInt64] = []
+        numbers.reserveCapacity(parts.count)
+        for part in parts {
+            let s = String(part)
+            let value: UInt64?
+            if s.hasPrefix("0x") || s.hasPrefix("0X") {
+                let digits = String(s.dropFirst(2))
+                guard digits.isEmpty || digits.allSatisfy(\.isHexDigit) else { return nil }
+                value = digits.isEmpty ? 0 : UInt64(digits, radix: 16)
+            } else if s.count > 1 && s.hasPrefix("0") {
+                guard s.allSatisfy({ ("0"..."7").contains($0) }) else { return nil }
+                value = UInt64(s, radix: 8)
+            } else {
+                guard s.allSatisfy({ ("0"..."9").contains($0) }) else { return nil }
+                value = UInt64(s, radix: 10)
+            }
+            guard let parsed = value else { return nil }
+            numbers.append(parsed)
+        }
+        for leading in numbers.dropLast() {
+            guard leading <= 255 else { return nil }
+        }
+        let maxLast: UInt64 = 1 << UInt64(8 * (5 - numbers.count))
+        guard let last = numbers.last, last < maxLast else { return nil }
+        var result = last
+        for (index, part) in numbers.dropLast().enumerated() {
+            result += part << UInt64(8 * (3 - index))
+        }
+        guard result <= UInt64(UInt32.max) else { return nil }
+        return UInt32(result)
     }
 
     private static func isPrivateOrReservedIPv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {

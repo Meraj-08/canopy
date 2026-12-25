@@ -550,6 +550,38 @@ class MultiDisplayLayout:
 # MARK: - 3. Safe URL and Folder Opening Validators
 
 
+def _parse_noncanonical_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """Parse WHATWG / BSD inet_aton 1-4 part decimal, octal (0...), or hex (0x...) IPv4 literals."""
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4) or any(not p for p in parts):
+        return None
+    numbers: list[int] = []
+    for part in parts:
+        if part.startswith(("0x", "0X")):
+            digits = part[2:]
+            if digits and not all(ch in "0123456789abcdefABCDEF" for ch in digits):
+                return None
+            val = int(digits, 16) if digits else 0
+        elif len(part) > 1 and part.startswith("0"):
+            if not all(ch in "01234567" for ch in part):
+                return None
+            val = int(part, 8)
+        else:
+            if not part.isascii() or not part.isdigit():
+                return None
+            val = int(part, 10)
+        numbers.append(val)
+    if any(n > 255 for n in numbers[:-1]):
+        return None
+    max_last = 1 << (8 * (5 - len(numbers)))
+    if numbers[-1] >= max_last:
+        return None
+    addr_int = numbers[-1]
+    for idx, n in enumerate(numbers[:-1]):
+        addr_int += n << (8 * (3 - idx))
+    return ipaddress.IPv4Address(addr_int)
+
+
 def is_private_or_loopback_host(host: str) -> bool:
     clean = host.strip().strip("[]").lower().split("%", 1)[0].rstrip(".")
     if (
@@ -564,6 +596,9 @@ def is_private_or_loopback_host(host: str) -> bool:
         ip = ipaddress.ip_address(clean)
         return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_reserved
     except ValueError:
+        ipv4 = _parse_noncanonical_ipv4(clean)
+        if ipv4 is not None:
+            return ipv4.is_private or ipv4.is_loopback or ipv4.is_link_local or ipv4.is_unspecified or ipv4.is_reserved
         return False
 
 
