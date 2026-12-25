@@ -272,8 +272,8 @@ final class SettingsHost: ObservableObject {
             if !connections.removeKey(for: company) { notice = "macOS couldn’t remove this key. Try again." }
         case .removePlan(let company): connections.removePlan(company)
         case .signOutCodex: connections.signOutCodex()
-        case .disconnectAntigravity: connections.disconnectAntigravity()
-        case .signOutAntigravity: connections.signOutAntigravity()
+        case .disconnectAntigravity: connections.leaveAntigravity(signOut: false)
+        case .signOutAntigravity: connections.leaveAntigravity(signOut: true)
         case .stopPlan: session.preferredPlannerModel.flatMap { ModelIdentity($0).company }.map(connections.removePlan)
         case .chooseAnotherModel: connections.chooseAnotherModel()
         case .refresh: connections.look()

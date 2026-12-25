@@ -46,6 +46,8 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
         return try answer.get()
     }
     func signIn(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("sign in " + plan.rawValue) } }
+    func disconnectAntigravity() async throws { lock.withLock { _asked.append("disconnect antigravity") } }
+    func signOutAntigravity() async throws { lock.withLock { _asked.append("sign out antigravity") } }
 
     static func connection(_ json: String) -> ModelConnection {
         try! JSONDecoder().decode(ModelConnection.self, from: Data(json.utf8))
@@ -528,7 +530,30 @@ struct StartupTests {
             #expect(signedIn.canUse)
             #expect(signedIn.charge?.contains("overages") == true)
             #expect(signedIn.charge?.contains("improve products") == true)
-            #expect(signedIn.charge?.contains("separate from your regular Antigravity app") == true)
+            #expect(signedIn.charge?.contains("Antigravity sign-in on this Mac") == true)
+        }
+    }
+
+    @Test func antigravityDisconnectNeverSignsOutAndBothWithdrawTheAgreement() async throws {
+        try await mac { mac in
+            let id = ModelAccountCheck.antigravity.rawValue
+            mac.checks.findings = ModelFindings(connections: [ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"signed_in":true,"usable":false,"code":"billing_unverified","detail":"Plan","models":["fixture"]}"#)])
+            let run = mac.launch()
+            for signOut in [false, true] {
+                await run.connections.look(askAbout: id).value
+                await run.connections.use(id, agreed: true)?.value
+                #expect(run.session.preferredPlannerModel?.providerSpec == "antigravity-acp:fixture")
+                let before = mac.checks.asked.count
+                await run.connections.leaveAntigravity(signOut: signOut).value
+                let asked = mac.checks.asked.dropFirst(before)
+                #expect(asked.contains("disconnect antigravity") == !signOut)
+                #expect(asked.contains("sign out antigravity") == signOut)
+                #expect(run.session.preferredPlannerModel == nil)
+                #expect(run.session.preferences.value.providerManagedPlannerModel == nil)
+                #expect(run.connections.use(id, agreed: false) == nil)
+                #expect(run.connections.antigravityMessage?.contains(signOut ? "Signed out" : "still signed in") == true)
+            }
+            #expect(AntigravitySignIn.sharedKeyringWarning.contains("also signs you out of the Antigravity app"))
         }
     }
 

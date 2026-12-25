@@ -10,7 +10,7 @@ public enum AntigravitySignIn {
     }
 
     public static let sharedKeyringWarning =
-        "Signing out of Antigravity also signs out the Antigravity app, IDE, and CLI on this Mac."
+        "This also signs you out of the Antigravity app, its code editor and its command-line tool on this Mac."
 
     public struct Failure: LocalizedError, Sendable {
         public let message: String
@@ -23,7 +23,7 @@ public enum AntigravitySignIn {
         let detail: String?
     }
 
-    public static func run(root: URL, action: Action = .login) async throws {
+    public static func run(root: URL, action: Action) async throws {
         let plan = try ModelConnectionService.runtimePlan(root: root)
         let process = Process()
         let output = Pipe()
@@ -34,10 +34,10 @@ public enum AntigravitySignIn {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        try process.run()
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                // Set before launch: Disconnect can finish before the next line runs.
                 process.terminationHandler = { proc in
                     let data = output.fileHandleForReading.readDataToEndOfFile()
                     if proc.terminationStatus == 0 {
@@ -56,13 +56,16 @@ public enum AntigravitySignIn {
                         continuation.resume(throwing: Failure(message: fallback))
                     }
                 }
+                do {
+                    try process.run()
+                    if Task.isCancelled { process.terminate() }
+                } catch {
+                    process.terminationHandler = nil
+                    continuation.resume(throwing: error)
+                }
             }
         } onCancel: {
             if process.isRunning { process.terminate() }
         }
-    }
-
-    public static func run(root: URL, logout: Bool) async throws {
-        try await run(root: root, action: logout ? .signOut : .login)
     }
 }

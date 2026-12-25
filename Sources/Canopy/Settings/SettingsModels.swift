@@ -72,7 +72,7 @@ extension SettingsScreen {
             MessageCard("Antigravity plan", message: message)
         }
         if content.rows.contains(where: { $0.id == ModelAccountCheck.antigravity.rawValue && $0.state != .checking && $0.state != .signedOut && $0.state != .notInstalled }) {
-            SettingRow("Antigravity in Canopy", detail: "Disconnect keeps Antigravity signed in on this Mac. Sign out signs out the Antigravity app, IDE, and CLI too.") {
+            SettingRow("Antigravity in Canopy", detail: "Disconnect keeps Antigravity signed in on this Mac. Sign out also signs out Antigravity’s own apps on this Mac.") {
                 Button("Disconnect") { send(.disconnectAntigravity) }
                 Button("Sign out", role: .destructive) { confirmAntigravitySignOut = true }
             }.canopyCard()

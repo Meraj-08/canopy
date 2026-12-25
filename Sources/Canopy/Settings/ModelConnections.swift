@@ -417,48 +417,29 @@ final class ModelConnections: ObservableObject {
         }
     }
 
-    /// Safe Disconnect: wipes Canopy/Antigravity/{gemini,app-data} without calling `agy logout`.
+    /// Disconnect clears only Canopy's Antigravity files. Sign out also runs `agy logout`,
+    /// which signs out the Antigravity app, IDE and CLI, so Settings confirms it first.
     @discardableResult
-    func disconnectAntigravity() -> Task<Void, Never> {
+    func leaveAntigravity(signOut: Bool) -> Task<Void, Never> {
         let id = ModelAccountCheck.antigravity.rawValue
         if check?.row == id { stopCheck() }
         agreed.remove(id)
         removePlan("Google")
         lookup?.task.cancel()
         lookup = nil
-        antigravityMessage = "Disconnecting…"
+        antigravityMessage = signOut ? "Signing out…" : "Disconnecting…"
         states[id] = .checking
         show()
         return Task { [weak self, checks] in
             do {
-                try await checks.disconnectAntigravity()
-                self?.antigravityMessage = "Disconnected Antigravity in Canopy. Your Antigravity app, IDE, and CLI remain signed in."
+                if signOut { try await checks.signOutAntigravity() } else { try await checks.disconnectAntigravity() }
+                self?.antigravityMessage = signOut
+                    ? "Signed out of Antigravity on this Mac."
+                    : "Disconnected. Antigravity’s own apps are still signed in."
             } catch {
-                self?.antigravityMessage = (error as? AntigravitySignIn.Failure)?.message ?? "Couldn’t disconnect Antigravity in Canopy. Try again."
-            }
-            self?.states[id] = nil
-            self?.look()
-        }
-    }
-
-    /// Explicit Sign Out: calls `agy logout` (shared macOS Keychain) and wipes Canopy/Antigravity/.
-    @discardableResult
-    func signOutAntigravity() -> Task<Void, Never> {
-        let id = ModelAccountCheck.antigravity.rawValue
-        if check?.row == id { stopCheck() }
-        agreed.remove(id)
-        removePlan("Google")
-        lookup?.task.cancel()
-        lookup = nil
-        antigravityMessage = "Signing out…"
-        states[id] = .checking
-        show()
-        return Task { [weak self, checks] in
-            do {
-                try await checks.signOutAntigravity()
-                self?.antigravityMessage = "Signed out of Antigravity on this Mac. To revoke access remotely, check your Google Account security settings."
-            } catch {
-                self?.antigravityMessage = (error as? AntigravitySignIn.Failure)?.message ?? "Couldn’t sign out of Antigravity. Try again."
+                self?.antigravityMessage = signOut
+                    ? "Couldn’t sign out of Antigravity. Try again."
+                    : "Couldn’t disconnect Antigravity. Try again."
             }
             self?.states[id] = nil
             self?.look()
@@ -580,7 +561,7 @@ actor LiveModelChecks: ModelChecking {
         case .codex:
             try await CodexSignIn().run(root: root)
         case .antigravity:
-            try await AntigravitySignIn.run(root: root, logout: false)
+            try await AntigravitySignIn.run(root: root, action: .login)
         case .grok:
             throw ModelConnectionError.helperUnavailable
         }
