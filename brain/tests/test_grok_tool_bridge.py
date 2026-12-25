@@ -101,7 +101,7 @@ class GrokToolBridgeTests(unittest.IsolatedAsyncioTestCase):
             try:
                 bridge = GrokToolBridge(
                     binary=binary,
-                    profile_base=tmp_path,
+                    profile_base=tmp_path / "Canopy",
                     offline_endpoint=base,
                     extra_env={"XAI_API_KEY": "probe-not-a-key"},
                     max_seconds=25.0,

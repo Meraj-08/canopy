@@ -156,7 +156,7 @@ class AntigravityToolBridgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bridge_rejects_oversized_prompt(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = AntigravityToolBridge(profile_base=Path(tmp), verify_binary=False)
+            bridge = AntigravityToolBridge(profile_base=Path(tmp) / "Canopy", verify_binary=False)
             with self.assertRaises(SubscriptionError) as exc_info:
                 await bridge.run_task(task_prompt="x" * (MAX_PROMPT_CHARS + 1))
             self.assertEqual(exc_info.exception.code, "prompt_too_large")
@@ -191,7 +191,7 @@ class AntigravityToolBridgeTests(unittest.IsolatedAsyncioTestCase):
             try:
                 bridge = AntigravityToolBridge(
                     binary=binary,
-                    profile_base=tmp_path,
+                    profile_base=tmp_path / "Canopy",
                     offline_endpoint=base,
                     extra_env={"GEMINI_API_KEY": "probe-not-a-key", "GOOGLE_GEMINI_BASE_URL": base},
                     max_seconds=60.0,
@@ -251,7 +251,7 @@ class AntigravityToolBridgeTests(unittest.IsolatedAsyncioTestCase):
             try:
                 bridge = AntigravityToolBridge(
                     binary=binary,
-                    profile_base=tmp_path,
+                    profile_base=tmp_path / "Canopy",
                     offline_endpoint=base,
                     extra_env={
                         "GEMINI_API_KEY": "probe-not-a-key",
