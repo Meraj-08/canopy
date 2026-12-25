@@ -348,6 +348,11 @@ class PlanProxyTests(unittest.IsolatedAsyncioTestCase):
                 writer.close()
                 self.assertEqual(server.refused, {"chatgpt.com"})
                 self.assertFalse(server.active)
+                adapter = codex.make_adapter()
+                adapter._proxy = server
+                with self.assertRaises(codex.SubscriptionError) as failure:
+                    await adapter.aclose()
+                self.assertEqual(failure.exception.code, "host_refused")
 
     async def test_reset_during_relay_closes_only_that_tunnel(self):
         def reset(writer):
@@ -398,6 +403,14 @@ class PlanProxyTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(await asyncio.wait_for(other.readexactly(4), 3), b"more")
                             writer.close()
                             other_writer.close()
+
+                            async def complete():
+                                async with codex.make_adapter() as adapter:
+                                    adapter._proxy = server
+                                    return "answer"
+
+                            # Closing the adapter must not discard an answer it already has.
+                            self.assertEqual(await complete(), "answer")
 
     async def test_bind_failure_prevents_launch(self):
         server = proxy.PlanProxy()
