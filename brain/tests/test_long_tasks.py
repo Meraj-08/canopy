@@ -110,6 +110,26 @@ class LongTasks(GeneralActFixture):
         self.assertEqual([c["element"] for c in self.commands], [1, 2, 3])
         self.assertEqual(task["status"], "dispatched")
 
+    async def test_reviewer_is_asked_again_only_after_a_new_receipt(self):
+        tabs = [button(1, "Draft", "AXTab"), button(2, "Sent", "AXTab")]
+        self.s.update_elements(tabs)
+        task = await self.run_goal(
+            ["ax_press #1", 'done "ok"', "incomplete", 'done "ok"', "ax_press #2", 'done "ok"', "complete"],
+            [(verified(), tabs)] * 2, "Look at both tabs")
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([len(p["receipts"]) for p in self.prompts if "final_app" in p], [1, 2])
+
+    async def test_step_sent_by_menu_is_not_confirmed_rather_than_not_done(self):
+        controls = [button(1, "Bold")]
+        self.s.update_elements(controls)
+        task = await self.run_goal(['menu "Format" "Bold"', 'done "ok"', 'done "ok"'], [(sent(), controls)],
+                                   'press "Bold" then press "Save"')
+        self.assertEqual(task["status"], "dispatched", task)
+        self.assertEqual(len(self.commands), 1)
+        evidence = self.prompts[-1]["feedback"][-1]["evidence"]
+        self.assertIn('Not confirmed: press "Bold"', evidence)
+        self.assertNotIn("Not done", evidence)
+
     async def test_changed_banner_does_not_count_as_progress(self):
         controls = [button(i, f"Section {i}") for i in range(1, 13)]
         self.s.update_elements(controls)

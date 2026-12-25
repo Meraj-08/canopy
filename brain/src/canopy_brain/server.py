@@ -967,7 +967,6 @@ class BrainSession:
         destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
         if cmd.kind == CommandKind.OPEN and destination is None:
             record_outcome(cmd_id, False, failed_reason="blocked")
-            record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
         # A provider may catch CancelledError and still return a proposal.
         if self.stopped or asyncio.current_task().cancelling():

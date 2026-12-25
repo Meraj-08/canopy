@@ -209,6 +209,19 @@ class TestRoutinesAndRouter(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             eng.resolve(r, elements=live_elements, param="Jev\nclick 1 1")
 
+    def test_routine_types_backslashes_and_quotes_exactly(self) -> None:
+        elements = [AXElement(ref=1, role="AXTextField", label="Path", frame=(10, 10, 200, 30))]
+        value = 'C:\\new "a\\\\b" c:\\'
+        for text, param in (("{{input}}", value), (value, "")):
+            routine = Routine(
+                name="save path",
+                target_app="Directory",
+                request_template="Save {{input}}",
+                steps=[RoutineStep(action="type", role="AXTextField", label="Path", text=text)],
+            )
+            res = RoutineEngine().resolve(routine, elements=elements, param=param)
+            self.assertEqual(res.commands[0].args["value"], value)
+
     async def test_router_failover_and_budget_cap(self) -> None:
         class BrokenAdapter(BaseAdapter):
             async def stream_lines(self, *, prompt: str, system: str = "", frame_jpeg: bytes | None = None):

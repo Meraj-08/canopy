@@ -153,7 +153,8 @@ class RoutineEngine:
                 cmd = parse_command(f"focus #{el.ref}")
             elif step.action == "type":
                 val = step.text.replace(PLACEHOLDER, safe_param)
-                escaped = val.replace('"', '\\"')
+                # Backslashes first, or a path such as C:\\new is read as a line break.
+                escaped = val.replace("\\", "\\\\").replace('"', '\\"')
                 cmd = parse_command(f'ax_set #{el.ref} "{escaped}"')
             else:
                 raise ValueError(f"Unsupported routine step action: {step.action!r}")
