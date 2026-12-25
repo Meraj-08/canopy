@@ -3,6 +3,8 @@ import Foundation
 
 public enum AnnotationKind: String, Codable, Sendable {
     case box, circle, ellipse, line, arrow, stroke, step, label, card, pen, marker, answer, spotlight
+    case callout
+    case fieldOutline = "field_outline"
 }
 
 /// Canonical Pip guidance & runtime states, each paired with an accessible written caption.
@@ -162,6 +164,88 @@ public struct ScreenAnnotation: Identifiable, Sendable, Equatable {
         self.targetRevision = targetRevision
         self.displayID = displayID
         self.displayScale = displayScale
+    }
+
+    public var isReadOnlyGuideOverlay: Bool {
+        true
+    }
+
+    public static func callout(
+        id: String = UUID().uuidString,
+        rect: CGRect,
+        text: String,
+        stepNumber: Int? = nil,
+        colorName: String = "cyan",
+        keep: Bool = false,
+        elementRef: Int? = nil,
+        createdAt: Double = Date().timeIntervalSince1970,
+        targetRevision: UUID? = nil,
+        displayID: UInt32? = nil,
+        displayScale: CGFloat? = nil
+    ) -> ScreenAnnotation {
+        ScreenAnnotation(
+            id: id,
+            kind: .callout,
+            rect: rect,
+            label: text,
+            stepNumber: stepNumber,
+            colorName: colorName,
+            keep: keep,
+            elementRef: elementRef,
+            createdAt: createdAt,
+            targetRevision: targetRevision,
+            displayID: displayID,
+            displayScale: displayScale
+        )
+    }
+
+    public static func fieldOutline(
+        id: String = UUID().uuidString,
+        rect: CGRect,
+        label: String? = nil,
+        stepNumber: Int? = nil,
+        colorName: String = "cyan",
+        keep: Bool = false,
+        elementRef: Int? = nil,
+        createdAt: Double = Date().timeIntervalSince1970,
+        targetRevision: UUID? = nil,
+        displayID: UInt32? = nil,
+        displayScale: CGFloat? = nil
+    ) -> ScreenAnnotation {
+        ScreenAnnotation(
+            id: id,
+            kind: .fieldOutline,
+            rect: rect,
+            label: label,
+            stepNumber: stepNumber,
+            colorName: colorName,
+            keep: keep,
+            elementRef: elementRef,
+            createdAt: createdAt,
+            targetRevision: targetRevision,
+            displayID: displayID,
+            displayScale: displayScale
+        )
+    }
+
+    public var accessibilityLabel: String {
+        let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch kind {
+        case .callout:
+            if let stepNumber, !trimmed.isEmpty {
+                return "Step \(stepNumber) note: \(trimmed)"
+            }
+            return trimmed.isEmpty ? "Guide note" : "Guide note: \(trimmed)"
+        case .fieldOutline:
+            if let stepNumber, !trimmed.isEmpty {
+                return "Step \(stepNumber) field: \(trimmed)"
+            }
+            return trimmed.isEmpty ? "Highlighted form field" : "Field: \(trimmed)"
+        case .stroke:
+            return trimmed.isEmpty ? "Guide stroke" : "Guide stroke: \(trimmed)"
+        default:
+            return trimmed.isEmpty ? "Guide \(kind.rawValue)" : "\(kind.rawValue): \(trimmed)"
+        }
     }
 }
 

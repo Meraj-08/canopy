@@ -37,6 +37,7 @@ import platform
 import signal
 import sys
 import tempfile
+import time
 import webbrowser
 from contextlib import suppress
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -1106,9 +1107,12 @@ class CodexSubscriptionAdapter:
         request_timeout_s: float = 15.0,
         turn_timeout_s: float = 60.0,
         lock_timeout_s: float = 5.0,
+        idle_timeout_s: float = 120.0,
     ) -> None:
         if route_id not in SUPPORTED_ROUTE_IDS:
             raise SubscriptionError("unknown_route", "Choose a supported subscription route.")
+        if not math.isfinite(idle_timeout_s) or idle_timeout_s <= 0:
+            raise ValueError("idle_timeout_s must be a positive finite number.")
         self.route_id = route_id
         self._explicit_binary = binary_path
         # Never reuse a caller-supplied profile, even for an injected transport.
@@ -1118,6 +1122,7 @@ class CodexSubscriptionAdapter:
         self._request_timeout_s = request_timeout_s
         self._turn_timeout_s = turn_timeout_s
         self._lock_timeout_s = lock_timeout_s
+        self._idle_timeout_s = float(idle_timeout_s)
 
         self._client: CodexAppServerClient | None = None
         self._workdir: tempfile.TemporaryDirectory[str] | Profile | None = None
@@ -1126,6 +1131,12 @@ class CodexSubscriptionAdapter:
         self._last_evidence: RouteEvidence | None = None
         self._last_quota: CodexQuotaAssessment | None = None
         self._closed = False
+        self._last_used_monotonic: float | None = None
+        self._idle_timer: asyncio.Task[None] | None = None
+        self._in_flight: bool = False
+        self.warm_reuses: int = 0
+        self.cold_starts: int = 0
+        self.idle_evictions: int = 0
 
     async def __aenter__(self) -> CodexSubscriptionAdapter:
         return self
@@ -1136,6 +1147,67 @@ class CodexSubscriptionAdapter:
     @property
     def last_quota(self) -> CodexQuotaAssessment | None:
         return self._last_quota
+
+    @property
+    def is_warm(self) -> bool:
+        """True when an initialized, non-expired Codex client is ready for reuse."""
+        if self._closed or self._client is None:
+            return False
+        if self._client._closed or self._client.tool_event_seen:
+            return False
+        if self._last_used_monotonic is not None and not self._in_flight:
+            if (time.monotonic() - self._last_used_monotonic) >= self._idle_timeout_s:
+                return False
+        return True
+
+    def _cancel_idle_timer(self) -> None:
+        timer, self._idle_timer = self._idle_timer, None
+        if timer is not None and not timer.done():
+            timer.cancel()
+
+    def _schedule_idle_timer(self) -> None:
+        self._cancel_idle_timer()
+        if self._closed or self._client is None or self._in_flight:
+            return
+        self._last_used_monotonic = time.monotonic()
+        timeout_s = self._idle_timeout_s
+
+        async def _evict() -> None:
+            try:
+                await asyncio.sleep(timeout_s)
+            except asyncio.CancelledError:
+                return
+            if not self._in_flight and self._client is not None:
+                await self.evict_if_idle()
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._idle_timer = loop.create_task(_evict())
+
+    async def evict_if_idle(self, *, now_monotonic: float | None = None) -> bool:
+        """Close the warm Codex process if it has exceeded ``idle_timeout_s``.
+
+        Returns True if a warm client was evicted.
+        """
+        if self._client is None or self._in_flight or self._last_used_monotonic is None:
+            return False
+        now = time.monotonic() if now_monotonic is None else now_monotonic
+        if (now - self._last_used_monotonic) < self._idle_timeout_s:
+            return False
+        self._cancel_idle_timer()
+        self.idle_evictions += 1
+        await self._close_client()
+        return True
+
+    async def stop(self) -> None:
+        """Immediately terminate the active process group and close the session."""
+        self._cancel_idle_timer()
+        client = self._client
+        if client is not None and isinstance(client._transport, SubprocessCodexTransport):
+            client._transport.kill()
+        await self.aclose()
 
     def _resolve_binary(self) -> str:
         if self._explicit_binary:
@@ -1187,7 +1259,26 @@ class CodexSubscriptionAdapter:
         if self._closed:
             raise SubscriptionError("unavailable", "Codex subscription adapter is closed.")
         if self._client is not None:
-            return self._client
+            is_idle_expired = (
+                self._last_used_monotonic is not None
+                and not self._in_flight
+                and (time.monotonic() - self._last_used_monotonic) >= self._idle_timeout_s
+            )
+            stale = (
+                self._client._closed
+                or self._client.tool_event_seen
+                or is_idle_expired
+            )
+            if stale:
+                if is_idle_expired and not self._client._closed and not self._client.tool_event_seen:
+                    self.idle_evictions += 1
+                self._cancel_idle_timer()
+                await self._close_client()
+            else:
+                self._cancel_idle_timer()
+                self._last_used_monotonic = time.monotonic()
+                self.warm_reuses += 1
+                return self._client
         live = self._transport_factory is None
         if live and not plan_isolation_verified(self.route_id):
             raise tools_unverified(self.route_id)
@@ -1242,6 +1333,8 @@ class CodexSubscriptionAdapter:
 
         self._workdir = workdir
         self._client = client
+        self._last_used_monotonic = time.monotonic()
+        self.cold_starts += 1
         return client
 
     async def _preflight(self, client, cwd):
@@ -1631,6 +1724,8 @@ class CodexSubscriptionAdapter:
                 await finish_cleanup(phase_a_client.aclose())
 
     async def _close_client(self) -> None:
+        self._cancel_idle_timer()
+        self._last_used_monotonic = None
         client, self._client = self._client, None
         if client is not None:
             await finish_cleanup(client.aclose())
@@ -1696,6 +1791,9 @@ class CodexSubscriptionAdapter:
         allow_provider_managed_billing: bool = False,
     ) -> str:
         """Run one isolated, ephemeral planner turn on the verified model."""
+        self._cancel_idle_timer()
+        await self.evict_if_idle()
+        self._in_flight = True
         try:
             async with asyncio.timeout(min(20.0, self._turn_timeout_s)):
                 return await self._complete(model, system, user, images, allow_provider_managed_billing)
@@ -1708,6 +1806,10 @@ class CodexSubscriptionAdapter:
             if isinstance(exc, TimeoutError):
                 raise SubscriptionError("timeout", "Codex took too long to answer.") from None
             raise
+        finally:
+            self._in_flight = False
+            if not self._closed and self._client is not None and not self._client.tool_event_seen:
+                self._schedule_idle_timer()
 
     async def _complete(self, model, system, user, images, allow_provider_managed_billing):
         if not isinstance(model, str) or not model or model != model.strip():
@@ -1999,6 +2101,8 @@ class CodexSubscriptionAdapter:
         if self._closed:
             return
         self._closed = True
+        self._cancel_idle_timer()
+        self._last_used_monotonic = None
         client = self._client
         self._client = None
         workdir = self._workdir

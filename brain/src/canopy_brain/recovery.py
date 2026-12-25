@@ -27,6 +27,7 @@ from .providers import (
     BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter, ModelUnavailableError, PriceUnknownError,
 )
 from .app_notes import AppNotesWindowChanged, WINDOW_CHANGED
+from .ax_delta import AXDeltaEncoder, AXSnapshotKey
 from .sharing import BASIC_ROLES, ScreenPrompt
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
@@ -340,6 +341,89 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
     # The router picks a version for each recipient, because a backup can be
     # another company. Nearby text and content-bearing names need its choice.
     return ScreenPrompt(render(False), render(True) if session.shares_window() else None)
+
+
+def describe_with_delta(
+    session: BrainSession,
+    redacted_encoder: AXDeltaEncoder,
+    shared_encoder: AXDeltaEncoder | None,
+    feedback: list[dict],
+    goal: str,
+    steps=(),
+    unproven=(),
+    *,
+    force_full: bool = False,
+) -> str | ScreenPrompt | None:
+    """Like ``describe()``, but encodes unchanged AX controls as a compact delta.
+
+    Uses separate encoders for redacted vs shared recipient views so private
+    labels never leak across delta baselines. Falls back automatically to a
+    full snapshot on window/display/scale/scan change or when ``force_full=True``.
+    """
+    if private_window(session, feedback):
+        redacted_encoder.reset()
+        if shared_encoder is not None:
+            shared_encoder.reset()
+        return None
+
+    def clean(text):
+        return GUARD.quarantine(session.privacy.scrub_label(text)[0])[0][:160]
+
+    key = AXSnapshotKey(
+        app=session.active_app,
+        window_id=getattr(session, "observed_window_id", None),
+        display_id=getattr(session, "bound_display_id", None),
+        display_scale=getattr(session, "bound_display_scale", None),
+        scan_status=session.scan_status,
+        transient_layer=clean(session.transient_layer or ""),
+    )
+
+    facts = {
+        "goal": goal, "mode": session.mode.value,
+        "preferences": GUARD.quarantine(session.privacy.scrub_area(session.memory_text)[0])[0][:160],
+        "app": session.active_app,
+        "verified_goal_steps_1_based": [i + 1 for i, step in enumerate(steps) if step["done"]],
+        "prior_steps": [[i + 1, step["state"], step["request"]] for i, step in enumerate(steps)
+                        if step["state"] in ("sent", "skipped")],
+        "ax_scan": session.scan_status, "transient_layer": key.transient_layer,
+    }
+
+    def render(shared: bool, encoder: AXDeltaEncoder) -> str:
+        shown_feedback = feedback if shared else _feedback_without_screen_text(goal, feedback)
+        shown_unproven = unproven if shared else without_screen_text(goal, list(unproven))
+        controls = [
+            _same_label(e, clean, shared) | dict(
+                ref=e.ref,
+                role=clean(e.role),
+                label=clean(e.label) if shared or e.role in BASIC_ROLES else "",
+                focused=e.focused,
+                enabled=e.enabled,
+                ambiguous=e.ambiguous,
+                frame=e.frame,
+            )
+            for e in _visible_controls(session)
+        ]
+        encoded = encoder.encode(
+            observation_id=session.observation_id,
+            key=key,
+            controls=controls,
+            force_full=force_full,
+        )
+        body = facts | {
+            "feedback": shown_feedback,
+            **({"unproven_steps": shown_unproven} if unproven else {}),
+            "ax": encoded,
+        }
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+
+    if session.local_only:
+        return render(True, shared_encoder if shared_encoder is not None else AXDeltaEncoder())
+    shared_payload = (
+        render(True, shared_encoder)
+        if shared_encoder is not None and session.shares_window()
+        else None
+    )
+    return ScreenPrompt(render(False, redacted_encoder), shared_payload)
 
 
 def prompt_chars(router, prompt: str) -> int:
