@@ -203,6 +203,9 @@ class BrainSession:
         drive_consent: bool = False,
         confirmations: bool = True,
         max_cost_usd: float = 2.00,
+        max_tokens: int = 500_000,
+        max_calls: int | None = None,
+        transport: Any | None = None,
         local_only: bool = False,
         egress: EgressPolicy | None = None,
         integration_mode: str = "canopy_uses_planner",
@@ -260,9 +263,10 @@ class BrainSession:
             if integration_mode in {"canopy_uses_planner", "external_agent_uses_canopy"}
             else "canopy_uses_planner"
         )
-        self.budget = BudgetGuard(max_usd=max_cost_usd, strict_cap=True)
+        self.budget = BudgetGuard(max_usd=max_cost_usd, max_tokens=max_tokens, max_calls=max_calls, strict_cap=True)
         self.router = AppNotesRouter(
             specs, budget=self.budget, egress=self.egress, local_only=self.local_only,
+            transport=transport,
             subscription_allow_cloud=subscription_allow_cloud,
             subscription_allow_fallback=subscription_allow_fallback,
             subscription_provider_billing=subscription_provider_billing,
@@ -1604,6 +1608,9 @@ class CanopyBrainServer:
         owner_token: str | None = None,
         action_timeout: float = 12.0,
         max_cost_usd: float = 2.00,
+        max_tokens: int = 500_000,
+        max_calls: int | None = None,
+        transport: Any | None = None,
         local_only: bool = False,
         integration_mode: str = "canopy_uses_planner",
         subscription_allow_cloud: bool = False,
@@ -1638,6 +1645,9 @@ class CanopyBrainServer:
         self.realtime_hints_connector = realtime_hints_connector
         self.action_timeout = action_timeout
         self.max_cost_usd = BudgetGuard.validate_max_usd(max_cost_usd)
+        self.max_tokens = max_tokens
+        self.max_calls = max_calls
+        self.transport = transport
         self.local_only = local_only
         self.integration_mode = integration_mode
         self.nonces: set[str] = set()
@@ -1714,6 +1724,9 @@ class CanopyBrainServer:
             drive_consent=data.get("drive_consent") is True,
             confirmations=data.get("confirmations") is not False,
             max_cost_usd=max_cost,
+            max_tokens=self.max_tokens,
+            max_calls=self.max_calls,
+            transport=self.transport,
             local_only=local_only,
             integration_mode=integration_mode,
             subscription_allow_cloud=self.subscription_allow_cloud,

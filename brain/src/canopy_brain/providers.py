@@ -308,6 +308,7 @@ class BudgetGuard:
 
     max_usd: float = 2.00
     max_tokens: int = 500_000
+    max_calls: int | None = None
     strict_cap: bool = True
     input_tokens: int = 0
     cache_read_tokens: int = 0
@@ -324,6 +325,7 @@ class BudgetGuard:
     price_unknown: bool = False
     subscription_plan: bool = False
     provider_managed_plan: bool = False
+    cap_reason: str | None = None
     record_spend: Callable[[float], Awaitable[None]] | None = field(default=None, repr=False, compare=False)
 
     @staticmethod
@@ -339,6 +341,8 @@ class BudgetGuard:
         self.max_usd = self.validate_max_usd(self.max_usd)
         if type(self.max_tokens) is not int or self.max_tokens < 0:
             raise ValueError("Token budget must be a nonnegative integer")
+        if self.max_calls is not None and (type(self.max_calls) is not int or self.max_calls < 0):
+            raise ValueError("Call budget must be a nonnegative integer")
 
     def estimate_usd(self, vendor: str, in_tok: int, out_tok: int, *, strict_cap: bool | None = None) -> float:
         # Subscription quota is gated separately. No API dollars reserved.
@@ -360,12 +364,19 @@ class BudgetGuard:
     def check_before_call(self) -> None:
         committed = self.spent_usd + self.reserved_usd
         if committed >= self.max_usd:
+            self.cap_reason = "max_usd"
             raise BudgetExceededError(
                 f"Session USD budget cap reached (${committed:.4f} >= ${self.max_usd:.2f})"
             )
         total_tok = self.input_tokens + self.output_tokens + self.reserved_tokens
         if total_tok >= self.max_tokens:
+            self.cap_reason = "max_tokens"
             raise BudgetExceededError(f"Session token cap reached ({total_tok} >= {self.max_tokens})")
+        if self.max_calls is not None:
+            pending_calls = sum(1 for r in self.reservations if r.status == "pending")
+            if self.calls + pending_calls >= self.max_calls:
+                self.cap_reason = "max_calls"
+                raise BudgetExceededError(f"Session call cap reached ({self.calls + pending_calls} >= {self.max_calls})")
 
     def reserve(
         self,
@@ -395,20 +406,30 @@ class BudgetGuard:
         est_tok = max(0, max_in_tok) + max(0, max_out_tok)
         committed_usd = self.spent_usd + self.reserved_usd
         if est_usd > 0 and (committed_usd + est_usd > self.max_usd + 1e-12):
+            self.cap_reason = "max_usd"
             raise BudgetExceededError(
                 f"Pre-flight budget shortfall: need ${est_usd:.6f}, "
                 f"remaining ${max(0.0, self.max_usd - committed_usd):.6f}"
             )
         if est_usd == 0 and committed_usd >= self.max_usd:
+            self.cap_reason = "max_usd"
             raise BudgetExceededError(
                 f"Session USD budget cap reached (${committed_usd:.4f} >= ${self.max_usd:.2f})"
             )
         committed_tok = self.input_tokens + self.output_tokens + self.reserved_tokens
         if committed_tok + est_tok > self.max_tokens:
+            self.cap_reason = "max_tokens"
             raise BudgetExceededError(
                 f"Session token cap shortfall: need {est_tok}, "
                 f"remaining {max(0, self.max_tokens - committed_tok)}"
             )
+        if self.max_calls is not None:
+            pending_calls = sum(1 for r in self.reservations if r.status == "pending")
+            if self.calls + pending_calls + 1 > self.max_calls:
+                self.cap_reason = "max_calls"
+                raise BudgetExceededError(
+                    f"Session call cap reached ({self.calls + pending_calls} >= {self.max_calls})"
+                )
         self._seq += 1
         res = BudgetReservation(
             id=f"res_{self._seq:04d}",
