@@ -17,7 +17,8 @@ public enum ModelAccountCheck: String, Sendable {
     public static let antigravityDisclosure = """
     Uses your Google plan. Tasks can cost extra if overages are turned on in your Google account, and Canopy can’t \
     check or limit that. Google may use interactions to improve products unless you opt out in Antigravity settings. \
-    This sign-in is separate from your regular Antigravity app.
+    Uses your Antigravity sign-in on this Mac. Disconnect removes Canopy’s Antigravity settings without signing out \
+    the Antigravity app.
     """
 
     public static let antigravitySuspended = """

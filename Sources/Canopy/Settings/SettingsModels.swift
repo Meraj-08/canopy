@@ -68,6 +68,25 @@ extension SettingsScreen {
                 Button("Sign out") { send(.signOutCodex) }
             }.canopyCard()
         }
+        if let message = content.antigravityMessage {
+            MessageCard("Antigravity plan", message: message)
+        }
+        if content.rows.contains(where: { $0.id == ModelAccountCheck.antigravity.rawValue && $0.state != .checking && $0.state != .signedOut && $0.state != .notInstalled }) {
+            SettingRow("Antigravity in Canopy", detail: "Disconnect keeps Antigravity signed in on this Mac. Sign out signs out the Antigravity app, IDE, and CLI too.") {
+                Button("Disconnect") { send(.disconnectAntigravity) }
+                Button("Sign out", role: .destructive) { confirmAntigravitySignOut = true }
+            }.canopyCard()
+            .confirmationDialog(
+                "Sign out of Antigravity?",
+                isPresented: $confirmAntigravitySignOut,
+                titleVisibility: .visible
+            ) {
+                Button("Sign out of Antigravity", role: .destructive) { send(.signOutAntigravity) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(AntigravitySignIn.sharedKeyringWarning)
+            }
+        }
         if !content.agreements.isEmpty {
             CardSection("Plans you allowed", footer: "Removing a plan stops it immediately.") {
                 ForEach(content.agreements, id: \.self) { company in

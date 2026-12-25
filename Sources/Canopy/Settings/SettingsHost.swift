@@ -132,6 +132,7 @@ final class SettingsHost: ObservableObject {
         }
         next.plans = Set(connections.entries.filter { $0.kind == .plan }.map(\.id)).union(ModelIdentity.plans.keys)
         next.codexMessage = connections.codexMessage
+        next.antigravityMessage = connections.antigravityMessage
         next.toolsUnverified = Set(connections.entries.filter(\.toolsUnverified).map(\.id))
         next.modelNotes = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.note.map { (entry.id, $0) } })
         next.creditNotices = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.charge.map { (entry.id, $0) } })
@@ -271,6 +272,8 @@ final class SettingsHost: ObservableObject {
             if !connections.removeKey(for: company) { notice = "macOS couldn’t remove this key. Try again." }
         case .removePlan(let company): connections.removePlan(company)
         case .signOutCodex: connections.signOutCodex()
+        case .disconnectAntigravity: connections.disconnectAntigravity()
+        case .signOutAntigravity: connections.signOutAntigravity()
         case .stopPlan: session.preferredPlannerModel.flatMap { ModelIdentity($0).company }.map(connections.removePlan)
         case .chooseAnotherModel: connections.chooseAnotherModel()
         case .refresh: connections.look()

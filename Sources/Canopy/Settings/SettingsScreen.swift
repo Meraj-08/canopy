@@ -63,6 +63,7 @@ struct SettingsContent {
     var sharePictures: Set<String> = []
     /// ModelRow IDs whose company tool Canopy cannot yet confirm has its own tools off.
     var codexMessage: String?
+    var antigravityMessage: String?
     var toolsUnverified: Set<String> = []
     /// Why a row can't be used, in words, by ModelRow ID.
     var modelNotes: [String: String] = [:]
@@ -138,7 +139,7 @@ struct SettingsContent {
 enum SettingsRequest {
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String)
-    case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, signOutCodex, chooseAnotherModel
+    case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, signOutCodex, disconnectAntigravity, signOutAntigravity, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), downloadWhisper, cancelWhisper, configureTools, previewReport, activity, restart
     case openPermission(CanopyPermission), openHelp, checkUpdates, openRelease
@@ -163,6 +164,7 @@ struct SettingsScreen: View {
     @KitState var backupDecision: ModelRow?
     @KitState var decision: ModelRow?
     @KitState var onlineDecision: LiveSessionController.OnlineConfirmation?
+    @KitState var confirmAntigravitySignOut = false
     enum Removal {
         case history, notes, keys, key(String)
         var title: String {

@@ -1,8 +1,10 @@
-"""Tool-provider bridge for unmodified Antigravity (agy) over ACP.
+"""Tool-provider bridge for unmodified Antigravity (agy 1.6.2) over ACP.
 
 Unmodified agy runs its own agent loop for one task while Canopy provides
-bounded MCP tools. Every non-Canopy permission request and every host
-capability request is refused. Stop kills the entire process group.
+bounded MCP tools. Real HOME is preserved so macOS Keychain lookup works;
+config/agents/MCP/settings are isolated via --gemini-dir and --app-data-dir.
+Only oauth-personal is accepted in production (gemini-api-key and agent-platform
+are rejected). Stop kills the entire process group.
 """
 from __future__ import annotations
 
@@ -38,6 +40,8 @@ MAX_PROMPT_CHARS = 8_000
 DEFAULT_MAX_SECONDS = 120.0
 ALLOWED_ACP_TOOL_PREFIX = f"mcp_{MCP_SERVER_NAME}_"
 ALLOWED_ACP_TOOL_NAMES = frozenset(f"{ALLOWED_ACP_TOOL_PREFIX}{t}" for t in ALLOWED_TOOLS)
+ALLOWED_SUBSCRIPTION_AUTH_METHODS = frozenset({"oauth-personal"})
+REJECTED_AUTH_METHODS = frozenset({"gemini-api-key", "agent-platform"})
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -88,22 +92,31 @@ class AntigravityToolBridge:
         binary: str | None = None,
         profile_base: Path | None = None,
         allow_https: bool = True,
+        allow_agy_keyring: bool = True,
         cloud_code_endpoint: str | None = None,
         extra_env: dict[str, str] | None = None,
         extra_settings: dict[str, Any] | None = None,
         auth_method: str | None = None,
+        allow_test_auth_method: bool = False,
         verify_binary: bool = True,
         max_steps: int = DEFAULT_MAX_STEPS,
         max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
         max_seconds: float = DEFAULT_MAX_SECONDS,
     ) -> None:
+        if auth_method in REJECTED_AUTH_METHODS and not allow_test_auth_method:
+            raise SubscriptionError(
+                "auth_required",
+                "Antigravity subscription mode accepts Google Account sign-in (oauth-personal) only.",
+            )
         self._explicit_binary = binary
         self._profile_base = profile_base
         self._allow_https = allow_https
+        self._allow_agy_keyring = allow_agy_keyring
         self._cloud_code_endpoint = cloud_code_endpoint
         self._extra_env = dict(extra_env or {})
         self._extra_settings = dict(extra_settings or {})
         self._auth_method = auth_method
+        self._allow_test_auth_method = allow_test_auth_method
         self._verify_binary = verify_binary
         self._max_steps = max_steps
         self._max_tool_calls = max_tool_calls
@@ -161,6 +174,8 @@ class AntigravityToolBridge:
                         profile.root,
                         profile.work_dir,
                         allow_https=self._allow_https,
+                        allow_agy_keyring=self._allow_agy_keyring,
+                        user_home=profile.real_home,
                     ),
                     *profile.acp_args(cloud_code_endpoint=self._cloud_code_endpoint),
                 )
@@ -245,8 +260,6 @@ class AntigravityToolBridge:
                 if not isinstance(msg, dict):
                     continue
 
-                # Agent -> Client JSON-RPC request: ALWAYS refuse every permission
-                # request and every fs/*, terminal/*, or other host capability!
                 if "method" in msg and "id" in msg:
                     rid = msg["id"]
                     method = str(msg.get("method") or "")
@@ -328,14 +341,19 @@ class AntigravityToolBridge:
                 },
                 timeout=30.0,
             )
-            if self._auth_method:
-                auth_methods = [
-                    a.get("id")
-                    for a in (init_res.get("authMethods") or [])
-                    if isinstance(a, dict)
-                ]
-                if self._auth_method in auth_methods:
-                    await request("authenticate", {"methodId": self._auth_method}, timeout=20.0)
+            auth_methods = {
+                str(a.get("id") or "").strip()
+                for a in (init_res.get("authMethods") or [])
+                if isinstance(a, dict)
+            }
+            if not self._allow_test_auth_method:
+                if auth_methods and not (auth_methods & ALLOWED_SUBSCRIPTION_AUTH_METHODS):
+                    raise SubscriptionError(
+                        "auth_required",
+                        "Antigravity did not offer Google Account sign-in (oauth-personal).",
+                    )
+            elif self._auth_method and self._auth_method in auth_methods:
+                await request("authenticate", {"methodId": self._auth_method}, timeout=20.0)
 
             new_res = await request(
                 "session/new",
@@ -383,23 +401,23 @@ class AntigravityToolBridge:
                 await read_task
 
 
-async def run_isolated_login(*, logout: bool = False, binary: str | None = None, timeout: float = 300.0) -> int:
-    """Start agy's own sign-in (or sign-out) inside Canopy's isolated Antigravity profile.
-
-    Canopy never reads, copies, stores, or forwards any token files.
-    """
+async def run_isolated_login(
+    *,
+    binary: str | None = None,
+    profile_base: Path | None = None,
+    no_browser: bool = False,
+    timeout: float = 300.0,
+) -> int:
+    """Phase A: Start agy's own sign-in with real HOME preserved (never overrides HOME)."""
     resolved = resolve_agy_binary(binary)
     if not resolved:
         raise SubscriptionError("unavailable", "Antigravity CLI (`agy`) is not installed.")
-    with AntigravityProfile() as profile:
-        if logout:
-            profile.erase_sign_in()
-            return 0
+    with AntigravityProfile(profile_base) as profile:
         profile.prepare()
         env = profile.environment()
+        argv = [resolved, "login", *(["--no-browser"] if no_browser else [])]
         proc = await asyncio.create_subprocess_exec(
-            resolved,
-            "login",
+            *argv,
             cwd=str(profile.work_dir),
             env=env,
             start_new_session=True,
@@ -411,18 +429,59 @@ async def run_isolated_login(*, logout: bool = False, binary: str | None = None,
             raise
 
 
+def run_disconnect(*, profile_base: Path | None = None) -> None:
+    """Safe Disconnect: wipe Canopy/Antigravity/{gemini,app-data} via O_NOFOLLOW without calling agy logout."""
+    with AntigravityProfile(profile_base) as profile:
+        profile.disconnect()
+
+
+async def run_sign_out(
+    *,
+    binary: str | None = None,
+    profile_base: Path | None = None,
+    timeout: float = 30.0,
+) -> int:
+    """Explicit Sign Out: run agy logout (shared macOS Keychain) and wipe Canopy/Antigravity/."""
+    resolved = resolve_agy_binary(binary)
+    if not resolved:
+        raise SubscriptionError("unavailable", "Antigravity CLI (`agy`) is not installed.")
+    with AntigravityProfile(profile_base) as profile:
+        env = profile.environment()
+        proc = await asyncio.create_subprocess_exec(
+            resolved,
+            "logout",
+            cwd=str(profile.root),
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except (TimeoutError, asyncio.CancelledError):
+            await _terminate_and_reap(proc)
+            raise
+        profile.disconnect()
+        return rc
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     action = args[0] if args else "status"
     try:
         if action == "login":
-            rc = asyncio.run(run_isolated_login(logout=False))
+            rc = asyncio.run(run_isolated_login())
             print(json.dumps({"ok": rc == 0, "code": "signed_in" if rc == 0 else "auth_required"}))
             return 0 if rc == 0 else 1
-        if action == "logout":
-            asyncio.run(run_isolated_login(logout=True))
-            print(json.dumps({"ok": True, "code": "signed_out"}))
+        if action == "disconnect":
+            run_disconnect()
+            print(json.dumps({"ok": True, "code": "disconnected"}))
             return 0
+        if action == "logout":
+            rc = asyncio.run(run_sign_out())
+            print(json.dumps({"ok": rc == 0, "code": "signed_out" if rc == 0 else "unavailable"}))
+            return 0 if rc == 0 else 1
         print(json.dumps({"ok": False, "code": "unsupported"}))
         return 2
     except SubscriptionError as exc:

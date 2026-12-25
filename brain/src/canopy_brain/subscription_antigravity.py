@@ -846,6 +846,16 @@ class AntigravitySubscriptionAdapter:
             if protocol_version != 1:
                 raise SubscriptionError("unsupported", "Antigravity ACP server negotiated an unsupported protocol version.")
 
+            raw_methods = init_res.get("authMethods")
+            if isinstance(raw_methods, list) and raw_methods:
+                method_ids = {
+                    str(m.get("id") or "").strip()
+                    for m in raw_methods
+                    if isinstance(m, Mapping)
+                }
+                if "oauth-personal" not in method_ids:
+                    return RouteEvidence(route_id=ROUTE_ID, available=False, identity=None, billing=None)
+
             agent_caps = init_res.get("agentCapabilities")
             prompt_caps = agent_caps.get("promptCapabilities") if isinstance(agent_caps, Mapping) else None
             self._image_input_supported = bool(
@@ -1137,6 +1147,8 @@ class AntigravitySubscriptionAdapter:
                 self._profile.root,
                 self._profile.work_dir,
                 allow_https=True,
+                allow_agy_keyring=True,
+                user_home=self._profile.real_home,
             ),
             *argv[1:],
         )
@@ -1214,6 +1226,8 @@ class AntigravitySubscriptionAdapter:
                     self._profile.root,
                     self._profile.work_dir,
                     allow_https=True,
+                    allow_agy_keyring=True,
+                    user_home=self._profile.real_home,
                 ),
                 *self._profile.acp_args(),
             )
