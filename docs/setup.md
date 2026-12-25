@@ -66,11 +66,27 @@ CANOPY_TEST_BRAIN_PYTHON="$PWD/.venv/bin/python3" swift test --jobs 1 --filter A
 PYTHONPATH=brain/src python3 -m canopy_brain.cli mcp
 ```
 
-Without pairing, the server lists no tools. Pairing lets an agent request a task for your review and check or cancel its own task. Observation requires a separate permission for that agent. Until the app adds that control, `canopy_observe` returns `not_allowed` for paired agents.
+Without pairing, the server lists no tools. Pairing lets an agent request a task for your review and check or cancel its own task. Observation (`canopy_observe`) is off by default and can be turned on for one paired agent at a time under **Settings → Advanced → Paired agent observation**, with a **Revoke** button. Everything an agent reads is saved in History. Window descriptions remain disabled until the app's post-read gate is wired.
 
 For local pairing, generate a distinct random token for each host (for example, 32 random bytes encoded as hex). Give only that host the token via its stdio server's `CANOPY_MCP_TOKEN` environment variable. Launch the Mac app with `CANOPY_MCP_PAIRS` set to the comma-separated lowercase SHA-256 hex digests of the exact token strings, excluding any trailing newline. Remove a digest and restart the app to revoke access. Keep tokens out of tool arguments and logs.
 
 Paired hosts submit `text` and a stable `request_id` through `canopy_run_task`. Canopy asks locally before running. Retry with identical text and ID to recover the same opaque `task_id`. Changing the text conflicts. Use `canopy_task_status` or `canopy_stop` with that task ID. Only the originating host can look up or cancel the task. Busy requests are never queued. After a restart, inspect unresolved work manually before requesting another occurrence.
+
+### Register Canopy with coding agents
+
+Preview the exact config diff for Claude Code, Codex, Cursor, OpenCode, Antigravity, or GitHub Copilot without editing any file:
+
+```sh
+PYTHONPATH=brain/src python3 -m canopy_brain.cli connect --dry-run
+```
+
+Apply changes (with timestamped backups saved first, changing only Canopy's own entry, safe to run twice):
+
+```sh
+PYTHONPATH=brain/src python3 -m canopy_brain.cli connect --yes
+```
+
+Pass `--agent <name>` (`claude-code`, `codex`, `cursor`, `opencode`, `antigravity`, `copilot`) to target one agent, or use `disconnect` with the same flags to remove only Canopy's entry. The config stores only the launcher command — never a pairing token.
 
 ### Pair standalone Claude Code over stdio
 
