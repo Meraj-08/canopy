@@ -23,8 +23,10 @@ from canopy_brain.live import (
     Subgoal,
     Target,
 )
-from canopy_brain.server import BrainSession, ExecutionMode
-from .test_general_act import GeneralActFixture, button, verified
+if __package__:
+    from .test_general_act import GeneralActFixture, verified
+else:
+    from test_general_act import GeneralActFixture, verified
 
 
 class _FakeAdapter:
