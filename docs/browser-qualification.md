@@ -39,6 +39,16 @@ The local navigation checks use opaque page names. There is no URL opener. Only 
 
 `Tests/CanopyBrainClientTests/ActionRiskTests.swift` verifies that navigation shortcuts (`cmd+l`, `cmd+[`, `cmd+]`, `ctrl+tab`, `ctrl+shift+tab`) run across Safari and Chrome-family browsers (including Technology Preview, Canary, Chromium, Edge, Brave Nightly, and Arc), while submitting forms, posting, buying, and logging in continue to ask first.
 
+## Forms
+
+`BrowserPage.inspectForm()` lists the visible fields of the page in Canopy's own pane: label, group, required, valid, filled, checked and selected state. Typed contents and the page address are never included. `fillForm` shows the site and every literal value for approval, reads the form again, writes once and reads the result back. It never submits. The scripts run in their own content world.
+
+Private windows are refused. A visible password, one-time code or card field leaves the whole page to the user. Labels or options that hold a secret or an instruction are dropped and their field cannot be filled. A page that changes during the review is not filled. An unconfirmed result is reported as uncertain and never repeated. Frames, custom widgets and file inputs are not listed and mark the form incomplete.
+
+`BrowserWorkflow` accepts `read the form`, `fill "Email" with "…"`, `check`, `uncheck` and `choose "…" for "…"` under the same rules, one field per approval.
+
+This does not reach the user's own Safari or Chrome, and no planner command calls it yet. Those browsers are still filled through Accessibility, where a window over the 400-node limit now lists its form controls but stays `truncated`, which blocks input. `DOMFormTests` and `test_browser_forms.py` cover this with local fixtures only.
+
 ## Act (Safari / Chrome-family) vs Canopy Browser Pane
 
 | Action | Safari & Chrome via Act | Test proving Act | Canopy pane (`BrowserPage`) / `BrowserWorkflow` | Test proving pane/workflow |
