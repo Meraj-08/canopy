@@ -54,12 +54,21 @@ extension AXTraversal where Node: Hashable {
     /// and keeps blocking input. The extra controls let the planner see it.
     /// The second pass runs only for windows that hit the limit. It looks at
     /// sections before table rows, so a long table cannot hide a form.
-    static func scanForForms(_ root: Node, limit: Int, extra: Int = 160, withinBudget: () -> Bool,
+    ///
+    /// Past `base` nodes the usual scan goes on only while `withinGrowth`. A slow
+    /// app then ends `truncated` with time left to check what was read, instead
+    /// of losing the whole observation.
+    static func scanForForms(_ root: Node, limit: Int, base: Int = .max, extra: Int = 160, withinBudget: () -> Bool,
+                             withinGrowth: () -> Bool = { true },
                              withinDiscovery: () -> Bool, role: (Node) -> String,
                              children: (Node, Int) -> (nodes: [Node], status: AXScanStatus)) -> Self {
         var known: [Node: [Node]] = [:]
         var full = false
-        let usual = scan([root], limit: limit, withinBudget: withinBudget) { node, room in
+        let usual = scan([root], limit: limit, keepGoing: { read in
+            guard withinBudget() else { return false }
+            guard read < base || withinGrowth() else { full = true; return false }
+            return true
+        }) { node, room in
             let branch = children(node, room)
             if branch.status == .complete { known[node] = branch.nodes }
             if branch.status == .truncated { full = true }
