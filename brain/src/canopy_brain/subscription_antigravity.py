@@ -35,7 +35,7 @@ from .provider_routes import (
 from .providers import UnexpectedToolCallError, _check_no_nested_tool_line
 
 from .acp_task import auth_method_ids
-from .plan_profile import stop_group
+from .plan_profile import stop_group, within
 from .subscription import SubscriptionError, image_mime_type
 
 
@@ -1083,12 +1083,12 @@ class AntigravitySubscriptionAdapter:
                 with suppress(ProcessLookupError):
                     proc.terminate()
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                    await within(0.5, proc.wait())
                 except asyncio.TimeoutError:
                     with suppress(ProcessLookupError):
                         proc.kill()
                     with suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=0.5)
+                        await within(0.5, proc.wait())
 
         if self._profile is not None:
             with suppress(Exception):
@@ -1129,7 +1129,7 @@ class AntigravitySubscriptionAdapter:
             start_new_session=True,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            stdout, stderr = await within(timeout, proc.communicate())
         except asyncio.TimeoutError:
             raise SubscriptionError("timeout", "Antigravity command timed out.") from None
         finally:
@@ -1283,7 +1283,7 @@ class AntigravitySubscriptionAdapter:
         self._pending[req_id] = fut
         try:
             await self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": dict(params)})
-            return await asyncio.wait_for(fut, timeout=self._timeout)
+            return await within(self._timeout, fut)
         except asyncio.TimeoutError:
             self._pending.pop(req_id, None)
             raise SubscriptionError("unavailable", "Antigravity ACP request timed out.") from None

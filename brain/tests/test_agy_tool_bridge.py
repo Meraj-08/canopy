@@ -144,7 +144,7 @@ class AntigravityToolBridgeTests(unittest.IsolatedAsyncioTestCase):
 
     def test_profile_exclusive_lock_and_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+            tmp_path = Path(tmp) / "Canopy"  # Its parent must be ours, unlike /tmp.
             with AntigravityProfile(tmp_path) as profile:
                 profile.prepare(mcp_url="http://127.0.0.1:12345/mcp", mcp_token="tok")
                 self.assertTrue((profile.config_dir / "agents" / "canopy-assistant" / "agent.md").is_file())

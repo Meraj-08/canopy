@@ -58,7 +58,7 @@ from .provider_routes import (
 from .providers import UnexpectedToolCallError, _check_no_nested_tool_line
 
 from .acp_task import auth_method_ids
-from .plan_profile import stop_group
+from .plan_profile import stop_group, within
 from .subscription import SubscriptionError, image_mime_type, tools_unverified
 
 
@@ -1090,12 +1090,12 @@ class GrokSubscriptionAdapter:
                 with suppress(ProcessLookupError):
                     proc.terminate()
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                    await within(0.5, proc.wait())
                 except asyncio.TimeoutError:
                     with suppress(ProcessLookupError):
                         proc.kill()
                     with suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=0.5)
+                        await within(0.5, proc.wait())
 
         if self._profile is not None:
             self._profile.close()
@@ -1133,7 +1133,7 @@ class GrokSubscriptionAdapter:
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
         )
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout)
+            out, err = await within(timeout, proc.communicate())
         except asyncio.TimeoutError:
             raise SubscriptionError("unavailable", "Grok Build CLI command timed out.") from None
         finally:
@@ -1251,7 +1251,7 @@ class GrokSubscriptionAdapter:
         self._pending[req_id] = fut
         try:
             await self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": dict(params)})
-            return await asyncio.wait_for(fut, timeout=self._timeout)
+            return await within(self._timeout, fut)
         except asyncio.TimeoutError:
             self._pending.pop(req_id, None)
             raise SubscriptionError("unavailable", "Grok Build ACP request timed out.") from None

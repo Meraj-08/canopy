@@ -8,10 +8,10 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Self
+from typing import Self, TypeVar
 
 from .subscription import SubscriptionError, tools_unverified
 from .subscription_isolation import (
@@ -26,6 +26,7 @@ from .subscription_isolation import (
 
 TESTED_OSVERSION = b"26C62"
 LOCK_WAIT_SECONDS = 10.0
+T = TypeVar("T")
 
 
 def checked_build(binary: str | None, *, size: int, digest: str) -> bool:
@@ -66,15 +67,23 @@ def signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
         os.killpg(proc.pid, sig)
 
 
+async def within(seconds: float, work: Awaitable[T]) -> T:
+    """``asyncio.wait_for`` without its Python 3.11 bug, which loses a Stop that lands with the reply."""
+    async with asyncio.timeout(seconds):
+        return await work
+
+
 async def stop_group(proc: asyncio.subprocess.Process, *, grace: float = 2.0) -> None:
     """End the whole group, politely first, and reap the child."""
-    if proc.returncode is None:
-        signal_group(proc, signal.SIGTERM)
-        with suppress(TimeoutError):
-            await asyncio.wait_for(proc.wait(), timeout=grace)
-    signal_group(proc, signal.SIGKILL)
+    try:
+        if proc.returncode is None:
+            signal_group(proc, signal.SIGTERM)
+            with suppress(TimeoutError):
+                await within(grace, proc.wait())
+    finally:
+        signal_group(proc, signal.SIGKILL)  # Also when another Stop interrupts the wait.
     with suppress(TimeoutError):
-        await asyncio.wait_for(proc.wait(), timeout=2.0)
+        await within(2.0, proc.wait())
 
 
 class LockedProfile:

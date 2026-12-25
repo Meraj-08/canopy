@@ -16,7 +16,7 @@ from typing import Any
 
 from .acp_task import MAX_PROMPT_CHARS, AcpTaskBridge, TaskRunResult
 from .agy_profile import MCP_SERVER_NAME, ROUTE_ID, AntigravityProfile, checked_binary, sandbox_command
-from .plan_profile import stop_group
+from .plan_profile import stop_group, within
 from .subscription import SubscriptionError
 from .subscription_antigravity import AUTH_METHOD, classify_acp_error, resolve_agy_binary
 from .tool_provider_mcp import ALLOWED_TOOLS, ToolProviderMCPServer
@@ -86,7 +86,7 @@ async def run_isolated_login(
             start_new_session=True,
         )
         try:
-            return await asyncio.wait_for(proc.wait(), timeout=timeout)
+            return await within(timeout, proc.wait())
         except (TimeoutError, asyncio.CancelledError):
             await stop_group(proc)
             raise
@@ -109,7 +109,7 @@ async def run_sign_out(*, binary: str | None = None, profile_base: Path | None =
             start_new_session=True,
         )
         try:
-            code = await asyncio.wait_for(proc.wait(), timeout=timeout)
+            code = await within(timeout, proc.wait())
         except (TimeoutError, asyncio.CancelledError):
             await stop_group(proc)
             raise

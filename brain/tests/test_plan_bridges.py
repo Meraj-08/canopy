@@ -177,6 +177,29 @@ class Tasks(Folder):
         for profile in (AntigravityProfile, GrokProfile):
             profile(self.base).close()
 
+    async def test_a_stop_that_lands_with_the_reply_is_never_lost(self):
+        reply = asyncio.get_running_loop().create_future()
+        task = asyncio.create_task(plan_profile.within(5, reply))
+        await asyncio.sleep(0)
+        reply.set_result("carry on")
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+    async def test_a_second_stop_during_cleanup_still_kills_the_group(self):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-ISc",
+            "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)",
+            stdout=subprocess.PIPE, start_new_session=True)
+        await proc.stdout.readline()
+        task = asyncio.create_task(plan_profile.stop_group(proc, grace=30))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await proc.wait()
+        self.assert_no_process(proc.pid)
+
     async def test_a_second_task_waits_its_turn_for_the_same_provider(self):
         first = asyncio.create_task(self.bridge("agy", delay=0.05, log="first").run_task(task_prompt="one"))
         second = asyncio.create_task(self.bridge("agy", log="second").run_task(task_prompt="two"))

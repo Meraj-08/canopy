@@ -17,7 +17,7 @@ from canopy_brain.subscription_grok import resolve_grok_binary
 class GrokToolBridgeTests(unittest.IsolatedAsyncioTestCase):
     def test_grok_profile_exclusive_lock_and_disallowed_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+            tmp_path = Path(tmp) / "Canopy"  # Its parent must be ours, unlike /tmp.
             with GrokProfile(tmp_path) as profile:
                 profile.prepare()
                 text = profile.agent_profile_path.read_text()

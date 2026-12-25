@@ -10,13 +10,12 @@ import json
 import signal
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .plan_profile import LockedProfile, signal_group, stop_group
+from .plan_profile import LockedProfile, signal_group, stop_group, within
 from .subscription import SubscriptionError, tools_unverified
 from .tool_provider_mcp import (
     DEFAULT_MAX_STEPS,
@@ -182,7 +181,7 @@ class AcpTaskBridge(ABC):
                 line = json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
                 proc.stdin.write(line.encode() + b"\n")
                 await proc.stdin.drain()
-                message = await asyncio.wait_for(future, timeout)
+                message = await within(timeout, future)
             finally:
                 pending.pop(number, None)
             error = message.get("error")
@@ -263,8 +262,7 @@ class AcpTaskBridge(ABC):
             )
         finally:
             reader.cancel()
-            with suppress(asyncio.CancelledError):
-                await reader
+            await asyncio.wait({reader})  # Unlike awaiting it, this never hides a Stop.
 
 
 def auth_method_ids(hello: Mapping[str, Any]) -> set[str]:
