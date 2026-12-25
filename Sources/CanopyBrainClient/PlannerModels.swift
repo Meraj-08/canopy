@@ -14,6 +14,16 @@ public enum ModelAccountCheck: String, Sendable {
     Choose another model.
     """
 
+    public static let antigravityDisclosure = """
+    Uses your Google plan. Tasks can cost extra if overages are turned on in your Google account, and Canopy can’t \
+    check or limit that. Google may use interactions to improve products unless you opt out in Antigravity settings. \
+    This sign-in is separate from your regular Antigravity app.
+    """
+
+    public static let antigravitySuspended = """
+    Your Google Antigravity access is suspended. Check your account or appeal with Google.
+    """
+
     public var recipient: String {
         switch self {
         case .codex: "OpenAI"

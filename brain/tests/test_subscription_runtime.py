@@ -305,10 +305,12 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
 
 class SubscriptionCLI(unittest.TestCase):
     def test_paused_adapters_refuse_login_and_discovery(self):
-        for route in ("antigravity-acp", "grok-acp"):
+        for route in ("grok-acp",):
             for action in ("login", "status"):
                 report, status = asyncio.run(bridge(action, route, allow_cloud=True))
                 self.assertEqual((status, report["code"]), (1, "tools_unverified"))
+        report, status = asyncio.run(bridge("login", "antigravity-acp", allow_cloud=True))
+        self.assertEqual((status, report["code"]), (1, "unsupported"))
 
     def test_discovery_and_dry_run_through_registered_factories(self):
         fixtures = {

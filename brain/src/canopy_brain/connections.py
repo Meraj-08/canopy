@@ -246,7 +246,11 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             return row.status("unsupported", "Gemini CLI detected. Install Antigravity to connect through Google.")
         return row.status("not_installed", f"Install {row.name} to connect.")
     verify = getattr(subscription, "plan_isolation_verified", None)
-    if verify is None or verify(route.id) is not True:
+    try:
+        verified = verify(route.id, binary=binary) if verify is not None else False
+    except TypeError:
+        verified = verify(route.id) if verify is not None else False
+    if verified is not True:
         return _tools_unverified(row)
     if route.id != check:
         return row.status("consent_required", f"Allow a status check with {row.recipient}.")
@@ -258,10 +262,12 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             if route.id == "grok-acp":
                 return await _plan(row, grok.make_adapter(binary=binary, env=env), managed)
 
+            from . import agy_profile
+            if agy_profile.checked_binary(binary):
+                adapter = agy.make_adapter(binary=binary, env=env)
+                return await _plan(row, adapter, managed)
             if agy._read_cli_settings().api_key_mode:
                 return row.status("model_unverified", "Switch Antigravity to your Google plan.")
-            # Check the limit before starting ACP. Reuse these results only
-            # inside this discovery so the CLI is not queried twice.
             await _command(binary, ("login", "--status"), env)
             row = replace(row, signed_in=True)
             usage = (await _command(binary, ("usage", "--json"), env)).decode()
@@ -293,6 +299,8 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             return row.status("model_unverified", "Grok has a custom settings file. Canopy can’t use this plan because the file may contain a paid API key.")
         if error.code == "auth_required":
             return replace(row, signed_in=False).status("signed_out", f"Sign in to {row.name} and try again.")
+        if error.code == "access_suspended":
+            return row.status("access_denied", error.detail)
         if error.code == "quota_exhausted":
             return row.status("limit_reached", f"{row.name} usage limit reached.")
         if error.code == "unsupported":

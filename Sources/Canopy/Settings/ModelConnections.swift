@@ -204,6 +204,9 @@ final class ModelConnections: ObservableObject {
         case .signedOut: entry.row.state = .signedOut
         case .limitReached:
             entry.row.state = .blocked(.planUsedUp(resets: connection.resetAt.map { Date(timeIntervalSince1970: Double($0)) }))
+        case .accessDenied:
+            entry.row.state = .blocked(.chargesUnclear(canAccept: false))
+            entry.note = connection.detail.isEmpty ? ModelAccountCheck.antigravitySuspended : connection.detail
         case .offline: entry.row.state = .blocked(.offline)
         case .timedOut: entry.row.state = .blocked(.busy)
         case .accountAddressUnsupported where plan == .codex:
@@ -219,7 +222,13 @@ final class ModelConnections: ObservableObject {
             entry.row.recommended = reason
             entry.model = RunReceipt.friendlyModelName(model)
             entry.selection = PlannerModelSelection(routeID: connection.id, modelID: model)
-            entry.charge = plan == .codex ? "Model " + model + ". " + CodexDevice.disclosure : connection.detail
+            if plan == .codex {
+                entry.charge = "Model " + model + ". " + CodexDevice.disclosure
+            } else if plan == .antigravity {
+                entry.charge = "Model " + model + ". " + ModelAccountCheck.antigravityDisclosure
+            } else {
+                entry.charge = connection.detail
+            }
         default:
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
             entry.note = connection.detail
@@ -308,7 +317,7 @@ final class ModelConnections: ObservableObject {
         case "budget_exceeded": return .spendingLimit(Decimal(limit))
         case "price_unknown": return .priceUnknown
         case "quota_exhausted": return .planUsedUp(resets: nil)
-        case "tools_unverified", "billing_unverified", "key_override_unknown", "quota_unknown": return .chargesUnclear(canAccept: false)
+        case "access_suspended", "tools_unverified", "billing_unverified", "key_override_unknown", "quota_unknown": return .chargesUnclear(canAccept: false)
         case "offline": return entry.kind == .local ? .localServerOff : .offline
         case "local_unverified": return .noModel
         default: return .busy
@@ -353,8 +362,8 @@ final class ModelConnections: ObservableObject {
     @discardableResult
     func signIn(_ id: String) -> Task<Void, Never>? {
         guard let plan = ModelAccountCheck(rawValue: id), entry(id)?.toolsUnverified == false else { return nil }
-        guard plan == .codex, !session.isRunning, !session.liveEnabled, states[id] != .checking else { return nil }
-        codexMessage = nil
+        guard (plan == .codex || plan == .antigravity), !session.isRunning, !session.liveEnabled, states[id] != .checking else { return nil }
+        if plan == .codex { codexMessage = nil }
         states[id] = .checking
         show()
         return Task { [weak self, checks] in
@@ -362,9 +371,13 @@ final class ModelConnections: ObservableObject {
                 try await checks.signIn(plan)
                 await self?.look(askAbout: id).value
             } catch {
-                self?.codexMessage = (error as? CodexDevice.Failure)?.message ?? "Sign-in stopped. Check device code login in ChatGPT security settings and try again."
-                self?.states[id] = self?.codexMessage == CodexDevice.unsupportedAddress
-                    ? .blocked(.chargesUnclear(canAccept: false)) : .signedOut
+                if plan == .codex {
+                    self?.codexMessage = (error as? CodexDevice.Failure)?.message ?? "Sign-in stopped. Check device code login in ChatGPT security settings and try again."
+                    self?.states[id] = self?.codexMessage == CodexDevice.unsupportedAddress
+                        ? .blocked(.chargesUnclear(canAccept: false)) : .signedOut
+                } else {
+                    self?.states[id] = .signedOut
+                }
                 self?.show()
             }
         }
@@ -510,8 +523,14 @@ actor LiveModelChecks: ModelChecking {
     }
 
     func signIn(_ plan: ModelAccountCheck) async throws {
-        guard plan == .codex else { throw ModelConnectionError.helperUnavailable }
-        try await CodexSignIn().run(root: root)
+        switch plan {
+        case .codex:
+            try await CodexSignIn().run(root: root)
+        case .antigravity:
+            try await AntigravitySignIn.run(root: root, logout: false)
+        case .grok:
+            throw ModelConnectionError.helperUnavailable
+        }
     }
 
     func signOutCodex() async throws {

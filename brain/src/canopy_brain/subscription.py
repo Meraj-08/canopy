@@ -43,12 +43,16 @@ def tools_unverified(route_id: str) -> SubscriptionError:
     return SubscriptionError("tools_unverified", f"Canopy can't yet confirm that {name}'s own tools are off")
 
 
-def plan_isolation_verified(route_id: str) -> bool:
-    if route_id not in {"codex-acp", "codex-app-server"}:
-        return False
-    from .codex_profile import checked_binary
-    from .subscription_codex import resolve_codex_binary
-    return checked_binary(resolve_codex_binary())
+def plan_isolation_verified(route_id: str, *, binary: str | None = None) -> bool:
+    if route_id in {"codex-acp", "codex-app-server"}:
+        from .codex_profile import checked_binary
+        from .subscription_codex import resolve_codex_binary
+        return checked_binary(binary if binary is not None else resolve_codex_binary())
+    if route_id == "antigravity-acp":
+        from .agy_profile import checked_binary
+        from .subscription_antigravity import resolve_agy_binary
+        return checked_binary(binary if binary is not None else resolve_agy_binary())
+    return False
 
 
 class SubscriptionAdapter(Protocol):
@@ -101,7 +105,9 @@ def _provider_environment() -> dict[str, str]:
 
 
 def make_adapter(route_id: str) -> SubscriptionAdapter:
-    if route_id not in {"codex-acp", "codex-app-server"} and route_id in SUBSCRIPTION_ROUTES:
+    if route_id not in {"codex-acp", "codex-app-server", "antigravity-acp"} and route_id in SUBSCRIPTION_ROUTES:
+        raise tools_unverified(route_id)
+    if route_id == "antigravity-acp" and not plan_isolation_verified(route_id):
         raise tools_unverified(route_id)
     module = _adapter_module(route_id)
     if route_id in {"codex-acp", "codex-app-server"}:
@@ -118,7 +124,7 @@ def image_mime_type(image: bytes) -> str | None:
 
 
 async def login(route_id: str) -> None:
-    if route_id in {"codex-acp", "codex-app-server"}:
+    if route_id in {"codex-acp", "codex-app-server", "antigravity-acp"}:
         raise SubscriptionError("unsupported", "Sign in from Canopy Settings > Models.")
     raise tools_unverified(route_id)
 

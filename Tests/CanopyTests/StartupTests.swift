@@ -498,21 +498,37 @@ struct StartupTests {
         #expect(LiveSessionController.canBackUp(key, with: model("gemini:d")))
     }
 
-    @Test func staleAntigravitySelectionCannotEnableAccountAccess() async throws {
+    @Test func antigravityRequiresVerificationAgreementAndHandlesSuspendedAccess() async throws {
         try await mac { mac in
             let id = ModelAccountCheck.antigravity.rawValue
-            let stale = ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"signed_in":true,"usable":true,"code":"ready","detail":"Ready","models":["fixture"],"provider_spec":"antigravity-acp:fixture"}"#)
-            mac.checks.findings = ModelFindings(connections: [stale])
+            let unverified = ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"usable":false,"code":"tools_unverified","detail":"Unverified","models":[]}"#)
+            mac.checks.findings = ModelFindings(connections: [unverified])
             let run = mac.launch()
             await run.connections.look().value
-            let entry = try #require(run.connections.entry(id))
-            #expect(entry.toolsUnverified && !entry.canUse)
-            #expect(entry.selection == nil)
+            let blocked = try #require(run.connections.entry(id))
+            #expect(blocked.toolsUnverified && !blocked.canUse)
+            #expect(blocked.selection == nil)
             #expect(run.connections.signIn(id) == nil)
             #expect(run.connections.use(id, agreed: true) == nil)
             run.settings.refresh()
-            #expect(run.settings.content.status(entry.row).contains(ModelAccountCheck.antigravityUnavailable))
-            #expect(!run.settings.content.canChoose(entry.row))
+            #expect(run.settings.content.status(blocked.row).contains(ModelAccountCheck.antigravityUnavailable))
+            #expect(!run.settings.content.canChoose(blocked.row))
+
+            let suspended = ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"signed_in":true,"usable":false,"code":"access_denied","detail":"Your Google Antigravity access is suspended. Check your account or appeal with Google.","models":[]}"#)
+            mac.checks.findings = ModelFindings(connections: [suspended])
+            await run.connections.look(askAbout: id).value
+            let denied = try #require(run.connections.entry(id))
+            #expect(!denied.canUse)
+            #expect(denied.note == ModelAccountCheck.antigravitySuspended)
+
+            let ready = ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"signed_in":true,"usable":false,"code":"billing_unverified","detail":"Plan","models":["gemini-4-neon-high"]}"#)
+            mac.checks.findings = ModelFindings(connections: [ready])
+            await run.connections.look(askAbout: id).value
+            let signedIn = try #require(run.connections.entry(id))
+            #expect(signedIn.canUse)
+            #expect(signedIn.charge?.contains("overages") == true)
+            #expect(signedIn.charge?.contains("improve products") == true)
+            #expect(signedIn.charge?.contains("separate from your regular Antigravity app") == true)
         }
     }
 

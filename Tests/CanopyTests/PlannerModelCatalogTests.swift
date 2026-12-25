@@ -17,6 +17,6 @@ struct PlannerModelCatalogTests {
         #expect(!grok.canSignIn)
         #expect(grok.models.isEmpty)
         #expect(grok.unavailableReason != nil)
-        #expect(catalog.providers.filter(\.canSignIn).map(\.id) == ["codex-app-server"])
+        #expect(catalog.providers.filter(\.canSignIn).map(\.id) == ["codex-app-server", "antigravity-acp"])
     }
 }

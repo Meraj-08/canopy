@@ -167,7 +167,7 @@ async def check(request: dict, *, transport=None, on_reserve=None) -> dict:
     except SubscriptionError as exc:
         if exc.code in {"host_refused", "account_address_unsupported"}:
             return dict(result, code=exc.code, message=exc.detail)
-        code = exc.code if exc.code in {"quota_exhausted", "quota_unknown", "auth_required",
+        code = exc.code if exc.code in {"quota_exhausted", "quota_unknown", "auth_required", "access_suspended",
                                         "billing_unverified", "key_override_unknown", "tools_unverified", "timeout"} else "unverified"
     except p.BudgetExceededError:
         code = "budget_exceeded"

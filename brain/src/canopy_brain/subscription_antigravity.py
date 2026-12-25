@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import tempfile
 from typing import Any
 
@@ -620,8 +621,19 @@ def parse_usage_payload(raw_text: str) -> UsageSnapshot:
     )
 
 
+_SUSPENDED_ERROR_RE = re.compile(
+    r"account\s+suspended|access\s+suspended|suspended\s+access|access\s+disabled|\bsuspended\b",
+    re.IGNORECASE,
+)
+
+
 def classify_acp_error(code: int | None, message: str = "") -> SubscriptionError:
     """Map an ACP JSON-RPC or provider failure to a sanitized SubscriptionError."""
+    if _SUSPENDED_ERROR_RE.search(message):
+        return SubscriptionError(
+            "access_suspended",
+            "Your Google Antigravity access is suspended. Check your account or appeal with Google.",
+        )
     if code == -32000 or _AUTH_ERROR_RE.search(message):
         return SubscriptionError(
             "auth_required",
@@ -742,6 +754,7 @@ class AntigravitySubscriptionAdapter:
         self._proc: Any | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._tempdir: tempfile.TemporaryDirectory[str] | None = None
+        self._profile: Any = None
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._write_lock = asyncio.Lock()
@@ -774,16 +787,28 @@ class AntigravitySubscriptionAdapter:
             return RouteEvidence(route_id=ROUTE_ID, available=False)
 
         if self._process_factory is None or self._command_runner is None or self._settings_path is None:
-            raise _unverified()
-        settings = _read_cli_settings(self._settings_path)
+            from . import agy_profile
+            if not agy_profile.checked_binary(resolved):
+                raise _unverified()
+            if self._profile is None:
+                profile = agy_profile.AntigravityProfile()
+                profile.prepare()
+                self._profile = profile
+            settings_path = self._settings_path or self._profile.settings_path
+            sanitized = self._profile.environment()
+        else:
+            settings_path = self._settings_path
+            sanitized = _sanitized_env(self._env)
+
+        settings = _read_cli_settings(settings_path)
         if settings.api_key_mode:
             return RouteEvidence(route_id=ROUTE_ID, available=False, identity=None, billing=None)
 
-        sanitized = _sanitized_env(self._env)
+        runner = self._command_runner or self._run_profile_command
         auth = await check_auth_status(
             binary=resolved,
-            settings_path=self._settings_path,
-            command_runner=self._command_runner,
+            settings_path=settings_path,
+            command_runner=runner,
             env=sanitized,
             timeout=min(self._timeout, 10.0),
         )
@@ -844,7 +869,7 @@ class AntigravitySubscriptionAdapter:
 
         # CLI and ACP releases differ. A CLI listing alone is never a model offer.
         if _select_option(session_res, _LEVELS)[0]:
-            rc, output, _ = await self._command_runner((resolved, "models"), sanitized, min(self._timeout, 10))
+            rc, output, _ = await runner((resolved, "models"), sanitized, min(self._timeout, 10))
             self._variants = _variants(output) if rc == 0 else ()
         choices = self._record_session(session_id, session_res)
         config_id = self._model_config_id
@@ -1056,15 +1081,35 @@ class AntigravitySubscriptionAdapter:
                 with suppress(Exception):
                     proc.stdin.close()
             if proc.returncode is None:
-                with suppress(ProcessLookupError):
-                    proc.terminate()
+                pid = getattr(proc, "pid", None)
+                if isinstance(pid, int) and pid > 0:
+                    try:
+                        os.killpg(os.getpgid(pid), signal.SIGTERM)
+                    except OSError:
+                        with suppress(ProcessLookupError):
+                            proc.terminate()
+                else:
+                    with suppress(ProcessLookupError):
+                        proc.terminate()
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=0.5)
                 except asyncio.TimeoutError:
-                    with suppress(ProcessLookupError):
-                        proc.kill()
+                    if isinstance(pid, int) and pid > 0:
+                        try:
+                            os.killpg(os.getpgid(pid), signal.SIGKILL)
+                        except OSError:
+                            with suppress(ProcessLookupError):
+                                proc.kill()
+                    else:
+                        with suppress(ProcessLookupError):
+                            proc.kill()
                     with suppress(Exception):
                         await asyncio.wait_for(proc.wait(), timeout=0.5)
+
+        if self._profile is not None:
+            with suppress(Exception):
+                self._profile.close()
+            self._profile = None
 
         if self._tempdir is not None:
             with suppress(Exception):
@@ -1072,15 +1117,61 @@ class AntigravitySubscriptionAdapter:
             self._tempdir = None
 
     def _isolated_cwd(self) -> str:
+        if self._profile is not None:
+            return str(self._profile.work_dir)
         if self._tempdir is None:
             self._tempdir = tempfile.TemporaryDirectory(prefix="canopy-agy-iso-")
         return self._tempdir.name
 
+    async def _run_profile_command(
+        self,
+        argv: Sequence[str],
+        env: Mapping[str, str],
+        timeout: float,
+    ) -> tuple[int, str, str]:
+        from . import agy_profile
+        assert self._profile is not None
+        cmd = (
+            *agy_profile.sandbox_command(
+                argv[0],
+                self._profile.root,
+                self._profile.work_dir,
+                allow_https=True,
+            ),
+            *argv[1:],
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(self._profile.work_dir),
+            env=dict(env),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            raise SubscriptionError("timeout", "Antigravity command timed out.") from None
+        return (
+            proc.returncode if proc.returncode is not None else 1,
+            stdout.decode("utf-8", errors="replace"),
+            stderr.decode("utf-8", errors="replace"),
+        )
+
     async def _probe_usage(self, binary: str, env: Mapping[str, str]) -> UsageSnapshot | None:
-        if self._command_runner is None:
+        runner = self._command_runner or (self._run_profile_command if self._profile is not None else None)
+        if runner is None:
             raise _unverified()
         try:
-            rc, stdout, stderr = await self._command_runner(
+            rc, stdout, stderr = await runner(
                 (binary, "usage", "--json"),
                 env,
                 30.0,
@@ -1094,6 +1185,11 @@ class AntigravitySubscriptionAdapter:
 
         combined = f"{stdout}\n{stderr}"
         if rc != 0:
+            if _SUSPENDED_ERROR_RE.search(combined):
+                raise SubscriptionError(
+                    "access_suspended",
+                    "Your Google Antigravity access is suspended. Check your account or appeal with Google.",
+                )
             if _AUTH_ERROR_RE.search(combined):
                 return None
             if _QUOTA_ERROR_RE.search(combined):
@@ -1108,11 +1204,33 @@ class AntigravitySubscriptionAdapter:
         return parse_usage_payload(stdout)
 
     async def _start_acp(self, binary: str, env: Mapping[str, str]) -> None:
-        # agy 1.6.2 cannot attest that its native tools and global MCP
-        # servers are disabled. Never spawn it, even for model discovery.
-        # The injected transport is used only by offline protocol fixtures.
         if self._process_factory is None:
-            raise _unverified()
+            if self._profile is None:
+                raise _unverified()
+            from . import agy_profile
+            cmd = (
+                *agy_profile.sandbox_command(
+                    binary,
+                    self._profile.root,
+                    self._profile.work_dir,
+                    allow_https=True,
+                ),
+                *self._profile.acp_args(),
+            )
+            try:
+                self._proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=str(self._profile.work_dir),
+                    env=dict(env),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except OSError:
+                raise SubscriptionError("unavailable", "Could not start Antigravity ACP server.") from None
+            self._reader_task = asyncio.create_task(self._read_loop())
+            return
         argv = [binary, "acp", "--stdio", "--disable-telemetry", "--include-default-customizations=false"]
         if self._sandbox:
             argv.append("--sandbox")
