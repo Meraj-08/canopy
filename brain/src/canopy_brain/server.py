@@ -437,6 +437,7 @@ class BrainSession:
 
     def invalidate_observation(self) -> None:
         self.window_text = None
+        self.selections = ()
         self.scroll_memory = ScrollFollowupMemory()
         self.observation_invalidated.set()
         self.guidance_revision = None
@@ -470,6 +471,26 @@ class BrainSession:
             return
         self.window_text = text
 
+    def receive_selections(self, data: dict[str, Any]) -> None:
+        """Accept selected rows and items only from a current, shared window."""
+        self.selections = ()
+        if (not self.general_act or data.get("screen_authorized") is not True or data.get("window_shared") is not True
+                or not self.screen_authorized or not self.window_shared
+                or data.get("capture_held") or data.get("scope_revoked")
+                or self.capture_held or self.scope_revoked or self.observation_invalidated.is_set()
+                or self.has_secure_control() or private_window(self)
+                or self.scan_status not in ("complete", "truncated") or not self.scope_id):
+            return
+        selections = Selection.list_from_wire(data.get("selections"))
+        texts = [text for selection in selections for text in selection.texts()]
+        # The Mac already withheld private rows. Anything found here means it
+        # missed one, possibly split across cells, so none of it is used.
+        if (any(self.privacy.scrub_label(text)[1] or PromptInjectionGuard().scan(text) for text in texts)
+                or texts and self.privacy.scrub_area("\n".join(texts))[1]
+                or PromptInjectionGuard().scan(" ".join(texts))):
+            return
+        self.selections = selections
+
     def has_secure_control(self) -> bool:
         return any(el.secure for el in self.elements.values())
 
@@ -481,6 +502,7 @@ class BrainSession:
         invalidate_review: bool = True,
     ) -> int:
         self.window_text = None
+        self.selections = ()
         self.capture_held = True
         self.capture_hold_reason = reason
         self.capture_generation = max(self.capture_generation + 1, int(new_generation or 0))
@@ -504,6 +526,7 @@ class BrainSession:
     def revoke_capture_scope(self, reason: str = "scope_revoked") -> int:
         self.scroll_memory = ScrollFollowupMemory()
         self.window_text = None
+        self.selections = ()
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
@@ -583,9 +606,7 @@ class BrainSession:
         window_bounds: tuple[float, float, float, float] | None = None,
         clear_hold: bool = True,
         clear_revoked: bool = True,
-        selections: tuple[Selection, ...] = (),
     ) -> None:
-        self.selections = selections
         self.guidance_revision = None
         if self.mode == ExecutionMode.GUIDE and isinstance(guidance_revision, str):
             try:
@@ -601,6 +622,7 @@ class BrainSession:
         self.observation_id += 1
         self.elements = {el.ref: el for el in elements}
         self.window_text = None
+        self.selections = ()
 
         if clear_hold and self.capture_held:
             self.capture_held = False
@@ -2884,14 +2906,13 @@ class CanopyBrainServer:
                         window_bounds=bounds_tuple,  # type: ignore[arg-type]
                         clear_hold=not held_flag,
                         clear_revoked=not revoked_flag,
-                        selections=(Selection.list_from_wire(env.data.get("selections"))
-                                    if session.general_act else ()),
                     )
                     if held_flag:
                         session.hold_capture(omission_str or "capture_held", new_generation=obs_gen)
                     if revoked_flag:
                         session.revoke_capture_scope(omission_str or "scope_revoked")
                     session.receive_window_text(env.data)
+                    session.receive_selections(env.data)
                     screen_binding = None
                     if (isinstance(observed, str) and observed.strip() and observed == session.active_app
                             and session.scope_id and type(win_id) is int and win_id > 0

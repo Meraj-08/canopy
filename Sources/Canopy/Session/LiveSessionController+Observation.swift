@@ -61,6 +61,8 @@ extension LiveSessionController {
                   windowStream === stream, observationID == observationGeneration,
                   mediaID == mediaGeneration else { throw CancellationError() }
         }
+        // Taken before the read, as the gate requires.
+        let readTask = readGate.task
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
               let rawObservation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
                                                  allowWindowChange: allowWindowChange,
@@ -86,7 +88,14 @@ extension LiveSessionController {
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
         boundTarget = observed
-        let observation = executor.lessonObservation(rawObservation, workflow: lesson?.workflow)
+        let observation = executor.lessonObservation(rawObservation, workflow: lesson?.workflow).selecting([])
+        // Selected rows are read content. They leave only with a shared window,
+        // and later steps on a page then ask first.
+        func releasingSelections() -> DesktopObservation {
+            guard sharesWindow, lesson == nil, !rawObservation.selections.isEmpty, readGate.isConnected(to: executor),
+                  readGate.release(rawObservation.selectionText, for: readTask) != nil else { return observation }
+            return observation.selecting(rawObservation.selections)
+        }
         // A voice query can be the initial observation for dictation. Its
         // entry is created before the helper announces that the task started.
         if !external, activeMode == .drive, actionID == nil,
@@ -177,6 +186,7 @@ extension LiveSessionController {
                 }
             }
             let releasedWindowText = windowText
+            let sent = sharesText ? releasingSelections() : observation
             let axBinding = executor.currentCaptureBinding
             var verifiedAfterSend = true
             if let voiceQuery {
@@ -184,7 +194,7 @@ extension LiveSessionController {
                 let reply: @MainActor @Sendable (SharingChoices) async throws -> Void = { choices in
                     try await conn.replyToVoiceQuery(
                         voiceQuery,
-                        observation: observation,
+                        observation: sent,
                         guidanceRevision: revision,
                         binding: axBinding,
                         micAuthorized: self.micEnabled,
@@ -208,7 +218,7 @@ extension LiveSessionController {
                     binding: axBinding,
                     micAuthorized: micEnabled,
                     screenAuthorized: sharesText, windowShared: sharesWindow, sharing: sharingForBrain(),
-                    observation: observation, lesson: try evidence(), windowText: releasedWindowText
+                    observation: sent, lesson: try evidence(), windowText: releasedWindowText
                 )
             }
             guard verifiedAfterSend, !sharesText || (captureIsCurrent() && windowAllowsText()) else {
@@ -227,11 +237,12 @@ extension LiveSessionController {
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
             executor.bindVisualFrame(frame, stream: stream)
             let binding = executor.currentCaptureBinding
+            let sent = releasingSelections()
             frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
-                    observation: observation,
+                    observation: sent,
                     frameSequence: frame.seq,
                     guidanceRevision: revision,
                     binding: binding,
@@ -247,7 +258,7 @@ extension LiveSessionController {
                     binding: binding,
                     micAuthorized: micEnabled,
                     screenAuthorized: true, windowShared: sharesWindow, sharing: sharingForBrain(),
-                    observation: observation, lesson: try evidence()
+                    observation: sent, lesson: try evidence()
                 )
             }
             guard captureIsCurrent(), windowStream === stream, executor.captureScope() == scope,

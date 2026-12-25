@@ -222,10 +222,6 @@ def private_window(session: BrainSession, feedback=()) -> bool:
             combined.append(e.value_preview)
         if privacy.scrub_label(e.role)[1]:
             return True
-    selected = [text for selection in session.selections for text in selection.texts()]
-    if selected and (any(privacy.scrub_label(text)[1] for text in selected)
-                     or privacy.scrub_area("\n".join(selected))[1]):
-        return True
     if len(labels) > 1 and privacy.scrub_area("\n".join(labels))[1]:
         return True
     if area != labels and privacy.scrub_area("\n".join(area))[1]:
@@ -240,8 +236,10 @@ def private_window(session: BrainSession, feedback=()) -> bool:
                 or privacy.scrub_area(session.transient_layer or "")[1])
 
 
-def _selected(session: BrainSession, clean) -> list[dict]:
-    """Selected rows and items for a recipient that may see text on screen."""
+def _selected(session: BrainSession, clean, shared: bool) -> dict:
+    """Selected rows and items, only for a recipient that may see text on screen."""
+    if not shared or not getattr(session, "selections", ()) or not session.shares_window() or session.has_secure_control():
+        return {}
     result = []
     for selection in session.selections:
         items = []
@@ -256,7 +254,7 @@ def _selected(session: BrainSession, clean) -> list[dict]:
             items.append(row)
         result.append({"in": selection.container, "name": clean(selection.label),
                        "count": selection.count, "items": items})
-    return result
+    return {"selected": result}
 
 
 def _same_label(e: AXElement, clean, shared: bool) -> dict:
@@ -353,7 +351,7 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
         body = facts | {
             "feedback": shown_feedback,
             **({"unproven_steps": shown_unproven} if unproven else {}),
-            **({"selected": _selected(session, clean)} if shared and session.selections else {}),
+            **_selected(session, clean, shared),
             "controls": [
                 _same_label(e, clean, shared) | dict(ref=e.ref, role=clean(e.role),
                      label=clean(e.label) if shared or e.role in BASIC_ROLES else "", focused=e.focused,
@@ -441,6 +439,7 @@ def describe_with_delta(
         body = facts | {
             "feedback": shown_feedback,
             **({"unproven_steps": shown_unproven} if unproven else {}),
+            **_selected(session, clean, shared),
             "ax": encoded,
         }
         return json.dumps(body, ensure_ascii=False, separators=(",", ":"))

@@ -14,7 +14,9 @@ from typing import Any, Callable, Protocol
 from uuid import UUID, uuid4
 
 from .goal_check import verified_fact_append
-from .instant_shortcuts import browser_request
+from .guardrails import PromptInjectionGuard, normalize_obfuscated_text
+from .instant_shortcuts import browser_form_request, browser_request
+from .safety import PrivacyShield
 from .secret_text import sensitive_lines
 from .storage.journal import ActionJournal, JournalStatus, _ACTIONS
 
@@ -458,6 +460,20 @@ def builtin_workflows() -> dict[str, WorkflowSpec]:
 
 
 @dataclass(frozen=True)
+class BrowserField:
+    """One visible form field. `value` stays on this Mac and is only for checking a fill."""
+    name: str
+    kind: str = "text"  # text, checkbox, radio or choice
+    group: str = ""
+    required: bool = False
+    checked: bool = False
+    options: tuple[str, ...] = ()
+    value: str = field(default="", repr=False)
+    locked: bool = False
+    secure: bool = False
+
+
+@dataclass(frozen=True)
 class BrowserSnapshot:
     """Local adapter observation. Source and navigation identity come from the browser."""
     source: str
@@ -475,6 +491,8 @@ class BrowserSnapshot:
     scroll_y: int = 0
     headings: tuple[str, ...] = ()
     visible_headings: tuple[str, ...] = ()
+    fields: tuple[BrowserField, ...] = ()
+    private: bool = False
 
 
 class LocalBrowserPort(Protocol):
@@ -486,6 +504,12 @@ class LocalBrowserPort(Protocol):
         """Show the destination and complete literal text for a single decision."""
         ...
     def perform(self, page: BrowserSnapshot, action: str, value: str) -> None: ...
+    def approve_fill(self, page: BrowserSnapshot, target: BrowserField, value: str | bool) -> bool:
+        """Show the page, the field and the complete literal value for a single decision."""
+        ...
+    def fill(self, page: BrowserSnapshot, target: BrowserField, value: str | bool) -> None:
+        """Change this one field. Never submit the form."""
+        ...
     def original_document(self) -> str: ...
     def read_document(self, identity: str) -> dict[str, Any]: ...
     def append_if_unchanged(self, identity: str, before: str, value: str) -> None: ...
@@ -494,6 +518,41 @@ class LocalBrowserPort(Protocol):
 
 def _title(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+
+_PRIVACY = PrivacyShield()
+_GUARD = PromptInjectionGuard()
+# Matches the credential names the Mac client leaves to the user.
+_CREDENTIAL = re.compile(r"\b(?:pass ?(?:word|code|phrase)|one time|otp|cvv|cvc|csc|2fa|mfa|totp|card number"
+                         r"|security code|verification code|api key|secret|token)\b")
+
+
+def _credential(item: BrowserField) -> bool:
+    name = normalize_obfuscated_text(item.name).replace("-", " ").replace("_", " ")
+    return item.secure or bool(_CREDENTIAL.search(name))
+
+
+def _unsafe_label(item: BrowserField) -> bool:
+    texts = (item.name, item.group, *item.options)
+    return any(_GUARD.scan(text) or _PRIVACY.scrub_label(text)[1] for text in texts)
+
+
+def _typeable(value: str) -> bool:
+    # The joiners are needed for Indic scripts. Other format characters would
+    # make the typed value differ from the one shown for approval.
+    return len(value) <= 4096 and all(ch.isprintable() or ch in "\u200c\u200d" for ch in value)
+
+
+def _field_line(item: BrowserField) -> str:
+    """Describe a field without its contents. Unsafe page wording is dropped."""
+    if _unsafe_label(item):
+        return "A field with text I can't safely show"
+    if _credential(item):
+        return f"{item.name}: yours to fill in"
+    state = (("checked" if item.checked else "not checked") if item.kind in ("checkbox", "radio")
+             else item.value if item.kind == "choice" and item.value in item.options
+             else "filled" if item.value else "empty")
+    return f"{item.name}: {state}" + (", required" if item.required else "") + (", locked" if item.locked else "")
 
 
 class BrowserHandoff(Exception):
@@ -563,6 +622,8 @@ class BrowserWorkflow:
         if self._closed or self.port.stopped():
             raise BrowserHandoff("Stopped.")
         page = self.port.page()
+        if page.private:
+            raise BrowserHandoff("I don't read or fill private windows.")
         text = "\n".join([page.title, page.visible_text, *(s for pair in page.facts for s in pair),
                           *(title for title, _ in page.links)])
         if page.human_check or CHALLENGE.search(" ".join(text.split())):
@@ -581,6 +642,10 @@ class BrowserWorkflow:
         try:
             if self._closed or self.port.stopped():
                 raise BrowserHandoff("Stopped.")
+            if form := browser_form_request(request):
+                if sensitive_lines([request]) or _PRIVACY.scrub_request(request)[1]:
+                    raise BrowserHandoff("Please enter passwords, codes and card details yourself.")
+                return self._form(*form)
             command = browser_request(request)
             if command and not sensitive_lines([request]):
                 return self._run(*command)
@@ -676,6 +741,49 @@ class BrowserWorkflow:
         if action in ("open", "follow", "search"):
             self._history.setdefault(page.active_tab, []).append((page.source, page.query, page.title))
         return f"Checked {after.source} at {after.zoom}%."
+
+    def _form(self, action: str, name: str, value: str) -> str:
+        page = self._page()
+        if action == "read_form":
+            if not page.fields:
+                raise BrowserHandoff("I couldn't find a form on this page.")
+            return "\n".join(_field_line(item) for item in page.fields)
+        if any(_credential(item) for item in page.fields):
+            raise BrowserHandoff("This page asks for a password or code. That part is yours.")
+        matches = [item for item in page.fields if _title(item.name) == _title(name)]
+        if len(matches) != 1:
+            raise BrowserHandoff("I couldn't find one exact field.")
+        target = matches[0]
+        if target.locked or _unsafe_label(target):
+            raise BrowserHandoff("I can't safely fill that field.")
+        wanted: str | bool = value
+        if action == "fill" and target.kind == "text":
+            if not _typeable(value):
+                raise BrowserHandoff("That value has characters I can't show you.")
+        elif action == "choose" and target.kind == "choice":
+            options = [option for option in target.options if _title(option) == _title(value)]
+            if len(options) != 1:
+                raise BrowserHandoff("I couldn't find one exact option.")
+            wanted = options[0]
+        elif action == "check" and target.kind in ("checkbox", "radio"):
+            wanted = True
+        elif action == "uncheck" and target.kind == "checkbox":
+            wanted = False
+        else:
+            raise BrowserHandoff("That doesn't fit this kind of field.")
+        if self.port.approve_fill(page, target, wanted) is not True:
+            raise BrowserHandoff("Stopped before filling the form.")
+        if self._page() != page or self.port.stopped():
+            raise BrowserHandoff("The page changed. Please check it again.")
+        self.port.fill(page, target, wanted)
+        after = self._page()
+        if after.source != page.source:
+            raise BrowserHandoff("The page address changed unexpectedly. Please check it.")
+        now = [item for item in after.fields if (item.name, item.group, item.kind) == (target.name, target.group, target.kind)]
+        state = now[0].checked if len(now) == 1 and isinstance(wanted, bool) else now[0].value if len(now) == 1 else None
+        if state != wanted or after.revision == page.revision:
+            raise BrowserHandoff("I couldn't verify that field. Check the form before repeating.")
+        return f"Checked {target.name} on {after.source}. The form is not submitted."
 
     def _copy(self, page: BrowserSnapshot, fact: str) -> str:
         identity = self._original

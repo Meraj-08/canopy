@@ -135,6 +135,15 @@ public struct DesktopObservation: Sendable {
         self.selections = selections
     }
 
+    package func selecting(_ selections: [AXSelection]) -> Self {
+        Self(bundleID: bundleID, elements: elements, scopeID: scopeID, scanStatus: scanStatus,
+             layer: layer, selections: selections)
+    }
+
+    package var selectionText: String {
+        selections.flatMap { [$0.label] + $0.items.flatMap(\.text) }.joined(separator: "\n")
+    }
+
     var focusedEditor: AXElementSnapshot? {
         let focused = elements.filter(\.focused)
         guard focused.count == 1, let editor = focused.first, editor.enabled, !editor.secure, editor.ambiguous != true,
