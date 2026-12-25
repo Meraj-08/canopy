@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.providers import ProviderSpec
 from canopy_brain.commands import CommandParseError, CommandStreamGuard, parse_command
 from canopy_brain.dispatch import DesktopDispatch
-from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, MediaRequirement, SameLabel
 from canopy_brain.recovery import GENERAL_SYSTEM, SYSTEM
 from canopy_brain.safety import PermitIssuer, SafetyDecision, SafetyGate
 from canopy_brain.server import BrainSession
@@ -92,6 +92,84 @@ class GeneralPlanTests(GeneralActFixture):
         self.assertIn("Sent 2 steps", task["summary"])
         self.assertIsNone(self.s.pending_effect)
         self.assertNotIn("verified", json.dumps([p["feedback"] for p in self.prompts]).replace("not verified", ""))
+
+    async def test_production_manipulation_planner_to_signed_native_message(self):
+        rows = [
+            ("Move the pointer to the custom swatch", 'visual_act move 80 100 "Custom swatch"'),
+            ("Click the custom swatch", 'visual_act click 80 100 "Custom swatch"'),
+            ("Double-click the custom swatch", 'visual_act double 80 100 "Custom swatch"'),
+            ("Triple-click the custom swatch", 'visual_act triple 80 100 "Custom swatch"'),
+            ("Right-click the swatch with Shift", 'visual_act right 80 100 "Custom swatch" mod=shift'),
+            ("Middle-click the swatch", 'visual_act middle 80 100 "Custom swatch"'),
+            ("Click the custom swatch on display 2", 'visual_act click 80 100 "Custom swatch" display="display 2"'),
+            ("Click the swatch at desktop point -410, 100 on display 1",
+             'visual_act click -410 100 "Custom swatch" display="display 1" coords=ax'),
+            ("Click the swatch at local point 90, 100 on display 1",
+             'visual_act click 90 100 "Custom swatch" display="display 1" coords=display_local'),
+            ("Click the swatch at 18% across and 25% down on display 1",
+             'visual_act click 1800 2500 "Custom swatch" display="display 1" coords=normalized'),
+            ("Click the swatch at physical pixels 180, 200 on display 1",
+             'visual_act click 180 200 "Custom swatch" display="display 1" coords=backing_pixel'),
+            ("Drag the custom swatch with Shift", 'visual_act drag 80 100 230 240 "Custom swatch" mod=shift'),
+            ("Scroll with Command over the custom swatch", 'visual_act scroll 80 100 0 120 "Custom swatch" mod=cmd'),
+            ("Draw a short stroke on the canvas", "canvas draw 80 100 100 125 230 240"),
+            ("Pan the canvas with Space", "canvas pan 80 100 230 240 space"),
+            ("Pan the canvas with middle drag", "canvas pan 80 100 230 240 middle"),
+            ("Pan the canvas with wheel scroll", "canvas pan 80 100 230 240 scroll"),
+            ("Zoom the canvas about its center", "canvas zoom 80 100 100 mod=cmd"),
+            ("Resize the canvas selection", "canvas resize 80 100 230 240 mod=shift"),
+            ("Marquee select the canvas objects", "canvas marquee 80 100 230 240"),
+            ("Focus the Finder window on display 2", 'display_focus "display 2" "Finder"'),
+            ("Drag into the other Finder window and check New Item", 'cross_drag -410 100 90 150 Finder Finder expect="New Item"'),
+            ("Drag from Finder to Notes and check New Item", 'cross_drag -410 100 90 150 Finder Notes expect="New Item" mod=alt'),
+            ("Open https://example.com/", 'open_url "https://example.com/"'),
+            ("Open the folder ~/Documents/Projects", 'open_folder "~/Documents/Projects"'),
+        ]
+        for goal, plan in rows:
+            with self.subTest(goal=goal):
+                self.setUp()
+                cmd = parse_command(plan)
+                if cmd.kind.value in {"canvas", "visual_act"}:
+                    self.s.media_requirement = MediaRequirement.IMAGE_REQUIRED
+                    self.s.screen_authorized = True
+                    self.s.bound_window_id = 51
+                    self.s.bound_display_id = 101
+                    self.s.bound_display_scale = 2.0
+                    self.s.capture_generation = 1
+                    self.s.latest_frame_seq = 1
+                    self.s.latest_frame_jpeg = b"fixture"
+                    self.s.frame_observation = self.s.observation_id
+                if cmd.kind.value in {"display_focus", "cross_drag"}:
+                    native = verified("The expected new label appeared in the destination window." if cmd.kind.value == "cross_drag"
+                                      else "Focused the window on the requested display.")
+                else:
+                    native = sent(changed=False)
+                task = await self.run_goal([plan, 'say "Check the app"'], [(native, [button()])], goal)
+                self.assertEqual(len(self.commands), 1, task)
+                wire = self.commands[0]
+                self.assertIn(cmd.kind.value, self.systems[0])
+                self.assertEqual(wire["kind"], cmd.kind.value)
+                self.assertEqual({k: v for k, v in wire["args"].items() if k != "review"}, cmd.args)
+                if cmd.kind.value == "visual_act":
+                    self.assertEqual(wire["args"]["review"], "required")
+                self.assertEqual(len(wire["action_proof"]), 64)
+
+    async def test_manipulation_open_and_cross_app_drop_can_hand_back_without_rebinding(self):
+        drop_proof = "The expected new label appeared in the destination window."
+        for line, goal, outcome, status in (
+            ('open_url "https://example.com/"', "Open https://example.com/",
+             sent(changed=False, text="macOS accepted the approved open request."), "dispatched"),
+            ('cross_drag -410 100 90 150 Finder Notes expect="New Item"',
+             "Drag from Finder to Notes and check New Item", verified(drop_proof), "handoff"),
+        ):
+            with self.subTest(line=line):
+                self.setUp()
+                self.s.tracked_observations = True
+                task = await self.run_goal([line], [(outcome, None)], goal)
+                self.assertEqual(task["status"], status, task)
+                self.assertEqual(len(self.commands), 1)
+                self.assertIsNone(self.s.pending_effect)
+                self.assertEqual(self.s.active_app, APP)
 
     async def test_approved_send_redrawn_after_window_change(self):
         self.s.update_elements([button(1, "Send")], window_id=1)

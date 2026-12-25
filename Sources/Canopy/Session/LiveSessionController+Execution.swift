@@ -100,6 +100,12 @@ extension LiveSessionController {
                 return approved
             }
         }
+        let manipulationPointer = ["visual_act", "canvas", "cross_drag"].contains(action.kind)
+        if manipulationPointer {
+            // The native driver owns these coordinates. A planner pixel is not an AX point.
+            agentCursor.dismiss(.hidden)
+            executor.passiveOverlayID = { [weak self] in self?.overlayController.passiveWindowID }
+        }
         if executor.generalActions, action.kind != "lesson_press", lesson == nil {
             guard let gate, let detector = takeoverDetector, let grant, let conversation,
                   taskStarted, generalAccess().allowed else {
@@ -127,13 +133,15 @@ extension LiveSessionController {
                 }) {
                     executor.generalConsent?() == true && valid()
                 }
-                if approved { self.showAgentCursor(for: action) }
+                if approved && !manipulationPointer { self.showAgentCursor(for: action) }
                 return approved
             }
         }
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
-        showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
+        if !manipulationPointer {
+            showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
+        }
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         dismissAgentCursorIfNotSent(result)
         let completed = Date().timeIntervalSince1970
@@ -185,9 +193,18 @@ extension LiveSessionController {
             return emergencyStop(reason: result.message, interrupted: true)
         }
         do {
-            try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),
-                                    allowWindowChange: result.verified && action.kind == "minimize",
-                                    after: action.id, capture: action.kind != "inspect" && result.ok, frameSince: cutoff)
+            let openHandoff = result.ok && ["open_url", "open_folder"].contains(action.kind)
+            let target = executor.targetAfter(action, result: result)
+            let crossDragHandoff = result.verified && action.kind == "cross_drag" && foreground() != target
+            if openHandoff || crossDragHandoff {
+                try await conn.sendActionResult(id: action.id, result: result)
+                return
+            }
+            let displayFocus = result.verified && action.kind == "display_focus"
+            let canCapture = action.kind != "inspect" && result.ok && (!displayFocus || target == windowStream?.target)
+            try await observeTarget(on: conn, target: target,
+                                    allowWindowChange: result.verified && (action.kind == "minimize" || displayFocus),
+                                    after: action.id, capture: canCapture, frameSince: cutoff)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
                   !Task.isCancelled else { return await reconcile() }
@@ -199,7 +216,7 @@ extension LiveSessionController {
                 editReviews.document.created(entry: entry, verified: executor.editDestination)
             }
             try await conn.sendActionResult(id: action.id, result: result)
-            if ["reviewed_click", "reviewed_drag"].contains(action.kind),
+            if ["reviewed_click", "reviewed_drag", "cross_drag", "visual_act", "canvas"].contains(action.kind),
                result.dispatchCertainty == .possiblySent, connection === conn {
                 emergencyStop(reason: "Visual effect uncertain. Check the window before continuing.", interrupted: true)
             }

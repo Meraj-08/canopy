@@ -156,9 +156,11 @@ public final class DesktopActionExecutor {
     private var app: NSRunningApplication?
     private var window: AXUIElement?
     private var focused: AXUIElement?
+    private var manipulationDestination: DesktopTarget?
     private var approvedActionID: String?
     /// Tests only. The shared broker owns the user's real writer lock and journal.
     var isolatedBroker: ExecutionBroker?
+    var isolatedManipulation: ManipulationBoundary?
     private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
     private var approvedEdits: (revision: UInt64, keys: Set<ApprovedEditEntry>) = (0, [])
@@ -638,6 +640,9 @@ public final class DesktopActionExecutor {
     }
 
     public func targetAfter(_ action: DesktopAction, result: DesktopResult) -> DesktopTarget? {
+        if action.kind == "display_focus", result.verified {
+            return manipulationDestination
+        }
         if action.kind == "new_document", result.verified {
             guard let createdDocument, let app, let bundle = app.bundleIdentifier else { return nil }
             return DesktopTarget(pid: app.processIdentifier, bundle: bundle, window: createdDocument.window)
@@ -1624,7 +1629,7 @@ public final class DesktopActionExecutor {
             return .refused("Execution expired, busy or awaiting verification")
         }
         interruptedEdit = nil
-        let sourceBundle = app?.bundleIdentifier
+        let sourceBundle = app?.bundleIdentifier ?? isolatedManipulation?.source?.identity.bundleID
         let repeated, askAboutTwin: Bool
         do {
             let input = inputTarget(action, grant: grant)
@@ -1645,6 +1650,7 @@ public final class DesktopActionExecutor {
             }
         } catch { return authority.endCommand(.refused("Missing or spent native grant")) }
         approvedActionID = nil
+        manipulationDestination = nil
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated, askAboutTwin: askAboutTwin, authority: authority)
         var result = authority.endCommand(dispatched)
         result.approved = approvedActionID == action.id
@@ -1689,7 +1695,7 @@ public final class DesktopActionExecutor {
             return .refused("Secure control detected; action blocked")
         }
         let isolated = isolatedBroker != nil
-        guard let bundle = isolated ? "com.example.fixture" : app?.bundleIdentifier else {
+        guard let bundle = isolated ? (isolatedManipulation?.source?.identity.bundleID ?? "com.example.fixture") : app?.bundleIdentifier else {
             return .refused("Application no longer targeted")
         }
         guard !visualHold || action.kind == "inspect" else {
@@ -1706,6 +1712,15 @@ public final class DesktopActionExecutor {
         // Every peer, including a paired client, goes through native policy.
         guard let route = ActionRisk.route(action, bundle: bundle, general: generalActions, reviewedEdit: lease != nil) else {
             return .refused("Unsupported action or protected target.")
+        }
+        if isolated, route == .manipulation, let boundary = isolatedManipulation {
+            let saved = binding
+            return await ManipulationDispatch.run(action, boundary: boundary, authority: authority, current: {
+                self.manipulationCurrent(action, authority: authority, identity: saved)
+            }, approval: { title, detail, picture in
+                self.manipulationApproval(action, app: bundle, title: title, detail: detail,
+                                          picture: picture, authority: authority, identity: saved)
+            }, forceReview: repeated || action.args.review != nil, speed: actionPace)
         }
         guard !isolated else { return .failure("Window or Accessibility unavailable") }
         guard !generalActions || (mode == .drive && generalConsent?() == true && confirmAction != nil) else {
@@ -1884,12 +1899,14 @@ public final class DesktopActionExecutor {
             return .refused("AX subtree incomplete", refresh: true)
         }
         let context = GeneralContext(target: target, bundle: bundle, root: root, window: window, mode: mode,
-                                     authority: authority, repeated: repeated, stillCurrent: stillCurrent,
+                                     authority: authority, repeated: repeated, stillCurrent: stillCurrent, sameWindow: sameWindow,
                                      sameFocus: { [self] in
                                          sameWindow() && scopeMatches(root: root, window: window) &&
                                              root.element(kAXFocusedUIElementAttribute) == focused
                                      })
         switch route {
+        case .manipulation:
+            return await performManipulation(action, in: context, repeated: repeated)
         case .button:
             guard let ref = action.element, let control = referenced, let snapshot = snapshots[ref] else {
                 return .refused("Use an observed control")
@@ -2153,6 +2170,7 @@ public final class DesktopActionExecutor {
         let authority: LiveExecutionAuthority
         let repeated: Bool
         let stillCurrent: () -> Bool
+        let sameWindow: () -> Bool
         // Intermediate identity checks. Dispatch and the final write both scan all layers.
         let sameFocus: () -> Bool
     }
@@ -2192,6 +2210,219 @@ public final class DesktopActionExecutor {
             if approved { self.approvedActionID = action.id }
             return approved
         }
+    }
+
+    private func manipulationCurrent(_ action: DesktopAction, authority: LiveExecutionAuthority, identity: UUID) -> Bool {
+        authority.isActive && !Task.isCancelled && generalActions && generalConsent?() == true &&
+            observationCurrent(identity) && activeLayer == nil &&
+            (action.permit?.expiresAt ?? 0) > Date().timeIntervalSince1970
+    }
+
+    private func manipulationApproval(_ action: DesktopAction, app: String, title: String, detail: String,
+                                      picture: ActionConfirmation.Picture?, authority: LiveExecutionAuthority,
+                                      identity: UUID) -> ((String) async -> Bool)? {
+        guard let confirmAction else { return nil }
+        let revision = authority.activeRevision
+        return { [weak self] reason in
+            guard let self else { return false }
+            let approval = await confirmAction(.init(app: app, title: title, detail: ActionConfirmation.quoted(detail, limit: .max), reason: reason,
+                                                    picture: picture)) {
+                revision != nil && authority.activeRevision == revision &&
+                    self.manipulationCurrent(action, authority: authority, identity: identity)
+            }
+            if approval { self.approvedActionID = action.id }
+            return approval
+        }
+    }
+
+    private func performManipulation(_ action: DesktopAction, in context: GeneralContext,
+                                     repeated: Bool) async -> DesktopResult {
+        guard scanAllows(action), !hasSensitiveContent, requiredDocument == nil, requiredPID == nil,
+              context.stillCurrent() else { return .refused("A complete, unprotected window observation is required.") }
+        let identity = binding
+        let source = manipulationWindow(context.window, app: context.target, expectedID: boundScope?.windowID)
+        var image: ManipulationBoundary.Image?
+        if ManipulationDispatch.imageKinds.contains(action.kind) {
+            guard let (bound, generation) = visualFrame, generation == captureGeneration, bound.scope == boundScope,
+                  let stream = visualStream, let appearance = gestureAppearance,
+                  let preview = await appearance.reviewFrame(bound: bound, cached: stream.latest(since: bound.timestamp),
+                                                             refresh: { try await stream.frame(since: $0) }),
+                  stream.isCurrent(preview), context.stillCurrent() else {
+                return .refused("The signed window image is unavailable.", refresh: true)
+            }
+            let words = await VisualWord.read(preview)
+            if words.contains(where: { AXControlPolicy.humanCheck(in: $0.text) }) ||
+                AXControlPolicy.humanCheck(in: words.map(\.text).joined(separator: " ")) {
+                return .refused("Complete human verification yourself.")
+            }
+            let probe = WindowPlanProbe(preview, layoutRevision: bound.layoutRevision)
+            func validScope() -> Bool {
+                self.visualStream === stream && self.boundScope == bound.scope && self.captureGeneration == generation &&
+                    stream.consentIsCurrent && CGPreflightScreenCaptureAccess() && stream.owns(probe)
+            }
+            func matchingTimestamp() -> Double? {
+                guard validScope(), stream.matches(bound), let frame = stream.latest(since: bound.timestamp),
+                      appearance.matches(frame, revision: stream.currentLayoutRevision) else { return nil }
+                return frame.timestamp
+            }
+            image = .init(binding: bound, preview: preview, current: validScope, matchingTimestamp: matchingTimestamp, refresh: {
+                let cutoff = Date().timeIntervalSince1970
+                guard let frame = try? await stream.frame(since: cutoff), frame.timestamp >= cutoff,
+                      appearance.matches(frame, revision: stream.currentLayoutRevision) else { return false }
+                return matchingTimestamp() != nil
+            })
+        }
+        let os = ManipulationBoundary(source: source, image: image, displays: WindowDisplay.current,
+            windowAt: { name, point in
+                self.manipulationWindows(named: name).firstUnique { $0.hit(point) != nil }
+            }, windowOn: { name, selector in
+                // A scoped request can focus another window of its app. An app
+                // transition uses the existing explicit app-open route first.
+                self.manipulationWindows(named: name, only: context.target).firstUnique { candidate in
+                    guard case .success = MultiDisplayCoordinateResolver.resolveTargetDisplay(
+                        selector: selector, target: candidate.identity, displays: WindowDisplay.current(),
+                        expectedTopologyRevision: WindowDisplay.topologyRevision(for: WindowDisplay.current())
+                    ) else { return false }
+                    return true
+                }
+            }, driver: LiveCGEventDriver(approachTarget: false), opener: SafeTargetOpener(), canPost: { CGPreflightPostEventAccess() })
+        defer {
+            if context.authority.hasUnresolvedWrite { visualFrame = nil }
+        }
+        return await ManipulationDispatch.run(action, boundary: os, authority: context.authority,
+            current: {
+                self.manipulationCurrent(action, authority: context.authority, identity: identity) &&
+                    (context.authority.hasUnresolvedWrite ? context.sameWindow() : context.stillCurrent())
+            }, approval: { title, detail, picture in
+                self.manipulationApproval(action, app: context.target.localizedName ?? context.bundle, title: title,
+                                          detail: detail, picture: picture, authority: context.authority, identity: identity)
+            }, forceReview: repeated || action.args.review != nil ||
+                self.gated(.run, .press, on: nil, roles: []).asks, speed: actionPace)
+    }
+
+    private func manipulationWindows(named name: String, only allowed: NSRunningApplication? = nil)
+        -> [ManipulationBoundary.Window] {
+        let matches = NSWorkspace.shared.runningApplications.filter { candidate in
+            guard let bundle = candidate.bundleIdentifier, !candidate.isTerminated,
+                  DesktopTarget(pid: candidate.processIdentifier, bundle: bundle, window: nil) != nil,
+                  !ActionRisk.protected(bundle) else { return false }
+            let key = name.lowercased()
+            return key == bundle.lowercased() || key == candidate.localizedName?.lowercased() ||
+                DesktopAppLauncher.applications[key] == bundle
+        }
+        guard matches.count == 1, let app = matches.first, allowed == nil || app == allowed else { return [] }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        guard AXUIElementSetMessagingTimeout(root, 0.04) == .success,
+              let windows = root.read(kAXWindowsAttribute) as? [AXUIElement], windows.count <= 24 else { return [] }
+        return windows.compactMap { manipulationWindow($0, app: app) }
+    }
+
+    private func manipulationWindow(_ window: AXUIElement, app: NSRunningApplication,
+                                    expectedID: UInt32? = nil) -> ManipulationBoundary.Window? {
+        guard let bundle = app.bundleIdentifier, AXIsProcessTrusted(), !ActionRisk.protected(bundle),
+              AXUIElementSetMessagingTimeout(window, 0.04) == .success,
+              window.string(kAXRoleAttribute) == kAXWindowRole, !isTransient(window),
+              window.bool("AXFullScreen") != true,
+              let bounds = AXTreeCrawler.frameAttribute(window),
+              case .resolved(let display, _) = WindowDisplay.resolveDisplay(containing: bounds, in: WindowDisplay.current()),
+              display.bounds.contains(bounds),
+              let scope = VerifiedTarget.resolve(.init(pid: app.processIdentifier, bundle: bundle,
+                  windowID: expectedID ?? 0, bounds: bounds, display: nil)) else { return nil }
+        let root = AXUIElementCreateApplication(scope.pid)
+        AXUIElementSetMessagingTimeout(root, 0.04)
+        let doc = window.documentReference, title = window.string(kAXTitleAttribute)
+        let browser = ActionRisk.isBrowser(bundle)
+        func browserPage() -> BrowserPage.Frame<AXUIElement>? {
+            let deadline = ContinuousClock.now + .milliseconds(150)
+            guard let area = BrowserPage.resolve(window: window, withinBudget: { .now < deadline },
+                role: { $0.string(kAXRoleAttribute) }, hidden: { $0.bool("AXHidden") == true }, children: children)
+            else { return nil }
+            let url = (area.read(kAXURLAttribute) as? URL)?.absoluteString ?? area.string(kAXURLAttribute)
+            return url.isEmpty ? nil : .init(area: area, url: url)
+        }
+        let page = browser ? browserPage() : nil
+        guard !browser || page != nil else { return nil }
+        let pid = scope.pid
+        let identity = InputTargetIdentity(bundleID: bundle, pid: pid, windowID: scope.windowID,
+            windowBounds: bounds, documentPath: doc.isEmpty ? nil : doc, displayID: display.id,
+            captureGeneration: captureGeneration)
+
+        func current() -> Bool {
+            guard !app.isTerminated, AXIsProcessTrusted(), window.string(kAXTitleAttribute) == title,
+                  window.documentReference == doc, AXTreeCrawler.frameAttribute(window) == bounds,
+                  !browser || browserPage() == page,
+                  window.bool("AXFullScreen") != true,
+                  (root.read(kAXWindowsAttribute) as? [AXUIElement])?.contains(window) == true,
+                  VerifiedTarget.resolve(scope) == scope else { return false }
+            let transient = transientLayer(root: root, window: window)
+            return transient.0 == nil && transient.1 == .complete &&
+                root.element(kAXFocusedUIElementAttribute)?.sensitivity(in: bundle) != .blocking
+        }
+
+        func scan() -> AXTraversal<AXUIElement>? {
+            let budget = AXReadBudget(deadline: .now + .milliseconds(700))
+            let traversal = AXTraversal.scan([window], limit: Self.generalScanLimit,
+                withinBudget: { budget.available }, children: children)
+            guard traversal.status == .complete, budget.available else { return nil }
+            for node in traversal.nodes {
+                guard budget.available, node.sensitivity(in: bundle) != .blocking,
+                      !AXControlPolicy.humanCheck(in: node.rawLabel) else { return nil }
+            }
+            return budget.available ? traversal : nil
+        }
+
+        guard current(), scan() != nil else { return nil }
+        return .init(identity: identity, title: title, current: current, hit: { point in
+            guard display.containsPointSafely(point), bounds.contains(point),
+                  let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]],
+                  GesturePreview.unobscured(at: point, rows: rows, scope: scope, passiveOverlayID: self.passiveOverlayID?())
+            else { return nil }
+            var result: AXUIElement?
+            var owner: pid_t = 0
+            guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y),
+                                                    &result) == .success, let hit = result,
+                  AXUIElementGetPid(hit, &owner) == .success, owner == pid,
+                  let chain = self.path(hit, through: window),
+                  chain.allSatisfy({ node in
+                      !node.sensitive && node.bool("AXHidden") != true &&
+                          !AXControlPolicy.humanCheck(in: node.rawLabel) &&
+                          !self.isTransient(node)
+                  }) else { return nil }
+            let canvas = chain.first { node in
+                let role = node.string(kAXRoleAttribute)
+                return ["AXCanvas", "AXDrawingArea"].contains(role) ||
+                    (["AXGroup", "AXLayoutArea", "AXScrollArea", "AXImage", "AXUnknown"].contains(role) &&
+                     ActionRisk.words(node.rawLabel).contains("canvas"))
+            }
+            let control = chain.dropLast().contains { node in
+                node != canvas && !node.rawLabel.isEmpty &&
+                    (node.supports(kAXPressAction) || node.editable ||
+                     ["AXLink", "AXSlider", "AXScrollBar", "AXMenuItem", "AXButton", "AXCheckBox", "AXRadioButton",
+                      "AXTextField", "AXTextArea", "AXComboBox", "AXPopUpButton", "AXTab"].contains(node.string(kAXRoleAttribute)))
+            }
+            return .init(namedControl: control, canvas: canvas.flatMap(AXTreeCrawler.frameAttribute))
+        }, containsLabel: { expected in
+            guard current(), let traversal = scan() else { return nil }
+            let matches = traversal.nodes.filter {
+                $0 != window && $0.bool("AXHidden") != true && $0.rawLabel == expected &&
+                    AXTreeCrawler.frameAttribute($0).map { bounds.intersects($0) } == true
+            }
+            return matches.count > 1 ? nil : matches.count == 1
+        }, focus: {
+            guard app.isActive, current(), let authority = self.authority,
+                  AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success else { return false }
+            for _ in 0..<8 {
+                guard !Task.isCancelled, authority.isActive, current() else { return false }
+                if let target = DesktopTarget(pid: pid, bundle: bundle, window: window),
+                   DesktopTarget.foreground() == target {
+                    self.manipulationDestination = target
+                    return true
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            return false
+        })
     }
 
     /// True only while this is the very control the planner saw.
@@ -3056,5 +3287,13 @@ struct AXReadBudget {
                      parent: { available ? reader.parent($0) : nil },
                      children: { available ? reader.children($0, $1) : ([], .unavailable) },
                      acceptsText: { !available || reader.acceptsText($0) })
+    }
+}
+
+
+private extension Array {
+    func firstUnique(where matches: (Element) -> Bool) -> Element? {
+        let candidates = filter(matches)
+        return candidates.count == 1 ? candidates.first : nil
     }
 }

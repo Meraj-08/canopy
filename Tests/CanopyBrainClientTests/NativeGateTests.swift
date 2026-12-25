@@ -1,3 +1,4 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
 import Testing
@@ -11,19 +12,29 @@ struct NativeGateTests {
 
     private static let refusal = "Unsupported action or protected target."
 
-    private func signed(_ kind: String, args: [String: Any], bundle: String) throws -> DesktopAction {
+    private func signed(_ kind: String, args: [String: Any], bundle: String, bound: Bool = false) throws -> DesktopAction {
         func hmac(_ data: Data) -> String {
             HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: Data("token".utf8)))
                 .map { String(format: "%02x", $0) }.joined()
         }
         let now = Date().timeIntervalSince1970.rounded(.down), expires = now + 8
-        let payload = ["permit", "ss", "c", bundle, "1", String(format: "%.3f", expires)].joined(separator: "|")
+        var payload = ["permit", "ss", "c", bundle, "1", String(format: "%.3f", expires)].joined(separator: "|")
+        if bound { payload += "|1|51|101|2.00" }
         let signature = hmac(Data(payload.utf8))
         func decode(_ proof: String) throws -> DesktopAction {
-            try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: [
+            var permit: [String: Any] = [
+                "session_id": "ss", "permit_id": "permit", "cmd_id": "c", "target_app": bundle,
+                "issued_at": now, "expires_at": expires, "frame_seq": 1, "signature": signature,
+            ]
+            if bound {
+                permit["capture_generation"] = 1
+                permit["window_id"] = 51
+                permit["display_id"] = 101
+                permit["display_scale"] = 2.0
+            }
+            return try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: [
                 "kind": kind, "cmd_id": "c", "args": args, "action_proof": proof,
-                "permit": ["session_id": "ss", "permit_id": "permit", "cmd_id": "c", "target_app": bundle,
-                           "issued_at": now, "expires_at": expires, "frame_seq": 1, "signature": signature],
+                "permit": permit,
             ]))
         }
         return try decode(hmac(decode("").signedContent(signature: signature)))
@@ -63,6 +74,175 @@ struct NativeGateTests {
         let result = try await execute("type", args: ["text": "Hello"], general: true)
         #expect(!result.ok)
         #expect(result.message == "Window or Accessibility unavailable")
+    }
+
+    @Test(arguments: [
+        "move", "click", "double", "triple", "right", "middle", "drag", "scroll", "display_click",
+        "display_ax", "display_local", "display_normalized", "display_backing_pixel",
+        "draw", "resize", "marquee", "zoom", "pan_space", "pan_middle", "pan_scroll",
+        "cross_window", "cross_app", "unverified_drop", "display_focus", "open_url", "open_folder",
+        "stop", "stop_before_button", "display_drift", "ax_first", "image_drift", "wrong_display", "decline", "unsafe_url"
+    ])
+    func signedManipulationUsesProductionDispatch(_ primitive: String) async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let broker = try ExecutionBroker(directory: folder)
+        guard case .accepted(let grant) = try broker.admit(caller: "test", request: "r", body: "b") else {
+            throw ExecutionBroker.Failure.unavailable
+        }
+        let authority = LiveExecutionAuthority(mode: .drive)
+        #expect(authority.admit { { true } })
+        let executor = DesktopActionExecutor(ownerToken: "token", authority: authority)
+        executor.isolatedBroker = broker
+        executor.generalActions = true
+        executor.generalConsent = { true }
+        let bundle = "com.example.fixture"
+        let left = WindowDisplay(cocoaBounds: CGRect(x: -500, y: 0, width: 500, height: 400),
+                                 visible: CGRect(x: -500, y: 0, width: 500, height: 400), primaryTop: 400,
+                                 id: 101, scale: 2)
+        let right = WindowDisplay(cocoaBounds: CGRect(x: 0, y: 0, width: 600, height: 400),
+                                  visible: CGRect(x: 0, y: 0, width: 600, height: 400), primaryTop: 400,
+                                  id: 102, scale: 1, isPrimary: true)
+        var displays = [left, right]
+        let geometry = DisplayGeometry(id: 101, widthPt: 500, heightPt: 400, scale: 2, originX: -500)
+        let bounds = CGRect(x: -450, y: 50, width: 300, height: 250)
+        let scope = WindowCaptureScope(pid: 100, bundle: bundle, windowID: 51, bounds: bounds, display: geometry)
+        let generation = executor.bindObservationScope(scope, mediaRequirement: .imageRequired)
+        let frame = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: generation,
+            scope: scope, imageSizePx: CGSize(width: 600, height: 500))
+        let image = VisualFrameBinding(frame, layoutRevision: 3)
+        let transport = RecordingEventTransport(initialCursor: CGPoint(x: -410, y: 100))
+        let opens = RecordingOpenTargetTransport()
+        var approved = 0
+        var refreshed = 0
+        var drop = false
+        var focused = false
+        executor.confirmAction = { _, valid in
+            #expect(valid())
+            approved += 1
+            return primitive != "decline"
+        }
+        transport.onPost = { event, _ in
+            switch event {
+            case .mouseDown, .mouseDownModified:
+                if primitive == "stop" { authority.revoke() }
+                if primitive == "display_drift" { displays.removeLast() }
+            case .mouseUp, .mouseUpModified:
+                drop = true
+            case .keyDown:
+                if primitive == "stop_before_button" { authority.revoke() }
+            default: break
+            }
+        }
+        let source = ManipulationBoundary.Window(
+            identity: InputTargetIdentity(bundleID: bundle, pid: 100, windowID: 51, windowBounds: bounds,
+                                          displayID: 101, captureGeneration: generation),
+            title: "Source", current: { true },
+            hit: { _ in .init(namedControl: primitive == "ax_first", canvas: bounds.insetBy(dx: 10, dy: 10)) },
+            containsLabel: { _ in false }, focus: { false })
+        let destination = ManipulationBoundary.Window(
+            identity: InputTargetIdentity(bundleID: primitive == "cross_app" ? "com.example.destination" : bundle,
+                                          pid: primitive == "cross_app" ? 200 : 100, windowID: 77,
+                                          windowBounds: CGRect(x: 20, y: 40, width: 300, height: 200),
+                                          displayID: 102, captureGeneration: generation),
+            title: "Destination", current: { true },
+            hit: { _ in .init() }, containsLabel: { _ in drop && primitive != "unverified_drop" }, focus: { focused = true; return focused })
+        executor.isolatedManipulation = ManipulationBoundary(source: source,
+            image: .init(binding: image, preview: frame, current: { true }, matchingTimestamp: { Date().timeIntervalSince1970 },
+                         refresh: { refreshed += 1; return primitive != "image_drift" || refreshed == 1 }),
+            displays: { displays }, windowAt: { _, point in point.x < 0 ? source : destination },
+            windowOn: { _, _ in destination }, driver: LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false),
+            opener: SafeTargetOpener(transport: opens,
+                fileSystem: InMemoryFolderValidationFileSystem(directories: ["/Users/fixture", "/Users/fixture/Projects"]),
+                homeDirectory: "/Users/fixture"), canPost: { true })
+
+        var args: [String: Any] = ["x": 80, "y": 100, "dx": 230, "dy": 240, "target": "Custom surface"]
+        let kind: String
+        switch primitive {
+        case "open_url", "open_folder", "unsafe_url":
+            kind = primitive == "open_folder" ? "open_folder" : "open_url"
+            args = ["target": primitive == "open_folder" ? "~/Projects" :
+                        primitive == "unsafe_url" ? "https://127.0.0.1" : "https://example.com/"]
+        case "cross_window", "cross_app", "unverified_drop", "display_drift":
+            kind = "cross_drag"
+            args = ["x": -410, "y": 100, "dx": 90, "dy": 150, "app": bundle, "dest_app": destination.identity.bundleID,
+                    "display": "display 1", "dest_display": "display 2", "expect": "New item", "modifiers": "alt"]
+        case "display_focus":
+            kind = "display_focus"
+            args = ["app": bundle, "display": "display 2"]
+        case "draw", "resize", "marquee", "zoom", "pan_space", "pan_middle", "pan_scroll", "stop", "stop_before_button":
+            kind = "canvas"
+            args["canvas_op"] = primitive.hasPrefix("pan_") || primitive.hasPrefix("stop") ? "pan" : primitive
+            args["value"] = primitive.hasPrefix("stop") ? "space" : primitive.replacingOccurrences(of: "pan_", with: "")
+            if primitive == "draw" { args["points"] = "80,100;100,125;230,240" }
+            if primitive == "zoom" { args["dy"] = 100; args["modifiers"] = "cmd" }
+        default:
+            kind = "visual_act"
+            args["operation"] = ["drag", "scroll", "move", "double", "triple", "right", "middle"].contains(primitive)
+                ? primitive : "click"
+            args["button"] = ["right", "middle"].contains(primitive) ? primitive : "left"
+            args["count"] = primitive == "double" ? 2 : primitive == "triple" ? 3 : 1
+            if primitive != "move" { args["modifiers"] = "shift" }
+            if primitive.hasPrefix("display_") || primitive == "wrong_display" {
+                args["display"] = primitive == "wrong_display" ? "display 2" : "display 1"
+            }
+            switch primitive {
+            case "display_ax": args["value"] = "ax"; args["x"] = -410
+            case "display_local": args["value"] = "display_local"; args["x"] = 90
+            case "display_normalized": args["value"] = "normalized"; args["x"] = 1800; args["y"] = 2500
+            case "display_backing_pixel": args["value"] = "backing_pixel"; args["x"] = 180; args["y"] = 200
+            default: break
+            }
+        }
+        let command = try signed(kind, args: args, bundle: bundle, bound: true)
+        let result = await executor.execute(command, sessionID: "ss", mode: .drive, grant: grant)
+        switch primitive {
+        case "ax_first", "image_drift", "wrong_display", "decline", "unsafe_url":
+            #expect(result.dispatchCertainty == .notSent, "\(result)")
+            #expect(transport.events.isEmpty && opens.openedURLs.isEmpty && opens.openedFolders.isEmpty)
+        case "stop_before_button":
+            #expect(result.dispatchCertainty == .possiblySent, "\(result)")
+            #expect(transport.events.contains { if case .keyUp = $0 { true } else { false } })
+            #expect(!transport.events.contains { if case .mouseDown = $0 { true } else { false } })
+        case "stop", "display_drift":
+            #expect(result.dispatchCertainty == .possiblySent, "\(result)")
+            #expect(transport.events.contains { if case .mouseUp = $0 { true } else { false } })
+            #expect(transport.events.contains { if case .keyUp = $0 { true } else { false } })
+            #expect(!transport.events.contains { if case .mouseDragged = $0 { true } else { false } })
+        case "cross_window", "cross_app":
+            #expect(result.verified && approved == 1, "\(result)")
+            #expect(drop)
+        case "unverified_drop":
+            #expect(result.dispatchCertainty == .possiblySent && !result.verified && drop, "\(result)")
+        case "display_focus":
+            #expect(result.verified && focused, "\(result)")
+        case "open_url", "open_folder":
+            #expect(result.dispatchCertainty == .dispatched && approved == 1, "\(result)")
+            #expect(opens.openedURLs.count + opens.openedFolders.count == 1)
+        case "scroll", "pan_scroll", "zoom":
+            #expect(result.dispatchCertainty == .dispatched, "\(result)")
+            let anchors = transport.events.compactMap { event -> CGPoint? in
+                switch event {
+                case .scrollWheel(_, _, let anchor, _), .scrollWheelModified(_, _, let anchor, _, _): anchor
+                default: nil
+                }
+            }
+            #expect(anchors.count > 1 && anchors.allSatisfy { $0 == CGPoint(x: -410, y: 100) })
+        case "click", "double", "triple", "right", "middle", "display_click",
+             "display_ax", "display_local", "display_normalized", "display_backing_pixel":
+            #expect(result.dispatchCertainty == .dispatched && approved == 1, "\(result)")
+            let clicks = transport.events.filter {
+                if case .mouseDownModified(let button, let point, _, let flags, _) = $0 {
+                    return button == (["right", "middle"].contains(primitive) ? primitive : "left") &&
+                        abs(point.x + 410) < 0.01 && abs(point.y - 100) < 0.01 &&
+                        flags == CGEventFlags.maskShift.rawValue
+                }
+                return false
+            }
+            #expect(clicks.count == (args["count"] as? Int))
+        default:
+            #expect(result.dispatchCertainty == .dispatched && !transport.events.isEmpty, "\(result)")
+        }
     }
 
     // MARK: - A dialog that appears after the observation
