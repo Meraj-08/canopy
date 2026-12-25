@@ -50,7 +50,9 @@ from .plan_proxy import PlanProxy
 from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvidence
 
 from .codex_profile import Profile, checked_binary, profile_is_private
-from .subscription import SubscriptionError, image_mime_type, plan_isolation_verified, tools_unverified
+from .subscription import (
+    SubscriptionError, finish_cleanup, image_mime_type, plan_isolation_verified, tools_unverified,
+)
 
 
 ROUTE_ID = "codex-acp"
@@ -710,26 +712,6 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
-async def _finish(work: Awaitable[Any]) -> Any:
-    """Finish cleanup even if Stop arrives again, then let that Stop continue."""
-    task = asyncio.ensure_future(work)
-    stopped: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as error:
-            if task.cancelled():
-                break
-            stopped = error
-        except Exception:
-            break
-    if stopped is not None:
-        if not task.cancelled():
-            task.exception()
-        raise stopped
-    return task.result()
-
-
 class SubprocessCodexTransport:
     """Async subprocess stdio transport for ``codex app-server --listen stdio://``."""
 
@@ -1218,7 +1200,7 @@ class CodexSubscriptionAdapter:
         except BaseException:
             try:
                 if self._proxy:
-                    await _finish(self._proxy.aclose())
+                    await finish_cleanup(self._proxy.aclose())
                     self._proxy = None
             finally:
                 if owned_workdir:
@@ -1234,7 +1216,7 @@ class CodexSubscriptionAdapter:
                 await self._preflight(client, workdir.name)
         except BaseException as exc:
             try:
-                await _finish(client.aclose())
+                await finish_cleanup(client.aclose())
             finally:
                 if owned_workdir:
                     workdir.cleanup()
@@ -1510,7 +1492,7 @@ class CodexSubscriptionAdapter:
             try:
                 await self._initialize_client(client)
             except BaseException as exc:
-                await _finish(client.aclose())
+                await finish_cleanup(client.aclose())
                 if isinstance(exc, CodexRpcError):
                     raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
                 raise
@@ -1630,12 +1612,12 @@ class CodexSubscriptionAdapter:
             raise
         finally:
             if phase_a_client is not None:
-                await _finish(phase_a_client.aclose())
+                await finish_cleanup(phase_a_client.aclose())
 
     async def _close_client(self) -> None:
         client, self._client = self._client, None
         if client is not None:
-            await _finish(client.aclose())
+            await finish_cleanup(client.aclose())
         self._proxy = None
 
     async def logout(self, *, timeout_s: float = 10.0) -> str:
@@ -1684,7 +1666,7 @@ class CodexSubscriptionAdapter:
             code = await asyncio.wait_for(proc.wait(), timeout_s)
         except BaseException:
             _kill_process_group(proc)
-            await _finish(proc.wait())
+            await finish_cleanup(proc.wait())
             raise
         return code == 0 and not os.path.lexists(workdir.codex_home / "auth.json")
 
@@ -2006,7 +1988,7 @@ class CodexSubscriptionAdapter:
         self._workdir = None
         try:
             if client is not None:
-                await _finish(client.aclose())
+                await finish_cleanup(client.aclose())
             if self.erase_on_close and isinstance(workdir, Profile):
                 workdir.erase()
         finally:

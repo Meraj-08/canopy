@@ -6,7 +6,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from importlib import import_module
-from typing import AsyncIterator, Protocol
+from typing import Any, AsyncIterator, Awaitable, Protocol
 
 from .provider_routes import Billing, Identity, RouteEvidence, discover_routes
 from .subscription_isolation import canonical_route_id, sandbox_self_test
@@ -127,13 +127,33 @@ async def login(route_id: str) -> None:
     raise tools_unverified(route_id)
 
 
+async def finish_cleanup(work: Awaitable[Any]) -> Any:
+    """Finish cleanup even if Stop arrives again, then let that Stop continue."""
+    task = asyncio.ensure_future(work)
+    stopped: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            if task.cancelled():
+                break
+            stopped = error
+        except Exception:
+            break
+    if stopped is not None:
+        if not task.cancelled():
+            task.exception()
+        raise stopped
+    return task.result()
+
+
 @asynccontextmanager
 async def open_adapter(route_id: str) -> AsyncIterator[SubscriptionAdapter]:
     adapter = make_adapter(route_id)
     try:
         yield adapter
     finally:
-        await adapter.aclose()
+        await finish_cleanup(adapter.aclose())
 
 
 async def bridge(action: str, route_id: str, *, allow_cloud: bool) -> tuple[dict, int]:

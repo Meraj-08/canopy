@@ -353,13 +353,33 @@ class LivePathTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
             done.set()
 
-        task = asyncio.create_task(codex._finish(cleanup()))
+        task = asyncio.create_task(subscription.finish_cleanup(cleanup()))
         for _ in range(3):
             await asyncio.sleep(0.005)
             task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertTrue(done.is_set())
+
+    async def test_stop_while_any_plan_is_closing_still_finishes(self):
+        closing, closed = asyncio.Event(), asyncio.Event()
+
+        async def aclose():
+            closing.set()
+            await asyncio.sleep(0.02)
+            closed.set()
+
+        async def use():
+            async with subscription.open_adapter("codex-app-server"):
+                pass
+
+        with patch.object(subscription, "make_adapter", return_value=AsyncMock(aclose=aclose)):
+            task = asyncio.create_task(use())
+            await closing.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(closed.is_set())
 
     async def test_cancelled_wait_never_keeps_the_lock(self):
         owner = profile.Profile()
