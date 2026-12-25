@@ -20,6 +20,7 @@ TEST_ARCH="${CANOPY_INSTALL_TEST_ARCH:-}"
 HDIUTIL_BIN="${CANOPY_INSTALL_TEST_HDIUTIL:-/usr/bin/hdiutil}"
 PGREP_BIN="${CANOPY_INSTALL_TEST_PGREP:-/usr/bin/pgrep}"
 CURL_BIN="${CANOPY_INSTALL_TEST_CURL:-/usr/bin/curl}"
+SYSCTL_BIN="${CANOPY_INSTALL_TEST_SYSCTL:-/usr/sbin/sysctl}"
 PROTO_ARGS=(--proto '=https' --proto-redir '=https')
 
 usage() {
@@ -82,6 +83,7 @@ validate_tool_override() {
 validate_tool_override "CANOPY_INSTALL_TEST_HDIUTIL" "$HDIUTIL_BIN"
 validate_tool_override "CANOPY_INSTALL_TEST_PGREP" "$PGREP_BIN"
 validate_tool_override "CANOPY_INSTALL_TEST_CURL" "$CURL_BIN"
+validate_tool_override "CANOPY_INSTALL_TEST_SYSCTL" "$SYSCTL_BIN"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "Canopy installer supports macOS only." >&2
@@ -106,6 +108,11 @@ if [[ -n "$TEST_BASE_URL" ]]; then
 fi
 
 HOST_ARCH="${TEST_ARCH:-$(uname -m)}"
+# A shell running under Rosetta on Apple silicon reports x86_64.
+if [[ -z "$TEST_ARCH" && "$HOST_ARCH" == "x86_64" &&
+    "$("$SYSCTL_BIN" -n sysctl.proc_translated 2>/dev/null || true)" == "1" ]]; then
+    HOST_ARCH="arm64"
+fi
 case "$HOST_ARCH" in
     arm64|x86_64) ;;
     *)

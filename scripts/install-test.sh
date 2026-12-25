@@ -84,6 +84,26 @@ exit 0
 EOF
 chmod +x "$PGREP_RUNNING"
 
+# Apple-silicon-only release, plus fake uname/sysctl for Rosetta and Intel shells.
+ARM_DMG_NAME="Canopy-1.0.5-arm64-adhoc.dmg"
+mkdir -p "$SERVER_DIR/download/v1.0.5"
+cp "$DMG_PATH" "$SERVER_DIR/download/v1.0.5/${ARM_DMG_NAME}"
+echo "${GOOD_SHA}  ${ARM_DMG_NAME}" > "$SERVER_DIR/download/v1.0.5/SHA256SUMS"
+
+X86_BIN="$TMP_ROOT/x86-bin"
+mkdir -p "$X86_BIN"
+cat > "$X86_BIN/uname" <<'EOF'
+#!/bin/sh
+[ "$1" = "-m" ] && { echo x86_64; exit 0; }
+exec /usr/bin/uname "$@"
+EOF
+SYSCTL_ROSETTA="$TMP_ROOT/sysctl-rosetta"
+printf '#!/bin/sh\necho 1\n' > "$SYSCTL_ROSETTA"
+# Real Intel Macs have no sysctl.proc_translated, so sysctl fails.
+SYSCTL_INTEL="$TMP_ROOT/sysctl-intel"
+printf '#!/bin/sh\nexit 1\n' > "$SYSCTL_INTEL"
+chmod +x "$X86_BIN/uname" "$SYSCTL_ROSETTA" "$SYSCTL_INTEL"
+
 # Pick a free loopback port and start Python HTTP server.
 PORT="$(/usr/bin/python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 BASE_URL="http://127.0.0.1:${PORT}"
@@ -153,6 +173,17 @@ cat > "$SERVER_DIR/releases/tags/v1.0.4" <<JSON
     {"name": "Canopy-1.0.4-${ARCH}.dmg", "browser_download_url": "${BASE_URL}/download/v1.0.0/${DMG_NAME}"},
     {"name": "Canopy-1.0.4-${ARCH}-adhoc.dmg", "browser_download_url": "${BASE_URL}/download/v1.0.0/${DMG_NAME}"},
     {"name": "SHA256SUMS", "browser_download_url": "${BASE_URL}/download/v1.0.0/SHA256SUMS"}
+  ]
+}
+JSON
+
+cat > "$SERVER_DIR/releases/tags/v1.0.5" <<JSON
+{
+  "tag_name": "v1.0.5",
+  "draft": false,
+  "assets": [
+    {"name": "${ARM_DMG_NAME}", "browser_download_url": "${BASE_URL}/download/v1.0.5/${ARM_DMG_NAME}"},
+    {"name": "SHA256SUMS", "browser_download_url": "${BASE_URL}/download/v1.0.5/SHA256SUMS"}
   ]
 }
 JSON
@@ -293,6 +324,29 @@ if [[ "$RC11" -ne 0 && "$OUT11" == *"Multiple Canopy DMGs matched"* ]]; then
     pass "ambiguous matching DMGs refused"
 else
     fail "ambiguous DMG test failed (rc=$RC11): $OUT11"
+fi
+
+# Test 12: A Rosetta shell on Apple silicon (uname says x86_64) still installs the arm64 DMG.
+HOME12="$TMP_ROOT/home12"
+INSTALL12="$HOME12/Applications"
+mkdir -p "$HOME12"
+OUT12="$(PATH="$X86_BIN:$PATH" HOME="$HOME12" CANOPY_INSTALL_TEST_SYSCTL="$SYSCTL_ROSETTA" \
+    CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
+    bash "$INSTALL_SH" --version v1.0.5 --install-dir "$INSTALL12" 2>&1)" && RC12=0 || RC12=$?
+if [[ "$RC12" -eq 0 && "$OUT12" == *"$ARM_DMG_NAME"* && -f "$INSTALL12/Canopy.app/Contents/Resources/version.txt" ]]; then
+    pass "Rosetta shell on Apple silicon installs the arm64 DMG"
+else
+    fail "Rosetta test failed (rc=$RC12): $OUT12"
+fi
+
+# Test 13: A real Intel Mac is still refused the arm64-only release.
+OUT13="$(PATH="$X86_BIN:$PATH" HOME="$HOME12" CANOPY_INSTALL_TEST_SYSCTL="$SYSCTL_INTEL" \
+    CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
+    bash "$INSTALL_SH" --version v1.0.5 --dry-run 2>&1)" && RC13=0 || RC13=$?
+if [[ "$RC13" -ne 0 && "$OUT13" == *"Apple silicon (arm64) only"* ]]; then
+    pass "real Intel Mac still refused the arm64-only release"
+else
+    fail "real Intel test failed (rc=$RC13): $OUT13"
 fi
 
 echo "Summary: ${PASS_COUNT} pass, ${FAIL_COUNT} fail"
