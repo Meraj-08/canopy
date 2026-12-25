@@ -76,6 +76,11 @@ package final class ReadContentGate {
     /// after a disconnect no text is released until the next one connects.
     package func connect(_ executor: AnyObject) { self.executor = executor }
 
+    /// True only while this exact executor consults the gate.
+    package func isConnected(to executor: AnyObject?) -> Bool {
+        executor != nil && self.executor === executor
+    }
+
     /// The only way read text may leave the reader. That includes rows, lists and
     /// field values, even when they arrive as a label. Take `task` before reading.
     /// The task is marked before the text is returned. Nil means send nothing.
@@ -96,8 +101,10 @@ package final class ReadContentGate {
     /// a native menu item by the shortcut rules.
     private static let quietKeys: Set<String> = ActionRisk.menuShortcuts.union([
         "tab", "shift+tab", "pageup", "pagedown", "home", "end", "escape",
-        "cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab"
-    ])
+        "cmd+l", "cmd+[", "cmd+]", "shift+cmd+[", "shift+cmd+]", "ctrl+tab", "ctrl+shift+tab"
+    ]).union(["left", "right", "up", "down"].flatMap { key in
+        ["", "alt+", "shift+", "cmd+", "alt+shift+", "shift+cmd+"].map { $0 + key }
+    })
     private static let fields: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
 
     private static func reaches(_ input: Input, _ control: RiskControl?, _ place: Place) -> Bool {

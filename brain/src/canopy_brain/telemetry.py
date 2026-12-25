@@ -53,6 +53,10 @@ MILESTONE_DEFINITIONS: dict[str, tuple[str, str]] = {
     "time_to_visible_response_ms": ("admission", "visible_response"),
 }
 
+# Targets the brain can check on its own clock. First visible feedback (200 ms) and
+# takeover happen on the Mac and are measured there, in ResponseTiming.swift.
+MILESTONE_BUDGETS_MS: dict[str, float] = {"time_to_first_ack_action_ms": 1500.0}
+
 LEGACY_CLOCK_FIELDS: tuple[str, ...] = (
     "observation_ms",
     "transport_ms",
@@ -616,7 +620,11 @@ def _milestone_stats(samples: list[ClockSample], milestone: str) -> dict[str, An
 
     measured = [float(v) for v in all_values if _is_valid_number(v)]
     missing_count = len(all_values) - len(measured)
+    budget = MILESTONE_BUDGETS_MS.get(milestone)
     return {
+        "budget_ms": budget,
+        # None without a target or a measurement. Missing samples never count as met.
+        "within_budget_count": None if budget is None or not measured else sum(v <= budget for v in measured),
         "sample_count": len(measured),
         "missing_count": missing_count,
         "p50_ms": percentile(measured, 50),

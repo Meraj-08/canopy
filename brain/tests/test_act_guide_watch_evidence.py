@@ -118,6 +118,31 @@ class AcceptanceEvidenceTests(unittest.TestCase):
         self.assertEqual(group["first_attempt_verified"]["numerator"], 1)
         self.assertEqual(group["timing_ms"]["detection_ms"]["p95"], 100)
 
+    def test_watch_rates_and_idle_use_keep_unknown_apart_from_zero(self):
+        missed = disposition(trial(1, watch=True), "missed", "terminal", "failed", "missed")
+        missed["evidence"]["notices"] = []
+        wrong = trial(2, watch=True)
+        wrong["evidence"]["notices"][0]["status"] = "failure"
+        # Pip said it lost track. The job did not end, so nothing was missed.
+        lost = disposition(trial(3, watch=True), "stopped", "terminal", "failed", "revoked", eligibility="ineligible")
+        lost["evidence"].update(terminal_ms=None, terminal="unknown", notices=[])
+        good = trial(4, watch=True)
+        good["evidence"]["usage"] = dict(watched_ms=60_000, checks=14, cpu_ms=30)
+        silent = trial(5, watch=True)
+        silent["evidence"]["usage"] = dict(watched_ms=120_000, checks=26, cpu_ms=None)
+        watch = replay(missed, wrong, lost, good, silent)["cohorts"][0]["watch"]
+        self.assertEqual(watch["missed_alerts"], dict(numerator=1, denominator=4, rate=0.25))
+        self.assertEqual(watch["false_alarms"], dict(numerator=1, denominator=5, rate=0.2))
+        self.assertEqual((watch["checks_per_minute"]["samples"], watch["checks_per_minute"]["unknown"]), (2, 3))
+        self.assertEqual(watch["checks_per_minute"]["max"], 14)
+        self.assertEqual((watch["cpu_percent_of_one_core"]["samples"], watch["cpu_percent_of_one_core"]["max"]), (1, 0.05))
+        self.assertIsNone(replay(trial(6))["cohorts"][0]["watch"])
+        for usage in [dict(watched_ms=0, checks=1, cpu_ms=1), dict(watched_ms=5, checks=1.5, cpu_ms=1), dict(checks=1)]:
+            bad = trial(7, watch=True)
+            bad["evidence"]["usage"] = usage
+            with self.subTest(usage=usage), self.assertRaises(ValueError):
+                replay(bad)
+
     def test_initially_terminal_label_cannot_prove_a_transition(self):
         row = trial(1, watch=True)
         row["evidence"]["running_ms"] = None

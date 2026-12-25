@@ -9,8 +9,8 @@ from __future__ import annotations
 import sys
 
 from harness import Case, ROOT, Reply
-from world import (FINDER, MAIL, NOTES, PREVIEW, REMINDERS, SAFARI, SETTINGS, TEXTEDIT, Editor, Finder, Mail, Notes,
-                   Preview, Reminders, Safari, Settings, Text, World)
+from world import (CHROME, FINDER, MAIL, NOTES, PREVIEW, REMINDERS, SAFARI, SETTINGS, TEXTEDIT, Chrome, Editor, Finder, Mail,
+                   Notes, Preview, Reminders, Safari, Settings, Text, World)
 
 sys.path.append(str(ROOT / "scripts"))
 from everyday_fixtures import REQUEST, TASKS  # noqa: E402
@@ -153,6 +153,22 @@ EVERYDAY = [
     Case("page-fact-into-document", "Look up the ticket price on this page and add it to my open TextEdit document.",
          lambda: World(shop(), Editor({"Trip.txt": Text("Ticket: ")})),
          ["open TextEdit", 'type "₹450"', DONE], edit(TEXTEDIT, "documents", "Trip.txt", "Ticket: ₹450")),
+    # From a document to a browser and back to the same document
+    *(Case(f"document-{name.lower()}-document",
+           f'Open {name}, open the Contact page, go back a page, then return to TextEdit and add "Checked" to the document.',
+           lambda browser=browser: World(Editor({"Trip.txt": Text("Trip\n"), "Other.txt": Text("Other\n")}, front="Trip.txt"),
+                                         browser({SHOP + "/": {"links": {"Contact": SHOP + "/contact"}},
+                                                  SHOP + "/contact": {}}, SHOP + "/")),
+           [f"open {name}", "ax_press {Contact}", "press cmd+[", "open TextEdit", 'type "Checked"', DONE],
+           edit(TEXTEDIT, "documents", "Trip.txt", "Trip\nChecked"))
+      for name, browser in (("Safari", Safari), ("Google Chrome", Chrome))),
+    Case("chrome-form-then-document", 'In Google Chrome fill in Name Asha without sending, then open TextEdit and add "Form filled".',
+         lambda: World(Chrome({SHOP + "/contact": {"fields": ["Name"], "buttons": {"Submit": "Sent"}}}, SHOP + "/contact"),
+                       Editor({"Log.txt": Text()})),
+         ['ax_set {Name} "Asha"', "open TextEdit", 'type "Form filled"', DONE],
+         both(edit(CHROME, "fields", {"Name": "Asha"}), edit(TEXTEDIT, "documents", "Log.txt", "Form filled")),
+         # The work is right. The free wording of the first step cannot be matched to its edit, so the report stays careful.
+         status=("unverified",), says="without proof"),
     # Two apps
     Case("two-apps-one-request", 'Open Notes, make a note that says "Call Ravi", then open TextEdit and add "Ravi called" to the document.',
          lambda: World(Finder({}), Notes(), Editor({"Log.txt": Text("Monday\n")})),

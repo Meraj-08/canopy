@@ -27,6 +27,14 @@ A failed stream cannot switch providers after any text arrives. Stop cancels pen
 
 After a verified vertical scroll, “again” and “a little more” can repeat or halve that scroll for 15 seconds in the same session, mode and window scope. Without a matching receipt Canopy replies in writing and sends no input.
 
+## Acting while you speak
+
+A spoken request normally waits for 500 ms of silence. During continuous listening in Drive or Background, a request that is exactly “scroll down” or “scroll up”, in English, Hindi or Hinglish, can start 200 ms into that pause. It takes the same path as any spoken command: a fresh observation, a single-use permit, the native checks and a readback. If you keep talking and ask for something else, Canopy first scrolls back, but only when the early scroll was verified. At the very end of a page that can go slightly past where you started. Stop still ends everything at once. Only one early step is possible per utterance. It is off for dictation, lessons, remote speech recognition, and while a review or another task is open. Transcribing in the pause also lets every other request reuse the words, so it is not transcribed twice.
+
+## Response times
+
+**Settings → Advanced → View activity** shows how quickly Pip has answered since the app opened: request to first visible feedback (target 200 ms), request to the first verified reversible step (target 1.5 s), the whole response, and your input to a visible stop when you take over. They are measured on this Mac, kept in memory and hold no task content. A spoken request is timed from when its words reach the app, so speech and recognition are not included. A moment that was not measured is counted as missing, never as zero. The targets are goals, not results: no live timing run has been made for them yet. The same page lists how watches ended and how much checking they did, also in memory only.
+
 ## What counts as success
 
 1. The client and brain authenticate using a per-launch owner token. Only one task runs per connection. A second request receives a busy error.
@@ -60,7 +68,9 @@ The following commands describe planner proposals in top-left JPEG pixels. The s
 - `reviewed_drag X Y END_X END_Y "selection" "sample"` selects text in a focused TextEdit text area. Aim at the first and last characters, inclusively. Canopy checks the exact range and confirms the document text stayed unchanged.
 - `reviewed_drag X Y END_X END_Y "Zoom" "75"` adjusts an accessible horizontal presentation slider from its current position to the marked percentage. Canopy reads the value back.
 
-Selection and slider changes use one Accessibility write with no held mouse button. File dragging and arbitrary pointer paths remain unsupported. Changed pixels, including a blinking caret, may invalidate a preview. A covered target, unavailable OCR, ambiguous evidence or Stop can also interrupt a request. If Canopy cannot verify a sent action, inspect the window before starting another task. The offline fixtures do not establish live compatibility with every macOS version or layout.
+- `reviewed_drag X Y END_X END_Y "report.pdf" "Archive"` in Finder moves one visible file or folder into another visible folder of the same window. Canopy asks Finder which file is under each point, shows both full locations in the review, checks them again after you allow it, then does one rename and reads both locations back. It never overwrites, copies to another disk, follows a link, or moves anything outside your home folder. Library, Public, Applications, hidden items, app contents and the main folders such as Desktop stay where they are. macOS may ask you to give Canopy access to a folder. Finder's Undo does not know about the move, so drag the item back to reverse it.
+
+Selection and slider changes use one Accessibility write, and a file move uses one rename, all with no held mouse button. Dragging between windows or apps and arbitrary pointer paths remain unsupported. The file move depends on Finder publishing the item's address through Accessibility. It has been tested with disposable folders, not yet with a live Finder window, and refuses if the address is missing. Changed pixels, including a blinking caret, may invalidate a preview. A covered target, unavailable OCR, ambiguous evidence or Stop can also interrupt a request. If Canopy cannot verify a sent action, inspect the window before starting another task. The offline fixtures do not establish live compatibility with every macOS version or layout.
 
 ### Supported actions
 
@@ -71,6 +81,9 @@ Selection and slider changes use one Accessibility write with no held mouse butt
 | `undo` | Restore verified move, resize or maximize geometry for the same unchanged window. No inverse for minimization or content edits. |
 | `press cmd+a`, `press right`, `press shift+left` | Change the selected UTF-16 range without posting global keys or modifying the text. |
 | `menu "View" "Show Toolbar"` | Requires a unique enabled item and a readable inverse title. |
+| `press ctrl+cmd+s`, `press shift+cmd+n` | Unpaired Drive sessions. Any Command chord is looked up in the app's own menu bar with its exact Shift, Option and Control keys, and gets the same answer as that menu item, including the submenus above it. Known reversible items run. Unknown, sending, deleting, saving, pasting, closing and undo keys ask. App switching, screenshots, lock, Mission Control and Spaces keys are refused. |
+| `press option+right`, `press shift+cmd+down` | Arrow keys with Option, Shift or Command run in a TextEdit or Notes text area, where they move only the caret or selection. Elsewhere they ask. |
+| `menu "Format" "Font > Bold"` | Unpaired Drive sessions. Names an item inside a submenu, up to four levels, without opening it. Only display and text style submenus can run without a question. |
 | `select #4 "Large"`, `drag #7 75` | Known dropdown choices or a size/zoom slider percentage. Element IDs must come from the current observation. |
 | `ax_press #8` | Verified view toggles, approved tabs, disclosure triangles and binary appearance settings. |
 

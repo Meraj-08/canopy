@@ -135,6 +135,14 @@ final class EditReviewPanel {
 
     #endif
 
+    private func gestureText(_ preview: GesturePreview) -> String {
+        if let detail = preview.detail {
+            return "Move “" + preview.target + "” into “" + preview.effect + "”\n" + detail
+        }
+        return (preview.end == nil ? "Click “" : preview.target == "selection" ? "Select “" : "Adjust “")
+            + preview.target + "”\nExpected result “" + preview.effect + "”"
+    }
+
     func confirmGesture(_ preview: GesturePreview, pointer makePointer: @MainActor (Int?) -> any ApprovalWait,
                         current: @MainActor () -> Bool) async -> Bool {
         guard panel == nil, let image = NSImage(data: preview.frame.jpeg), current() else { return false }
@@ -169,12 +177,10 @@ final class EditReviewPanel {
                     if let end = preview.end { GestureDetail(image: image, preview: preview, point: end) }
                 }
                 #if canImport(CanopyBrainClient)
-                GestureDecision(text: (preview.end == nil ? "Click “" : preview.target == "selection" ? "Select “" : "Adjust “")
-                    + preview.target + "”\nExpected result “" + preview.effect + "”", finish: finish)
+                GestureDecision(text: gestureText(preview), finish: finish)
                 #else
                 ScrollView {
-                    Text(verbatim: (preview.end == nil ? "Click “" : preview.target == "selection" ? "Select “" : "Adjust “") + preview.target +
-                         "”\nExpected result “" + preview.effect + "”").font(.body.monospaced())
+                    Text(verbatim: gestureText(preview)).font(.body.monospaced())
                 }.frame(height: 55)
                 HStack {
                     Text("Expires in 30 seconds").font(.caption)

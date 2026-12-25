@@ -22,6 +22,7 @@ extension LiveSessionController {
     func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false) -> Bool {
+        let arrived = ResponseTiming.uptimeMs()
         guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let continuation = trimmed.lowercased() == "resume"
@@ -109,13 +110,13 @@ extension LiveSessionController {
             if let failure {
                 noteTextEditFailure(failure.code, force: true)
                 statusLine = failure.message
-                if beginTurn(goal: trimmed, target: target, mode: mode) { finishTurn(.blocked, summary: statusLine) }
+                if beginTurn(goal: trimmed, target: target, mode: mode, arrivedMs: arrived) { finishTurn(.blocked, summary: statusLine) }
                 companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
                 return false
             }
         }
         guard canStart(mode, target: target) else {
-            if beginTurn(goal: trimmed, target: target, mode: mode) {
+            if beginTurn(goal: trimmed, target: target, mode: mode, arrivedMs: arrived) {
                 finishTurn(.blocked, summary: statusLine)
                 if target == nil && (mode != .drive || preferences.effective.driveConsent) {
                     taskView.blocker = .noWindow
@@ -127,7 +128,8 @@ extension LiveSessionController {
         // A general connection never negotiated lesson.v1. Retire it while
         // idle, before reserving this request or capturing its generation.
         prepareForTeaching(goal: trimmed)
-        guard beginTurn(goal: trimmed, target: target, mode: mode, transientReply: notes != nil) else { return false }
+        guard beginTurn(goal: trimmed, target: target, mode: mode, transientReply: notes != nil,
+                        arrivedMs: arrived) else { return false }
         if continuation { taskView.steps = Self.visibleSteps(taskSteps, running: false) }
         tracingTextEdit = textEditEntry
         guard reserve(trimmed, mode: mode) else {

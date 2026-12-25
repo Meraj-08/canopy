@@ -8,7 +8,7 @@ from typing import Any
 
 from websockets.exceptions import ConnectionClosed
 
-from .commands import GENERAL_STEPS, REVIEWED_GESTURES
+from .commands import GENERAL_STEPS, REVIEWED_GESTURES, drags_file
 from .protocol import Envelope
 from .safety import PrivacyShield
 
@@ -22,6 +22,8 @@ def _gesture_evidence(command: dict[str, Any], app: str) -> str:
         return "Visible button changed to " + args["expect"]
     if args["target"] == "selection":
         return "Selected the reviewed text without changing the document"
+    if app == "com.apple.finder" and drags_file(args):
+        return "Moved the reviewed item into the reviewed folder"
     return f"Reviewed slider reached {args['expect']}%"
 
 

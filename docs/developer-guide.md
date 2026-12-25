@@ -79,5 +79,15 @@ global Stop and double Escape revoke Watch.
 
 To measure idle scheduling alone on a free Mac, run
 `CANOPY_WATCH_COST=1 swift test -Xswiftc -plugin-path -Xswiftc "$(xcode-select -p)/usr/lib/swift/host/plugins/testing" --filter idleWatchCost`.
+
+`WatchReplayTests` runs the real Watch controller against jobs whose start and end
+are known, on a virtual clock. It fails on a false alarm, a silent miss or a late
+alert, and bounds how often an unchanged job is checked. It uses made-up readings,
+so it says nothing about how well real apps label their jobs. For real trials,
+`scripts/check-act-guide-watch.py` reports missed alerts, false alarms, checks per
+minute and CPU share, and keeps unmeasured values apart from zero. In the app,
+**Settings → Advanced → View activity** shows how watches ended and how long the
+checks took. Canopy cannot know on its own that it missed a job, so watches that
+lost track or ran out of time are listed instead.
 The injected reader excludes AX and WindowServer costs. Process wakeups include test
 runner activity. This fixture does not qualify any live application.

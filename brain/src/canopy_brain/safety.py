@@ -20,8 +20,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from .commands import (VIEW_COMMAND, Command, CommandKind, REVIEWED_GESTURES, SLIDER_PERCENT,
-                       is_selection_shortcut, valid_gesture)
+from .commands import (VIEW_COMMAND, Command, CommandKind, REVIEWED_GESTURES, SLIDER_LABELS,
+                       SLIDER_PERCENT, drags_file, is_selection_shortcut, valid_gesture)
 from .goal_check import APP_NAMES
 from .risk_words import RiskLabelMatcher
 from .secret_text import bare_prompt, label_has_value, mask_values, sensitive_lines, split_marker
@@ -111,8 +111,11 @@ def _reviewable_gesture(cmd: Command, app: str, elements: dict[int, AXElement]) 
         return (app == "com.apple.TextEdit" and len(focused) == 1
                 and focused[0].role == "AXTextArea" and focused[0].enabled and not focused[0].ambiguous
                 and "@" not in effect and not CONFIRM_ELEMENT_LABELS.search(effect))
+    if app == "com.apple.finder" and drags_file(cmd.args):
+        # The Mac resolves the real file and folder, and never overwrites or copies.
+        return target != effect
     sliders = [e for e in elements.values() if e.label == target]
-    return (target in {"Zoom", "Magnification", "Text Size", "Icon Size", "Font Size", "Thumbnail Size"}
+    return (target in SLIDER_LABELS
             and bool(SLIDER_PERCENT.fullmatch(effect))
             and len(sliders) == 1 and sliders[0].role == "AXSlider"
             and sliders[0].enabled and not sliders[0].ambiguous)

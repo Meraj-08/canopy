@@ -153,4 +153,40 @@ struct ReadGateSessionTests {
             }
         }
     }
+
+    /// Window descriptions depend on the live executor consulting the gate, not on a switch.
+    @Test func windowDescriptionsNeedTheConnectedExecutor() async throws {
+        let session = LiveSessionController(defaults: UserDefaults(suiteName: UUID().uuidString)!, foreground: { nil })
+        #expect(!session.pairedWindowAfterReadGateAvailable)
+        let native = DesktopActionExecutor(ownerToken: "owner", authority: LiveExecutionAuthority(mode: .background))
+        session.executor = native
+        #expect(!session.pairedWindowAfterReadGateAvailable)
+        native.connect(to: session.readGate)
+        #expect(session.pairedWindowAfterReadGateAvailable)
+        // No task, agent or choice: still nothing to offer, and nothing was read.
+        let offer = await session.pairedObservationWindowOffer()
+        #expect(offer == nil && session.pairedObservationWindow == nil && !session.readGate.hasRead)
+        await #expect(throws: PairedObservationRefusal.self) {
+            try await session.preparePairedObservation(id: UUID(), rawID: "task", view: .window)
+        }
+        session.detachSession()
+        #expect(!session.pairedWindowAfterReadGateAvailable)
+        withExtendedLifetime(native) {}
+    }
+
+    /// The agent has no route to an offer or an approval. Only the panel calls them.
+    @Test func onlyThePanelSharesAWindow() throws {
+        for call in [".pairedObservationWindowOffer(", ".sharePairedObservationWindow("] {
+            #expect(try sources().filter { $0.text.contains(call) }.map(\.name) == ["PairedWindowSharing.swift"])
+        }
+        typealias Stage = PairedWindowSharing.Stage
+        #expect(Stage(agent: false, driving: false, available: true, offered: true, shared: false) == .hidden)
+        #expect(Stage(agent: true, driving: true, available: true, offered: true, shared: false) == .hidden)
+        #expect(Stage(agent: true, driving: false, available: false, offered: false, shared: false) == .hidden)
+        #expect(Stage(agent: true, driving: false, available: true, offered: false, shared: false) == .idle)
+        #expect(Stage(agent: true, driving: false, available: true, offered: true, shared: false) == .confirm)
+        #expect(Stage(agent: false, driving: true, available: false, offered: false, shared: true) == .sharing)
+        let text = PairedWindowSharing.question(window: "Budget", agent: "Agent abcd")
+        #expect(text.contains("“Budget”") && text.contains("Agent abcd"))
+    }
 }

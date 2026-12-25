@@ -9,7 +9,8 @@ from functools import partial
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.commands import CommandParseError, parse_command
-from canopy_brain.goal_check import receipt, _evidence_covers_goal
+from canopy_brain.dispatch import _gesture_evidence
+from canopy_brain.goal_check import receipt, _evidence_covers_goal, without_screen_text
 from canopy_brain.recovery import run_live_plan
 from canopy_brain.protocol import AXElement, ExecutionMode, MediaKind, encode_media_frame
 from canopy_brain.safety import DispatchPermit, SafetyDecision, SafetyGate
@@ -76,6 +77,40 @@ class GesturePolicyTests(unittest.TestCase):
         self.assertFalse(_evidence_covers_goal("Set the zoom to 50%", [row], APP))
         self.assertFalse(_evidence_covers_goal(goal, [selection], APP))
         self.assertTrue(_evidence_covers_goal(goal, [selection, row], APP))
+
+    def test_file_drag_is_a_reviewed_finder_move(self):
+        line = 'reviewed_drag 31 80 200 80 "report.pdf" "Archive"'
+        finder = "com.apple.finder"
+        self.assertEqual(self.assess(line, finder), SafetyDecision.CONFIRM)
+        for changed, app, options in [(line, APP, {}), (line, "com.apple.Safari", {}),
+                                      (line, finder, dict(confirmations_enabled=False)),
+                                      (line, finder, dict(mode=ExecutionMode.BACKGROUND)),
+                                      (line, finder, dict(drive_consent=False)),
+                                      (line.replace("Archive", "../Archive"), finder, {}),
+                                      (line.replace("Archive", ".Trash"), finder, {}),
+                                      (line.replace("Archive", "report.pdf"), finder, {})]:
+            with self.subTest(line=changed, app=app, options=options):
+                self.assertEqual(self.assess(changed, app, **options), SafetyDecision.DENY)
+        evidence = _gesture_evidence(dict(kind="reviewed_drag", args=parse_command(line).args), finder)
+        self.assertEqual(evidence, "Moved the reviewed item into the reviewed folder")
+
+    def test_file_move_goal_needs_both_names_in_order(self):
+        finder = "com.apple.finder"
+        def moved(goal, item="report.pdf", folder="Archive"):
+            row = receipt(parse_command(f'reviewed_drag 31 80 200 80 "{item}" "{folder}"'), finder, finder,
+                          "Moved the reviewed item into the reviewed folder", goal)
+            return _evidence_covers_goal(goal, [row], finder), without_screen_text(goal, [row])[0]
+
+        for goal in ["Move report.pdf into Archive", 'Drag "report.pdf" to "Archive"', "Put report.pdf in the Archive folder"]:
+            with self.subTest(goal=goal):
+                covered, shared = moved(goal)
+                self.assertTrue(covered)
+                self.assertEqual(shared["target"], "report.pdf")
+        self.assertFalse(moved("Move notes.pdf into Archive")[0])
+        self.assertFalse(moved("Move Archive into report.pdf")[0])
+        self.assertFalse(moved("Move TextEdit to the left half")[0])
+        # A file name that only the screen showed stays on this Mac.
+        self.assertNotIn("salary.pdf", str(moved("Move the first file into Archive", item="salary.pdf")[1]))
 
     def test_every_operation_requires_explicit_review(self):
         for line, app, els in [(CLICK, APP, []), (DIGIT, CALC, []), (DRAG, APP, [EDITOR]),

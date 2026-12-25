@@ -117,6 +117,44 @@ struct MultiDisplayPlacementTests {
         #expect(WindowDisplay.topologyRevision(for: [leftDisplay, middleNotchedPrimary, movedRight]) != rev1)
     }
 
+    /// A layered canvas shown in a window on each display. The same canvas point
+    /// must reach the same place in the window, whatever the scale or origin.
+    @Test func reviewedPointsLandOnTheCanvasOfEveryDisplay() throws {
+        func preview(_ window: CGRect, on display: WindowDisplay, imageScale: CGFloat, from: CGPoint, to: CGPoint) throws -> GesturePreview? {
+            let geometry = DisplayGeometry(id: display.id, widthPt: display.bounds.width, heightPt: display.bounds.height,
+                                           scale: display.scale, originX: display.bounds.minX, originY: display.bounds.minY)
+            let scope = WindowCaptureScope(pid: 55, bundle: "com.apple.finder", windowID: 21, bounds: window, display: geometry)
+            let size = CGSize(width: window.width * imageScale, height: window.height * imageScale)
+            let frame = CapturedObservationFrame(seq: 8, jpeg: Data(), captureGeneration: 2, scope: scope,
+                                                 timestamp: 10, imageSizePx: size)
+            let wire: [String: Any] = ["cmd_id": "trial", "kind": "reviewed_drag", "args": [
+                "target": "cover.psd", "expect": "Exports", "x": Int(from.x * imageScale), "y": Int(from.y * imageScale),
+                "dx": Int(to.x * imageScale), "dy": Int(to.y * imageScale)]]
+            return GesturePreview(try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire)),
+                                  frame: frame)
+        }
+        let start = CGPoint(x: 300, y: 126), end = CGPoint(x: 300, y: 392)
+        for display in [leftDisplay, middleNotchedPrimary, rightExternal] {
+            // Also at the far corner, where a wrong origin or scale leaves the display.
+            let area = display.workArea
+            for origin in [area.origin, CGPoint(x: area.maxX - 600, y: area.maxY - 450)] {
+                let window = CGRect(origin: origin, size: CGSize(width: 600, height: 450))
+                for imageScale in [1.0, display.scale, 0.5] as [CGFloat] {
+                    let points = try #require(try preview(window, on: display, imageScale: imageScale, from: start, to: end)?.points)
+                    #expect(points == [CGPoint(x: window.minX + 300, y: window.minY + 126),
+                                       CGPoint(x: window.minX + 300, y: window.minY + 392)])
+                    #expect(points.allSatisfy(display.bounds.contains))
+                }
+            }
+            // The window is described with another display, or is dragged across an edge.
+            let across = CGRect(x: display.bounds.maxX - 300, y: area.minY, width: 600, height: 450)
+            #expect(try preview(across, on: display, imageScale: 1, from: start, to: end) == nil)
+        }
+        let onRight = CGRect(x: 1600, y: -400, width: 600, height: 450)
+        #expect(try preview(onRight, on: leftDisplay, imageScale: 1, from: start, to: end) == nil)
+        #expect(try preview(onRight, on: middleNotchedPrimary, imageScale: 1, from: start, to: end) == nil)
+    }
+
     @Test func monitorRelativePlacementAndZeroFallbackOnAmbiguity() throws {
         let threeDisplays = [leftDisplay, middleNotchedPrimary, rightExternal]
         let initial = CGRect(x: -1600, y: 100, width: 700, height: 500)
