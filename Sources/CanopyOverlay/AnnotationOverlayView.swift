@@ -133,6 +133,10 @@ public struct AnnotationOverlayView: View {
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(tint.opacity(0.6), lineWidth: 1.5))
             .position(x: item.rect.midX, y: item.rect.midY)
 
+        case .stroke where !item.strokes.isEmpty, .pen where !item.strokes.isEmpty,
+             .marker where !item.strokes.isEmpty:
+            StreamingInkView(item: item, tint: tint)
+
         case .line, .arrow, .stroke, .pen, .marker:
             let end = item.endPoint ?? CGPoint(x: item.rect.maxX, y: item.rect.maxY)
             ZStack(alignment: .topLeading) {
@@ -382,6 +386,47 @@ public struct AnnotationOverlayView: View {
         case "black": .black
         default: .cyan
         }
+    }
+}
+
+/// Draws ink progressively, then stops redrawing once it is complete.
+private struct StreamingInkView: View {
+    let item: ScreenAnnotation
+    let tint: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    // Command Line Tools have no plugin for the @State macro.
+    private typealias Flag = SwiftUI.State<Bool>
+    @Flag private var finished = false
+
+    var body: some View {
+        TimelineView(.animation(paused: finished || reduceMotion)) { timeline in
+            let elapsed = finished || reduceMotion
+                ? Double.infinity : timeline.date.timeIntervalSince1970 - item.createdAt
+            Canvas { context, _ in
+                var path = Path()
+                for stroke in InkReveal.visible(item.strokes, elapsed: elapsed) { path.addLines(stroke) }
+                let marker = item.kind == .marker
+                func style(_ width: CGFloat) -> StrokeStyle {
+                    StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round)
+                }
+                // A contrasting edge keeps thin ink readable over any app.
+                if !marker {
+                    let edge: Color = item.colorName.lowercased() == "white" ? .black : .white
+                    context.stroke(path, with: .color(edge.opacity(0.8)), style: style(5.4))
+                }
+                context.stroke(path, with: .color(tint.opacity(marker ? 0.35 : 1)), style: style(marker ? 12 : 3))
+            }
+        }
+        // Moving ink reuses its id, so a new creation time restarts the reveal.
+        .task(id: item.createdAt) {
+            finished = false
+            let left = item.createdAt + InkReveal.duration(item.strokes) - Date().timeIntervalSince1970
+            if left > 0 { try? await Task.sleep(for: .seconds(left)) }
+            if !Task.isCancelled { finished = true }
+        }
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.accessibilityLabel)
     }
 }
 

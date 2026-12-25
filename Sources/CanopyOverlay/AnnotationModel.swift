@@ -135,6 +135,8 @@ public struct ScreenAnnotation: Identifiable, Sendable, Equatable {
     public let targetRevision: UUID?
     public let displayID: UInt32?
     public let displayScale: CGFloat?
+    /// Pen-down polylines in display-local points. The overlay writes them in order.
+    public let strokes: [[CGPoint]]
 
     public init(
         id: String = UUID().uuidString,
@@ -149,7 +151,8 @@ public struct ScreenAnnotation: Identifiable, Sendable, Equatable {
         createdAt: Double = Date().timeIntervalSince1970,
         targetRevision: UUID? = nil,
         displayID: UInt32? = nil,
-        displayScale: CGFloat? = nil
+        displayScale: CGFloat? = nil,
+        strokes: [[CGPoint]] = []
     ) {
         self.id = id
         self.kind = kind
@@ -164,6 +167,7 @@ public struct ScreenAnnotation: Identifiable, Sendable, Equatable {
         self.targetRevision = targetRevision
         self.displayID = displayID
         self.displayScale = displayScale
+        self.strokes = strokes
     }
 
     public var isReadOnlyGuideOverlay: Bool {
@@ -243,6 +247,8 @@ public struct ScreenAnnotation: Identifiable, Sendable, Equatable {
             return trimmed.isEmpty ? "Highlighted form field" : "Field: \(trimmed)"
         case .stroke:
             return trimmed.isEmpty ? "Guide stroke" : "Guide stroke: \(trimmed)"
+        case .pen where !strokes.isEmpty && !trimmed.isEmpty:
+            return "Handwritten note: \(trimmed)"
         default:
             return trimmed.isEmpty ? "Guide \(kind.rawValue)" : "\(kind.rawValue): \(trimmed)"
         }

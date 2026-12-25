@@ -11,6 +11,7 @@ public final class LiveCGEventDriver {
     public static let defaultMagicTag: Int64 = 0x4341_4E4F_5059 // "CANOPY"
 
     private var tracker = HeldInputTracker()
+    private var canvasOperationInFlight = false
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
     private var lastEscTime: TimeInterval = 0
@@ -699,6 +700,11 @@ public final class LiveCGEventDriver {
         guard authority.isActive, !Task.isCancelled else {
             return .refused(.authorityRevoked)
         }
+        guard !canvasOperationInFlight else {
+            return .refused(.unsafeOperation("A canvas operation is already in progress."))
+        }
+        canvasOperationInFlight = true
+        defer { canvasOperationInFlight = false }
         let risk = ActionRisk.canvas(request, hasSensitiveContent: hasSensitiveContent)
         switch risk {
         case .refuse(let reason):
@@ -723,6 +729,34 @@ public final class LiveCGEventDriver {
         if let err = verifyLive() { return .refused(err) }
 
         switch request.operation {
+        case .drawStrokes(let strokes, let modifiers, let speed):
+            guard !request.requireVerification || verifyReadback != nil else {
+                return .refused(.unsafeOperation("Canvas drawing requires an independent readback."))
+            }
+            var steps = 0
+            for points in strokes {
+                let result = await executeCanvasPolylineDrag(
+                    points: CanvasStrokePlanner.streamingWaypoints(points), button: "left",
+                    modifiers: modifiers, holdSpace: false,
+                    speed: speed, requireVerification: false, label: "Canvas stroke",
+                    authority: authority, verifyLive: verifyLive, verifyReadback: nil
+                )
+                steps += result.stepsExecuted
+                if let error = result.error {
+                    return .interrupted(error, stepsExecuted: steps, releasedInputs: result.releasedHeldInputs)
+                }
+            }
+            guard !Task.isCancelled, authority.isActive else {
+                return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: 0)
+            }
+            if let error = verifyLive() {
+                return .interrupted(error, stepsExecuted: steps, releasedInputs: 0)
+            }
+            return finalizeCanvasOutcome(
+                .dispatched("Canvas drawing dispatched", steps: steps),
+                requireVerification: request.requireVerification, verifyReadback: verifyReadback
+            )
+
         case .dragDraw(let points, let modifiers, let speed):
             return await executeCanvasPolylineDrag(
                 points: points,
@@ -864,10 +898,11 @@ public final class LiveCGEventDriver {
         }
         let current = transport.currentCursorLocation() ?? start
         for pt in Self.interpolatePoints(from: current, to: start, speed: speed) {
-            guard !Task.isCancelled, authority.isActive, verifyLive() == nil else {
+            guard !Task.isCancelled, authority.isActive else {
                 let released = releaseAllHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
             }
+            if let error = verifyLive() { return .refused(error) }
             transport.post(.mouseMoved(point: pt, tag: magicTag))
             if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
         }
@@ -899,6 +934,10 @@ public final class LiveCGEventDriver {
                 let released = releaseAllHeldInputs()
                 return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
             }
+            guard authority.commitWrite() else {
+                let released = releaseAllHeldInputs()
+                return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
+            }
             postMouseDragged(button: button, point: pt, flagsRaw: flagsRaw)
             steps += 1
             if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
@@ -913,6 +952,10 @@ public final class LiveCGEventDriver {
             return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
         }
 
+        guard authority.commitWrite() else {
+            let released = releaseAllHeldInputs()
+            return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
+        }
         postMouseUp(button: button, point: end, clickState: 1, flagsRaw: flagsRaw)
         tracker.mouseUp(button)
         if !parsedMods.canonical.isEmpty {

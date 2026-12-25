@@ -12,6 +12,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }()
     private(set) lazy var liveSession = LiveSessionController(preferences: preferences, modelExists: RetiredModels.exists)
     private let telemetry = TelemetryDashboardModel()
+    private let annotations = AnnotationCanvasWindow()
     private var workspaceWindow: NSWindow?
     private var setupWindow: NSWindow?
     private var settingsWindow: NSWindow?
@@ -118,6 +119,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let appChanges { NSWorkspace.shared.notificationCenter.removeObserver(appChanges) }
         shortcut.stop()
         assistant.stop()
+        annotations.canvas.cancelActiveDrawing()
         liveSession.shutdownOnQuit()
     }
 
@@ -139,6 +141,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc func openCommandPanel() {
         assistant.showExpanded()
     }
+
+    func openAnnotations() { annotations.open() }
 
     @objc func openWorkspace() {
         present(workspaceWindowForPresentation())

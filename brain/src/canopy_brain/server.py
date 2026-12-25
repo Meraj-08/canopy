@@ -28,7 +28,7 @@ from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
-                       GENERAL_STEPS, REVIEWED_GESTURES, parse_command)
+                       GENERAL_STEPS, MAX_INK_TEXT, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
@@ -662,7 +662,7 @@ class BrainSession:
                 or self.observation_id != observation or outcome["task"]["status"] != "preview"):
             return []
         markers = {}
-        for result in outcome.get("results", []):
+        for index, result in enumerate(outcome.get("results", [])):
             if not result.get("ok") or result.get("status") != "preview":
                 continue
             command = result.get("command", {})
@@ -670,8 +670,24 @@ class BrainSession:
             if kind == "clear":
                 markers.clear()
                 continue
+            draw_id = command.get("draw_id")
+            if kind == "erase":
+                if draw_id:
+                    markers.pop(f"@{draw_id}", None)
+                continue
             ref = command.get("element")
             element = self.elements.get(ref)
+            if (kind in ("pen", "stroke", "marker", "text") and element and not element.ambiguous
+                    and not self.has_secure_control()):
+                args = command.get("args", {})
+                ink = ({"text": args["text"][:MAX_INK_TEXT]} if kind == "text" else {"points": args["coords"]})
+                key = f"@{draw_id}" if draw_id else f"ink-{index}"
+                # Reusing an id replaces that ink, which is how it moves.
+                markers.pop(key, None)
+                markers[key] = {"coordinate_space": "ax_element", "guidance_revision": revision,
+                                "element": ref, "kind": kind, "id": key,
+                                "color": command.get("options", {}).get("color", "red"), **ink}
+                continue
             if kind in ("box", "circle", "ellipse") and element and not element.secure and not element.ambiguous:
                 markers[ref] = {"coordinate_space": "ax_element", "guidance_revision": revision,
                                 "element": ref, "kind": kind}

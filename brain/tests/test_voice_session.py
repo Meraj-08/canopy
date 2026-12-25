@@ -288,6 +288,32 @@ class TestGuideMarkers(VoiceSessionFixture):
         self.observe(self.revision)
         await self.guide(["ellipse #7", "clear", "circle #7"], "circle")
 
+    async def ink(self, commands, expected=0):
+        self.session.router.stream_plan = AsyncMock(return_value=("fake", commands, 0))
+        self.submit("input.text.append", text="Show the requested control")
+        await self.read("task.started")
+        markers = [(await self.read("overlay.draw")).data for _ in range(expected)]
+        # The next event must be the outcome, so no extra ink was sent.
+        await self.read("task.updated")
+        await self.read("budget.update")
+        return markers
+
+    async def test_ink_moves_by_id_erases_and_stays_anchored(self):
+        self.observe(self.revision)
+        markers = await self.ink([
+            'text #7 "press here" @note blue', "pen #7 0 0 500 1000", "marker #7 0 0 9 9 @gone",
+            "erase @gone", 'text #7 "or here" @note'], expected=2)
+        base = {"coordinate_space": "ax_element", "guidance_revision": self.revision, "element": 7}
+        self.assertEqual(markers, [
+            {**base, "kind": "pen", "id": "ink-1", "color": "red", "points": [0, 0, 500, 1000]},
+            {**base, "kind": "text", "id": "@note", "color": "red", "text": "or here"}])
+
+    async def test_unsafe_ink_is_suppressed(self):
+        self.observe(self.revision)
+        self.assertEqual(await self.ink(["pen 10 20 30 40", 'text 10 20 "loose"', "pen #9 0 0 5 5"]), [])
+        self.observe(self.revision, secure=True)
+        self.assertEqual(await self.ink(['text #7 "password"']), [])
+
     async def test_unsafe_or_unbound_draws_are_suppressed(self):
         for revision in (None, "bad", 123):
             self.observe(revision)

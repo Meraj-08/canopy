@@ -162,6 +162,9 @@ VALID_COLORS = frozenset({
     "blue", "indigo", "purple", "pink", "brown", "gray", "white", "black",
 })
 
+MAX_INK_COORDS = 512
+MAX_INK_TEXT = 200
+
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
 DRAW_ID_RE = re.compile(r"^@([A-Za-z0-9_-]{1,24})$")
 ELEMENT_REF_RE = re.compile(r"^#(\d{1,5})$")
@@ -811,10 +814,16 @@ def parse_command(line: str) -> Command | None:
 
     if verb in {"stroke", "pen", "marker"}:
         pos, draw_id, opts = _extract_draw_options(rest)
+        # With an element, points are 0..1000 across and down that element.
+        ref = _parse_ref(pos[0]) if pos else None
+        if ref is not None:
+            pos = pos[1:]
         if len(pos) < 4 or len(pos) % 2 != 0:
             raise CommandParseError(f"{verb} expects an even number of >=4 coordinates")
         coords = [_parse_int(p, "coord") for p in pos]
-        return Command(CommandKind(verb), stripped, {"coords": coords}, draw_id=draw_id, options=opts)
+        if ref is not None and (len(coords) > MAX_INK_COORDS or not all(0 <= c <= 1000 for c in coords)):
+            raise CommandParseError(f"{verb} #N expects 4..{MAX_INK_COORDS} coordinates from 0 to 1000")
+        return Command(CommandKind(verb), stripped, {"coords": coords}, element_ref=ref, draw_id=draw_id, options=opts)
 
     if verb == "answer":
         pos, draw_id, opts = _extract_draw_options(rest)

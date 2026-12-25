@@ -577,6 +577,7 @@ Write ONE command per line using Canopy's command grammar so each line executes 
 - Keyboard: type "text" | press KEY[+KEY]
 - Windows: open "App" | minimize "App" | maximize "App" | move_window "App" left|right|center|top left|top right|bottom left|bottom right | undo
 - Annotations (for Guide/teaching): box #N "label" | circle #N | arrow #N "label" | step 1 #N "label" | card #N "text" | answer "markdown" | clear
+- Ink (Guide only, drawn live over the app): text #N "handwritten note" | pen #N X1 Y1 X2 Y2 ... | marker #N X1 Y1 X2 Y2 ... with points 0-1000 across and down element #N. Add @id and a color name. Reuse @id to move ink, erase @id to remove it
 - Verification & speech: verify "expected state" | say "short reply" | done "summary"
 Prefer semantic AX element refs (#N) over raw pixel coordinates whenever available.
 Never invent credentials, never bypass confirmations, and finish with done "summary"."""

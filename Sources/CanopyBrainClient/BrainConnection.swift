@@ -53,6 +53,8 @@ public enum BrainServerEvent: Sendable, Equatable {
     case assistantText(String)
     case instantReply(String)
     case drawElement(revision: UUID, ref: Int, kind: String)
+    /// Handwriting or a freehand stroke anchored to an observed element.
+    case drawInk(OverlayInk)
     case drawAnnotation(revision: UUID, id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
     case clearOverlay(revision: UUID?)
     case lesson(LessonEvent)
@@ -150,8 +152,12 @@ public enum BrainServerEvent: Sendable, Equatable {
                 guard let value = data["guidance_revision"] as? String,
                       let revision = UUID(uuidString: value),
                       let ref = data["element"] as? Int, ref > 0,
-                      let kind = data["kind"] as? String, ["box", "ellipse", "circle"].contains(kind)
+                      let kind = data["kind"] as? String
                 else { return nil }
+                if OverlayInk.kinds.contains(kind) {
+                    return OverlayInk(revision: revision, ref: ref, kind: kind, data: data).map { .drawInk($0) }
+                }
+                guard ["box", "ellipse", "circle"].contains(kind) else { return nil }
                 return .drawElement(revision: revision, ref: ref, kind: kind)
             }
             guard data["coordinate_space"] as? String == "display",

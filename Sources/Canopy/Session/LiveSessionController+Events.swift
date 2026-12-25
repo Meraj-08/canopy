@@ -59,7 +59,7 @@ extension LiveSessionController {
             case .lesson, .sessionCreated, .plannerModelActive, .budgetUpdate, .privacyRedacted, .disconnected, .observationHeld,
                  .voiceStopped, .liveState, .voiceUnavailable: break
             case .execute(let command) where command.kind == "lesson_press" && lesson?.phase == .ready: break
-            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut, .voiceFeedback, .voiceDraftOffer, .liveTranscript: return
+            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .drawInk, .voiceOut, .voiceFeedback, .voiceDraftOffer, .liveTranscript: return
             default:
                 return emergencyStop(reason: "Lesson interrupted. Check the target.")
             }
@@ -127,6 +127,23 @@ extension LiveSessionController {
             annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect,
                                                  elementRef: ref, targetRevision: revision))
             companion.transition(to: .guiding, text: "Guiding")
+            overlayController.update(annotations: annotationStore.items, companion: companion)
+
+        case .drawInk(let ink):
+            guard taskStarted, activeMode == .guide, guidanceObservationIsCurrent(),
+                  let frame = executor?.guidanceFrame(ref: ink.ref),
+                  let anchor = overlayController.elementRect(frame, revision: ink.revision) else { return }
+            var note: String?
+            if case .handwriting(let text) = ink.content { note = text }
+            guard let area = overlayController.inkTextArea(beside: anchor, characters: note?.count ?? 1,
+                                                           revision: ink.revision),
+                  let strokes = ink.strokes(anchor: anchor, textArea: area) else { return }
+            annotationStore.add(ScreenAnnotation(
+                id: ink.id, kind: note == nil ? AnnotationKind(rawValue: ink.kind) ?? .pen : .pen,
+                rect: note == nil ? anchor : area, label: note, colorName: ink.color,
+                elementRef: ink.ref, targetRevision: ink.revision, strokes: strokes
+            ))
+            companion.transition(to: .guiding, text: note ?? "Guiding")
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):

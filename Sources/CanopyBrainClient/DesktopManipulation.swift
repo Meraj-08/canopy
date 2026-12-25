@@ -835,6 +835,7 @@ public struct CanvasSurface: Sendable, Equatable {
 }
 
 public enum CanvasOperation: Sendable, Equatable {
+    case drawStrokes(strokes: [[CGPoint]], modifiers: [String] = [], speed: CursorSpeedPreset = .standard)
     case dragDraw(points: [CGPoint], modifiers: [String] = [], speed: CursorSpeedPreset = .standard)
     case pan(start: CGPoint, end: CGPoint, mode: CanvasPanMode = .spaceDrag, speed: CursorSpeedPreset = .standard)
     case zoom(anchor: CGPoint, delta: Double, steps: Int = 6, modifier: String = "cmd")
@@ -843,7 +844,7 @@ public enum CanvasOperation: Sendable, Equatable {
 
     public var isMutatingContent: Bool {
         switch self {
-        case .dragDraw, .resize: true
+        case .drawStrokes, .dragDraw, .resize: true
         case .pan, .zoom, .marqueeSelect: false
         }
     }
@@ -877,25 +878,17 @@ public struct CanvasRequest: Sendable, Equatable {
             return .failure(err)
         }
         switch operation {
+        case .drawStrokes(let strokes, let modifiers, _):
+            guard (1...CanvasStrokePlanner.maxStrokes).contains(strokes.count),
+                  strokes.reduce(0, { $0 + $1.count }) <= CanvasStrokePlanner.maxPoints else {
+                return .failure(.invalidBounds("Canvas drawing exceeds the stroke or waypoint budget."))
+            }
+            for points in strokes {
+                if let error = validateStroke(points, modifiers: modifiers) { return .failure(error) }
+            }
+
         case .dragDraw(let points, let modifiers, _):
-            guard (2...Self.maxDrawPoints).contains(points.count) else {
-                return .failure(.invalidBounds("Canvas drag-draw requires 2...\(Self.maxDrawPoints) waypoints."))
-            }
-            guard MacKeyMapper.parseModifiers(modifiers) != nil else {
-                return .failure(.unsupportedControl("Unsupported or duplicate canvas draw modifiers."))
-            }
-            for pt in points {
-                guard surface.contains(pt) else {
-                    return .failure(.invalidBounds("Canvas drag-draw waypoint lies outside safe canvas bounds."))
-                }
-            }
-            var totalLength = 0.0
-            for i in 1..<points.count {
-                totalLength += hypot(Double(points[i].x - points[i - 1].x), Double(points[i].y - points[i - 1].y))
-            }
-            guard totalLength >= 2.0, totalLength <= DragAndDropRequest.maxDistancePt else {
-                return .failure(.invalidBounds("Canvas drag-draw stroke length is outside bounded range."))
-            }
+            if let error = validateStroke(points, modifiers: modifiers) { return .failure(error) }
 
         case .pan(let start, let end, let mode, _):
             guard surface.contains(start), surface.contains(end) else {
@@ -953,6 +946,25 @@ public struct CanvasRequest: Sendable, Equatable {
             }
         }
         return .success(())
+    }
+
+    private func validateStroke(_ points: [CGPoint], modifiers: [String]) -> NativeInputError? {
+        guard (2...Self.maxDrawPoints).contains(points.count) else {
+            return .invalidBounds("Canvas draw requires 2...\(Self.maxDrawPoints) waypoints per stroke.")
+        }
+        guard MacKeyMapper.parseModifiers(modifiers) != nil else {
+            return .unsupportedControl("Unsupported or duplicate canvas draw modifiers.")
+        }
+        guard points.allSatisfy(surface.contains) else {
+            return .invalidBounds("Canvas draw waypoint lies outside safe canvas bounds.")
+        }
+        let length = zip(points, points.dropFirst()).reduce(0.0) {
+            $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y)
+        }
+        guard length >= 2, length <= DragAndDropRequest.maxDistancePt else {
+            return .invalidBounds("Canvas stroke length is outside bounded range.")
+        }
+        return nil
     }
 }
 

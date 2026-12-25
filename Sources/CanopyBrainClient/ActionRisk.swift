@@ -910,6 +910,8 @@ extension ActionRisk {
             return .refuse("Canopy does not operate this app.")
         }
         switch request.operation {
+        case .drawStrokes:
+            return .ask("Confirm drawing the requested strokes on the canvas.")
         case .dragDraw:
             return .ask("Confirm drawing a stroke on the canvas.")
         case .resize:

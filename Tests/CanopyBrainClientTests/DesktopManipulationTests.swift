@@ -811,6 +811,102 @@ struct DesktopManipulationTests {
         }
     }
 
+    @Test func streamingDrawingValidatesEntireBatchAndStopsDuringLaterStroke() async throws {
+        let target = makeTarget()
+        let surface = CanvasSurface(target: target, canvasBounds: target.windowBounds)
+        let bounds = CGRect(x: 160, y: 160, width: 160, height: 80)
+        let handwriting = try CanvasStrokePlanner.handwriting("Hi!", in: bounds)
+        let freehand = try CanvasStrokePlanner.freehand(
+            points: [CGPoint(x: 240, y: 260), CGPoint(x: 260, y: 280), CGPoint(x: 310, y: 270)],
+            in: surface.safeRect
+        )
+        let strokes = handwriting + freehand
+        let transport = RecordingEventTransport(initialCursor: .zero)
+        let driver = LiveCGEventDriver(transport: transport, stepSleepMs: 0)
+        let authority = makeAdmittedDriveAuthority()
+        var approvals = 0
+        var readbacks = 0
+        let request = CanvasRequest(surface: surface, operation: .drawStrokes(strokes: strokes), requireVerification: true)
+        let invalid = CanvasRequest(surface: surface, operation: .drawStrokes(strokes: strokes + [[.zero, .zero]]))
+        let refused = await driver.performCanvas(invalid, authority: authority, verifyTarget: { target }, confirm: { _ in
+            approvals += 1
+            return true
+        })
+        #expect(refused.dispatchCertainty == .notSent)
+        #expect(approvals == 0 && transport.events.isEmpty)
+
+        let completed = await driver.performCanvas(
+            request, authority: authority, verifyTarget: { target },
+            confirm: { _ in approvals += 1; return true },
+            verifyReadback: { readbacks += 1; return .verified("Final canvas change") }
+        )
+        #expect(completed.verified)
+        #expect(approvals == 1 && readbacks == 1)
+        #expect(transport.events.compactMap { event in
+            if case .mouseDown("left", let point, _, _) = event { return point }
+            return nil
+        } == strokes.compactMap(\.first))
+        #expect(transport.events.contains {
+            if case .mouseDragged("left", let point, _) = $0 {
+                return (240..<260).contains(point.x) && (260..<280).contains(point.y)
+            }
+            return false
+        })
+
+        transport.clear()
+        var penDowns = 0
+        let stopAuthority = makeAdmittedDriveAuthority()
+        transport.onPost = { event, _ in
+            if case .mouseDown = event { penDowns += 1 }
+            if case .mouseDragged = event, penDowns == 2 { stopAuthority.revoke() }
+        }
+        let stopped = await driver.performCanvas(
+            request, authority: stopAuthority, verifyTarget: { target }, confirm: { _ in true },
+            verifyReadback: { readbacks += 1; return .verified("Unexpected readback") }
+        )
+        #expect(stopped.error == .authorityRevoked)
+        #expect(stopped.dispatchCertainty == .possiblySent)
+        #expect(stopped.releasedHeldInputs == 1 && penDowns == 2 && readbacks == 1)
+        if case .mouseUp("left", _, _, _) = transport.events.last {} else {
+            Issue.record("Stop should release the mouse and finish the event stream.")
+        }
+    }
+
+    @Test func handwritingShapesTextAndScalesInPointSpace() throws {
+        let original = CGRect(x: 0, y: 0, width: 320, height: 180)
+        let moved = CGRect(x: -400, y: 100, width: 640, height: 360)
+        let text = "Café العربية 日本語 😀"
+        let strokes = try CanvasStrokePlanner.handwriting(text, in: original)
+        // Short labels use the same line breaks at both sizes.
+        let larger = try CanvasStrokePlanner.handwriting(text, in: moved)
+        #expect(!strokes.isEmpty && strokes.count == larger.count)
+        #expect(try CanvasStrokePlanner.handwriting("😀", in: original).count > 0)
+        // Dots keep a minimum length, so only longer strokes scale exactly.
+        let exact = zip(strokes, larger).filter { stroke, _ in
+            zip(stroke, stroke.dropFirst()).reduce(0) { $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y) } > 2.5
+        }
+        #expect(exact.count > strokes.count / 2)
+        for (small, big) in exact.flatMap({ zip($0.0, $0.1) }) {
+            #expect(abs(small.x * 2 + moved.minX - big.x) < 0.001)
+            #expect(abs(small.y * 2 + moved.minY - big.y) < 0.001)
+        }
+        // One pen line per letter, not the two edges of each stem.
+        #expect(try CanvasStrokePlanner.handwriting("l", in: original).count == 1)
+        #expect(try CanvasStrokePlanner.handwriting("i", in: original).count == 2)
+        let ring = try #require(try CanvasStrokePlanner.handwriting("o", in: original).first)
+        let gap = hypot(ring[0].x - ring[ring.count - 1].x, ring[0].y - ring[ring.count - 1].y)
+        #expect(gap < 12, "A round letter should close.")
+        // Dots in small writing must still be long enough for the native driver.
+        let small = CGRect(x: 200, y: 200, width: 60, height: 12)
+        for stroke in try CanvasStrokePlanner.handwriting("i. j: ñ é ü", in: small) {
+            let length = zip(stroke, stroke.dropFirst()).reduce(0) { $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y) }
+            #expect(length >= 2 && stroke.allSatisfy { small.insetBy(dx: -0.01, dy: -0.01).contains($0) })
+        }
+        #expect(throws: NativeInputError.self) {
+            try CanvasStrokePlanner.handwriting(" \n ", in: original)
+        }
+    }
+
     // MARK: - Area 5: Reliable Multi-Monitor Interaction
 
     @Test func multiMonitorCoordinateTransformsDisplayFocusClickAndCrossDisplayDrag() async throws {
