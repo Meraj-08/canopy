@@ -514,9 +514,9 @@ class World:
         if kind in ("type", "ax_set"):
             # Under general actions the Mac reviews every edit, so no lookup can lower it.
             return "ask"
-        if kind == "ax_press":
+        if kind in ("ax_press", "focus"):
             control = self.control(command.get("element"))
-            case |= {"role": control.role, "label": control.label, "page": control.facts.get("page"),
+            case |= {"kind": "focus" if kind == "focus" else "press", "role": control.role, "label": control.label, "page": control.facts.get("page"),
                      "url": control.facts.get("url")}
         elif kind == "select":
             case |= {"role": "AXPopUpButton", "label": self.control(command.get("element")).label,
