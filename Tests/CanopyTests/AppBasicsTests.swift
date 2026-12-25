@@ -2,6 +2,7 @@ import CanopyBrainClient
 import CanopyEngine
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import Canopy
 
@@ -428,6 +429,31 @@ struct DataRemovalServiceTests {
                 try DataRemovalService.removePlanFolder(.antigravity, items: ["../Codex"], root: root)
             }
             #expect(exists(root.appendingPathComponent("Codex/home/.codex/auth.json")))
+        }
+    }
+
+    @Test func theFirstLockCanBeTakenByManyAtOnce() throws {
+        // macOS can fail one of several opens that create the same file together.
+        try withPlanFolders { root, _ in
+            let lock = root.appendingPathComponent("Codex/.lock")
+            for _ in 0..<20 {
+                try? FileManager.default.removeItem(at: lock)
+                let start = DispatchSemaphore(value: 0), done = DispatchGroup()
+                let finished = OSAllocatedUnfairLock(initialState: 0)
+                for _ in 0..<4 {
+                    done.enter()
+                    Thread.detachNewThread {
+                        start.wait()
+                        if (try? DataRemovalService.removePlanFolder(.codex, items: ["none"], root: root)) == 0 {
+                            finished.withLock { $0 += 1 }
+                        }
+                        done.leave()
+                    }
+                }
+                for _ in 0..<4 { start.signal() }
+                #expect(done.wait(timeout: .now() + 20) == .success)
+                #expect(finished.withLock { $0 } == 4)
+            }
         }
     }
 
