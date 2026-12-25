@@ -4,8 +4,10 @@ from __future__ import annotations
 from dataclasses import replace
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -327,6 +329,30 @@ class TestArea3ComplexCombosAndOpenTargets(unittest.TestCase):
                 SafetyDecision.DENY,
                 case_variant,
             )
+
+        # Real filesystem symlink escape & protected-dir symlink MUST be denied by SafetyGate.evaluate
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            real_home = os.path.realpath(raw_tmp)
+            docs_dir = os.path.join(real_home, "Documents")
+            reports_dir = os.path.join(docs_dir, "Reports")
+            lib_dir = os.path.join(real_home, "Library")
+            os.makedirs(reports_dir)
+            os.makedirs(lib_dir)
+            outside_link = os.path.join(docs_dir, "EscapeEtc")
+            protected_link = os.path.join(docs_dir, "SneakyLib")
+            os.symlink("/etc", outside_link)
+            os.symlink(lib_dir, protected_link)
+            with patch.dict(os.environ, {"HOME": real_home}):
+                ok_cmd = parse_command('open_folder "~/Documents/Reports"')
+                self.assertEqual(
+                    gate.evaluate(ok_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.finder").decision,
+                    SafetyDecision.CONFIRM,
+                )
+                for sym_target in ("~/Documents/EscapeEtc", "~/Documents/SneakyLib", "~/Documents/EscapeEtc/sub"):
+                    sym_cmd = parse_command(f'open_folder "{sym_target}"')
+                    res = gate.evaluate(sym_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.finder")
+                    self.assertEqual(res.decision, SafetyDecision.DENY, f"Expected DENY for symlink {sym_target}: {res}")
+                    self.assertIn("folder_symlink_forbidden", res.reason)
 
 
 class TestArea4CanvasManipulation(unittest.TestCase):

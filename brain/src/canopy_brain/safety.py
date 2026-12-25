@@ -291,9 +291,7 @@ class SafetyGate:
                     return RiskAssessment(SafetyDecision.DENY, "open_folder_requires_drive")
                 raw_path = str(cmd.args.get("target") or "")
                 import os
-                ok, detail = validate_open_folder(raw_path, home_dir=os.path.expanduser("~"), existing_dirs={
-                    os.path.normpath(os.path.expanduser(raw_path))
-                } if raw_path.startswith(("~/", "/")) else set())
+                ok, detail = validate_open_folder(raw_path, home_dir=os.path.expanduser("~"))
                 # Keep path/traversal/protected-location/package validation strict offline even if folder doesn't exist in test env
                 if not ok and detail != "folder_not_found":
                     return RiskAssessment(SafetyDecision.DENY, f"invalid_open_folder:{detail}", risk_score=1.0)
