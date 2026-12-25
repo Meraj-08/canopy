@@ -60,6 +60,11 @@ jobs:
             exit 1
           fi
           tag="v${version}"
+          # A hyphen before any +build metadata marks a prerelease, which must never become "latest".
+          prerelease=false
+          if [[ "${version%%+*}" == *-* ]]; then
+            prerelease=true
+          fi
           # Guard both push.tags and workflow_dispatch against overwriting an already-published release.
           release_err="$(mktemp)"
           if release_is_draft="$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>"$release_err")"; then
@@ -102,6 +107,7 @@ jobs:
           {
             echo "version=${version}"
             echo "tag=${tag}"
+            echo "prerelease=${prerelease}"
             echo "arch=${arch}"
             echo "has_signing=${HAS_CERT}"
             echo "has_notary=${HAS_NOTARY}"
@@ -386,7 +392,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: Canopy ${{ steps.meta.outputs.tag }}
           draft: true
-          prerelease: false
+          prerelease: ${{ steps.meta.outputs.prerelease }}
           body_path: ${{ runner.temp }}/release-body.md
           files: |
             dist-release/${{ steps.meta.outputs.dmg_name }}

@@ -284,6 +284,7 @@ All five clean-Mac human gates above remain **unverified** until executed on a c
 - Generates an SPDX JSON SBOM (`Canopy-<version>-<arch>.spdx.json`) via `anchore/sbom-action`.
 - Generates and checks `SHA256SUMS` covering the DMG and SBOM.
 - Attests build provenance for the DMG, SBOM, and `SHA256SUMS` via `actions/attest-build-provenance`.
+- Marks versions with a hyphenated suffix (for example `v0.2.0-rc.1`) as **prereleases**, so publishing one does not make it the `latest` release that `install.sh` installs by default. `+build` metadata alone does not count.
 - Creates a **draft** release (`draft: true`) pinned to `target_commitish: ${{ github.sha }}` (and fails early on manual runs if the tag already exists on a different commit).
 
 ### Optional signing and notarization secrets
