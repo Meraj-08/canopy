@@ -254,6 +254,7 @@ extension LiveSessionController {
                 self.emergencyStop(reason: event.kind == .monitorUnavailable
                     ? "Drive stopped because input monitoring failed" : "Drive stopped by human input",
                     takeover: event.kind != .monitorUnavailable)
+                if event.kind != .monitorUnavailable { self.responseTiming.takenOver(inputMs: event.timestampMs) }
             }
         } : nil
         detector?.arm(initialCursor: CGEvent(source: nil)?.location)
@@ -391,6 +392,7 @@ extension LiveSessionController {
             self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
             executor = native
+            native.connect(to: readGate)
             connectedMode = mode
             conn = candidate
             self.connection = conn

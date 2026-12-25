@@ -96,6 +96,18 @@ DRAW_KINDS = frozenset({
     CommandKind.ANSWER,
 })
 
+# Horizontal presentation sliders with fixed names. In Finder, any other
+# reviewed drag names a visible file and the visible folder it goes into.
+SLIDER_LABELS = frozenset({"Zoom", "Magnification", "Text Size", "Icon Size", "Font Size", "Thumbnail Size"})
+
+
+def drags_file(args: dict[str, Any]) -> bool:
+    names = args["target"], args["expect"]
+    return (args["target"] != "selection"
+            and not (args["target"] in SLIDER_LABELS and SLIDER_PERCENT.fullmatch(args["expect"]))
+            and not any("/" in name or name.startswith(".") for name in names))
+
+
 REVIEWED_GESTURES = frozenset({CommandKind.REVIEWED_CLICK, CommandKind.REVIEWED_DRAG})
 
 # Steps the Mac classifies itself under act.general.v1. It may run them, ask the

@@ -250,7 +250,7 @@ extension SettingsScreen {
             }
         }
         CardSection("Paired agent observation",
-                    footer: "Off by default. Only one paired agent can read your current task’s steps and results at a time. Everything it reads is saved in History.") {
+                    footer: "Off by default. Only one paired agent can read your current task’s steps and results at a time. It can read a window only after you share that window from the command panel. Everything it reads is saved in History.") {
             if let block = content.pairedObservationBlock {
                 SettingRow("Observation paused", detail: block, symbol: "pause.circle") { EmptyView() }
                 if !content.pairedAgents.isEmpty { RowDivider() }

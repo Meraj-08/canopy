@@ -348,6 +348,11 @@ public struct NativeInputOutcome: Sendable, Equatable {
         Self(ok: true, verified: true, dispatchCertainty: .observedEffect, error: nil, evidence: evidence, stepsExecuted: steps)
     }
 
+    /// Events were posted. Nothing was read back, so the effect is not claimed.
+    static func dispatched(_ evidence: String, steps: Int = 1) -> Self {
+        Self(ok: true, verified: false, dispatchCertainty: .dispatched, error: nil, evidence: evidence, stepsExecuted: steps)
+    }
+
     public static func interrupted(
         _ error: NativeInputError,
         stepsExecuted: Int,

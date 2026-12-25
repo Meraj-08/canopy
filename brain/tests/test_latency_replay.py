@@ -27,6 +27,22 @@ SCRIPT = ROOT / "scripts" / "latency-replay.py"
 
 
 class TestLatencyReplayCore(unittest.TestCase):
+    def test_first_action_target_counts_only_measured_samples(self) -> None:
+        def sample(name: str, effect_ms: int | None) -> ClockSample:
+            marks = {"admission": 0} | ({} if effect_ms is None else {"observed_effect": effect_ms * 1_000_000})
+            return ClockSample(name, "scroll", "drive", "fake", True, goal_id=name,
+                               clock_origin="brain.monotonic", boundaries_ns=marks)
+
+        recorder = TelemetryRecorder()
+        for item in (sample("a", 900), sample("b", 1500), sample("c", 1501), sample("d", None)):
+            recorder.record(item)
+        milestones = recorder.replay_report()["milestones"]
+        action = milestones["time_to_first_ack_action_ms"]
+        self.assertEqual((action["budget_ms"], action["within_budget_count"], action["sample_count"],
+                          action["missing_count"]), (1500.0, 2, 3, 1))
+        self.assertIsNone(milestones["time_to_visible_response_ms"]["budget_ms"])
+        self.assertIsNone(milestones["time_to_visible_response_ms"]["within_budget_count"])
+
     def test_milestones_distinguish_model_output_commit_ack_and_visible_response(self) -> None:
         rec = TelemetryRecorder.load_path(FIXTURES / "valid_run.jsonl", strict=True)
         report = rec.replay_report(strict_clocks=True, redact_secrets=True)

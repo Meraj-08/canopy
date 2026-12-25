@@ -178,7 +178,7 @@ public final class LiveCGEventDriver {
                 try? await Task.sleep(for: .milliseconds(perStepDelayMs))
             }
         }
-        return .verifiedSuccess("Drive smooth scroll dispatched \(executed) steps", steps: executed)
+        return .dispatched("Drive smooth scroll dispatched \(executed) steps", steps: executed)
     }
 
     /// Performs bounded, target-bound drag-and-drop in Drive mode with per-step authority
@@ -271,7 +271,7 @@ public final class LiveCGEventDriver {
         transport.post(.mouseUp(button: request.button, point: request.endPoint, clickState: 1, tag: magicTag))
         tracker.mouseUp(request.button)
         steps += 1
-        return .verifiedSuccess("Drive drag-and-drop completed across \(steps) steps", steps: steps)
+        return .dispatched("Drive drag-and-drop sent across \(steps) steps", steps: steps)
     }
 
     /// Dispatches a bounded, target-bound key-chord shortcut in Drive mode with strict
@@ -321,7 +321,7 @@ public final class LiveCGEventDriver {
                 try? await Task.sleep(for: .milliseconds(stepSleepMs))
             }
         }
-        return .verifiedSuccess("Drive key chord '\(request.chord)' dispatched \(executed)x", steps: executed)
+        return .dispatched("Drive key chord '\(request.chord)' dispatched \(executed)x", steps: executed)
     }
 
     /// Traverses a bounded menu hierarchy in Drive mode on a strictly verified target window.
@@ -364,7 +364,7 @@ public final class LiveCGEventDriver {
             return .interrupted(.readbackMismatch("Drive menu leaf invocation failed for '\(leaf.title)'."),
                                 stepsExecuted: 1, releasedInputs: 0)
         }
-        return .verifiedSuccess("Drive menu path '\(validatedPath.joined(separator: " -> "))' executed")
+        return .dispatched("Drive menu path '\(validatedPath.joined(separator: " -> "))' executed")
     }
 
     /// Releases every currently held key and mouse button immediately (called on Esc×2 stop).

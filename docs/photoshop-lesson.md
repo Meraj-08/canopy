@@ -127,5 +127,22 @@ Open the trusted export in Photoshop. Inspect the placed artwork and type
 layers, look for font substitution or clipping, and compare the line spacing
 with the plan. Save a new layered PSD, export a separate PNG, close and
 reopen both, and confirm the PSD still has editable type and the PNG matches
-the intended composition and dimensions. The offline check cannot confirm
-Photoshop's rendered output or a PSD round trip.
+the intended composition and dimensions.
+
+The checker can then read those saved files without opening an app. Export the
+intended picture from Canopy as the reference.
+
+```sh
+python3 scripts/check-poster.py "$PROJECT_FOLDER" "$PLAN_JSON" \
+  --psd saved.psd --png exported.png --reference intended.png
+```
+
+It checks the PSD's size, resolution, layer count and order, that no layer is
+hidden, faded, clipped, merged or grouped, and that every caption is still live
+type with the planned text, font, size, tracking, centered alignment and
+baseline. A font Photoshop replaced fails here. The PNG is compared with the
+reference in 40-pixel squares, so antialiasing may differ but a missing or moved
+line fails. It reads 8-bit RGB PSD files only and does not compare the pixels
+inside each PSD layer. The automated tests use synthetic files built from
+Adobe's published format. No PSD saved by Photoshop has been checked yet, so an
+unexpected layout there may need a change to the reader.

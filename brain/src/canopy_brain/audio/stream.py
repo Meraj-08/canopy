@@ -1,4 +1,7 @@
-"""One microphone stream per WebSocket, with final-only command dispatch.
+"""One microphone stream per WebSocket. Commands wait for the end of speech.
+
+The one exception is an exact, reversible scroll, which may start in the pause
+before the end of speech is certain. See `early_command`.
 
 CANOPY_WHISPER_MODEL selects a local model. CANOPY_WHISPER_BIN defaults to
 whisper-cli on PATH. CANOPY_STT=whisper-server is the explicit loopback
@@ -19,6 +22,7 @@ from typing import Any, Protocol
 
 from ..egress.policy import EgressPolicy
 from ..guardrails import VoiceEvidence
+from ..instant import match_instant_command
 from ..live import LiveSession, LiveState
 from ..multilingual import written_reply
 from ..providers import BudgetGuard
@@ -31,6 +35,17 @@ from .vad import AdaptiveVAD, VADConfig
 _RATE = 24_000
 _WINDOW_BYTES = _RATE * 2 // 50  # 20 ms
 _MAX_BYTES = int(MAX_CLIP_SECONDS * _RATE * 2)
+_EARLY_PAUSE_FRAMES = 10  # 200 ms, against 500 ms for the end of speech.
+
+# The only commands that may start before the end of speech. Each one moves the
+# view, changes no content and has an exact opposite.
+EARLY_OPPOSITES = {"scroll_down": "scroll up", "scroll_up": "scroll down"}
+
+
+def early_command(text: str) -> str | None:
+    """The intent of a whole, exact, reversible command. Nothing else may start early."""
+    command = match_instant_command(text)
+    return command.intent if command and command.intent in EARLY_OPPOSITES else None
 
 
 class Transcriber(Protocol):
@@ -92,6 +107,8 @@ class VoiceInput:
         on_dictation: Callable[[str, VoiceContext], Awaitable[None]] | None = None,
         on_partial: Callable[[str], Awaitable[None]] | None = None,
         on_partial_clear: Callable[[], Awaitable[None]] | None = None,
+        on_early: Callable[[str], Awaitable[bool]] | None = None,
+        on_early_retract: Callable[[str], Awaitable[None]] | None = None,
         lesson_active: Callable[[], bool] | None = None,
         on_draft_offer: Callable[[str], Awaitable[bool]] | None = None,
         stt: Transcriber | None = None,
@@ -108,6 +125,14 @@ class VoiceInput:
         self.on_partial = on_partial
         self.on_partial_clear = on_partial_clear
         self._has_partial = False
+        # `on_early` starts a command in the pause before speech is known to have
+        # ended. Whoever accepts one must also be able to take it back.
+        self.on_early = on_early if on_early_retract is not None else None
+        self.on_early_retract = on_early_retract
+        self._pause_frames = 0
+        self._early_task: asyncio.Task[STTResult | None] | None = None
+        self._early_sending = False
+        self._early_intent: str | None = None
         self.lesson_active = lesson_active
         self.on_draft_offer = on_draft_offer
         self.stt = (
@@ -195,7 +220,15 @@ class VoiceInput:
         self._utterance.clear()
         self._discard = False
         self._quiet_frames = 0
+        self._drop_early()
         self._vad.reset()
+
+    def _drop_early(self) -> None:
+        if self._early_task is not None and not self._early_sending:
+            self._early_task.cancel()
+        self._early_task = None
+        self._early_intent = None
+        self._pause_frames = 0
 
     def supersede(self) -> None:
         """Retire pending recognition when the desktop task or its target changes."""
@@ -283,6 +316,7 @@ class VoiceInput:
             self._epoch += 1
             if self._recognition is not None and not self._recognition.cancelling():
                 self._recognition.cancel()
+            self._drop_early()
             self.live.on_user_barge_in()
             if self._interrupt is None or self._interrupt.done():
                 self._interrupt = self._schedule(self._interrupt_previous())
@@ -301,13 +335,63 @@ class VoiceInput:
                 if result.is_voiced:
                     self._voiced_energy += result.rms ** 2
                     self._voiced_frames += 1
+                    self._pause_frames = 0
+                    # More words: an unsent guess is void. A sent one is settled at the end.
+                    if self._early_task is not None:
+                        if not self._early_sending and not self._early_task.done():
+                            self._early_task.cancel()
+                        self._early_task = None
+                else:
+                    self._pause_frames += 1
+                    if (self._pause_frames == _EARLY_PAUSE_FRAMES and self.on_early is not None
+                            and self._early_intent is None and not self._early_sending and not self._dictating):
+                        self._early_task = self._schedule_early(bytes(self._utterance), self._epoch)
         elif result.speech_ended:
             clip = bytes(self._utterance)
             self._utterance.clear()
             rms = math.sqrt(self._voiced_energy / self._voiced_frames) if self._voiced_frames else 0.0
-            self._recognition = self._schedule(self._recognize(clip, self._epoch, rms, self._noise_floor))
+            early, self._early_task = self._early_task, None
+            self._recognition = self._schedule(self._recognize(clip, self._epoch, rms, self._noise_floor, early))
         else:
             self._preroll.append(frame)
+
+    def _speech_rms(self) -> float:
+        return math.sqrt(self._voiced_energy / self._voiced_frames) if self._voiced_frames else 0.0
+
+    def _schedule_early(self, clip: bytes, epoch: int) -> asyncio.Task[STTResult | None]:
+        job = asyncio.create_task(self._recognize_early(clip, epoch))
+        self._jobs.add(job)
+        job.add_done_callback(self._jobs.discard)
+        return job
+
+    async def _recognize_early(self, clip: bytes, epoch: int) -> STTResult | None:
+        """Transcribe in the pause. The end of speech reuses the result if no word follows."""
+        assert self.stt is not None
+        job = asyncio.current_task()
+        try:
+            result = await asyncio.wait_for(
+                self.stt.transcribe(clip, sample_rate=_RATE, language_hint=self._language), timeout=32,
+            )
+            # Once speech has ended the ordinary path owns the words.
+            if not self._current(epoch) or self._early_task is not job or result.partial:
+                return result
+            intent = classify_utterance(result.text, self._context(result, self._speech_rms(), self._noise_floor))
+            name = early_command(intent.payload or "") if intent.kind == VoiceIntentKind.DESKTOP_COMMAND else None
+            if name is None or self.on_early is None:
+                return result
+            if self._interrupt:
+                await asyncio.shield(self._interrupt)
+            if not self._current(epoch) or self._early_task is not job:
+                return result
+            self._early_sending = True
+            try:
+                if await self.on_early(intent.payload or "") and self._current(epoch):
+                    self._early_intent = name
+            finally:
+                self._early_sending = False
+            return result
+        except Exception:
+            return None  # A guess that fails is never reported. The end of speech tries again.
 
     async def _interrupt_previous(self) -> None:
         try:
@@ -323,15 +407,27 @@ class VoiceInput:
         return (self._enabled and self._epoch == epoch
                 and self.live.state not in {LiveState.STOPPED, LiveState.IDLE})
 
-    async def _recognize(self, clip: bytes, epoch: int, speech_rms: float, noise_floor: float) -> None:
+    def _context(self, result: STTResult, speech_rms: float, noise_floor: float) -> VoiceContext:
+        goal = self.live.goal
+        return VoiceContext(
+            evidence=VoiceEvidence(result.confidence, speech_rms, noise_floor),
+            active_goal=bool(goal and not goal.cancelled and (goal.running or goal.pending or goal.remaining)),
+            dictating=self._dictating,
+            lesson_active=bool(self.lesson_active and self.lesson_active()),
+        )
+
+    async def _recognize(self, clip: bytes, epoch: int, speech_rms: float, noise_floor: float,
+                         early: asyncio.Task[STTResult | None] | None = None) -> None:
         assert self.stt is not None
         try:
             if not self._current(epoch):
                 return
-            result = await asyncio.wait_for(
-                self.stt.transcribe(clip, sample_rate=_RATE, language_hint=self._language),
-                timeout=32,
-            )
+            result = await early if early is not None else None
+            if result is None:
+                result = await asyncio.wait_for(
+                    self.stt.transcribe(clip, sample_rate=_RATE, language_hint=self._language),
+                    timeout=32,
+                )
         except Exception:
             # Neither raw provider errors nor user speech belong in logs.
             if self._current(epoch):
@@ -344,12 +440,7 @@ class VoiceInput:
         if not self._current(epoch):
             return
         goal = self.live.goal
-        context = VoiceContext(
-            evidence=VoiceEvidence(result.confidence, speech_rms, noise_floor),
-            active_goal=bool(goal and not goal.cancelled and (goal.running or goal.pending or goal.remaining)),
-            dictating=self._dictating,
-            lesson_active=bool(self.lesson_active and self.lesson_active()),
-        )
+        context = self._context(result, speech_rms, noise_floor)
         intent = classify_utterance(result.text, context, is_final=not result.partial)
         if intent.kind == VoiceIntentKind.URGENT_STOP:
             await self._clear_partial()
@@ -368,6 +459,15 @@ class VoiceInput:
         if not self._current(epoch):
             return
         try:
+            if sent := self._early_intent:
+                self._early_intent = None
+                if (intent.kind == VoiceIntentKind.DESKTOP_COMMAND
+                        and early_command(intent.payload or "") == sent):
+                    return  # Already done once.
+                if self.on_early_retract is not None:
+                    await self.on_early_retract(EARLY_OPPOSITES[sent])
+                if not self._current(epoch):
+                    return
             if not result.text.strip():
                 await self.on_error(written_reply(
                     self._language, "No speech was recognized. Try again or type your request.",

@@ -3,7 +3,9 @@ import CanopyBrainClient
 import Foundation
 
 extension LiveSessionController {
-    private var pairedWindowAfterReadGateAvailable: Bool { false }
+    /// Window text may leave only while the executor that performs this task's
+    /// input also consults the read gate. A disconnect turns this off by itself.
+    var pairedWindowAfterReadGateAvailable: Bool { readGate.isConnected(to: executor) }
 
     func preparePairedObservation(id: UUID, rawID: String,
                                   view: PairedObservationView) async throws -> PreparedPairedObservation {
@@ -100,10 +102,11 @@ extension LiveSessionController {
     }
 
     private func preparePairedWindow(id: UUID, rawID: String) async throws -> PreparedPairedObservation {
-        // The after-read gate must be wired before a window can leave the app.
+        // Without the after-read gate a page could steer the task's next input.
         guard pairedWindowAfterReadGateAvailable else { throw PairedObservationRefusal.notAllowed }
         guard let share = pairedObservationWindow, share.offer.task == id,
               pairedWindowIsCurrent(share) else { throw PairedObservationRefusal.windowNotShared }
+        let readTask = readGate.task
         let snapshot: WindowCaptureScope.PairedSnapshot
         do {
             snapshot = try await WindowCaptureScope.pairedSnapshot(share.offer.target)
@@ -116,7 +119,11 @@ extension LiveSessionController {
             stopPairedObservationWindow()
             throw PairedObservationRefusal.windowNotShared
         }
-        return PreparedPairedObservation(payload: .init(taskID: rawID, description: snapshot.description),
+        // Marks this task as read before the reply exists, so it stays marked even if sending fails.
+        guard let released = readGate.release(snapshot.description, for: readTask) else {
+            throw PairedObservationRefusal.notAllowed
+        }
+        return PreparedPairedObservation(payload: .init(taskID: rawID, description: released.text),
                                          isCurrent: { [weak self] in
             self?.pairedWindowIsCurrent(share) == true
         }, record: { [weak self] agent in

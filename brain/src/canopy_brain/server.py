@@ -23,7 +23,7 @@ import websockets
 from . import adaptive, lesson
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
                         current_app_notes, read_app_notes, task_app_notes, without_app_notes)
-from .audio import route
+from .audio import LocalWhisperSTT, WhisperCppServerSTT, route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
@@ -2277,6 +2277,38 @@ class CanopyBrainServer:
             if not session.stopped:
                 await emit("live.transcript", {"text": "", "final": True})
 
+        early_step: tuple[asyncio.Task, set[str]] | None = None
+
+        async def voice_early(text: str) -> bool:
+            nonlocal early_step
+            # The same fresh observation, permit and native checks as any spoken
+            # command. Only an idle session that may act can start one early.
+            if (not session.mic_authorized or session.stopped or current_lesson or session.review is not None
+                    or session.pending_effect or pending_model is not None
+                    or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
+                    or (worker and not worker.done())):
+                return False
+            before = worker, set(session.tasks)
+            await start(text, speech=True)
+            if worker is before[0]:
+                return False
+            early_step = (worker, before[1])
+            return True
+
+        async def voice_early_retract(opposite: str) -> None:
+            # The request turned out to be something else. Undo only a proven early step.
+            nonlocal early_step
+            step, early_step = early_step, None
+            if step is None or worker is not step[0]:
+                return
+            await asyncio.gather(step[0], return_exceptions=True)
+            proven = any(task.commands_verified for key, task in session.tasks.items() if key not in step[1])
+            if not proven or session.pending_effect or session.stopped or worker is not step[0]:
+                return
+            await start(opposite, speech=True)
+            if worker is not None and worker is not step[0]:
+                await asyncio.gather(worker, return_exceptions=True)
+
         async def voice_dictation(text: str, context: VoiceContext) -> None:
             nonlocal worker
             if not session.mic_authorized or current_lesson:
@@ -2349,6 +2381,10 @@ class CanopyBrainServer:
                 on_dictation=voice_dictation,
                 on_partial=voice_partial,
                 on_partial_clear=voice_partial_clear,
+                # Local recognition only, so a pause never costs money or sends more audio out.
+                on_early=voice_early if refresh_voice and isinstance(
+                    recognizer, (LocalWhisperSTT, WhisperCppServerSTT)) else None,
+                on_early_retract=voice_early_retract,
                 stt=recognizer,
                 local_only=session.local_only,
                 egress=session.egress,

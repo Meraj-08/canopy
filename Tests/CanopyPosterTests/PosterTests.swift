@@ -162,15 +162,28 @@ extension PosterTests {
         let project = script.deletingLastPathComponent()
         let checker = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("scripts/check-poster.py")
-        func check() throws -> Bool {
+        func check(_ extra: [String] = []) throws -> Bool {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [python, checker.path, project.path, plan.path]
+            process.arguments = [python, checker.path, project.path, plan.path] + extra
             try process.run()
             process.waitUntilExit()
             return process.terminationStatus == 0
         }
         try #require(try check())
+        // The rendered picture must match the composition, not only its size.
+        let intended = root.appendingPathComponent("intended.png"), exported = root.appendingPathComponent("exported.png")
+        try poster.exportPNG(intended)
+        let pictures = ["--png", exported.path, "--reference", intended.path]
+        try poster.exportPNG(exported)
+        #expect(try check(pictures))
+        try poster.exportPNG(exported, includeType: false)
+        #expect(try !check(pictures))
+        var moved = poster
+        moved.vertical = -300
+        try moved.exportPNG(exported)
+        #expect(try !check(pictures))
+        #expect(try !check(["--psd", intended.path]))
         let source = try String(contentsOf: script, encoding: .utf8)
         for ending in ["\n", "\r\n", "\r"] {
             let normalized = source.replacingOccurrences(of: "\n", with: ending)

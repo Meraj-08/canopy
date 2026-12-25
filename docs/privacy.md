@@ -29,7 +29,7 @@ This document describes what leaves your Mac for each Canopy feature. Canopy has
 | **Check for updates** | **Only when you click Check for updates** | GitHub Releases (`api.github.com` and `github.com/Meraj-08/canopy/releases`) | Sends a cookie-free request with only a fixed generic app name (`Canopy-UpdateCheck`). No macOS version, hardware info, locale, install ID, or usage data is sent. Never downloads or installs binaries. |
 | **Activity details** | **No** | None | Stores each task's finish time (whole seconds) locally in Application Support, shown only in Activity details, with no task text or screen content. Clearing history removes it with the record. |
 | **Copy a problem report (Advanced)** | **No** | None (clipboard / local view only) | Allowlist-only status fields. Explicitly excludes tasks, goals, screen content, paths, endpoints, app identifiers, credentials, audio, and images. |
-| **External AI tools / Claude Code (Advanced)** | **Off by default; local socket only** | Local Unix socket on this Mac | Exposes paired Canopy tools to your own local Claude Code installation only when you enable it. Canopy never passes its Keychain API keys to Claude Code. |
+| **External AI tools / Claude Code (Advanced)** | **Off by default; local socket only** | Local Unix socket on this Mac | Exposes paired Canopy tools to your own local Claude Code installation only when you enable it. Canopy never passes its Keychain API keys to Claude Code. An agent you allow to observe can read its current task's steps and results. It can read up to 12 control names from one window only after you share that named window in the command panel. The agent may pass what it reads to its own online model. |
 
 ## What we do not claim
 

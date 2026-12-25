@@ -13,7 +13,7 @@ import SwiftUI
 /// + `AudioCaptureStreamer` (AVAudioEngine) + `OverlayWindowController` + `LiveCGEventDriver` (Esc×2).
 @MainActor
 final class LiveSessionController: ObservableObject {
-    let pipWatch = PipWatchController()
+    let pipWatch: PipWatchController
     let writtenHints = WrittenHintController()
 
     var writtenHintsAllowed: Bool {
@@ -248,7 +248,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
-                           liveVoice: Bool = false, transientReply: Bool = false) -> Bool {
+                           liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
         guard admitRequest(goal) else { return false }
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         targetBundle = target?.bundle
@@ -262,6 +262,7 @@ final class LiveSessionController: ObservableObject {
             return false
         }
         if liveVoice { beginSharingForTask() }
+        responseTiming.begin(at: arrivedMs)
         return true
     }
 
@@ -279,6 +280,7 @@ final class LiveSessionController: ObservableObject {
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
         tracingTextEdit = false
         currentTurn = nil
+        responseTiming.finish(answered: status != .stopped && status != .interrupted)
     }
 
     @Published var isRunning: Bool = false { didSet { if isRunning { writtenHints.cancel() } } }
@@ -477,6 +479,7 @@ final class LiveSessionController: ObservableObject {
     var executor: DesktopActionExecutor?
     /// Outlives every executor and connection. See ReadContentGate.
     let readGate = ReadContentGate()
+    let responseTiming: ResponseTiming
     var authority: LiveExecutionAuthority?
     var takeoverDetector: HumanTakeoverDetector?
     @Published var boundTarget: DesktopTarget? {
@@ -569,6 +572,10 @@ final class LiveSessionController: ObservableObject {
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
         let temporary = !production && defaults === UserDefaults.standard ? TemporarySettings() : nil
         self.temporarySettings = temporary
+        // Set here, not inline: Swift 6.1 (Xcode 16.4) can crash on an inline value
+        // whose default arguments run on the main actor.
+        pipWatch = PipWatchController()
+        responseTiming = ResponseTiming()
         let defaults = temporary.map { UserDefaults(suiteName: $0.name)! } ?? defaults
         let prior = production && FileManager.default.fileExists(
             atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
