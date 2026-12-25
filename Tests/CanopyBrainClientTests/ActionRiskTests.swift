@@ -401,6 +401,25 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func modifiedReturnChordsAlwaysAsk() {
+        let targets: [(String, String, String)] = [
+            ("com.apple.TextEdit", "AXTextArea", ""),
+            ("com.apple.Notes", "AXTextArea", "Note"),
+            ("com.apple.Preview", "AXTextField", "Page"),
+            ("com.apple.finder", "AXTextField", "plan.txt"),
+            ("com.apple.reminders", "AXTextField", "Title"),
+        ]
+        for (bundle, role, label) in targets {
+            var field = RiskControl(role: role, bundle: bundle)
+            field.label = label
+            for chord in ["cmd+return", "ctrl+return", "alt+return", "shift+return"] {
+                #expect(ActionRisk.shortcut(chord, bundle: bundle, field: field,
+                                            selection: NSRange(location: 0, length: 0)).asks,
+                        "\(bundle) \(chord)")
+            }
+        }
+    }
+
     @Test func shortcutsSeparateSubmitFromEditing() {
         let note = RiskControl(role: "AXTextArea", label: "Body", bundle: "com.apple.TextEdit")
         func keys(_ keys: String, _ bundle: String = "com.example.app", _ field: RiskControl? = nil,

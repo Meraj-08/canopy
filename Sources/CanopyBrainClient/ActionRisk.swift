@@ -707,7 +707,7 @@ extension ActionRisk {
         if key == "return" || (key == "tab" && editsWithKey(keys)) {
             if ["tab", "shift+tab"].contains(keys), field == nil, tabMovesFocus(nativeFocusRole),
                !isBrowser(bundle), !terminalBundles.contains(id), selection == nil { return .run }
-            if key == "return", !inMenu, field?.web != true {
+            if keys == "return", !inMenu, field?.web != true {
                 if !inDialog, ["com.apple.textedit", "com.apple.notes"].contains(id),
                    field?.role == "AXTextArea", selection?.length == 0 {
                     return .run
