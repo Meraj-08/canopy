@@ -26,6 +26,7 @@ final class VoiceChoice: ObservableObject {
     private let stores: [WhisperModel: WhisperBaseStore]
     private let environment: [String: String]
     private let listMicrophones: @MainActor () -> [VoiceInputDevice]
+    let captureUsesSelectedMicrophone: Bool
     private var job: Task<Void, Never>?
     private var operation = UUID()
     let helper: URL?
@@ -33,7 +34,8 @@ final class VoiceChoice: ObservableObject {
     init(defaults: UserDefaults, stores: [WhisperModel: WhisperBaseStore] = [:],
          environment: [String: String] = ProcessInfo.processInfo.environment,
          helper: URL? = BrainProcessManager.whisperSelfTestFixture() == nil ? nil : BrainProcessManager.whisperHelper(),
-         listMicrophones: @escaping @MainActor () -> [VoiceInputDevice] = VoiceInputDeviceMonitor.availableInputDevices) {
+         listMicrophones: @escaping @MainActor () -> [VoiceInputDevice] = VoiceInputDeviceMonitor.availableInputDevices,
+         captureUsesSelectedMicrophone: Bool = true) {
         self.defaults = defaults
         self.stores = Dictionary(uniqueKeysWithValues: WhisperModel.allCases.map {
             ($0, stores[$0] ?? WhisperBaseStore(model: $0))
@@ -41,8 +43,9 @@ final class VoiceChoice: ObservableObject {
         self.environment = environment
         self.helper = helper
         self.listMicrophones = listMicrophones
-        self.selectedMicrophoneUID = defaults.string(forKey: Self.microphoneKey)
-        self.selectedMicrophoneName = defaults.string(forKey: Self.microphoneNameKey)
+        self.captureUsesSelectedMicrophone = captureUsesSelectedMicrophone
+        self.selectedMicrophoneUID = captureUsesSelectedMicrophone ? defaults.string(forKey: Self.microphoneKey) : nil
+        self.selectedMicrophoneName = captureUsesSelectedMicrophone ? defaults.string(forKey: Self.microphoneNameKey) : nil
         selection = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(VoiceSelection.self, from: $0) }
             ?? VoiceSelection(.typing, language: .english)
         refreshMicrophones()
@@ -50,6 +53,8 @@ final class VoiceChoice: ObservableObject {
             prepare(model, download: false, restoring: true)
         }
     }
+
+    var showsMicrophoneChoice: Bool { captureUsesSelectedMicrophone }
 
     var selectedMicrophoneMissing: Bool {
         guard let uid = selectedMicrophoneUID else { return false }
@@ -82,6 +87,7 @@ final class VoiceChoice: ObservableObject {
     }
 
     func selectMicrophone(_ uid: String?) {
+        guard captureUsesSelectedMicrophone else { return }
         if let uid {
             selectedMicrophoneUID = uid
             defaults.set(uid, forKey: Self.microphoneKey)
@@ -293,6 +299,20 @@ struct VoiceOptions: View {
                     choice.choose(provider, language: next)
                 })) {
                     ForEach(VoiceLanguage.allCases, id: \.self) { Text($0.name).tag($0) }
+                }
+                if choice.showsMicrophoneChoice {
+                    Picker("Microphone", selection: Binding(
+                        get: { choice.selectedMicrophoneUID },
+                        set: { choice.selectMicrophone($0) }
+                    )) {
+                        Text("System default").tag(String?.none)
+                        ForEach(choice.availableMicrophones) { device in
+                            Text(device.name).tag(Optional(device.id))
+                        }
+                    }
+                    if !choice.microphoneStatusMessage.isEmpty {
+                        Text(choice.microphoneStatusMessage).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 if !continuous && choice.selection.provider != .apple && choice.permitted(.apple) && language.onDevice {
                     Button("Use Apple Speech for review") { choice.choose(.apple, language: language) }

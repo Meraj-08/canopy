@@ -154,6 +154,43 @@ struct VoiceChoiceTests {
         #expect(session.draft.text == "keep")
     }
 
+    @Test func microphoneChoiceGateDefaultsOnAndCanStillHide() throws {
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        let devices = [
+            VoiceInputDevice(id: "built-in-uid", name: "MacBook Pro Microphone"),
+            VoiceInputDevice(id: "usb-uid", name: "USB Desk Mic"),
+        ]
+        let hidden = VoiceChoice(
+            defaults: defaults,
+            helper: nil,
+            listMicrophones: { devices },
+            captureUsesSelectedMicrophone: false
+        )
+        #expect(!hidden.captureUsesSelectedMicrophone)
+        #expect(!hidden.showsMicrophoneChoice)
+        hidden.selectMicrophone("usb-uid")
+        #expect(hidden.selectedMicrophoneUID == nil)
+
+        let enabled = VoiceChoice(defaults: defaults, helper: nil, listMicrophones: { devices })
+        #expect(enabled.captureUsesSelectedMicrophone)
+        #expect(enabled.showsMicrophoneChoice)
+        enabled.selectMicrophone("usb-uid")
+        #expect(enabled.selectedMicrophoneUID == "usb-uid")
+    }
+
+    @Test func emergencyStopClearsLivePartialTranscript() throws {
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.livePartialTranscript = "Canopy, open Safari"
+        session.emergencyStop(reason: "Stopped")
+        #expect(session.livePartialTranscript.isEmpty)
+    }
+
     @Test func microphoneSelectionPersistsAndReportsMissingDevice() throws {
         let name = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: name))

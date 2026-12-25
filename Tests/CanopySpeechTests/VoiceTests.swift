@@ -153,8 +153,11 @@ struct VoiceTests {
     @Test(arguments: [
         "Please stop now!", "Hey Canopy, cancel the current task.", "I’ll take over.",
         "Canopy, please, halt.", "I will take it from here.", "Stop voice capture.",
-        "कैनोपी, कृपया रुको।", "रद्द करो।", "मैं संभाल लूँगी।",
-        "Canopy, ruko abhi!", "Cancel karo", "main sambhal lunga."
+        "stop it", "stop karo", "abort karo",
+        "कैनोपी, कृपया रुको।", "रद्द करो।", "रद करो।", "मैं संभाल लूँगी।",
+        "बन्द करो", "बंद कीजिए", "छोड़ो", "मत करो", "स्टॉप", "कैंसल करो", "सुनना बन्द करो",
+        "Canopy, ruko abhi!", "Cancel karo", "main sambhal lunga.",
+        "bandh karo", "bandh kar do", "ruk ja", "roko roko", "rokiye", "mat karo", "nahi, band karo"
     ])
     func standaloneMultilingualInterrupts(_ transcript: String) {
         #expect(SpokenInterrupt.matches(transcript))
@@ -163,7 +166,10 @@ struct VoiceTests {
     @Test(arguments: [
         "Stop by the store.", "Do not stop.", "She said stop.", "Dictate stop.",
         "Please type the word stop.", "Tell them I will take it from here.", "I'll take it from here tomorrow.",
-        "रुको मत।", "लिखो रुको।", "Ruko mat.", "Canopy", "Open Safari"
+        "रुको मत।", "लिखो रुको।", "लिखो बंद करो।", "लिखो नहीं, कल वाला।",
+        "Ruko mat.", "Band mat karo.", "Likho band karo aur ruko.", "Likho nahi, kal wala.",
+        "She said ruko.", "He wrote band karo.", "Actually I like band karo.",
+        "Canopy", "Open Safari"
     ])
     func surroundingSpeechDoesNotBecomeAnInterrupt(_ transcript: String) {
         #expect(!SpokenInterrupt.matches(transcript))
@@ -263,6 +269,49 @@ struct VoiceTests {
             #expect(!whisper.conflict(environment: ["CANOPY_STT": "local"], helper: nil, model: nil))
             #expect(try JSONDecoder().decode(VoiceSelection.self, from: JSONEncoder().encode(whisper)) == whisper)
         }
+    }
+
+    @Test @MainActor func deviceMonitorTracksSelectedDeviceAndRejectsMissingOrUnplugged() async {
+        var selectedID: UInt32?
+        let monitor = VoiceInputDeviceMonitor()
+        // Missing selected microphone fails closed instead of falling back to system default.
+        let missing = monitor.start(targetDevice: { selectedID }) {
+            Issue.record("Missing selected device must not start a watch.")
+        }
+        #expect(!missing)
+        selectedID = 42
+        await confirmation("Selected device unplug triggers one interruption") { interrupted in
+            var count = 0
+            let started = monitor.start(targetDevice: { selectedID }) {
+                count += 1
+                interrupted()
+            }
+            #expect(started)
+            #expect(monitor.isCurrent)
+            selectedID = nil
+            for _ in 0..<40 where count == 0 {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            // Replugging with a new device ID still requires an explicit new start.
+            selectedID = 43
+            #expect(!monitor.isCurrent)
+            #expect(count == 1)
+        }
+        monitor.stop()
+    }
+
+    @Test @MainActor func partialTranscriptUpdatesPreviewOnlyAndClearsOnStop() throws {
+        let voice = VoiceSession()
+        var delivered: [String] = []
+        let token = try #require(voice.beginShortcut(stillHeld: { true }) { delivered.append($0) })
+        // Partial updates are ignored while still authorizing.
+        voice.applyPartialTranscript("Open Safari", token: token, isFinal: false)
+        #expect(voice.liveTranscript.isEmpty)
+        #expect(delivered.isEmpty)
+        // Stop on a partial cancels immediately without delivering anything.
+        voice.stop()
+        #expect(voice.liveTranscript.isEmpty)
+        #expect(delivered.isEmpty)
     }
 
     @Test func codesUsedByLocalRecognition() {

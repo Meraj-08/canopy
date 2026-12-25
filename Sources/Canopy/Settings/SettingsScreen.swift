@@ -43,6 +43,7 @@ struct SettingsContent {
     var holdToTalk = false
     var microphones: [String] = []
     var microphone: String?
+    var microphoneNote: String?
     var externalTools = false
     var hasActivity = false
     var notes: [String] = []

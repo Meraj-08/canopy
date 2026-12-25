@@ -90,6 +90,7 @@ class VoiceInput:
         on_error: Callable[[str], Coroutine[Any, Any, None]],
         on_stop: Callable[[str], Awaitable[None]] | None = None,
         on_dictation: Callable[[str, VoiceContext], Awaitable[None]] | None = None,
+        on_partial: Callable[[str], Awaitable[None]] | None = None,
         lesson_active: Callable[[], bool] | None = None,
         on_draft_offer: Callable[[str], Awaitable[bool]] | None = None,
         stt: Transcriber | None = None,
@@ -103,6 +104,7 @@ class VoiceInput:
         self.on_error = on_error
         self.on_stop = on_stop
         self.on_dictation = on_dictation
+        self.on_partial = on_partial
         self.lesson_active = lesson_active
         self.on_draft_offer = on_draft_offer
         self.stt = (
@@ -342,6 +344,10 @@ class VoiceInput:
             await self._halt(intent.written_reply, reason="voice_stop")
             return
         if result.partial:
+            # Surface partial words for display only; never dispatch an action from a partial.
+            preview = " ".join(result.text.strip().split())
+            if preview and self.on_partial is not None and self._current(epoch):
+                await self.on_partial(preview)
             return
         if self._interrupt:
             await asyncio.shield(self._interrupt)

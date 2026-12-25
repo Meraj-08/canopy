@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import Foundation
 
 /// Pure-Swift PCM16 24kHz mono converter and RMS audio-level meter for live voice input streaming.
@@ -214,18 +215,50 @@ public final class AudioCaptureStreamer {
     }
 
     public func startMicrophone(
+        preferredDeviceID: AudioDeviceID? = nil,
         onChunk: @escaping @Sendable (Data, UInt32, Double) -> Void
     ) throws {
-        try startMicrophone { chunk in
+        try startMicrophone(preferredDeviceID: preferredDeviceID) { chunk in
             onChunk(chunk.pcm16, chunk.seq, chunk.rms)
         }
     }
 
     public func startMicrophone(
+        preferredDeviceID: AudioDeviceID? = nil,
         onTaggedChunk: @escaping @Sendable (AudioCaptureChunk) -> Void
     ) throws {
         guard !isCapturing else { return }
         let input = engine.inputNode
+        if let preferredDeviceID {
+            guard preferredDeviceID != kAudioObjectUnknown,
+                  let audioUnit = input.audioUnit else {
+                throw BrainProtocolError.invalidEnvelope("Saved microphone is unavailable. Connect it or choose another in Settings.")
+            }
+            var target = preferredDeviceID
+            let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            guard AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &target,
+                size
+            ) == noErr else {
+                throw BrainProtocolError.invalidEnvelope("Could not switch to the selected microphone. Choose another in Settings.")
+            }
+            var actual = AudioDeviceID(kAudioObjectUnknown)
+            var actualSize = size
+            guard AudioUnitGetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &actual,
+                &actualSize
+            ) == noErr, actual == preferredDeviceID else {
+                throw BrainProtocolError.invalidEnvelope("Could not confirm the selected microphone. Choose another in Settings.")
+            }
+        }
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0 else {
             throw BrainProtocolError.invalidEnvelope("No active microphone input device available")

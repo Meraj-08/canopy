@@ -137,6 +137,10 @@ extension SettingsScreen {
                 }
                 RowDivider()
             }
+            if let note = content.microphoneNote {
+                SettingRow(note) { EmptyView() }
+                RowDivider()
+            }
             permission(.microphone, "Needed only for voice typing")
         }
     }

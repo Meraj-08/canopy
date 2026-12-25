@@ -59,7 +59,7 @@ extension LiveSessionController {
             case .lesson, .sessionCreated, .plannerModelActive, .budgetUpdate, .privacyRedacted, .disconnected, .observationHeld,
                  .voiceStopped, .liveState, .voiceUnavailable: break
             case .execute(let command) where command.kind == "lesson_press" && lesson?.phase == .ready: break
-            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut, .voiceFeedback, .voiceDraftOffer: return
+            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut, .voiceFeedback, .voiceDraftOffer, .liveTranscript: return
             default:
                 return emergencyStop(reason: "Lesson interrupted. Check the target.")
             }
@@ -335,6 +335,13 @@ extension LiveSessionController {
             presentVoiceDraftOffer(command, recording: recording, currentRecording: confirmedVoice?.recording) {
                 self.currentVoiceDraftBinding()?.recording == recording
             }
+
+        case .liveTranscript(let text, let isFinal):
+            guard isLiveStreaming, !isFinal else {
+                livePartialTranscript = ""
+                return
+            }
+            livePartialTranscript = text
 
         case .error:
             if awaitingCorrection {

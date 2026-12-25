@@ -11,11 +11,12 @@ DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 
 HINGLISH_MARKERS = frozenset(
     {
-        "kholo", "khol", "band", "karo", "kar", "ruko", "roko", "rok", "dikhao", "dikha",
+        "kholo", "khol", "band", "bandh", "karo", "kar", "ruko", "roko", "rok", "dikhao", "dikha",
         "batao", "bata", "likho", "likh", "jao", "pichla", "wapas", "mera", "meri",
         "isme", "pe", "mein", "aur", "se", "ko", "nahi", "nahin", "haan", "theek",
-        "abhi", "mat", "kal", "neeche", "upar", "kijiye", "sambhal", "sambhalta",
-        "sambhalti", "chhod", "chhodo", "bas", "sunna", "rukiye", "hun",
+        "abhi", "mat", "kal", "parso", "parson", "aaj", "wala", "wali", "darasal",
+        "neeche", "upar", "kijiye", "sambhal", "sambhalta", "sambhalti",
+        "chhod", "chhodo", "bas", "sunna", "rukiye", "rokiye", "hun",
     }
 )
 
@@ -47,15 +48,20 @@ _WAKE_PREFIX = re.compile(
 # - मैं संभालता हूँ / मैं संभालता हूं / मैं संभालती हूँ / मैं संभाल लूंगा (I'll take over)
 _URGENT_STOP = re.compile(
     r"(?:(?:please|कृपया|no|nahi|nahin|नहीं)[ ,]+)?"
-    r"(?:stop(?: listening| recording| the (?:current )?task)?|stop stop|"
+    r"(?:stop(?: listening| recording| the (?:current )?task| it| that| karo)?|stop stop|"
     r"cancel(?: (?:it|that|recording|the (?:current )?task))?|"
-    r"abort|halt|take ?over|(?:i'll|i will|let me) take over|"
+    r"abort(?: karo)?|halt|take ?over|(?:i'll|i will|let me) take over|"
     r"(?P<final_only>stop voice capture|(?:i'll|i will|let me) take it from here)|"
-    r"ruko|ruko ruko|roko|ruk jao|rok do|rukiye|band karo|band kar do|cancel karo|"
-    r"chhod do|chhodo|bas karo|sunna band karo|sunna band kar do|"
+    r"ruko|ruko ruko|roko|roko roko|ruk|ruk ja|ruk jaa|ruk jao|rok do|rukiye|rokiye|"
+    r"band karo|band kar do|bandh karo|bandh kar do|cancel karo|"
+    r"chhod do|chhodo|chhod|bas kar|bas karo|mat kar|mat karo|"
+    r"sunna band karo|sunna band kar do|"
     r"main sambhal lunga|main sambhal lungi|main sambhalta hoon|main sambhalta hun|main sambhalti hoon|"
-    r"रोको|रुको|रुको रुको|रुक जाओ|रोक दो|रुकिए|बंद करो|बंद कर दो|रद्द करो|"
-    r"छोड़ दो|बस करो|सुनना बंद करो|सुनना बंद कर दो|"
+    r"स्टॉप|कैंसल|कैंसल करो|"
+    r"रोको|रोको रोको|रुको|रुको रुको|रुक जा|रुक जाओ|रोक दो|रोक दीजिए|रुकिए|"
+    r"बंद करो|बंद कर दो|बन्द करो|बन्द कर दो|बंद कीजिए|बन्द कीजिए|रद्द करो|रद करो|"
+    r"छोड़ दो|छोड़ो|छोड़|बस कर|बस करो|मत करो|"
+    r"सुनना बंद करो|सुनना बंद कर दो|सुनना बन्द करो|सुनना बन्द कर दो|"
     r"मैं संभाल लूँगा|मैं संभाल लूंगा|मैं संभाल लूँगी|मैं संभालता हूँ|मैं संभालता हूं|मैं संभालती हूँ)"
     r"(?:[ ,]+(?:now|please|अभी|abhi))?",
     re.I,
@@ -132,21 +138,42 @@ _WEEKDAYS = {
     )
     for alias in (day.lower(), hindi, roman, roman.replace("var", "war"))
 }
+_RELATIVE_DATES = {
+    "today": "Today",
+    "aaj": "Today",
+    "आज": "Today",
+    "yesterday": "Yesterday",
+    "tomorrow": "Tomorrow",
+    # "kal" / "parso" can mean either direction in Hindi/Hinglish; keep ambiguous rather than guessing.
+    "kal": "kal",
+    "कल": "kal",
+    "parso": "parso",
+    "parson": "parso",
+    "परसों": "parso",
+}
+_ALL_DATE_WORDS = {**_WEEKDAYS, **_RELATIVE_DATES}
 _DATE_CHANGE = re.compile(
-    r"(?:(?:actually|instead|no|नहीं|nahi|nahin)[, ]+)?"
+    r"(?:(?P<lead>actually|instead|no|नहीं|nahi|nahin|दरअसल|darasal)[, ]+)?"
     r"(?:(?P<use>use|make it|(?:change|switch) (?:it|the date) to) )?"
-    r"(?P<day>[^ ]+)"
-    r"(?P<suffix> instead| (?:का |को |के लिए |ka |ko |ke liye )?"
+    r"(?P<day>[^ ,']+?)"
+    r"(?P<possessive>'s| (?:वाला|वाली|का|की|के|wala|wali|waala|ka|ki|ke))?"
+    r"(?P<suffix> instead| one| (?:का |को |के लिए |वाला |वाली |ka |ko |ke liye |wala |wali )?"
     r"(?:कर दो|करो|kar do|karo))?"
 )
 
 
 def correction_date(text: str) -> str | None:
-    """Accept one explicit replacement only. Never extract a date from a larger goal."""
-    cleaned = " ".join(text.casefold().split()).rstrip(".!।")
+    """Accept one explicit date replacement only. Never extract a date from a larger goal."""
+    cleaned = " ".join(text.casefold().replace("’", "'").split()).rstrip(".!।")
     match = _DATE_CHANGE.fullmatch(cleaned)
-    if match and (match["use"] or match["suffix"] or cleaned.startswith("actually")):
-        return _WEEKDAYS.get(match["day"])
+    if not match:
+        return None
+    day = _ALL_DATE_WORDS.get(match["day"])
+    if not day:
+        return None
+    # Bare date words need an explicit correction cue so dictation/small talk never triggers.
+    if match["use"] or match["suffix"] or (match["lead"] and (match["possessive"] or match["lead"] in ("actually", "instead", "दरअसल", "darasal", "nahi", "nahin", "नहीं"))):
+        return day
     return None
 
 
