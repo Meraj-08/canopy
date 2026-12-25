@@ -115,7 +115,7 @@ private struct CanopyDiagnosticsContent: View {
                             recipient: snapshot.plannerRecipient,
                             detail: snapshot.integrationMode == .externalAgentUsesCanopy
                                 ? "The external agent’s own planner and recipients are outside Canopy’s visibility."
-                                : "Can receive the typed goal and sanitized Accessibility labels when a request is submitted. Dry run can still use a hosted planner."
+                                : "Can receive the typed goal and sanitized Accessibility labels when a request is submitted."
                         )
                         if let fallback = snapshot.plannerFallbackRecipient {
                             stateRow("Configured planner fallback", value: fallback.title)
@@ -276,7 +276,7 @@ private struct CanopyDiagnosticsContent: View {
 
     private func modeTitle(_ mode: BrainExecutionMode) -> String {
         switch mode {
-        case .dryRun: "Dry run"
+        case .dryRun: "Preview"
         case .guide: "Guide"
         case .background: "Background"
         case .drive: "Drive"

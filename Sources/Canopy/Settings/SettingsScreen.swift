@@ -16,7 +16,33 @@ struct SettingsContent {
     static let takeoverText = "Click, scroll or press a key to take over."
     enum Access: Equatable { case missing, waiting(String), allowed, limited, reopen, lost }
     enum Discovery { case looking, failed, results([ModelRow]) }
-    enum Speed: String, CaseIterable { case slow = "Slow", normal = "Normal", fast = "Fast" }
+    enum Speed: String, CaseIterable {
+        case quick = "Quick", standard = "Standard", calm = "Calm"
+
+        init?(storedValue: String?) {
+            guard let preset = CursorSpeedPreset.parse(storedValue) else { return nil }
+            switch preset {
+            case .quick: self = .quick
+            case .standard: self = .standard
+            case .calm: self = .calm
+            }
+        }
+
+        var preset: CursorSpeedPreset {
+            switch self {
+            case .quick: .quick
+            case .standard: .standard
+            case .calm: .calm
+            }
+        }
+
+        var summary: String { preset.summary }
+    }
+    struct PairedAgentRow: Identifiable, Equatable {
+        var id: UUID
+        var label: String
+        var allowed: Bool
+    }
     enum Speech: Hashable { case off, apple, whisper }
     enum Language: String, CaseIterable {
         case india = "English (India)", us = "English (US)", hindi = "Hindi", hinglish = "Hinglish"
@@ -35,21 +61,36 @@ struct SettingsContent {
     var saveHistory = true
     var taskRunning = false
     var pointer = false
-    var speed = Speed.normal
+    var speed = Speed.standard
     var steady = false
     var speech = Speech.off
     var appleAvailable = false
     var whisperInstalled = false
     var holdToTalk = false
-    var microphones: [String] = []
+    struct MicrophoneOption: Identifiable, Equatable {
+        let id: String
+        let name: String
+    }
+
+    var microphones: [MicrophoneOption] = []
+    /// Selected microphone CoreAudio UID, or nil for System default.
     var microphone: String?
+    var microphoneNote: String?
     var externalTools = false
+    var pairedAgents: [PairedAgentRow] = []
+    var pairedObservationBlock: String?
     var hasActivity = false
     var notes: [String] = []
     var discovery = Discovery.looking
     var active: ModelRow?
     var plans: Set<String> = [] // ModelRow IDs
     var agreements: [String] = [] // Companies
+    /// How the last Disconnect or Sign out went.
+    var planMessage: String?
+    /// Companies whose Disconnect or Sign out is running, or failed and can be tried again.
+    var endingPlans: Set<String> = []
+    var unfinishedPlans: Set<String> = []
+    var unfinishedDisconnects: Set<String> = []
     var creditNotices: [String: String] = [:]
     var savedKeys: Set<String> = []
     /// Exact models independently checked by the host, including upstream recipient checks.
@@ -64,6 +105,9 @@ struct SettingsContent {
     var shareNotes: Set<String> = []
     var plannerCompanies: [String] = []
     var checker: String?
+    var codexMessage: String?
+    /// Companies whose sign-in Canopy still keeps, even if their tool can't be used now.
+    var keptSignIns: Set<String> = []
     /// ModelRow IDs whose company tool Canopy cannot yet confirm has its own tools off.
     var toolsUnverified: Set<String> = []
     /// Why a row can't be used, in words, by ModelRow ID.
@@ -137,6 +181,23 @@ struct SettingsContent {
         return rows.filter { $0.state != .unsupported && !(plans.contains($0.id) && $0.company == "Anthropic") }
     }
 
+    /// Companies whose plan Canopy uses, found signed in, or has not finished ending. Each can be signed out.
+    var planCompanies: [String] {
+        let signedIn = rows.filter { row in
+            guard ModelAccountCheck(rawValue: row.id) != nil, !toolsUnverified.contains(row.id) else { return false }
+            switch row.state {
+            case .signedIn, .working, .blocked(.planUsedUp), .blocked(.chargesUnclear): return true
+            default: return false
+            }
+        }.compactMap(\.company)
+        let others = Set(signedIn).union(unfinishedPlans).union(keptSignIns).subtracting(agreements)
+        return agreements + others.sorted()
+    }
+
+    func canDisconnect(_ company: String) -> Bool {
+        agreements.contains(company) || unfinishedDisconnects.contains(company)
+    }
+
     var alternatives: [ModelRow] {
         guard let active else { return [] }
         return rows.filter {
@@ -150,10 +211,11 @@ struct SettingsContent {
 
 enum SettingsRequest {
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
-    case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String)
-    case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan
+    case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
+    case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), downloadWhisper, cancelWhisper, configureTools, previewReport, activity, restart
+    case setObservation(UUID, Bool), revokeObservation(UUID)
     case openPermission(CanopyPermission), openHelp, checkUpdates, openRelease
 }
 
@@ -196,6 +258,7 @@ struct SettingsScreen: View {
         }
     }
     @KitState var deletion: Removal?
+    @KitState var signingOut: ModelAccountCheck?
     @Environment(\.accessibilityReduceTransparency) private var solid
 
     init(content: Binding<SettingsContent>, page: Page = .general,
@@ -304,5 +367,11 @@ struct SettingsScreen: View {
             Button("Delete \(item.title)", role: .destructive) { send(item.request) }
             Button("Cancel", role: .cancel) {}
         }
+        .confirmationDialog("Sign out of \(signingOut?.toolName ?? "")?",
+                            isPresented: Binding(get: { signingOut != nil }, set: { if !$0 { signingOut = nil } }),
+                            titleVisibility: .visible, presenting: signingOut) { plan in
+            Button("Sign out of \(plan.toolName)", role: .destructive) { send(.signOut(plan)) }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text($0.signOutWarning) }
     }
 }

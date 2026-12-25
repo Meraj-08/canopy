@@ -3,7 +3,8 @@
 <p align="center">Ask Pip by voice or text. Get a written answer, follow on-screen guidance, or let Canopy act in a window you choose.</p>
 
 <p align="center">
-  <a href="#build-and-verify-from-source">Build &amp; verify</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#build-and-verify-from-source">Build from source</a> ·
   <a href="#features">Features</a> ·
   <a href="#use-canopy">Controls</a> ·
   <a href="#privacy-and-storage">Privacy</a> ·
@@ -21,9 +22,31 @@
 
 [Models and voice](#models-voice-and-integrations) · [Evidence and limits](#evidence-and-limits) · [Troubleshooting](#troubleshooting)
 
+## Install
+
+> **No published release exists yet.** Until the first release is published, the installer reports that no release is available and points to [building from source](#build-and-verify-from-source).
+
+When a release is published on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), install Canopy on **macOS 14+ (Apple silicon `arm64`)** without `sudo` or developer tools (Intel `x86_64` Macs should [build from source](#build-and-verify-from-source) until an Intel release build is added):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Meraj-08/canopy/main/install.sh | bash
+```
+
+What `install.sh` does:
+
+- Downloads only from `github.com/Meraj-08/canopy/releases`.
+- Verifies the DMG against `SHA256SUMS` before mounting or replacing anything.
+- Installs into `~/Applications/Canopy.app` by default (pass `--install-dir <dir>` for another writable folder; never uses `sudo`).
+- Refuses to replace a running Canopy app or `canopy_brain` process silently.
+- Keeps existing settings, conversation history, and login Keychain items.
+
+Release workflows also generate an SPDX JSON SBOM and a GitHub build provenance attestation alongside the DMG and `SHA256SUMS`.
+
+**First-open steps without Developer ID signing:** Developer ID signing and notarization are optional and stay off unless signing secrets are configured. For an ad-hoc signed build (`-adhoc.dmg`), open `~/Applications` in Finder, right-click `Canopy.app`, and choose **Open** (or go to **System Settings > Privacy & Security** and click **Open Anyway**). Then grant **Accessibility** to `Canopy.app` (and **Screen Recording** only if using window sharing). Ad-hoc upgrades can require re-granting permissions.
+
 ## Build and verify from source
 
-Canopy targets **macOS 14+** on Apple silicon or Intel with the Swift 6 toolchain and Python 3.11+. No prebuilt notarized release DMG is published yet; Developer ID signing and notarization steps are prepared in [Mac packaging](docs/packaging.md) and stay **off by default**.
+Canopy targets **macOS 14+** on Apple silicon or Intel with the Swift 6 toolchain and Python 3.11+. Until the first release is published, build from source:
 
 ```sh
 git clone https://github.com/Meraj-08/canopy.git
@@ -41,6 +64,7 @@ Run the read-only doctor and offline packaging checks before launching a develop
 python3 scripts/canopy-doctor.py
 ./scripts/bundle-test.sh
 ./scripts/dmg-test.sh
+./scripts/install-test.sh
 ./scripts/bundle-install-upgrade-test.sh
 ```
 
@@ -125,7 +149,7 @@ PYTHONPATH=brain/src python -m canopy_brain.cli mcp
 
 Pair the host before using the tools. A paired host supplies `text` and a stable `request_id` to `canopy_run_task`. Canopy asks you to review the request in the app. The host can check or cancel its own task with `canopy_task_status` or `canopy_stop` using the returned ID. A retry with the same text and ID recovers the same task in the current session. After a restart, inspect unresolved effects before submitting again. [Pairing, revocation and standalone Claude Code setup](docs/setup.md#pair-an-agent-over-mcp).
 
-`canopy_observe` takes a `task_id` and a `view`. Use `task` for the current task’s steps and results, or `window` for a text description of the one window you shared. Observation requires separate permission for that agent. Until Canopy adds that permission control in the app, both views return `not_allowed` for paired agents. Only you can approve an action or answer Pip’s questions.
+`canopy_observe` takes a `task_id` and a `view`. Use `task` for the current task’s steps and results, or `window` for a text description of the one window you shared. Observation is off by default and can be turned on for one paired agent at a time in **Settings → Advanced → Paired agent observation**, with a **Revoke** button; everything read is recorded in History. Only you can approve an action or answer Pip’s questions.
 
 **Claude Code…** also opens an optional Agent Client Protocol (ACP) session from the workspace. Canopy launches your installed CLI and adapter after you opt in. Choose a trusted workspace and review the handoff before sharing a goal, target and action evidence. **Cancel Turn** stops a response. **Stop Session** ends the bridge and its scoped pairing. [External-agent setup and permissions](docs/setup.md#run-claude-code-as-an-external-agent).
 
@@ -140,6 +164,7 @@ Pair the host before using the tools. A paired host supplies `text` and a stable
 | **Planner token replay** | Five scripted offline tasks dropped from 135 to 62 calls and 182,832 to 46,035 estimated tokens ([speed benchmark](benchmarks/speed/README.md)). | Offline byte-estimated token counts only; real provider latency, cost, and general completion rates are **unmeasured**. |
 | **Packaging & install/upgrade** | Automated temp-folder tests (`bundle-test.sh`, `dmg-test.sh`, `bundle-install-upgrade-test.sh`) verify bundle layout, SHA-256 manifests, fixture/mock rejection, isolated DMG install, and settings/history preservation. | Clean-Mac DMG install, Gatekeeper/notarization, and real macOS TCC permission persistence across upgrades remain **unverified**. |
 | **Browser, Watch, Voice, Creative** | Offline WebKit fixtures, synthetic Watch checks, and synthetic audio/transcript fixtures pass in unit tests. | Live YouTube compatibility, real Watch idle CPU/false alerts, real-speaker English/Hindi/Hinglish voice accuracy, multi-display placement, and Photoshop export are **unverified**. |
+| **Whole tasks, engine only** | 69 scripted tasks run through the real brain and protocol against simulated apps, checking exact results, Stop, takeover and declined approvals ([whole tasks](benchmarks/whole_tasks/README.md)). | Every model reply is prepared, so this is **not** a model result or a user success rate. No model and no real app has been run this way. |
 | **Competitor comparison** | Matched 20-task protocol exists ([everyday benchmark](benchmarks/everyday/README.md)). | **0 live comparison runs** completed against Freefall, DeskDive, or Skydive. No parity, speed, or safety claim is made. |
 
 ### Architecture

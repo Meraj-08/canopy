@@ -2,10 +2,14 @@
 import asyncio
 import io
 import json
+import random
+import sys
+import tempfile
 import uuid
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from canopy_brain.cli import main
@@ -15,7 +19,8 @@ from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, make_owner
 from canopy_brain.provider_routes import AcpSession, Billing, Capability, Identity, ModelOffer, RouteEvidence
 from canopy_brain.providers import ImageRouteError, ModelRouter, PriceUnknownError, parse_provider_spec
 from canopy_brain.server import BrainSession, CanopyBrainServer
-from canopy_brain.subscription import SubscriptionError, bridge
+from canopy_brain.subscription import SubscriptionError, bridge, open_adapter
+from canopy_brain.subscription_isolation import async_provider_lock, ensure_provider_profile
 
 PRIMARY = "codex-acp"
 SECONDARY = "antigravity-acp"
@@ -187,6 +192,109 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
         first.complete.assert_not_awaited()
         second.discover.assert_not_awaited()
 
+    async def test_stop_or_takeover_during_100_discoveries_sends_nothing_and_leaves_no_process(self):
+        chance = random.Random(122)
+        children, prompts = [], []
+
+        class Adapter:
+            async def discover(self):
+                self.child = await asyncio.create_subprocess_exec(sys.executable, "-c", "input()",
+                                                                  stdin=asyncio.subprocess.PIPE)
+                children.append(self.child)
+                started.set()
+                await asyncio.sleep(chance.uniform(0, 0.004))
+                return adapter(PRIMARY).discover.return_value
+
+            async def complete(self, **_):
+                prompts.append(1)
+                return 'answer "sent"'
+
+            async def aclose(self):
+                if self.child.returncode is None:
+                    self.child.kill()
+                await self.child.wait()
+
+        for turn in range(100):
+            revision, started = 0, asyncio.Event()
+            router = ModelRouter(SPECS[:1], subscription_allow_cloud=True, subscription_snapshot=lambda: revision)
+            with patch("canopy_brain.subscription.make_adapter", side_effect=lambda _: Adapter()):
+                task = asyncio.create_task(router.stream_plan(prompt="private"))
+                await started.wait()
+                # A takeover, capture hold or window change moves the snapshot. Stop also cancels the task.
+                revision += 1
+                if turn % 2:
+                    await asyncio.sleep(chance.uniform(0, 0.004))
+                    task.cancel()
+                with self.assertRaises((EgressViolation, asyncio.CancelledError)):
+                    await task
+        self.assertEqual(prompts, [])
+        self.assertEqual(len(children), 100)
+        self.assertTrue(all(child.returncode is not None for child in children))
+
+    async def test_stop_during_cleanup_still_finishes_the_cleanup(self):
+        closing, release, closed = asyncio.Event(), asyncio.Event(), []
+        mock = adapter(PRIMARY)
+
+        async def aclose():
+            closing.set()
+            await release.wait()
+            closed.append(1)
+
+        mock.aclose.side_effect = aclose
+
+        async def use():
+            async with open_adapter(PRIMARY):
+                pass
+
+        with patch("canopy_brain.subscription.make_adapter", return_value=mock):
+            task = asyncio.create_task(use())
+            await closing.wait()
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(closed, [1])
+
+    async def test_sign_out_runs_only_the_providers_own_hook(self):
+        for module in (subscription_antigravity, subscription_codex, subscription_grok):
+            if not hasattr(module, "logout"):
+                report, status = await bridge("logout", {
+                    subscription_antigravity: SECONDARY, subscription_codex: PRIMARY, subscription_grok: "grok-acp",
+                }[module], allow_cloud=True)
+                self.assertEqual((report["code"], status), ("unsupported", 1))
+        hook = AsyncMock()
+        with patch.object(subscription_codex, "logout", hook, create=True):
+            report, status = await bridge("logout", PRIMARY, allow_cloud=True)
+            self.assertEqual((report["code"], report["route_id"], status), ("signed_out", PRIMARY, 0))
+            self.assertNotIn("OPENAI_API_KEY", hook.await_args.kwargs["env"])
+            self.assertEqual((await bridge("logout", PRIMARY, allow_cloud=False))[0]["code"], "cloud_consent_required")
+            hook.assert_awaited_once()
+            hook.side_effect = RuntimeError("/Users/me/.codex token")
+            report, status = await bridge("logout", PRIMARY, allow_cloud=True)
+            self.assertEqual((report["code"], status), ("unavailable", 1))
+            self.assertNotIn("token", json.dumps(report))
+        self.assertEqual((await bridge("logout", "claude-code", allow_cloud=True))[1], 1)
+
+    async def test_a_status_check_waits_for_the_running_turn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            profile = ensure_provider_profile(PRIMARY, base_dir=Path(folder) / "Canopy")
+            active, order = 0, []
+
+            async def use(name):
+                nonlocal active
+                async with async_provider_lock(profile, timeout_s=5):
+                    active += 1
+                    self.assertEqual(active, 1)
+                    await asyncio.sleep(0.01)
+                    order.append(name)
+                    active -= 1
+
+            await asyncio.gather(*(use(name) for name in ("turn", "status", "reply check")))
+            self.assertEqual(sorted(order), ["reply check", "status", "turn"])
+
     async def test_switch_keeps_verified_context_and_prevents_replay(self):
         first = adapter(PRIMARY)
         second = adapter(SECONDARY)
@@ -304,12 +412,19 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
 
 
 class SubscriptionCLI(unittest.TestCase):
+    def test_paused_adapters_refuse_login_and_discovery(self):
+        for route in ("grok-acp",):
+            for action in ("login", "status"):
+                report, status = asyncio.run(bridge(action, route, allow_cloud=True))
+                self.assertEqual((status, report["code"]), (1, "tools_unverified"))
+        report, status = asyncio.run(bridge("login", "antigravity-acp", allow_cloud=True))
+        self.assertEqual((status, report["code"]), (1, "unsupported"))
+
     def test_discovery_and_dry_run_through_registered_factories(self):
         fixtures = {
             "codex-app-server": subscription_codex.CodexSubscriptionAdapter,
             "codex-acp": subscription_codex.CodexSubscriptionAdapter,
-            "antigravity-acp": subscription_antigravity.AntigravitySubscriptionAdapter,
-            "grok-acp": subscription_grok.GrokSubscriptionAdapter,
+
         }
         for route, adapter_class in fixtures.items():
             evidence = adapter(route, no_paid_fallback=False, provider_managed_eligible=True).discover.return_value

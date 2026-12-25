@@ -172,9 +172,9 @@ class DocumentProtocolTests(ReviewFixture):
         self.assertEqual(self.session.tasks[request["task_id"]].commands_dispatched, 2)
 
     async def test_early_done_cannot_substitute_for_typing(self):
-        await self.create("done ok", "complete")
+        await self.create("done ok", "done ok", "done ok", "complete")
         await self.status("unverified")
-        self.assertEqual(self.session.router.stream_plan.await_count, 3)
+        self.assertEqual(self.session.router.stream_plan.await_count, 5)
 
     async def test_instruction_in_quoted_text_cannot_authorize_creation(self):
         await self.launch(NEW, goal='Open TextEdit and type "create a new document"')

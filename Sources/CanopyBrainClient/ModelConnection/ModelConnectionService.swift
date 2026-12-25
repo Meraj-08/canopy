@@ -92,7 +92,7 @@ public actor ModelConnectionService {
 
     /// Only the supplied installation's bundled runtime or checkout venv may
     /// receive a request. Resolve links for validation but launch via the venv.
-    private static func runtimePlan(root: URL) throws -> BrainLaunchPlan {
+    static func runtimePlan(root: URL) throws -> BrainLaunchPlan {
         guard root.isFileURL, let path = BrainProcessManager.resolveRuntimePython(in: root) else {
             throw ModelConnectionError.helperUnavailable
         }

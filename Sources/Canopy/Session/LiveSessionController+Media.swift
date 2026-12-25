@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreAudio
 import CryptoKit
 import CanopyBrainClient
 import CanopyOverlay
@@ -165,11 +166,29 @@ extension LiveSessionController {
             guard authority?.isActive == true, voiceChoice.liveRoute(recording: route.recording) == route else {
                 return emergencyStop(reason: "Voice model no longer available.")
             }
-            guard inputMonitor.start(onInterruption: { [weak self] in
-                guard let self, self.connection === conn, current == self.mediaGeneration else { return }
-                self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
-            }) else {
-                throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.interruptionMessage)
+            let selectedUID = voiceChoice.selectedMicrophoneUID
+            let selectedDeviceID: AudioDeviceID?
+            if let selectedUID {
+                guard let resolved = VoiceInputDeviceMonitor.inputDevice(forUID: selectedUID) else {
+                    throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.selectedUnavailableMessage)
+                }
+                selectedDeviceID = resolved
+                guard inputMonitor.start(targetDevice: {
+                    VoiceInputDeviceMonitor.inputDevice(forUID: selectedUID)
+                }, onInterruption: { [weak self] in
+                    guard let self, self.connection === conn, current == self.mediaGeneration else { return }
+                    self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+                }) else {
+                    throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.selectedUnavailableMessage)
+                }
+            } else {
+                selectedDeviceID = nil
+                guard inputMonitor.start(onInterruption: { [weak self] in
+                    guard let self, self.connection === conn, current == self.mediaGeneration else { return }
+                    self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+                }) else {
+                    throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.interruptionMessage)
+                }
             }
             isLiveStreaming = true
             statusLine = "Listening · Local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8))"
@@ -192,7 +211,7 @@ extension LiveSessionController {
                 }
             }
             try overlayController.startWhileListening {
-                try audio.startMicrophone { [weak self] pcm, seq, rms in
+                try audio.startMicrophone(preferredDeviceID: selectedDeviceID) { [weak self] pcm, seq, rms in
                     Task { @MainActor [weak self] in
                         guard let self, self.connection === conn, self.isLiveStreaming,
                               current == self.mediaGeneration else { return }

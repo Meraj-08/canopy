@@ -3,15 +3,67 @@ import CoreGraphics
 import Foundation
 
 public enum CursorSpeedPreset: String, CaseIterable, Codable, Sendable {
-    case slow = "Slow"
-    case normal = "Normal"
-    case fast = "Fast"
+    case quick = "Quick"
+    case standard = "Standard"
+    case calm = "Calm"
 
     public var pointsPerSecond: Double {
         switch self {
-        case .slow: 600
-        case .normal: 1800
-        case .fast: 4800
+        case .quick: 4800
+        case .standard: 1800
+        case .calm: 600
+        }
+    }
+
+    /// Pause before sending an input (click, typing, scroll, shortcut, or menu choice).
+    /// Runs after approvals and never shortens checks, readback, pointer rest, or Stop.
+    public var preActionPause: Duration {
+        switch self {
+        case .quick: .zero
+        case .standard: .milliseconds(250)
+        case .calm: .milliseconds(1000)
+        }
+    }
+
+    /// Minimum per-step delay for smooth pointer/scroll trajectories.
+    public var scrollStepDelayMs: UInt64 {
+        switch self {
+        case .quick: 10
+        case .standard: 25
+        case .calm: 60
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .quick: "Minimal pause before each action."
+        case .standard: "A short pause so you can follow along."
+        case .calm: "A full-second pause before each action so you can step in."
+        }
+    }
+
+    /// Parses current and legacy `canopy.cursorSpeed` values.
+    public static func parse(_ raw: String?) -> CursorSpeedPreset? {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "quick", "fast", "brisk", "instant": .quick
+        case "standard", "normal": .standard
+        case "calm", "slow", "gentle": .calm
+        default: nil
+        }
+    }
+
+    /// Sleeps for `preActionPause` when non-zero. Returns `false` if cancelled.
+    @MainActor
+    public func pauseBeforeAction(
+        using sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async -> Bool {
+        guard preActionPause > .zero else { return !Task.isCancelled }
+        guard !Task.isCancelled else { return false }
+        do {
+            try await sleep(preActionPause)
+            return !Task.isCancelled
+        } catch {
+            return false
         }
     }
 }
@@ -327,6 +379,7 @@ public struct SmoothScrollRequest: Sendable, Equatable {
     public let steps: Int
     public let durationMs: Int
     public let anchorPoint: CGPoint?
+    public let speed: CursorSpeedPreset
 
     public init(
         target: InputTargetIdentity,
@@ -334,7 +387,8 @@ public struct SmoothScrollRequest: Sendable, Equatable {
         dy: Double,
         steps: Int = 12,
         durationMs: Int = 240,
-        anchorPoint: CGPoint? = nil
+        anchorPoint: CGPoint? = nil,
+        speed: CursorSpeedPreset = .standard
     ) {
         self.target = target
         self.dx = dx
@@ -342,6 +396,7 @@ public struct SmoothScrollRequest: Sendable, Equatable {
         self.steps = steps
         self.durationMs = durationMs
         self.anchorPoint = anchorPoint
+        self.speed = speed
     }
 
     public func validate() -> Result<Void, NativeInputError> {
@@ -415,7 +470,7 @@ public struct DragAndDropRequest: Sendable, Equatable {
         startPoint: CGPoint,
         endPoint: CGPoint,
         button: String = "left",
-        speed: CursorSpeedPreset = .normal,
+        speed: CursorSpeedPreset = .standard,
         holdBeforeDragMs: Int = 40,
         holdBeforeDropMs: Int = 40,
         maxSteps: Int = 60

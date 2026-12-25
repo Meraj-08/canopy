@@ -264,7 +264,7 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         routeID: String,
         role: RouteRole
     ) -> CanopyDiagnosticRecipient {
-        switch routeID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch ModelAccountCheck.canonicalRoute(routeID) {
         case "fake": .noModel
         case "local": role == .transcription ? .localWhisper : .localRuntime
         case "ollama", "lmstudio": .localRuntime
@@ -272,7 +272,7 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         case "gemini": .googleGemini
         case "anthropic": .anthropic
         case "openrouter": .openRouter
-        case "codex-acp": .codex
+        case "codex-app-server": .codex
         case "antigravity-acp": .antigravity
         case "grok-acp": .grok
         default: .unknown
@@ -426,9 +426,6 @@ public struct MenuBarRecipientDisclosure: Equatable, Sendable {
         }
         if snapshot.localOnly {
             return "Local-only blocks cloud fallbacks and remote STT in planner path."
-        }
-        if snapshot.activeMode == .dryRun && snapshot.plannerRecipient.isRemote {
-            return "Dry run can still send typed goals to the hosted planner."
         }
         if snapshot.microphoneCapture == .active && snapshot.speechRecipient == .unknown {
             return "Active voice recipient is not confirmed by the Brain."

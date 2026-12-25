@@ -200,6 +200,35 @@ struct LessonPanelControls: View {
     }
 }
 
+struct LiveTranscriptLine: View {
+    @ObservedObject var voice: VoiceSession
+    var continuousPartial: String = ""
+
+    private var text: String {
+        if !voice.liveTranscript.isEmpty { return voice.liveTranscript }
+        return continuousPartial
+    }
+
+    var body: some View {
+        if !text.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Hearing")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(verbatim: text)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Hearing: \(text)")
+        }
+    }
+}
+
 struct VoiceFailureLine: View {
     @ObservedObject var voice: VoiceSession
 
@@ -305,6 +334,7 @@ struct ConnectedCommandPanel: View {
     var body: some View {
         let link = connection
         VStack(alignment: .leading, spacing: 4) {
+            LiveTranscriptLine(voice: session.reviewedVoice, continuousPartial: session.livePartialTranscript)
             VoiceFailureLine(voice: session.reviewedVoice)
             LessonPanelControls(session: session)
             CommandPanel(state: link.state, mode: panelMode, text: link.draftText,
@@ -416,6 +446,7 @@ struct ConnectedMenuBar: View {
                                    holdToTalk: holdToTalk, listening: talk.listening || session.reviewedVoice.isActive)
         VStack(alignment: .leading, spacing: 0) {
             MenuBarTranscriptReview(draft: session.draft)
+            LiveTranscriptLine(voice: session.reviewedVoice, continuousPartial: session.livePartialTranscript)
             VoiceFailureLine(voice: session.reviewedVoice)
             MenuBarPanel(state: link.state, mode: panelMode, text: link.draftText, perform: { action in
             if handleVoice(action) { return }

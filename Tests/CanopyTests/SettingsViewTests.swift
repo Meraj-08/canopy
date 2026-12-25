@@ -76,12 +76,68 @@ struct SettingsViewTests {
         #expect(!data.canChoose(plan))
     }
 
+    @Test func signOutIsOfferedForUsedAndSignedInPlansOnly() {
+        var data = settings
+        func row(_ plan: ModelAccountCheck, _ state: ModelState) -> ModelRow {
+            ModelRow(id: plan.rawValue, name: plan.toolName, company: plan.recipient, state: state)
+        }
+        data.plans = Set(ModelAccountCheck.all.map(\.rawValue))
+        data.toolsUnverified = []
+        data.agreements = []
+        data.discovery = .results([row(.codex, .signedIn), row(.antigravity, .found), row(.grok, .signedOut), key])
+        #expect(data.planCompanies == ["OpenAI"])
+        data.agreements = ["Google"]
+        #expect(data.planCompanies == ["Google", "OpenAI"])
+        data.toolsUnverified = [ModelAccountCheck.codex.rawValue]
+        #expect(data.planCompanies == ["Google"])
+        data.unfinishedPlans = ["xAI"]
+        #expect(data.planCompanies == ["Google", "xAI"])
+        #expect(data.canDisconnect("Google") && !data.canDisconnect("xAI"))
+        // An update that Canopy hasn't checked must not strand the sign-in it still keeps.
+        data.keptSignIns = ["OpenAI"]
+        #expect(data.planCompanies == ["Google", "OpenAI", "xAI"])
+    }
+
+    @Test func onlyAConfirmedSignOutSaysSignedOut() {
+        for plan in [ModelAccountCheck.codex, .grok] {
+            #expect(plan.signOutMessage(code: "signed_out", problem: nil, removed: 3) == plan.signedOutMessage)
+            #expect(plan.signOutMessage(code: "local_only", problem: "Fixture reason.", removed: 0) == "Fixture reason.")
+            for (code, problem) in [("busy", "Close the other check."), ("host_refused", nil), ("timeout", nil), ("local_only", nil), (nil, nil)] as [(String?, String?)] {
+                let message = plan.signOutMessage(code: code, problem: problem, removed: 3)
+                #expect(message != plan.signedOutMessage && !message.contains("Signed out"))
+                #expect(message.contains("\(plan.recipient) didn’t confirm the sign-out"))
+                #expect(message.contains("End the session in"))
+            }
+            #expect(plan.signOutMessage(code: nil, problem: nil, removed: 0).contains("no \(plan.toolName) sign-in"))
+        }
+    }
+
+    @Test func aFailedAntigravitySignOutClaimsOnlyWhatIsKnown() {
+        let plan = ModelAccountCheck.antigravity
+        let busy = plan.signOutFailure(code: "busy", problem: "Fixture.")
+        #expect(busy.contains("is busy") && busy.contains("You’re still signed in"))
+        #expect(plan.signOutFailure(code: "not_installed", problem: "Fixture reason.") == "Fixture reason.")
+        // The tool may have signed out before it stopped answering.
+        for code in ["timeout", "unavailable", nil] {
+            let message = plan.signOutFailure(code: code, problem: "Provider check timed out. Try again.")
+            #expect(message.contains("couldn’t confirm") && message.contains("may still be signed in"))
+            #expect(!message.contains("Provider"))
+        }
+    }
+
+    @Test func onlyTheSharedSignInWarnsAboutOtherApps() {
+        #expect(ModelAccountCheck.antigravity.signOutWarning.contains("also signs out the Antigravity app, IDE, and command line"))
+        for plan in [ModelAccountCheck.codex, .grok] {
+            #expect(plan.signOutWarning.contains("outside Canopy stays signed in"))
+        }
+    }
+
     @Test func plainLanguageOutsideAdvanced() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/Canopy/Settings")
         let words = #"(?i)\b(brain|planner|provider|route|digest|chain|fallback|token|drive|background mode|dry run|preflight|AX|MCP|receipt|consent|permit|CLI)\b"#
-        for file in ["SettingsScreen.swift", "SettingsPages.swift", "SettingsModels.swift"] {
+        for file in ["SettingsScreen.swift", "SettingsPages.swift", "SettingsModels.swift", "PlanSignOut.swift"] {
             let source = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
             let ordinary = source.components(separatedBy: "var advanced: some View")[0]
             for line in ordinary.split(separator: "\n") {
@@ -415,5 +471,106 @@ struct SettingsViewTests {
         let image = try RenderSupport.image(of: screen, size: tall ? CGSize(width: Theme.Size.settings.width, height: 1700) : Theme.Size.settings, look: look)
         #expect(RenderSupport.colourCount(image, step: 15) > 10)
         try RenderSupport.save(image, "settings-\(name)-\(look.name)")
+    }
+
+    @Test func actionPaceAndPairedObservationRenders() throws {
+        var data = settings
+        data.speed = .calm
+        let first = SettingsContent.PairedAgentRow(id: UUID(), label: "Paired agent ABCD1234", allowed: false)
+        let second = SettingsContent.PairedAgentRow(id: UUID(), label: "Paired agent EFGH5678", allowed: false)
+        data.pairedAgents = [first, second]
+        for look in RenderSupport.Look.both {
+            try render(data, .safety, "safety-pace-calm", look)
+            try render(data, .advanced, "advanced-observation-off", look)
+        }
+        var allowed = data
+        allowed.pairedAgents = [
+            SettingsContent.PairedAgentRow(id: first.id, label: first.label, allowed: true),
+            second,
+        ]
+        for look in RenderSupport.Look.both {
+            try render(allowed, .advanced, "advanced-observation-allowed", look)
+        }
+    }
+
+    @Test func settingsHostMigratesPaceAndEnforcesSingleAgentObservation() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SettingsPaceAndObs-" + UUID().uuidString)
+        let directory = folder.appendingPathComponent("Conversations")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let domain = "SettingsPaceAndObs." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set("Slow", forKey: "canopy.cursorSpeed")
+        let conversations = ConversationStore(fileURL: directory.appendingPathComponent("history.json"))
+        defer { conversations.close() }
+        let preferences = Preferences(defaults: defaults, modelExists: RetiredModels.exists)
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: conversations, preferences: preferences)
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let executor = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
+        session.executor = executor
+        let permissions = PermissionWatcher(
+            history: PermissionGrantHistory(defaults: defaults, signature: "one"),
+            read: { PermissionSnapshot(screenRecording: true, accessibility: true, microphone: false, inputMonitoring: false) },
+            request: { _ in },
+            windowNames: { true }
+        )
+        let removal = DataRemovalService(
+            store: DataRemovalStore(
+                anchorDirectory: folder,
+                conversationsDirectory: directory,
+                runHistoryDirectory: folder.appendingPathComponent("RunHistory"),
+                notesStore: InMemorySecretStore(),
+                apiKeysStore: session.keychain
+            ),
+            notificationCenter: NotificationCenter()
+        )
+        let host = SettingsHost(
+            session: session,
+            shortcut: nil,
+            connections: ModelConnections(session: session, checks: ScriptedChecks()),
+            permissions: permissions,
+            choices: AppChoices(defaults: defaults, conversations: conversations),
+            login: OpenAtLoginService(controller: FakeLogin()),
+            updates: UpdateCheckService(currentVersionString: "0.1", openURL: { _ in false }),
+            removal: removal,
+            hasActivity: { false }
+        )
+        #expect(host.content.speed == .calm)
+        var edited = host.content
+        edited.speed = .quick
+        host.apply(edited)
+        #expect(defaults.string(forKey: "canopy.cursorSpeed") == "Quick")
+        #expect(executor.actionPace == .quick)
+
+        // Register two paired agents; default is off, only one allowed at a time, revoke always works.
+        let consent = session.pairedObservationConsent
+        consent.registerPeer(.init(auditIdentity: Data([1])), caller: "abcd1234abcdef")
+        consent.registerPeer(.init(auditIdentity: Data([2])), caller: "efgh5678abcdef")
+        host.refresh()
+        #expect(host.content.pairedAgents.count == 2)
+        #expect(host.content.pairedAgents.allSatisfy { !$0.allowed })
+        let first = host.content.pairedAgents[0]
+        let second = host.content.pairedAgents[1]
+        // Local-only blocks enabling observation.
+        #expect(host.content.pairedObservationBlock != nil)
+        host.send(.setObservation(first.id, true))
+        #expect(consent.agents.allSatisfy { !$0.allowed })
+        // Allow online so observation can be enabled in Settings.
+        #expect(session.preferences.update { $0.localOnly = false })
+        host.refresh()
+        #expect(host.content.pairedObservationBlock == nil)
+        host.send(.setObservation(first.id, true))
+        #expect(host.content.pairedAgents.first { $0.id == first.id }?.allowed == true)
+        #expect(host.content.pairedAgents.first { $0.id == second.id }?.allowed == false)
+        // Second agent cannot be enabled while first is allowed.
+        host.send(.setObservation(second.id, true))
+        #expect(host.content.pairedAgents.first { $0.id == second.id }?.allowed == false)
+        #expect(host.content.notice?.contains("Revoke") == true)
+        // Revoke stops sharing immediately and frees the slot for the second agent.
+        host.send(.revokeObservation(first.id))
+        #expect(host.content.pairedAgents.allSatisfy { !$0.allowed })
+        host.send(.setObservation(second.id, true))
+        #expect(host.content.pairedAgents.first { $0.id == second.id }?.allowed == true)
     }
 }

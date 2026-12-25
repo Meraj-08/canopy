@@ -208,7 +208,7 @@ class TestIncrementalExecution(IncrementalFixture):
         self.post("input.text.append", text="Find the draft in this window")
         await self.read("task.started")
         await self.status("parse_error")
-        self.session.router.stream_plan.assert_awaited_once()
+        self.assertEqual(self.session.router.stream_plan.await_count, 3)
 
     async def start_switch(self, replies, *, invalidate=False):
         calls = []
@@ -237,9 +237,9 @@ class TestIncrementalExecution(IncrementalFixture):
         return calls, owners
 
     async def test_switch_before_first_line_validates_full_subscription_batch(self):
-        calls, _ = await self.start_switch(["focus #1\nfocus #1\nnot_a_command"])
+        calls, _ = await self.start_switch(["focus #1\nfocus #1\nnot_a_command"] * 3)
         await self.status("parse_error")
-        self.assertEqual(calls, ["codex-acp", "antigravity-acp"])
+        self.assertEqual(calls, ["codex-acp"] + ["antigravity-acp"] * 3)
 
     async def test_switch_preserves_quota_fallback_on_next_observation(self):
         calls, owners = await self.start_switch(["focus #1", 'say "Ready"'])

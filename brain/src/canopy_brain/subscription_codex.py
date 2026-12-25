@@ -1,17 +1,16 @@
 """OpenAI Codex subscription adapter over the official ``codex app-server`` protocol.
 
-Uses only OpenAI's documented Codex CLI ``app-server`` JSON-RPC stdio interface:
-- Fast browser sign-in via ``account/login/start`` (``type="chatgpt"``) and
-  ``account/login/completed`` notifications (plus optional device-code mode).
+Live launches require the tested binary, OS, sandbox and verified local settings.
+OpenAI-side tools cannot be inspected. Account setup uses device codes only.
 - Subscription identity verification via ``account/read`` (requires
   ``account.type == "chatgpt"``; rejects ``apiKey`` and strips ambient API-key
   environment variables so metered API fallback cannot occur silently).
 - Live quota and overage-safety verification via ``account/rateLimits/read``
-  (requires included quota remaining and explicit absence of extra paid credits).
+  (requires available quota and explicit provider billing consent when costs are unknown).
 - Dynamic model discovery via paginated ``model/list`` with ``inputModalities``.
 - Isolated, planner-only inference via ephemeral ``thread/start`` + ``turn/start``
   in a fresh ``0o700`` temporary directory with ``sandbox="read-only"``,
-  ``mcp_servers={}``, ``web_search="disabled"``, exact model pin verification,
+  per-server disablement, ``web_search="disabled"``, exact model pin verification,
   and immediate abort on any tool item or approval/tool server request.
 
 Official references verified:
@@ -34,18 +33,26 @@ import asyncio
 import json
 import math
 import os
+import platform
+import signal
 import sys
 import tempfile
 import webbrowser
+from contextlib import suppress
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
+from . import codex_inventory
+from .plan_proxy import PlanProxy
 from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvidence
 
-from .subscription import SubscriptionError, image_mime_type
+from .codex_profile import Profile, checked_binary, profile_is_private
+from .subscription import (
+    SubscriptionError, finish_cleanup, image_mime_type, plan_isolation_verified, tools_unverified, within,
+)
 
 
 ROUTE_ID = "codex-acp"
@@ -269,7 +276,9 @@ def build_isolated_env(
         env.pop(forbidden, None)
 
     if codex_home is not None:
-        env["CODEX_HOME"] = str(codex_home)
+        env["CODEX_HOME"] = os.path.realpath(str(codex_home))
+    if "HOME" in env:
+        env["HOME"] = os.path.realpath(env["HOME"])
 
     path_parts: list[str] = []
     seen: set[str] = set()
@@ -575,11 +584,147 @@ def _build_planner_developer_instructions(system: str) -> str:
     return f"{cleaned}\n\n{boundary}"
 
 
+_DISABLED_FEATURES = (
+    "sleep_tool", "goals", "apps", "plugins", "remote_plugin", "hooks", "browser_use", "browser_use_external",
+    "browser_use_full_cdp_access", "in_app_browser", "computer_use", "image_generation",
+    "shell_tool", "shell_snapshot", "unified_exec", "view_image", "multi_agent", "memories",
+    "skill_mcp_dependency_install", "skill_search", "code_mode_host", "tool_suggest",
+    "web_search_cached", "web_search_request", "standalone_web_search", "enable_mcp_apps",
+    "codex_apps_mcp_2026_07_28", "in_app_local_automation", "workspace_dependencies",
+)
+
+
+# Exact 0.164.0 config/read values outside the per-thread feature overrides.
+_EXPECTED_FEATURES = {
+    **dict.fromkeys(_DISABLED_FEATURES, False),
+    "multi_agent_v2": {"enabled": False, "disable_native_tools": True},
+    "network_proxy": None,
+    "api_key_cyber_access_programs": True,
+    "api_key_model_discovery": True,
+    "auth_elicitation": True,
+    "background_paginated_rollout_migration": False,
+    "mcp_2026_07_28": False,
+    "mentions_v2": True,
+    "remote_control": False,
+    "windows_sandbox_service": False,
+}
+_EXPECTED_SETTINGS = {
+    "apps": None, "tools": {"web_search": None}, "plugins": {}, "notify": None, "hooks": None,
+    "browser_use": None, "computer_use": None, "web_search": "disabled",
+    "cli_auth_credentials_store": "file", "experimental_use_unified_exec_tool": None,
+    "include_apps_instructions": False, "skills": {"bundled": {"enabled": False}, "include_instructions": False},
+    "allow_login_shell": False, "include_permissions_instructions": False,
+    "include_collaboration_mode_instructions": False,
+}
+
+# Repeat the sandbox and local endpoint checks before changing either pin.
+_SANDBOX_MACOS = "27.3"
+_CODEX_VERSION = "0.164.0"
+_SANDBOX = """
+(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow process-exec (literal (param "PROGRAM")))
+(allow file-read* file-map-executable
+    (literal (param "PROGRAM")) (subpath "/System/Library") (subpath "/usr/lib"))
+(allow file-read* (subpath "/private/var/db/dyld") (literal "/dev/random")
+    (literal "/dev/urandom") (literal "/dev/null"))
+(allow file-read* file-write* (subpath (param "PRIVATE")))
+(allow sysctl-read)
+(allow file-read-metadata (path-ancestors (param "PRIVATE")))
+(allow file-read-metadata (subpath "/private/etc") (subpath "/Library") (literal "/etc") (literal "/tmp") (literal "/var") (literal "/usr") (literal "/bin") (literal "/usr/bin") (literal "/private/tmp") (literal "/private/var") (literal "/dev"))
+(deny user-preference-read user-preference-write)
+(allow user-preference-read (preference-domain "com.openai.codex"))
+(allow mach-lookup (global-name "com.apple.cfprefsd.daemon")
+                   (global-name "com.apple.cfprefsd.agent"))
+(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))
+"""
+
+
+def _sandbox_command(binary: str, private: str, *, proxy_port: int | None = None) -> tuple[str, ...]:
+    if (sys.platform != "darwin" or platform.mac_ver()[0] != _SANDBOX_MACOS
+            or not os.access("/usr/bin/sandbox-exec", os.X_OK)):
+        raise tools_unverified(ROUTE_ID)
+    profile = _SANDBOX
+    if proxy_port is not None:
+        if type(proxy_port) is not int or not 1024 <= proxy_port <= 65535:
+            raise tools_unverified(ROUTE_ID)
+        profile += f'(allow network-outbound (remote tcp "localhost:{proxy_port}"))\n'
+    program = str(Path(binary).resolve())
+    return ("/usr/bin/sandbox-exec", "-D", f"PROGRAM={program}", "-D",
+            f"PRIVATE={Path(private).resolve()}", "-p", profile, program)
+
+
+def _thread_config(servers: frozenset[str]) -> dict[str, Any]:
+    # An empty table merges with inherited configuration. Disable each exact
+    # key in the thread itself, never interpolate a server name into TOML.
+    return {
+        "features": dict.fromkeys(_DISABLED_FEATURES, False),
+        "mcp_servers": {name: {"enabled": False} for name in servers},
+        "web_search": "disabled",
+    }
+
+
+def _planner_thread(cwd, model, system, servers):
+    return {
+        "cwd": cwd,
+        "model": model,
+        "modelProvider": "openai",
+        "ephemeral": True,
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "sandbox": "read-only",
+        "experimentalRawEvents": True, "environments": [], "allowProviderModelFallback": False,
+        "developerInstructions": _build_planner_developer_instructions(system),
+        "config": _thread_config(servers),
+    }
+
+
+def _planner_turn(thread_id, model, input_items):
+    return {
+        "threadId": thread_id,
+        "model": model,
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "sandboxPolicy": {"type": "readOnly"},
+        "input": input_items,
+    }
+
+
+def _real_home(base_env: Mapping[str, str] | None = None) -> str:
+    raw = (base_env or {}).get("HOME") or os.environ.get("HOME") or str(Path.home())
+    return os.path.realpath(raw)
+
+
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+        if pgid == proc.pid:
+            os.killpg(pgid, signal.SIGKILL)
+            return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
 class SubprocessCodexTransport:
     """Async subprocess stdio transport for ``codex app-server --listen stdio://``."""
 
-    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+    def __init__(
+        self,
+        proc: asyncio.subprocess.Process,
+        proxy: PlanProxy | None = None,
+        *,
+        sandboxed: bool = True,
+    ) -> None:
+        self._proxy = proxy
         self._proc = proc
+        self.sandboxed = sandboxed
         self._closed = False
         self._stderr_drain: asyncio.Task[None] | None = None
         if proc.stderr is not None:
@@ -601,37 +746,52 @@ class SubprocessCodexTransport:
         binary_path: str,
         env: dict[str, str],
         cwd: str,
+        *,
+        proxy: PlanProxy | None = None,
+        sandboxed: bool = True,
     ) -> SubprocessCodexTransport:
+        if sandboxed:
+            if proxy is not None and not proxy.active:
+                raise tools_unverified(ROUTE_ID)
+            command = _sandbox_command(binary_path, cwd, proxy_port=proxy.port if proxy else None)
+            if proxy is not None:
+                env = {**env, "HTTPS_PROXY": proxy.url}
+        else:
+            if proxy is not None:
+                raise tools_unverified(ROUTE_ID)
+            command = (str(Path(binary_path).resolve()),)
         args = [
             "app-server",
             "--listen",
             "stdio://",
+            "--strict-config",
             "-c",
             'model_provider="openai"',
-            "-c",
-            "mcp_servers={}",
-            "-c",
-            'web_search="disabled"',
-            "-c",
-            "features.shell_tool=false",
-            "-c",
-            "features.view_image=false",
-            "-c",
-            "features.hooks=false",
-            "-c",
-            "features.multi_agent=false",
-            "-c",
-            "features.memories=false",
+            "-c", "features.multi_agent_v2={enabled=false,disable_native_tools=true}",
+            "-c", "tools.experimental_request_user_input.enabled=false",
+            "-c", "skills.bundled.enabled=false",
+            "-c", "skills.include_instructions=false",
+            "-c", "include_permissions_instructions=false",
+            "-c", "include_collaboration_mode_instructions=false",
+            "-c", "history.persistence=\"none\"",
+            "-c", 'web_search="disabled"',
+            "-c", 'cli_auth_credentials_store="file"',
+            "-c", "allow_login_shell=false",
+            "-c", "include_apps_instructions=false",
         ]
+        for feature in _DISABLED_FEATURES:
+            args.extend(("-c", f"features.{feature}=false"))
         try:
-            proc = await asyncio.create_subprocess_exec(
-                binary_path,
+            launch = proxy.spawn if proxy is not None else asyncio.create_subprocess_exec
+            proc = await launch(
+                *command,
                 *args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=cwd,
                 env=env,
+                start_new_session=True,
                 limit=_MAX_STREAM_LINE_BYTES,
             )
         except OSError as exc:
@@ -639,9 +799,16 @@ class SubprocessCodexTransport:
                 "unavailable",
                 "Could not start the Codex app-server executable.",
             ) from exc
-        return cls(proc)
+        return cls(proc, proxy, sandboxed=sandboxed)
+
+    def kill(self) -> None:
+        if isinstance(self._proxy, PlanProxy):
+            self._proxy.abort()
+        _kill_process_group(self._proc)
 
     async def send_line(self, line: str) -> None:
+        if self._proxy is not None and not self._proxy.active:
+            raise tools_unverified(ROUTE_ID)
         if self._closed or self._proc.stdin is None:
             raise SubscriptionError("unavailable", "Codex app-server connection is closed.")
         payload = (line.rstrip("\r\n") + "\n").encode("utf-8")
@@ -662,6 +829,8 @@ class SubprocessCodexTransport:
                 "Codex app-server emitted an oversized protocol frame.",
             ) from exc
         if not raw:
+            if self._proxy and self._proxy.refused:
+                raise SubscriptionError("host_refused", f"Canopy stopped Codex at {sorted(self._proxy.refused)[0]}.")
             return None
         return raw.decode("utf-8", errors="replace").rstrip("\r\n")
 
@@ -669,36 +838,46 @@ class SubprocessCodexTransport:
         if self._closed:
             return
         self._closed = True
+        try:
+            # A stopped proxy means kill() or a refused host: no more time for Codex.
+            if self._proxy is None or self._proxy.active:
+                await self._finish_process()
+        finally:
+            if self._proxy is not None:
+                await self._proxy.aclose()  # Kills Codex if it is still running.
+            self._close_stdin()
+        if self._stderr_drain is not None:
+            self._stderr_drain.cancel()
+            await asyncio.wait({self._stderr_drain})  # Unlike awaiting it, this never hides a Stop.
+
+    def _close_stdin(self) -> None:
         if self._proc.stdin is not None:
             try:
                 self._proc.stdin.close()
             except OSError:
                 pass
-        if self._proc.returncode is None:
+
+    async def _finish_process(self) -> None:
+        """Let Codex save a token refresh. Its connection stays open meanwhile.
+
+        Stay well inside the two seconds after which the app kills this helper
+        and could leave Codex behind.
+        """
+        self._close_stdin()
+        if self._proc.returncode is not None:
+            return
+        try:
+            await within(0.4, self._proc.wait())
+        except asyncio.TimeoutError:
             try:
-                await asyncio.wait_for(self._proc.wait(), timeout=0.4)
-            except asyncio.TimeoutError:
-                try:
-                    self._proc.terminate()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(self._proc.wait(), timeout=0.4)
-                except asyncio.TimeoutError:
-                    try:
-                        self._proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        await self._proc.wait()
-                    except Exception:
-                        pass
-        if self._stderr_drain is not None:
-            self._stderr_drain.cancel()
-            try:
-                await self._stderr_drain
-            except BaseException:
+                self._proc.terminate()
+            except ProcessLookupError:
                 pass
+            try:
+                await within(0.6, self._proc.wait())
+            except asyncio.TimeoutError:
+                _kill_process_group(self._proc)
+                await self._proc.wait()
 
 
 class CodexAppServerClient:
@@ -706,11 +885,15 @@ class CodexAppServerClient:
 
     def __init__(self, transport: CodexTransport) -> None:
         self._transport = transport
+        self.offline_fixture = getattr(transport, "offline_fixture", False) is True
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._notifications: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
         self._server_requests: list[tuple[Any, str]] = []
-        self._server_request_event = asyncio.Event()
+        self.tool_event_seen = False
+        self.turn_requested = False
+        self.turn_started = False
+        self.response_completed = False
         self._write_lock = asyncio.Lock()
         self._closed = False
         self._reader_task = asyncio.create_task(self._read_loop())
@@ -718,10 +901,6 @@ class CodexAppServerClient:
     @property
     def server_requests_seen(self) -> list[tuple[Any, str]]:
         return list(self._server_requests)
-
-    def clear_server_requests(self) -> None:
-        self._server_requests.clear()
-        self._server_request_event.clear()
 
     def drain_notifications(self) -> None:
         while not self._notifications.empty():
@@ -760,7 +939,7 @@ class CodexAppServerClient:
 
         try:
             await self._send_frame(frame)
-            return await asyncio.wait_for(fut, timeout=timeout_s)
+            return await within(timeout_s, fut)
         except asyncio.TimeoutError as exc:
             self._pending.pop(req_id, None)
             raise SubscriptionError("timeout", "Codex app-server request timed out.") from exc
@@ -776,13 +955,19 @@ class CodexAppServerClient:
 
     async def next_notification(self, *, timeout_s: float) -> tuple[str, dict[str, Any]] | None:
         try:
-            return await asyncio.wait_for(self._notifications.get(), timeout=timeout_s)
+            return await within(timeout_s, self._notifications.get())
         except asyncio.TimeoutError as exc:
             raise SubscriptionError("timeout", "Codex app-server timed out waiting for event.") from exc
 
+    def _stop_on_tool(self) -> bool:
+        self.tool_event_seen = True
+        if isinstance(self._transport, SubprocessCodexTransport):
+            self._transport.kill()
+            return True
+        return False
+
     async def _reject_server_request(self, req_id: Any, method: str) -> None:
         self._server_requests.append((req_id, method))
-        self._server_request_event.set()
         reply = {
             "id": req_id,
             "error": {
@@ -818,7 +1003,10 @@ class CodexAppServerClient:
 
                 if has_id and isinstance(method, str) and method:
                     # Server->client request (e.g., command/file/MCP approval or tool call).
-                    asyncio.create_task(self._reject_server_request(frame["id"], method))
+                    if self._stop_on_tool():
+                        await self._notifications.put(("__canopy_server_request__", {}))
+                        break
+                    await self._reject_server_request(frame["id"], method)
                     continue
 
                 if has_id:
@@ -838,6 +1026,34 @@ class CodexAppServerClient:
                 if isinstance(method, str) and method:
                     raw_params = frame.get("params")
                     params = raw_params if isinstance(raw_params, dict) else {}
+                    if method == "turn/started":
+                        if self.turn_started or self.response_completed:
+                            self.tool_event_seen = True
+                        self.turn_started = True
+                    elif method == "rawResponse/completed":
+                        if self.response_completed:
+                            self.tool_event_seen = True
+                        self.response_completed = True
+                    elif self.response_completed and method in {"rawResponseItem/completed", "item/started"}:
+                        self.tool_event_seen = True
+                    elif method == "model/rerouted" or method.startswith("thread/goal/"):
+                        self.tool_event_seen = True
+                    elif method == "rawResponseItem/completed":
+                        item = params.get("item")
+                        if not isinstance(item, dict) or item.get("type") not in {"message", "reasoning"}:
+                            self.tool_event_seen = True
+                    if method in {"item/started", "item/completed"}:
+                        item = params.get("item")
+                        if not isinstance(item, dict) or item.get("type") not in {"userMessage", "agentMessage", "reasoning"}:
+                            self.tool_event_seen = True
+                    elif method.startswith(("item/", "tool/", "hook/", "mcpServer/")) and method not in {
+                        "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta",
+                        "item/reasoning/summaryPartAdded",
+                    }:
+                        self.tool_event_seen = True
+                    if self.tool_event_seen and self._stop_on_tool():
+                        await self._notifications.put(("__canopy_server_request__", {}))
+                        break
                     await self._notifications.put((method, params))
         except asyncio.CancelledError:
             raise
@@ -858,12 +1074,14 @@ class CodexAppServerClient:
         if self._closed:
             return
         self._closed = True
+        if self.turn_requested and isinstance(self._transport, SubprocessCodexTransport):
+            # Nothing watches for tool calls after this, and more time could mean another paid request.
+            self._transport.kill()
         self._reader_task.cancel()
         try:
-            await self._reader_task
-        except BaseException:
-            pass
-        await self._transport.aclose()
+            await asyncio.wait({self._reader_task})  # Unlike awaiting it, this never hides a Stop.
+        finally:
+            await self._transport.aclose()
 
 
 class CodexSubscriptionAdapter:
@@ -887,20 +1105,24 @@ class CodexSubscriptionAdapter:
         open_browser: BrowserOpener | None = None,
         request_timeout_s: float = 15.0,
         turn_timeout_s: float = 60.0,
+        lock_timeout_s: float = 5.0,
     ) -> None:
         if route_id not in SUPPORTED_ROUTE_IDS:
             raise SubscriptionError("unknown_route", "Choose a supported subscription route.")
         self.route_id = route_id
         self._explicit_binary = binary_path
-        self._codex_home = codex_home
+        # Never reuse a caller-supplied profile, even for an injected transport.
         self._base_env = base_env
-        self._transport_factory = transport_factory or SubprocessCodexTransport.spawn
+        self._transport_factory = transport_factory
         self._open_browser = open_browser or default_open_browser
         self._request_timeout_s = request_timeout_s
         self._turn_timeout_s = turn_timeout_s
+        self._lock_timeout_s = lock_timeout_s
 
         self._client: CodexAppServerClient | None = None
-        self._workdir: tempfile.TemporaryDirectory[str] | None = None
+        self._workdir: tempfile.TemporaryDirectory[str] | Profile | None = None
+        self._proxy: PlanProxy | None = None
+        self.erase_on_close = False
         self._last_evidence: RouteEvidence | None = None
         self._last_quota: CodexQuotaAssessment | None = None
         self._closed = False
@@ -926,52 +1148,154 @@ class CodexSubscriptionAdapter:
             )
         return resolved
 
+    def _codex_env(self, workdir: tempfile.TemporaryDirectory[str] | Profile, *, phase_a: bool = False) -> dict[str, str]:
+        root_dir = os.path.realpath(workdir.name)
+        codex_home = os.path.realpath(str(Path(root_dir) / "home" / ".codex"))
+        env = {
+            "HOME": _real_home(self._base_env),
+            "CODEX_HOME": codex_home,
+            "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin" if phase_a else "/usr/bin:/bin",
+            "TMPDIR": root_dir,
+        }
+        return env
+
+    async def _acquire_workdir(self, *, live: bool) -> tempfile.TemporaryDirectory[str] | Profile:
+        if self._workdir is not None:
+            return self._workdir
+        if live:
+            return await Profile.acquire(lock_timeout_s=self._lock_timeout_s)
+        return tempfile.TemporaryDirectory(prefix="canopy-codex-session-", dir=os.path.realpath(tempfile.gettempdir()))
+
+    async def _initialize_client(self, client: CodexAppServerClient) -> None:
+        init = await client.request(
+            "initialize",
+            {
+                "clientInfo": dict(CLIENT_INFO),
+                "capabilities": {
+                    "experimentalApi": True,
+                    "optOutNotificationMethods": None,
+                },
+            },
+            timeout_s=self._request_timeout_s,
+        )
+        if (not isinstance(init, dict) or not isinstance(init.get("userAgent"), str)
+                or not init["userAgent"].startswith(f"canopy/{_CODEX_VERSION} ")):
+            raise tools_unverified(self.route_id)
+        await client.notify("initialized", None)
+
     async def _ensure_connected(self) -> CodexAppServerClient:
         if self._closed:
             raise SubscriptionError("unavailable", "Codex subscription adapter is closed.")
         if self._client is not None:
             return self._client
-
-        binary = self._resolve_binary()
-        workdir = tempfile.TemporaryDirectory(prefix="canopy-codex-session-")
-        os.chmod(workdir.name, 0o700)
-        env = build_isolated_env(
-            binary,
-            base_env=self._base_env,
-            codex_home=self._codex_home,
-        )
+        live = self._transport_factory is None
+        if live and not plan_isolation_verified(self.route_id):
+            raise tools_unverified(self.route_id)
+        binary = str(Path(self._resolve_binary()).resolve())
+        if live:
+            catalog = codex_inventory.catalog_bytes(binary)
+            if not checked_binary(binary):
+                raise tools_unverified(self.route_id)
+        owned_workdir = self._workdir is None
+        workdir = await self._acquire_workdir(live=live)
         try:
-            transport = await self._transport_factory(binary, env, workdir.name)
-        except Exception:
-            workdir.cleanup()
+            home = Path(workdir.name) / "home"
+            profile = home / ".codex"
+            if live:
+                workdir.prepare(catalog)
+                env = self._codex_env(workdir, phase_a=False)
+                self._proxy = await PlanProxy().__aenter__()
+                transport = await SubprocessCodexTransport.spawn(
+                    binary, env, workdir.name, proxy=self._proxy, sandboxed=True,
+                )
+            else:
+                home.mkdir(mode=0o700, exist_ok=True)
+                profile.mkdir(mode=0o700, exist_ok=True)
+                env = self._codex_env(workdir, phase_a=False)
+                transport = await self._transport_factory(binary, env, workdir.name)
+        except BaseException:
+            try:
+                if self._proxy:
+                    await finish_cleanup(self._proxy.aclose())
+                    self._proxy = None
+            finally:
+                if owned_workdir:
+                    workdir.cleanup()
             raise
 
         client = CodexAppServerClient(transport)
+        if live:
+            self._catalog = workdir.catalog
         try:
-            await client.request(
-                "initialize",
-                {
-                    "clientInfo": dict(CLIENT_INFO),
-                    "capabilities": {
-                        "experimentalApi": True,
-                        "optOutNotificationMethods": None,
-                    },
-                },
-                timeout_s=self._request_timeout_s,
-            )
-            await client.notify("initialized", None)
-        except CodexRpcError as exc:
-            await client.aclose()
-            workdir.cleanup()
-            raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
-        except (Exception, asyncio.CancelledError):
-            await client.aclose()
-            workdir.cleanup()
+            await self._initialize_client(client)
+            if live:
+                await self._preflight(client, workdir.name)
+        except BaseException as exc:
+            try:
+                await finish_cleanup(client.aclose())
+            finally:
+                if owned_workdir:
+                    workdir.cleanup()
+            if isinstance(exc, CodexRpcError):
+                raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
             raise
 
         self._workdir = workdir
         self._client = client
         return client
+
+    async def _preflight(self, client, cwd):
+        await self._read_account(client)  # Check routing before even a preflight warm-up.
+        names = await self._server_names(client, cwd)
+        if names:
+            raise tools_unverified(self.route_id)
+        reply = await client.request("thread/start", {
+            "cwd": cwd, "ephemeral": True, "sandbox": "read-only", "approvalPolicy": "on-request",
+            "config": _thread_config(names),
+        }, timeout_s=8)
+        if not await self._verify_thread_settings(client, reply["thread"]["id"], cwd, names):
+            raise tools_unverified(self.route_id)
+
+    async def _server_names(self, client: CodexAppServerClient, cwd: str) -> frozenset[str]:
+        try:
+            response = await client.request("config/read", {"includeLayers": False, "cwd": cwd},
+                                            timeout_s=self._request_timeout_s)
+            config = response["config"]
+            features = config["features"]
+            servers = config["mcp_servers"]
+            if (not isinstance(features, dict) or features.keys() != _EXPECTED_FEATURES.keys()
+                    or json.dumps(features, sort_keys=True) != json.dumps(_EXPECTED_FEATURES, sort_keys=True)
+                    or any(type(config[key]) is not type(value) or config[key] != value
+                           for key, value in _EXPECTED_SETTINGS.items())
+                    or not isinstance(servers, dict)
+                    or any(not name or not isinstance(entry, dict) or set(entry) != {
+                        "command", "args", "environment_id", "enabled", "tool_timeout_sec",
+                    } or type(entry["enabled"]) is not bool for name, entry in servers.items())):
+                raise tools_unverified(self.route_id)
+            if client.tool_event_seen:
+                raise tools_unverified(self.route_id)
+            return frozenset(servers)
+        except Exception:
+            raise tools_unverified(self.route_id) from None
+
+    async def _verify_thread_settings(
+        self, client: CodexAppServerClient, thread_id: str, cwd: str, expected: frozenset[str],
+    ) -> bool:
+        if self._transport_factory is None and (
+            expected or not await codex_inventory.settings_match(client, cwd, self._catalog, thread_id)
+        ):
+            return False
+        if await self._server_names(client, cwd) != expected:
+            return False
+        status = await client.request("mcpServerStatus/list", {"threadId": thread_id, "detail": "full"},
+                                      timeout_s=self._request_timeout_s)
+        rows = status["data"]
+        if status["nextCursor"] is not None or not isinstance(rows, list) or len(rows) != len(expected):
+            return False
+        return ({row["name"] for row in rows} == expected
+                and all(row["runtimeStatus"] == "disabled" and row["tools"] == {}
+                        and row["toolsError"] is None and not row.get("pluginId") for row in rows)
+                and not client.tool_event_seen)
 
     async def _read_account(self, client: CodexAppServerClient) -> dict[str, Any]:
         try:
@@ -985,6 +1309,17 @@ class CodexSubscriptionAdapter:
             if err.code == "auth_required":
                 return {"account": None, "requiresOpenaiAuth": True}
             raise err from None
+        routing = resp.get("workspaceRouting") if isinstance(resp, dict) else None
+        if routing is not None:
+            if not isinstance(routing, dict) or not isinstance(routing.get("backendOrigin"), str):
+                raise tools_unverified(self.route_id)
+            if routing["backendOrigin"] != "https://chatgpt.com":
+                raise SubscriptionError(
+                    "account_address_unsupported",
+                    "Canopy can’t use this ChatGPT account yet. OpenAI runs it from an address Canopy hasn’t "
+                    "checked, so Canopy stopped the connection. Nothing from your task was sent there. "
+                    "Choose another model, or sign out of this plan.",
+                )
         return resp if isinstance(resp, dict) else {}
 
     async def _list_models(self, client: CodexAppServerClient) -> tuple[ModelOffer, ...]:
@@ -1017,7 +1352,10 @@ class CodexSubscriptionAdapter:
             seen_cursors.add(next_cursor)
             cursor = next_cursor
 
-        return parse_model_offers(raw_entries)
+        offers = parse_model_offers(raw_entries)
+        if self._transport_factory is None:
+            return tuple(offer for offer in offers if offer.model in codex_inventory.MODELS)
+        return offers
 
     async def _read_rate_limits(
         self, client: CodexAppServerClient
@@ -1048,6 +1386,7 @@ class CodexSubscriptionAdapter:
     async def discover(self) -> RouteEvidence:
         """Inspect Codex sign-in state, model catalog, and included quota safely."""
         client = await self._ensure_connected()
+        await self._server_names(client, self._workdir.name)
         account_resp = await self._read_account(client)
         account = account_resp.get("account")
 
@@ -1132,113 +1471,220 @@ class CodexSubscriptionAdapter:
         timeout_s: float = 300.0,
         on_device_code: DeviceCodeCallback | None = None,
     ) -> CodexLoginResult:
-        """Initiate documented ChatGPT browser (or device-code) sign-in via ``codex app-server``."""
+        """Initiate documented ChatGPT browser (or device-code) sign-in via ``codex app-server``.
+
+        Live sign-in runs in Phase A (outside ``_SANDBOX``) under ``Codex/.lock`` with real
+        ``HOME``, canonicalized ``CODEX_HOME``, and ``cli_auth_credentials_store="file"``.
+        The Phase A process is always closed before returning and never reused for Phase B.
+        """
+        if self._transport_factory is None and (mode != "chatgptDeviceCode" or on_device_code is None):
+            raise SubscriptionError("unsupported", "Sign in from Canopy Settings > Models.")
         if mode not in {"chatgpt", "chatgptDeviceCode"}:
             raise SubscriptionError(
                 "unsupported",
                 "Only documented ChatGPT subscription sign-in modes are supported.",
             )
 
-        client = await self._ensure_connected()
-        client.drain_notifications()
-
-        try:
-            resp = await client.request(
-                "account/login/start",
-                {"type": mode},
-                timeout_s=self._request_timeout_s,
+        live = self._transport_factory is None
+        phase_a_client: CodexAppServerClient | None = None
+        if live:
+            if not plan_isolation_verified(self.route_id):
+                raise tools_unverified(self.route_id)
+            binary = str(Path(self._resolve_binary()).resolve())
+            catalog = codex_inventory.catalog_bytes(binary)
+            if not checked_binary(binary):
+                raise tools_unverified(self.route_id)
+            await self._close_client()
+            workdir = await self._acquire_workdir(live=True)
+            self._workdir = workdir
+            workdir.prepare(catalog)
+            self._catalog = workdir.catalog
+            env = self._codex_env(workdir, phase_a=True)
+            transport = await SubprocessCodexTransport.spawn(
+                binary, env, workdir.name, proxy=None, sandboxed=False,
             )
-        except CodexRpcError as exc:
-            raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
+            phase_a_client = CodexAppServerClient(transport)
+            client = phase_a_client
+            try:
+                await self._initialize_client(client)
+            except BaseException as exc:
+                await finish_cleanup(client.aclose())
+                if isinstance(exc, CodexRpcError):
+                    raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
+                raise
+        else:
+            client = await self._ensure_connected()
 
-        if not isinstance(resp, Mapping):
-            raise SubscriptionError("auth_failed", "Codex returned an unexpected login response.")
-
-        login_id = resp.get("loginId")
-        login_id_str = str(login_id) if isinstance(login_id, str) and login_id.strip() else None
-        auth_url: str | None = None
-        user_code: str | None = None
-
+        signed_in = False
         try:
-            if mode == "chatgpt":
-                raw_url = resp.get("authUrl")
-                if not isinstance(raw_url, str) or not raw_url.strip():
-                    raise SubscriptionError("auth_failed", "Codex did not provide a browser sign-in URL.")
-                auth_url = validate_auth_url(raw_url)
-                await self._open_browser(auth_url)
-            else:
-                raw_url = resp.get("verificationUrl")
-                raw_code = resp.get("userCode")
-                if not isinstance(raw_url, str) or not isinstance(raw_code, str) or not raw_code.strip():
-                    raise SubscriptionError("auth_failed", "Codex did not provide device-code sign-in details.")
-                auth_url = validate_auth_url(raw_url)
-                user_code = raw_code.strip()
-                if on_device_code is not None:
-                    await on_device_code(auth_url, user_code)
-                else:
-                    await self._open_browser(auth_url)
+            # Sign-in needs no thread or turn. Phase B checks tools inside the sandbox.
+            if await self._server_names(client, self._workdir.name) and live:
+                raise tools_unverified(self.route_id)
+            client.drain_notifications()
 
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + max(0.1, timeout_s)
-            while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    raise SubscriptionError("auth_timeout", "Codex sign-in timed out.")
-                try:
-                    event = await client.next_notification(timeout_s=remaining)
-                except SubscriptionError as exc:
-                    if exc.code == "timeout":
-                        raise SubscriptionError("auth_timeout", "Codex sign-in timed out.") from None
-                    raise
-                if event is None:
-                    raise SubscriptionError(
-                        "unavailable",
-                        "Codex app-server closed before sign-in completed.",
-                    )
-                method, params = event
-                if method != "account/login/completed":
-                    continue
-                event_login_id = params.get("loginId")
-                if login_id_str and isinstance(event_login_id, str) and event_login_id != login_id_str:
-                    continue
-                if params.get("success") is True:
-                    break
-                raw_err = str(params.get("error") or "")
-                err = classify_codex_error(message=raw_err)
-                raise SubscriptionError(
-                    "auth_failed" if err.code == "inference_failed" else err.code,
-                    "Codex ChatGPT sign-in did not complete.",
+            try:
+                resp = await client.request(
+                    "account/login/start",
+                    {"type": mode},
+                    timeout_s=self._request_timeout_s,
                 )
-        except (SubscriptionError, asyncio.CancelledError):
-            if login_id_str is not None:
-                try:
-                    await client.request(
-                        "account/login/cancel",
-                        {"loginId": login_id_str},
-                        timeout_s=3.0,
+            except CodexRpcError as exc:
+                raise classify_codex_error(message=exc.raw_message, rpc_code=exc.code) from None
+
+            if not isinstance(resp, Mapping):
+                raise SubscriptionError("auth_failed", "Codex returned an unexpected login response.")
+
+            login_id = resp.get("loginId")
+            login_id_str = str(login_id) if isinstance(login_id, str) and login_id.strip() else None
+            auth_url: str | None = None
+            user_code: str | None = None
+
+            try:
+                if mode == "chatgpt":
+                    raw_url = resp.get("authUrl")
+                    if not isinstance(raw_url, str) or not raw_url.strip():
+                        raise SubscriptionError("auth_failed", "Codex did not provide a browser sign-in URL.")
+                    auth_url = validate_auth_url(raw_url)
+                    await self._open_browser(auth_url)
+                else:
+                    raw_url = resp.get("verificationUrl")
+                    raw_code = resp.get("userCode")
+                    if not isinstance(raw_url, str) or not isinstance(raw_code, str) or not raw_code.strip():
+                        raise SubscriptionError("auth_failed", "Codex did not provide device-code sign-in details.")
+                    auth_url = validate_auth_url(raw_url)
+                    user_code = raw_code.strip()
+                    if on_device_code is not None:
+                        await on_device_code(auth_url, user_code)
+                    else:
+                        await self._open_browser(auth_url)
+
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + max(0.1, timeout_s)
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        raise SubscriptionError("auth_timeout", "Codex sign-in timed out.")
+                    try:
+                        event = await client.next_notification(timeout_s=remaining)
+                    except SubscriptionError as exc:
+                        if exc.code == "timeout":
+                            raise SubscriptionError("auth_timeout", "Codex sign-in timed out.") from None
+                        raise
+                    if event is None:
+                        raise SubscriptionError(
+                            "unavailable",
+                            "Codex app-server closed before sign-in completed.",
+                        )
+                    method, params = event
+                    if method != "account/login/completed":
+                        continue
+                    event_login_id = params.get("loginId")
+                    if login_id_str and isinstance(event_login_id, str) and event_login_id != login_id_str:
+                        continue
+                    if params.get("success") is True:
+                        signed_in = True
+                        break
+                    raw_err = str(params.get("error") or "")
+                    err = classify_codex_error(message=raw_err)
+                    raise SubscriptionError(
+                        "auth_failed" if err.code == "inference_failed" else err.code,
+                        "Codex ChatGPT sign-in did not complete.",
                     )
-                except Exception:
-                    pass
-            raise
+            except (SubscriptionError, asyncio.CancelledError):
+                if login_id_str is not None and not signed_in:
+                    try:
+                        await client.request(
+                            "account/login/cancel",
+                            {"loginId": login_id_str},
+                            timeout_s=3.0,
+                        )
+                    except Exception:
+                        pass
+                raise
 
-        # Confirm the resulting active identity is ChatGPT subscription, never API key.
-        account_resp = await self._read_account(client)
-        account = account_resp.get("account")
-        if not isinstance(account, Mapping) or str(account.get("type") or "").strip().lower() != "chatgpt":
-            raise SubscriptionError(
-                "identity_unverified",
-                "Codex sign-in did not activate a ChatGPT subscription account.",
+            # Confirm the resulting active identity is ChatGPT subscription, never API key.
+            account_resp = await self._read_account(client)
+            account = account_resp.get("account")
+            if not isinstance(account, Mapping) or str(account.get("type") or "").strip().lower() != "chatgpt":
+                raise SubscriptionError(
+                    "identity_unverified",
+                    "Codex sign-in did not activate a ChatGPT subscription account.",
+                )
+
+            self._last_evidence = None
+            return CodexLoginResult(
+                route_id=self.route_id,
+                mode=mode,
+                login_id=login_id_str,
+                auth_url=auth_url,
+                user_code=user_code,
+                completed=True,
             )
+        except BaseException:
+            if signed_in and live:
+                # Do not leave a session open at OpenAI that Canopy is about to forget.
+                with suppress(Exception):
+                    await client.request("account/logout", {}, timeout_s=3.0)
+            raise
+        finally:
+            if phase_a_client is not None:
+                await finish_cleanup(phase_a_client.aclose())
 
-        self._last_evidence = None
-        return CodexLoginResult(
-            route_id=self.route_id,
-            mode=mode,
-            login_id=login_id_str,
-            auth_url=auth_url,
-            user_code=user_code,
-            completed=True,
+    async def _close_client(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            await finish_cleanup(client.aclose())
+        self._proxy = None
+
+    async def logout(self, *, timeout_s: float = 10.0) -> str:
+        """Run ``codex logout`` on Canopy's own profile, then remove that profile.
+
+        Personal ``~/.codex`` is never touched. If the installed Codex can't be used,
+        the local sign-in is still removed and the result is ``"local_only"``.
+        """
+        if self._transport_factory is not None:
+            raise SubscriptionError("unsupported", "Sign out needs the installed Codex.")
+        await self._close_client()
+        workdir = self._workdir = await self._acquire_workdir(live=True)
+        removed = False
+        try:
+            # Drop leftover config first. Only the sign-in file reaches Codex.
+            workdir.clear_transient()
+            removed = await self._run_logout(workdir, timeout_s)
+        except Exception:
+            removed = False  # Local removal below must not depend on Codex.
+        finally:
+            self._workdir = None
+            self._last_evidence = None
+            self._last_quota = None
+            try:
+                workdir.erase()
+            finally:
+                workdir.cleanup()
+        return "removed" if removed else "local_only"
+
+    async def _run_logout(self, workdir: Profile, timeout_s: float) -> bool:
+        if not plan_isolation_verified(self.route_id):
+            return False
+        binary = str(Path(self._resolve_binary()).resolve())
+        if not checked_binary(binary):
+            return False
+        proc = await asyncio.create_subprocess_exec(
+            binary, "logout", "-c", 'cli_auth_credentials_store="file"',
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            cwd=workdir.name,
+            env=self._codex_env(workdir, phase_a=True),
+            start_new_session=True,
         )
+        try:
+            code = await within(timeout_s, proc.wait())
+        except BaseException:
+            _kill_process_group(proc)
+            await finish_cleanup(proc.wait())
+            raise
+        return code == 0 and not os.path.lexists(workdir.codex_home / "auth.json")
 
     async def complete(
         self,
@@ -1249,7 +1695,21 @@ class CodexSubscriptionAdapter:
         images: list[bytes],
         allow_provider_managed_billing: bool = False,
     ) -> str:
-        """Run one isolated, tool-free, ephemeral planner turn on the verified model."""
+        """Run one isolated, ephemeral planner turn on the verified model."""
+        try:
+            async with asyncio.timeout(min(20.0, self._turn_timeout_s)):
+                return await self._complete(model, system, user, images, allow_provider_managed_billing)
+        except (TimeoutError, asyncio.CancelledError, SubscriptionError) as exc:
+            if isinstance(exc, SubscriptionError) and exc.code != "timeout":
+                raise
+            if self._client and isinstance(self._client._transport, SubprocessCodexTransport):
+                self._client._transport.kill()
+            await self.aclose()
+            if isinstance(exc, TimeoutError):
+                raise SubscriptionError("timeout", "Codex took too long to answer.") from None
+            raise
+
+    async def _complete(self, model, system, user, images, allow_provider_managed_billing):
         if not isinstance(model, str) or not model or model != model.strip():
             raise SubscriptionError("model_unverified", "Choose one exact Codex model identifier.")
 
@@ -1280,6 +1740,8 @@ class CodexSubscriptionAdapter:
             raise SubscriptionError(code, "Included subscription quota is not available.",
                                     reset_at=evidence.reset_at)
 
+        if self._transport_factory is None and model not in codex_inventory.MODELS:
+            raise tools_unverified(self.route_id)
         matching_offers = [offer for offer in evidence.models if offer.model == model]
         if len(matching_offers) != 1 or not matching_offers[0].exact_model:
             raise SubscriptionError("model_unverified", "The requested Codex model is not in the discovered catalog.")
@@ -1290,29 +1752,20 @@ class CodexSubscriptionAdapter:
             )
 
         client = await self._ensure_connected()
+        if self._transport_factory is None:
+            await self._read_account(client)
         client.drain_notifications()
-        client.clear_server_requests()
+        if client.tool_event_seen:
+            raise tools_unverified(self.route_id)
 
-        turn_dir = tempfile.TemporaryDirectory(prefix="canopy-codex-planner-")
+        turn_dir = tempfile.TemporaryDirectory(prefix="planner-", dir=self._workdir.name)
         os.chmod(turn_dir.name, 0o700)
         thread_id: str | None = None
         turn_id: str | None = None
 
         try:
-            thread_params: dict[str, Any] = {
-                "cwd": turn_dir.name,
-                "model": model,
-                "modelProvider": "openai",
-                "ephemeral": True,
-                "approvalPolicy": "on-request",
-                "approvalsReviewer": "user",
-                "sandbox": "read-only",
-                "developerInstructions": _build_planner_developer_instructions(system),
-                "config": {
-                    "mcp_servers": {},
-                    "web_search": "disabled",
-                },
-            }
+            servers = await self._server_names(client, turn_dir.name)
+            thread_params = _planner_thread(turn_dir.name, model, system, servers)
             try:
                 thread_resp = await client.request(
                     "thread/start",
@@ -1337,6 +1790,13 @@ class CodexSubscriptionAdapter:
                 raise SubscriptionError("inference_failed", "Codex did not return a thread identifier.")
             thread_id = thread_obj["id"]
 
+            try:
+                verified = await self._verify_thread_settings(client, thread_id, turn_dir.name, servers)
+            except Exception:
+                verified = False
+            if not verified or (not client.offline_fixture and not plan_isolation_verified(self.route_id)):
+                raise tools_unverified(self.route_id)
+
             input_items: list[dict[str, Any]] = [{"type": "text", "text": user}]
             for idx, image_bytes in enumerate(images):
                 raw_image = bytes(image_bytes)
@@ -1346,14 +1806,10 @@ class CodexSubscriptionAdapter:
                 os.chmod(img_path, 0o600)
                 input_items.append({"type": "localImage", "path": str(img_path)})
 
-            turn_params: dict[str, Any] = {
-                "threadId": thread_id,
-                "model": model,
-                "approvalPolicy": "on-request",
-                "approvalsReviewer": "user",
-                "sandboxPolicy": {"type": "readOnly"},
-                "input": input_items,
-            }
+            client.turn_started = False
+            client.response_completed = False
+            client.turn_requested = True
+            turn_params = _planner_turn(thread_id, model, input_items)
             try:
                 turn_resp = await client.request(
                     "turn/start",
@@ -1372,6 +1828,10 @@ class CodexSubscriptionAdapter:
                 thread_id=thread_id,
                 turn_id=turn_id,
             )
+        except SubscriptionError as exc:
+            if exc.code == "unexpected_tool_call":
+                await self.aclose()
+            raise
         finally:
             turn_dir.cleanup()
 
@@ -1382,7 +1842,7 @@ class CodexSubscriptionAdapter:
         thread_id: str,
         turn_id: str | None,
     ) -> None:
-        if not turn_id:
+        if not turn_id or (client.tool_event_seen and isinstance(client._transport, SubprocessCodexTransport)):
             return
         try:
             await client.request(
@@ -1406,7 +1866,7 @@ class CodexSubscriptionAdapter:
         deadline = loop.time() + max(0.1, self._turn_timeout_s)
 
         while True:
-            if client.server_requests_seen:
+            if client.tool_event_seen:
                 await self._interrupt_turn(client, thread_id=thread_id, turn_id=turn_id)
                 raise SubscriptionError(
                     "unexpected_tool_call",
@@ -1434,6 +1894,10 @@ class CodexSubscriptionAdapter:
                     "Codex requested a tool or approval during planner-only inference.",
                 )
 
+            if client.tool_event_seen:
+                await self._interrupt_turn(client, thread_id=thread_id, turn_id=turn_id)
+                raise SubscriptionError("unexpected_tool_call", "Codex attempted an unexpected action.")
+
             # Filter notifications belonging to other threads if any arrive.
             event_thread = params.get("threadId")
             if isinstance(event_thread, str) and event_thread and event_thread != thread_id:
@@ -1453,7 +1917,7 @@ class CodexSubscriptionAdapter:
                 item = params.get("item")
                 if isinstance(item, Mapping):
                     item_type = str(item.get("type") or "")
-                    if item_type in FORBIDDEN_CODEX_ITEM_TYPES:
+                    if item_type not in {"userMessage", "agentMessage", "reasoning"}:
                         await self._interrupt_turn(client, thread_id=thread_id, turn_id=turn_id)
                         raise SubscriptionError(
                             "unexpected_tool_call",
@@ -1492,7 +1956,7 @@ class CodexSubscriptionAdapter:
                         if not isinstance(item, Mapping):
                             continue
                         item_type = str(item.get("type") or "")
-                        if item_type in FORBIDDEN_CODEX_ITEM_TYPES:
+                        if item_type not in {"userMessage", "agentMessage", "reasoning"}:
                             raise SubscriptionError(
                                 "unexpected_tool_call",
                                 "Codex attempted a forbidden tool action during planner-only inference.",
@@ -1537,12 +2001,19 @@ class CodexSubscriptionAdapter:
         self._closed = True
         client = self._client
         self._client = None
-        if client is not None:
-            await client.aclose()
         workdir = self._workdir
         self._workdir = None
-        if workdir is not None:
-            workdir.cleanup()
+        try:
+            if client is not None:
+                await finish_cleanup(client.aclose())
+            if self.erase_on_close and isinstance(workdir, Profile):
+                workdir.erase()
+        finally:
+            if workdir is not None:
+                workdir.cleanup()
+        if self._proxy and self._proxy.refused:
+            host = sorted(self._proxy.refused)[0]
+            raise SubscriptionError("host_refused", f"Canopy stopped Codex at {host}.")
 
 
 def make_adapter(
@@ -1570,6 +2041,24 @@ async def login(
         )
 
 
+def verify_isolation(binary: str | None = None) -> bool:
+    """Shared-gate hook: the exact reviewed Codex and macOS, with a usable private profile.
+
+    Tool lockdown is checked on the live connection before every prompt.
+    """
+    resolved = binary or resolve_codex_binary()
+    return checked_binary(resolved) and profile_is_private()
+
+
+async def logout(*, env: Mapping[str, str] | None = None) -> None:
+    """Shared sign-out hook. The local sign-in is always removed, even when this raises."""
+    async with make_adapter(base_env=env) as adapter:
+        if await adapter.logout() != "removed":
+            raise SubscriptionError(
+                "local_only", "Removed the sign-in from this Mac. End the session in ChatGPT settings.",
+            )
+
+
 __all__ = [
     "CLIENT_INFO",
     "CodexAppServerClient",
@@ -1590,8 +2079,10 @@ __all__ = [
     "default_open_browser",
     "evaluate_rate_limits",
     "login",
+    "logout",
     "make_adapter",
     "parse_model_offers",
     "resolve_codex_binary",
+    "verify_isolation",
     "validate_auth_url",
 ]

@@ -1,8 +1,28 @@
-# Build, configure, and check Canopy
+# Install, build, configure, and check Canopy
 
 [Back to the Canopy README](../README.md)
 
-## Quick Start
+## Install (once a release is published)
+
+> **No published release exists yet.** Until a release is published on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), `install.sh` exits with a clear message pointing back to [Build from source](#build-from-source).
+
+Once a release exists, install on **macOS 14+ (Apple silicon `arm64`)** without `sudo` or developer tools (Intel `x86_64` Macs should [build from source](#build-from-source) until an Intel release build is added):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Meraj-08/canopy/main/install.sh | bash
+```
+
+Optional flags:
+
+- `--version <tag>`: install a specific release tag (for example `v0.1.0`).
+- `--install-dir <dir>`: install into a different writable folder (default: `~/Applications`; never uses `sudo`).
+- `--dry-run`: resolve the release and asset name without installing.
+
+`install.sh` downloads only from `github.com/Meraj-08/canopy/releases`, verifies `SHA256SUMS` before mounting or copying, refuses to replace a running Canopy app or `canopy_brain` process silently, and keeps existing settings, history, and login Keychain items.
+
+**First-open steps for ad-hoc signed builds (`-adhoc.dmg`):** Developer ID signing and notarization are optional and stay off unless signing secrets are configured. On first open, right-click `Canopy.app` in Finder and choose **Open** (or use **System Settings > Privacy & Security > Open Anyway**). Grant **Accessibility** to `Canopy.app` (and **Screen Recording** only if you use window sharing).
+
+## Build from source
 
 From the repository root, set up Python 3.11 or newer. Installing dependencies can require network access. Once installed, all offline tests and doctor checks run without network calls.
 
@@ -26,6 +46,7 @@ PYTHONPATH=brain/src make test-brain
 make test-swift
 ./scripts/bundle-test.sh
 ./scripts/dmg-test.sh
+./scripts/install-test.sh
 ./scripts/bundle-install-upgrade-test.sh
 ```
 
@@ -66,11 +87,27 @@ CANOPY_TEST_BRAIN_PYTHON="$PWD/.venv/bin/python3" swift test --jobs 1 --filter A
 PYTHONPATH=brain/src python3 -m canopy_brain.cli mcp
 ```
 
-Without pairing, the server lists no tools. Pairing lets an agent request a task for your review and check or cancel its own task. Observation requires a separate permission for that agent. Until the app adds that control, `canopy_observe` returns `not_allowed` for paired agents.
+Without pairing, the server lists no tools. Pairing lets an agent request a task for your review and check or cancel its own task. Observation (`canopy_observe`) is off by default and can be turned on for one paired agent at a time under **Settings → Advanced → Paired agent observation**, with a **Revoke** button. The permission belongs to one running process: if the agent restarts its MCP server, or another process uses the same token, it shows as off and needs approval again. Everything an agent reads is saved in History. Window descriptions remain disabled until the app's post-read gate is wired.
 
 For local pairing, generate a distinct random token for each host (for example, 32 random bytes encoded as hex). Give only that host the token via its stdio server's `CANOPY_MCP_TOKEN` environment variable. Launch the Mac app with `CANOPY_MCP_PAIRS` set to the comma-separated lowercase SHA-256 hex digests of the exact token strings, excluding any trailing newline. Remove a digest and restart the app to revoke access. Keep tokens out of tool arguments and logs.
 
 Paired hosts submit `text` and a stable `request_id` through `canopy_run_task`. Canopy asks locally before running. Retry with identical text and ID to recover the same opaque `task_id`. Changing the text conflicts. Use `canopy_task_status` or `canopy_stop` with that task ID. Only the originating host can look up or cancel the task. Busy requests are never queued. After a restart, inspect unresolved work manually before requesting another occurrence.
+
+### Register Canopy with coding agents
+
+Preview the exact config diff for Claude Code, Codex, Cursor, OpenCode, Antigravity, or GitHub Copilot without editing any file:
+
+```sh
+PYTHONPATH=brain/src python3 -m canopy_brain.cli connect --dry-run
+```
+
+Apply changes (with timestamped backups saved first, changing only Canopy's own entry, safe to run twice):
+
+```sh
+PYTHONPATH=brain/src python3 -m canopy_brain.cli connect --yes
+```
+
+Pass `--agent <name>` (`claude-code`, `codex`, `cursor`, `opencode`, `antigravity`, `copilot`) to target one agent, or use `disconnect` with the same flags to remove only Canopy's entry. Each agent is registered with `--host <name>` so it keeps a separate private pairing token (`~/.config/canopy/<name>-mcp.token`, or `claude-mcp.token` for `claude-code`). Initialize each host with `scripts/claude-mcp.py --init --host <name>` and pass the comma-separated digests in `CANOPY_MCP_PAIRS`. The config stores only the launcher command — never a pairing token.
 
 ### Pair standalone Claude Code over stdio
 

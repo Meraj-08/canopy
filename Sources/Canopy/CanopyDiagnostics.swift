@@ -100,7 +100,7 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .microphone:
             "Keep the microphone off and use typed input, or allow Canopy in Privacy & Security > Microphone. Permission alone does not start recording."
         case .inputMonitoring:
-            "Use Dry run, Guide, or Background, or allow Canopy in Privacy & Security > Input Monitoring before retrying Drive. Stop and verify that no input remains held."
+            "Use Guide or Background, or allow Canopy in Privacy & Security > Input Monitoring before retrying Drive. Stop and verify that no input remains held."
         case .driveConsent:
             "Choose a non-Drive mode, or deliberately enable Drive mode in Settings before retrying. This setting is separate from Accessibility."
         case .plannerKey:
@@ -454,7 +454,7 @@ enum CanopyDiagnosticsModel {
         routeID: String,
         role: RouteRole
     ) -> CanopyDiagnosticRecipient {
-        switch routeID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch ModelAccountCheck.canonicalRoute(routeID) {
         case "fake": .noModel
         case "local": role == .transcription ? .localWhisper : .localRuntime
         case "ollama", "lmstudio": .localRuntime
@@ -462,7 +462,7 @@ enum CanopyDiagnosticsModel {
         case "gemini": .googleGemini
         case "anthropic": .anthropic
         case "openrouter": .openRouter
-        case "codex-acp": .codex
+        case "codex-app-server": .codex
         case "antigravity-acp": .antigravity
         case "grok-acp": .grok
         default: .unknown

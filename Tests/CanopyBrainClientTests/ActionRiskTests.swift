@@ -299,6 +299,29 @@ struct ActionRiskTests {
         }
     }
 
+    @Test func browserNavigationShortcutsWorkAcrossSafariAndChromeFamilyWhileActionsAsk() {
+        let browsers = [
+            "com.apple.Safari",
+            "com.apple.Safari.TechnologyPreview",
+            "com.google.Chrome",
+            "com.google.Chrome.canary",
+            "org.chromium.Chromium",
+            "com.microsoft.edgemac",
+            "com.brave.Browser",
+            "com.brave.Browser.nightly",
+            "company.thebrowser.Browser"
+        ]
+        for bundle in browsers {
+            for chord in ["cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab"] {
+                #expect(ActionRisk.shortcut(chord, bundle: bundle, field: nil) == .run, "\(bundle) \(chord)")
+            }
+            for action in ["Submit", "Post", "Buy now", "Log in", "Sign in"] {
+                let button = RiskControl(role: "AXButton", label: action, bundle: bundle, web: true, form: .inside)
+                #expect(ActionRisk.press(button).asks, "\(bundle) \(action)")
+            }
+        }
+    }
+
     @Test func rootFragmentsAndDevelopmentToolsAsk() {
         for suffix in ["/#optout", "#upvote", "/?page=2#anything", "/#"] {
             let link = RiskControl(role: "AXLink", label: "Read more", bundle: "com.apple.Safari", web: true,
@@ -435,5 +458,48 @@ struct ActionRiskTests {
         guard case .refuse = ActionRisk.pixel(secure, described: "field") else {
             Issue.record("Expected a refusal"); return
         }
+    }
+
+    @Test func sharedMultilingualRiskWordFixtureMatchesPython() throws {
+        struct Fixture: Decodable {
+            struct AskCase: Decodable {
+                let id: String
+                let category: String
+                let language: String
+                let text: String
+                let note: String
+            }
+            let version: Int
+            let ask_cases: [AskCase]
+            let safe_labels: [String]
+        }
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("protocol/risk-words-v1.json"))
+        let fixture = try JSONDecoder().decode(Fixture.self, from: data)
+        #expect(fixture.version == 1)
+        for item in fixture.ask_cases {
+            #expect(ActionRisk.danger(in: item.text) != nil, "\(item.id): \(item.text)")
+            #expect(press(item.text) == .ask, "\(item.id): \(item.text)")
+        }
+        for label in fixture.safe_labels {
+            #expect(ActionRisk.danger(in: label) == nil, "safe label flagged: \(label)")
+        }
+    }
+
+    @Test func liveTranscriptEventAcceptsPartialsAndClearSignalOnly() throws {
+        let partial = try String(decoding: JSONSerialization.data(withJSONObject: [
+            "type": "live.transcript",
+            "data": ["text": "  Canopy, open Safari  ", "final": false],
+        ]), as: UTF8.self)
+        #expect(BrainServerEvent.parse(jsonString: partial) == .liveTranscript(text: "Canopy, open Safari", isFinal: false))
+        // Final events carry no transcript payload; they only clear the live preview.
+        let final = try String(decoding: JSONSerialization.data(withJSONObject: [
+            "type": "live.transcript",
+            "data": ["text": "Open Safari", "final": true],
+        ]), as: UTF8.self)
+        #expect(BrainServerEvent.parse(jsonString: final) == .liveTranscript(text: "", isFinal: true))
     }
 }

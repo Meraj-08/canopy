@@ -161,6 +161,69 @@ struct FirstRunSetupTests {
 
     // MARK: - Step 2: Per-Role Routes, All 6 Readiness Badges, & Handshake Confirmation
 
+    @Test @MainActor func decodesLegacyOfflineSimulationOwnershipAndCostBasis() throws {
+        let decoder = JSONDecoder()
+        let ownership = try decoder.decode(RouteOwnership.self, from: Data(#""Built-in offline simulation""#.utf8))
+        let costBasis = try decoder.decode(RouteCostBasis.self, from: Data(#""$0.00 (offline simulation)""#.utf8))
+        #expect(ownership == .noModel)
+        #expect(costBasis == .zeroDirect)
+
+        // Unrecognized values never fail decoding and never report free cost.
+        let unknownOwnership = try decoder.decode(RouteOwnership.self, from: Data(#""Future provider type""#.utf8))
+        #expect(unknownOwnership == .unknown)
+        let unknownCost = try decoder.decode(
+            RouteCostDetail.self,
+            from: Data(#"{"basis":"Future billing tier","summary":"$0.00","inputPer1MTokensUSD":0,"outputPer1MTokensUSD":0}"#.utf8)
+        )
+        #expect(unknownCost.basis == .unpriceable)
+        #expect(!unknownCost.isPriceable)
+        #expect(unknownCost.summary == "Unknown cost")
+        #expect(unknownCost.inputPer1MTokensUSD == nil && unknownCost.outputPer1MTokensUSD == nil)
+
+        // Full saved Preferences record with legacy values stays readable and preserves settings.
+        let (defaults, suite) = Self.makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var routes = RouteCatalog.defaultRoutes()
+        routes[.planning] = RouteCatalog.geminiFlash(for: .planning)
+        let encoder = JSONEncoder()
+        let modernData = try encoder.encode(routes)
+        let legacyString = String(decoding: modernData, as: UTF8.self)
+            .replacingOccurrences(of: #""No model (this Mac)""#, with: #""Built-in offline simulation""#)
+            .replacingOccurrences(of: #""$0.00 (direct commands)""#, with: #""$0.00 (offline simulation)""#)
+        defaults.set(Data(legacyString.utf8), forKey: "canopy.roleRoutesJSON")
+        defaults.set(7.5, forKey: "canopy.maxSpendUSD")
+        defaults.set(false, forKey: "canopy.localOnly")
+        defaults.set("gemini:gemini-2.5-flash", forKey: "canopy.preferredPlannerModel")
+
+        let prefs = Preferences(defaults: defaults)
+        #expect(!prefs.unreadable)
+        #expect(prefs.effective.maxSpendUSD == 7.5)
+        #expect(prefs.effective.localOnly == false)
+        #expect(prefs.effective.preferredPlannerModel == "gemini:gemini-2.5-flash")
+
+        let decodedRoutes = try decoder.decode([RouteRole: RoleRouteConfiguration].self, from: Data(legacyString.utf8))
+        #expect(decodedRoutes[.verification]?.ownership == .noModel)
+        #expect(decodedRoutes[.verification]?.costBasis.basis == .zeroDirect)
+        #expect(decodedRoutes[.planning]?.providerSpec == "gemini:gemini-2.5-flash")
+
+        // Unrecognized ownership in one route blocks only that route.
+        let oneUnknownJSON = String(decoding: modernData, as: UTF8.self)
+            .replacingOccurrences(of: #""No model (this Mac)""#, with: #""Future ownership kind""#)
+        let oneUnknownDecoded = try decoder.decode([RouteRole: RoleRouteConfiguration].self, from: Data(oneUnknownJSON.utf8))
+        let evaluated = RouteReadinessEvaluator.evaluate(
+            route: oneUnknownDecoded[.verification]!,
+            noRemoteSharing: true,
+            integrationMode: .canopyUsesPlanner,
+            permissions: PermissionSnapshot(screenRecording: false, accessibility: false, microphone: false, inputMonitoring: false, camera: false),
+            microphoneOptIn: false,
+            screenImagesOptIn: false,
+            secretStore: InMemorySecretStore(),
+            maxSpendUSD: 2.0
+        )
+        #expect(evaluated.readiness.status == .blocked)
+        #expect(oneUnknownDecoded[.planning]?.providerSpec == "gemini:gemini-2.5-flash")
+    }
+
     @Test @MainActor func step2CoversAllSixReadinessBadgesAndUnknownVersionDefault() throws {
         let (defaults, suite) = Self.makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -185,7 +248,7 @@ struct FirstRunSetupTests {
         #expect(defaultPlanning.readiness.status == .degraded)
         #expect(defaultPlanning.endpoint.isEmpty && defaultPlanning.providerSpec.isEmpty)
         #expect(!defaultPlanning.supportsText && !defaultPlanning.supportsVision)
-        #expect(defaultPlanning.ownership == .builtInOffline)
+        #expect(defaultPlanning.ownership == .noModel)
 
         // 3. blocked (selecting remote Gemini while noRemoteSharing == true)
         model.selectRoute(RouteCatalog.geminiFlash(for: .planning), for: .planning)

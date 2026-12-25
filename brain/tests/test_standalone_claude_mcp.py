@@ -101,3 +101,32 @@ class StandaloneClaudeMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(results[-1]["code"], "not_allowed")
             paired = False
             self.assertEqual(json.loads(await self.launch("--status", expected=1))["native"], "unpaired")
+
+    async def test_distinct_hosts_use_separate_private_tokens(self):
+        claude_digest = await self.launch("--init", "--host", "claude-code")
+        codex_digest = await self.launch("--init", "--host", "codex")
+        self.assertNotEqual(claude_digest, codex_digest)
+        codex_token = self.home / ".config/canopy/codex-mcp.token"
+        self.assertTrue(self.token.exists() and codex_token.exists())
+        self.assertEqual(codex_token.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(codex_digest, hashlib.sha256(codex_token.read_bytes()).hexdigest())
+        self.assertEqual(await self.launch("--init"), claude_digest)
+        for bad in ("../escape", "UPPER", "bad/host", ""):
+            await self.launch("--init", "--host", bad, expected=2)
+
+        socket = self.home / "Library/Application Support/Canopy/Writer/goals.sock"
+        socket.parent.mkdir(parents=True)
+        seen_digests = []
+
+        async def owner(reader, writer):
+            req = json.loads(await reader.readline())
+            seen_digests.append(hashlib.sha256(req["token"].encode()).hexdigest())
+            writer.write(json.dumps({"status": "available"}).encode() + b"\n")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_unix_server(owner, path=str(socket)):
+            self.assertEqual(json.loads(await self.launch("--status", "--host", "claude-code"))["native"], "available")
+            self.assertEqual(json.loads(await self.launch("--status", "--host", "codex"))["native"], "available")
+        self.assertEqual(seen_digests, [claude_digest, codex_digest])

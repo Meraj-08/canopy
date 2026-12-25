@@ -427,6 +427,11 @@ class BrowserSnapshot:
     zoom: int = 100
     complete: bool = True
     human_check: bool = False
+    tabs: tuple[tuple[str, str], ...] = ()
+    active_tab: str = ""
+    scroll_y: int = 0
+    headings: tuple[str, ...] = ()
+    visible_headings: tuple[str, ...] = ()
 
 
 class LocalBrowserPort(Protocol):
@@ -496,7 +501,7 @@ class BrowserWorkflow:
     def __init__(self, port: LocalBrowserPort):
         self.port = port
         self._original = port.original_document()
-        self._history: list[tuple[str, str, str]] = []
+        self._history: dict[str, list[tuple[str, str, str]]] = {}
         self._closed = False
         self._busy = Lock()
 
@@ -559,9 +564,36 @@ class BrowserWorkflow:
             if len(links) != 1:
                 raise BrowserHandoff("I couldn't find one exact result.")
             value = links[0]
+        elif action == "scroll":
+            targets = [h for h in page.headings if _title(h) == _title(value)]
+            if len(targets) != 1:
+                raise BrowserHandoff("I couldn't find one exact section to scroll to.")
+            value = targets[0]
+        elif action in ("next_tab", "previous_tab"):
+            if len(page.tabs) < 2:
+                raise BrowserHandoff("There is no other tab to switch to.")
+            indices = [i for i, (_, tid) in enumerate(page.tabs) if tid == page.active_tab]
+            if len(indices) != 1:
+                raise BrowserHandoff("I couldn't tell which tab is active.")
+            step = 1 if action == "next_tab" else -1
+            next_idx = indices[0] + step
+            if not 0 <= next_idx < len(page.tabs):
+                raise BrowserHandoff("There is no tab in that direction.")
+            value = page.tabs[next_idx][1]
+            action = "switch_tab"
+        elif action == "switch_tab":
+            if len(page.tabs) < 2:
+                raise BrowserHandoff("There is no other tab to switch to.")
+            matches = [tid for title, tid in page.tabs if _title(title) == _title(value)]
+            if len(matches) != 1:
+                raise BrowserHandoff("I couldn't find one exact tab.")
+            value = matches[0]
         if action in ("open", "follow") and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value):
             raise BrowserHandoff("I couldn't verify a local destination.")
-        if action == "back" and not self._history:
+        if action == "switch_tab" and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value):
+            raise BrowserHandoff("I couldn't verify that tab.")
+        tab_history = self._history.get(page.active_tab, [])
+        if action == "back" and not tab_history:
             raise BrowserHandoff("There is no previous page in this task.")
         if action in ("search", "follow") and self.port.approve(page, action, value) is not True:
             raise BrowserHandoff("Stopped before changing the page.")
@@ -569,18 +601,32 @@ class BrowserWorkflow:
             raise BrowserHandoff("The page changed. Please check it again.")
         self.port.perform(page, action, value)
         after = self._page()
+        if action in ("zoom", "zoom_out", "search", "scroll") and after.source != page.source:
+            raise BrowserHandoff("The page address changed unexpectedly. Please check it.")
         if action == "back":
-            verified = (after.source, after.query, after.title) == self._history.pop()
+            expected = self._history.get(page.active_tab, []).pop()
+            verified = after.active_tab == page.active_tab and (after.source, after.query, after.title) == expected
         elif action == "zoom":
             verified = after.source == page.source and after.query == page.query and after.zoom > page.zoom
+        elif action == "zoom_out":
+            verified = after.source == page.source and after.query == page.query and after.zoom < page.zoom
         elif action == "search":
             verified = after.source == page.source and after.query == value
+        elif action == "scroll":
+            # Verify the exact heading is in the viewport after scrolling (or already in view).
+            verified = (
+                after.source == page.source
+                and after.query == page.query
+                and any(_title(h) == _title(value) for h in after.visible_headings)
+            )
+        elif action == "switch_tab":
+            verified = after.active_tab == value
         else:
             verified = after.source == value and (action != "follow" or _title(after.title) == _title(requested))
-        if not verified or after.revision == page.revision:
+        if not verified or (action != "scroll" and after.revision == page.revision):
             raise BrowserHandoff("I couldn't verify the page change.")
         if action in ("open", "follow", "search"):
-            self._history.append((page.source, page.query, page.title))
+            self._history.setdefault(page.active_tab, []).append((page.source, page.query, page.title))
         return f"Checked {after.source} at {after.zoom}%."
 
     def _copy(self, page: BrowserSnapshot, fact: str) -> str:

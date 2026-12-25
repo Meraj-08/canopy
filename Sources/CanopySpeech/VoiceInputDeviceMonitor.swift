@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreAudio
 import Foundation
 
@@ -17,27 +18,62 @@ public struct VoiceInputDevice: Identifiable, Equatable, Sendable {
 @MainActor
 package final class VoiceInputDeviceMonitor {
     package static let interruptionMessage = "Microphone disconnected or changed. Start listening again or type your request."
+    package static let selectedUnavailableMessage = "Saved microphone is unavailable. Connect it or choose another in Settings."
+    package static let bindingFailedMessage = "Could not confirm the selected microphone. Choose another in Settings."
 
-    private let currentInput: () -> AudioDeviceID?
+    package enum Resolution: Equatable, Sendable {
+        case systemDefault
+        case selected(VoiceInputDevice)
+        case unavailable(String)
+    }
+
+    /// Pure resolution helper: returns the exact selected device or fails closed (never falls back).
+    package static func resolve(selectedUID: String?, available: [VoiceInputDevice]) -> Resolution {
+        guard let selectedUID else { return .systemDefault }
+        guard !selectedUID.isEmpty, let match = available.first(where: { $0.id == selectedUID }) else {
+            return .unavailable(selectedUnavailableMessage)
+        }
+        return .selected(match)
+    }
+
+    /// Verifies that the device bound to the capture engine matches what the UI shows.
+    package static func confirmBinding(expected: AudioDeviceID?, actual: AudioDeviceID?) -> String? {
+        guard let expected else { return nil }
+        guard actual == expected else { return bindingFailedMessage }
+        return nil
+    }
+
+    private let defaultInputProvider: () -> AudioDeviceID?
+    private var activeResolver: (() -> AudioDeviceID?)?
     private var initialInput: AudioDeviceID?
     private var watch: Task<Void, Never>?
 
     package convenience init() { self.init(currentInput: Self.defaultInput) }
 
     init(currentInput: @escaping () -> AudioDeviceID?) {
-        self.currentInput = currentInput
+        self.defaultInputProvider = currentInput
     }
 
     package var isCurrent: Bool {
-        guard let initialInput else { return false }
-        return currentInput() == initialInput
+        guard let initialInput, let activeResolver else { return false }
+        return activeResolver() == initialInput
     }
 
     @discardableResult
     package func start(onInterruption: @escaping @MainActor () -> Void) -> Bool {
+        start(targetDevice: defaultInputProvider, onInterruption: onInterruption)
+    }
+
+    /// Watches the exact input device selected for this capture. Never falls back to another input.
+    @discardableResult
+    package func start(
+        targetDevice: @escaping () -> AudioDeviceID?,
+        onInterruption: @escaping @MainActor () -> Void
+    ) -> Bool {
         stop()
-        guard let input = currentInput() else { return false }
+        guard let input = targetDevice() else { return false }
         initialInput = input
+        activeResolver = targetDevice
         watch = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
@@ -56,6 +92,40 @@ package final class VoiceInputDeviceMonitor {
         watch?.cancel()
         watch = nil
         initialInput = nil
+        activeResolver = nil
+    }
+
+    /// Resolves a saved CoreAudio device UID to a live input device ID, or nil when unplugged/missing.
+    package static func inputDevice(forUID uid: String) -> AudioDeviceID? {
+        guard !uid.isEmpty else { return nil }
+        return availableInputDevices().first(where: { $0.id == uid })?.audioDeviceID
+    }
+
+    /// Binds an AVAudioEngine's input node to a specific CoreAudio device and verifies the binding.
+    package static func bindInputDevice(_ deviceID: AudioDeviceID, to engine: AVAudioEngine) -> Bool {
+        guard deviceID != kAudioObjectUnknown, isAlive(deviceID), hasInputChannels(deviceID),
+              let audioUnit = engine.inputNode.audioUnit else { return false }
+        var target = deviceID
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioUnitSetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &target,
+            size
+        ) == noErr else { return false }
+        var actual = AudioDeviceID(kAudioObjectUnknown)
+        var actualSize = size
+        guard AudioUnitGetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &actual,
+            &actualSize
+        ) == noErr else { return false }
+        return actual == deviceID
     }
 
     private static func defaultInput() -> AudioDeviceID? {

@@ -75,6 +75,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case voiceUnavailable(String)
     case voiceFeedback(String)
     case voiceDraftOffer(recording: UUID, command: VoiceDraftCommand)
+    case liveTranscript(text: String, isFinal: Bool)
     case voiceOut(pcm16: Data, seq: UInt32)
     case observationHeld(generation: UInt64, reason: String)
     case plannerModelSwitch(id: UUID, status: String, model: PlannerModelSelection?, code: String?)
@@ -269,6 +270,16 @@ public enum BrainServerEvent: Sendable, Equatable {
                   let id = data["command"] as? String, let command = VoiceDraftCommand(rawValue: id)
             else { return nil }
             return .voiceDraftOffer(recording: recording, command: command)
+        case "live.transcript":
+            guard let isFinal = data["final"] as? Bool else { return nil }
+            if isFinal {
+                // Final/clear signal empties the live preview only; never delivers final text from this event.
+                return .liveTranscript(text: "", isFinal: true)
+            }
+            guard let text = (data["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty
+            else { return nil }
+            return .liveTranscript(text: text, isFinal: false)
         case "observation.held":
             let gen = (data["capture_generation"] as? NSNumber)?.uint64Value ?? 0
             let reason = (data["reason"] as? String) ?? CaptureInvalidationReason.captureHeld.rawValue

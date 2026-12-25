@@ -9,7 +9,15 @@ from enum import Enum
 
 from ..guardrails import VoiceEvidence
 from ..instant import match_instant_command
-from ..multilingual import correction_date, detect_language, is_urgent_stop, split_wake_prefix, written_reply
+from ..multilingual import (
+    ambiguous_relative_date,
+    correction_date,
+    detect_language,
+    is_urgent_stop,
+    split_wake_prefix,
+    written_reply,
+)
+from ..risk_words import contains_risk_category, is_consequential_request, matches_confirm_label
 
 
 class VoiceIntentKind(str, Enum):
@@ -59,12 +67,12 @@ _COMMAND_START = re.compile(
     r"^(?:(?:please|कृपया) )?"
     r"(?:(?:open|launch|click|scroll|move|minimize|maximize|find|search|show|close|read) \S.+|"
     r"(?:save|undo|clear overlay)(?: it| that)?|"
-    r"(?:खोलो|दिखाओ|ढूँढो|खोजो|kholo|dikhao|dhundho) \S.+)",
+    r"(?:खोलो|दिखाओ|ढूँढो|ढूंढो|खोजो|kholo|dikhao|dhundho|khojo) \S.+)",
     re.I,
 )
 _COMMAND_END = re.compile(
-    r"^\S.+ (?:खोलो|खोल दो|दिखाओ|बंद करो|सेव करो|खोजो|ढूँढो|"
-    r"kholo|khol do|dikhao|band karo|save karo|dhundho|scroll karo)$", re.I,
+    r"^\S.+ (?:खोलो|खोल दो|दिखाओ|बंद करो|सेव करो|खोजो|ढूँढो|ढूंढो|स्क्रॉल करो|"
+    r"kholo|khol do|dikhao|band karo|save karo|dhundho|khojo|scroll karo)$", re.I,
 )
 _COMPOUND_COMMAND = re.compile(
     r"\b(?:and|or|then|aur|phir)\b|(?:^| )(?:और|या|फिर)(?: |$)|[;\n]", re.I,
@@ -75,10 +83,47 @@ _UNRESOLVED_TARGET = re.compile(
     r"(?:it|this|that|something|things?|whatever|the (?:app|button|file|window|thing))|"
     r"(?:ये|वो|इसे|उसे|यह|वह|ye|woh|isko|usko) (?:खोलो|दिखाओ|kholo|dikhao))$", re.I,
 )
-_CONSEQUENTIAL_REQUEST = re.compile(
-    r"^(?:please[, ]+)?(?:send|publish|post|delete|buy|purchase|pay|transfer|submit)\s+\S", re.I,
-)
 _COMMAND_NEGATION = re.compile(r"(?:^| )(?:नहीं|मत|nahi|nahin|mat)$", re.I)
+# Explicitly supported reversible commands that contain words also present in the broad button-risk table.
+_CLEAR_OVERLAY_COMMAND = re.compile(r"^(?:(?:please|कृपया) )?clear overlay$", re.I)
+_CLOSE_APP_COMMAND = re.compile(r"^(?:(?:please|कृपया) )?(\S+(?:\s+\S+)?)\s+(?:बंद करो|band karo)$", re.I)
+_BLOCKED_CLOSE_TARGETS = frozenset({"all", "everything", "sab", "सब", "account", "खाता", "file", "फ़ाइल", "फाइल"})
+_READ_ONLY_COMMAND = re.compile(
+    r"^(?:(?:please|कृपया) )?(?:"
+    # Verb first: "show my order status", "dikhao order status".
+    r"(?:open|find|search|read|show|scroll|खोलो|दिखाओ|खोजो|ढूँढो|ढूंढो|kholo|dikhao|khojo|dhundho) \S.+|"
+    # Verb last: "order status dikhao", "payment receipt खोलो".
+    r"\S.*? (?:खोलो|खोल दो|दिखाओ|खोजो|ढूँढो|ढूंढो|स्क्रॉल करो|"
+    r"kholo|khol do|dikhao|khojo|dhundho|scroll karo))$",
+    re.I,
+)
+# Hindi and Hinglish negate or chain an action before the closing verb ("mat dikhao", "karke dikhao").
+_READ_ONLY_BLOCKER = re.compile(
+    r"(?:^| )(?:नहीं|मत|न|ना|nahi|nahin|mat|na|कर|करके|करो|करें|kar|karke|karo|karein)(?= |$)", re.I,
+)
+# The "karo" that belongs to the scroll verb itself is not a chained action.
+_SCROLL_VERB_END = re.compile(r" (?:scroll karo|स्क्रॉल करो)$", re.I)
+
+
+def _is_explicitly_supported_safe_command(clean: str) -> bool:
+    if _CLEAR_OVERLAY_COMMAND.fullmatch(clean):
+        return True
+    if (
+        _READ_ONLY_COMMAND.fullmatch(clean)
+        and not _COMPOUND_COMMAND.search(clean)
+        and not _READ_ONLY_BLOCKER.search(_SCROLL_VERB_END.sub("", clean))
+        and not contains_risk_category(clean, "delete", "send", "password")
+    ):
+        return True
+    match = _CLOSE_APP_COMMAND.fullmatch(clean)
+    if not match:
+        return False
+    target = match.group(1)
+    # Require the target itself to be free of any risk word (e.g. account, UPI, payment, खाता).
+    return (
+        not matches_confirm_label(target)
+        and not any(word.casefold() in _BLOCKED_CLOSE_TARGETS for word in target.split())
+    )
 
 
 # These messages remain written-only and describe the next step without
@@ -126,9 +171,16 @@ def classify_utterance(
     if not (awake or context.push_to_talk or context.dictating or lesson_turn):
         return confirm("voice_gate_closed")
     # An exact risky verb or unresolved target can only tighten the route.
-    # Dictation without an address remains literal and still needs full evidence.
+    # Dictation without an address, recognized lesson turns, and explicitly supported
+    # clear-overlay / app-close forms are exempt from the broad control-label table.
     if (awake or context.push_to_talk) and (
-        _UNRESOLVED_TARGET.fullmatch(clean) or _CONSEQUENTIAL_REQUEST.match(clean)
+        _UNRESOLVED_TARGET.fullmatch(clean)
+        or (
+            not _DICTATION_PREFIX.match(text)
+            and not (lesson_turn and not context.dictating)
+            and not _is_explicitly_supported_safe_command(clean)
+            and is_consequential_request(clean)
+        )
     ):
         return confirm("requires_written_confirmation")
     if reason := context.evidence.rejection_reason():
@@ -164,6 +216,21 @@ def classify_utterance(
             language, "Checking the remaining steps.", "बाकी चरण जाँच रहा हूँ।",
             "Baaki steps check kar raha hoon.",
         ), "date_correction", payload=day)
+
+    if ambig := ambiguous_relative_date(clean):
+        if ambig == "kal":
+            return VoiceIntent(VoiceIntentKind.WRITTEN_CONFIRMATION, language, written_reply(
+                language,
+                "Do you mean yesterday or tomorrow? Please type the date.",
+                "क्या आपका मतलब बीता कल है या आने वाला कल? कृपया तारीख़ लिखें।",
+                "Beeta kal ya aane wala kal? Kripya exact date likhein.",
+            ), "ambiguous_relative_date")
+        return VoiceIntent(VoiceIntentKind.WRITTEN_CONFIRMATION, language, written_reply(
+            language,
+            "Do you mean the day before yesterday or the day after tomorrow? Please type the date.",
+            "क्या आपका मतलब बीता परसों है या आने वाला परसों? कृपया तारीख़ लिखें।",
+            "Beeta parso ya aane wala parso? Kripya exact date likhein.",
+        ), "ambiguous_relative_date")
 
     if (not directed or clean.endswith("?") or TRAILING_INCOMPLETE_RE.search(clean)
             or _COMMAND_NEGATION.search(clean)):

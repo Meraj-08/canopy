@@ -967,7 +967,6 @@ class BrainSession:
         destination = normalize_app(cmd) if cmd.kind == CommandKind.OPEN else None
         if cmd.kind == CommandKind.OPEN and destination is None:
             record_outcome(cmd_id, False, failed_reason="blocked")
-            record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
         # A provider may catch CancelledError and still return a proposal.
         if self.stopped or asyncio.current_task().cancelling():
@@ -1463,7 +1462,7 @@ class BrainSession:
             )
             if isinstance(exc, SubscriptionError):
                 task.status = "blocked"
-                task.summary = f"Subscription planner unavailable ({exc.code})."
+                task.summary = (exc.detail if exc.code == "host_refused" else f"Subscription planner unavailable ({exc.code}).")
                 return {"task": task.to_dict(), "results": [], "route": "planner",
                         "provider_error": exc.code, "budget": self.budget.report()}
             if isinstance(exc, ImageRouteError):
@@ -2244,6 +2243,15 @@ class CanopyBrainServer:
             # No target observation or native grant was admitted for this feedback.
             await emit("error", {"code": "voice_feedback", "message": message})
 
+        async def voice_partial(text: str) -> None:
+            # Live words are preview-only; final text is always shown before sending.
+            if session.mic_authorized and not session.stopped and text:
+                await emit("live.transcript", {"text": text, "final": False})
+
+        async def voice_partial_clear() -> None:
+            if not session.stopped:
+                await emit("live.transcript", {"text": "", "final": True})
+
         async def voice_dictation(text: str, context: VoiceContext) -> None:
             nonlocal worker
             if not session.mic_authorized or current_lesson:
@@ -2314,6 +2322,8 @@ class CanopyBrainServer:
                 on_draft_offer=draft_offer if can_offer_draft else None,
                 on_stop=spoken_stop,
                 on_dictation=voice_dictation,
+                on_partial=voice_partial,
+                on_partial_clear=voice_partial_clear,
                 stt=recognizer,
                 local_only=session.local_only,
                 egress=session.egress,

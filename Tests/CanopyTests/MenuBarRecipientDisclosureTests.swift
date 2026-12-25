@@ -55,7 +55,7 @@ struct MenuBarRecipientDisclosureTests {
         #expect(disclosure.headline == "Ready · shares when you ask")
         #expect(disclosure.plannerLabel == "OpenRouter (downstream host)")
         #expect(disclosure.fallbackLabel == "Fallback: Anthropic")
-        #expect(disclosure.footnote?.contains("Dry run") == true)
+        #expect(disclosure.footnote == nil)
     }
 
     @Test func everyPossibleRecipientIsNamedBeforeAndDuringFallback() {

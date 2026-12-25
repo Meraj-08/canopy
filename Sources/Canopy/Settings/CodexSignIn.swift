@@ -1,0 +1,51 @@
+import AppKit
+import CanopyBrainClient
+import SwiftUI
+
+@MainActor
+final class CodexSignIn: ObservableObject {
+    @Published private(set) var code: String?
+    private var task: Task<Void, Error>?
+
+    func run(root: URL) async throws {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 350),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        panel.title = "Canopy · ChatGPT sign-in"
+        panel.isRestorable = false
+        panel.sharingType = .none
+        panel.hidesOnDeactivate = false
+        panel.contentView = NSHostingView(rootView: DeviceView(flow: self))
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
+        defer {
+            panel.orderOut(nil)
+            panel.contentView = nil
+            code = nil
+            task = nil
+        }
+        let job = Task {
+            try await CodexDevice.run(root: root) { [weak self] in self?.code = $0 }
+        }
+        task = job
+        try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
+    }
+
+    private struct DeviceView: View {
+        @ObservedObject var flow: CodexSignIn
+
+        var body: some View {
+            VStack(spacing: 16) {
+                Text("Sign in to ChatGPT for Canopy").font(.title2.bold())
+                Text("You may need to enable device code login under Security in ChatGPT settings.")
+                if let code = flow.code {
+                    Text("Enter this code only at the address below. Never share it.")
+                    Text(code).font(.system(size: 28, weight: .semibold, design: .monospaced)).privacySensitive()
+                    Link(CodexDevice.page, destination: URL(string: CodexDevice.page)!)
+                } else {
+                    ProgressView("Checking Codex…")
+                }
+                Button("Stop") { flow.task?.cancel() }.keyboardShortcut(.cancelAction)
+            }.multilineTextAlignment(.center).padding(24).frame(width: 480, height: 350)
+        }
+    }
+}

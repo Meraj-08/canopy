@@ -104,7 +104,7 @@ package struct PairedObservationPayload: Encodable, Equatable {
 
 /// Kernel identity of the actual socket peer, including its process version.
 /// A credential on its own cannot inherit another process's observation grant.
-struct PairedObservationPeer: Equatable, Sendable {
+package struct PairedObservationPeer: Equatable, Sendable {
     let auditIdentity: Data
 
     init?(socket: Int32) {
@@ -115,7 +115,7 @@ struct PairedObservationPeer: Equatable, Sendable {
         auditIdentity = withUnsafeBytes(of: &token) { Data($0) }
     }
 
-    init(auditIdentity: Data) { self.auditIdentity = auditIdentity }
+    package init(auditIdentity: Data) { self.auditIdentity = auditIdentity }
 }
 
 @MainActor
@@ -147,11 +147,16 @@ package final class PairedObservationConsent: ObservableObject {
 
     package init() {}
 
-    func registerPeer(_ peer: PairedObservationPeer, caller: String) {
-        if let pair = pairs[caller], pair.peer == peer || pair.permission != nil { return }
+    /// A grant belongs to one process. A different peer for the same caller
+    /// starts off again. Returns the agent whose grant was dropped, if any.
+    @discardableResult
+    package func registerPeer(_ peer: PairedObservationPeer, caller: String) -> UUID? {
+        let previous = pairs[caller]
+        if previous?.peer == peer { return nil }
         let label = "Paired agent " + String(caller.prefix(8)).uppercased()
         pairs[caller] = Pair(peer: peer, label: label)
         refresh()
+        return previous?.permission == nil ? nil : previous?.id
     }
 
     package func setAllowed(_ allowed: Bool, for id: UUID) {

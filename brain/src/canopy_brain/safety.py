@@ -23,6 +23,7 @@ from typing import Any
 from .commands import (VIEW_COMMAND, Command, CommandKind, REVIEWED_GESTURES, SLIDER_PERCENT,
                        is_selection_shortcut, valid_gesture)
 from .goal_check import APP_NAMES
+from .risk_words import RiskLabelMatcher
 from .secret_text import bare_prompt, label_has_value, mask_values, sensitive_lines, split_marker
 from .protocol import AXElement, ExecutionMode
 
@@ -65,11 +66,9 @@ CONFIRM_KEY_COMBOS = frozenset({
     "ctrl+alt+delete",
 })
 
-# Element labels that indicate external sends, deletes, or financial actions
-CONFIRM_ELEMENT_LABELS = re.compile(
-    r"\b(send|post|publish|delete|remove|trash|erase|pay|purchase|buy|checkout|transfer|submit|wire|confirm order|quit)\b",
-    re.IGNORECASE,
-)
+# Element labels that indicate external sends, deletes, financial actions, or credentials
+# in English, Hindi (Devanagari), and Hinglish (Latin), mirroring ActionRisk.swift.
+CONFIRM_ELEMENT_LABELS = RiskLabelMatcher()
 
 SENSITIVE_APP_NAMES = frozenset({
     "1password",

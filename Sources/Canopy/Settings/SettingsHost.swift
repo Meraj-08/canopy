@@ -60,6 +60,7 @@ final class SettingsHost: ObservableObject {
         var sources = [session.objectWillChange.eraseToAnyPublisher(), session.voiceChoice.objectWillChange.eraseToAnyPublisher(),
                        session.appNotes.objectWillChange.eraseToAnyPublisher(),
                        session.claudeExternalAgent.objectWillChange.eraseToAnyPublisher(),
+                       session.pairedObservationConsent.objectWillChange.eraseToAnyPublisher(),
                        connections.objectWillChange.eraseToAnyPublisher(), permissions.objectWillChange.eraseToAnyPublisher(),
                        choices.objectWillChange.eraseToAnyPublisher(), login.objectWillChange.eraseToAnyPublisher(),
                        updates.objectWillChange.eraseToAnyPublisher()]
@@ -73,6 +74,7 @@ final class SettingsHost: ObservableObject {
     /// The window opened, or came back.
     func open() {
         login.refresh()
+        session.voiceChoice.refreshMicrophones()
         content.hasActivity = hasActivity()
         if !connections.isChecking { connections.look() }
         Task { await session.voiceChoice.inspect() }
@@ -102,7 +104,7 @@ final class SettingsHost: ObservableObject {
         next.shortcutNote = shortcut.flatMap { $0.preferred != .disabled && $0.active != $0.preferred ? $0.status : nil }
         next.holdToTalk = shortcut?.holdEnabled ?? false
         next.pointer = saved.driveConsent
-        next.speed = saved.cursorSpeed.flatMap(SettingsContent.Speed.init(rawValue:)) ?? .normal
+        next.speed = SettingsContent.Speed(storedValue: saved.cursorSpeed) ?? .standard
         next.steady = PointerTolerance(storedValue: defaults.object(forKey: PointerTolerance.defaultsKey)) == .assistive
         next.language = SettingsContent.Language(voice.selection.language)
         next.speech = switch voice.selection.provider { case .typing: .off; case .apple: .apple; case .whisper: .whisper }
@@ -112,7 +114,39 @@ final class SettingsHost: ObservableObject {
         next.whisperBusy = voice.busy
         next.canDownloadWhisper = voice.helper != nil
         next.voiceNote = voice.helper == nil && !next.whisperInstalled ? "This copy of Canopy came without the Whisper tool." : voice.status.isEmpty ? nil : voice.status
+        if voice.showsMicrophoneChoice {
+            next.microphones = voice.availableMicrophones.map {
+                SettingsContent.MicrophoneOption(id: $0.id, name: $0.name)
+            }
+            if let uid = voice.selectedMicrophoneUID,
+               !next.microphones.contains(where: { $0.id == uid }) {
+                next.microphones.append(
+                    SettingsContent.MicrophoneOption(
+                        id: uid,
+                        name: "\(voice.selectedMicrophoneName ?? "Saved microphone") (Unavailable)"
+                    )
+                )
+            }
+            next.microphone = voice.selectedMicrophoneUID
+            next.microphoneNote = voice.microphoneStatusMessage.isEmpty ? nil : voice.microphoneStatusMessage
+        } else {
+            next.microphones = []
+            next.microphone = nil
+            next.microphoneNote = nil
+        }
         next.externalTools = session.claudeExternalAgent.optInEnabled
+        next.pairedAgents = session.pairedObservationConsent.agents.map {
+            SettingsContent.PairedAgentRow(id: $0.id, label: $0.label, allowed: $0.allowed)
+        }
+        next.pairedObservationBlock = if session.preferences.unreadable {
+            "Canopy couldn’t read your settings, so observation is paused."
+        } else if session.conversations.isPrivate || session.progressPrivate {
+            "Private tasks aren’t saved in History, so observation is paused."
+        } else if session.plannerLocalOnly {
+            "Keep everything on this Mac is on, so observation is paused."
+        } else {
+            nil
+        }
         next.notes = session.appNotes.library.map { [$0.name] } ?? []
         next.updateNote = Self.words(updates.state)
         next.checkingUpdate = updates.state == .checking
@@ -131,6 +165,8 @@ final class SettingsHost: ObservableObject {
         case .found: .results(connections.entries.map(\.row))
         }
         next.plans = Set(connections.entries.filter { $0.kind == .plan }.map(\.id)).union(ModelIdentity.plans.keys)
+        next.codexMessage = connections.codexMessage
+        next.keptSignIns = connections.keptSignIns
         next.toolsUnverified = Set(connections.entries.filter(\.toolsUnverified).map(\.id))
         next.modelNotes = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.note.map { (entry.id, $0) } })
         next.creditNotices = Dictionary(uniqueKeysWithValues: connections.entries.compactMap { entry in entry.charge.map { (entry.id, $0) } })
@@ -158,11 +194,18 @@ final class SettingsHost: ObservableObject {
         }
         next.agreements = Set([main, session.plannerFallback].compactMap { $0 }.filter(ModelIdentity.isPlan)
             .compactMap { ModelIdentity($0).company }).sorted()
+        // The panel's picker can choose a plan too, so hide stale ending messages once it is in use again.
+        let inUse = connections.hidesMessageWhenInUse
+            && (connections.messagePlan.map { next.agreements.contains($0.recipient) } ?? false)
+        next.planMessage = inUse ? nil : connections.planMessage
+        next.endingPlans = connections.endingCompanies
+        next.unfinishedDisconnects = Set(connections.unfinished.filter { $0.value.contains(.disconnect) }.keys)
+        next.unfinishedPlans = Set(connections.unfinished.keys)
     }
 
     /// Plans have one row. Other models have one row each.
     private static func row(_ model: PlannerModelSelection) -> String {
-        ModelIdentity.isPlan(model) ? model.routeID : model.providerSpec
+        ModelIdentity.isPlan(model) ? ModelAccountCheck.canonicalRoute(model.routeID) : model.providerSpec
     }
 
     private static func access(_ state: OnboardingPermission, _ permission: CanopyPermission) -> SettingsContent.Access {
@@ -207,7 +250,10 @@ final class SettingsHost: ObservableObject {
         }
         if next.holdToTalk != old.holdToTalk { shortcut?.setHoldEnabled(next.holdToTalk) }
         if next.pointer != old.pointer { save { $0.driveConsent = next.pointer } }
-        if next.speed != old.speed { save { $0.cursorSpeed = next.speed.rawValue } }
+        if next.speed != old.speed {
+            save { $0.cursorSpeed = next.speed.rawValue }
+            session.executor?.actionPace = session.preferences.effective.actionPace
+        }
         if next.limit != old.limit, next.limit.isFinite, (0.25...50).contains(next.limit) {
             save { $0.maxSpendUSD = next.limit }
             if !session.isRunning { session.maxUSD = session.preferences.value.maxSpendUSD }
@@ -216,6 +262,9 @@ final class SettingsHost: ObservableObject {
             defaults.set((next.steady ? PointerTolerance.assistive : .standard).rawValue, forKey: PointerTolerance.defaultsKey)
         }
         if next.speech != old.speech || next.language != old.language { applyVoice(next) }
+        if next.microphone != old.microphone, session.voiceChoice.showsMicrophoneChoice {
+            session.voiceChoice.selectMicrophone(next.microphone)
+        }
         if next.externalTools != old.externalTools {
             session.claudeExternalAgent.setOptIn(next.externalTools, liveSession: session)
         }
@@ -268,8 +317,11 @@ final class SettingsHost: ObservableObject {
         case .clearKeys: delete(.keys)
         case .removeKey(let company):
             if !connections.removeKey(for: company) { notice = "macOS couldn’t remove this key. Try again." }
-        case .removePlan(let company): connections.removePlan(company)
-        case .stopPlan: session.preferredPlannerModel.flatMap { ModelIdentity($0).company }.map(connections.removePlan)
+        case .removePlan(let company): connections.disconnect(company)
+        case .signOut(let plan): connections.signOut(plan)
+        case .stopPlan:
+            if let company = session.preferredPlannerModel.flatMap({ ModelIdentity($0).company }) { connections.disconnect(company) }
+        case .chooseAnotherModel: connections.chooseAnotherModel()
         case .refresh: connections.look()
         case .check(let row):
             if ModelAccountCheck(rawValue: row.id) != nil { connections.look(askAbout: row.id) }
@@ -300,6 +352,14 @@ final class SettingsHost: ObservableObject {
         case .downloadWhisper: session.voiceChoice.prepare(.base, download: true)
         case .cancelWhisper: session.voiceChoice.cancel()
         case .configureTools: sheet = .tools
+        case .setObservation(let id, let allowed):
+            if allowed && content.pairedObservationBlock != nil {
+                notice = content.pairedObservationBlock
+            } else if !session.setPairedObservationAllowed(allowed, for: id) {
+                notice = "Revoke the other paired agent before allowing this one."
+            }
+        case .revokeObservation(let id):
+            session.setPairedObservationAllowed(false, for: id)
         case .previewReport: sheet = .report
         case .activity: actions.activity()
         case .restart: Task { await session.restartHelper(); notice = "Canopy’s helper starts again with your next task."; refresh() }

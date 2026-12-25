@@ -609,7 +609,7 @@ public final class FirstRunSetupModel: ObservableObject {
            let decodedRoutes = try? JSONDecoder().decode([RouteRole: RoleRouteConfiguration].self, from: rawRoutes),
            decodedRoutes.count == RouteRole.allCases.count {
             self.roleRoutes = decodedRoutes.mapValues { route in
-                route.ownership == .builtInOffline ? RouteCatalog.noModel(for: route.role) : route
+                route.ownership == .noModel ? RouteCatalog.noModel(for: route.role) : route
             }
         } else {
             self.roleRoutes = RouteCatalog.defaultRoutes()
@@ -1027,7 +1027,7 @@ public final class FirstRunSetupModel: ObservableObject {
     private func currentPracticeConnectionKind() -> PracticeConnectionKind {
         if case .verified(let hs) = handshakeState,
            let planning = roleRoutes[.planning],
-           planning.ownership != .builtInOffline {
+           planning.ownership != .noModel {
             return .liveAuthenticatedBrain(sessionID: hs.sessionID)
         }
         return .simulationDryRun

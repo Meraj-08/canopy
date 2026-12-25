@@ -55,6 +55,7 @@ final class LiveSessionController: ObservableObject {
     let voiceChoice: VoiceChoice
     var requestedVoice: VoiceRoute?
     @Published var voiceDraftReview = VoiceDraftReview()
+    @Published var livePartialTranscript = ""
     var voiceDraftBinding: VoiceDraftBinding?
     var removeVoiceDraftFocus: (() -> Void)?
     var voiceDraftActivationObserver: NSObjectProtocol?
@@ -609,6 +610,7 @@ final class LiveSessionController: ObservableObject {
             if self.reviewedVoice.isActive { self.reviewedVoice.stop() }
         }
         reviewedVoice.resolve = { [weak self] in self?.voiceChoice.reviewed }
+        reviewedVoice.selectedMicrophoneUID = { [weak self] in self?.voiceChoice.selectedMicrophoneUID }
         reviewedVoice.onEnd = { [weak self] in self?.reviewStop.removeEscapeMonitors() }
         reviewedVoice.contextGuard = { [weak self] in
             guard let self else { return { false } }

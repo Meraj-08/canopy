@@ -18,6 +18,42 @@ struct PlannerModelTests {
         }
     }
 
+    @Test func onlySafeWordsFromAFailedSignInReachTheScreen() throws {
+        func problem(_ detail: String?, code: String = "auth_required") throws -> String? {
+            var report: [String: Any] = ["schema_version": 1, "route_id": "grok-acp", "code": code,
+                                         "models": [String](), "no_paid_fallback": false]
+            report["detail"] = detail
+            return try PlannerProviderReport.decode(JSONSerialization.data(withJSONObject: report), for: "grok-acp").problem
+        }
+        #expect(try problem("Update Grok and try again.") == "Update Grok and try again.")
+        #expect(try problem("Completed.", code: "signed_in") == nil)
+        for unsafe in [nil, "", "Open https://x.ai/?code=1", "Missing /Users/me/.grok/auth.json", "me@example.com is signed out",
+                       "Bad token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9abc", "one\ntwo", #"{"error":1}"#,
+                       String(repeating: "word ", count: 60)] {
+            #expect(try problem(unsafe) == nil)
+        }
+    }
+
+    @Test func failedSignInKeepsItsReasonAndNoiseOnStderrDoesNotBreakTheReport() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let launcher = root.appendingPathComponent(".venv/bin/python3")
+        try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fixture = #"""
+        #!/bin/sh
+        echo "secret progress for /Users/me" >&2
+        printf '%s' '{"schema_version":1,"route_id":"grok-acp","code":"auth_timeout","detail":"Sign-in timed out. Try again.","models":[],"no_paid_fallback":false}'
+        exit 1
+        """#
+        try Data(fixture.utf8).write(to: launcher)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        for action in [PlannerProviderUtility.Action.login, .logout] {
+            let report = try await PlannerProviderUtility.run(action, routeID: "grok-acp", repoRoot: root)
+            #expect(report.code == "auth_timeout")
+            #expect(report.problem == "Sign-in timed out. Try again.")
+        }
+    }
+
     @Test func loginUsesVersionedUtilityWithoutPassingCanopySecrets() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -266,11 +266,30 @@ def _parse_ref(tok: str) -> int | None:
     return None
 
 
+def _literal(rest: str) -> str | None:
+    """Text to type exactly as meant, or None when shell quoting has to decide.
+
+    Shell rules drop apostrophes from unquoted text and keep curly quotes and
+    \\n as characters, so all three would write the wrong words.
+    """
+    if match := re.fullmatch(r'"((?:[^"\\]|\\.)*)"', rest):
+        return re.sub(r'\\([n"\\])', lambda m: "\n" if m[1] == "n" else m[1], match[1])
+    if match := re.fullmatch("“([^“”]*)”", rest):
+        return match[1].replace("\\n", "\n")
+    return rest if rest and rest[0] not in "\"'“" else None
+
+
 def parse_command(line: str) -> Command | None:
     """Parse a single command line into a structured Command. Returns None for blanks/comments."""
     stripped = line.strip()
     if not stripped or stripped.startswith("#") or stripped.startswith("//"):
         return None
+    if match := re.match(r"(?:(type)|(ax_set)\s+#(\d{1,5}))\s+(.+)", stripped, re.I | re.S):
+        text = _literal(match[4])
+        if text is not None and match[1]:
+            return Command(CommandKind.TYPE, stripped, {"text": text})
+        if text is not None:
+            return Command(CommandKind.AX_SET, stripped, {"value": text}, element_ref=int(match[3]))
     try:
         tokens = shlex.split(stripped)
     except ValueError as exc:

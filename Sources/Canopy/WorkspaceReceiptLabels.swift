@@ -41,7 +41,7 @@ extension ConversationEntry {
         }
     }
 
-    var workspaceMode: String { mode == "dry-run" ? "Dry run" : mode.capitalized }
+    var workspaceMode: String { mode == "dry-run" ? "Preview only, nothing was changed" : mode.capitalized }
 }
 
 extension ConversationStep.Verification {

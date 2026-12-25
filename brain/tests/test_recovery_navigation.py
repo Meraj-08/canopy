@@ -18,12 +18,24 @@ class NavigationTests(GeneralActFixture):
             yield "local:fixture", 'advance 1 open "Notes"', 0
 
         self.s.router.stream_plan_lines = stream
-        task = await self.run_goal(["incomplete"], [self.opened, (verified(), [])], self.goal)
+        task = await self.run_goal(["incomplete"] * 2, [self.opened, (verified(), [])], self.goal)
         self.assertEqual([c["kind"] for c in self.commands], ["open", "ax_press"])
         self.assertEqual(self.commands[1]["element"], 7)
         self.assertEqual(len({p["permit_id"] for p in self.permits}), 2)
         self.assertEqual(task["status"], "unverified")
         self.assertIn("receipts", self.prompts[0])
+
+    async def test_only_the_first_line_can_opt_in(self):
+        sent_lines = iter((['open "Notes"', 'advance 2 open "Notes"'], ['say "Check target"']))
+
+        async def stream(**kw):
+            for line in next(sent_lines):
+                yield "local:fixture", line, 0
+
+        self.s.router.stream_plan_lines = stream
+        task = await self.run_goal([], [self.opened], self.goal)
+        self.assertEqual([c["kind"] for c in self.commands], ["open"])
+        self.assertEqual(task["status"], "handoff")
 
     async def test_private_window_stops_local_continuation(self):
         self.opened[1].append(button(8, "PIN 4821", "AXStaticText"))

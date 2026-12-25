@@ -165,7 +165,9 @@ async def check(request: dict, *, transport=None, on_reserve=None) -> dict:
                 reply = await _http_reply(adapter, transport, result, reserved_usd, on_reserve)
         return dict(result, code="answered" if reply.strip() == _EXPECTED else "unverified")
     except SubscriptionError as exc:
-        code = exc.code if exc.code in {"quota_exhausted", "quota_unknown", "auth_required",
+        if exc.code in {"host_refused", "account_address_unsupported"}:
+            return dict(result, code=exc.code, message=exc.detail)
+        code = exc.code if exc.code in {"quota_exhausted", "quota_unknown", "auth_required", "access_suspended",
                                         "billing_unverified", "key_override_unknown", "tools_unverified", "timeout"} else "unverified"
     except p.BudgetExceededError:
         code = "budget_exceeded"

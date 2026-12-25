@@ -20,6 +20,7 @@ from .egress import EgressPolicy
 from .guardrails import PrivacyShieldScrubber, normalize_obfuscated_text
 from .multilingual import correction_date, is_urgent_stop
 from .providers import BudgetExceededError, BudgetGuard, SharingOffError
+from .risk_words import HighRiskTextMatcher, matches_action_or_shell_risk
 from .safety import PrivacyShield
 
 
@@ -55,10 +56,7 @@ ACTIONABLE_SPEECH_RE = re.compile(
     re.IGNORECASE,
 )
 
-HIGH_RISK_TEXT_RE = re.compile(
-    r"\b(delete|erase|rm\s+-rf|send\s+(email|message)|transfer|pay|purchase|wire|submit\s+order|drop\s+table)\b",
-    re.IGNORECASE,
-)
+HIGH_RISK_TEXT_RE = HighRiskTextMatcher()
 
 
 # Never add IS_FOR_ME. Speech that may not be meant for Pip is only judged on this Mac.
@@ -228,6 +226,13 @@ class DecisionEngine:
             label = _text(context, "element_label")
             if not line:
                 raise ValueError("Missing action")
+            head = line.split(maxsplit=1)[0].lower()
+            if head in ("type", "ax_set"):
+                # Send/delete/pay words escalate typed edits to review; credential words
+                # (which review_edit cannot display) are checked on target labels and on the Mac.
+                if HIGH_RISK_TEXT_RE.search(label) or matches_action_or_shell_risk(line):
+                    return True, 0.93, "high_risk_pattern_detected"
+                return False, 0.90, "low_risk_local_action"
             if HIGH_RISK_TEXT_RE.search(f"{line} {label}"):
                 return True, 0.93, "high_risk_pattern_detected"
             return False, 0.90, "low_risk_local_action"

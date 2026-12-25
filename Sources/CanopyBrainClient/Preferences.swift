@@ -36,6 +36,9 @@ public final class Preferences: ObservableObject {
         var savedInputs: Data?
         var savedRoutes: Data?
         public var cursorSpeed: String?
+        public var actionPace: CursorSpeedPreset {
+            CursorSpeedPreset.parse(cursorSpeed) ?? .standard
+        }
         public var autoStartBrain: Bool?
         public var localOnly = true
         public var driveConsent = false
@@ -88,11 +91,11 @@ public final class Preferences: ObservableObject {
             let own = preferred == nil ? paired : [preferred?.providerSpec, fallback?.providerSpec].compactMap { $0 }
             personal = own
             providers = own + paired.filter { !own.contains($0) }
-            let names = ["openai": "OpenAI", "codex-acp": "OpenAI", "anthropic": "Anthropic",
+            let names = ["openai": "OpenAI", "codex-app-server": "OpenAI", "anthropic": "Anthropic",
                          "gemini": "Google", "antigravity-acp": "Google", "grok-acp": "xAI"]
             var found: [String] = []
             for spec in providers where !Self.local(spec) {
-                guard let model = PlannerModelSelection(providerSpec: spec), let name = names[model.routeID] else {
+                guard let model = PlannerModelSelection(providerSpec: spec), let name = names[ModelAccountCheck.canonicalRoute(model.routeID)] else {
                     companies = nil
                     confirmed = false
                     return
@@ -102,7 +105,7 @@ public final class Preferences: ObservableObject {
             companies = found
             // A previous prompt could omit paired recipients. Never infer their consent.
             let legacy = own.prefix(1).compactMap {
-                PlannerModelSelection(providerSpec: $0).flatMap { names[$0.routeID] }
+                PlannerModelSelection(providerSpec: $0).flatMap { names[ModelAccountCheck.canonicalRoute($0.routeID)] }
             }
             confirmed = !record.localOnly && Set(found).isSubset(of: record.confirmedCompanies ?? legacy)
         }
@@ -124,6 +127,10 @@ public final class Preferences: ObservableObject {
                   Self.valid(record), Self.legacyTypesAreValid(defaults) else { unreadable = true; return }
             saved = data
             value = record
+            if let rawSpeed = record.cursorSpeed, let migrated = CursorSpeedPreset.parse(rawSpeed),
+               migrated.rawValue != rawSpeed {
+                record.cursorSpeed = migrated.rawValue
+            }
             respectRevocations(&record)
             normalizeModels(&record)
             if defaults.bool(forKey: Self.completedKey), record.step != .finished {
@@ -152,7 +159,9 @@ public final class Preferences: ObservableObject {
             record.step = .finished
         }
         record.autoStartBrain = defaults.object(forKey: "canopy.autoStartBrain") as? Bool
-        record.cursorSpeed = defaults.string(forKey: "canopy.cursorSpeed")
+        record.cursorSpeed = defaults.string(forKey: "canopy.cursorSpeed").map {
+            CursorSpeedPreset.parse($0)?.rawValue ?? $0
+        }
         record.savedInputs = defaults.data(forKey: FirstRunSetupModel.inputPrefsDefaultsKey)
         record.savedRoutes = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey)
         record.localOnly = Self.localOnly(defaults)
@@ -187,7 +196,7 @@ public final class Preferences: ObservableObject {
         record.setupProgress = nil
         guard old.autoResume else { record.step = .finished; record.draft = nil; return true }
         let routes = old.routes.mapValues { route in
-            route.ownership == .builtInOffline ? RouteCatalog.noModel(for: route.role) : route
+            route.ownership == .noModel ? RouteCatalog.noModel(for: route.role) : route
         }
         var proposal = Proposal(model: routes[.planning]?.providerSpec, localOnly: old.localOnly ?? true,
                                 maxSpendUSD: old.cap, inputs: old.inputs)
