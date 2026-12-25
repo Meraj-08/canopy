@@ -550,6 +550,11 @@ final class LiveSessionController: ObservableObject {
         )
     }
 
+    func showAgentCursorBeforeExecute(for action: DesktopAction, reviewGestureInstalled: Bool) {
+        guard !reviewGestureInstalled else { return }
+        showAgentCursor(for: action)
+    }
+
     func dismissAgentCursorIfNotSent(_ result: DesktopResult) {
         if result.dispatchCertainty == .notSent,
            agentCursor.lifecycle.state.isActive || agentCursor.isVisible {

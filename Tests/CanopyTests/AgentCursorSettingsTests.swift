@@ -219,4 +219,29 @@ struct AgentCursorSettingsTests {
         session.dismissAgentCursorIfNotSent(.success("Clicked"))
         #expect(session.agentCursor.lifecycle.state == .click)
     }
+
+    @Test func unconfirmedGeneralDriveActionShowsCursorEvenWhenConfirmActionIsInstalled() throws {
+        let (_, conversations, session, _, folder, _) = try makeHarness()
+        defer {
+            conversations.close()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        session.authority = authority
+        session.activeMode = .drive
+        #expect(session.preferences.update { $0.driveConsent = true; $0.showAgentCursor = true })
+
+        let action = try makeAction(kind: "click", x: 300, y: 220)
+        // With reviewGesture not installed (even when confirmAction is installed for general Drive),
+        // the cursor must appear for unconfirmed actions.
+        session.showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: false)
+        #expect(session.agentCursor.lifecycle.state == .click)
+
+        // When reviewGesture is installed, showing is deferred until gesture approval succeeds.
+        session.agentCursor.dismiss(.hidden)
+        session.showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: true)
+        #expect(session.agentCursor.lifecycle.state == .hidden)
+    }
 }

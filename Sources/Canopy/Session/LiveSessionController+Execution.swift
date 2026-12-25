@@ -116,6 +116,7 @@ extension LiveSessionController {
             executor.confirmAction = { [weak self, weak executor] request, valid in
                 guard let self, let executor, executor.generalConsent?() == true, valid() else { return false }
                 if executor.requiresEditDestination(action), !self.checkEditDestination(executor) { return false }
+                self.agentCursor.dismiss(.hidden)
                 let line = "Review this step. To allow it, click with a mouse or trackpad."
                 self.pendingApproval = line
                 self.statusLine = line
@@ -132,9 +133,7 @@ extension LiveSessionController {
         }
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
-        if executor.confirmAction == nil && executor.reviewGesture == nil {
-            showAgentCursor(for: action)
-        }
+        showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         dismissAgentCursorIfNotSent(result)
         let completed = Date().timeIntervalSince1970
