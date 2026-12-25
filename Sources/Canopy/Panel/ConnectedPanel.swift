@@ -347,6 +347,7 @@ struct ConnectedCommandPanel: View {
             VStack(alignment: .leading, spacing: 0) {
                 PauseReview(session: session)
                 ApprovalArea(session: session)
+                PairedWindowSharing(session: session, consent: session.pairedObservationConsent)
             }
         }
         }

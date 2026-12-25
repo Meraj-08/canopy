@@ -76,6 +76,11 @@ package final class ReadContentGate {
     /// after a disconnect no text is released until the next one connects.
     package func connect(_ executor: AnyObject) { self.executor = executor }
 
+    /// True only while this exact executor consults the gate.
+    package func isConnected(to executor: AnyObject?) -> Bool {
+        executor != nil && self.executor === executor
+    }
+
     /// The only way read text may leave the reader. That includes rows, lists and
     /// field values, even when they arrive as a label. Take `task` before reading.
     /// The task is marked before the text is returned. Nil means send nothing.

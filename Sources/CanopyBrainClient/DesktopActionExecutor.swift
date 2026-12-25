@@ -1079,6 +1079,29 @@ public final class DesktopActionExecutor {
     }
 
     package var generalActions = false
+
+    /// The session's gate for text and pictures already read during this task.
+    /// Connecting is what lets the gate release window text at all.
+    private weak var readGate: ReadContentGate?
+
+    package func connect(to gate: ReadContentGate) {
+        readGate = gate
+        gate.connect(self)
+    }
+
+    /// Apply the read gate to a decision, on the first look and on every recheck.
+    /// Without a control the target is unknown, which the gate treats as a page.
+    func gated(_ decision: ActionRisk, _ input: ReadContentGate.Input, on control: RiskControl?,
+               roles: [String]) -> ActionRisk {
+        readGate?.check(decision, input, on: control, place: .init(roles: roles)) ?? decision
+    }
+
+    private func gated(_ decision: ActionRisk, _ input: ReadContentGate.Input, on control: RiskControl?,
+                       chain: [AXUIElement]) -> ActionRisk {
+        guard readGate?.hasRead == true else { return decision } // Skip the role reads.
+        return gated(decision, input, on: control, roles: chain.map { $0.string(kAXRoleAttribute) })
+    }
+
     /// Action pace applied consistently before clicks, typing, scrolling, shortcuts, and menus.
     public var actionPace: CursorSpeedPreset = .standard
     package var paceSleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
@@ -1654,7 +1677,8 @@ public final class DesktopActionExecutor {
                 initialVisual = nil
             }
             let facts = RiskControl(control, chain: pathBefore, window: window, bundle: bundle)
-            let risk = generalActions ? ActionRisk.drivePress(facts) : .press(facts)
+            let risk = gated(generalActions ? ActionRisk.drivePress(facts) : .press(facts),
+                             .press, on: facts, chain: pathBefore)
             guard risk == .run || (lesson && risk.asks), stillCurrent() else {
                 return .refused("This button needs an explicit native decision.")
             }
@@ -1668,9 +1692,9 @@ public final class DesktopActionExecutor {
                   permit.captureGeneration == captureGeneration, permit.windowID == scope.windowID,
                   target.isActive, AXIsProcessTrusted(), authority.activeRevision == revision
             else { return .refused("Window authorization expired") }
-            let freshRisk = generalActions
-                ? ActionRisk.drivePress(RiskControl(control, chain: pathBefore, window: window, bundle: bundle))
-                : ActionRisk.press(RiskControl(control, chain: pathBefore, window: window, bundle: bundle))
+            let freshFacts = RiskControl(control, chain: pathBefore, window: window, bundle: bundle)
+            let freshRisk = gated(generalActions ? ActionRisk.drivePress(freshFacts) : .press(freshFacts),
+                                  .press, on: freshFacts, chain: pathBefore)
             let imageStillMatches: Bool
             if let (frame, generation) = initialVisual {
                 if let (nowFrame, nowGeneration) = visualFrame, nowGeneration == generation,
@@ -1866,9 +1890,9 @@ public final class DesktopActionExecutor {
         func facts() -> RiskControl { RiskControl(control, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
         func risk() -> ActionRisk {
-            let decision = GeneralAction.recheck(seen, facts()) {
+            let decision = gated(GeneralAction.recheck(seen, facts()) {
                 generalActions ? .drivePress($0, among: twin) : .press($0, among: twin)
-            }
+            }, .press, on: seen, chain: chain)
             if askAboutTwin { return decision.raised(to: .ask("You declined another control with this name.")) }
             return prompt.needsReview ? decision.raised(to: .ask("Check the highlighted control before pressing.")) : decision
         }
@@ -1972,10 +1996,12 @@ public final class DesktopActionExecutor {
         func facts() -> RiskControl { RiskControl(field, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
         func risk() -> ActionRisk {
-            GeneralAction.recheck(seen, facts()) {
+            let decision = GeneralAction.recheck(seen, facts()) {
                 generalActions ? GeneralAction.reviewedText(text, into: $0, replaces: replaces)
                     : .text(text, into: $0, replaces: replaces)
             }
+            // A lease is the user's own answer to these exact words in this exact field.
+            return lease == nil ? gated(decision, .type, on: seen, chain: chain) : decision
         }
         func ready() -> Bool {
             if generalActions && (createdDocument != nil || action.args.expect == "new_document") {
@@ -2129,10 +2155,11 @@ public final class DesktopActionExecutor {
             // A web view can expose a button role but intercept Tab itself.
             let nativeFocus = ActionRisk.tabMovesFocus(roleAtStart) &&
                 path(field, through: window)?.allSatisfy { !["", "AXWebArea"].contains($0.string(kAXRoleAttribute)) } == true
-            return .shortcut(keys, bundle: context.bundle, field: editor,
-                             inMenu: role == kAXMenuRole || role == "AXPopover",
-                             inDialog: layer.surface == .dialog || editor?.surface == .dialog, menuItem: menuItem,
-                             selection: selection, nativeFocusRole: nativeFocus ? roleAtStart : nil)
+            let decision = ActionRisk.shortcut(keys, bundle: context.bundle, field: editor,
+                inMenu: role == kAXMenuRole || role == "AXPopover",
+                inDialog: layer.surface == .dialog || editor?.surface == .dialog, menuItem: menuItem,
+                selection: selection, nativeFocusRole: nativeFocus ? roleAtStart : nil)
+            return gated(decision, .keys(keys), on: editor, chain: field.flatMap { path($0, through: owner) } ?? [])
         }
         guard CGPreflightPostEventAccess() else { return .refused("Accessibility permission is needed for shortcuts") }
         var before: AXChangeProbe?
@@ -2193,7 +2220,10 @@ public final class DesktopActionExecutor {
             RiskControl(target, chain: path(target, through: window) ?? [target], window: window, bundle: context.bundle)
         }
         let seen = facts()
-        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .pixel($0, described: name) } }
+        func risk() -> ActionRisk {
+            gated(GeneralAction.recheck(seen, facts()) { .pixel($0, described: name) }, .press, on: seen,
+                  chain: path(target, through: window) ?? [])
+        }
         let picture = ActionConfirmation.Picture(jpeg: frame.jpeg, point: CGPoint(x: x, y: y),
             size: CGPoint(x: bound.imageSizePx.width, y: bound.imageSizePx.height))
         let ask = confirmation(action, title: "Click the marked point?",
@@ -2273,7 +2303,11 @@ public final class DesktopActionExecutor {
             return control
         }
         let seen = facts()
-        func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .drivePress($0) } }
+        func risk() -> ActionRisk {
+            // Found in this app's own menu bar, which no page can draw.
+            gated(GeneralAction.recheck(seen, facts()) { .drivePress($0) }, .press, on: seen,
+                  chain: [command, menu, heading, context.root])
+        }
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
@@ -2320,10 +2354,10 @@ public final class DesktopActionExecutor {
         named.choiceOf = label
         let expected = ActionRisk.press(named)
         func risk() -> ActionRisk {
-            GeneralAction.recheck(seen, facts()) {
+            gated(GeneralAction.recheck(seen, facts()) {
                 let base = generalActions ? ActionRisk.drivePress($0) : .press($0)
                 return base.raised(to: expected)
-            }
+            }, .press, on: seen, chain: chain)
         }
         let approved = risk()
         let ask = confirmation(action, title: "Choose " + ActionConfirmation.quoted(choice, limit: .max) + " for " +

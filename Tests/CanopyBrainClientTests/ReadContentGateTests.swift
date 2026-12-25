@@ -264,4 +264,51 @@ struct ReadContentGateTests {
         let result = try await perform(confirm: { _ in true }, during: { read() }) { writes += 1 }
         #expect(result.dispatchCertainty == .notSent && writes == 0)
     }
+
+    // MARK: - The executor
+
+    @Test func theExecutorConsultsTheGateItIsConnectedTo() {
+        let gate = ReadContentGate()
+        let native = DesktopActionExecutor(ownerToken: "owner", authority: LiveExecutionAuthority(mode: .background))
+        #expect(!gate.isConnected(to: native) && !gate.isConnected(to: nil))
+        #expect(gate.release("text", for: gate.task) == nil)
+        native.connect(to: gate)
+        #expect(gate.isConnected(to: native))
+        let page = ["AXLink", "AXWebArea", "AXWindow"]
+        #expect(native.gated(.run, .press, on: link(), roles: page) == .run)
+        #expect(gate.release("text", for: gate.task) != nil)
+        #expect(native.gated(.run, .press, on: link(), roles: page) == ask)
+        #expect(native.gated(.run, .type, on: field(), roles: page) == ask)
+        #expect(native.gated(.run, .keys("return"), on: nil, roles: []) == ask)
+        // A native menu command keeps its own answer, and a refusal is never softened.
+        #expect(native.gated(.run, .press, on: RiskControl(role: "AXMenuItem", label: "Show Ruler", bundle: "com.apple.TextEdit"),
+                             roles: ["AXMenuItem", "AXMenu", "AXMenuBarItem", "AXApplication"]) == .run)
+        #expect(native.gated(.refuse("No"), .press, on: link(), roles: page) == .refuse("No"))
+        gate.beginTask()
+        #expect(native.gated(.run, .press, on: link(), roles: page) == .run)
+    }
+
+    @Test func anExecutorThatIsGoneReleasesNothing() {
+        let gate = ReadContentGate()
+        do {
+            let native = DesktopActionExecutor(ownerToken: "owner", authority: LiveExecutionAuthority(mode: .background))
+            native.connect(to: gate)
+        }
+        #expect(gate.release("text", for: gate.task) == nil)
+    }
+
+    /// Every input route that classifies a target must pass its answer through the gate.
+    @Test func everyInputRouteUsesTheGate() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appending(path: "Sources/CanopyBrainClient/DesktopActionExecutor.swift")
+        let source = try String(contentsOf: root, encoding: .utf8)
+        for name in ["pressGeneral", "textGeneral", "shortcutGeneral", "pixelGeneral", "menuGeneral", "selectGeneral"] {
+            let body = try #require(source.components(separatedBy: "private func \(name)(").last)
+                .components(separatedBy: "\n    private func ")[0]
+            let risk = try #require(body.components(separatedBy: "func risk() -> ActionRisk {").dropFirst().first)
+            #expect(risk.components(separatedBy: "GeneralAction.perform")[0].contains("gated("), "\(name)")
+        }
+        let visual = try #require(source.components(separatedBy: "case .visual:").last).components(separatedBy: "case .slider:")[0]
+        #expect(visual.components(separatedBy: "gated(").count == 3)
+    }
 }

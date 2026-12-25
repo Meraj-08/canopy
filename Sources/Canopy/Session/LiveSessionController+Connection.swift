@@ -384,6 +384,7 @@ extension LiveSessionController {
             self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
             executor = native
+            native.connect(to: readGate)
             connectedMode = mode
             conn = candidate
             self.connection = conn
