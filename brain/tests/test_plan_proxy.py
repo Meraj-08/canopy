@@ -91,6 +91,45 @@ class PlanProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(server.active)
         self.assertFalse(first.is_serving())
 
+    async def test_port_taken_on_ipv6_retries_with_a_new_port(self):
+        start = asyncio.start_server
+        for clashes in (1, proxy._BIND_ATTEMPTS):
+            with self.subTest(clashes=clashes):
+                ipv4, addresses, taken = [], [], []
+
+                async def occupied(callback, address, port, **kwargs):
+                    addresses.append(address)
+                    if address == "127.0.0.1":
+                        self.assertFalse(any(listener.is_serving() for listener in ipv4))
+                    listener = await start(callback, address, port, **kwargs)
+                    if address == "127.0.0.1":
+                        ipv4.append(listener)
+                        if len(taken) < clashes:
+                            # Another app holds the chosen port on ::1.
+                            other = socket.socket(socket.AF_INET6)
+                            self.addCleanup(other.close)
+                            other.bind(("::1", listener.sockets[0].getsockname()[1]))
+                            other.listen()
+                            taken.append(other)
+                    return listener
+
+                server = proxy.PlanProxy()
+                with patch.object(asyncio, "start_server", occupied):
+                    if clashes < proxy._BIND_ATTEMPTS:
+                        async with server:
+                            self.assertTrue(server.active)
+                            self.assertNotIn(server.port, [other.getsockname()[1] for other in taken])
+                            self.assertEqual(server._ipv6.sockets[0].getsockname()[:2], ("::1", server.port))
+                            self.assertEqual(server._server.sockets[0].getsockname(), ("127.0.0.1", server.port))
+                    else:
+                        with self.assertRaises(OSError) as failure:
+                            async with server:
+                                self.fail("Started on one address")
+                        self.assertEqual(failure.exception.errno, errno.EADDRINUSE)
+                self.assertFalse(server.active)
+                self.assertFalse(any(listener.is_serving() for listener in ipv4))
+                self.assertEqual(addresses, ["127.0.0.1", "::1"] * min(clashes + 1, proxy._BIND_ATTEMPTS))
+
     async def test_ports_held_until_process_exit(self):
         for refusal in (False, True):
             with self.subTest(refusal=refusal):
