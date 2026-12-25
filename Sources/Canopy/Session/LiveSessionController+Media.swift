@@ -64,6 +64,17 @@ extension LiveSessionController {
         frameProbe = nil
     }
 
+    /// `windows` is replaced only in tests, which never capture the screen.
+    func makeWindowStream(for target: DesktopTarget, windows: WindowFacts = .live) -> WindowFrameStream {
+        WindowFrameStream(target: target, authorized: { [weak self] in
+            guard let self, self.screenCaptureEnabled, self.hudVisible != false,
+                  self.authority?.isActive == true else { return false }
+            return self.activeMode == .background || self.foreground() == target
+        }, lostConsent: { [weak self] in
+            self?.emergencyStop(reason: "Shared window changed or became unavailable", interrupted: true)
+        }, windows: windows)
+    }
+
     func setScreenCaptureEnabled(_ enabled: Bool) {
         guard enabled != screenCaptureEnabled else { return }
         guard enabled else {
@@ -103,13 +114,7 @@ extension LiveSessionController {
         revokeVoiceDraftRecovery()
         discardPausedTask()
         prepareForTeaching(startingMedia: .screen)
-        windowStream = WindowFrameStream(target: target, authorized: { [weak self] in
-            guard let self, self.screenCaptureEnabled, self.hudVisible != false,
-                  self.authority?.isActive == true else { return false }
-            return self.activeMode == .background || self.foreground() == target
-        }, lostConsent: { [weak self] in
-            self?.emergencyStop(reason: "Shared window changed or became unavailable", interrupted: true)
-        })
+        windowStream = makeWindowStream(for: target)
         screenCaptureEnabled = true
         let current = generation
         let currentScreen = screenGeneration

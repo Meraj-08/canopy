@@ -28,7 +28,8 @@ JOBS = {
 ALL = tuple(JOBS)
 # "bridge" is the macOS job limited to these suites. They start the real brain.
 BRIDGE = "bridge"
-BRIDGE_TESTS = ("AssistantDispatchTests", "SharingSessionTests", "LiveSessionRuntimeTests")
+BRIDGE_TESTS = ("AssistantDispatchTests", "SharingSessionTests", "LiveSessionRuntimeTests",
+                "ContinuousVisionTests", "ContinuousVisionSessionTests")
 
 # The first matching rule wins. `*` also matches `/`.
 RULES = (

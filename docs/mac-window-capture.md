@@ -36,7 +36,7 @@ If the controls changed, or the Brain refuses the frame or does not answer, the 
 
 ## Qualification
 
-Offline checks use synthetic pixel buffers, timestamps and window identities. Run `swift test -j 1 --filter 'ContinuousVisionTests|WindowFrameStreamTests|CaptureInvalidationTests|WindowCaptureScopeTests|LiveSessionRuntimeTests'`.
+Offline checks use synthetic pixel buffers, timestamps and window identities. Run `swift test -j 1 --filter 'ContinuousVision|WindowFrameStreamTests|CaptureInvalidationTests|WindowCaptureScopeTests|LiveSessionRuntimeTests'`.
 
 Real ScreenCaptureKit behavior remains unqualified. On a dedicated test Mac with explicit permission and a non-sensitive fixture, check the following before relying on live sharing.
 

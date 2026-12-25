@@ -1,0 +1,351 @@
+#if DEBUG
+import ApplicationServices
+@testable import CanopyBrainClient
+import CoreVideo
+import CryptoKit
+import Foundation
+import ScreenCaptureKit
+import Testing
+@testable import Canopy
+
+/// The controller, capture stream, socket and Brain are the real ones. Only the pixels, the window
+/// facts, the Accessibility reading and the model's answers are supplied. Nothing on screen is read.
+@MainActor
+@Suite("Continuous vision session", .serialized)
+struct ContinuousVisionSessionTests {
+    nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
+    nonisolated private static let provider = "anthropic:claude-sonnet-5-6"
+    private static let display = DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2)
+    private static let bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
+
+    enum Ending: String, CaseIterable, Sendable {
+        case none, stop, screenSharingOff, picturesOff, picturesOffElsewhere, screenPermissionLost
+    }
+
+    /// One task whose window, pixels and permissions the test controls.
+    @MainActor private final class Fixture {
+        let domain = "ContinuousVisionSession." + UUID().uuidString
+        let defaults: UserDefaults
+        let target: DesktopTarget
+        let session: LiveSessionController
+        let executor: DesktopActionExecutor
+        let stream: WindowFrameStream
+        let received: URL
+        private let output: WindowStreamOutput
+        private(set) var permitted = true
+        /// Digests of the pictures the stream published, in order.
+        private(set) var shown: [String] = []
+
+        init(url: URL, token: String, received: URL) async throws {
+            self.received = received
+            defaults = try #require(UserDefaults(suiteName: domain))
+            let pid = pid_t.max
+            let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.app",
+                                                    window: AXUIElementCreateApplication(pid)))
+            self.target = target
+            session = LiveSessionController(defaults: defaults, foreground: { target })
+            let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
+
+            let gate = LiveExecutionAuthority(mode: .drive)
+            let admitted = gate.admit(startMonitor: { { true } })
+            try #require(admitted)
+            let connection = BrainConnection(url: url, ownerToken: token, authority: gate)
+            try await connection.connect(mode: .drive, driveConsent: true, reportTaskStarts: true, generalActions: true,
+                                         screenAuthorized: true, localOnly: false, integrationMode: .canopyUsesPlanner)
+            executor = DesktopActionExecutor(ownerToken: token, authority: gate)
+            executor.syntheticWindow = .init(target: target, scope: scope, observation: DesktopObservation(
+                bundleID: target.bundle, elements: [
+                    AXElementSnapshot(ref: 1, role: "AXButton", label: "Next", frame: [1, 2, 30, 40])],
+                scopeID: UUID(), scanStatus: AXScanStatus.complete.rawValue))
+
+            session.recordConnectedProviders([provider])
+            for kind in SharingKind.allCases { session.setSharing(kind, company: "Anthropic", enabled: true) }
+            session.activeMode = .drive
+            session.connection = connection
+            session.authority = gate
+            session.executor = executor
+            session.continuousVision = await connection.supportsContinuousVision
+            try #require(session.continuousVision)
+            session.beginSharingForTask()
+            try #require(session.picturesAllowed)
+
+            var permission: () -> Bool = { true }
+            stream = session.makeWindowStream(for: target, windows: WindowFacts(
+                permitted: { permission() },
+                focused: { _, _ in WindowCaptureScope(pid: pid, bundle: target.bundle, bounds: bounds, display: display) },
+                listed: { [[kCGWindowIsOnscreen as String: true, kCGWindowOwnerPID as String: pid,
+                            kCGWindowNumber as String: $0, kCGWindowName as String: "Export"]] },
+                find: { _ in Issue.record("A test looked for a real window"); return nil }))
+            session.windowStream = stream
+            session.screenCaptureEnabled = true
+            let pinned = try #require(stream.pin(scope))
+            output = stream.makeOutput(for: pinned)
+            stream.deliver(from: output, scope: pinned)
+            permission = { [unowned self] in permitted }
+        }
+
+        /// Start the task the way the app does: observe, ask, then follow the Brain's events.
+        func start() async throws {
+            let connection = try #require(session.connection)
+            try await show(20)
+            session.isRunning = true
+            try await session.observeTarget(on: connection, target: target)
+            #expect(session.visionPump == nil)
+            try await connection.sendTextRequest("Press Next when the export has finished")
+            let events = await connection.eventStream()
+            session.eventLoopTask = Task { [weak session] in
+                for await event in events {
+                    guard let session, session.connection === connection, !Task.isCancelled else { break }
+                    await session.handleServerEvent(event)
+                }
+            }
+            try await until("the task starts") { self.session.taskStarted }
+            #expect(session.visionPump?.isActive == true)
+        }
+
+        /// A changed window reaches the production output, encoder and cache.
+        func show(_ level: UInt8) async throws {
+            var made: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, nil, &made)
+            let buffer = try #require(made)
+            CVPixelBufferLockBaseAddress(buffer, [])
+            var opaque = UInt32(0xff00_0000) | UInt32(level) * 0x01_0101
+            memset_pattern4(try #require(CVPixelBufferGetBaseAddress(buffer)), &opaque, CVPixelBufferGetDataSize(buffer))
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            let previous = stream.latest()?.seq
+            output.receive(status: .complete, pixels: buffer, age: 0, now: Date().timeIntervalSince1970)
+            guard stream.isStreaming else { return }
+            try await until("the picture is published") {
+                self.stream.latest().map { $0.seq != previous } == true || !self.stream.isStreaming
+            }
+            guard let frame = stream.latest() else { return }
+            let digest = Self.digest(frame.jpeg)
+            try #require(!shown.contains(digest), "Each picture must look different")
+            shown.append(digest)
+        }
+
+        func withdraw(_ ending: Ending) throws {
+            switch ending {
+            case .none: break
+            case .stop: session.emergencyStop()
+            case .screenSharingOff: session.setScreenCaptureEnabled(false)
+            case .picturesOff: session.setSharing(.pictures, company: "Anthropic", enabled: false)
+            case .picturesOffElsewhere:
+                let saved = Preferences(defaults: defaults).update { $0.sharing?.set(.pictures, .anthropic, false) }
+                try #require(saved)
+            case .screenPermissionLost: permitted = false
+            }
+        }
+
+        struct Entry: Decodable {
+            var type: String?, base: UInt32?, picture: String?, model: [String]?
+            var seq: UInt32?
+        }
+
+        /// What the Brain's socket and model were given, in order.
+        func log() throws -> [Entry] {
+            try String(contentsOf: received, encoding: .utf8).split(separator: "\n")
+                .map { try JSONDecoder().decode(Entry.self, from: Data($0.utf8)) }
+        }
+        func pictures() throws -> [String] { try log().compactMap(\.picture) }
+
+        func until(_ what: String, _ done: () throws -> Bool) async throws {
+            for _ in 0..<1000 {
+                if try done() { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(try done(), "Timed out waiting until \(what). \(session.statusLine)")
+        }
+
+        func end() async {
+            let connection = session.connection
+            session.emergencyStop()
+            await connection?.stopAndDisconnect()
+            defaults.removePersistentDomain(forName: domain)
+        }
+
+        private static func digest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func theSessionFollowsTheWindowAndForwardsLaterPictures() async throws {
+        try await withFixture { fixture in
+            try await fixture.start()
+            let session = fixture.session
+            let pump = try #require(session.visionPump)
+            let observation = session.observationGeneration
+            var bound = try #require(session.frameProbe?.sequence)
+
+            for (count, level) in [(2, UInt8(120)), (3, 230)] {
+                // Past the pump's first look and its spacing, only a stream update can cause a send.
+                try await Task.sleep(for: VisionFramePump.interval + .milliseconds(400))
+                #expect(try fixture.pictures().count == count - 1)
+                try await fixture.show(level)
+                try await fixture.until("the Mac binds picture \(count)") { pump.acceptedCount == count - 1 }
+                let now = try #require(session.frameProbe?.sequence)
+                #expect(now > bound)
+                let entry = try #require(try fixture.log().last { $0.type == "media.frame.meta" })
+                #expect(entry.seq == now && entry.base == bound)
+                bound = now
+            }
+            try await fixture.until("the model sees all three") {
+                try fixture.log().contains { $0.model?.count == 3 }
+            }
+
+            #expect(try fixture.pictures() == fixture.shown)
+            let log = try fixture.log()
+            #expect(log.compactMap(\.model) == (1...3).map { Array(fixture.shown.prefix($0)) })
+            // One observation covered all of them.
+            #expect(log.filter { $0.type == "ax.elements" }.count == 1)
+            #expect(!log.contains { $0.type == "ax.invalidated" })
+            #expect(session.visionPump === pump && pump.isActive && session.observationGeneration == observation)
+        }
+    }
+
+    /// A picture is already waiting for its turn when permission ends. `none` shows that it would have gone out.
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)), arguments: Ending.allCases)
+    func nothingIsSentOnceSharingEnds(_ ending: Ending) async throws {
+        try await withFixture { fixture in
+            try await fixture.start()
+            let session = fixture.session
+            let pump = try #require(session.visionPump)
+            try await fixture.show(120)
+            try await fixture.until("the first later picture is bound") { pump.acceptedCount == 1 }
+
+            try await fixture.show(230)
+            #expect(try fixture.pictures().count == 2)
+            try fixture.withdraw(ending)
+            if ending == .none {
+                try await fixture.until("the waiting picture is sent") { pump.acceptedCount == 2 }
+                #expect(try fixture.pictures() == fixture.shown)
+                return
+            }
+            try await fixture.until("the session stops") { !session.isRunning }
+            #expect(!pump.isActive && session.visionPump == nil && session.frameProbe == nil)
+            #expect(!session.screenCaptureEnabled && session.windowStream == nil && !fixture.stream.isStreaming)
+            try await fixture.show(60)
+            try await Task.sleep(for: VisionFramePump.interval * 2)
+            #expect(try fixture.pictures() == Array(fixture.shown.prefix(2)))
+            #expect(try fixture.log().filter { $0.type == "media.frame.meta" }.count == 1)
+            #expect(pump.acceptedCount == 1)
+        }
+    }
+
+    /// Private content or different controls end the observation. The new picture stays on this Mac.
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)), arguments: [true, false])
+    func aWindowThatTurnsPrivateOrChangesControlsIsNotForwarded(_ sensitive: Bool) async throws {
+        try await withFixture { fixture in
+            try await fixture.start()
+            let pump = try #require(fixture.session.visionPump)
+            if sensitive {
+                fixture.executor.syntheticWindow?.sensitive = true
+            } else {
+                fixture.executor.syntheticWindow?.observation = DesktopObservation(
+                    bundleID: fixture.target.bundle, elements: [
+                        AXElementSnapshot(ref: 1, role: "AXButton", label: "Delete", frame: [1, 2, 30, 40])],
+                    scopeID: try #require(fixture.executor.visualScopeID), scanStatus: AXScanStatus.complete.rawValue)
+            }
+            try await fixture.show(120)
+            try await fixture.until("the observation is retired") {
+                try fixture.log().contains { $0.type == "ax.invalidated" }
+            }
+            #expect(!pump.isActive && fixture.session.visionPump == nil && fixture.session.frameProbe == nil)
+            #expect(try fixture.pictures() == Array(fixture.shown.prefix(1)))
+            #expect(try !fixture.log().contains { $0.type == "media.frame.meta" })
+        }
+    }
+
+    private func withFixture(_ body: (Fixture) async throws -> Void) async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let received = folder.appending(path: "received")
+        try Data().write(to: received)
+        let token = BrainProcessManager.generateOwnerToken()
+        let server = Process()
+        server.executableURL = URL(fileURLWithPath: try #require(Self.python))
+        server.currentDirectoryURL = folder
+        server.environment = ["HOME": folder.path, "CANOPY_OWNER_TOKEN": token, "ANTHROPIC_API_KEY": "fixture",
+                              "PYTHONPATH": root.appending(path: "brain/src").path]
+        server.arguments = ["-B", "-s", "-c", """
+        import asyncio, base64, hashlib, json, os, signal, httpx, websockets
+        signal.alarm(100)
+        from canopy_brain.protocol import decode_media_frame
+        from canopy_brain.providers import parse_provider_spec
+        from canopy_brain.server import CanopyBrainServer
+
+        pictures = 0
+        def record(**entry):
+            with open("received", "a") as output:
+                output.write(json.dumps(entry) + "\\n")
+        def digest(data):
+            return hashlib.sha256(data).hexdigest()
+
+        async def model(request):
+            parts = json.loads(request.content)["messages"][0]["content"]
+            record(model=[digest(base64.b64decode(p["source"]["data"])) for p in parts if p["type"] == "image"])
+            seen = pictures
+            while pictures == seen:
+                await asyncio.sleep(0.01)
+            events = [{"type": "content_block_delta", "delta": {"text": "wait 1500\\n"}},
+                      {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, {"type": "message_stop"}]
+            return httpx.Response(200, content="".join("data: " + json.dumps(e) + "\\n\\n" for e in events).encode())
+
+        class Recorded:
+            def __init__(self, socket):
+                self.socket = socket
+            def __getattr__(self, name):
+                return getattr(self.socket, name)
+            def note(self, message):
+                global pictures
+                if isinstance(message, bytes):
+                    frame = decode_media_frame(message)
+                    record(seq=frame.seq, picture=digest(frame.payload))
+                    pictures += 1
+                else:
+                    sent = json.loads(message)
+                    record(type=sent["type"], seq=sent["data"].get("seq"), base=sent["data"].get("base_seq"))
+                return message
+            async def recv(self, *args, **kwargs):
+                return self.note(await self.socket.recv(*args, **kwargs))
+            async def __aiter__(self):
+                async for message in self.socket:
+                    yield self.note(message)
+
+        async def serve():
+            brain = CanopyBrainServer(providers=[parse_provider_spec("\(Self.provider)")],
+                                      owner_token=os.environ["CANOPY_OWNER_TOKEN"], transport=httpx.MockTransport(model))
+            async with websockets.serve(lambda s: brain.handle_connection(Recorded(s)), "127.0.0.1", 0) as listener:
+                with open("bound", "w") as output:
+                    output.write(str(listener.sockets[0].getsockname()[1]))
+                os.replace("bound", "port")
+                await asyncio.Future()
+
+        asyncio.run(serve())
+        """]
+        try server.run()
+        defer {
+            if server.isRunning { server.terminate() }
+            server.waitUntilExit()
+        }
+        let port = folder.appending(path: "port")
+        for _ in 0..<600 where server.isRunning && !FileManager.default.fileExists(atPath: port.path) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let url = try #require(URL(string: "ws://127.0.0.1:\(String(contentsOf: port, encoding: .utf8))/v1/session"))
+        let fixture = try await Fixture(url: url, token: token, received: received)
+        do { try await body(fixture) } catch {
+            await fixture.end()
+            throw error
+        }
+        await fixture.end()
+    }
+}
+#endif

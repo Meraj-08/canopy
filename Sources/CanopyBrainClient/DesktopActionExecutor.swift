@@ -347,13 +347,31 @@ public final class DesktopActionExecutor {
         func scopeIsCurrent() -> Bool {
             captureScope()?.invalidationReason(comparedTo: frame.scope) == nil && captureScope() != nil
         }
-        guard canAdvance(to: frame, stream: stream), scopeIsCurrent(), let app, let window,
-              let bundle = app.bundleIdentifier, let before = lastObservation,
-              let fresh = rescanForReidentification(target: app, window: window, bundle: bundle),
-              !fresh.sensitive else { return false }
+        guard canAdvance(to: frame, stream: stream), scopeIsCurrent(), let before = lastObservation,
+              let fresh = currentControls(), !fresh.sensitive else { return false }
         return Self.describesSameControls(before, fresh.observation) && scopeIsCurrent()
             && canAdvance(to: frame, stream: stream)
     }
+
+    private func currentControls() -> (observation: DesktopObservation, sensitive: Bool)? {
+        #if DEBUG
+        if let syntheticWindow { return (syntheticWindow.observation, syntheticWindow.sensitive) }
+        #endif
+        guard let app, let window, let bundle = app.bundleIdentifier,
+              let fresh = rescanForReidentification(target: app, window: window, bundle: bundle) else { return nil }
+        return (fresh.observation, fresh.sensitive)
+    }
+
+    #if DEBUG
+    /// Stands in for Accessibility in controller tests. Release builds always read the real window.
+    struct SyntheticWindow {
+        let target: DesktopTarget
+        let scope: WindowCaptureScope
+        var observation: DesktopObservation
+        var sensitive = false
+    }
+    var syntheticWindow: SyntheticWindow?
+    #endif
 
     static func describesSameControls(_ before: DesktopObservation, _ after: DesktopObservation) -> Bool {
         before.bundleID == after.bundleID && before.scopeID == after.scopeID
@@ -578,6 +596,9 @@ public final class DesktopActionExecutor {
     }
 
     public func captureScope() -> WindowCaptureScope? {
+        #if DEBUG
+        if let syntheticWindow { return captureHeld || scopeRevoked || invalidated ? nil : syntheticWindow.scope }
+        #endif
         guard !requiresHuman, !captureHeld, !scopeRevoked, !hasSensitiveContent, !invalidated, !visualHold, let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
               documentMatches(window), bindingMatches(root: AXUIElementCreateApplication(app.processIdentifier), window: window)
         else { return nil }
@@ -664,6 +685,9 @@ public final class DesktopActionExecutor {
     }
 
     public var observedTarget: DesktopTarget? {
+        #if DEBUG
+        if let syntheticWindow { return syntheticWindow.target }
+        #endif
         guard let app, !app.isTerminated, let bundle = app.bundleIdentifier else { return nil }
         return DesktopTarget(pid: app.processIdentifier, bundle: bundle, window: window)
     }
@@ -726,6 +750,14 @@ public final class DesktopActionExecutor {
         app = nil
         window = nil
         focused = nil
+        #if DEBUG
+        if let syntheticWindow {
+            guard expected == nil || expected == syntheticWindow.target else { return nil }
+            lastObservation = syntheticWindow.observation
+            lastObservationScope = syntheticWindow.scope
+            return syntheticWindow.observation
+        }
+        #endif
         let target: NSRunningApplication?
         if let expected {
             target = NSRunningApplication(processIdentifier: expected.pid)
