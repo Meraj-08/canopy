@@ -61,7 +61,8 @@ struct PlannerModelCatalogTests {
         #expect(PlannerModelCatalog.provider(for: "openai") == nil)
         #expect(ModelAccountCheck(route: "claude-code") == nil)
         for plan in ModelAccountCheck.all {
-            #expect(PlannerModelCatalog.provider(for: plan.rawValue)?.canSignIn == true)
+            // Grok sign-in stays off until its terms and tool lockdown are confirmed.
+            #expect(PlannerModelCatalog.provider(for: plan.rawValue)?.canSignIn == (plan != .grok))
             #expect(ModelAccountCheck(company: plan.recipient) == plan)
         }
     }
