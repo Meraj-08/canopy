@@ -199,7 +199,7 @@ public struct BoundedAudioChunkBuffer: Sendable {
 public final class AudioCaptureStreamer {
     public static let audioOutputEnabled: Bool = AudioOutputPolicy.isAudioOutputEnabled
 
-    private let engine = AVAudioEngine()
+    private var engine: AVAudioEngine?
     private var isCapturing = false
     private var seq: UInt32 = 0
 
@@ -228,7 +228,10 @@ public final class AudioCaptureStreamer {
         onTaggedChunk: @escaping @Sendable (AudioCaptureChunk) -> Void
     ) throws {
         guard !isCapturing else { return }
-        let input = engine.inputNode
+        // Create a fresh engine per session so clearing a previous microphone choice
+        // never keeps recording from the previously bound CoreAudio input unit.
+        let sessionEngine = AVAudioEngine()
+        let input = sessionEngine.inputNode
         if let preferredDeviceID {
             guard preferredDeviceID != kAudioObjectUnknown,
                   let audioUnit = input.audioUnit else {
@@ -286,12 +289,15 @@ public final class AudioCaptureStreamer {
             }
         }
 
-        engine.prepare()
+        sessionEngine.prepare()
         do {
-            try engine.start()
+            try sessionEngine.start()
+            engine = sessionEngine
             isCapturing = true
         } catch {
             input.removeTap(onBus: 0)
+            sessionEngine.stop()
+            engine = nil
             _ = inputBuffer.revokeAndPurge()
             throw error
         }
@@ -332,12 +338,17 @@ public final class AudioCaptureStreamer {
     @discardableResult
     public func revokeAndPurge() -> (generation: UInt64, purgedChunks: Int, purgedBytes: Int) {
         let purged = inputBuffer.revokeAndPurge()
-        if isCapturing {
-            engine.inputNode.removeTap(onBus: 0)
+        if let engine {
+            if isCapturing {
+                engine.inputNode.removeTap(onBus: 0)
+                isCapturing = false
+            }
+            if engine.isRunning {
+                engine.stop()
+            }
+            self.engine = nil
+        } else {
             isCapturing = false
-        }
-        if engine.isRunning {
-            engine.stop()
         }
         return purged
     }

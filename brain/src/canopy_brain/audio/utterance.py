@@ -10,7 +10,7 @@ from enum import Enum
 from ..guardrails import VoiceEvidence
 from ..instant import match_instant_command
 from ..multilingual import correction_date, detect_language, is_urgent_stop, split_wake_prefix, written_reply
-from ..risk_words import is_consequential_request
+from ..risk_words import is_consequential_request, matches_confirm_label
 
 
 class VoiceIntentKind(str, Enum):
@@ -77,6 +77,24 @@ _UNRESOLVED_TARGET = re.compile(
     r"(?:ये|वो|इसे|उसे|यह|वह|ye|woh|isko|usko) (?:खोलो|दिखाओ|kholo|dikhao))$", re.I,
 )
 _COMMAND_NEGATION = re.compile(r"(?:^| )(?:नहीं|मत|nahi|nahin|mat)$", re.I)
+# Explicitly supported reversible commands that contain words also present in the broad button-risk table.
+_CLEAR_OVERLAY_COMMAND = re.compile(r"^(?:(?:please|कृपया) )?clear overlay$", re.I)
+_CLOSE_APP_COMMAND = re.compile(r"^(?:(?:please|कृपया) )?(\S+(?:\s+\S+)?)\s+(?:बंद करो|band karo)$", re.I)
+_BLOCKED_CLOSE_TARGETS = frozenset({"all", "everything", "sab", "सब", "account", "खाता", "file", "फ़ाइल", "फाइल"})
+
+
+def _is_explicitly_supported_safe_command(clean: str) -> bool:
+    if _CLEAR_OVERLAY_COMMAND.fullmatch(clean):
+        return True
+    match = _CLOSE_APP_COMMAND.fullmatch(clean)
+    if not match:
+        return False
+    target = match.group(1)
+    # Require the target itself to be free of any risk word (e.g. account, UPI, payment, खाता).
+    return (
+        not matches_confirm_label(target)
+        and not any(word.casefold() in _BLOCKED_CLOSE_TARGETS for word in target.split())
+    )
 
 
 # These messages remain written-only and describe the next step without
@@ -124,10 +142,16 @@ def classify_utterance(
     if not (awake or context.push_to_talk or context.dictating or lesson_turn):
         return confirm("voice_gate_closed")
     # An exact risky verb or unresolved target can only tighten the route.
-    # Dictation without an address remains literal and still needs full evidence.
+    # Dictation without an address, recognized lesson turns, and explicitly supported
+    # clear-overlay / app-close forms are exempt from the broad control-label table.
     if (awake or context.push_to_talk) and (
         _UNRESOLVED_TARGET.fullmatch(clean)
-        or (not _DICTATION_PREFIX.match(text) and is_consequential_request(clean))
+        or (
+            not _DICTATION_PREFIX.match(text)
+            and not (lesson_turn and not context.dictating)
+            and not _is_explicitly_supported_safe_command(clean)
+            and is_consequential_request(clean)
+        )
     ):
         return confirm("requires_written_confirmation")
     if reason := context.evidence.rejection_reason():

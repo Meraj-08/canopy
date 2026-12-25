@@ -342,6 +342,16 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         await self.engine(STRUCTURED, sharing=lambda: False).decide(K.IS_RISKY, ACTION)
         self.assertEqual(len(self.requests), 1)
 
+    async def test_typing_into_credential_labeled_field_escalates_locally(self):
+        for label in ("Password", "पासवर्ड", "OTP", "ओटीपी", "UPI PIN"):
+            with self.subTest(label=label):
+                decision = await self.engine().decide(
+                    K.IS_RISKY, {"line": "type 'hello'", "element_label": label}
+                )
+                self.assertTrue(decision.answer)
+                self.assertEqual((decision.backend, decision.reason), ("local", "high_risk_pattern_detected"))
+        self.assertEqual(self.requests, [])
+
     async def test_transport_cannot_suppress_caller_cancellation(self):
         started = asyncio.Event()
 

@@ -72,6 +72,31 @@ class TestSharedRiskWords(unittest.TestCase):
                 self.assertFalse(matches_confirm_label(label))
                 self.assertIsNone(risk_category(label))
 
+    def test_supported_clear_overlay_close_app_and_lesson_turns_route(self) -> None:
+        for utterance, expected_reason in (
+            ("Canopy, clear overlay", "desktop_command"),
+            ("Canopy, Safari band karo", "desktop_command"),
+            ("कैनोपी, सफारी बंद करो", "desktop_command"),
+            ("Canopy, teach me how to remove the background in Photoshop", "lesson"),
+        ):
+            with self.subTest(utterance=utterance):
+                intent = classify_utterance(utterance, WAKE)
+                self.assertEqual(intent.kind, VoiceIntentKind.DESKTOP_COMMAND)
+                self.assertEqual(intent.reason, expected_reason)
+
+        for blocked in (
+            "Canopy, account band karo",
+            "Canopy, my account band karo",
+            "Canopy, payment band karo",
+            "कैनोपी, खाता बंद करो",
+            "Canopy, clear all files",
+            "Canopy, clear trash",
+        ):
+            with self.subTest(blocked=blocked):
+                intent = classify_utterance(blocked, WAKE)
+                self.assertEqual(intent.kind, VoiceIntentKind.WRITTEN_CONFIRMATION)
+                self.assertIsNone(intent.payload)
+
 
 class TestMultilingualStopsAndCorrections(unittest.TestCase):
     def test_expanded_stop_variants_match_in_all_three_scripts(self) -> None:
