@@ -521,7 +521,7 @@ struct StartupTests {
         try await mac { mac in
             let run = mac.launch()
             await run.connections.look().value
-            func usePlan() {
+            @MainActor func usePlan() {
                 #expect(run.session.preferences.update {
                     $0.localOnly = false
                     $0.subscriptionAllowCloud = true
@@ -531,7 +531,7 @@ struct StartupTests {
                 #expect(run.settings.content.agreements == ["OpenAI"])
                 #expect(run.settings.content.active?.id == "codex-app-server")
             }
-            func forgotten() -> Bool {
+            @MainActor func forgotten() -> Bool {
                 run.session.preferredPlannerModel == nil && !run.session.preferences.value.subscriptionAllowCloud
             }
             usePlan()
