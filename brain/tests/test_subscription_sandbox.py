@@ -66,8 +66,7 @@ class ProfileFolders(unittest.TestCase):
             for folder in [profile.root, *(p for p in profile.root.rglob("*") if p.is_dir())]:
                 self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700, folder)
         self.assertTrue((self.base / "Codex/home/.codex").is_dir())
-        self.assertTrue((self.base / "Antigravity/gemini").is_dir())
-        self.assertTrue((self.base / "Antigravity/app-data").is_dir())
+        self.assertTrue((self.base / "Antigravity/gemini/app-data").is_dir())
         self.assertTrue((self.base / "Grok/home/.grok").is_dir())
         self.assertEqual(iso.ensure_provider_profile("codex-acp", base_dir=self.base).root, self.base / "Codex")
         for route in ("claude-code", "openai-api", "../x", ""):
