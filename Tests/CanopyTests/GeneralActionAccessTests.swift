@@ -60,7 +60,7 @@ struct GeneralActionAccessTests {
         #expect(revoked.reuse(general: true) == .stop)
         #expect(DesktopActionExecutor.generalRiskReady)
         let required: [WritableKeyPath<GeneralActionAccess, Bool>] = [
-            \.drive, \.consent, \.localOwner, \.localTurn, \.localPlanner, \.unpaired,
+            \.drive, \.consent, \.localOwner, \.localSession, \.localTurn, \.localPlanner, \.unpaired,
             \.monitor, \.risk, \.approvals, \.outsideLesson, \.outsideWatch
         ]
         for condition in required {

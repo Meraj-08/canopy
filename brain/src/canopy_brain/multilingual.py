@@ -156,14 +156,14 @@ _AMBIGUOUS_RELATIVE_DATE_RE = re.compile(
     r"(?:(?:use|make it|(?:change|switch) (?:it|the date) to) )?"
     r"(?P<word>kal|कल|parso|parson|परसों)"
     r"(?:\s+(?:वाला|वाली|का|की|के|wala|wali|waala|ka|ki|ke))?"
-    r"(?:\s+instead|\s+one|\s+(?:का |को |के लिए |वाला |वाली |ka |ko |ke liye |wala |wali )?(?:कर दो|करो|kar do|karo))?$",
+    r"(?:\s+instead|\s+one|\s+(?:का |को |के लिए |वाला |वाली |ka |ko |ke liye |wala |wali |use )?(?:कर दो|करो|kar do|karo))?$",
     re.I,
 )
 _DIRECTIONAL_CORRECTION_RE = re.compile(
     r"^(?:(?P<lead>actually|instead|no|नहीं|nahi|nahin|दरअसल|darasal)[, ]+)?"
     r"(?:(?P<use>use|make it|(?:change|switch) (?:it|the date) to) )?"
     r"(?P<body>.+?)"
-    r"(?P<suffix> instead| one| (?:का |को |के लिए |वाला |वाली |ka |ko |ke liye |wala |wali )?(?:कर दो|करो|kar do|karo))?$",
+    r"(?P<suffix> instead| one| (?:का |को |के लिए |वाला |वाली |ka |ko |ke liye |wala |wali |use )?(?:कर दो|करो|kar do|karo))?$",
     re.I,
 )
 _ALL_DATE_WORDS = {**_WEEKDAYS, **_RELATIVE_DATES}
@@ -172,7 +172,7 @@ _DATE_CHANGE = re.compile(
     r"(?:(?P<use>use|make it|(?:change|switch) (?:it|the date) to) )?"
     r"(?P<day>[^ ,']+?)"
     r"(?P<possessive>'s| (?:वाला|वाली|का|की|के|wala|wali|waala|ka|ki|ke))?"
-    r"(?P<suffix> instead| one| (?:का |को |के लिए |वाला |वाली |ka |ko |ke liye |wala |wali )?"
+    r"(?P<suffix> instead| one| (?:का |को |के लिए |वाला |वाली |ka |ko |ke liye |wala |wali |use )?"
     r"(?:कर दो|करो|kar do|karo))?"
 )
 

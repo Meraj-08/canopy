@@ -100,6 +100,8 @@ class UnifiedMediaDriveTests(GeneralActFixture):
         cases = [
             ("Darasal, Friday wala kar do", "Friday"),
             ("Nahi, Friday kar do", "Friday"),
+            ("Nahi, Friday use karo", "Friday"),
+            ("Darasal, Friday use kar do", "Friday"),
             ("दरअसल, शुक्रवार वाला कर दो", "Friday"),
             ("नहीं, शुक्रवार कर दो", "Friday"),
             ("instead, use Monday", "Monday"),
@@ -110,13 +112,13 @@ class UnifiedMediaDriveTests(GeneralActFixture):
                 task, saved, s = await self._pause_notes_task()
                 result = await s.resume_task(saved, correction)
                 self.assertNotEqual(result["task"]["status"], "blocked", correction)
-                self.assertIn(expected, task.text)
+                self.assertEqual(task.text, f'move Notes left then type "{expected}"')
                 self.assertNotIn("Thursday", task.text)
                 # Verified first step must not be re-dispatched.
                 self.assertEqual([c["kind"] for c in self.commands], ["inspect"])
 
     async def test_resume_blocks_ambiguous_relative_dates(self):
-        for correction in ("nahi, kal wala kar do", "नहीं, परसों कर दो"):
+        for correction in ("nahi, kal wala kar do", "Nahi, kal use karo", "नहीं, परसों कर दो"):
             with self.subTest(correction=correction):
                 _, saved, s = await self._pause_notes_task()
                 result = await s.resume_task(saved, correction)
@@ -185,6 +187,39 @@ class UnifiedMediaDriveTests(GeneralActFixture):
         # Target binding cannot be replaced mid-goal.
         with self.assertRaises(RuntimeError):
             goal.choose("calendar", "win:99")
+
+
+    async def test_media_first_drive_negotiates_both_general_and_lessons(self):
+        from canopy_brain.protocol import make_owner_proof
+        from canopy_brain.server import CanopyBrainServer
+
+        token = "t" * 40
+        server = CanopyBrainServer(host="127.0.0.1", port=0, owner_token=token)
+        nonce = "n" * 32
+        _, reply = server._create(
+            {
+                "mode": "drive",
+                "drive_consent": True,
+                "confirmations": True,
+                "local_only": True,
+                "integration_mode": "canopy_uses_planner",
+                "owner_nonce": nonce,
+                "owner_proof": make_owner_proof(token, nonce),
+                "capabilities": [
+                    "task.started",
+                    "voice.observe",
+                    "voice.route.v1",
+                    "lesson.v1",
+                    "capture.invalidation",
+                    "act.general.v1",
+                    "task.progress",
+                ],
+            },
+            websocket=AsyncMock(),
+        )
+        caps = set(reply["capabilities"])
+        self.assertIn("lesson.v1", caps)
+        self.assertIn("act.general.v1", caps)
 
 
 if __name__ == "__main__":

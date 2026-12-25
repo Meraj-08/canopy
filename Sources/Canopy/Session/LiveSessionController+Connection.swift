@@ -29,6 +29,7 @@ struct GeneralActionNegotiation {
 struct GeneralActionAccess {
     var drive, consent, localOwner, localTurn, localPlanner, unpaired: Bool
     var monitor, risk, approvals, outsideLesson, outsideWatch: Bool
+    var localSession: Bool = true
 
     /// Match the helper's adaptive.clean and lesson.request entry prefixes.
     /// Only narrows the connection. The helper still validates the actual goal.
@@ -58,7 +59,7 @@ struct GeneralActionAccess {
     }
 
     var sessionAllowed: Bool {
-        drive && consent && localOwner && localPlanner && unpaired &&
+        drive && consent && localOwner && localSession && localPlanner && unpaired &&
             monitor && risk && approvals && outsideLesson && outsideWatch
     }
 
@@ -90,7 +91,8 @@ extension LiveSessionController {
             approvals: effective.confirmations &&
                 (reviewing ? !NSScreen.screens.isEmpty : reviewPanel.canPresentAction),
             outsideLesson: lesson == nil && lessonResume == nil && !GeneralActionAccess.startsLesson(lastGoalText),
-            outsideWatch: pipWatch.phase == .closed)
+            outsideWatch: pipWatch.phase == .closed,
+            localSession: !external)
     }
 
     private func explainLimitedDrive(mediaFirst: Bool = false) {
@@ -321,7 +323,7 @@ extension LiveSessionController {
                     let revoked = drivePause.revoked
                     try await candidate.connect(
                         mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                        reportTaskStarts: true, refreshVoice: true, lessons: !external && !general, visualReview: !external,
+                        reportTaskStarts: true, refreshVoice: true, lessons: !external, visualReview: !external,
                         generalActions: general,
                         micAuthorized: micEnabled,
                         screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
