@@ -656,6 +656,32 @@ struct StartupTests {
         }
     }
 
+    @Test func signInDuringATaskOrLiveCaptureSaysWhatToDo() async throws {
+        await mac { mac in
+            mac.checks.findings = ModelFindings(connections: [Self.readyCodex])
+            let run = mac.launch()
+            await run.connections.look().value
+            @MainActor func shown() -> String? { run.settings.refresh(); return run.settings.content.codexMessage }
+
+            run.session.isRunning = true
+            #expect(run.connections.signIn("codex-app-server") == nil)
+            #expect(shown() == "Finish or stop the current task, then sign in to Codex.")
+            run.session.isRunning = false
+
+            for live in [\LiveSessionController.micEnabled, \.screenCaptureEnabled] {
+                run.session[keyPath: live] = true
+                #expect(run.connections.signIn("codex-app-server") == nil)
+                #expect(shown() == "Turn off live voice and screen, then sign in to Codex.")
+                run.session[keyPath: live] = false
+            }
+            #expect(mac.checks.asked.isEmpty)
+
+            await run.connections.signIn("codex-app-server")?.value
+            #expect(mac.checks.asked == ["sign in codex-app-server", "account codex-app-server"])
+            #expect(shown() == nil)
+        }
+    }
+
     @Test func aFailedSignOutNeverSaysItWorked() async throws {
         await mac { mac in
             let run = mac.launch()

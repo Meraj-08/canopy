@@ -377,7 +377,12 @@ final class ModelConnections: ObservableObject {
     func signIn(_ id: String) -> Task<Void, Never>? {
         guard let plan = ModelAccountCheck(rawValue: id), entry(id)?.toolsUnverified == false,
               endings[plan] == nil else { return nil }
-        guard plan == .codex, !session.isRunning, !session.liveEnabled, states[id] != .checking else { return nil }
+        guard plan == .codex, states[id] != .checking else { return nil }
+        guard !session.isRunning, !session.liveEnabled else {
+            codexMessage = session.isRunning ? "Finish or stop the current task, then sign in to Codex."
+                : "Turn off live voice and screen, then sign in to Codex."
+            return nil
+        }
         codexMessage = nil
         clearMessage(for: id)
         states[id] = .checking
