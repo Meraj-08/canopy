@@ -1,0 +1,414 @@
+name: Release (Draft)
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for the draft release (for example 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build macOS draft release
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve version, architecture, and signing mode
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          HAS_CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' && secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD != '' && secrets.APPLE_DEVELOPER_ID_APPLICATION != '' }}
+          HAS_NOTARY: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' && secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD != '' && secrets.APPLE_DEVELOPER_ID_APPLICATION != '' && secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            raw_version="$INPUT_VERSION"
+          else
+            raw_version="$REF_NAME"
+          fi
+          version="${raw_version#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version '$raw_version'. Expected semantic version such as 0.1.0 or v0.1.0." >&2
+            exit 1
+          fi
+          tag="v${version}"
+          # A hyphen before any +build metadata marks a prerelease, which must never become "latest".
+          prerelease=false
+          if [[ "${version%%+*}" == *-* ]]; then
+            prerelease=true
+          fi
+          # Guard both push.tags and workflow_dispatch against overwriting an already-published release.
+          release_err="$(mktemp)"
+          if release_is_draft="$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>"$release_err")"; then
+            if [[ "$release_is_draft" == "false" ]]; then
+              echo "Error: Release '${tag}' is already published. Refusing to rebuild or overwrite it." >&2
+              rm -f "$release_err"
+              exit 1
+            fi
+          else
+            if ! grep -qiE 'release not found|HTTP 404' "$release_err"; then
+              echo "Error: Failed to check existing release state for '${tag}':" >&2
+              cat "$release_err" >&2
+              rm -f "$release_err"
+              exit 1
+            fi
+          fi
+          rm -f "$release_err"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            # target_commitish is ignored for an existing tag, so fail early on mismatch.
+            existing_tag_sha="$(git ls-remote --tags origin "refs/tags/${tag}" "refs/tags/${tag}^{}" | awk '
+              /\^\{\}$/ { peeled=$1 }
+              !/\^\{\}$/ { direct=$1 }
+              END { print (peeled != "" ? peeled : direct) }
+            ')"
+            if [[ -n "$existing_tag_sha" && "$existing_tag_sha" != "$GITHUB_SHA" ]]; then
+              echo "Error: Tag '${tag}' already exists at ${existing_tag_sha}, which differs from ${GITHUB_SHA}." >&2
+              exit 1
+            fi
+          fi
+          arch="$(uname -m)"
+          if [[ "$HAS_CERT" == "true" ]]; then
+            sign_mode="release"
+            dmg_name="Canopy-${version}-${arch}.dmg"
+          else
+            sign_mode="ad-hoc"
+            dmg_name="Canopy-${version}-${arch}-adhoc.dmg"
+          fi
+          sbom_name="Canopy-${version}-${arch}.spdx.json"
+          mkdir -p dist-release
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "prerelease=${prerelease}"
+            echo "arch=${arch}"
+            echo "has_signing=${HAS_CERT}"
+            echo "has_notary=${HAS_NOTARY}"
+            echo "sign_mode=${sign_mode}"
+            echo "dmg_name=${dmg_name}"
+            echo "sbom_name=${sbom_name}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run offline bundle and DMG checks
+        run: |
+          ./scripts/bundle-test.sh
+          ./scripts/dmg-test.sh
+
+      - name: Stage relocatable Python runtime and dependencies
+        run: |
+          set -euo pipefail
+          pbs_url="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only.tar.gz"
+          pbs_sha256="8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4"
+          pbs_tar="$RUNNER_TEMP/cpython-3.12-arm64.tar.gz"
+          runtime_dir="$RUNNER_TEMP/python-runtime"
+          site_dir="$RUNNER_TEMP/site-packages"
+          rm -rf "$runtime_dir" "$site_dir" "$pbs_tar"
+          curl -fsSL --proto '=https' --proto-redir '=https' -o "$pbs_tar" "$pbs_url"
+          actual_sha256="$(shasum -a 256 "$pbs_tar" | awk '{print tolower($1)}')"
+          if [[ "$actual_sha256" != "$pbs_sha256" ]]; then
+            echo "Error: SHA-256 mismatch for python-build-standalone archive." >&2
+            echo "  Expected: $pbs_sha256" >&2
+            echo "  Actual:   $actual_sha256" >&2
+            exit 1
+          fi
+          mkdir -p "$runtime_dir" "$site_dir"
+          tar -xzf "$pbs_tar" --strip-components=1 -C "$runtime_dir"
+          rm -f "$pbs_tar"
+
+          # Install exact hash-pinned runtime dependencies declared in brain/pyproject.toml.
+          "$runtime_dir/bin/python3" -m pip install --no-input --no-deps --require-hashes --only-binary :all: \
+            --target "$site_dir" -r scripts/release_brain_requirements.txt
+
+          # Remove console entry-point scripts (e.g. httpx) whose shebang embeds $RUNNER_TEMP (/Users/...).
+          rm -rf "$site_dir/bin"
+
+          # Remove test suites, caches, non-certifi .pem files, and build-host direct_url.json files
+          # rejected by bundle-stage-runtime.sh hygiene checks.
+          for root in "$runtime_dir" "$site_dir"; do
+            find "$root" -type d \( -name tests -o -name test -o -name idle_test -o -name __pycache__ -o -name .pytest_cache \) -prune -exec rm -rf {} +
+            find "$root" -type f \( -name 'test_*.py' -o -name '*.pyc' -o -name '*.pyo' -o -name 'direct_url.json' \) -delete
+            find "$root" -type f -name '*.pem' ! -path '*/certifi/*' -delete
+          done
+
+          # Fail if any staged Python binary or shared library links outside bundle/system paths.
+          # Skip a dylib's own LC_ID_DYLIB install-name line reported by otool -D.
+          bad_deps=0
+          while IFS= read -r -d '' bin_file; do
+            self_id="$(otool -D "$bin_file" 2>/dev/null | sed -n '2p' | awk '{print $1}' || true)"
+            while IFS= read -r dep; do
+              [[ -z "$dep" ]] && continue
+              [[ -n "$self_id" && "$dep" == "$self_id" ]] && continue
+              case "$dep" in
+                @executable_path/*|@loader_path/*|@rpath/*|/usr/lib/*|/System/Library/*) ;;
+                *)
+                  echo "Error: Non-relocatable library reference in ${bin_file}: ${dep}" >&2
+                  bad_deps=1
+                  ;;
+              esac
+            done < <(otool -L "$bin_file" 2>/dev/null | tail -n +2 | awk '{print $1}')
+          done < <(find "$runtime_dir" "$site_dir" -type f \( -path '*/bin/python*' -o -name '*.dylib' -o -name '*.so' \) -print0)
+          if [[ "$bad_deps" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Import Developer ID certificate into temporary keychain
+        if: ${{ steps.meta.outputs.has_signing == 'true' }}
+        id: keychain
+        env:
+          CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
+        run: |
+          set -euo pipefail
+          keychain_path="$RUNNER_TEMP/canopy-signing.keychain-db"
+          keychain_pass="$(uuidgen)"
+          cert_path="$RUNNER_TEMP/canopy-signing.p12"
+          printf '%s' "$CERT_P12" | base64 --decode > "$cert_path"
+          security create-keychain -p "$keychain_pass" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_pass" "$keychain_path"
+          security import "$cert_path" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain_path"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_pass" "$keychain_path"
+          security list-keychains -d user -s "$keychain_path" login.keychain-db
+          rm -f "$cert_path"
+          echo "keychain_path=${keychain_path}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify Canopy.app
+        env:
+          HAS_SIGNING: ${{ steps.meta.outputs.has_signing }}
+          APPLE_DEVELOPER_ID_APPLICATION: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [[ "$HAS_SIGNING" == "true" ]]; then
+            export CANOPY_SIGN_IDENTITY="$APPLE_DEVELOPER_ID_APPLICATION"
+          else
+            export CANOPY_SIGN_IDENTITY="-"
+          fi
+          export CANOPY_APP_VERSION="$VERSION"
+          export CANOPY_BUILD_NUMBER="$BUILD_NUMBER"
+          ./scripts/bundle.sh \
+            --python-runtime "$RUNNER_TEMP/python-runtime" \
+            --site-packages "$RUNNER_TEMP/site-packages" \
+            --check-no-mocks
+          rm -rf "$RUNNER_TEMP/release-bundle"
+          mkdir -p "$RUNNER_TEMP/release-bundle"
+          ditto dist/Canopy.app "$RUNNER_TEMP/release-bundle/Canopy.app"
+          actual_short_ver="$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$RUNNER_TEMP/release-bundle/Canopy.app/Contents/Info.plist")"
+          actual_build_num="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$RUNNER_TEMP/release-bundle/Canopy.app/Contents/Info.plist")"
+          if [[ "$actual_short_ver" != "$VERSION" || "$actual_build_num" != "$BUILD_NUMBER" ]]; then
+            echo "Error: Built Info.plist version mismatch (expected ${VERSION} (${BUILD_NUMBER}), got ${actual_short_ver} (${actual_build_num}))." >&2
+            exit 1
+          fi
+          ./scripts/bundle.sh \
+            --verify-only \
+            --bundle-dir "$RUNNER_TEMP/release-bundle" \
+            --optional-fieldnotes \
+            --verify-manifest \
+            --require-python \
+            --check-no-mocks \
+            --json
+
+      - name: Package, optionally notarize, and verify DMG
+        env:
+          HAS_SIGNING: ${{ steps.meta.outputs.has_signing }}
+          HAS_NOTARY: ${{ steps.meta.outputs.has_notary }}
+          SIGN_MODE: ${{ steps.meta.outputs.sign_mode }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCH: ${{ steps.meta.outputs.arch }}
+          DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          dmg_out="dist-release/${DMG_NAME}"
+          if [[ "$HAS_SIGNING" == "true" && "$HAS_NOTARY" == "true" ]]; then
+            pre_dmg="$RUNNER_TEMP/Canopy-${VERSION}-${ARCH}-pre-notary.dmg"
+            ./scripts/dmg.sh \
+              --bundle-dir "$RUNNER_TEMP/release-bundle" \
+              --output "$pre_dmg" \
+              --mode release \
+              --pre-notary \
+              --json
+            profile_name="canopy-notary-${GITHUB_RUN_ID}"
+            xcrun notarytool store-credentials "$profile_name" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD"
+            xcrun notarytool submit "$pre_dmg" --keychain-profile "$profile_name" --wait
+            xcrun stapler staple "$RUNNER_TEMP/release-bundle/Canopy.app"
+            xcrun stapler validate "$RUNNER_TEMP/release-bundle/Canopy.app"
+            spctl --assess --type execute --verbose "$RUNNER_TEMP/release-bundle/Canopy.app"
+            ./scripts/dmg.sh \
+              --bundle-dir "$RUNNER_TEMP/release-bundle" \
+              --output "$dmg_out" \
+              --mode release \
+              --json
+            xcrun notarytool submit "$dmg_out" --keychain-profile "$profile_name" --wait
+            xcrun stapler staple "$dmg_out"
+            xcrun stapler validate "$dmg_out"
+            (cd dist-release && shasum -a 256 "$DMG_NAME" > "${DMG_NAME}.sha256")
+            ./scripts/dmg.sh --verify-only --output "$dmg_out" --mode release --json
+          elif [[ "$HAS_SIGNING" == "true" ]]; then
+            ./scripts/dmg.sh \
+              --bundle-dir "$RUNNER_TEMP/release-bundle" \
+              --output "$dmg_out" \
+              --mode release \
+              --pre-notary \
+              --json
+            ./scripts/dmg.sh --verify-only --output "$dmg_out" --mode release --pre-notary --json
+          else
+            ./scripts/dmg.sh \
+              --bundle-dir "$RUNNER_TEMP/release-bundle" \
+              --output "$dmg_out" \
+              --mode ad-hoc \
+              --json
+            ./scripts/dmg.sh --verify-only --output "$dmg_out" --mode ad-hoc --json
+          fi
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          path: ${{ runner.temp }}/release-bundle/Canopy.app
+          format: spdx-json
+          output-file: dist-release/${{ steps.meta.outputs.sbom_name }}
+          upload-artifact: false
+
+      - name: Generate SHA256SUMS
+        env:
+          DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
+          SBOM_NAME: ${{ steps.meta.outputs.sbom_name }}
+        run: |
+          set -euo pipefail
+          cd dist-release
+          shasum -a 256 "$DMG_NAME" "$SBOM_NAME" > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist-release/${{ steps.meta.outputs.dmg_name }}
+            dist-release/${{ steps.meta.outputs.sbom_name }}
+            dist-release/SHA256SUMS
+
+      - name: Write draft release body
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          DMG_NAME: ${{ steps.meta.outputs.dmg_name }}
+          SBOM_NAME: ${{ steps.meta.outputs.sbom_name }}
+          HAS_SIGNING: ${{ steps.meta.outputs.has_signing }}
+          HAS_NOTARY: ${{ steps.meta.outputs.has_notary }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Canopy ${TAG} (Draft)"
+            echo
+            if [[ "$HAS_SIGNING" == "true" && "$HAS_NOTARY" == "true" ]]; then
+              echo "This build is Developer ID signed and notarized with Apple."
+            elif [[ "$HAS_SIGNING" == "true" ]]; then
+              echo "This build is Developer ID signed, **not** notarized yet (notarization secrets were not configured)."
+              echo
+              echo "### First-open steps on macOS"
+              echo "1. Verify \`SHA256SUMS\` before opening the DMG."
+              echo "2. If macOS blocks the first launch, open **System Settings > Privacy & Security** and click **Open Anyway** next to Canopy."
+              echo "3. Grant Accessibility permission to **Canopy.app** (and Screen Recording only if you use window sharing)."
+            else
+              echo "This build is **ad-hoc signed** and **not notarized** (no Developer ID secrets were configured)."
+              echo
+              echo "### First-open steps on macOS"
+              echo "1. Verify \`SHA256SUMS\` before opening the DMG."
+              echo "2. Drag \`Canopy.app\` into your Applications folder."
+              echo "3. Right-click \`Canopy.app\` and choose **Open**, or go to **System Settings > Privacy & Security** and click **Open Anyway**."
+              echo "4. Grant Accessibility permission to **Canopy.app** (and Screen Recording only if you use window sharing). Ad-hoc rebuilds can require re-granting permissions after an upgrade."
+            fi
+            echo
+            echo "### Artifacts"
+            echo "- \`${DMG_NAME}\`"
+            echo "- \`${SBOM_NAME}\` (SPDX JSON software bill of materials)"
+            echo "- \`SHA256SUMS\` (SHA-256 checksums)"
+          } > "$RUNNER_TEMP/release-body.md"
+
+      - name: Remove stale assets from existing draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          err="$(mktemp)"
+          if is_draft="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>"$err")"; then
+            if [[ "$is_draft" != "true" ]]; then
+              echo "Error: Refusing to delete assets from non-draft release '${TAG}'." >&2
+              rm -f "$err"
+              exit 1
+            fi
+            while IFS= read -r asset_name; do
+              [[ -z "$asset_name" ]] && continue
+              gh release delete-asset "$TAG" "$asset_name" --yes
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
+          else
+            if ! grep -qiE 'release not found|HTTP 404' "$err"; then
+              echo "Error: Failed to check draft release '${TAG}' before upload:" >&2
+              cat "$err" >&2
+              rm -f "$err"
+              exit 1
+            fi
+          fi
+          rm -f "$err"
+
+      - name: Create draft GitHub release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Canopy ${{ steps.meta.outputs.tag }}
+          draft: true
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          body_path: ${{ runner.temp }}/release-body.md
+          files: |
+            dist-release/${{ steps.meta.outputs.dmg_name }}
+            dist-release/${{ steps.meta.outputs.sbom_name }}
+            dist-release/SHA256SUMS
+
+      - name: Clean up temporary signing keychain and notarization profile
+        if: always()
+        env:
+          KEYCHAIN_PATH: ${{ steps.keychain.outputs.keychain_path }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${KEYCHAIN_PATH:-}" && -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -f "$RUNNER_TEMP/canopy-signing.p12"
+          if command -v xcrun >/dev/null 2>&1; then
+            security delete-generic-password -l "canopy-notary-${GITHUB_RUN_ID}" >/dev/null 2>&1 || true
+          fi

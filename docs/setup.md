@@ -1,8 +1,28 @@
-# Build, configure, and check Canopy
+# Install, build, configure, and check Canopy
 
 [Back to the Canopy README](../README.md)
 
-## Quick Start
+## Install (once a release is published)
+
+> **No published release exists yet.** Until a release is published on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), `install.sh` exits with a clear message pointing back to [Build from source](#build-from-source).
+
+Once a release exists, install on **macOS 14+ (Apple silicon `arm64`)** without `sudo` or developer tools (Intel `x86_64` Macs should [build from source](#build-from-source) until an Intel release build is added):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Meraj-08/canopy/main/install.sh | bash
+```
+
+Optional flags:
+
+- `--version <tag>`: install a specific release tag (for example `v0.1.0`).
+- `--install-dir <dir>`: install into a different writable folder (default: `~/Applications`; never uses `sudo`).
+- `--dry-run`: resolve the release and asset name without installing.
+
+`install.sh` downloads only from `github.com/Meraj-08/canopy/releases`, verifies `SHA256SUMS` before mounting or copying, refuses to replace a running Canopy app or `canopy_brain` process silently, and keeps existing settings, history, and login Keychain items.
+
+**First-open steps for ad-hoc signed builds (`-adhoc.dmg`):** Developer ID signing and notarization are optional and stay off unless signing secrets are configured. On first open, right-click `Canopy.app` in Finder and choose **Open** (or use **System Settings > Privacy & Security > Open Anyway**). Grant **Accessibility** to `Canopy.app` (and **Screen Recording** only if you use window sharing).
+
+## Build from source
 
 From the repository root, set up Python 3.11 or newer. Installing dependencies can require network access. Once installed, all offline tests and doctor checks run without network calls.
 
@@ -26,6 +46,7 @@ PYTHONPATH=brain/src make test-brain
 make test-swift
 ./scripts/bundle-test.sh
 ./scripts/dmg-test.sh
+./scripts/install-test.sh
 ./scripts/bundle-install-upgrade-test.sh
 ```
 

@@ -266,3 +266,42 @@ Run `./scripts/bundle-install-upgrade-test.sh` first to verify clean install, se
 5. **Optional local Whisper helper**: If `whisper-cli` is bundled, verify it runs on the target architecture (`arm64` / `x86_64`) without Homebrew or Xcode installed.
 
 All five clean-Mac human gates above remain **unverified** until executed on a clean macOS 14+ account.
+
+## 9. GitHub Actions Draft Release Workflow & One-Line Installer
+
+`.github/workflows/release.yml` builds a **draft** GitHub release when triggered by a version tag (`v*.*.*`) or manually via `workflow_dispatch`. It never publishes automatically, never creates tags, and pins every third-party action by full commit SHA with minimum permissions (`contents: read` at the workflow level; `contents: write`, `id-token: write`, and `attestations: write` scoped strictly to the release job).
+
+### What the workflow produces
+
+- Runs `./scripts/bundle-test.sh` and `./scripts/dmg-test.sh` first.
+- Stages a pinned, relocatable `python-build-standalone` 3.12 `arm64` runtime (verified by SHA-256), installs hash-pinned runtime dependencies from `scripts/release_brain_requirements.txt` (`--no-deps --require-hashes --only-binary :all:`), strips test suites/caches/non-certifi `.pem` files, and checks `otool -L` to ensure no non-relocatable library paths remain.
+- Passes the release version (`CANOPY_APP_VERSION`) and build number (`CANOPY_BUILD_NUMBER`) to `scripts/bundle.sh` and verifies `Info.plist` matches before packaging.
+- Builds and verifies `Canopy.app` via `scripts/bundle.sh --check-no-mocks --verify-manifest --require-python`. For Developer ID builds, `scripts/bundle.sh` signs `Canopy.app` with `--options runtime --timestamp --entitlements Resources/Canopy.entitlements` (minimal `com.apple.security.device.audio-input` only; `CanopyCamera` is not linked into the shipped `Canopy` target) and verifies the entitlement is present. Ad-hoc builds remain unchanged.
+- Currently builds **Apple silicon (`arm64`)** DMGs only (`macos-15` runner); Intel (`x86_64`) Macs should build from source.
+- Packages and verifies the DMG via `scripts/dmg.sh`:
+  - `Canopy-<version>-<arch>.dmg` when Developer ID signing secrets are set (`--mode release`).
+  - `Canopy-<version>-<arch>-adhoc.dmg` when signing secrets are absent (`--mode ad-hoc`), with honest first-open instructions in the draft release notes.
+- Generates an SPDX JSON SBOM (`Canopy-<version>-<arch>.spdx.json`) via `anchore/sbom-action`.
+- Generates and checks `SHA256SUMS` covering the DMG and SBOM.
+- Attests build provenance for the DMG, SBOM, and `SHA256SUMS` via `actions/attest-build-provenance`.
+- Marks versions with a hyphenated suffix (for example `v0.2.0-rc.1`) as **prereleases**, so publishing one does not make it the `latest` release that `install.sh` installs by default. `+build` metadata alone does not count.
+- Creates a **draft** release (`draft: true`) pinned to `target_commitish: ${{ github.sha }}` (and fails early on manual runs if the tag already exists on a different commit).
+
+### Optional signing and notarization secrets
+
+Without these secrets, the workflow builds an honestly labeled ad-hoc DMG and skips notarization:
+
+- Signing: `APPLE_DEVELOPER_ID_APPLICATION`, `APPLE_DEVELOPER_ID_CERT_P12` (base64 `.p12`), `APPLE_DEVELOPER_ID_CERT_PASSWORD`.
+- Notarization (requires signing secrets too): `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`.
+
+The temporary signing keychain and notarization profile are deleted in an `always()` cleanup step.
+
+### One-line installer (`install.sh`)
+
+`install.sh` at the repository root downloads only from `https://github.com/Meraj-08/canopy/releases`, verifies `SHA256SUMS` before installing, requires no `sudo` (defaulting to `~/Applications`), refuses to replace a running Canopy app or `canopy_brain` process silently, keeps all settings/history/Keychain items, and exits with a clear message when no published release exists.
+
+Run its offline integration tests against a local loopback fake release server:
+
+```bash
+./scripts/install-test.sh
+```

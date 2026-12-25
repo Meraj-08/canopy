@@ -65,19 +65,44 @@ public enum ReadinessStatus: String, CaseIterable, Codable, Sendable, Equatable 
 
 /// Who owns and operates the selected route endpoint.
 public enum RouteOwnership: String, CaseIterable, Codable, Sendable, Equatable {
-    case builtInOffline = "Built-in offline simulation"
+    case noModel = "No model (this Mac)"
     case localRuntime = "Local runtime (this Mac)"
     case userAPIAccount = "User API account"
     case userOwnedSubscription = "User-owned subscription host"
+    case unknown = "Unknown"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if let value = Self(rawValue: raw) {
+            self = value
+        } else if raw.hasPrefix("Built-in ") && raw.hasSuffix("simulation") {
+            self = .noModel
+        } else {
+            self = .unknown
+        }
+    }
 }
 
 /// Cost structure disclosed before routing any request.
 public enum RouteCostBasis: String, CaseIterable, Codable, Sendable, Equatable {
-    case zeroSimulation = "$0.00 (offline simulation)"
+    case zeroDirect = "$0.00 (direct commands)"
     case zeroLocalCompute = "$0.00 (local compute)"
     case meteredAPI = "Metered API (per 1M tokens)"
     case subscriptionQuota = "User subscription quota"
     case unpriceable = "Unpriceable (unknown rate)"
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if let value = Self(rawValue: raw) {
+            self = value
+        } else if raw.hasPrefix("$0.00 ") && raw.hasSuffix("(offline simulation)") {
+            self = .zeroDirect
+        } else {
+            self = .unpriceable
+        }
+    }
 }
 
 public struct RouteCostDetail: Codable, Sendable, Equatable {
@@ -85,6 +110,28 @@ public struct RouteCostDetail: Codable, Sendable, Equatable {
     public let inputPer1MTokensUSD: Double?
     public let outputPer1MTokensUSD: Double?
     public let summary: String
+
+    private enum CodingKeys: String, CodingKey {
+        case basis, inputPer1MTokensUSD, outputPer1MTokensUSD, summary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawBasis = try container.decode(String.self, forKey: .basis)
+        let decodedBasis = try container.decode(RouteCostBasis.self, forKey: .basis)
+        let knownLegacyCost = rawBasis.hasPrefix("$0.00 ") && rawBasis.hasSuffix("(offline simulation)")
+        let recognized = RouteCostBasis(rawValue: rawBasis) != nil || knownLegacyCost
+        self.basis = decodedBasis
+        if recognized {
+            self.inputPer1MTokensUSD = try container.decodeIfPresent(Double.self, forKey: .inputPer1MTokensUSD)
+            self.outputPer1MTokensUSD = try container.decodeIfPresent(Double.self, forKey: .outputPer1MTokensUSD)
+            self.summary = try container.decode(String.self, forKey: .summary)
+        } else {
+            self.inputPer1MTokensUSD = nil
+            self.outputPer1MTokensUSD = nil
+            self.summary = "Unknown cost"
+        }
+    }
 
     public init(
         basis: RouteCostBasis,
@@ -100,7 +147,7 @@ public struct RouteCostDetail: Codable, Sendable, Equatable {
 
     public var isPriceable: Bool {
         switch basis {
-        case .zeroSimulation, .zeroLocalCompute, .subscriptionQuota:
+        case .zeroDirect, .zeroLocalCompute, .subscriptionQuota:
             true
         case .meteredAPI:
             inputPer1MTokensUSD != nil && outputPer1MTokensUSD != nil
@@ -293,9 +340,9 @@ public enum RouteCatalog {
             endpoint: "",
             modelID: "",
             modelVersion: "",
-            ownership: .builtInOffline,
+            ownership: .noModel,
             expectedData: ["Direct commands on this Mac"],
-            costBasis: RouteCostDetail(basis: .zeroSimulation, summary: "$0.00"),
+            costBasis: RouteCostDetail(basis: .zeroDirect, summary: "$0.00"),
             fallbackDestinations: [],
             isRemoteDestination: false,
             supportsText: false,
@@ -602,7 +649,14 @@ public enum RouteReadinessEvaluator {
             return updated
         }
 
-        if route.ownership == .builtInOffline && route.providerSpec.isEmpty {
+        if route.ownership == .unknown {
+            return stamp(
+                .blocked,
+                "Saved route ownership is unrecognized; this route is unavailable."
+            )
+        }
+
+        if route.ownership == .noModel && route.providerSpec.isEmpty {
             return stamp(
                 .degraded,
                 "No model. Connect one in Settings for other requests."

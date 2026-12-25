@@ -3,7 +3,8 @@
 <p align="center">Ask Pip by voice or text. Get a written answer, follow on-screen guidance, or let Canopy act in a window you choose.</p>
 
 <p align="center">
-  <a href="#build-and-verify-from-source">Build &amp; verify</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#build-and-verify-from-source">Build from source</a> ·
   <a href="#features">Features</a> ·
   <a href="#use-canopy">Controls</a> ·
   <a href="#privacy-and-storage">Privacy</a> ·
@@ -21,9 +22,31 @@
 
 [Models and voice](#models-voice-and-integrations) · [Evidence and limits](#evidence-and-limits) · [Troubleshooting](#troubleshooting)
 
+## Install
+
+> **No published release exists yet.** Until the first release is published, the installer reports that no release is available and points to [building from source](#build-and-verify-from-source).
+
+When a release is published on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), install Canopy on **macOS 14+ (Apple silicon `arm64`)** without `sudo` or developer tools (Intel `x86_64` Macs should [build from source](#build-and-verify-from-source) until an Intel release build is added):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Meraj-08/canopy/main/install.sh | bash
+```
+
+What `install.sh` does:
+
+- Downloads only from `github.com/Meraj-08/canopy/releases`.
+- Verifies the DMG against `SHA256SUMS` before mounting or replacing anything.
+- Installs into `~/Applications/Canopy.app` by default (pass `--install-dir <dir>` for another writable folder; never uses `sudo`).
+- Refuses to replace a running Canopy app or `canopy_brain` process silently.
+- Keeps existing settings, conversation history, and login Keychain items.
+
+Release workflows also generate an SPDX JSON SBOM and a GitHub build provenance attestation alongside the DMG and `SHA256SUMS`.
+
+**First-open steps without Developer ID signing:** Developer ID signing and notarization are optional and stay off unless signing secrets are configured. For an ad-hoc signed build (`-adhoc.dmg`), open `~/Applications` in Finder, right-click `Canopy.app`, and choose **Open** (or go to **System Settings > Privacy & Security** and click **Open Anyway**). Then grant **Accessibility** to `Canopy.app` (and **Screen Recording** only if using window sharing). Ad-hoc upgrades can require re-granting permissions.
+
 ## Build and verify from source
 
-Canopy targets **macOS 14+** on Apple silicon or Intel with the Swift 6 toolchain and Python 3.11+. No prebuilt notarized release DMG is published yet; Developer ID signing and notarization steps are prepared in [Mac packaging](docs/packaging.md) and stay **off by default**.
+Canopy targets **macOS 14+** on Apple silicon or Intel with the Swift 6 toolchain and Python 3.11+. Until the first release is published, build from source:
 
 ```sh
 git clone https://github.com/Meraj-08/canopy.git
@@ -41,6 +64,7 @@ Run the read-only doctor and offline packaging checks before launching a develop
 python3 scripts/canopy-doctor.py
 ./scripts/bundle-test.sh
 ./scripts/dmg-test.sh
+./scripts/install-test.sh
 ./scripts/bundle-install-upgrade-test.sh
 ```
 

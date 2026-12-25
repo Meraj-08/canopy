@@ -187,7 +187,7 @@ public final class Preferences: ObservableObject {
         record.setupProgress = nil
         guard old.autoResume else { record.step = .finished; record.draft = nil; return true }
         let routes = old.routes.mapValues { route in
-            route.ownership == .builtInOffline ? RouteCatalog.noModel(for: route.role) : route
+            route.ownership == .noModel ? RouteCatalog.noModel(for: route.role) : route
         }
         var proposal = Proposal(model: routes[.planning]?.providerSpec, localOnly: old.localOnly ?? true,
                                 maxSpendUSD: old.cap, inputs: old.inputs)
