@@ -359,6 +359,18 @@ class BrowserTests(unittest.TestCase):
         self.task.step("zoom out")
         self.assertEqual(self.port.zoom, 100)
 
+    def test_scroll_to_section_already_in_position_succeeds(self):
+        perform = self.port.perform
+
+        def already_visible(page, action, value):
+            perform(page, action, value)
+            if action == "scroll":
+                self.port.scroll_y = page.scroll_y
+
+        self.port.perform = already_visible
+        reply = self.task.step('scroll to "Traffic Updates"')
+        self.assertIn("bulletin", reply)
+
     def test_scroll_and_tab_refuse_near_or_duplicate_matches(self):
         with self.assertRaises(BrowserHandoff):
             self.task.step('scroll to "Traffic"')

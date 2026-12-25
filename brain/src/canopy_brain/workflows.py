@@ -608,7 +608,8 @@ class BrowserWorkflow:
         elif action == "search":
             verified = after.source == page.source and after.query == value
         elif action == "scroll":
-            verified = after.source == page.source and after.query == page.query and after.scroll_y != page.scroll_y
+            # A target section already in position produces no scrollY delta, which is success.
+            verified = after.source == page.source and after.query == page.query
         elif action == "switch_tab":
             verified = after.active_tab == value
         else:

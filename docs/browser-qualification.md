@@ -39,6 +39,20 @@ The local navigation checks use opaque page names. There is no URL opener. Only 
 
 `Tests/CanopyBrainClientTests/ActionRiskTests.swift` verifies that navigation shortcuts (`cmd+l`, `cmd+[`, `cmd+]`, `ctrl+tab`, `ctrl+shift+tab`) run across Safari and Chrome-family browsers (including Technology Preview, Canary, Chromium, Edge, Brave Nightly, and Arc), while submitting forms, posting, buying, and logging in continue to ask first.
 
+## Act (Safari / Chrome-family) vs Canopy Browser Pane
+
+| Action | Safari & Chrome via Act | Test proving Act | Canopy pane (`BrowserPage`) / `BrowserWorkflow` | Test proving pane/workflow |
+| --- | --- | --- | --- | --- |
+| Open | `open "Safari"` / `open "Google Chrome"` opens the app. `press cmd+l` focuses the address bar. Typing a URL asks first. | `ActionRiskTests.browserNavigationShortcutsWorkAcrossSafariAndChromeFamilyWhileActionsAsk` | `BrowserPage.open(_:)` (HTTPS only) and `BrowserWorkflow` opaque page open | `BrowserNavigationTests`, `test_browser_workflows.py` |
+| Search | `focus` + `type` (asks first under `GeneralAction.reviewedText` / `ReadContentGate`) + pressing a `"Search"` button in a published `search` landmark (`form == .search`). Return asks first. | `ActionRiskTests.pageButtonsRunOnlyByExactNameOutsideAForm` | `VideoLookupView.search()` and `BrowserWorkflow` `search` | `VideoResultTests`, `test_browser_workflows.py` |
+| Follow a named result | Asks first for every web link (`ActionRisk.drivePress`) and non-doc/non-pagination link (`ActionRisk.link`). No exact-title DOM-verified `follow` primitive in Act; uses an observed AX ref (`ax_press #N`). | `ActionRiskTests.driveAsksForPageControlsEvenAfterSharingStops`, `ActionRiskTests.onlyPlainLinksWithinOneSiteRun` | Exact normalized `findExactLink`, `VideoResult.find`, and `BrowserWorkflow` `follow` | `BrowserNavigationTests`, `VideoResultTests`, `test_browser_workflows.py` |
+| Scroll to | Vertical `scroll` and `pageup`/`pagedown`/`home`/`end` run. No Act command scrolls directly to a named DOM heading without fresh AX observation. | `test_instant_shortcuts.py` | `BrowserPage.scrollToText(_:)` and `BrowserWorkflow` `scroll` (succeeds when already in view) | `BrowserNavigationTests`, `test_browser_workflows.py` |
+| Switch tab | `press ctrl+tab` / `press ctrl+shift+tab` runs. Named arbitrary web tab switching is not an Act shortcut (`instant_shortcuts._tab` covers native settings tabs only). | `ActionRiskTests.browserNavigationShortcutsWorkAcrossSafariAndChromeFamilyWhileActionsAsk` | `BrowserWorkflow` `switch_tab` (named + next/previous, exact match) | `test_browser_workflows.py` |
+| Go back | `press cmd+[` (and `cmd+]`) and toolbar `"Back"` button run. | `ActionRiskTests.browserNavigationShortcutsWorkAcrossSafariAndChromeFamilyWhileActionsAsk`, `ActionRiskTests.knownReversibleButtonsRun` | `BrowserPage.goBack()` (KVO settlement for `#fragment`/`pushState`) and `BrowserWorkflow` `back` | `BrowserNavigationTests`, `test_browser_workflows.py` |
+| Zoom | `cmd+=`, `cmd+-`, `cmd+0` ask first in browsers (pages may intercept chords). Native `menu "View" "Zoom In"` / `"Zoom Out"` / `"Actual Size"` runs when uniquely resolved in the app's own menu bar. | `ActionRiskTests.shortcutRequiresReadableNativeMeaning`, `ActionRiskTests.menuItemsUseTitlesAndTheNativeEllipsisConvention` | `BrowserPage.magnify(_:)` and `BrowserWorkflow` `zoom` / `zoom_out` | `BrowserTests`, `BrowserNavigationTests`, `test_browser_workflows.py` |
+
+Dispatch for external Safari/Chrome lives in `DesktopActionExecutor.swift` (owned by `canopy-140`) and screen reading lives with `canopy-141`. This PR does not duplicate their dispatch or observation layers.
+
 For a local bulletin with labelled **Weather** and **Traffic** values, use these written steps.
 
 1. Open the local bulletin and check its source name.

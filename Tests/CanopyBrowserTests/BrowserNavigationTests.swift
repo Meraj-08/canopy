@@ -233,4 +233,56 @@ struct BrowserNavigationTests {
         #expect(!page.loading)
         #expect(page.location == baseURL)
     }
+
+    @Test func sameDocumentFragmentAndPushStateSettleWithoutLoading() async throws {
+        let fragmentURL = URL(string: "https://example.local/results?q=transit#details")!
+        let pushStateURL = URL(string: "https://example.local/results/step-2")!
+        let page = makePage(routes: [
+            baseURL: "<title>SPA Page</title><p>Initial</p>"
+        ])
+        defer { page.reset() }
+
+        page.open(baseURL)
+        #expect(await page.waitForReady(expecting: baseURL, timeout: .seconds(10)) == .ready(baseURL))
+
+        // Simulate KVO URL updates emitted by WebKit for #fragment and history.pushState back moves,
+        // since loadHTMLString does not populate WKBackForwardList offline.
+        for previous in [fragmentURL, pushStateURL] {
+            page.settleSameDocumentBack(to: previous, canGoBack: true, title: "SPA Page")
+            #expect(page.location == previous)
+            #expect(page.canGoBack)
+
+            page.beginSameDocumentBackForTesting()
+            #expect(!page.loading)
+            let waitTask = Task { @MainActor in
+                await page.waitForReady(expecting: baseURL, timeout: .seconds(5))
+            }
+            await Task.yield()
+            page.settleSameDocumentBack(to: baseURL, canGoBack: false, title: "SPA Page")
+            #expect(await waitTask.value == .ready(baseURL))
+            #expect(!page.loading)
+            #expect(page.location == baseURL)
+            #expect(!page.canGoBack)
+        }
+    }
+
+    @Test func staleCancellationDoesNotEndNewerWait() async throws {
+        let page = makePage(routes: [
+            baseURL: "<title>Page B</title><p>Loaded</p>"
+        ])
+        defer { page.reset() }
+
+        page.open(baseURL)
+        let view = try #require(page.page)
+        let waitTask = Task { @MainActor in
+            await page.waitForReady(expecting: baseURL, timeout: .seconds(10))
+        }
+        // A late NSURLErrorCancelled from an older navigation (not `requested`) must be ignored.
+        let cancelled = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+        page.webView(view, didFail: nil, withError: cancelled)
+        page.webView(view, didFailProvisionalNavigation: nil, withError: cancelled)
+
+        #expect(await waitTask.value == .ready(baseURL))
+        #expect(page.error == nil)
+    }
 }

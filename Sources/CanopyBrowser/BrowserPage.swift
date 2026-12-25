@@ -678,18 +678,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             urlObservation = view.observe(\.url, options: [.new]) { [weak self] webView, _ in
                 Task { @MainActor [weak self, weak webView] in
                     guard let self, let webView, self.page === webView else { return }
-                    let currentURL = webView.url
-                    self.location = currentURL
-                    self.canGoBack = webView.canGoBack
-                    if self.awaitingSameDocumentBack, !self.loading, let currentURL {
-                        self.awaitingSameDocumentBack = false
-                        self.needsCheck = WebTarget.humanCheck(currentURL, title: webView.title)
-                        if self.needsCheck {
-                            self.resolveReadyWaiters(.humanCheck(currentURL))
-                        } else {
-                            self.resolveReadyWaiters(.ready(currentURL))
-                        }
-                    }
+                    self.settleSameDocumentBack(to: webView.url, canGoBack: webView.canGoBack, title: webView.title)
                 }
             }
             page = view
@@ -913,6 +902,26 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
     }
 
+    func settleSameDocumentBack(to currentURL: URL?, canGoBack: Bool, title: String?) {
+        location = currentURL
+        self.canGoBack = canGoBack
+        if awaitingSameDocumentBack, !loading, let currentURL {
+            awaitingSameDocumentBack = false
+            needsCheck = WebTarget.humanCheck(currentURL, title: title)
+            if needsCheck {
+                resolveReadyWaiters(.humanCheck(currentURL))
+            } else {
+                resolveReadyWaiters(.ready(currentURL))
+            }
+        }
+    }
+
+    func beginSameDocumentBackForTesting() {
+        awaitingSameDocumentBack = true
+        error = nil
+        needsCheck = false
+    }
+
     private func failed(_ failure: Error) {
         let nsError = failure as NSError
         guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) else {
@@ -926,12 +935,12 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        guard !scopedVideoLookup || navigation === requested else { return }
+        guard navigation === requested else { return }
         failed(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        guard !scopedVideoLookup || navigation === requested else { return }
+        guard navigation === requested else { return }
         failed(error)
     }
 
