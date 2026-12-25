@@ -253,6 +253,32 @@ class Tasks(Folder):
         await proc.wait()
         self.assert_no_process(proc.pid)
 
+    async def test_cancel_during_launch_kills_the_whole_group(self):
+        real_exec = asyncio.create_subprocess_exec
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_exec(*args, **kwargs):
+            proc = await real_exec(*args, **kwargs)
+            started.set()
+            await release.wait()
+            return proc
+
+        bridge = self.bridge("agy", delay=0.04, log="cancel-during-launch")
+        with patch("canopy_brain.acp_task.asyncio.create_subprocess_exec", side_effect=slow_exec):
+            task = asyncio.create_task(bridge.run_task(task_prompt="private request"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            while not self.log.exists():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertNotIn("session/prompt", self.sent())
+        self.assert_no_process(self.pid())
+        self.assertFalse(self.saved())
+
     async def test_a_second_task_waits_its_turn_for_the_same_provider(self):
         first = asyncio.create_task(self.bridge("agy", delay=0.05, log="first").run_task(task_prompt="one"))
         second = asyncio.create_task(self.bridge("agy", log="second").run_task(task_prompt="two"))

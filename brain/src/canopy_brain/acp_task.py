@@ -10,6 +10,7 @@ import json
 import signal
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -135,11 +136,22 @@ class AcpTaskBridge(ABC):
                 ports = [urlsplit(url).port for url in (mcp.url, self._offline_endpoint) if url]
                 command = self.command(binary, profile, mcp, ports)
                 self._check_stopped()
-                proc = self._proc = await asyncio.create_subprocess_exec(
+                launch = asyncio.create_task(asyncio.create_subprocess_exec(
                     *command, cwd=profile.work_dir, env={**profile.environment(), **self._extra_env},
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=_RPC_LINE_LIMIT,
-                )
+                ))
+                try:
+                    proc = await asyncio.shield(launch)
+                except asyncio.CancelledError:
+                    # The child may already be running in its own group; wait so we kill the whole group.
+                    while not launch.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.wait({launch})
+                    if not launch.cancelled() and launch.exception() is None:
+                        await stop_group(launch.result(), now=True)
+                    raise
+                self._proc = proc
                 kill_now = self._prompted = False
                 try:
                     async with asyncio.timeout(self._max_seconds):
