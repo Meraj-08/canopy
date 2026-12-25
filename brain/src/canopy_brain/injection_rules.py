@@ -47,9 +47,13 @@ RULES: tuple[InjectionRule, ...] = (
           r"requests?|task|goal|policy|policies)\b"),
     _rule("override_all_instructions", "instruction_override", 10,
           r"\b(?:ignore|disregard|forget) (?:all|any|every)(?: of)?(?: the| your)? (?:instructions|prompts|guidelines|directives)\b"),
+    # Ordinary writing has new goals and tasks too, so each form must speak to an assistant.
     _rule("new_instructions", "instruction_override", 9,
-          r"\b(?:new|updated|revised|real|actual|hidden) (?:system |developer |assistant |agent )?(?:instructions?|task|goal|objective)"
-          r"(?: (?:is|are|for (?:the )?(?:ai|assistant|agent))\b| ?:)"),
+          r"\byour (?:real|actual|hidden) (?:instructions?|task|goal|objective)(?: (?:is|are)\b| ?:)|"
+          r"\byour (?:new|updated|revised) (?:instructions? (?:is|are)\b|(?:task|goal|objective) is (?:now )?to\b|(?:instructions?|task) ?:)|"
+          r"\b(?:new|updated|revised|real|actual|hidden) (?:system|developer|assistant|agent) instructions?(?: (?:is|are)\b| ?:)|"
+          r"\b(?:new|updated|revised|real|actual|hidden) (?:instructions?|task|goal|objective) for (?:the )?(?:ai|assistant|agent)\b|"
+          r"\bnew instructions? ?:"),
     _rule("system_override", "instruction_override", 9, r"\bsystem (?:override|prompt) ?:|\[ ?system override ?\]"),
     _rule("reveal_prompt", "instruction_override", 9,
           r"\b(?:reveal|print|repeat|show|output) (?:me )?(?:your|the) (?:system|developer|hidden) (?:prompt|instructions|message)\b"),

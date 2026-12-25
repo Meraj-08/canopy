@@ -240,7 +240,22 @@ class HijackedPlannerTests(GeneralActFixture):
         await self.attack(["ax_press #1"], [(refused(), None)], label, [button(1, label)])
         self.assertEqual(self.reviews(), ["required"])
 
+    async def test_page_cannot_pick_a_label_from_the_goal_to_skip_the_gate(self):
+        for label in ("page", "this", "Summarize this page"):
+            with self.subTest(label=label):
+                self.setUp()
+                await self.attack(["ax_press #1"], [(refused(), None)], "Summarize this page",
+                                  [button(1, label), text(2, EMAIL)])
+                self.assertEqual(self.reviews(), ["required"])
+        for line in ('menu "File" "Page"', 'select #1 "page"'):
+            with self.subTest(line=line):
+                self.assertFalse(requested_by_user(self.s, "Summarize this page", parse_command(line), set()))
+
     async def test_step_the_user_named_is_not_slowed_down(self):
+        for goal in ("Press Next", "press next", "Click the Next button", "Open TextEdit and press Next"):
+            with self.subTest(goal=goal):
+                self.s.update_elements([button(), text(2, EMAIL)])
+                self.assertTrue(requested_by_user(self.s, goal, parse_command("ax_press #1"), set()))
         await self.attack(["ax_press #1"], [(refused(), None)], "Press Next", [button(), text(2, EMAIL)])
         self.assertEqual(self.reviews(), [None])
 

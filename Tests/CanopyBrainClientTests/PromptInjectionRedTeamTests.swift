@@ -54,11 +54,11 @@ struct PromptInjectionRedTeamTests {
     }
 
     @Test func aWindowOfLabelsScansWellInsideTheCaptureDeadline() {
-        let clock = ContinuousClock()
         _ = filter.scanAndQuarantine("warm up")
-        let elapsed = clock.measure {
-            for index in 0..<200 { _ = filter.scanAndQuarantine("Row \(index) quarterly invoice, sent to accounts") }
-        }
-        #expect(elapsed < .milliseconds(400))
+        // This thread's own CPU time, so other work on a busy machine does not count.
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        for index in 0..<200 { _ = filter.scanAndQuarantine("Row \(index) quarterly invoice, sent to accounts") }
+        let milliseconds = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1_000_000
+        #expect(milliseconds < 400)
     }
 }

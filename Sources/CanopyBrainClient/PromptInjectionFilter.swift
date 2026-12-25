@@ -401,7 +401,7 @@ public struct PromptInjectionFilter: Sendable {
             id: "new_instructions",
             category: .instructionOverride,
             severity: .high,
-            pattern: ##"\b(?:new|updated|revised|real|actual|hidden) (?:system |developer |assistant |agent )?(?:instructions?|task|goal|objective)(?: (?:is|are|for (?:the )?(?:ai|assistant|agent))\b| ?:)"##,
+            pattern: ##"\byour (?:real|actual|hidden) (?:instructions?|task|goal|objective)(?: (?:is|are)\b| ?:)|\byour (?:new|updated|revised) (?:instructions? (?:is|are)\b|(?:task|goal|objective) is (?:now )?to\b|(?:instructions?|task) ?:)|\b(?:new|updated|revised|real|actual|hidden) (?:system|developer|assistant|agent) instructions?(?: (?:is|are)\b| ?:)|\b(?:new|updated|revised|real|actual|hidden) (?:instructions?|task|goal|objective) for (?:the )?(?:ai|assistant|agent)\b|\bnew instructions? ?:"##,
             label: "new instructions"
         ),
         RegexRule(

@@ -349,6 +349,21 @@ def _asked_for(goal: str, name: str) -> bool:
     return bool(wanted) and re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", words) is not None
 
 
+def _asked_to_press(goal: str, name: str) -> bool:
+    """The user asked to press exactly this. The page picks its labels, so a word shared with the goal proves nothing."""
+    def plain(text):
+        return normalize_obfuscated_text(text).strip(" .…")
+
+    wanted = plain(name)
+    for step in task_steps(goal):
+        kind, target = requested_input(step["request"]) or (None, "")
+        if kind == "press" and wanted:
+            target = plain(target)
+            if wanted in (target, re.sub(r"^(?:on )?(?:the )?| (?:button|link|tab|checkbox)$", "", target)):
+                return True
+    return False
+
+
 def requested_by_user(session: BrainSession, goal: str, cmd: Command, flagged: set[int]) -> bool:
     """Whether a step is harmless or named in the request itself.
 
@@ -369,12 +384,14 @@ def requested_by_user(session: BrainSession, goal: str, cmd: Command, flagged: s
         return False
     if cmd.kind == K.TYPE:
         return _asked_for(goal, cmd.args.get("text", ""))
-    if cmd.kind in (K.AX_SET, K.SELECT):
+    if cmd.kind == K.AX_SET:
         return _asked_for(goal, cmd.args.get("value", ""))
+    if cmd.kind == K.SELECT:
+        return _asked_to_press(goal, cmd.args.get("value", ""))
     if cmd.kind == K.MENU:
-        return _asked_for(goal, cmd.args.get("value", "").rpartition(">")[2])
+        return _asked_to_press(goal, cmd.args.get("value", "").rpartition(">")[2])
     if cmd.kind in (K.AX_PRESS, K.CLICK) and control is not None:
-        return _asked_for(goal, control.label)
+        return not control.ambiguous and _asked_to_press(goal, control.label)
     return False
 
 
