@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import tempfile
 from typing import Any
 
@@ -35,7 +36,7 @@ from .provider_routes import (
 from .providers import UnexpectedToolCallError, _check_no_nested_tool_line
 
 from .acp_task import auth_method_ids
-from .plan_profile import stop_group, within
+from .plan_profile import signal_group, stop_group, within
 from .subscription import SubscriptionError, image_mime_type
 
 
@@ -770,6 +771,8 @@ class AntigravitySubscriptionAdapter:
         # Active turn buffers
         self._turn_chunks: list[str] = []
         self._turn_tool_violation = False
+        self._answering = False
+        self._kill_now = False
         self._active_turn_session_id: str | None = None
 
     async def discover(self) -> RouteEvidence:
@@ -998,6 +1001,7 @@ class AntigravitySubscriptionAdapter:
 
         # Isolate every turn after the initial virgin discovery session by creating
         # a fresh session/new on the same authenticated ACP connection.
+        self._answering = True
         if self._session_id is None or self._session_used:
             await self._open_fresh_session()
 
@@ -1023,13 +1027,19 @@ class AntigravitySubscriptionAdapter:
             raise SubscriptionError("unexpected_tool_call", "Antigravity requested a tool during setup.")
         self._active_turn_session_id = self._session_id
         self._session_used = True
+        self._kill_now = True  # Nothing watches for tool calls or paid requests once this ends.
         try:
             prompt_res = await self._rpc_request(
                 "session/prompt",
                 {"sessionId": self._session_id, "prompt": prompt_blocks},
             )
+        except SubscriptionError:
+            if not self._turn_tool_violation:
+                raise
+            prompt_res = {}  # Killed for a tool request, which is reported below.
         finally:
             self._active_turn_session_id = None
+            self._answering = False
 
         if self._turn_tool_violation:
             raise SubscriptionError(
@@ -1056,6 +1066,12 @@ class AntigravitySubscriptionAdapter:
 
         return text
 
+    def _abort(self) -> None:
+        """Kill the real CLI at once: Stop or a time limit during an answer, or any tool request."""
+        self._kill_now = True
+        if self._proc is not None and self._process_factory is None:
+            signal_group(self._proc, signal.SIGKILL)
+
     async def aclose(self) -> None:
         """Close the persistent ACP subprocess and remove the temporary isolated workspace."""
         self._closed = True
@@ -1078,7 +1094,7 @@ class AntigravitySubscriptionAdapter:
                 with suppress(Exception):
                     proc.stdin.close()
             if self._process_factory is None:
-                await stop_group(proc)
+                await stop_group(proc, now=self._kill_now)
             elif proc.returncode is None:
                 with suppress(ProcessLookupError):
                     proc.terminate()
@@ -1133,7 +1149,7 @@ class AntigravitySubscriptionAdapter:
         except asyncio.TimeoutError:
             raise SubscriptionError("timeout", "Antigravity command timed out.") from None
         finally:
-            await stop_group(proc)  # Also runs when Stop cancels this check.
+            await stop_group(proc)  # A cancelled check may be saving a refreshed sign-in.
         return (
             proc.returncode if proc.returncode is not None else 1,
             stdout.decode("utf-8", errors="replace"),
@@ -1284,8 +1300,15 @@ class AntigravitySubscriptionAdapter:
         try:
             await self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": dict(params)})
             return await within(self._timeout, fut)
+        except asyncio.CancelledError:
+            self._pending.pop(req_id, None)
+            if self._answering:
+                self._abort()
+            raise
         except asyncio.TimeoutError:
             self._pending.pop(req_id, None)
+            if self._answering:
+                self._abort()
             raise SubscriptionError("unavailable", "Antigravity ACP request timed out.") from None
         except SubscriptionError:
             self._pending.pop(req_id, None)
@@ -1355,6 +1378,7 @@ class AntigravitySubscriptionAdapter:
         req_id = msg["id"]
         method = str(msg.get("method") or "")
         self._turn_tool_violation = True
+        self._abort()
         if method == "session/request_permission":
             await self._send_json(
                 {
@@ -1406,6 +1430,7 @@ class AntigravitySubscriptionAdapter:
         kind = str(update.get("sessionUpdate") or "")
         if kind in {"tool_call", "tool_call_update"}:
             self._turn_tool_violation = True
+            self._abort()
             if self._active_turn_session_id:
                 with suppress(Exception):
                     await self._send_json(

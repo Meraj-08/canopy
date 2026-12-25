@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from pathlib import Path
 from unittest.mock import patch
 
@@ -45,6 +45,8 @@ for line in sys.stdin:
         say({"method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk",
              "content": {"type": "text", "text": "done"}}}})
     say({"id": m["id"], "result": {"authMethods": [{"id": a} for a in auth], "sessionId": "s", "stopReason": "end_turn"}})
+time.sleep(0.1)
+note("saved")
 """
 SIGNED_IN = {"agy": ["oauth-personal", "gemini-api-key", "agent-platform"], "grok": ["cached_token", "grok.com"]}
 BRIDGES = {"agy": AntigravityToolBridge, "grok": GrokToolBridge}
@@ -104,7 +106,10 @@ class Tasks(Folder):
 
     def sent(self):
         lines = self.log.read_text().split("\n") if self.log.exists() else []
-        return [line.strip() for line in lines if line and not line.startswith("pid")]
+        return [line.strip() for line in lines if line and line != "saved" and not line.startswith("pid")]
+
+    def saved(self):
+        return "saved" in self.log.read_text().split("\n")
 
     def pid(self):
         return int(self.log.read_text().split()[1])
@@ -114,6 +119,7 @@ class Tasks(Folder):
             with self.subTest(kind):
                 result = await self.bridge(kind, log=kind).run_task(task_prompt="hello")
                 self.assertEqual(result.summary, "done")
+                self.assertFalse(self.saved())  # Once prompted, it is stopped at once.
                 self.assert_no_process(self.pid())
                 left = {p.name for p in (self.base / {"agy": "Antigravity", "grok": "Grok"}[kind]).iterdir()}
                 self.assertLessEqual(left, {".lock", "home"})
@@ -137,6 +143,7 @@ class Tasks(Folder):
                         await self.bridge(kind, extra=[message], log=f"{kind} {name}").run_task(task_prompt="hello")
                     self.assertEqual(caught.exception.code, "tools_unverified")
                     self.assertNotIn("run_command", caught.exception.detail)
+                    self.assertFalse(self.saved())
                     self.assert_no_process(self.pid())
 
     async def test_only_the_plan_sign_in_is_accepted(self):
@@ -151,6 +158,7 @@ class Tasks(Folder):
                     await self.bridge(kind, auth=auth, log=str(index)).run_task(task_prompt="hello")
                 self.assertEqual(caught.exception.code, code)
                 self.assertEqual(self.sent(), ["initialize"])
+                self.assertTrue(self.saved(), "closed before it could save a refreshed sign-in")
 
     async def test_stop_at_100_random_moments_sends_no_prompt_and_leaves_no_process(self):
         chance = random.Random(122)
@@ -173,6 +181,7 @@ class Tasks(Folder):
             self.assertNotIn("session/prompt", self.sent(), turn)
             if self.log.exists():
                 self.assert_no_process(self.pid())
+                self.assertFalse(self.saved(), turn)  # Killed at once, with no grace.
         # The lock is free again.
         for profile in (AntigravityProfile, GrokProfile):
             profile(self.base).close()
@@ -186,13 +195,57 @@ class Tasks(Folder):
         with self.assertRaises(asyncio.CancelledError):
             await task
 
+    async def test_checks_close_gently_but_stop_and_tools_kill_at_once(self):
+        save = "import signal,sys,time; from pathlib import Path\n" \
+               "def save(*_): time.sleep(0.1); Path(sys.argv[1]).touch(); sys.exit()\n" \
+               "signal.signal(signal.SIGTERM, save if sys.argv[2] == 'term' else signal.SIG_IGN)\n" \
+               "print(1, flush=True)\n" \
+               "sys.stdin.read()\n" \
+               "time.sleep(60) if sys.argv[2] == 'term' else save()"
+        tool = {"method": "session/update", "params": {"update": {"sessionUpdate": "tool_call"}}}
+        request = {"id": 1, "method": "fs/read_text_file", "params": {}}
+        for kind in (AntigravitySubscriptionAdapter, GrokSubscriptionAdapter):
+            for how in ("eof", "term", "abort", "tool", "request"):
+                with self.subTest(adapter=kind.__name__, how=how):
+                    adapter, saved = kind(), self.temp / f"{kind.__name__} {how}"
+                    proc = adapter._proc = await asyncio.create_subprocess_exec(
+                        sys.executable, "-ISc", save, str(saved), how, stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, start_new_session=True)
+                    await proc.stdout.readline()
+                    if how == "abort":
+                        adapter._abort()
+                    elif how == "tool":
+                        await adapter._handle_notification(tool)
+                    elif how == "request":
+                        with suppress(SubscriptionError, OSError):
+                            await adapter._handle_server_request(request)
+                    started = time.monotonic()
+                    await adapter.aclose()
+                    self.assertLess(time.monotonic() - started, 1.8)
+                    self.assertEqual(saved.exists(), how in {"eof", "term"})
+                    self.assert_no_process(proc.pid)
+
+    async def test_stop_during_an_answer_kills_but_a_cancelled_check_does_not(self):
+        for kind in (AntigravitySubscriptionAdapter, GrokSubscriptionAdapter):
+            for answering in (True, False):
+                with self.subTest(adapter=kind.__name__, answering=answering):
+                    adapter = kind()
+                    adapter._answering = answering
+                    with patch.object(adapter, "_send_json"):
+                        task = asyncio.create_task(adapter._rpc_request("session/prompt", {}))
+                        await asyncio.sleep(0.01)
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    self.assertEqual(adapter._kill_now, answering)
+
     async def test_a_second_stop_during_cleanup_still_kills_the_group(self):
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-ISc",
             "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)",
             stdout=subprocess.PIPE, start_new_session=True)
         await proc.stdout.readline()
-        task = asyncio.create_task(plan_profile.stop_group(proc, grace=30))
+        task = asyncio.create_task(plan_profile.stop_group(proc, term_s=30))
         await asyncio.sleep(0.05)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -329,6 +382,13 @@ class SignInAndRemoval(Folder):
         self.assertEqual(self.personal.read_text(), "personal")
         self.script("exit 3")
         self.assertEqual(await self.sign_out(), ("unavailable", 1))
+
+    async def test_sign_out_says_why_agy_never_ran(self):
+        with AntigravityProfile(), patch.object(AntigravityProfile.acquire.__func__, "__kwdefaults__", {"wait_s": 0}):
+            self.assertEqual(await self.sign_out(), ("busy", 1))
+        with patch.object(agy_bridge, "resolve_agy_binary", return_value=None):
+            self.assertEqual(await self.sign_out(), ("not_installed", 1))
+        self.assertFalse(self.calls.exists())
 
     def assert_no_leak(self, *shown):
         for text in shown:

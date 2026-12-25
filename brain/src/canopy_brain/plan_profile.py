@@ -66,15 +66,27 @@ def signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
         os.killpg(proc.pid, sig)
 
 
-async def stop_group(proc: asyncio.subprocess.Process, *, grace: float = 2.0) -> None:
-    """End the whole group, politely first, and reap the child."""
+async def stop_group(
+    proc: asyncio.subprocess.Process, *, now: bool = False, eof_s: float = 0.4, term_s: float = 0.6,
+) -> None:
+    """End the whole group and reap the child.
+
+    An ordinary close lets the CLI finish saving a refreshed sign-in, well inside the two
+    seconds after which the app kills this helper. ``now`` is for Stop, tool requests and any session that sent a prompt.
+    """
     try:
-        if proc.returncode is None:
+        if proc.stdin is not None:
+            with suppress(OSError):
+                proc.stdin.close()
+        if not now and proc.returncode is None:
+            with suppress(TimeoutError):
+                await within(eof_s, proc.wait())
+        if not now and proc.returncode is None:
             signal_group(proc, signal.SIGTERM)
             with suppress(TimeoutError):
-                await within(grace, proc.wait())
+                await within(term_s, proc.wait())
     finally:
-        signal_group(proc, signal.SIGKILL)  # Also when another Stop interrupts the wait.
+        signal_group(proc, signal.SIGKILL)  # Also when a Stop interrupts the wait.
     with suppress(TimeoutError):
         await within(2.0, proc.wait())
 

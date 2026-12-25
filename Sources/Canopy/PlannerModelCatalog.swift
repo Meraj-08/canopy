@@ -82,6 +82,7 @@ final class PlannerModelCatalog: ObservableObject {
         case "tools_unverified" where id == ModelAccountCheck.codex.rawValue:
             "This Codex or macOS version hasn’t passed Canopy’s safety checks."
         case "tools_unverified": "\(Self.provider(for: id)?.title ?? "This provider") cannot verify that tools are disabled."
+        case "busy": "Another \(Self.provider(for: id)?.title ?? "provider") check is running. Try again when it finishes."
         case "timeout": "Provider check timed out. Try again."
         case "unsupported": "This provider does not support this operation."
         default: "Provider status unavailable."

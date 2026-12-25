@@ -87,8 +87,8 @@ async def run_isolated_login(
         )
         try:
             return await within(timeout, proc.wait())
-        except (TimeoutError, asyncio.CancelledError):
-            await stop_group(proc)
+        except (TimeoutError, asyncio.CancelledError) as error:
+            await stop_group(proc, now=isinstance(error, asyncio.CancelledError))
             raise
 
 
@@ -96,7 +96,7 @@ async def run_sign_out(*, binary: str | None = None, profile_base: Path | None =
     """Run agy's own logout, which ends the sign-in all Antigravity apps share. Raises unless agy confirmed."""
     resolved = resolve_agy_binary(binary)
     if not resolved:
-        raise SubscriptionError("unavailable", "Antigravity is not installed, so Canopy cannot sign out of it.")
+        raise SubscriptionError("not_installed", "Antigravity is not installed, so Canopy cannot sign out of it.")
     with await AntigravityProfile.acquire(profile_base) as profile:
         proc = await asyncio.create_subprocess_exec(
             resolved,
@@ -110,8 +110,8 @@ async def run_sign_out(*, binary: str | None = None, profile_base: Path | None =
         )
         try:
             code = await within(timeout, proc.wait())
-        except (TimeoutError, asyncio.CancelledError):
-            await stop_group(proc)
+        except (TimeoutError, asyncio.CancelledError) as error:
+            await stop_group(proc, now=isinstance(error, asyncio.CancelledError))
             raise
     if code != 0:
         raise SubscriptionError("unavailable", "Antigravity did not confirm the sign-out. You may still be signed in.")

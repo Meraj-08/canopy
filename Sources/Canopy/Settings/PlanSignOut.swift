@@ -46,6 +46,27 @@ extension ModelAccountCheck {
             : "Canopy no longer uses \(toolName). Its sign-in is kept until you sign out."
     }
 
+    /// What to say once Canopy's own files are gone. Only `signed_out` means the company confirmed it.
+    func signOutMessage(code: String?, problem: String?, removed: Int) -> String {
+        if code == "signed_out" { return signedOutMessage }
+        guard code == "local_only" || removed > 0 else { return "Canopy has no \(toolName) sign-in of its own to remove." }
+        if code == "local_only", let problem { return problem }
+        let settings = self == .codex ? "ChatGPT settings" : "your \(recipient) account settings"
+        return "Removed Canopy’s \(toolName) sign-in from this Mac, but \(recipient) didn’t confirm the sign-out. End the session in \(settings)."
+    }
+
+    /// Why a shared sign-in may still be there. Canopy says "still signed in" only when the tool never ran.
+    func signOutFailure(code: String?, problem: String?) -> String {
+        switch code {
+        case "busy":
+            "\(toolName) is busy, so Canopy didn’t sign out. You’re still signed in on this Mac. Try again when it finishes."
+        case "not_installed":
+            problem ?? "\(toolName) is not installed, so Canopy can’t sign out of it."
+        default:
+            "Canopy couldn’t confirm the \(toolName) sign-out. You may still be signed in on this Mac. Try again."
+        }
+    }
+
     var signedOutMessage: String {
         "Signed out of \(toolName)\(sharesSignIn ? " on this Mac" : " in Canopy"). To end sessions on other devices, use your \(recipient) account settings."
     }

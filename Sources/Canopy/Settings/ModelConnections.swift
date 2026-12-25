@@ -227,6 +227,9 @@ final class ModelConnections: ObservableObject {
             entry.note = connection.detail.isEmpty ? ModelAccountCheck.antigravitySuspended : connection.detail
         case .offline: entry.row.state = .blocked(.offline)
         case .timedOut: entry.row.state = .blocked(.busy)
+        case .busy:
+            entry.row.state = .blocked(.busy)
+            entry.note = connection.detail
         case .accountAddressUnsupported where plan == .codex:
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
             entry.note = CodexDevice.unsupportedAddress
@@ -621,14 +624,10 @@ actor LiveModelChecks: ModelChecking {
         // Without the tool's own answer a shared sign-in is still in the keychain, so never say it ended.
         // The others live only in Canopy's folder, so removing that ends them either way.
         guard report?.code == "signed_out" || !plan.sharesSignIn else {
-            throw PlanProblem(message: report?.problem ?? "Canopy couldn’t sign out of \(plan.toolName). You’re still signed in on this Mac.")
+            throw PlanProblem(message: plan.signOutFailure(code: report?.code, problem: report?.problem))
         }
         let removed = try await Task.detached { try DataRemovalService.removePlanFolder(plan) }.value
-        // `local_only`: the helper removed Canopy's sign-in, but the company did not confirm ending it.
-        guard report?.code == "signed_out" || report?.code == "local_only" || removed > 0 else {
-            return "Canopy has no \(plan.toolName) sign-in of its own to remove."
-        }
-        return report?.code == "local_only" ? report?.problem : nil
+        return plan.signOutMessage(code: report?.code, problem: report?.problem, removed: removed)
     }
 }
 

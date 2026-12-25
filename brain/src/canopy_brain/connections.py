@@ -295,6 +295,8 @@ async def _subscription(route: Route, check: str | None, managed: bool, env: dic
             return _tools_unverified(row)
         if error.code in {"timeout", "auth_timeout"}:
             return _timed_out(row)
+        if error.code == "busy":
+            return row.status("busy", f"Another {row.name} check is running. Try again when it finishes.")
         if error.code == "key_override_unknown":
             return row.status("model_unverified", "Grok has a custom settings file. Canopy can’t use this plan because the file may contain a paid API key.")
         if error.code == "auth_required":

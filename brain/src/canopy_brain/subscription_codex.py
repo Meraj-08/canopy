@@ -1032,6 +1032,7 @@ class CodexAppServerClient:
                             self.tool_event_seen = True
                     elif method.startswith(("item/", "tool/", "hook/", "mcpServer/")) and method not in {
                         "item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta",
+                        "item/reasoning/summaryPartAdded",
                     }:
                         self.tool_event_seen = True
                     if self.tool_event_seen and self._stop_on_tool():

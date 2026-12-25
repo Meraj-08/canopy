@@ -71,6 +71,7 @@ class AcpTaskBridge(ABC):
         self._max_seconds = max_seconds
         self._proc: asyncio.subprocess.Process | None = None
         self._stopped = False
+        self._prompted = False
 
     @abstractmethod
     def resolve(self, binary: str | None) -> str | None: ...
@@ -98,7 +99,7 @@ class AcpTaskBridge(ABC):
     def stop(self) -> None:
         self._stopped = True
         if self._proc is not None:
-            signal_group(self._proc, signal.SIGTERM)
+            signal_group(self._proc, signal.SIGKILL)
 
     def _check_stopped(self) -> None:
         if self._stopped:
@@ -139,13 +140,18 @@ class AcpTaskBridge(ABC):
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=_RPC_LINE_LIMIT,
                 )
+                kill_now = self._prompted = False
                 try:
                     async with asyncio.timeout(self._max_seconds):
                         return await self._drive(proc, profile, mcp, prompt, model)
+                except asyncio.CancelledError:
+                    kill_now = True
+                    raise
                 except SubscriptionError:
                     self._check_stopped()
                     raise
                 except TimeoutError:
+                    kill_now = True
                     self._check_stopped()
                     raise SubscriptionError("timeout", f"{self.name} took too long and was stopped.") from None
                 except (OSError, ValueError):  # Closed pipe, or a line over the limit.
@@ -153,7 +159,9 @@ class AcpTaskBridge(ABC):
                     raise SubscriptionError("unavailable", f"{self.name} closed unexpectedly.") from None
                 finally:
                     mcp.stop()
-                    await stop_group(proc)
+                    # Once prompted, nothing watches for tool calls after this, and more time could
+                    # mean another paid request.
+                    await stop_group(proc, now=kill_now or self._stopped or self._prompted)
                     self._proc = None
 
     async def _drive(
@@ -247,6 +255,7 @@ class AcpTaskBridge(ABC):
             if model:
                 await request("session/set_model", {"sessionId": session, "modelId": model})
             self._check_stopped()  # Last chance before anything about the task is sent.
+            self._prompted = True
             reply = await request(
                 "session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]},
                 timeout=self._max_seconds,

@@ -1159,6 +1159,46 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(error.exception.code, "unexpected_tool_call")
                     self.assertTrue(adapter._closed)
 
+    @patch.object(mod.CodexSubscriptionAdapter, "_read_rate_limits", new=_verified_billing_fixture)
+    async def test_reasoning_summary_parts_are_not_tool_calls(self):
+        ids = {"threadId": "__THREAD_ID__", "turnId": "__TURN_ID__"}
+        done = [{"method": "item/agentMessage/delta", "params": dict(ids, itemId="m", delta="done")},
+                {"method": "turn/completed", "params": dict(
+                    ids, turn={"id": "__TURN_ID__", "status": "completed", "items": []})}]
+        summary = {"itemId": "r", "summaryIndex": 0}
+        for method, allowed in (("item/reasoning/summaryPartAdded", True), ("item/reasoning/summaryPartRemoved", False),
+                                ("item/reasoning/unknown", False), ("item/unknown", False)):
+            with self.subTest(method=method):
+                handler, _ = make_standard_handler(turn_events=[
+                    {"method": method, "params": dict(ids, **summary)},
+                    {"method": "item/reasoning/summaryTextDelta", "params": dict(ids, delta="thinking", **summary)}, *done])
+
+                async def spawn(*args):
+                    return FakeCodexTransport(handler)
+
+                async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+                    answer = adapter.complete(model="gpt-5.4", system="sys", user="fixture", images=[])
+                    if allowed:
+                        self.assertEqual(await answer, "done")
+                        continue
+                    with self.assertRaises(mod.SubscriptionError) as error:
+                        await answer
+                    self.assertEqual(error.exception.code, "unexpected_tool_call")
+                    self.assertTrue(adapter._closed)
+
+    @unittest.skipUnless(mod.checked_binary(shutil.which("codex")), "requires the reviewed macOS and Codex")
+    def test_pinned_protocol_defines_the_reasoning_events(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / "home"
+            home.mkdir()
+            subprocess.run([shutil.which("codex"), "app-server", "generate-json-schema", "--out", f"{root}/schema"],
+                           env={"HOME": root, "CODEX_HOME": str(home), "PATH": "/usr/bin:/bin"},
+                           check=True, capture_output=True, timeout=30)
+            schema = json.loads((Path(root) / "schema/ServerNotification.json").read_text())
+        methods = {name for entry in schema["oneOf"] for name in entry["properties"]["method"]["enum"]}
+        self.assertEqual({m for m in methods if m.startswith("item/reasoning/")},
+                         {"item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded"})
+
     async def test_deadline_includes_discovery(self):
         adapter = mod.make_adapter(binary_path="/bin/codex")
         adapter._turn_timeout_s = 0.02
