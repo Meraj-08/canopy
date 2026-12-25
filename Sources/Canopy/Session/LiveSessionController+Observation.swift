@@ -61,7 +61,7 @@ extension LiveSessionController {
                   mediaID == mediaGeneration else { throw CancellationError() }
         }
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
-              let observation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
+              let rawObservation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
                                                  allowWindowChange: allowWindowChange,
                                                  adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false),
               let observed = executor.observedTarget, pinnedBackground || foreground() == observed
@@ -85,6 +85,7 @@ extension LiveSessionController {
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
         boundTarget = observed
+        let observation = executor.lessonObservation(rawObservation, workflow: lesson?.workflow)
         // A voice query can be the initial observation for dictation. Its
         // entry is created before the helper announces that the task started.
         if !external, activeMode == .drive, actionID == nil,
@@ -147,7 +148,7 @@ extension LiveSessionController {
         guard mediaRequirement == .imageRequired else {
             func windowAllowsText() -> Bool {
                 guard let stream, let verified, windowStream === stream else { return false }
-                return stream.allowsText(of: observation.elements, from: observed,
+                return stream.allowsText(of: rawObservation.elements, from: observed,
                                          scope: executor.captureScope(), verified: verified)
             }
             if sharesText {
@@ -199,7 +200,7 @@ extension LiveSessionController {
 
         let scope = executor.captureScope()
         if let frame = selected, let stream, stream.target == observed, let scope,
-           !WindowCaptureScope.containsSecureControl(in: observation.elements),
+           !WindowCaptureScope.containsSecureControl(in: rawObservation.elements),
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
             executor.bindVisualFrame(frame, stream: stream)
             let binding = executor.currentCaptureBinding

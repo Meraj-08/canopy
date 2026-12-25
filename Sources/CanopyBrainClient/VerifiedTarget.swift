@@ -123,6 +123,18 @@ enum VerifiedTarget {
         roles.first == "AXButton" && roles.last == "AXWindow" && !roles.contains("AXWebArea")
     }
 
+    static func lessonGuidanceAncestry(_ roles: [String], workflow: LessonWorkflow?, bundle: String) -> Bool {
+        guard let workflow else { return adaptiveLessonAncestry(roles) }
+        guard workflow.supports(bundle), roles.last == "AXWindow" else { return false }
+        switch workflow {
+        case .formField: return roles.first == "AXTextField" && roles.contains("AXWebArea")
+        case .slideTextBox:
+            return ["AXButton", "AXTextArea", "AXTab", "AXRadioButton"].contains(roles.first ?? "") &&
+                !roles.contains("AXWebArea")
+        default: return false
+        }
+    }
+
     static func nativeLessonAncestry(_ roles: [String]) -> Bool {
         guard adaptiveLessonAncestry(roles) else { return false }
         let containers = roles.dropFirst().dropLast()
