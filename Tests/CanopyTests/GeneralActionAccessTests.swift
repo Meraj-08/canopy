@@ -250,6 +250,32 @@ struct GeneralActionAccessTests {
         #expect(!GeneralActionAccess.startsLesson("Type teach me in the document"))
     }
 
+    @Test func postHandshakeAdmissionWithLocalTurnFalseKeepsGeneralActionsAndStaysIdle() {
+        var access = GeneralActionAccess(drive: true, consent: true, localOwner: true, localTurn: false,
+                                         localPlanner: true, unpaired: true, monitor: true, risk: true,
+                                         approvals: true, outsideLesson: true, outsideWatch: true)
+        var negotiation = GeneralActionNegotiation(mediaFirst: true)
+        let requested = !negotiation.limited && access.sessionAllowed
+        #expect(requested)
+        #expect(!access.allowed)
+        let admitted = DesktopActionExecutor.allowsGeneralActions(
+            requested: requested && access.sessionAllowed, granted: true,
+            paired: false, integration: .canopyUsesPlanner)
+        #expect(admitted)
+        let retry = negotiation.retryLimited(requested: requested, admitted: admitted)
+        #expect(!retry)
+        #expect(!negotiation.limited)
+        // Without a turn, reuse stays idle (no execution authority).
+        #expect(access.reuse(general: admitted) == .idle)
+        // Once a turn begins with grant, reuse becomes ready.
+        access.localTurn = true
+        #expect(access.reuse(general: admitted) == .ready)
+        // Withdrawing consent revokes both session admission and active reuse.
+        access.consent = false
+        #expect(!access.sessionAllowed)
+        #expect(access.reuse(general: admitted) == .stop)
+    }
+
     @Test func partialEchoOrNativeVetoRequiresOneLimitedHandshake() {
         let echo = ["act.general.v1", "task.progress", "task.started", "permits.hmac", "action.execute"]
         for native in [true, false] {

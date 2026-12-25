@@ -369,7 +369,7 @@ extension LiveSessionController {
             native.actionPace = preferences.effective.actionPace
             native.startedWithoutTask = negotiation.mediaFirst
             native.generalActions = DesktopActionExecutor.allowsGeneralActions(
-                requested: general && generalAccess(localOwner: localOwner).allowed, granted: granted,
+                requested: general && generalAccess(localOwner: localOwner).sessionAllowed, granted: granted,
                 paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
             // A partial echo may already have enabled the general planner.
             // Never install a narrow executor on that session.
