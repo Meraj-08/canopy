@@ -418,8 +418,12 @@ _BROWSER_REQUESTS = {
     "search": (r'(?:search for|find) "([^"]+)"', r'"([^"]+)" खोजो', r'"([^"]+)" search karo'),
     "follow": (r'(?:follow|open) (?:the )?result "([^"]+)"', r'नतीजा "([^"]+)" खोलो',
                r'result "([^"]+)" kholo'),
+    "scroll": (r'scroll to "([^"]+)"', r'"([^"]+)" तक स्क्रॉल करो', r'"([^"]+)" tak scroll karo'),
+    "switch_tab": (r'(?:switch to|open) tab "([^"]+)"', r'टैब "([^"]+)" खोलो', r'tab "([^"]+)" kholo',
+                   'next tab', 'previous tab', 'अगला टैब', 'पिछला टैब', 'agla tab', 'pichla tab'),
     "back": (r'(?:go )?back', 'वापस जाओ', 'wapas jao'),
     "zoom": tuple(phrase for phrase, (_, step) in _ZOOM.items() if step > 0),
+    "zoom_out": tuple(phrase for phrase, (_, step) in _ZOOM.items() if step < 0),
     "weather": ('read the weather', 'मौसम बताओ', 'mausam batao'),
     "traffic": ('read the traffic', 'ट्रैफ़िक बताओ', 'traffic batao'),
 }
@@ -429,11 +433,19 @@ def browser_request(request: str) -> tuple[str, str] | None:
     """Match one user instruction without parsing page text or a planner reply."""
     if len(request) > 512 or request.splitlines() != [request]:
         return None
+    stripped = request.strip()
     for action, patterns in _BROWSER_REQUESTS.items():
         for pattern in patterns:
-            if match := re.fullmatch(pattern, request.strip(), re.I):
-                value = match[1] if match.groups() else ""
-                if match.groups() and not value.strip():
-                    return None
-                return action, value
+            if match := re.fullmatch(pattern, stripped, re.I):
+                if match.groups():
+                    value = match[1]
+                    if not value.strip():
+                        return None
+                    return action, value
+                if action == "switch_tab":
+                    step = _TABS.get(stripped.casefold())
+                    if step is None:
+                        return None
+                    return action, "__next__" if step[1] > 0 else "__previous__"
+                return action, ""
     return None

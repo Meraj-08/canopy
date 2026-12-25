@@ -427,6 +427,10 @@ class BrowserSnapshot:
     zoom: int = 100
     complete: bool = True
     human_check: bool = False
+    tabs: tuple[tuple[str, str], ...] = ()
+    active_tab: str = ""
+    scroll_y: int = 0
+    headings: tuple[str, ...] = ()
 
 
 class LocalBrowserPort(Protocol):
@@ -559,8 +563,32 @@ class BrowserWorkflow:
             if len(links) != 1:
                 raise BrowserHandoff("I couldn't find one exact result.")
             value = links[0]
+        elif action == "scroll":
+            targets = [h for h in page.headings if _title(h) == _title(value)]
+            if len(targets) != 1:
+                raise BrowserHandoff("I couldn't find one exact section to scroll to.")
+            value = targets[0]
+        elif action == "switch_tab":
+            if len(page.tabs) < 2:
+                raise BrowserHandoff("There is no other tab to switch to.")
+            if value in ("__next__", "__previous__"):
+                indices = [i for i, (_, tid) in enumerate(page.tabs) if tid == page.active_tab]
+                if len(indices) != 1:
+                    raise BrowserHandoff("I couldn't tell which tab is active.")
+                step = 1 if value == "__next__" else -1
+                next_idx = indices[0] + step
+                if not 0 <= next_idx < len(page.tabs):
+                    raise BrowserHandoff("There is no tab in that direction.")
+                value = page.tabs[next_idx][1]
+            else:
+                matches = [tid for title, tid in page.tabs if _title(title) == _title(value)]
+                if len(matches) != 1:
+                    raise BrowserHandoff("I couldn't find one exact tab.")
+                value = matches[0]
         if action in ("open", "follow") and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value):
             raise BrowserHandoff("I couldn't verify a local destination.")
+        if action == "switch_tab" and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value):
+            raise BrowserHandoff("I couldn't verify that tab.")
         if action == "back" and not self._history:
             raise BrowserHandoff("There is no previous page in this task.")
         if action in ("search", "follow") and self.port.approve(page, action, value) is not True:
@@ -569,12 +597,20 @@ class BrowserWorkflow:
             raise BrowserHandoff("The page changed. Please check it again.")
         self.port.perform(page, action, value)
         after = self._page()
+        if action in ("zoom", "zoom_out", "search", "scroll") and after.source != page.source:
+            raise BrowserHandoff("The page address changed unexpectedly. Please check it.")
         if action == "back":
             verified = (after.source, after.query, after.title) == self._history.pop()
         elif action == "zoom":
             verified = after.source == page.source and after.query == page.query and after.zoom > page.zoom
+        elif action == "zoom_out":
+            verified = after.source == page.source and after.query == page.query and after.zoom < page.zoom
         elif action == "search":
             verified = after.source == page.source and after.query == value
+        elif action == "scroll":
+            verified = after.source == page.source and after.query == page.query and after.scroll_y != page.scroll_y
+        elif action == "switch_tab":
+            verified = after.active_tab == value
         else:
             verified = after.source == value and (action != "follow" or _title(after.title) == _title(requested))
         if not verified or after.revision == page.revision:

@@ -1,6 +1,55 @@
 import SwiftUI
 import WebKit
 
+enum PageReadyOutcome: Equatable, Sendable {
+    case ready(URL)
+    case humanCheck(URL?)
+    case unexpectedAddress(expected: URL, actual: URL?)
+    case failed(String)
+    case cancelled
+    case timedOut
+}
+
+enum NamedLinkError: Error, LocalizedError, Equatable, Sendable {
+    case invalidTitle
+    case absent
+    case ambiguous
+    case unsafe
+    case stale
+    case challenge
+    case unexpectedAddress(expected: URL, actual: URL?)
+    case scrollTargetNotFound
+    case scrollTargetAmbiguous
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidTitle: "Enter the exact name to match."
+        case .absent: "No visible result matches that exact name."
+        case .ambiguous: "Multiple visible results match that name. Choose one manually."
+        case .unsafe: "That link is not a permitted HTTPS address."
+        case .stale: "The page changed before the action could run."
+        case .challenge: "Complete the human check before continuing."
+        case .unexpectedAddress(let expected, let actual):
+            "Expected \(expected.host ?? expected.absoluteString), got \(actual?.host ?? actual?.absoluteString ?? "none")."
+        case .scrollTargetNotFound: "Could not find that exact visible section on the page."
+        case .scrollTargetAmbiguous: "Multiple sections match that exact name."
+        }
+    }
+}
+
+struct NamedLinkMatch: Equatable, Sendable {
+    let source: URL
+    let title: String
+    let destination: URL
+}
+
+struct ScrollToOutcome: Equatable, Sendable {
+    let matchedText: String
+    let scrollYBefore: Double
+    let scrollYAfter: Double
+    let moved: Bool
+}
+
 @MainActor
 final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     let target: WebTarget
@@ -28,6 +77,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var mainFramePermit = false
     private let scopedVideoLookup: Bool
     private let loadRequest: (WKWebView, URLRequest) -> WKNavigation?
+    private var readyWaiters: [(id: UUID, continuation: CheckedContinuation<PageReadyOutcome, Never>)] = []
 
     @Published private(set) var evidence: String?
     @Published private(set) var structuredEvidence: StructuredTableEvidence?
@@ -65,6 +115,343 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         requested = nil
         mainFramePermit = false
         invalidateEvidence()
+        resolveReadyWaiters(.cancelled)
+    }
+
+    private func resolveReadyWaiters(_ outcome: PageReadyOutcome) {
+        guard !readyWaiters.isEmpty else { return }
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume(returning: outcome)
+        }
+    }
+
+    private func resolveReadyWaiter(id: UUID, outcome: PageReadyOutcome) {
+        guard let index = readyWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = readyWaiters.remove(at: index)
+        waiter.continuation.resume(returning: outcome)
+    }
+
+    private static let domChallengeScript = #"""
+    (() => {
+      const visible = e => {
+        if (!e || e.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+        if (!Array.from(e.getClientRects()).some(r => r.width > 0 && r.height > 0)) return false;
+        for (let node = e; node; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0') return false;
+        }
+        return true;
+      };
+      const bodyText = (document.body?.innerText ?? '').slice(0, 8000);
+      const challenge = /verify (that )?you are (a )?human|verify your humanity|unusual traffic from|confirm you.re not a bot|checking your browser|i.?m not a robot|human verification|मानव सत्यापन|आप इंसान हैं/i.test(bodyText)
+        || Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,#challenge-form')).some(visible);
+      return JSON.stringify({ url: location.href, title: document.title || '', challenge });
+    })()
+    """#
+
+    private struct DOMChallengeSnapshot: Decodable {
+        let url: String
+        let title: String
+        let challenge: Bool
+    }
+
+    private func detectDOMHumanCheck(in view: WKWebView) async -> Bool {
+        guard let source = view.url else { return false }
+        let raw: String? = await withCheckedContinuation { continuation in
+            view.evaluateJavaScript(Self.domChallengeScript, in: nil, in: .defaultClient) { result in
+                if case .success(let value) = result, let json = value as? String {
+                    continuation.resume(returning: json)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        guard let raw,
+              let snapshot = try? JSONDecoder().decode(DOMChallengeSnapshot.self, from: Data(raw.utf8)),
+              view.url == source else { return false }
+        return snapshot.challenge || WebTarget.humanCheck(source, title: snapshot.title)
+    }
+
+    /// Waits for the current navigation to settle using WKNavigationDelegate signals
+    /// instead of fixed sleeps. Detects human checks, load failures, cancellation,
+    /// and unexpected address changes.
+    func waitForReady(
+        expecting expectedURL: URL? = nil,
+        timeout: Duration = .seconds(35)
+    ) async -> PageReadyOutcome {
+        guard let view = page else {
+            return error.map(PageReadyOutcome.failed) ?? .cancelled
+        }
+        var outcome: PageReadyOutcome
+        if loading || view.isLoading {
+            let waiterID = UUID()
+            let timeoutTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: timeout) } catch { return }
+                self?.resolveReadyWaiter(id: waiterID, outcome: .timedOut)
+            }
+            outcome = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    guard !Task.isCancelled else {
+                        continuation.resume(returning: .cancelled)
+                        return
+                    }
+                    if !loading && !view.isLoading {
+                        if let error {
+                            continuation.resume(returning: .failed(error))
+                        } else if needsCheck || WebTarget.humanCheck(view.url ?? location, title: view.title) {
+                            continuation.resume(returning: .humanCheck(view.url ?? location))
+                        } else if let url = view.url ?? location {
+                            continuation.resume(returning: .ready(url))
+                        } else {
+                            continuation.resume(returning: .cancelled)
+                        }
+                        return
+                    }
+                    readyWaiters.append((id: waiterID, continuation: continuation))
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.resolveReadyWaiter(id: waiterID, outcome: .cancelled)
+                }
+            }
+            timeoutTask.cancel()
+        } else if let error {
+            outcome = .failed(error)
+        } else if needsCheck || WebTarget.humanCheck(view.url ?? location, title: view.title) {
+            outcome = .humanCheck(view.url ?? location)
+        } else if let url = view.url ?? location {
+            outcome = .ready(url)
+        } else {
+            outcome = .cancelled
+        }
+
+        if case .ready(let actual) = outcome {
+            if needsCheck || WebTarget.humanCheck(actual, title: view.title) {
+                needsCheck = true
+                invalidateEvidence()
+                return .humanCheck(actual)
+            }
+            if let expectedURL, actual != expectedURL {
+                return .unexpectedAddress(expected: expectedURL, actual: actual)
+            }
+            if await detectDOMHumanCheck(in: view) {
+                needsCheck = true
+                invalidateEvidence()
+                return .humanCheck(actual)
+            }
+            if let latestURL = view.url, latestURL != actual {
+                if let expectedURL {
+                    return .unexpectedAddress(expected: expectedURL, actual: latestURL)
+                }
+                return .ready(latestURL)
+            }
+        } else if case .humanCheck = outcome {
+            needsCheck = true
+            invalidateEvidence()
+        }
+        return outcome
+    }
+
+    @discardableResult
+    func goBack() -> Bool {
+        guard let view = page, view.canGoBack else { return false }
+        clearVideo()
+        invalidateEvidence()
+        loading = true
+        error = nil
+        needsCheck = false
+        navigationID = UUID()
+        requested = view.goBack()
+        canGoBack = view.canGoBack
+        if requested == nil {
+            loading = false
+            return false
+        }
+        return true
+    }
+
+    private struct NamedLinkSnapshot: Decodable {
+        let url: String
+        let title: String
+        let challenge: Bool
+        let overflow: Bool
+        let links: [[String]]
+    }
+
+    /// Matches a single visible link by exact normalized title in an isolated content world.
+    /// Near matches, duplicates, hidden links, and non-HTTPS targets are refused.
+    func findExactLink(
+        named rawTitle: String,
+        allowedHosts: Set<String>? = nil
+    ) async throws -> NamedLinkMatch {
+        let needle = VideoResult.normalize(rawTitle)
+        guard !needle.isEmpty, rawTitle.utf16.count <= 512,
+              rawTitle.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw NamedLinkError.invalidTitle
+        }
+        guard let view = page, let source = view.url, !loading, !view.isLoading, error == nil else {
+            throw NamedLinkError.stale
+        }
+        if needsCheck || WebTarget.humanCheck(source, title: view.title) {
+            needsCheck = true
+            invalidateEvidence()
+            throw NamedLinkError.challenge
+        }
+        let script = #"""
+        (() => {
+          const visible = e => {
+            if (!e || e.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+            if (!Array.from(e.getClientRects()).some(r => r.width > 0 && r.height > 0)) return false;
+            for (let node = e; node; node = node.parentElement) {
+              const style = getComputedStyle(node);
+              if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0') return false;
+            }
+            return true;
+          };
+          const body = (document.body?.innerText ?? '').slice(0, 8000);
+          const challenge = /verify (that )?you are (a )?human|verify your humanity|unusual traffic from|confirm you.re not a bot|checking your browser|i.?m not a robot|human verification|मानव सत्यापन|आप इंसान हैं/i.test(body)
+            || Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,#challenge-form')).some(visible);
+          const links = [];
+          const anchors = document.querySelectorAll('a[href]');
+          if (!challenge && anchors.length <= 2000) {
+            for (const e of anchors) {
+              if (!visible(e)) continue;
+              const text = (e.innerText || '').trim();
+              if (!text || text.length > 512) continue;
+              const raw = (e.getAttribute('href') || '').trim();
+              links.push([text, raw.length <= 4096 ? raw : '', (e.href || '').length <= 4096 ? e.href : '']);
+            }
+          }
+          return JSON.stringify({ url: location.href, title: document.title || '', overflow: anchors.length > 2000, challenge, links });
+        })()
+        """#
+        let rawJSON: String = try await withCheckedThrowingContinuation { continuation in
+            view.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
+                guard case .success(let value) = result, let json = value as? String else {
+                    continuation.resume(throwing: NamedLinkError.stale)
+                    return
+                }
+                continuation.resume(returning: json)
+            }
+        }
+        guard self.page === view, view.url == source, !loading, !view.isLoading,
+              let state = try? JSONDecoder().decode(NamedLinkSnapshot.self, from: Data(rawJSON.utf8)),
+              URL(string: state.url) == source else {
+            throw NamedLinkError.stale
+        }
+        if state.challenge || WebTarget.humanCheck(source, title: state.title) {
+            needsCheck = true
+            invalidateEvidence()
+            throw NamedLinkError.challenge
+        }
+        guard !state.overflow else { throw NamedLinkError.ambiguous }
+        let matches = state.links.filter { $0.count == 3 && VideoResult.normalize($0[0]) == needle }
+        guard let first = matches.first else { throw NamedLinkError.absent }
+        guard matches.count == 1 else { throw NamedLinkError.ambiguous }
+        let rawHref = first[1]
+        let resolvedHref = first[2]
+        guard !rawHref.isEmpty,
+              !rawHref.contains("/../"), !rawHref.contains("/./"),
+              let destination = URL(string: rawHref, relativeTo: source)?.absoluteURL,
+              destination.absoluteString == resolvedHref,
+              WebTarget.permitted(destination) else {
+            throw NamedLinkError.unsafe
+        }
+        if let allowedHosts, let host = destination.host?.lowercased(), !allowedHosts.contains(host) {
+            throw NamedLinkError.unsafe
+        }
+        return NamedLinkMatch(source: source, title: needle, destination: destination)
+    }
+
+    private struct ScrollToSnapshot: Decodable {
+        let url: String
+        let title: String
+        let challenge: Bool
+        let count: Int
+        let matched: String?
+        let beforeY: Double
+        let afterY: Double
+    }
+
+    /// Scrolls to a unique visible element matching the exact normalized text inside
+    /// an isolated content world. User text is passed as a JS argument, never interpolated.
+    func scrollToText(_ rawText: String) async throws -> ScrollToOutcome {
+        let needle = VideoResult.normalize(rawText)
+        guard !needle.isEmpty, rawText.utf16.count <= 256,
+              rawText.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw NamedLinkError.invalidTitle
+        }
+        guard let view = page, let source = view.url, !loading, !view.isLoading, error == nil else {
+            throw NamedLinkError.stale
+        }
+        if needsCheck || WebTarget.humanCheck(source, title: view.title) {
+            needsCheck = true
+            invalidateEvidence()
+            throw NamedLinkError.challenge
+        }
+        let body = #"""
+        const visible = e => {
+          if (!e || e.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+          if (!Array.from(e.getClientRects()).some(r => r.width > 0 && r.height > 0)) return false;
+          for (let node = e; node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0') return false;
+          }
+          return true;
+        };
+        const norm = s => (s || '').replace(/\s+/g, ' ').trim().normalize('NFC').toLowerCase();
+        const bodyText = (document.body?.innerText ?? '').slice(0, 8000);
+        const challenge = /verify (that )?you are (a )?human|verify your humanity|unusual traffic from|confirm you.re not a bot|checking your browser|i.?m not a robot|human verification|मानव सत्यापन|आप इंसान हैं/i.test(bodyText)
+          || Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,#challenge-form')).some(visible);
+        const beforeY = window.scrollY || 0;
+        if (challenge) {
+          return JSON.stringify({ url: location.href, title: document.title || '', challenge: true, count: 0, matched: null, beforeY, afterY: beforeY });
+        }
+        const candidates = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,dt,th,p,li,a,button,span,div,section,[role="heading"]'))
+          .filter(e => visible(e) && norm(e.innerText) === needle);
+        const leaves = candidates.filter(e => !candidates.some(other => other !== e && e.contains(other)));
+        if (leaves.length !== 1) {
+          return JSON.stringify({ url: location.href, title: document.title || '', challenge: false, count: leaves.length, matched: null, beforeY, afterY: beforeY });
+        }
+        const target = leaves[0];
+        target.scrollIntoView({ behavior: 'instant', block: 'center' });
+        const afterY = window.scrollY || 0;
+        return JSON.stringify({ url: location.href, title: document.title || '', challenge: false, count: 1, matched: (target.innerText || '').trim(), beforeY, afterY });
+        """#
+        let rawJSON: String = try await withCheckedThrowingContinuation { continuation in
+            view.callAsyncJavaScript(body, arguments: ["needle": needle], in: nil, in: .defaultClient) { result in
+                switch result {
+                case .success(let value):
+                    guard let json = value as? String else {
+                        continuation.resume(throwing: NamedLinkError.stale)
+                        return
+                    }
+                    continuation.resume(returning: json)
+                case .failure:
+                    continuation.resume(throwing: NamedLinkError.stale)
+                }
+            }
+        }
+        guard self.page === view, view.url == source, !loading, !view.isLoading,
+              let snapshot = try? JSONDecoder().decode(ScrollToSnapshot.self, from: Data(rawJSON.utf8)),
+              URL(string: snapshot.url) == source else {
+            throw NamedLinkError.stale
+        }
+        if snapshot.challenge || WebTarget.humanCheck(source, title: snapshot.title) {
+            needsCheck = true
+            invalidateEvidence()
+            throw NamedLinkError.challenge
+        }
+        if snapshot.count == 0 { throw NamedLinkError.scrollTargetNotFound }
+        if snapshot.count > 1 { throw NamedLinkError.scrollTargetAmbiguous }
+        return ScrollToOutcome(
+            matchedText: snapshot.matched ?? rawText,
+            scrollYBefore: snapshot.beforeY,
+            scrollYAfter: snapshot.afterY,
+            moved: abs(snapshot.afterY - snapshot.beforeY) > 0.5
+        )
     }
 
     func readValues() {
@@ -354,15 +741,20 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             expectedWatch = match.destination
             checkingVideo = true
             videoStatus = "Verifying video…"
-            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
-            while loading || view.isLoading {
-                guard videoToken == token else { return }
-                guard ContinuousClock.now < deadline else {
-                    view.stopLoading()
-                    loading = false
-                    throw VideoError.mismatch
-                }
-                try await Task.sleep(for: .milliseconds(100))
+            let ready = await waitForReady(expecting: match.destination, timeout: .seconds(20))
+            guard videoToken == token else { return }
+            switch ready {
+            case .ready:
+                break
+            case .humanCheck:
+                needsCheck = true
+                throw VideoError.challenge
+            case .unexpectedAddress, .failed, .timedOut:
+                view.stopLoading()
+                loading = false
+                throw VideoError.mismatch
+            case .cancelled:
+                throw VideoError.stale
             }
             guard videoToken == token, navigationID == destinationID,
                   view === page, error == nil else { throw VideoError.stale }
@@ -481,13 +873,26 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         location = webView.url
         canGoBack = webView.canGoBack
         needsCheck = WebTarget.humanCheck(location, title: webView.title)
+        if needsCheck {
+            resolveReadyWaiters(.humanCheck(location))
+        } else if let error {
+            resolveReadyWaiters(.failed(error))
+        } else if let location {
+            resolveReadyWaiters(.ready(location))
+        } else {
+            resolveReadyWaiters(.cancelled)
+        }
     }
 
     private func failed(_ failure: Error) {
         let nsError = failure as NSError
-        guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) else { return }
+        guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) else {
+            resolveReadyWaiters(.cancelled)
+            return
+        }
         loading = false
         error = failure.localizedDescription
+        resolveReadyWaiters(.failed(failure.localizedDescription))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -504,6 +909,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         if scopedVideoLookup { relinquish() }
         loading = false
         error = "The webpage closed unexpectedly. Reload to retry."
+        resolveReadyWaiters(.failed("The webpage closed unexpectedly. Reload to retry."))
     }
 
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,

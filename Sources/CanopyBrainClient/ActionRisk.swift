@@ -711,7 +711,7 @@ extension ActionRisk {
             guard !terminalBundles.contains(id) else { break }
             return .run
         case "cmd+l", "cmd+[", "cmd+]", "ctrl+tab", "ctrl+shift+tab":
-            if browsers.contains(id) { return .run }
+            if isBrowser(bundle) { return .run }
         default: break
         }
         return .ask("Canopy cannot be sure what this shortcut does here.")
