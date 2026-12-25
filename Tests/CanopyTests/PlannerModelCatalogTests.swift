@@ -61,7 +61,8 @@ struct PlannerModelCatalogTests {
         #expect(PlannerModelCatalog.provider(for: "openai") == nil)
         #expect(ModelAccountCheck(route: "claude-code") == nil)
         for plan in ModelAccountCheck.all {
-            #expect(PlannerModelCatalog.provider(for: plan.rawValue)?.canSignIn == true)
+            // Antigravity and Grok stay off until their own tool checks are in.
+            #expect(PlannerModelCatalog.provider(for: plan.rawValue)?.canSignIn == (plan == .codex))
             #expect(ModelAccountCheck(company: plan.recipient) == plan)
         }
     }
