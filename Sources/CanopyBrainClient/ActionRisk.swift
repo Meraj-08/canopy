@@ -837,4 +837,87 @@ extension ActionRisk {
               }) else { return .refuse("Cannot verify this slider.") }
         return .run
     }
+
+    // MARK: - General Desktop Manipulation Risk Boundaries
+
+    /// Risk classification for general visual/coordinate operations on inaccessible elements.
+    /// Visual coordinates never run silently; protected apps, secure elements, and human checks are refused.
+    static func visualCoordinate(
+        bundle: String,
+        description: String,
+        operation: VisualCoordinateOperation,
+        hasSensitiveWord: Bool = false,
+        isSecure: Bool = false
+    ) -> Self {
+        guard !isSecure, !hasSensitiveWord else {
+            return .refuse("Canopy does not operate visually on secure or private content.")
+        }
+        guard !protected(bundle) else {
+            return .refuse("Canopy does not operate this app.")
+        }
+        guard !AXControlPolicy.humanCheck(in: description) else {
+            return .refuse("Complete human verification yourself.")
+        }
+        guard !disguised(description) else {
+            return .ask("Canopy cannot verify what is at this visual coordinate.")
+        }
+        if let reason = danger(in: description) {
+            return .ask(reason)
+        }
+        switch operation {
+        case .move:
+            return .ask("Confirm moving the pointer to an unlabelled visual coordinate.")
+        case .scroll:
+            return .ask("Confirm scrolling at an unlabelled visual coordinate.")
+        case .drag:
+            return .ask("Confirm dragging from an unlabelled visual coordinate.")
+        case .click:
+            return .ask("Canopy cannot read an accessible control at this coordinate. Confirm before clicking.")
+        }
+    }
+
+    /// Risk classification for validated URLs (`http`, `https`, `mailto`).
+    static func openURL(_ url: URL) -> Self {
+        guard let scheme = url.scheme?.lowercased(),
+              OpenTargetValidator.allowedURLSchemes.contains(scheme) else {
+            return .refuse("Unsupported URL scheme.")
+        }
+        if scheme == "mailto" {
+            return .ask("This opens a mail draft to \(url.path).")
+        }
+        guard let host = url.host?.lowercased(), !host.isEmpty else {
+            return .refuse("Invalid URL host.")
+        }
+        if let dangerReason = danger(in: url.path) {
+            return .ask(dangerReason)
+        }
+        return .ask("Confirm opening \(scheme)://\(host).")
+    }
+
+    /// Risk classification for validated local home-directory folders.
+    static func openFolder(_ path: String) -> Self {
+        guard !path.isEmpty else { return .refuse("Folder path is empty.") }
+        let short = (path as NSString).abbreviatingWithTildeInPath
+        return .ask("Confirm opening folder \(short) in Finder.")
+    }
+
+    /// Risk classification for canvas manipulation primitives.
+    static func canvas(_ request: CanvasRequest, hasSensitiveContent: Bool = false) -> Self {
+        guard !hasSensitiveContent else {
+            return .refuse("Canopy does not manipulate canvases containing private or secure content.")
+        }
+        guard !protected(request.surface.target.bundleID) else {
+            return .refuse("Canopy does not operate this app.")
+        }
+        switch request.operation {
+        case .dragDraw:
+            return .ask("Confirm drawing a stroke on the canvas.")
+        case .resize:
+            return .ask("Confirm resizing the canvas selection or element.")
+        case .pan, .zoom, .marqueeSelect:
+            return request.reviewRequired
+                ? .ask("This canvas step was flagged for your approval.")
+                : .run
+        }
+    }
 }

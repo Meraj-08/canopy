@@ -6,10 +6,15 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
     public struct Arguments: Decodable, Sendable, Equatable {
         public let text, value, keys, target, app, position, button, expect: String?
         public let x, y, dx, dy, count, ms: Int?
+        public let modifiers, dest_app, display, dest_display, canvas_op, points, operation: String?
         /// The Brain can only raise the risk. "required" is the one known value.
         public let review: String?
         let repeat_index, repeat_total: RepeatField?
         var hasRepeat: Bool { repeat_index != nil || repeat_total != nil }
+        var hasExtendedManipulation: Bool {
+            modifiers != nil || dest_app != nil || display != nil || dest_display != nil ||
+                canvas_op != nil || points != nil || operation != nil
+        }
     }
 
     /// Preserve the signed representation even for an invalid display value.
@@ -57,6 +62,12 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
         if let review = args.review { values.append(review) }
         if includeRepeat && args.hasRepeat {
             values.append(contentsOf: ["repeat", args.repeat_index?.signed, args.repeat_total?.signed])
+        }
+        if args.hasExtendedManipulation {
+            values.append(contentsOf: [
+                "manip", args.modifiers, args.dest_app, args.display, args.dest_display,
+                args.canvas_op, args.points, args.operation
+            ])
         }
         for value in values {
             if let value {
