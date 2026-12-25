@@ -551,8 +551,14 @@ class MultiDisplayLayout:
 
 
 def is_private_or_loopback_host(host: str) -> bool:
-    clean = host.strip().strip("[]").lower().split("%", 1)[0]
-    if clean in _BLOCKED_HOSTS or clean.endswith(".local") or clean.endswith(".internal"):
+    clean = host.strip().strip("[]").lower().split("%", 1)[0].rstrip(".")
+    if (
+        not clean
+        or clean in _BLOCKED_HOSTS
+        or clean.endswith(".local")
+        or clean.endswith(".internal")
+        or clean.endswith(".localhost")
+    ):
         return True
     try:
         ip = ipaddress.ip_address(clean)

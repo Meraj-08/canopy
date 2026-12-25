@@ -447,7 +447,11 @@ public enum OpenTargetValidator {
         if let zoneIndex = clean.firstIndex(of: "%") {
             clean = String(clean[..<zoneIndex])
         }
-        if blockedHosts.contains(clean) || clean.hasSuffix(".local") || clean.hasSuffix(".internal") {
+        while clean.hasSuffix(".") {
+            clean.removeLast()
+        }
+        if clean.isEmpty || blockedHosts.contains(clean)
+            || clean.hasSuffix(".local") || clean.hasSuffix(".internal") || clean.hasSuffix(".localhost") {
             return true
         }
         var ipv4 = in_addr()

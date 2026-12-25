@@ -233,6 +233,10 @@ class TestArea3ComplexCombosAndOpenTargets(unittest.TestCase):
             "https://user:pass@example.com",
             "http://127.0.0.1:8000",
             "http://localhost/admin",
+            "http://localhost./",
+            "http://metadata.google.internal./",
+            "http://printer.local./",
+            "http://sub.localhost./",
             "http://169.254.169.254/latest/meta-data",
             "http://[::1]:8080/admin",
             "http://[0:0:0:0:0:0:0:1]/admin",
@@ -288,6 +292,13 @@ class TestArea3ComplexCombosAndOpenTargets(unittest.TestCase):
         self.assertEqual(gate.evaluate(bad_url_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.Safari").decision, SafetyDecision.DENY)
         zone_url_cmd = parse_command('open_url "http://[fe80::1%25en0]/"')
         self.assertEqual(gate.evaluate(zone_url_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.Safari").decision, SafetyDecision.DENY)
+        for fqdn_url in ("http://localhost./", "http://metadata.google.internal./", "http://printer.local./"):
+            fqdn_cmd = parse_command(f'open_url "{fqdn_url}"')
+            self.assertEqual(
+                gate.evaluate(fqdn_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.Safari").decision,
+                SafetyDecision.DENY,
+                fqdn_url,
+            )
 
         folder_cmd = parse_command('open_folder "~/Documents/Reports"')
         self.assertEqual(gate.evaluate(folder_cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.finder").decision, SafetyDecision.CONFIRM)
