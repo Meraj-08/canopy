@@ -1141,7 +1141,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 text_step = cmd.kind in (K.TYPE, K.AX_SET)
                 marks = [work_at[k] for k in (key, name, effect[0]) if k in work_at]
                 worked = not text_step and bool(marks) and work > max(marks)
-                next_round = repeated and not verified_repeat and worked
+                next_round = repeated and worked
                 needs_replan = repeated and key not in offered and not distinct_row and not next_round
                 if needs_replan and rejected < 2:
                     replay_blocked |= replay
@@ -1192,15 +1192,26 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if general:
                     # The Mac may be waiting for the user. That time is theirs.
                     task_timeout.reschedule(task_timeout.when() + NATIVE_QUESTION_S)
+                # Reversible Return (newline / rename / reminder commit) and New Reminder
+                # after new verified work do not need a fresh repeat prompt. Menu repeats
+                # (such as New Folder) always ask again.
+                benign_next_round = (
+                    next_round
+                    and verified_repeat
+                    and (
+                        (cmd.kind == K.PRESS and cmd.args.get("keys") == "return")
+                        or (cmd.kind == K.AX_PRESS and bool(control) and control.label == "New Reminder")
+                    )
+                )
                 result = await session.process_command(
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
                     live_turn=turn if turn.risk else None,
                     defer_document_receipt=document_action,
                     gesture_deadline=task_timeout.when(),
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES else None,
-                    repeated=repeated,
+                    repeated=repeated and not benign_next_round,
                 )
-                if general and result["ok"] and (repeated or result.get("approved") is True):
+                if general and result["ok"] and ((repeated and not benign_next_round) or result.get("approved") is True):
                     asked_inputs.add(key)
                     if name is not None:
                         asked_names.add(name)
@@ -1308,10 +1319,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     rejected = reminders = 0
                     if verified:
                         visits.clear()
-                    if verified and text_step:
-                        # New words the user reviewed. Other steps still count towards the no-progress limit.
-                        stalled = 0
-                        work += 1
+                if result["ok"] and cmd.kind in GENERAL_STEPS and verified and text_step:
+                    # New verified text always counts as work for the following commit key (e.g. Return).
+                    stalled = 0
+                    work += 1
                 if verified and cmd.kind == K.FOCUS:
                     work += 1
                 if result["ok"] and not text_step and not cmd.is_read_only:

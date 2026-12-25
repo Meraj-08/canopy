@@ -329,6 +329,8 @@ class SimulatedMac:
                 raise Refused("You did not approve this step.", retryable=False)
         identity = self.identity(data)
         effect = self.world.apply(data)
+        if data["kind"] in ("type", "ax_set") and record["approved"] is True and effect.verified:
+            self.world.approved_destinations.add((self.world.front, self.world.app.window))
         if not effect.verified:
             self.unproven.append(identity)
         return effect

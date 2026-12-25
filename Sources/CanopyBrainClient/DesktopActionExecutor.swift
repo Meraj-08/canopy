@@ -151,6 +151,77 @@ public final class DesktopActionExecutor {
     var isolatedBroker: ExecutionBroker?
     private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
+    private var approvedEdits: (revision: UInt64, keys: Set<ApprovedEditEntry>) = (0, [])
+    private var approvedSaves: (revision: UInt64, keys: Set<ApprovedSaveEntry>) = (0, [])
+
+    private struct ApprovedEditEntry: Hashable {
+        let scope: GeneralAction.ApprovedEditScope
+        let window: AXUIElement
+        let field: AXUIElement
+    }
+
+    private struct ApprovedSaveEntry: Hashable {
+        let scope: GeneralAction.ApprovedSaveScope
+        let window: AXUIElement
+    }
+
+    private static func documentURLString(for window: AXUIElement) -> String {
+        if let url = window.read(kAXDocumentAttribute) as? URL { return url.absoluteString }
+        if let text = window.read(kAXDocumentAttribute) as? String { return text }
+        return ""
+    }
+
+    private func editEntry(bundle: String, window: AXUIElement, field: AXUIElement, facts: RiskControl) -> ApprovedEditEntry {
+        ApprovedEditEntry(
+            scope: GeneralAction.ApprovedEditScope(
+                bundle: bundle,
+                scope: scopeID.uuidString,
+                windowTitle: window.string(kAXTitleAttribute),
+                documentURL: Self.documentURLString(for: window),
+                pageURL: facts.page ?? "",
+                role: facts.role,
+                label: facts.label,
+                identifier: facts.identifier
+            ),
+            window: window,
+            field: field
+        )
+    }
+
+    private func saveEntry(bundle: String, window: AXUIElement) -> ApprovedSaveEntry {
+        ApprovedSaveEntry(
+            scope: GeneralAction.ApprovedSaveScope(
+                bundle: bundle,
+                scope: scopeID.uuidString,
+                windowTitle: window.string(kAXTitleAttribute),
+                documentURL: Self.documentURLString(for: window)
+            ),
+            window: window
+        )
+    }
+
+    private func isApprovedEdit(revision: UInt64, bundle: String, window: AXUIElement, field: AXUIElement, facts: RiskControl) -> Bool {
+        approvedEdits.revision == revision &&
+            approvedEdits.keys.contains(editEntry(bundle: bundle, window: window, field: field, facts: facts))
+    }
+
+    private func isApprovedSave(revision: UInt64, bundle: String, window: AXUIElement) -> Bool {
+        approvedSaves.revision == revision &&
+            approvedSaves.keys.contains(saveEntry(bundle: bundle, window: window))
+    }
+
+    private func recordApprovedEdit(revision: UInt64, bundle: String, window: AXUIElement, field: AXUIElement, facts: RiskControl) {
+        if approvedEdits.revision != revision {
+            approvedEdits = (revision, [])
+        }
+        approvedEdits.keys.insert(editEntry(bundle: bundle, window: window, field: field, facts: facts))
+        if !facts.web, ["com.apple.textedit", "com.apple.mail"].contains(bundle.lowercased()) {
+            if approvedSaves.revision != revision {
+                approvedSaves = (revision, [])
+            }
+            approvedSaves.keys.insert(saveEntry(bundle: bundle, window: window))
+        }
+    }
     private var handles: [Int: AXUIElement] = [:]
     private var states: [Int: Int] = [:]
     private var presentationStates: [Int: AXPresentationControls.State] = [:]
@@ -2109,8 +2180,29 @@ public final class DesktopActionExecutor {
             return .refused("This is already selected.", refresh: true)
         }
         let inverse = [kAXButtonRole, kAXMenuButtonRole].contains(role) ? AXPresentationPolicy.inverseTitle(label) : nil
+        let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
+        let targetURL = role == "AXLink" ? seen.url : nil
+        let initialURL = role == "AXLink" ? seen.page : nil
+        let createsEditor = (context.bundle == "com.apple.Notes" && label == "New Note") ||
+            (context.bundle == "com.apple.reminders" && label == "New Reminder")
+        let opensNoteRow = context.bundle == "com.apple.Notes" && role == kAXCellRole && !label.isEmpty
         var before: AXChangeProbe?
         func proof() -> String? {
+            if let targetURL, let area = Self.webArea(in: context.window),
+               let currentURL = (area.read(kAXURLAttribute) as? URL)?.absoluteString,
+               GeneralAction.verifiedLinkNavigation(initialURL: initialURL, targetURL: targetURL, currentURL: currentURL) {
+                return "AX page URL matched"
+            }
+            if createsEditor, let next = context.root.element(kAXFocusedUIElementAttribute),
+               next != previousFocus, next.editable, next.editorText?.isEmpty == true {
+                return "AX new item editor focused"
+            }
+            if opensNoteRow, let next = context.root.element(kAXFocusedUIElementAttribute),
+               next.string(kAXRoleAttribute) == kAXTextAreaRole,
+               let firstLine = next.editorText?.split(separator: "\n", omittingEmptySubsequences: false).first,
+               String(firstLine) == label {
+                return "AX selection opened matching note"
+            }
             guard control.string(kAXRoleAttribute) == role else { return nil }
             if let inverse { return control.rawLabel == inverse ? "AX button title changed to its inverse" : nil }
             guard control.rawLabel == label else { return nil }
@@ -2193,11 +2285,16 @@ public final class DesktopActionExecutor {
             return .refused("Pip couldn’t identify the document. Nothing was typed.")
         }
         let label = field.rawLabel
+        guard let revision = context.authority.activeRevision else { return .refused("Stopped") }
+        let createdBlank = createdDocument?.window == window && createdDocument?.field == field
         func facts() -> RiskControl { RiskControl(field, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
+        let approvedDest = isApprovedEdit(revision: revision, bundle: context.bundle, window: window, field: field, facts: seen)
         func risk() -> ActionRisk {
             GeneralAction.recheck(seen, facts()) {
-                generalActions ? GeneralAction.reviewedText(text, into: $0, replaces: replaces)
+                generalActions ? GeneralAction.reviewedText(text, into: $0, replaces: replaces,
+                                                            approvedDestination: approvedDest,
+                                                            createdBlankDocument: createdBlank)
                     : .text(text, into: $0, replaces: replaces)
             }
         }
@@ -2221,12 +2318,17 @@ public final class DesktopActionExecutor {
                 field.selectedRange == selection && field.editorText?.utf8.elementsEqual(prior.utf8) == true &&
                 (lease.map { .now < $0.expires } ?? true)
         }
-        guard let revision = context.authority.activeRevision else { return .refused("Stopped") }
-        return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+        var didAsk = false
+        let baseConfirm = confirmation(action, title: (replaces ? "Replace text in " : "Type in ") +
+                                       ActionConfirmation.quoted(label, limit: .max) + "?",
+                                       detail: ActionConfirmation.detail(window: title), text: text, controlName: label, before: before, in: context)
+        let confirm: ((String) async -> Bool)? = baseConfirm.map { ask in { reason in
+            didAsk = true
+            return await ask(reason)
+        } }
+        let result = await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
-            confirm: confirmation(action, title: (replaces ? "Replace text in " : "Type in ") +
-                                  ActionConfirmation.quoted(label, limit: .max) + "?",
-                                  detail: ActionConfirmation.detail(window: title), text: text, controlName: label, before: before, in: context),
+            confirm: confirm,
             current: {
                 // Contents and selection are compared last: they are what the edit was planned against.
                 editDestination == destination &&
@@ -2245,6 +2347,10 @@ public final class DesktopActionExecutor {
                 }
                 return now.utf8.elementsEqual(prior.utf8) ? .none : .changed
             }, evidence: "Typed in the field once.")
+        if result.ok, result.verified, didAsk {
+            recordApprovedEdit(revision: revision, bundle: context.bundle, window: window, field: field, facts: seen)
+        }
+        return result
     }
 
     /// Lets a stopped edit prove what it did. It can never resume the task.
@@ -2336,6 +2442,9 @@ public final class DesktopActionExecutor {
         let original = editorIdentity()
         let destination = editsText ? editDestination : nil
         let selection = editsText ? original?.selection : (editorKey && field?.sensitive == false ? field?.selectedRange : nil)
+        let approvedDest = context.authority.activeRevision.map {
+            isApprovedSave(revision: $0, bundle: context.bundle, window: window)
+        } ?? false
         func risk() -> ActionRisk {
             let owner = activeLayer ?? window
             let layer = RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
@@ -2356,9 +2465,24 @@ public final class DesktopActionExecutor {
             return .shortcut(keys, bundle: context.bundle, field: editor,
                              inMenu: role == kAXMenuRole || role == "AXPopover",
                              inDialog: layer.surface == .dialog || editor?.surface == .dialog, menuItem: menuItem,
-                             selection: selection, nativeFocusRole: nativeFocus ? roleAtStart : nil)
+                             selection: selection, nativeFocusRole: nativeFocus ? roleAtStart : nil,
+                             approvedDestination: approvedDest)
         }
         guard CGPreflightPostEventAccess() else { return .refused("Accessibility permission is needed for shortcuts") }
+        let textAtStart = editsText ? field?.editorText : nil
+        let expectedNewline = (keys == "return" && editsText) ? {
+            guard let sel = original?.selection, let textAtStart else { return nil as String? }
+            return Self.inserting("\n", into: textAtStart, selection: sel)
+        }() : nil
+        let wasEdited = keys == "cmd+s" ? window.bool("AXEdited") : nil
+        let docURL: URL? = keys == "cmd+s" ? ((window.read(kAXDocumentAttribute) as? URL)
+            ?? (window.read(kAXDocumentAttribute) as? String).flatMap(URL.init(string:))) : nil
+        let textBeforeSave = keys == "cmd+s" ? field?.editorText : nil
+        let committedLabel = (keys == "return" && editsText) ? textAtStart : nil
+        let fieldLabelAtStart = field?.rawLabel ?? ""
+        let previewPageBefore = (keys == "return" && context.bundle.lowercased() == "com.apple.preview" &&
+                                 ActionRisk.normalized(fieldLabelAtStart) == "page")
+            ? Self.previewPageNumber(in: window) : nil
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
@@ -2378,7 +2502,50 @@ public final class DesktopActionExecutor {
                 for event in events { event.postToPid(context.target.processIdentifier) }
                 return .delivered
             }, effect: {
-                before.map { AXChangeProbe(root: context.root, target: field).differs(from: $0) } == true ? .changed : .none
+                if let expectedNewline, let field, let now = field.editorText,
+                   now.utf8.elementsEqual(expectedNewline.utf8) {
+                    return .verified("AX newline insertion matched")
+                }
+                if keys == "cmd+s" {
+                    // Read-back without touching or closing any other open document.
+                    if let docURL, docURL.isFileURL, let textBeforeSave,
+                       let disk = try? String(contentsOf: docURL, encoding: .utf8),
+                       disk.utf8.elementsEqual(textBeforeSave.utf8) {
+                        return .verified("Saved document matched exact text")
+                    }
+                    if wasEdited == true, window.bool("AXEdited") == false {
+                        return .verified("AX document saved state verified")
+                    }
+                }
+                if keys == "return" {
+                    let bundleLower = context.bundle.lowercased()
+                    if bundleLower == "com.apple.finder" {
+                        if let committedLabel, !committedLabel.isEmpty,
+                           context.root.element(kAXFocusedUIElementAttribute) != field,
+                           Self.hasControl(in: window, role: kAXTextFieldRole, label: committedLabel) {
+                            return .verified("AX renamed item matched")
+                        }
+                        if !editsText, let next = context.root.element(kAXFocusedUIElementAttribute),
+                           next.string(kAXRoleAttribute) == kAXTextFieldRole, next.editable {
+                            return .verified("AX rename editor focused")
+                        }
+                    } else if bundleLower == "com.apple.reminders", let committedLabel, !committedLabel.isEmpty,
+                              ActionRisk.normalized(fieldLabelAtStart) == "title",
+                              context.root.element(kAXFocusedUIElementAttribute) != field,
+                              Self.hasControl(in: window, role: kAXCheckBoxRole, label: committedLabel) {
+                        return .verified("AX reminder item matched")
+                    } else if bundleLower == "com.apple.preview",
+                              ActionRisk.normalized(fieldLabelAtStart) == "page",
+                              context.root.element(kAXFocusedUIElementAttribute) != field,
+                              GeneralAction.verifiedPageNavigation(
+                                  requested: committedLabel,
+                                  previousPage: previewPageBefore,
+                                  currentPage: Self.previewPageNumber(in: window)
+                              ) {
+                        return .verified("AX page navigation matched")
+                    }
+                }
+                return before.map { AXChangeProbe(root: context.root, target: field).differs(from: $0) } == true ? .changed : .none
             }, evidence: "Pressed the shortcut once.")
     }
 
@@ -2498,6 +2665,8 @@ public final class DesktopActionExecutor {
         }
         let seen = facts()
         func risk() -> ActionRisk { GeneralAction.recheck(seen, facts()) { .drivePress($0) } }
+        let initialMark = command.string(kAXMenuItemMarkCharAttribute)
+        let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
@@ -2514,9 +2683,72 @@ public final class DesktopActionExecutor {
                    AXPresentationControls.child(menu, role: kAXMenuItemRole, title: inverse) != nil {
                     return .verified("AX menu changed to its inverse")
                 }
+                if command.string(kAXMenuItemMarkCharAttribute) != initialMark {
+                    return .verified("AX menu checkmark changed")
+                }
+                if section == "File", label == "New Folder",
+                   let next = context.root.element(kAXFocusedUIElementAttribute),
+                   next != previousFocus, next.string(kAXRoleAttribute) == kAXTextFieldRole, next.editable {
+                    return .verified("AX new folder editor focused")
+                }
+                if section == "Go", label.hasPrefix("Go to Page"),
+                   let next = context.root.element(kAXFocusedUIElementAttribute),
+                   next != previousFocus, next.string(kAXRoleAttribute) == kAXTextFieldRole,
+                   ActionRisk.normalized(next.rawLabel) == "page" {
+                    return .verified("AX page dialog focused")
+                }
                 return before.map { AXChangeProbe(root: context.root, target: nil).differs(from: $0) } == true
                     ? .changed : .none
             }, evidence: "Chose the menu item once.")
+    }
+
+    private static func webArea(in window: AXUIElement) -> AXUIElement? {
+        var queue = [window], offset = 0
+        while offset < queue.count, offset < 120 {
+            let node = queue[offset]; offset += 1
+            if node.string(kAXRoleAttribute) == "AXWebArea" { return node }
+            if let children = node.read(kAXChildrenAttribute) as? [AXUIElement] {
+                queue.append(contentsOf: children.prefix(max(0, 120 - queue.count)))
+            }
+        }
+        return nil
+    }
+
+    private static func hasControl(in window: AXUIElement, role: String, label: String) -> Bool {
+        var queue = [window], offset = 0
+        while offset < queue.count, offset < 200 {
+            let node = queue[offset]; offset += 1
+            if node.string(kAXRoleAttribute) == role, node.rawLabel == label { return true }
+            if let children = node.read(kAXChildrenAttribute) as? [AXUIElement] {
+                queue.append(contentsOf: children.prefix(max(0, 200 - queue.count)))
+            }
+        }
+        return false
+    }
+
+    /// Best-effort read-back of Preview's displayed page number from the window title
+    /// (e.g. "doc.pdf (page 4 of 5)") or page indicator control.
+    private static func previewPageNumber(in window: AXUIElement) -> Int? {
+        let pattern = #/\bpage\s+(\d+)\s+of\s+\d+\b/#.ignoresCase()
+        if let match = window.string(kAXTitleAttribute).firstMatch(of: pattern),
+           let page = Int(match.1), page >= 1 {
+            return page
+        }
+        var queue = [window], offset = 0
+        while offset < queue.count, offset < 120 {
+            let node = queue[offset]; offset += 1
+            let role = node.string(kAXRoleAttribute)
+            if role == kAXStaticTextRole || role == kAXTextFieldRole {
+                let text = node.string(kAXValueAttribute)
+                if let match = text.firstMatch(of: pattern), let page = Int(match.1), page >= 1 {
+                    return page
+                }
+            }
+            if let children = node.read(kAXChildrenAttribute) as? [AXUIElement] {
+                queue.append(contentsOf: children.prefix(max(0, 120 - queue.count)))
+            }
+        }
+        return nil
     }
 
     private func controlsMenuCurrent(_ context: GeneralContext, menu: AXUIElement) -> Bool {

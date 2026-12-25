@@ -93,7 +93,12 @@ struct GeneralActionTests {
         ]
         for keys in ["return", "enter", "tab", "shift+tab"] {
             let insertion = ActionRisk.shortcut(keys, bundle: bundle, field: field, selection: caret)
-            #expect(insertion.asks)
+            if ["return", "enter"].contains(keys) {
+                // Empty-caret Return in TextEdit/Notes inserts a newline verified by readback.
+                #expect(insertion == .run)
+            } else {
+                #expect(insertion.asks)
+            }
             for (source, selection) in selections {
                 let app = App()
                 app.answer = false
@@ -415,6 +420,70 @@ struct GeneralActionTests {
     func looseWordingCannotSkipDocumentReview(_ text: String) {
         let editor = RiskControl(role: "AXTextArea", label: "Draft", bundle: "com.apple.TextEdit")
         #expect(GeneralAction.reviewedText(text, into: editor, replaces: false).asks)
+    }
+
+    @Test func approvedEditScopeDifferentiatesFieldsDocumentsAndPages() {
+        let base = GeneralAction.ApprovedEditScope(
+            bundle: "com.apple.Safari", scope: "s1", windowTitle: "Contact",
+            documentURL: "file:///a.txt", pageURL: "https://shop.test/contact",
+            role: "AXTextField", label: "Name", identifier: "name"
+        )
+        #expect(base != GeneralAction.ApprovedEditScope(
+            bundle: "com.apple.Safari", scope: "s1", windowTitle: "Contact",
+            documentURL: "file:///a.txt", pageURL: "https://shop.test/contact",
+            role: "AXTextField", label: "Message", identifier: "name"
+        ))
+        #expect(base != GeneralAction.ApprovedEditScope(
+            bundle: "com.apple.Safari", scope: "s1", windowTitle: "Contact",
+            documentURL: "file:///a.txt", pageURL: "https://shop.test/contact",
+            role: "AXTextField", label: "Name", identifier: "other"
+        ))
+        #expect(base != GeneralAction.ApprovedEditScope(
+            bundle: "com.apple.Safari", scope: "s1", windowTitle: "Contact",
+            documentURL: "file:///b.txt", pageURL: "https://shop.test/contact",
+            role: "AXTextField", label: "Name", identifier: "name"
+        ))
+        #expect(base != GeneralAction.ApprovedEditScope(
+            bundle: "com.apple.Safari", scope: "s1", windowTitle: "Contact",
+            documentURL: "file:///a.txt", pageURL: "https://other.test/contact",
+            role: "AXTextField", label: "Name", identifier: "name"
+        ))
+        let saveA = GeneralAction.ApprovedSaveScope(
+            bundle: "com.apple.TextEdit", scope: "s1", windowTitle: "A.txt", documentURL: "file:///a.txt"
+        )
+        let saveB = GeneralAction.ApprovedSaveScope(
+            bundle: "com.apple.TextEdit", scope: "s1", windowTitle: "A.txt", documentURL: "file:///b.txt"
+        )
+        #expect(saveA != saveB)
+    }
+
+    @Test func linkNavigationProofRequiresActualURLTransition() {
+        #expect(GeneralAction.verifiedLinkNavigation(
+            initialURL: "https://shop.test/", targetURL: "https://shop.test/contact", currentURL: "https://shop.test/contact"
+        ))
+        // Self-link or unchanged URL must never verify as a completed navigation.
+        #expect(!GeneralAction.verifiedLinkNavigation(
+            initialURL: "https://shop.test/contact", targetURL: "https://shop.test/contact", currentURL: "https://shop.test/contact"
+        ))
+        #expect(!GeneralAction.verifiedLinkNavigation(
+            initialURL: "https://shop.test/", targetURL: "https://shop.test/contact", currentURL: "https://shop.test/"
+        ))
+        #expect(!GeneralAction.verifiedLinkNavigation(
+            initialURL: nil, targetURL: "https://shop.test/contact", currentURL: "https://shop.test/contact"
+        ))
+    }
+
+    @Test func previewPageNavigationRequiresValidChangedPage() {
+        #expect(GeneralAction.verifiedPageNavigation(requested: "4", previousPage: 1, currentPage: 4))
+        #expect(!GeneralAction.verifiedPageNavigation(requested: "1", previousPage: 1, currentPage: 1))
+        #expect(!GeneralAction.verifiedPageNavigation(requested: "abc", previousPage: 1, currentPage: 4))
+        #expect(!GeneralAction.verifiedPageNavigation(requested: "", previousPage: 1, currentPage: 4))
+        #expect(!GeneralAction.verifiedPageNavigation(requested: "99", previousPage: 1, currentPage: 1))
+        #expect(!GeneralAction.verifiedPageNavigation(requested: "4", previousPage: 1, currentPage: nil))
+        var pageField = RiskControl(role: "AXTextField", bundle: "com.apple.Preview")
+        pageField.label = "Page"
+        #expect(GeneralAction.reviewedText("4", into: pageField, replaces: false) == .run)
+        #expect(GeneralAction.reviewedText("", into: pageField, replaces: false) != .run)
     }
 
     @Test func openingAMenuOnlyAsksAgainForANewRisk() {

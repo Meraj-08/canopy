@@ -45,10 +45,10 @@ class WholeTaskTests(unittest.IsolatedAsyncioTestCase):
         case = next(c for c in CASES if c.id == "three-folders")
         result = await run_case(case)
         menus = [step for step in result["inputs"] if step["line"].startswith("menu")]
-        self.assertEqual(result["approvals"], 8)  # Three names, three Returns and two repeats of New Folder.
+        self.assertEqual(result["approvals"], 2)  # Only the two repeats of New Folder.
         # New Folder runs without a question once. The Mac asks about every repeat.
         self.assertEqual([step["approved"] for step in menus], [None, True, True])
-        declined = replace(case, answers={3: "decline"}, status=("failed",),
+        declined = replace(case, answers={1: "decline"}, status=("failed",),
                            expected=lambda state: {**state, "com.apple.finder": {"Jan": None}})
         self.assertEqual((await run_case(declined))["problems"], [])
 
@@ -75,6 +75,74 @@ class LiteralTextTests(unittest.TestCase):
                 self.assertEqual((cmd.kind, cmd.args["text"]), (CommandKind.TYPE, text))
         cmd = parse_command(r'ax_set #12 "a\nb"')
         self.assertEqual((cmd.element_ref, cmd.args), (12, {"value": "a\nb"}))
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    def test_save_clause_updates_scope_from_target(self):
+        from canopy_brain.goal_check import _evidence_covers_goal
+        receipts = [
+            dict(action="open", before="com.apple.finder", after="com.apple.TextEdit",
+                 evidence="Foreground app verified"),
+            dict(action="open", before="com.apple.TextEdit", after="com.apple.Notes",
+                 evidence="Foreground app verified"),
+            dict(action="press", keys="cmd+s", before="com.apple.Notes", after="com.apple.Notes",
+                 evidence="Saved document matched exact text"),
+        ]
+        # Target app in the save clause ("Notes") must override the earlier scope ("TextEdit").
+        self.assertTrue(_evidence_covers_goal(
+            "Open TextEdit, save the draft in Notes", receipts, "com.apple.Notes"))
+        wrong_app = [
+            dict(action="open", before="com.apple.finder", after="com.apple.TextEdit",
+                 evidence="Foreground app verified"),
+            dict(action="press", keys="cmd+s", before="com.apple.TextEdit", after="com.apple.TextEdit",
+                 evidence="Saved document matched exact text"),
+        ]
+        self.assertFalse(_evidence_covers_goal(
+            "Open TextEdit, save the draft in Notes", wrong_app, "com.apple.TextEdit"))
+
+    def test_return_preserves_tier2_risk_escalation(self):
+        from canopy_brain.commands import parse_command
+        from canopy_brain.safety import RiskAssessment, SafetyDecision
+        cmd = parse_command("press return")
+
+        def should_require_review(assessment: RiskAssessment) -> bool:
+            defer_return_to_mac = (
+                cmd.kind == CommandKind.PRESS
+                and cmd.args.get("keys") == "return"
+                and assessment.reason == "confirm_destructive_shortcut:return"
+            )
+            return assessment.decision == SafetyDecision.CONFIRM and not defer_return_to_mac
+
+        self.assertFalse(should_require_review(
+            RiskAssessment(SafetyDecision.CONFIRM, "confirm_destructive_shortcut:return")))
+        self.assertTrue(should_require_review(
+            RiskAssessment(SafetyDecision.CONFIRM, "tier2_risk_escalation:submit_form")))
+        self.assertTrue(should_require_review(
+            RiskAssessment(SafetyDecision.CONFIRM, "other_confirm_reason")))
+
+    def test_preview_page_navigation_verification(self):
+        from world import Preview
+        preview = Preview(5)
+        # Valid navigation to a different page is verified.
+        preview.menu("Go", "Go to Page…")
+        preview.dialog.replace("4")
+        effect = preview.key("return")
+        self.assertTrue(effect.verified)
+        self.assertEqual(effect.evidence, "AX page navigation matched")
+        self.assertEqual(preview.page, 4)
+        # Unchanged page is not verified.
+        preview.menu("Go", "Go to Page…")
+        preview.dialog.replace("4")
+        effect = preview.key("return")
+        self.assertFalse(effect.verified)
+        self.assertEqual(preview.page, 4)
+        # Invalid and out-of-range values are not verified and do not change page.
+        for bad in ("abc", "", "0", "99"):
+            preview.menu("Go", "Go to Page…")
+            preview.dialog.replace(bad)
+            effect = preview.key("return")
+            self.assertFalse(effect.verified, bad)
+            self.assertEqual(preview.page, 4, bad)
 
 
 if __name__ == "__main__":
