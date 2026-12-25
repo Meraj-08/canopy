@@ -14,9 +14,9 @@ struct GeneralActionNegotiation {
     let mediaFirst: Bool
     private(set) var limited: Bool
 
-    init(mediaFirst: Bool = false) {
+    init(mediaFirst: Bool = false, limited: Bool = false) {
         self.mediaFirst = mediaFirst
-        limited = mediaFirst
+        self.limited = limited
     }
 
     mutating func retryLimited(requested: Bool, admitted: Bool) -> Bool {
@@ -29,6 +29,7 @@ struct GeneralActionNegotiation {
 struct GeneralActionAccess {
     var drive, consent, localOwner, localTurn, localPlanner, unpaired: Bool
     var monitor, risk, approvals, outsideLesson, outsideWatch: Bool
+    var localSession: Bool = true
 
     /// Match the helper's adaptive.clean and lesson.request entry prefixes.
     /// Only narrows the connection. The helper still validates the actual goal.
@@ -43,7 +44,8 @@ struct GeneralActionAccess {
     enum Media { case microphone, screen }
 
     static func needsTeachingConnection(idle: Bool, general: Bool, startingMedia: Media?, goal: String) -> Bool {
-        idle && general && (startingMedia != nil || startsLesson(goal))
+        _ = startingMedia
+        return idle && general && startsLesson(goal)
     }
 
     enum Reuse: Equatable { case idle, ready, limited, stop }
@@ -56,9 +58,13 @@ struct GeneralActionAccess {
         return allowed ? .ready : .stop
     }
 
-    var allowed: Bool {
-        drive && consent && localOwner && localTurn && localPlanner && unpaired &&
+    var sessionAllowed: Bool {
+        drive && consent && localOwner && localSession && localPlanner && unpaired &&
             monitor && risk && approvals && outsideLesson && outsideWatch
+    }
+
+    var allowed: Bool {
+        sessionAllowed && localTurn
     }
 }
 
@@ -85,7 +91,8 @@ extension LiveSessionController {
             approvals: effective.confirmations &&
                 (reviewing ? !NSScreen.screens.isEmpty : reviewPanel.canPresentAction),
             outsideLesson: lesson == nil && lessonResume == nil && !GeneralActionAccess.startsLesson(lastGoalText),
-            outsideWatch: pipWatch.phase == .closed)
+            outsideWatch: pipWatch.phase == .closed,
+            localSession: !external)
     }
 
     private func explainLimitedDrive(mediaFirst: Bool = false) {
@@ -313,11 +320,11 @@ extension LiveSessionController {
                 do {
                     general = !negotiation.limited && mode == .drive && driveConsent && confirmations &&
                         integrationMode == .canopyUsesPlanner &&
-                        generalAccess(localOwner: localOwner).allowed
+                        generalAccess(localOwner: localOwner).sessionAllowed
                     let revoked = drivePause.revoked
                     try await candidate.connect(
                         mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                        reportTaskStarts: true, refreshVoice: true, lessons: !external && !general, visualReview: !external,
+                        reportTaskStarts: true, refreshVoice: true, lessons: !external, visualReview: !external,
                         generalActions: general,
                         micAuthorized: micEnabled,
                         screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
@@ -365,7 +372,7 @@ extension LiveSessionController {
             native.actionPace = preferences.effective.actionPace
             native.startedWithoutTask = negotiation.mediaFirst
             native.generalActions = DesktopActionExecutor.allowsGeneralActions(
-                requested: general && generalAccess(localOwner: localOwner).allowed, granted: granted,
+                requested: general && generalAccess(localOwner: localOwner).sessionAllowed, granted: granted,
                 paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
             // A partial echo may already have enabled the general planner.
             // Never install a narrow executor on that session.

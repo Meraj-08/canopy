@@ -10,6 +10,26 @@ public final class LiveExecutionAuthority: Sendable {
         var committed = false
     }
 
+    /// Snapshot of Stop acknowledgement latency and post-stop input timing.
+    public struct StopTimingSnapshot: Sendable, Equatable {
+        public let stopRequestedAt: ContinuousClock.Instant?
+        public let stopAcknowledgedAt: ContinuousClock.Instant?
+        public let lastWriteAt: ContinuousClock.Instant?
+        public let postStopWrites: Int
+
+        public var ackLatencyMs: Double? {
+            guard let stopRequestedAt, let stopAcknowledgedAt else { return nil }
+            let d = stopRequestedAt.duration(to: stopAcknowledgedAt)
+            return Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
+        }
+
+        public var lastInputAfterStopMs: Double? {
+            guard let stopAcknowledgedAt, let lastWriteAt, lastWriteAt > stopAcknowledgedAt else { return nil }
+            let d = stopAcknowledgedAt.duration(to: lastWriteAt)
+            return Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
+        }
+    }
+
     private struct State {
         var admitted = false
         var revoked = false
@@ -24,6 +44,10 @@ public final class LiveExecutionAuthority: Sendable {
         var inputAllowed: Bool { active && !lessonWaiting && !reviewWaiting }
         var unresolved = false
         var lastWrite: Double?
+        var lastWriteMonotonic: ContinuousClock.Instant?
+        var stopRequestedAt: ContinuousClock.Instant?
+        var stopAcknowledgedAt: ContinuousClock.Instant?
+        var postStopWrites = 0
         var command: Command?
     }
 
@@ -53,8 +77,28 @@ public final class LiveExecutionAuthority: Sendable {
         }
     }
 
-    public func revoke() {
+    public func recordStopRequested(at instant: ContinuousClock.Instant = .now) {
         state.withLock {
+            if $0.stopRequestedAt == nil { $0.stopRequestedAt = instant }
+        }
+    }
+
+    public func stopTimingSnapshot() -> StopTimingSnapshot {
+        state.withLock {
+            StopTimingSnapshot(
+                stopRequestedAt: $0.stopRequestedAt,
+                stopAcknowledgedAt: $0.stopAcknowledgedAt,
+                lastWriteAt: $0.lastWriteMonotonic,
+                postStopWrites: $0.postStopWrites
+            )
+        }
+    }
+
+    public func revoke() {
+        let now = ContinuousClock.now
+        state.withLock {
+            if $0.stopRequestedAt == nil { $0.stopRequestedAt = now }
+            if $0.stopAcknowledgedAt == nil { $0.stopAcknowledgedAt = now }
             $0.remoteStop = false
             $0.interruptedEditSealed = false
             $0.revoked = true
@@ -66,14 +110,20 @@ public final class LiveExecutionAuthority: Sendable {
     func received(_ event: BrainServerEvent) {
         switch event {
         case .voiceStopped, .liveState("stopped"):
+            let now = ContinuousClock.now
             state.withLock {
+                if $0.stopRequestedAt == nil { $0.stopRequestedAt = now }
+                if $0.stopAcknowledgedAt == nil { $0.stopAcknowledgedAt = now }
                 $0.remoteStop = !$0.revoked
                 $0.revoked = true
             }
         case .disconnected, .liveState, .voiceUnavailable:
             revoke()
         case .taskUpdated("stopped", _):
+            let now = ContinuousClock.now
             state.withLock {
+                if $0.stopRequestedAt == nil { $0.stopRequestedAt = now }
+                if $0.stopAcknowledgedAt == nil { $0.stopAcknowledgedAt = now }
                 $0.interruptions += 1
                 $0.revision &+= 1
             }
@@ -209,6 +259,11 @@ public final class LiveExecutionAuthority: Sendable {
             }
             $0.unresolved = true
             $0.lastWrite = now
+            let mono = ContinuousClock.now
+            $0.lastWriteMonotonic = mono
+            if let ack = $0.stopAcknowledgedAt, mono > ack {
+                $0.postStopWrites += 1
+            }
             return true
         }
     }

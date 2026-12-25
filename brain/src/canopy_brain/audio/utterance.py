@@ -344,7 +344,7 @@ class UtteranceTracker:
         if not cleaned:
             return EndpointDecision(EndpointState.INCOMPLETE, "", "empty_final", 0.0)
         day = intent.payload if intent and intent.kind == VoiceIntentKind.GOAL_CORRECTION else (
-            correction_date(cleaned) if intent is None else None
+            correction_date(split_wake_prefix(cleaned)[0]) if intent is None else None
         )
         if day:
             return EndpointDecision(EndpointState.CORRECTION_NEEDED, cleaned,

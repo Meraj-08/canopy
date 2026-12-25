@@ -34,7 +34,7 @@ from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
 from .instant import direct_request, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
-from .multilingual import is_urgent_stop
+from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop
 from .live import LiveConfig, LiveSession, LiveState
 from .realtime.hints import DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
@@ -59,6 +59,7 @@ from .protocol import (
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
+from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
@@ -276,6 +277,7 @@ class BrainSession:
         if self.local_only and self.decider.config.allow_paid:
             raise ValueError("Local-only mode blocks cloud decisions")
         self.stream_guard = CommandStreamGuard()
+        self.bound_browser_workflow = None
         self.lesson_document = None
         self.lesson_status_verified = False
         self.visual_review = False
@@ -1234,17 +1236,30 @@ class BrainSession:
             return self._no_model(task)
         goal = task.text
         if request.strip().casefold() != "resume":
-            correction = re.fullmatch(r"actually,? +(.+)", request.strip(), re.I)
-            if not correction:
-                return blocked()
+            raw_correction = request.strip()
             done = [s["request"] for s in task.steps if s["done"]]
             remaining = " then ".join(s["request"] for s in task.steps if not s["done"])
-            change = correction[1]
-            day = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
-            if match := re.fullmatch(rf"use ({day})", change, re.I):
-                change, n = re.subn(rf"\b{day}\b", match[1], remaining, flags=re.I)
+            if ambiguous_relative_date(raw_correction):
+                return blocked()
+            resolved_day = correction_date(raw_correction)
+            day = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Today|Yesterday|Tomorrow)"
+            if resolved_day:
+                change, n = re.subn(rf"\b{day}\b", resolved_day, remaining, flags=re.I)
                 if n != 1:
                     return blocked()
+            else:
+                correction = re.fullmatch(
+                    r"(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)(?:, *| +)(.+)",
+                    raw_correction,
+                    re.I,
+                )
+                if not correction:
+                    return blocked()
+                change = correction[1]
+                if match := re.fullmatch(rf"use ({day})", change, re.I):
+                    change, n = re.subn(rf"\b{day}\b", match[1], remaining, flags=re.I)
+                    if n != 1:
+                        return blocked()
             goal = " then ".join([*done, change])
         screened, redactions = self.privacy.scrub_request(goal)
         if redactions:
@@ -1378,6 +1393,10 @@ class BrainSession:
                         and (reason := user_handoff(self, scrubbed_text))):
                     task.status, task.summary = "handoff", reason
                     return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
+                if (self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND) and self.desktop is not None
+                        and (browser := browser_request(scrubbed_text)) and browser[0] == "copy"
+                        and getattr(self.bound_browser_workflow, "original_document", "")):
+                    return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns)
                 return self._no_model(task)
         if current_app_notes.get() is not None:
             task.resumable = False

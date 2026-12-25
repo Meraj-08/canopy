@@ -324,7 +324,7 @@ def without_screen_text(goal: str, rows: list[dict]) -> list[dict]:
         if "target" in row:
             target, effect = str(row["target"]), str(row.get("effect", ""))
             named = all(name.casefold() in goal.casefold() for name in (target, effect))
-            if (row["action"] == "reviewed_drag" and (named or not row.get("moved")) or VIEW_COMMAND.fullmatch(target)
+            if (row.get("action") == "reviewed_drag" and (named or not row.get("moved")) or VIEW_COMMAND.fullmatch(target)
                     # The Calculator display can hold a number the user never mentioned.
                     or any(n.startswith(effect) for n in numbers if effect)):
                 kept.update({k: row[k] for k in ("target", "effect") if k in row})

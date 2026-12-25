@@ -447,6 +447,91 @@ class ResultCheck(SharingFixture):
         self.assertEqual(self.requests, [])
 
 
+class PlannerFeedbackSharing(SharingFixture):
+    GOAL = "Open the draft"
+    FIXED = "AX focus matched"
+    PLANNER_FIXED = "No input sent. Use only listed, enabled controls."
+
+    def feedback(self, evidence):
+        return [
+            dict(verified_steps=2, dispatched_unproven=1),
+            dict(action="ax_press", ref=2, status="verified", app_before="com.apple.finder",
+                 after="com.apple.finder", target=None, evidence=evidence),
+            dict(action="open", status="verified", app_before="com.apple.finder",
+                 after="com.apple.TextEdit", target="TextEdit", evidence=self.PLANNER_FIXED),
+        ]
+
+    def unproven(self, evidence):
+        return [dict(action="ax_press", target="Holiday plan.txt", effect="Opened Holiday plan.txt",
+                     evidence=evidence)]
+
+    async def send(self, session, feedback, unproven=()):
+        from canopy_brain.recovery import describe
+
+        prompt = describe(session, feedback, self.GOAL, unproven=unproven)
+        self.assertIsNotNone(prompt)
+        await session.router.stream_plan(prompt=prompt, system="system")
+
+    async def test_off_hides_screen_text_in_feedback_and_unproven_steps(self):
+        s = self.session("openai")
+        await self.send(s, self.feedback("Selected Holiday plan.txt"),
+                        self.unproven("Selected Holiday plan.txt"))
+        vendor, body = self.requests[0]
+        self.assertEqual(vendor, "openai")
+        self.assertNotIn(b"Holiday plan.txt", body)
+        self.assertIn(b"Checked on this Mac. The words stay there.", body)
+        self.assertIn(self.PLANNER_FIXED.encode(), body)
+        self.assertIn(b"TextEdit", body)
+        self.assertIn(b"verified_steps", body)
+        self.assertIn(b"dispatched_unproven", body)
+
+    async def test_fallback_filters_feedback_per_recipient(self):
+        self.failing = {"openai"}
+        s = self.session("openai", "gemini", sharing=choices(openai="text"))
+        await self.send(s, self.feedback("Selected Holiday plan.txt"),
+                        self.unproven("Selected Holiday plan.txt"))
+        self.assertEqual([v for v, _ in self.requests], ["openai", "gemini"])
+        self.assertIn(b"Holiday plan.txt", self.requests[0][1])
+        self.assertNotIn(b"Holiday plan.txt", self.requests[1][1])
+        self.assertIn(b"Checked on this Mac. The words stay there.", self.requests[1][1])
+
+    async def test_fixed_mac_evidence_is_preserved_when_text_sharing_is_off(self):
+        s = self.session("openai")
+        await self.send(s, self.feedback(self.FIXED))
+        vendor, body = self.requests[0]
+        self.assertEqual(vendor, "openai")
+        self.assertIn(self.FIXED.encode(), body)
+        self.assertNotIn(b"Checked on this Mac. The words stay there.", body)
+
+    async def test_local_model_receives_full_planner_feedback(self):
+        s = self.session("ollama", local_only=True, window=False)
+        await self.send(s, self.feedback("Selected Holiday plan.txt"),
+                        self.unproven("Selected Holiday plan.txt"))
+        vendor, body = self.requests[0]
+        self.assertEqual(vendor, "ollama")
+        self.assertIn(b"Holiday plan.txt", body)
+
+    async def test_unsent_prefix_and_goal_incomplete_feedback(self):
+        s = self.session("openai")
+        rows = [
+            dict(action="ax_press", ref=2, status="stale",
+                 evidence="No input sent. Blocked on Holiday plan.txt"),
+            dict(action="done", status="incomplete",
+                 evidence=("No input sent. Some requested steps are not confirmed. "
+                           "Not confirmed: Open the draft. "
+                           "Do only what has not run yet and never repeat a step. If you cannot, use say.")),
+            dict(action="done", status="incomplete",
+                 evidence=("No input sent. Some requested steps are not confirmed. "
+                           "Not confirmed: Holiday plan.txt. "
+                           "Do only what has not run yet and never repeat a step. If you cannot, use say.")),
+        ]
+        await self.send(s, rows)
+        _, body = self.requests[0]
+        self.assertIn(b"No input sent. Checked on this Mac. The words stay there.", body)
+        self.assertIn(b"Not confirmed: Open the draft.", body)
+        self.assertNotIn(b"Holiday plan.txt", body)
+
+
 class AppNotes(SharingFixture):
     NOTE = "Always use the blue template"
 

@@ -67,7 +67,7 @@ extension LiveSessionController {
             }
             guard admitRequest(assembled) else { return false }
         }
-        let correcting = trimmed.lowercased().hasPrefix("actually,") || trimmed.lowercased().hasPrefix("actually use ")
+        let correcting = Self.isMidTaskCorrection(trimmed)
         let resumeID = showsTaskSteps ? pausedTask : nil
         if continuation || correcting {
             guard resumeID != nil, mode == .drive, notes == nil, requiredReviewTarget == nil else {
@@ -162,6 +162,13 @@ extension LiveSessionController {
             currentTurn?.receiveReply(message)
             finishTurn(.completed, summary: message)
         }
+    }
+
+    static func isMidTaskCorrection(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let pattern = #"^(?:(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s*,\s*\S|(?:actually|instead)\s+use\s+\S|(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s+.+(?:कर\s*दो|करो|वाला|वाली|kar\s*do|karo|wala|wali|instead)\s*[.!।]?$)"#
+        return lower.range(of: pattern, options: .regularExpression) != nil
     }
 
     static func isNewTextEditSubmission(_ goal: String) -> Bool {

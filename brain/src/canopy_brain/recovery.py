@@ -14,9 +14,11 @@ from .decider import direct_only
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
-from .goal_check import (CheckNeedsText, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
+from .goal_check import (_FIXED_EVIDENCE, CheckNeedsText, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
-                         normalize_app, receipt, requested_app, requested_input, requests_document, verify_goal)
+                         normalize_app, receipt, requested_app, requested_input, requests_document, verify_goal,
+                         without_screen_text)
+from .workflows import BrowserHandoff
 from .task_progress import account, input_identity, matching_inputs, navigation_step, repeats, target_changed, unconditional_sequence
 from .guardrails import PromptInjectionGuard
 from .instant import open_conflicts_with_request
@@ -136,7 +138,11 @@ def user_handoff(session: BrainSession, goal: str) -> str | None:
     if challenge_visible(session.elements):
         return "Complete human verification before continuing"
     # A foreground type command cannot address an earlier document by identity.
+    # Only a bound BrowserWorkflow carries the original destination document.
     if (browser := browser_request(goal)) and browser[0] == "copy":
+        workflow = getattr(session, "bound_browser_workflow", None)
+        if workflow is not None and getattr(workflow, "original_document", ""):
+            return None
         return "I can't verify the original document here. I haven't typed anything."
     return None
 
@@ -237,6 +243,65 @@ def _same_label(e: AXElement, clean, shared: bool) -> dict:
     return result
 
 
+_PLANNER_FEEDBACK_FIELDS = frozenset({
+    "status", "app", "app_before", "ref", "ms", "verified_steps", "dispatched_unproven",
+})
+_FIXED_PLANNER_EVIDENCE = (
+    "No input sent. That was not a command. Send one command line only.",
+    "Layout changed. Use only current controls.",
+    "No input sent. First use new_document in TextEdit.",
+    "No input sent. That step already ran and may have worked. Choose another, or finish. Repeating requires user approval.",
+    "No input sent. Several controls share this name. Only ax_press can pick one.",
+    "No input sent. Use only listed, enabled controls.",
+    "Stale control rejected before input. Re-evaluate the new controls.",
+)
+
+
+_INCOMPLETE_EVIDENCE = re.compile(
+    r"No input sent\. (?:Some requested steps are not confirmed\.|The verified steps do not cover the whole request\.)"
+    r"(?: Not confirmed: (?P<missing>.+)\.)?"
+    r" Do only what has not run yet and never repeat a step\. If you cannot, use say\."
+)
+
+
+def _is_goal_incomplete_evidence(goal: str, raw: dict, evidence: str) -> bool:
+    if raw.get("action") != "done" or raw.get("status") != "incomplete":
+        return False
+    match = _INCOMPLETE_EVIDENCE.fullmatch(evidence)
+    if not match:
+        return False
+    missing = match.group("missing")
+    if not missing:
+        return True
+    return all(part in goal for part in missing.split("; "))
+
+
+def _feedback_without_screen_text(goal: str, rows: list[dict]) -> list[dict]:
+    """Filter planner feedback the same way result checks filter receipts."""
+    filtered = without_screen_text(goal, rows)
+    result = []
+    for raw, kept in zip(rows, filtered):
+        for key in _PLANNER_FEEDBACK_FIELDS:
+            if key in raw:
+                kept[key] = raw[key]
+        if raw.get("action") == "open" and raw.get("target") is not None:
+            kept["target"] = raw["target"]
+        evidence = raw.get("evidence")
+        if isinstance(evidence, str) and (
+            evidence in _FIXED_PLANNER_EVIDENCE
+            or _is_goal_incomplete_evidence(goal, raw, evidence)
+        ):
+            kept["evidence"] = evidence
+        elif isinstance(evidence, str) and evidence.startswith("No input sent. "):
+            inner = evidence[len("No input sent. "):]
+            if _FIXED_EVIDENCE.fullmatch(inner):
+                kept["evidence"] = evidence
+            else:
+                kept["evidence"] = "No input sent. Checked on this Mac. The words stay there."
+        result.append(kept)
+    return result
+
+
 def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=()) -> str | None:
     if private_window(session, feedback):
         return None
@@ -249,8 +314,6 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
         "goal": goal, "mode": session.mode.value,
         "preferences": GUARD.quarantine(session.privacy.scrub_area(session.memory_text)[0])[0][:160],
         "app": session.active_app,
-        "feedback": feedback,
-        **({"unproven_steps": unproven} if unproven else {}),
         "verified_goal_steps_1_based": [i + 1 for i, step in enumerate(steps) if step["done"]],
         "prior_steps": [[i + 1, step["state"], step["request"]] for i, step in enumerate(steps)
                         if step["state"] in ("sent", "skipped")],
@@ -258,12 +321,19 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
     }
 
     def render(shared: bool) -> str:
-        return json.dumps(facts | {"controls": [
-            _same_label(e, clean, shared) | dict(ref=e.ref, role=clean(e.role),
-                 label=clean(e.label) if shared or e.role in BASIC_ROLES else "", focused=e.focused,
-                 enabled=e.enabled, ambiguous=e.ambiguous, frame=e.frame)
-            for e in _visible_controls(session)
-        ]}, ensure_ascii=False, separators=(",", ":"))
+        shown_feedback = feedback if shared else _feedback_without_screen_text(goal, feedback)
+        shown_unproven = unproven if shared else without_screen_text(goal, list(unproven))
+        body = facts | {
+            "feedback": shown_feedback,
+            **({"unproven_steps": shown_unproven} if unproven else {}),
+            "controls": [
+                _same_label(e, clean, shared) | dict(ref=e.ref, role=clean(e.role),
+                     label=clean(e.label) if shared or e.role in BASIC_ROLES else "", focused=e.focused,
+                     enabled=e.enabled, ambiguous=e.ambiguous, frame=e.frame)
+                for e in _visible_controls(session)
+            ],
+        }
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":"))
 
     if session.local_only:
         return render(True)
@@ -750,6 +820,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stopped", "Stopped")
                 if reason := user_handoff(session, goal):
                     return finish("handoff", reason)
+                if (browser := browser_request(goal)) and browser[0] == "copy":
+                    workflow = getattr(session, "bound_browser_workflow", None)
+                    if workflow is not None and getattr(workflow, "original_document", ""):
+                        task.resumable = False
+                        try:
+                            summary = workflow.step(goal)
+                        except BrowserHandoff as exc:
+                            return finish("handoff", str(exc))
+                        task.commands_verified += 1
+                        return finish("completed", summary)
                 if blocker := session.is_visual_turn_blocked():
                     return finish("blocked", f"Capture blocked: {blocker}")
                 app = session.active_app
