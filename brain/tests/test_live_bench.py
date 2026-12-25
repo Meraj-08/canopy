@@ -286,6 +286,56 @@ class MockedTransportIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["metrics"]["stopped_reason"], "max_usd")
         self.assertLessEqual(out["metrics"]["run"], 1)
 
+    async def test_local_spec_cli_without_max_usd_runs_and_enforces_call_cap(self):
+        case = next(c for c in CASES if c.id == "tick-one-item")
+        orig_run_case = live_bench.run_case
+
+        async def mocked_run_case(c, *args, **kwargs):
+            kwargs["transport"] = _make_mock_transport("openai", c)
+            return await orig_run_case(c, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "local_report.json"
+            with mock.patch.object(live_bench, "run_case", side_effect=mocked_run_case):
+                args = live_bench._parse_args([
+                    "--live",
+                    "--provider", "ollama:qwen3-vl:8b",
+                    "--only", "tick-one-item",
+                    "--json", str(out_json),
+                ])
+                rc = await live_bench._run_cli(args)
+            self.assertEqual(rc, 0)
+            report = json.loads(out_json.read_text(encoding="utf8"))
+            self.assertIsNone(report["budget_caps"]["max_usd"])
+            m = report["runs"][0]["metrics"]
+            self.assertEqual(m["run"], 1)
+            self.assertEqual(m["passed"], 1)
+            self.assertIsNone(m["stopped_reason"])
+            self.assertEqual(m["cost"]["committed_usd"], 0.0)
+
+            # Still enforces --max-calls for local specs when --max-usd is omitted.
+            capped_json = Path(tmp) / "local_capped.json"
+            with mock.patch.object(live_bench, "run_case", side_effect=mocked_run_case):
+                args = live_bench._parse_args([
+                    "--live",
+                    "--provider", "ollama:qwen3-vl:8b",
+                    "--only", "tick-one-item",
+                    "--only", "write-new-document",
+                    "--max-calls", "1",
+                    "--json", str(capped_json),
+                ])
+                rc = await live_bench._run_cli(args)
+            self.assertEqual(rc, 0)
+            capped = json.loads(capped_json.read_text(encoding="utf8"))
+            self.assertEqual(capped["runs"][0]["metrics"]["stopped_reason"], "max_calls")
+            self.assertEqual(capped["runs"][0]["metrics"]["run"], 1)
+
+            # Defense-in-depth: online spec with max_usd=None is refused.
+            with self.assertRaises(live_bench.LiveBenchmarkRefused):
+                await live_bench.run_provider_benchmark(
+                    parse_provider_spec("openai:gpt-6-luna"), [case], max_usd=None
+                )
+
 
 class MetricsAndScorecardTests(unittest.TestCase):
     def test_metrics_aggregation_and_matched_scorecard_with_live_trials(self):

@@ -328,7 +328,7 @@ async def run_provider_benchmark(
     spec: ProviderSpec,
     cases: Sequence[Case],
     *,
-    max_usd: float = 1.0,
+    max_usd: float | None = 1.0,
     max_tokens: int = 500_000,
     max_calls: int | None = None,
     timeout: float = 120.0,
@@ -336,6 +336,11 @@ async def run_provider_benchmark(
     on_result=None,
 ) -> dict[str, Any]:
     """Run one provider spec across the selected simulated-app cases with strict budget caps."""
+    if max_usd is None and not is_local(spec.vendor):
+        raise LiveBenchmarkRefused(
+            f"Refusing to run online model {spec.full_name} without a positive max_usd cap."
+        )
+    enforce_usd = max_usd is not None
     results: list[dict[str, Any]] = []
     spent_usd = 0.0
     used_tokens = 0
@@ -345,13 +350,19 @@ async def run_provider_benchmark(
     for case in cases:
         if case.scripted_only:
             continue
-        rem_usd = max_usd - spent_usd
+        if enforce_usd:
+            rem_usd = max_usd - spent_usd
+            if rem_usd <= 0:
+                stopped_reason = "max_usd"
+                break
+            effective_usd = rem_usd
+        else:
+            # Local models incur $0 API spend; keep a positive cap so BudgetGuard
+            # does not trip its 0.0 >= 0.0 check while max_tokens/max_calls stay enforced.
+            effective_usd = 1.0
         rem_tokens = max_tokens - used_tokens
         rem_calls = (max_calls - used_calls) if max_calls is not None else None
 
-        if rem_usd <= 0:
-            stopped_reason = "max_usd"
-            break
         if rem_tokens <= 0:
             stopped_reason = "max_tokens"
             break
@@ -363,7 +374,7 @@ async def run_provider_benchmark(
         result = await run_case(
             case,
             provider_spec=spec,
-            max_usd=rem_usd,
+            max_usd=effective_usd,
             max_tokens=rem_tokens,
             max_calls=rem_calls,
             timeout=timeout,
@@ -580,7 +591,7 @@ def build_report(
     cases: Sequence[Case],
     runs: Sequence[dict[str, Any]],
     *,
-    max_usd: float,
+    max_usd: float | None,
     max_tokens: int,
     max_calls: int | None,
 ) -> dict[str, Any]:
@@ -706,7 +717,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         run_out = await run_provider_benchmark(
             spec,
             cases,
-            max_usd=args.max_usd or 0.0,
+            max_usd=args.max_usd,
             max_tokens=args.max_tokens,
             max_calls=args.max_calls,
             timeout=args.timeout,
@@ -721,7 +732,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         args.suite,
         cases,
         runs,
-        max_usd=args.max_usd or 0.0,
+        max_usd=args.max_usd,
         max_tokens=args.max_tokens,
         max_calls=args.max_calls,
     )
