@@ -72,6 +72,8 @@ jobs:
         run: python3 -m unittest discover -s scripts -p test_local_asr.py -v
       - name: Test offline Everyday recorder and scorer
         run: python3 -m unittest discover -s scripts -p 'test*everyday*.py' -v
+      - name: Test offline release scorecard and command-panel verifier
+        run: python3 -m unittest discover -s scripts -p 'test_release*.py' -v
       - name: Run 6-clock latency benchmark suite
         run: |
           PYTHONPATH=brain/src python3 -m canopy_brain.benchmark_suite
@@ -146,3 +148,20 @@ jobs:
         run: python3 scripts/smoke-live.py --protocol-only
       - name: Build Canopy macOS product
         run: swift build --product Canopy
+      - name: Verify offline installer and upgrade readiness
+        if: ${{ !needs.changes.outputs.macos_filter }}
+        run: python3 scripts/installer_readiness.py
+
+  build-readiness:
+    name: Report build readiness
+    needs: [ changes, python-brain, rust-ubuntu, rust-windows, macos-swift6 ]
+    if: ${{ always() && github.event.action != 'closed' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Summarize every build job
+        env:
+          CANOPY_CI_NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/ci_readiness.py --markdown >> "$GITHUB_STEP_SUMMARY"

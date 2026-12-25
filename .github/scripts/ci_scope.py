@@ -55,6 +55,12 @@ RULES = (
     ("scripts/*.swift", ("python", BRIDGE)),  # Compiled by smoke-live.py.
     ("scripts/smoke-live.py", ("python", BRIDGE)),
     ("scripts/bundle.sh", ("python", "macos")),
+    ("scripts/installer_readiness.py", ("python", "macos")),
+    ("scripts/*-test.sh", ("python", "macos")),
+    ("scripts/dmg.sh", ("python", "macos")),
+    ("scripts/bundle-stage-runtime.sh", ("python", "macos")),
+    ("scripts/canopy-doctor.py", ("python", "macos")),
+    ("install.sh", ("macos",)),
     ("scripts/check-poster.py", ("python", "macos")),
     ("scripts/fixtures/*", ("python", "macos")),
     ("scripts/*", ("python",)),

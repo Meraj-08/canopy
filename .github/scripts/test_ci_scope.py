@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import ci_scope
+from ci_readiness import JOBS as REPORTED_JOBS
 from ci_scope import (ALL, BRIDGE, BRIDGE_TESTS, JOBS, choose, files_between, for_main, for_pull_request, last_passes,
                       on_main, outputs, pull_request_files, rule_for, summary)
 
@@ -90,7 +91,10 @@ class RepositoryGuardTests(unittest.TestCase):
 
     def test_workflow_matches_the_script(self):
         jobs = dict(re.findall(r"^  ([\w-]+):\n((?:(?:    .*)?\n)+)", CI.split("\njobs:\n")[1], re.M))
+        reporting = jobs.pop("build-readiness")
+        self.assertEqual(set(jobs), set(REPORTED_JOBS))
         self.assertEqual(len(jobs), len(JOBS) + 1)
+        self.assertIn(f"    needs: [ {', '.join(REPORTED_JOBS)} ]", reporting)
         for key, name in JOBS.items():
             body, = [b for b in jobs.values() if f"    name: {name}\n" in b]
             self.assertIn("    needs: changes\n    if: ${{ !cancelled() && github.event.action != 'closed' && "

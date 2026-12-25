@@ -96,6 +96,7 @@ WHISPER_MODE="${STUB_WHISPER_MODE:-none}"
 FORCE_FAIL="${STUB_FAIL:-0}"
 n_status="warn"
 [[ "$NOTARY_PASS" == "1" ]] && n_status="pass"
+ticket_status="${STUB_TICKET_STATUS:-$n_status}"
 fail_count=0
 overall="pass"
 [[ "$FORCE_FAIL" == "1" ]] && { fail_count=1; overall="fail"; }
@@ -113,8 +114,8 @@ cat <<EOF
   "checks": [
     {"id": "notary_hardened_runtime_Canopy", "status": "$n_status", "message": "stub"},
     {"id": "notary_timestamp_Canopy", "status": "$n_status", "message": "stub"},
-    {"id": "notary_stapler_Canopy", "status": "$n_status", "message": "stub"},
-    {"id": "gatekeeper_spctl_Canopy", "status": "$n_status", "message": "stub"}
+    {"id": "notary_stapler_Canopy", "status": "$ticket_status", "message": "stub"},
+    {"id": "gatekeeper_spctl_Canopy", "status": "$ticket_status", "message": "stub"}
   ]
 }
 EOF
@@ -280,6 +281,15 @@ assert_fail "verify-only refuses release DMG under ad-hoc mode (no mislabeling)"
 assert_fail "release DMG fails verify-only if signing degrades to ad-hoc" \
     env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc STUB_NOTARY_PASS=0 \
     "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json
+assert_fail "release DMG fails verify-only without a stapled ticket" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 STUB_TICKET_STATUS=warn \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json
+assert_ok "pre-notary verification permits only the ticket and Gatekeeper to be pending" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 STUB_TICKET_STATUS=warn \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --pre-notary --json
+assert_fail "pre-notary verification still requires hardened runtime and timestamp" \
+    env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=0 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --pre-notary --json
 
 # 11. Reject --allow-dev-paths in release mode
 assert_fail "release mode rejects --allow-dev-paths" \

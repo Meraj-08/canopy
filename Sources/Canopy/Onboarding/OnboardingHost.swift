@@ -65,13 +65,7 @@ final class OnboardingHost: ObservableObject {
 
     /// Opens at launch only when the introduction was never finished, or once after Reopen Canopy.
     static func placeAtLaunch(preferences: Preferences, store: OnboardingStore) -> OnboardingStep? {
-        guard !preferences.unreadable else { return nil }
-        if case .state(var state) = store.load(), state.returnsOnce {
-            state.didOpen()
-            store.save(state)
-            return state.step
-        }
-        return preferences.value.step == .finished ? nil : OnboardingStep(preferences.value.step)
+        store.placeAtLaunch(preferences: preferences)
     }
 
     func refresh() {
@@ -230,17 +224,6 @@ final class OnboardingHost: ObservableObject {
                 self.phase = .task(TaskView(request: request.text, state: .ended(.notPossible("Pip couldn’t start this task. Nothing was changed."))))
             }
             self.refresh()
-        }
-    }
-}
-
-extension OnboardingStep {
-    init(_ saved: Preferences.Step) {
-        self = switch saved {
-        case .meet, .finished: .welcome
-        case .model: .model
-        case .permissions: .permissions
-        case .firstTask: .firstTask
         }
     }
 }
