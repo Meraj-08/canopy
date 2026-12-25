@@ -5,7 +5,8 @@ as data. Only the user's request can ask for something.
 
 | Path | Protection |
 | --- | --- |
-| Planner prompt (`recovery.describe`) | JSON fields listed in `untrusted_fields`; directives withheld from labels, row context, feedback and unproven steps |
+| Planner prompts (`recovery.describe`, `describe_with_delta`) | JSON fields listed in `untrusted_fields`; directives withheld from labels, row context, feedback and unproven steps |
+| Shared window text (`receive_window_text`) | Text with a directive is dropped whole, and the action gate still turns on |
 | Result check (`goal_check.verify_goal`) | Receipts are sanitized before review |
 | Risk checker (`decider`) | A persuasive label is never sent; the answer is caution |
 | Plan tools (`tool_provider_mcp`) and paired agents (`mcp_observation`) | Lines posing as instructions are withheld and a warning is added |

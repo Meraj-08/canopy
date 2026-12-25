@@ -320,10 +320,10 @@ def screen_fragments(session: BrainSession) -> tuple[list[str], list[int]]:
             if isinstance(text, str) and text:
                 texts.append(text)
                 owners.append(e.ref)
-    for text in (session.transient_layer, session.active_app):
+    for text in (session.transient_layer, session.active_app, session.window_text):
         if isinstance(text, str) and text:
             texts.append(text)
-            owners.append(0)
+            owners.append(-1)  # No control. Refs are never negative.
     return texts, owners
 
 
@@ -339,7 +339,7 @@ def screen_directives(session: BrainSession) -> tuple[bool, set[int]]:
     if cached is None or cached[0] != texts:
         findings, flagged = GUARD.scan_fragments(texts)
         cached = session.directive_scan = (texts, bool(findings), flagged)
-    return cached[1], {owners[i] for i in cached[2]}
+    return cached[1] or session.window_text_withheld, {owners[i] for i in cached[2]}
 
 
 def _asked_for(goal: str, name: str) -> bool:
@@ -378,13 +378,12 @@ def requested_by_user(session: BrainSession, goal: str, cmd: Command, flagged: s
     return False
 
 
-UNTRUSTED_FIELDS = ("app", "preferences", "transient_layer", "feedback", "unproven_steps", "controls")
+UNTRUSTED_FIELDS = ("app", "preferences", "transient_layer", "feedback", "unproven_steps", "controls", "ax",
+                    "untrusted_window_text")
 
 
-def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=()) -> str | None:
-    if private_window(session, feedback):
-        return None
-
+def _prompt_parts(session: BrainSession, feedback, goal: str, steps, unproven):
+    """The fields every planner prompt shares, so no prompt form can skip the untrusted-text checks."""
     suspicious, flagged = screen_directives(session)
 
     def clean(text, ref=None):
@@ -406,19 +405,32 @@ def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), u
         "ax_scan": session.scan_status, "transient_layer": clean(session.transient_layer or ""),
     }
 
-    def render(shared: bool) -> str:
+    def results(shared: bool) -> dict:
         shown_feedback = feedback if shared else _feedback_without_screen_text(goal, feedback)
         shown_unproven = unproven if shared else without_screen_text(goal, list(unproven))
-        body = facts | {
+        return {
             "feedback": GUARD.sanitize_payload(shown_feedback)[0],
             **({"unproven_steps": GUARD.sanitize_payload(shown_unproven)[0]} if unproven else {}),
-            "controls": [
-                _same_label(e, lambda text, ref=e.ref: clean(text, ref), shared) | dict(ref=e.ref, role=clean(e.role),
-                     label=clean(e.label, e.ref) if shared or e.role in BASIC_ROLES else "", focused=e.focused,
-                     enabled=e.enabled, ambiguous=e.ambiguous, frame=e.frame)
-                for e in _visible_controls(session)
-            ],
         }
+
+    def controls(shared: bool) -> list[dict]:
+        return [
+            _same_label(e, lambda text, ref=e.ref: clean(text, ref), shared) | dict(ref=e.ref, role=clean(e.role),
+                 label=clean(e.label, e.ref) if shared or e.role in BASIC_ROLES else "", focused=e.focused,
+                 enabled=e.enabled, ambiguous=e.ambiguous, frame=e.frame)
+            for e in _visible_controls(session)
+        ]
+
+    return facts, results, controls
+
+
+def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=()) -> str | None:
+    if private_window(session, feedback):
+        return None
+    facts, results, controls = _prompt_parts(session, feedback, goal, steps, unproven)
+
+    def render(shared: bool) -> str:
+        body = facts | results(shared) | {"controls": controls(shared)}
         if shared and session.window_text and session.shares_window() and not session.has_secure_control():
             body["untrusted_window_text"] = session.window_text
         return json.dumps(body, ensure_ascii=False, separators=(",", ":"))
@@ -453,54 +465,24 @@ def describe_with_delta(
             shared_encoder.reset()
         return None
 
-    def clean(text):
-        return GUARD.quarantine(session.privacy.scrub_label(text)[0])[0][:160]
-
+    facts, results, controls = _prompt_parts(session, feedback, goal, steps, unproven)
     key = AXSnapshotKey(
         app=session.active_app,
         window_id=getattr(session, "observed_window_id", None),
         display_id=getattr(session, "bound_display_id", None),
         display_scale=getattr(session, "bound_display_scale", None),
         scan_status=session.scan_status,
-        transient_layer=clean(session.transient_layer or ""),
+        transient_layer=facts["transient_layer"],
     )
 
-    facts = {
-        "goal": goal, "mode": session.mode.value,
-        "preferences": GUARD.quarantine(session.privacy.scrub_area(session.memory_text)[0])[0][:160],
-        "app": session.active_app,
-        "verified_goal_steps_1_based": [i + 1 for i, step in enumerate(steps) if step["done"]],
-        "prior_steps": [[i + 1, step["state"], step["request"]] for i, step in enumerate(steps)
-                        if step["state"] in ("sent", "skipped")],
-        "ax_scan": session.scan_status, "transient_layer": key.transient_layer,
-    }
-
     def render(shared: bool, encoder: AXDeltaEncoder) -> str:
-        shown_feedback = feedback if shared else _feedback_without_screen_text(goal, feedback)
-        shown_unproven = unproven if shared else without_screen_text(goal, list(unproven))
-        controls = [
-            _same_label(e, clean, shared) | dict(
-                ref=e.ref,
-                role=clean(e.role),
-                label=clean(e.label) if shared or e.role in BASIC_ROLES else "",
-                focused=e.focused,
-                enabled=e.enabled,
-                ambiguous=e.ambiguous,
-                frame=e.frame,
-            )
-            for e in _visible_controls(session)
-        ]
         encoded = encoder.encode(
             observation_id=session.observation_id,
             key=key,
-            controls=controls,
+            controls=controls(shared),
             force_full=force_full,
         )
-        body = facts | {
-            "feedback": shown_feedback,
-            **({"unproven_steps": shown_unproven} if unproven else {}),
-            "ax": encoded,
-        }
+        body = facts | results(shared) | {"ax": encoded}
         return json.dumps(body, ensure_ascii=False, separators=(",", ":"))
 
     if session.local_only:

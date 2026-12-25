@@ -233,6 +233,8 @@ class BrainSession:
         self.displays: list[DisplayInfo] = []
         self.elements: dict[int, AXElement] = {}
         self.window_text: str | None = None
+        # Window text posing as instructions was dropped from this observation. An image may still show it.
+        self.window_text_withheld = False
         self.observation_id = 0
         self.observation_invalidated = asyncio.Event()
         self.scope_id: str | None = None
@@ -475,6 +477,7 @@ class BrainSession:
         if self.privacy.scrub_area(text)[1] or self.privacy.scrub_request(text)[1]:
             return
         if PromptInjectionGuard().quarantine(text)[1]:
+            self.window_text_withheld = True
             return
         self.window_text = text
 
@@ -606,6 +609,7 @@ class BrainSession:
         self.observation_invalidated.clear()
         self.observation_id += 1
         self.elements = {el.ref: el for el in elements}
+        self.window_text_withheld = False
         self.window_text = None
 
         if clear_hold and self.capture_held:
