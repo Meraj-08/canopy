@@ -128,6 +128,7 @@ extension LiveSessionController {
         }
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
+        showAgentCursor(for: action)
         let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp

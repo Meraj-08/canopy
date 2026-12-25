@@ -115,6 +115,7 @@ extension LiveSessionController {
         clearLesson()
         endSharing()
         authority?.revoke()
+        agentCursor.dismiss(.stopped)
         authority = nil
         takeoverDetector?.disarm()
         takeoverDetector?.stopLiveMonitor()
@@ -370,6 +371,8 @@ extension LiveSessionController {
             }
             let native = DesktopActionExecutor(ownerToken: ownerToken, authority: gate)
             native.actionPace = preferences.effective.actionPace
+            setAgentCursorVisible(mode == .drive && preferences.effective.agentCursorVisible)
+            applyAgentCursorPace(preferences.effective.actionPace)
             native.startedWithoutTask = negotiation.mediaFirst
             native.generalActions = DesktopActionExecutor.allowsGeneralActions(
                 requested: general && generalAccess(localOwner: localOwner).sessionAllowed, granted: granted,

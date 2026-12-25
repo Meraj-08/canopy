@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CryptoKit
 import CanopyBrainClient
+import CanopyCursor
 import CanopyOverlay
 import CanopySpeech
 import Foundation
@@ -477,6 +478,8 @@ final class LiveSessionController: ObservableObject {
         return false
     }
     var executor: DesktopActionExecutor?
+    /// Lightweight click-through agent cursor shown only during Drive actions.
+    let agentCursor = CursorOverlay()
     /// Outlives every executor and connection. See ReadContentGate.
     let readGate = ReadContentGate()
     let responseTiming: ResponseTiming
@@ -487,6 +490,59 @@ final class LiveSessionController: ObservableObject {
             if boundTarget != nil { pairedObservationAllowsWindowlessTask = false }
         }
     }
+    static func agentCursorState(for kind: String) -> AgentCursorState {
+        switch kind {
+        case "click", "double_click", "right_click", "reviewed_click", "ax_press", "lesson_press", "select", "menu":
+            .click
+        case "drag", "reviewed_drag", "move_window":
+            .drag
+        case "scroll":
+            .scroll
+        case "type", "ax_set", "press", "shortcut":
+            .type
+        default:
+            .moving
+        }
+    }
+
+    static func agentCursorPoint(for action: DesktopAction) -> CGPoint? {
+        guard let x = action.args.x, let y = action.args.y else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
+    func setAgentCursorVisible(_ visible: Bool) {
+        agentCursor.setCursorVisible(visible)
+    }
+
+    func applyAgentCursorPace(_ pace: CursorSpeedPreset) {
+        agentCursor.stepDurationMs = pace.scrollStepDelayMs
+        agentCursor.arrivalDurationSeconds = switch pace {
+        case .quick: 0.18
+        case .standard: 0.38
+        case .calm: 0.62
+        }
+    }
+
+    func showAgentCursor(for action: DesktopAction) {
+        let effective = preferences.effective
+        guard activeMode == .drive else {
+            agentCursor.dismiss(.guideMode)
+            return
+        }
+        guard effective.driveConsent, effective.agentCursorVisible else {
+            agentCursor.dismiss(.disabled)
+            return
+        }
+        applyAgentCursorPace(effective.actionPace)
+        guard let point = Self.agentCursorPoint(for: action) else { return }
+        agentCursor.show(
+            axPoint: point,
+            action: Self.agentCursorState(for: action.kind),
+            modeIsDrive: true,
+            label: action.kind
+        )
+    }
+
     var observedBundle: String? { boundTarget?.bundle }
 
     /// A connection can retain the previous window for Undo. Only the brain's

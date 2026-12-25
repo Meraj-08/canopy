@@ -104,6 +104,7 @@ final class SettingsHost: ObservableObject {
         next.shortcutNote = shortcut.flatMap { $0.preferred != .disabled && $0.active != $0.preferred ? $0.status : nil }
         next.holdToTalk = shortcut?.holdEnabled ?? false
         next.pointer = saved.driveConsent
+        next.showAgentCursor = saved.agentCursorVisible
         next.speed = SettingsContent.Speed(storedValue: saved.cursorSpeed) ?? .standard
         next.steady = PointerTolerance(storedValue: defaults.object(forKey: PointerTolerance.defaultsKey)) == .assistive
         next.language = SettingsContent.Language(voice.selection.language)
@@ -250,9 +251,15 @@ final class SettingsHost: ObservableObject {
         }
         if next.holdToTalk != old.holdToTalk { shortcut?.setHoldEnabled(next.holdToTalk) }
         if next.pointer != old.pointer { save { $0.driveConsent = next.pointer } }
+        if next.showAgentCursor != old.showAgentCursor {
+            save { $0.showAgentCursor = next.showAgentCursor }
+            session.setAgentCursorVisible(session.preferences.effective.agentCursorVisible)
+        }
         if next.speed != old.speed {
             save { $0.cursorSpeed = next.speed.rawValue }
-            session.executor?.actionPace = session.preferences.effective.actionPace
+            let pace = session.preferences.effective.actionPace
+            session.executor?.actionPace = pace
+            session.applyAgentCursorPace(pace)
         }
         if next.limit != old.limit, next.limit.isFinite, (0.25...50).contains(next.limit) {
             save { $0.maxSpendUSD = next.limit }
@@ -303,6 +310,9 @@ final class SettingsHost: ObservableObject {
         switch request {
         case .allow(let permission): Task { await permissions.ask(permission) }
         case .openPermission(let permission): actions.openURL(permission.systemSettingsURL)
+        case .revokeScreenPermission:
+            actions.openURL(CanopyPermission.screenRecording.systemSettingsURL)
+            notice = "Review or turn off Screen Recording for Canopy in System Settings."
         case .reopen: actions.reopen()
         case .introduction: actions.introduction()
         case .licences, .openHelp: sheet = .about

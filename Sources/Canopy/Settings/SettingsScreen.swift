@@ -61,6 +61,7 @@ struct SettingsContent {
     var saveHistory = true
     var taskRunning = false
     var pointer = false
+    var showAgentCursor = true
     var speed = Speed.standard
     var steady = false
     var speech = Speech.off
@@ -216,7 +217,7 @@ enum SettingsRequest {
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), downloadWhisper, cancelWhisper, configureTools, previewReport, activity, restart
     case setObservation(UUID, Bool), revokeObservation(UUID)
-    case openPermission(CanopyPermission), openHelp, checkUpdates, openRelease
+    case openPermission(CanopyPermission), revokeScreenPermission, openHelp, checkUpdates, openRelease
 }
 
 struct SettingsScreen: View {
