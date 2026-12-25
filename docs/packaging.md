@@ -276,7 +276,7 @@ All five clean-Mac human gates above remain **unverified** until executed on a c
 - Runs `./scripts/bundle-test.sh` and `./scripts/dmg-test.sh` first.
 - Stages a pinned, relocatable `python-build-standalone` 3.12 `arm64` runtime (verified by SHA-256), installs hash-pinned runtime dependencies from `scripts/release_brain_requirements.txt` (`--no-deps --require-hashes --only-binary :all:`), strips test suites/caches/non-certifi `.pem` files, and checks `otool -L` to ensure no non-relocatable library paths remain.
 - Passes the release version (`CANOPY_APP_VERSION`) and build number (`CANOPY_BUILD_NUMBER`) to `scripts/bundle.sh` and verifies `Info.plist` matches before packaging.
-- Builds and verifies `Canopy.app` via `scripts/bundle.sh --check-no-mocks --verify-manifest --require-python`.
+- Builds and verifies `Canopy.app` via `scripts/bundle.sh --check-no-mocks --verify-manifest --require-python`. For Developer ID builds, `scripts/bundle.sh` signs `Canopy.app` with `--options runtime --timestamp --entitlements Resources/Canopy.entitlements` (minimal `com.apple.security.device.audio-input` only; `CanopyCamera` is not linked into the shipped `Canopy` target) and verifies the entitlement is present. Ad-hoc builds remain unchanged.
 - Currently builds **Apple silicon (`arm64`)** DMGs only (`macos-15` runner); Intel (`x86_64`) Macs should build from source.
 - Packages and verifies the DMG via `scripts/dmg.sh`:
   - `Canopy-<version>-<arch>.dmg` when Developer ID signing secrets are set (`--mode release`).

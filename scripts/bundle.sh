@@ -977,6 +977,19 @@ check_notary_gates() {
             "Pass --timestamp with a Developer ID Application certificate."
     fi
 
+    if [[ "$label" == "Canopy" && "$SIGN_CLASS" == "developer-id" ]]; then
+        local ent_plist=""
+        ent_plist="$(codesign -d --entitlements - --xml "$bundle" 2>/dev/null || true)"
+        if [[ -n "$ent_plist" ]] && [[ "$(printf '%s' "$ent_plist" | /usr/bin/plutil -extract "com\\.apple\\.security\\.device\\.audio-input" raw -o - - 2>/dev/null || true)" == "true" ]]; then
+            record_check "notary_entitlements_${label}" "pass" \
+                "Hardened runtime audio-input entitlement is present on $label."
+        else
+            record_check "notary_entitlements_${label}" "fail" \
+                "Missing com.apple.security.device.audio-input entitlement on Developer ID signed $label." \
+                "Sign $label with --entitlements Resources/Canopy.entitlements."
+        fi
+    fi
+
     if command -v xcrun >/dev/null 2>&1; then
         if xcrun stapler validate "$bundle" >/dev/null 2>&1; then
             record_check "notary_stapler_${label}" "pass" \
@@ -1370,8 +1383,14 @@ make_dock_icon() (
 
 sign_path() {
     local target="$1"
+    local ent_args=()
     if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]]; then
-        codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$target"
+        if [[ "$(basename "$target")" == "Canopy.app" ]]; then
+            local ent_file="$REPO_ROOT/Resources/Canopy.entitlements"
+            [[ -f "$ent_file" ]] || { echo "Missing entitlements file: $ent_file" >&2; exit 1; }
+            ent_args=(--entitlements "$ent_file")
+        fi
+        codesign --force --options runtime --timestamp "${ent_args[@]}" --sign "$SIGN_IDENTITY" "$target"
     else
         codesign --force --sign "$SIGN_IDENTITY" "$target"
     fi
