@@ -2,10 +2,14 @@
 import asyncio
 import io
 import json
+import random
+import sys
+import tempfile
 import uuid
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from canopy_brain.cli import main
@@ -16,6 +20,7 @@ from canopy_brain.provider_routes import AcpSession, Billing, Capability, Identi
 from canopy_brain.providers import ImageRouteError, ModelRouter, PriceUnknownError, parse_provider_spec
 from canopy_brain.server import BrainSession, CanopyBrainServer
 from canopy_brain.subscription import SubscriptionError, bridge
+from canopy_brain.subscription_isolation import async_provider_lock, ensure_provider_profile
 
 PRIMARY = "codex-acp"
 SECONDARY = "antigravity-acp"
@@ -186,6 +191,62 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
                 await router.stream_plan(prompt="private")
         first.complete.assert_not_awaited()
         second.discover.assert_not_awaited()
+
+    async def test_stop_or_takeover_during_100_discoveries_sends_nothing_and_leaves_no_process(self):
+        chance = random.Random(122)
+        children, prompts = [], []
+
+        class Adapter:
+            async def discover(self):
+                self.child = await asyncio.create_subprocess_exec(sys.executable, "-c", "input()",
+                                                                  stdin=asyncio.subprocess.PIPE)
+                children.append(self.child)
+                started.set()
+                await asyncio.sleep(chance.uniform(0, 0.004))
+                return adapter(PRIMARY).discover.return_value
+
+            async def complete(self, **_):
+                prompts.append(1)
+                return 'answer "sent"'
+
+            async def aclose(self):
+                if self.child.returncode is None:
+                    self.child.kill()
+                await self.child.wait()
+
+        for turn in range(100):
+            revision, started = 0, asyncio.Event()
+            router = ModelRouter(SPECS[:1], subscription_allow_cloud=True, subscription_snapshot=lambda: revision)
+            with patch("canopy_brain.subscription.make_adapter", side_effect=lambda _: Adapter()):
+                task = asyncio.create_task(router.stream_plan(prompt="private"))
+                await started.wait()
+                # A takeover, capture hold or window change moves the snapshot. Stop also cancels the task.
+                revision += 1
+                if turn % 2:
+                    await asyncio.sleep(chance.uniform(0, 0.004))
+                    task.cancel()
+                with self.assertRaises((EgressViolation, asyncio.CancelledError)):
+                    await task
+        self.assertEqual(prompts, [])
+        self.assertEqual(len(children), 100)
+        self.assertTrue(all(child.returncode is not None for child in children))
+
+    async def test_a_status_check_waits_for_the_running_turn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            profile = ensure_provider_profile(PRIMARY, base_dir=Path(folder) / "Canopy")
+            active, order = 0, []
+
+            async def use(name):
+                nonlocal active
+                async with async_provider_lock(profile, timeout_s=5):
+                    active += 1
+                    self.assertEqual(active, 1)
+                    await asyncio.sleep(0.01)
+                    order.append(name)
+                    active -= 1
+
+            await asyncio.gather(*(use(name) for name in ("turn", "status", "reply check")))
+            self.assertEqual(sorted(order), ["reply check", "status", "turn"])
 
     async def test_switch_keeps_verified_context_and_prevents_replay(self):
         first = adapter(PRIMARY)

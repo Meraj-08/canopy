@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import tempfile
 from typing import Any
 
@@ -35,17 +34,9 @@ from .provider_routes import (
 )
 from .providers import UnexpectedToolCallError, _check_no_nested_tool_line
 
-try:
-    from .subscription import SubscriptionError, image_mime_type
-except ImportError:  # pragma: no cover - standalone before runtime lead merge
-
-    class SubscriptionError(RuntimeError):  # type: ignore[no-redef]
-        """Provider-independent failure whose detail excludes payloads/secrets."""
-
-        def __init__(self, code: str, detail: str) -> None:
-            super().__init__(detail)
-            self.code = code
-            self.detail = detail
+from .acp_task import auth_method_ids
+from .plan_profile import stop_group
+from .subscription import SubscriptionError, image_mime_type
 
 
 ROUTE_ID = "antigravity-acp"
@@ -180,6 +171,10 @@ class UsageSnapshot:
     overage_explicitly_disabled: bool
     group_availability: Mapping[str, bool]
     pay_as_you_go: bool = False
+
+
+# The user's Google plan. "gemini-api-key" and "agent-platform" are billed separately.
+AUTH_METHOD = "oauth-personal"
 
 
 def resolve_agy_binary(explicit: str | None = None, *, search_path: str | None = None) -> str | None:
@@ -791,9 +786,8 @@ class AntigravitySubscriptionAdapter:
             if not agy_profile.checked_binary(resolved):
                 raise _unverified()
             if self._profile is None:
-                profile = agy_profile.AntigravityProfile()
-                profile.prepare()
-                self._profile = profile
+                self._profile = await agy_profile.AntigravityProfile.acquire()
+                self._profile.prepare()
             settings_path = self._settings_path or self._profile.settings_path
             sanitized = self._profile.environment()
         else:
@@ -846,15 +840,8 @@ class AntigravitySubscriptionAdapter:
             if protocol_version != 1:
                 raise SubscriptionError("unsupported", "Antigravity ACP server negotiated an unsupported protocol version.")
 
-            raw_methods = init_res.get("authMethods")
-            if isinstance(raw_methods, list) and raw_methods:
-                method_ids = {
-                    str(m.get("id") or "").strip()
-                    for m in raw_methods
-                    if isinstance(m, Mapping)
-                }
-                if "oauth-personal" not in method_ids:
-                    return RouteEvidence(route_id=ROUTE_ID, available=False, identity=None, billing=None)
+            if AUTH_METHOD not in auth_method_ids(init_res):
+                return RouteEvidence(route_id=ROUTE_ID, available=False, identity=None, billing=None)
 
             agent_caps = init_res.get("agentCapabilities")
             prompt_caps = agent_caps.get("promptCapabilities") if isinstance(agent_caps, Mapping) else None
@@ -1090,29 +1077,16 @@ class AntigravitySubscriptionAdapter:
             if getattr(proc, "stdin", None) is not None:
                 with suppress(Exception):
                     proc.stdin.close()
-            if proc.returncode is None:
-                pid = getattr(proc, "pid", None)
-                if isinstance(pid, int) and pid > 0:
-                    try:
-                        os.killpg(os.getpgid(pid), signal.SIGTERM)
-                    except OSError:
-                        with suppress(ProcessLookupError):
-                            proc.terminate()
-                else:
-                    with suppress(ProcessLookupError):
-                        proc.terminate()
+            if self._process_factory is None:
+                await stop_group(proc)
+            elif proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.terminate()
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=0.5)
                 except asyncio.TimeoutError:
-                    if isinstance(pid, int) and pid > 0:
-                        try:
-                            os.killpg(os.getpgid(pid), signal.SIGKILL)
-                        except OSError:
-                            with suppress(ProcessLookupError):
-                                proc.kill()
-                    else:
-                        with suppress(ProcessLookupError):
-                            proc.kill()
+                    with suppress(ProcessLookupError):
+                        proc.kill()
                     with suppress(Exception):
                         await asyncio.wait_for(proc.wait(), timeout=0.5)
 
@@ -1141,17 +1115,10 @@ class AntigravitySubscriptionAdapter:
     ) -> tuple[int, str, str]:
         from . import agy_profile
         assert self._profile is not None
-        cmd = (
-            *agy_profile.sandbox_command(
-                argv[0],
-                self._profile.root,
-                self._profile.work_dir,
-                allow_https=True,
-                allow_agy_keyring=True,
-                user_home=self._profile.real_home,
-            ),
-            *argv[1:],
-        )
+        # agy 1.6.2 accepts no isolation flags on these commands. ``login --status``
+        # works without ~/.gemini. ``usage`` needs the user's own ~/.gemini folder,
+        # which stays denied, so quota is unknown and the plan stays off.
+        cmd = (*agy_profile.sandbox_command(argv[0], self._profile), *argv[1:])
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(self._profile.work_dir),
@@ -1164,14 +1131,9 @@ class AntigravitySubscriptionAdapter:
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except OSError:
-                with suppress(ProcessLookupError):
-                    proc.kill()
-            with suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=1.0)
             raise SubscriptionError("timeout", "Antigravity command timed out.") from None
+        finally:
+            await stop_group(proc)  # Also runs when Stop cancels this check.
         return (
             proc.returncode if proc.returncode is not None else 1,
             stdout.decode("utf-8", errors="replace"),
@@ -1220,17 +1182,7 @@ class AntigravitySubscriptionAdapter:
             if self._profile is None:
                 raise _unverified()
             from . import agy_profile
-            cmd = (
-                *agy_profile.sandbox_command(
-                    binary,
-                    self._profile.root,
-                    self._profile.work_dir,
-                    allow_https=True,
-                    allow_agy_keyring=True,
-                    user_home=self._profile.real_home,
-                ),
-                *self._profile.acp_args(),
-            )
+            cmd = (*agy_profile.sandbox_command(binary, self._profile), *self._profile.acp_args())
             try:
                 self._proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -1238,8 +1190,9 @@ class AntigravitySubscriptionAdapter:
                     env=dict(env),
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
                     start_new_session=True,
+                    limit=4 * 1024 * 1024,
                 )
             except OSError:
                 raise SubscriptionError("unavailable", "Could not start Antigravity ACP server.") from None
@@ -1469,6 +1422,12 @@ class AntigravitySubscriptionAdapter:
                 text = content.get("text")
                 if isinstance(text, str) and text:
                     self._turn_chunks.append(text)
+
+
+def verify_isolation(binary: str | None) -> bool:
+    """The exact agy build and macOS build whose tool lockdown and profile were checked offline."""
+    from .agy_profile import checked_binary
+    return checked_binary(binary if binary is not None else resolve_agy_binary())
 
 
 def make_adapter(

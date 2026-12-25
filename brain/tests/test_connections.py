@@ -253,9 +253,9 @@ assert sys.argv[-3:] == ["agent", "--no-leader", "stdio"]
 for line in sys.stdin:
     msg = json.loads(line)
     if msg["method"] == "initialize":
-        result = {"protocolVersion": 1, "authMethods": [{"id": "cached_token"}]}
+        result = {"protocolVersion": 1, "authMethods": [{"id": "cached_token"}, {"id": "grok.com"}]}
     elif msg["method"] == "authenticate":
-        assert msg["params"]["methodId"] == "cached_token"
+        assert msg["params"]["methodId"] == "grok.com"
         result = {}
     elif msg["method"] == "session/new":
         result = {"sessionId": "test", "configOptions": [
