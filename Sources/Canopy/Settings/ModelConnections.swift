@@ -20,8 +20,8 @@ protocol ModelChecking: Sendable {
     func signIn(_ plan: ModelAccountCheck) async throws
     /// Removes what Canopy keeps for a plan, never the sign-in.
     func disconnect(_ plan: ModelAccountCheck) async throws
-    /// Ends the sign-in on this Mac and removes the plan's folder.
-    func signOut(_ plan: ModelAccountCheck) async throws
+    /// Ends the sign-in on this Mac and removes the plan's folder. Returns anything the user should also know.
+    func signOut(_ plan: ModelAccountCheck) async throws -> String?
 }
 
 /// Finds and checks models for both the introduction and Settings. A model is saved
@@ -395,7 +395,7 @@ final class ModelConnections: ObservableObject {
     @discardableResult
     func disconnect(_ company: String) -> Task<Void, Never>? {
         guard let plan = ModelAccountCheck(company: company) else { removePlan(company); return nil }
-        return end(plan, done: plan.disconnectedMessage) { try await $0.disconnect(plan) }
+        return end(plan, done: plan.disconnectedMessage) { try await $0.disconnect(plan); return nil }
     }
 
     /// The screen asked first, because this can reach the company's other apps.
@@ -405,7 +405,7 @@ final class ModelConnections: ObservableObject {
     }
 
     private func end(_ plan: ModelAccountCheck, done: String,
-                     _ work: @escaping @Sendable (any ModelChecking) async throws -> Void) -> Task<Void, Never> {
+                     _ work: @escaping @Sendable (any ModelChecking) async throws -> String?) -> Task<Void, Never> {
         let id = plan.rawValue
         if check?.row == id { stopCheck() }
         // A sign-in check still running would hold the plan's lock.
@@ -419,8 +419,7 @@ final class ModelConnections: ObservableObject {
         return Task { [weak self, checks] in
             let message: String
             do {
-                try await work(checks)
-                message = done
+                message = try await work(checks) ?? done
             } catch let problem as PlanProblem {
                 message = problem.message
             } catch {
@@ -510,7 +509,7 @@ actor LiveModelChecks: ModelChecking {
         _ = try await Task.detached { try DataRemovalService.removePlanFolder(plan, items: plan.disconnectedItems) }.value
     }
 
-    func signOut(_ plan: ModelAccountCheck) async throws {
+    func signOut(_ plan: ModelAccountCheck) async throws -> String? {
         proof = nil
         let report = try? await PlannerProviderUtility.run(.logout, routeID: plan.rawValue, repoRoot: root)
         // Without the tool's own answer a shared sign-in is still in the keychain, so never say it ended.
@@ -519,9 +518,11 @@ actor LiveModelChecks: ModelChecking {
             throw PlanProblem(message: report?.problem ?? "Canopy couldn’t sign out of \(plan.toolName). You’re still signed in on this Mac.")
         }
         let removed = try await Task.detached { try DataRemovalService.removePlanFolder(plan) }.value
-        guard report?.code == "signed_out" || removed > 0 else {
+        // `local_only`: the helper removed Canopy's sign-in, but the company did not confirm ending it.
+        guard report?.code == "signed_out" || report?.code == "local_only" || removed > 0 else {
             throw PlanProblem(message: "Canopy has no \(plan.toolName) sign-in of its own to remove.")
         }
+        return report?.code == "local_only" ? report?.problem : nil
     }
 }
 
@@ -535,5 +536,5 @@ struct MissingModelChecks: ModelChecking {
     }
     func signIn(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
     func disconnect(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
-    func signOut(_ plan: ModelAccountCheck) async throws { throw ModelConnectionError.helperUnavailable }
+    func signOut(_ plan: ModelAccountCheck) async throws -> String? { throw ModelConnectionError.helperUnavailable }
 }

@@ -49,7 +49,7 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
     }
     func signIn(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("sign in " + plan.rawValue) }; try planAnswer.get() }
     func disconnect(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("disconnect " + plan.rawValue) }; try planAnswer.get() }
-    func signOut(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("sign out " + plan.rawValue) }; try planAnswer.get() }
+    func signOut(_ plan: ModelAccountCheck) async throws -> String? { lock.withLock { _asked.append("sign out " + plan.rawValue) }; try planAnswer.get(); return nil }
 
     static func connection(_ json: String) -> ModelConnection {
         try! JSONDecoder().decode(ModelConnection.self, from: Data(json.utf8))
