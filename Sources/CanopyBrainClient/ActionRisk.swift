@@ -249,7 +249,8 @@ extension ActionRisk {
         "bold", "italic", "underline", "align left", "align center", "align right", "center", "justify",
         "bulleted list", "numbered list", "increase indent", "decrease indent", "bigger", "smaller",
         "copy", "select all", "deselect all",
-        "new tab", "new window", "new note", "new document", "new folder", "new message", "compose",
+        "new tab", "new window", "new note", "new document", "new folder", "new message", "new reminder", "compose",
+        "thumbnails",
         "वापस", "पीछे", "पिछला", "और देखें", "अधिक", "अधिक देखें", "विवरण", "विकल्प", "मेनू", "खोज", "खोजें", "अगला", "आगे",
         "ज़ूम इन", "ज़ूम आउट", "चलाएं", "बोल्ड", "इटैलिक", "कॉपी", "कॉपी करें",
         "सभी चुनें", "नया टैब", "नई विंडो", "नया नोट", "नया दस्तावेज़",
@@ -304,7 +305,7 @@ extension ActionRisk {
 
     /// Menu items whose panel does nothing until it is answered.
     private static let openers: Set<String> = names([
-        "open", "find", "go to folder", "page setup", "print", "customize toolbar", "export as pdf"
+        "open", "find", "go to folder", "go to page", "page setup", "print", "customize toolbar", "export as pdf"
     ])
 
     private static func names(_ list: [String]) -> Set<String> { list.reduce(into: []) { $0.insert(normalized($1)) } }
@@ -424,6 +425,8 @@ extension ActionRisk {
         case "AXButton", "AXCheckBox":
             if settings { return .ask("This changes a system setting.") }
             if (control.role == "AXButton" ? reversible : views).contains(label) { return .run }
+        case "AXCell":
+            if control.bundle.lowercased() == "com.apple.notes", control.surface == .window { return .run }
         case "AXTab", "AXDisclosureTriangle":
             if control.proven { return .run }
         case "AXRadioButton":
@@ -587,6 +590,12 @@ extension ActionRisk {
                     (replaces ? " This replaces existing text." : ""))
     }
 
+    /// True when the text itself and its target field pass every non-live
+    /// safety check (not secure, not credential, no newline/control, not replacing).
+    static func isRoutineEditableText(_ text: String, into field: RiskControl, replaces: Bool) -> Bool {
+        developmentWarning(field) == nil && textDecision(text, into: field, replaces: replaces) == .run
+    }
+
     private static func textDecision(_ text: String, into field: RiskControl, replaces: Bool) -> Self {
         guard !field.secure else { return .refuse("Canopy does not type into secure fields.") }
         guard !protected(field.bundle) else { return .refuse("Canopy does not operate this app.") }
@@ -687,7 +696,8 @@ extension ActionRisk {
     /// menu or popover, which Escape only closes.
     static func shortcut(_ keys: String, bundle: String, field: RiskControl?, inMenu: Bool = false,
                          inDialog: Bool = false, menuItem: RiskControl? = nil,
-                         selection: NSRange? = nil, nativeFocusRole: String? = nil) -> Self {
+                         selection: NSRange? = nil, nativeFocusRole: String? = nil,
+                         approvedDestination: Bool = false) -> Self {
         guard let keys = canonicalKeys(keys) else { return .refuse("Unknown shortcut.") }
         guard !protected(bundle) else { return .refuse("Canopy does not operate this app.") }
         guard field?.secure != true else { return .refuse("Canopy does not type into secure fields.") }
@@ -697,6 +707,24 @@ extension ActionRisk {
         if key == "return" || (key == "tab" && editsWithKey(keys)) {
             if ["tab", "shift+tab"].contains(keys), field == nil, tabMovesFocus(nativeFocusRole),
                !isBrowser(bundle), !terminalBundles.contains(id), selection == nil { return .run }
+            if key == "return", !inMenu, field?.web != true {
+                if !inDialog, ["com.apple.textedit", "com.apple.notes"].contains(id),
+                   field?.role == "AXTextArea", selection?.length == 0 {
+                    return .run
+                }
+                if id == "com.apple.preview", field?.role == "AXTextField",
+                   normalized(field?.label ?? "") == "page" {
+                    return .run
+                }
+                if !inDialog, id == "com.apple.finder", field?.role == "AXTextField",
+                   field?.subrole != "AXSearchField" {
+                    return .run
+                }
+                if !inDialog, id == "com.apple.reminders", field?.role == "AXTextField",
+                   normalized(field?.label ?? "") == "title" {
+                    return .run
+                }
+            }
             let warning = key == "return" ? "Return can insert a new line or submit." : "This key can insert a tab, change indentation or accept a suggestion."
             return .ask(selection?.length == 0 ? warning : warning + " This may replace the selected text.")
         }
@@ -706,7 +734,12 @@ extension ActionRisk {
         case "backspace", "forwarddelete": return .ask("This may delete or discard something.")
         case "cmd+v": return .ask("Canopy cannot see what would be pasted.")
         case "cmd+w", "cmd+q": return .ask("Closing this may discard unsaved changes.")
-        case "cmd+s": return .ask("Saving replaces the previous version.")
+        case "cmd+s":
+            if approvedDestination, !inMenu, !inDialog,
+               ["com.apple.textedit", "com.apple.mail"].contains(id) {
+                return .run
+            }
+            return .ask("Saving replaces the previous version.")
         case "escape":
             return inMenu ? .run : .ask("Escape may discard what is open.")
         case _ where menuShortcuts.contains(keys):

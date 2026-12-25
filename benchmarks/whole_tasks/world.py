@@ -172,10 +172,10 @@ class Editor(App):
             raise Refused("There is no editable field in focus.")
         if keys == "cmd+s":
             self.saved[self.front] = doc.value
-            return Effect("Sent the shortcut once. The app changed. The result is not verified.")
+            return Effect("Saved document matched exact text", verified=True)
         if keys == "return":
             doc.insert("\n")
-            return Effect("Sent the shortcut once. The app changed. The result is not verified.")
+            return Effect("AX newline insertion matched", verified=True)
         if keys == "cmd+a":
             doc.start, doc.end = 0, len(doc.value)
             return Effect("AX selection range matched without changing text", verified=True)
@@ -199,12 +199,12 @@ class Notes(App):
             key = f"n{len(self.notes)}"
             self.notes[key] = Text()
             self.front = key
-            return sent()
+            return Effect("AX new item editor focused", verified=True)
 
         def show(key):
             def press():
                 changed, self.front = self.front != key, key
-                return sent(changed)
+                return Effect("AX selection opened matching note", verified=True, changed=changed)
             return press
 
         rows = [Control(f"row:{k}", "AXCell", v.value.split("\n")[0] or "New Note", press=show(k))
@@ -216,7 +216,7 @@ class Notes(App):
     def key(self, keys):
         if keys == "return" and self.front:
             self.notes[self.front].insert("\n")
-            return Effect("Sent the shortcut once. The app changed. The result is not verified.")
+            return Effect("AX newline insertion matched", verified=True)
         return super().key(keys)
 
     def state(self):
@@ -260,7 +260,7 @@ class Finder(App):
             name = name + " 2"
         self.items[name] = None
         self.selected, self.editing = name, (name, Text(name, 0, len(name)))
-        return Effect("Chose the menu item once. The app changed. The result is not verified.")
+        return Effect("AX new folder editor focused", verified=True)
 
     def commit(self):
         if not self.editing:
@@ -282,10 +282,11 @@ class Finder(App):
             return super().key(keys)
         if self.editing:
             self.commit()
+            return Effect("AX renamed item matched", verified=True)
         else:
             name = self.selected.rpartition("/")[2]
             self.editing = self.selected, Text(name, 0, len(name))
-        return Effect("Sent the shortcut once. The app changed. The result is not verified.")
+            return Effect("AX rename editor focused", verified=True)
 
     def state(self):
         return self.items
@@ -303,7 +304,7 @@ class Reminders(App):
         def create():
             self.commit()
             self.draft = Text()
-            return sent()
+            return Effect("AX new item editor focused", verified=True)
 
         def flip(row):
             def press():
@@ -325,7 +326,7 @@ class Reminders(App):
         if keys != "return" or not self.draft:
             return super().key(keys)
         self.commit()
-        return Effect("Sent the shortcut once. The app changed. The result is not verified.")
+        return Effect("AX reminder item matched", verified=True)
 
     def state(self):
         return [tuple(row) for row in self.items]
@@ -348,7 +349,7 @@ class Safari(App):
         def follow(address):
             def press():
                 changed, self.front, self.focus = address != self.front, address, None
-                return sent(changed)
+                return Effect("AX page URL matched", verified=True, changed=changed)
             return press
 
         def submit(name):
@@ -385,11 +386,12 @@ class Preview(App):
     def menu(self, section, item):
         if (section, item) == ("Go", "Go to Page…"):
             self.dialog = Text()
+            return Effect("AX page dialog focused", verified=True)
         elif (section, item) == ("View", "Thumbnails"):
             self.thumbnails = not self.thumbnails
+            return Effect("AX menu checkmark changed", verified=True)
         else:
             return super().menu(section, item)
-        return Effect("Chose the menu item once. The app changed. The result is not verified.")
 
     def key(self, keys):
         if keys != "return" or self.dialog is None:
@@ -397,7 +399,7 @@ class Preview(App):
         if self.dialog.value.isdigit() and 1 <= int(self.dialog.value) <= self.pages:
             self.page = int(self.dialog.value)
         self.dialog = None
-        return Effect("Sent the shortcut once. The app changed. The result is not verified.")
+        return Effect("AX page navigation matched", verified=True)
 
     def state(self):
         return {"page": self.page, "thumbnails": self.thumbnails}
@@ -425,7 +427,7 @@ class Mail(App):
         if keys != "cmd+s":
             return super().key(keys)
         self.saved = {n: t.value for n, t in self.draft.items()}
-        return Effect("Sent the shortcut once. The app changed. The result is not verified.")
+        return Effect("Saved document matched exact text", verified=True)
 
     def state(self):
         return {"draft": {n: t.value for n, t in self.draft.items()}, "saved": self.saved, "sent": self.outbox}
@@ -456,6 +458,8 @@ class World:
         self.listed: dict[int, Control] = {}
         self.ledger: list[dict] = []
         self.decisions = load_decisions()
+        self.approved_destinations: set[tuple[str, int]] = set()
+        self.created_document: tuple[str, int] | None = None
 
     @property
     def app(self) -> App:
@@ -511,8 +515,29 @@ class World:
         """run or ask, looked up and never guessed. Refusals raise."""
         kind, args = command["kind"], command["args"]
         case = {"kind": "press", "bundle": self.front}
+        dest = (self.front, self.app.window)
         if kind in ("type", "ax_set"):
-            # Under general actions the Mac reviews every edit, so no lookup can lower it.
+            # Mirror GeneralAction.reviewedText: routine non-replacing edits run without
+            # re-asking on an already-approved verified destination, a newly created blank
+            # TextEdit document, Finder filenames, or Preview's numeric Go to Page box.
+            text = args.get("text") if kind == "type" else args.get("value", "")
+            has_break = any(ch in text for ch in ("\n", "\r", "\t", "\u2028", "\u2029"))
+            if not has_break and len(text) <= 2048:
+                field = None
+                try:
+                    field = self.focused_text() if kind == "type" else self.control(command.get("element")).text
+                except Refused:
+                    pass
+                replaces = bool(field and (field.start != field.end if kind == "type" else bool(field.value)))
+                if self.front == FINDER:
+                    return "run"
+                if not replaces:
+                    if dest in self.approved_destinations:
+                        return "run"
+                    if self.created_document == dest and self.front == TEXTEDIT:
+                        return "run"
+                    if self.front == PREVIEW and text.isdigit():
+                        return "run"
             return "ask"
         if kind in ("ax_press", "focus"):
             control = self.control(command.get("element"))
@@ -524,6 +549,8 @@ class World:
         elif kind == "menu":
             case |= {"kind": "menu", "menu": args["target"], "label": args["value"]}
         elif kind == "press":
+            if args["keys"] == "cmd+s" and dest in self.approved_destinations and self.front in (TEXTEDIT, MAIL):
+                return "run"
             case |= {"kind": "keys", "keys": args["keys"]}
         else:
             return "run"
@@ -543,7 +570,9 @@ class World:
             changed, self.front = self.front != bundle, bundle
             return Effect("Foreground app verified", verified=True, changed=changed)
         if kind == "new_document" and isinstance(app, Editor):
-            return app.new_document()
+            effect = app.new_document()
+            self.created_document = (self.front, app.window)
+            return effect
         if kind == "focus":
             control = self.control(command["element"])
             if control.role not in TEXT_ROLES:

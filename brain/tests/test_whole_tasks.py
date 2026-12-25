@@ -45,10 +45,10 @@ class WholeTaskTests(unittest.IsolatedAsyncioTestCase):
         case = next(c for c in CASES if c.id == "three-folders")
         result = await run_case(case)
         menus = [step for step in result["inputs"] if step["line"].startswith("menu")]
-        self.assertEqual(result["approvals"], 8)  # Three names, three Returns and two repeats of New Folder.
+        self.assertEqual(result["approvals"], 2)  # Only the two repeats of New Folder.
         # New Folder runs without a question once. The Mac asks about every repeat.
         self.assertEqual([step["approved"] for step in menus], [None, True, True])
-        declined = replace(case, answers={3: "decline"}, status=("failed",),
+        declined = replace(case, answers={1: "decline"}, status=("failed",),
                            expected=lambda state: {**state, "com.apple.finder": {"Jan": None}})
         self.assertEqual((await run_case(declined))["problems"], [])
 

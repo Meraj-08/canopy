@@ -941,7 +941,8 @@ class BrainSession:
             # keyword votes do not apply to text. A denial above still stands.
             # A repeat may already have been sent, so it is always a question.
             if repeated or (assessment.decision == SafetyDecision.CONFIRM
-                            and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)):
+                            and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
+                            and not (cmd.kind == CommandKind.PRESS and cmd.args.get("keys") == "return")):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})
             review = False
             cmd_id = self.next_cmd_id()

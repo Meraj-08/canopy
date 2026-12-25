@@ -32,8 +32,27 @@ struct MacDecisionsTests {
             control.label = item.menu ?? ""
             return ActionRisk.drivePress(control)
         default:
-            let field = RiskControl(role: "AXTextArea", bundle: item.bundle)
-            return ActionRisk.shortcut(try #require(item.keys), bundle: item.bundle, field: field)
+            let keys = try #require(item.keys)
+            var field = RiskControl(role: "AXTextArea", bundle: item.bundle)
+            var selection: NSRange?
+            if keys == "return" {
+                switch item.bundle {
+                case "com.apple.TextEdit", "com.apple.Notes":
+                    selection = NSRange(location: 0, length: 0)
+                case "com.apple.finder":
+                    field.role = "AXTextField"
+                    field.label = "plan.txt"
+                case "com.apple.reminders":
+                    field.role = "AXTextField"
+                    field.label = "Title"
+                case "com.apple.Preview":
+                    field.role = "AXTextField"
+                    field.label = "Page"
+                default:
+                    break
+                }
+            }
+            return ActionRisk.shortcut(keys, bundle: item.bundle, field: field, selection: selection)
         }
     }
 

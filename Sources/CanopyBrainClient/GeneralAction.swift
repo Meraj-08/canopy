@@ -88,10 +88,27 @@ enum GeneralAction {
         item != .run && item != expected && item != approved
     }
 
-    static func reviewedText(_ text: String, into field: RiskControl, replaces: Bool) -> ActionRisk {
+    static func reviewedText(_ text: String, into field: RiskControl, replaces: Bool,
+                             approvedDestination: Bool = false,
+                             createdBlankDocument: Bool = false) -> ActionRisk {
         guard RequestGuard.allows(text) else { return .refuse(RequestGuard.refusal) }
-        return ActionRisk.text(text, into: field, replaces: replaces)
-            .raised(to: .ask("Others may see this text as soon as it is typed. Review this edit before applying it."))
+        let base = ActionRisk.text(text, into: field, replaces: replaces)
+        let id = field.bundle.lowercased()
+        if id == "com.apple.finder", field.role == "AXTextField", !field.web,
+           ActionRisk.isRoutineEditableText(text, into: field, replaces: false) {
+            return .run
+        }
+        if !replaces && ActionRisk.isRoutineEditableText(text, into: field, replaces: replaces) {
+            if approvedDestination { return .run }
+            if createdBlankDocument, id == "com.apple.textedit", field.role == "AXTextArea", !field.web {
+                return .run
+            }
+            if id == "com.apple.preview", field.role == "AXTextField", !field.web,
+               ActionRisk.normalized(field.label) == "page", text.allSatisfy(\.isNumber) {
+                return .run
+            }
+        }
+        return base.raised(to: .ask("Others may see this text as soon as it is typed. Review this edit before applying it."))
     }
 
     struct Timing {

@@ -385,7 +385,13 @@ struct ActionRiskTests {
             for role in ["AXTextField", "AXTextArea", "AXComboBox"] {
                 for web in [true, false] {
                     let editor = RiskControl(role: role, bundle: app, web: web)
-                    #expect(ActionRisk.shortcut(key, bundle: app, field: editor, selection: NSRange(location: 0, length: 0)).asks)
+                    let decision = ActionRisk.shortcut(key, bundle: app, field: editor, selection: NSRange(location: 0, length: 0))
+                    // Empty-caret Return in a non-web TextEdit/Notes body only inserts a newline and is verified by readback.
+                    if key == "return", !web, role == "AXTextArea", ["com.apple.TextEdit", "com.apple.Notes"].contains(app) {
+                        #expect(decision == .run)
+                    } else {
+                        #expect(decision.asks)
+                    }
                 }
             }
         }

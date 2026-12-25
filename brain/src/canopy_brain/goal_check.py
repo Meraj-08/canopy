@@ -700,7 +700,15 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             actions = {"move_window"}
         elif target and re.match(r"^(?:check|verify|inspect)\b", part):
             actions = {"inspect", "verify"}
-        elif re.match(r"^(?:send|submit|purchase|delete|save|download|upload|publish|pay|book|search for)\b", part):
+        elif re.match(r"^save\b", part):
+            # Verified save receipt may arrive before or after matching clauses (e.g., "Save a draft with subject ...").
+            saved = next((r for r in receipts if r["action"] == "press" and r.get("keys") == "cmd+s"
+                          and r.get("evidence") in ("Saved document matched exact text", "AX document saved state verified")
+                          and (scope is None or r["after"] == scope)), None)
+            if saved is None:
+                return False
+            continue
+        elif re.match(r"^(?:send|submit|purchase|delete|download|upload|publish|pay|book|search for)\b", part):
             # This desktop action set has no verified transaction or results receipt.
             return False
         else:
@@ -1108,6 +1116,9 @@ def requested_input(part: str) -> tuple[str, str] | None:
         if match:
             value = match[1]
             return kind, value[1:-1] if _QUOTED.fullmatch(value) else value
+    match = re.fullmatch(r'(?:make|create|write) a note that says ("[^"]+"|“[^”]+”)', part, re.I)
+    if match:
+        return "edit", match[1][1:-1]
     return None
 
 
@@ -1156,7 +1167,10 @@ def advance_step(steps: list[dict], row: dict, index: int) -> bool:
             matched = (row["action"] in ("ax_press", "click") and index in row.get("matched_steps", ())
                        and row["evidence"] in {"AX tab selected", "AX section collapsed", "AX section expanded",
                                                "AX control changed from 0 to 1", "AX control changed from 1 to 0",
-                                               "AX button title changed to its inverse"})
+                                               "AX button title changed to its inverse",
+                                               "AX new item editor focused",
+                                               "AX selection opened matching note",
+                                               "AX page URL matched"})
     elif re.fullmatch(rf"(?:maximize|minimize) ({_APP})", part, re.I):
         matched = part.casefold() == f"{row['action']} {app}".casefold()
     elif match := re.fullmatch(rf"(?:move|place|snap) ({_APP}|it) (?:to (?:the )?)?(left|right|center)", part, re.I):

@@ -93,7 +93,12 @@ struct GeneralActionTests {
         ]
         for keys in ["return", "enter", "tab", "shift+tab"] {
             let insertion = ActionRisk.shortcut(keys, bundle: bundle, field: field, selection: caret)
-            #expect(insertion.asks)
+            if ["return", "enter"].contains(keys) {
+                // Empty-caret Return in TextEdit/Notes inserts a newline verified by readback.
+                #expect(insertion == .run)
+            } else {
+                #expect(insertion.asks)
+            }
             for (source, selection) in selections {
                 let app = App()
                 app.answer = false
