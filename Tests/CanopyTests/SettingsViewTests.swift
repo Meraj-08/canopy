@@ -353,4 +353,105 @@ struct SettingsViewTests {
         #expect(RenderSupport.colourCount(image, step: 15) > 10)
         try RenderSupport.save(image, "settings-\(name)-\(look.name)")
     }
+
+    @Test func actionPaceAndPairedObservationRenders() throws {
+        var data = settings
+        data.speed = .calm
+        let first = SettingsContent.PairedAgentRow(id: UUID(), label: "Paired agent ABCD1234", allowed: false)
+        let second = SettingsContent.PairedAgentRow(id: UUID(), label: "Paired agent EFGH5678", allowed: false)
+        data.pairedAgents = [first, second]
+        for look in RenderSupport.Look.both {
+            try render(data, .safety, "safety-pace-calm", look)
+            try render(data, .advanced, "advanced-observation-off", look)
+        }
+        var allowed = data
+        allowed.pairedAgents = [
+            SettingsContent.PairedAgentRow(id: first.id, label: first.label, allowed: true),
+            second,
+        ]
+        for look in RenderSupport.Look.both {
+            try render(allowed, .advanced, "advanced-observation-allowed", look)
+        }
+    }
+
+    @Test func settingsHostMigratesPaceAndEnforcesSingleAgentObservation() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("SettingsPaceAndObs-" + UUID().uuidString)
+        let directory = folder.appendingPathComponent("Conversations")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let domain = "SettingsPaceAndObs." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        defaults.set("Slow", forKey: "canopy.cursorSpeed")
+        let conversations = ConversationStore(fileURL: directory.appendingPathComponent("history.json"))
+        defer { conversations.close() }
+        let preferences = Preferences(defaults: defaults, modelExists: RetiredModels.exists)
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: conversations, preferences: preferences)
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let executor = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
+        session.executor = executor
+        let permissions = PermissionWatcher(
+            history: PermissionGrantHistory(defaults: defaults, signature: "one"),
+            read: { PermissionSnapshot(screenRecording: true, accessibility: true, microphone: false, inputMonitoring: false) },
+            request: { _ in },
+            windowNames: { true }
+        )
+        let removal = DataRemovalService(
+            store: DataRemovalStore(
+                anchorDirectory: folder,
+                conversationsDirectory: directory,
+                runHistoryDirectory: folder.appendingPathComponent("RunHistory"),
+                notesStore: InMemorySecretStore(),
+                apiKeysStore: session.keychain
+            ),
+            notificationCenter: NotificationCenter()
+        )
+        let host = SettingsHost(
+            session: session,
+            shortcut: nil,
+            connections: ModelConnections(session: session, checks: ScriptedChecks()),
+            permissions: permissions,
+            choices: AppChoices(defaults: defaults, conversations: conversations),
+            login: OpenAtLoginService(controller: FakeLogin()),
+            updates: UpdateCheckService(currentVersionString: "0.1", openURL: { _ in false }),
+            removal: removal,
+            hasActivity: { false }
+        )
+        #expect(host.content.speed == .calm)
+        var edited = host.content
+        edited.speed = .quick
+        host.apply(edited)
+        #expect(defaults.string(forKey: "canopy.cursorSpeed") == "Quick")
+        #expect(executor.actionPace == .quick)
+
+        // Register two paired agents; default is off, only one allowed at a time, revoke always works.
+        let consent = session.pairedObservationConsent
+        consent.registerPeer(.init(auditIdentity: Data([1])), caller: "abcd1234abcdef")
+        consent.registerPeer(.init(auditIdentity: Data([2])), caller: "efgh5678abcdef")
+        host.refresh()
+        #expect(host.content.pairedAgents.count == 2)
+        #expect(host.content.pairedAgents.allSatisfy { !$0.allowed })
+        let first = host.content.pairedAgents[0]
+        let second = host.content.pairedAgents[1]
+        // Local-only blocks enabling observation.
+        #expect(host.content.pairedObservationBlock != nil)
+        host.send(.setObservation(first.id, true))
+        #expect(consent.agents.allSatisfy { !$0.allowed })
+        // Allow online so observation can be enabled in Settings.
+        #expect(session.preferences.update { $0.localOnly = false })
+        host.refresh()
+        #expect(host.content.pairedObservationBlock == nil)
+        host.send(.setObservation(first.id, true))
+        #expect(host.content.pairedAgents.first { $0.id == first.id }?.allowed == true)
+        #expect(host.content.pairedAgents.first { $0.id == second.id }?.allowed == false)
+        // Second agent cannot be enabled while first is allowed.
+        host.send(.setObservation(second.id, true))
+        #expect(host.content.pairedAgents.first { $0.id == second.id }?.allowed == false)
+        #expect(host.content.notice?.contains("Revoke") == true)
+        // Revoke stops sharing immediately and frees the slot for the second agent.
+        host.send(.revokeObservation(first.id))
+        #expect(host.content.pairedAgents.allSatisfy { !$0.allowed })
+        host.send(.setObservation(second.id, true))
+        #expect(host.content.pairedAgents.first { $0.id == second.id }?.allowed == true)
+    }
 }

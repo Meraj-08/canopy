@@ -298,4 +298,49 @@ struct PairedObservationTests {
         }
         #expect(started.duration(to: .now) < .seconds(2))
     }
+
+    @Test func pairedAgentCannotApproveChangeConsentOrWidenAccess() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let task = try fixture.submit()
+
+        let forbiddenOps = [
+            "approve", "confirm", "answer", "grant", "deny",
+            "set_consent", "enable_observation", "allow_observation", "revoke_observation",
+            "share_window", "set_mode", "set_pace", "set_cursor_speed",
+            "register_token", "pair", "revoke", "widen_access", "change_settings",
+        ]
+        for op in forbiddenOps {
+            let frame = try JSONEncoder().encode([
+                "token": fixture.token, "operation": op, "taskID": task,
+                "approved": "true", "consent": "true", "allowed": "true", "mode": "drive",
+            ])
+            let handled = fixture.port.handle(frame, peer: fixture.peer)
+            #expect(handled["error"] == "Unsupported", Comment(rawValue: op))
+            var bytes = Data()
+            await fixture.port.respond(to: frame, peer: fixture.peer) { response, _ in bytes = response }
+            let reply = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            #expect(reply["error"] as? String == "Unsupported", Comment(rawValue: op))
+        }
+        // Consent remains strictly off after every escalation attempt.
+        #expect(fixture.port.observationConsent.agents.allSatisfy { !$0.allowed })
+        let denied = try await fixture.observe(task)
+        #expect(denied["error_code"] as? String == "not_allowed")
+
+        // A second paired agent cannot observe or cancel the first agent's task.
+        let otherToken = String(repeating: "b", count: 32)
+        let otherPeer = PairedObservationPeer(auditIdentity: Data([9]))
+        try #require(fixture.port.registerScopedToken(otherToken))
+        let cancelFrame = try JSONEncoder().encode([
+            "token": otherToken, "operation": "cancel", "taskID": task,
+        ])
+        #expect(fixture.port.handle(cancelFrame, peer: otherPeer)["error"] == "Unknown task")
+        let statusFrame = try JSONEncoder().encode([
+            "token": otherToken, "operation": "status", "taskID": task,
+        ])
+        #expect(fixture.port.handle(statusFrame, peer: otherPeer)["error"] == "Unknown task")
+        _ = try await fixture.allow()
+        let crossObserve = try await fixture.observe(task, token: otherToken, peer: otherPeer)
+        #expect(crossObserve["error_code"] as? String == "not_allowed")
+    }
 }
