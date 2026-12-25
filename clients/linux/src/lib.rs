@@ -4,6 +4,7 @@
 
 pub mod atspi;
 pub mod backend;
+pub mod executor;
 pub mod keysyms;
 pub mod overlay_linux;
 pub mod pixels;

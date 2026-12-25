@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod capture_dxgi;
+pub mod executor;
 pub mod hooks_win32;
 pub mod overlay_win32;
 pub mod uia;

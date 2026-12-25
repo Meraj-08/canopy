@@ -212,17 +212,56 @@ impl<'a> Parser<'a> {
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'u' => out.push(self.parse_unicode_escape()?),
                     _ => return Err(JsonParseError::InvalidEscape(self.pos - 1)),
                 }
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
+                let rest = &self.bytes[self.pos..];
+                let end = rest
+                    .iter()
+                    .position(|b| matches!(b, b'"' | b'\\'))
+                    .ok_or(JsonParseError::UnexpectedEof)?;
+                let run = std::str::from_utf8(&rest[..end])
                     .map_err(|_| JsonParseError::UnexpectedByte(b, self.pos))?;
-                let ch = s.chars().next().ok_or(JsonParseError::UnexpectedEof)?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                out.push_str(run);
+                self.pos += end;
             }
         }
         Err(JsonParseError::UnexpectedEof)
+    }
+
+    /// After `\u`. Characters outside the basic plane arrive as two escapes.
+    fn parse_unicode_escape(&mut self) -> Result<char, JsonParseError> {
+        let start = self.pos;
+        let invalid = JsonParseError::InvalidEscape(start);
+        let first = self.parse_hex4()?;
+        let code = if (0xD800..0xDC00).contains(&first) {
+            if !self.bytes[self.pos..].starts_with(b"\\u") {
+                return Err(invalid);
+            }
+            self.pos += 2;
+            let second = self.parse_hex4()?;
+            if !(0xDC00..0xE000).contains(&second) {
+                return Err(invalid);
+            }
+            0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+        } else {
+            first
+        };
+        char::from_u32(code).ok_or(invalid)
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, JsonParseError> {
+        let digits = self.bytes.get(self.pos..self.pos + 4).ok_or(JsonParseError::UnexpectedEof)?;
+        let mut code = 0;
+        for &digit in digits {
+            let value = (digit as char).to_digit(16).ok_or(JsonParseError::InvalidEscape(self.pos))?;
+            code = code * 16 + value;
+        }
+        self.pos += 4;
+        Ok(code)
     }
 
     fn parse_number(&mut self) -> Result<JsonValue, JsonParseError> {
@@ -326,5 +365,15 @@ mod tests {
         let s = val.to_json_string();
         let parsed = JsonValue::parse(&s).expect("parse");
         assert_eq!(parsed, val);
+    }
+
+    #[test]
+    fn unicode_escapes_match_python_json() {
+        let text = |json: &str| JsonValue::parse(json).map(|v| v.as_str().unwrap().to_string());
+        assert_eq!(text(r#""\u0928\u092e\u0938\u094d\u0924\u0947 \ud83d\ude00 \b\f""#).unwrap(), "नमस्ते 😀 \u{8}\u{c}");
+        assert_eq!(text(r#""plain नमस्ते \"quoted\"""#).unwrap(), "plain नमस्ते \"quoted\"");
+        for broken in [r#""\ud83d""#, r#""\ud83dx""#, r#""\ude00""#, r#""\ud83d\u0041""#, r#""\u12""#, r#""\u+123""#, r#""abc"#] {
+            assert!(JsonValue::parse(broken).is_err(), "{broken}");
+        }
     }
 }
