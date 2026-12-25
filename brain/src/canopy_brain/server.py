@@ -34,7 +34,7 @@ from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
 from .instant import direct_request, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
-from .multilingual import is_urgent_stop
+from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop
 from .live import LiveConfig, LiveSession, LiveState
 from .realtime.hints import DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
@@ -1234,17 +1234,30 @@ class BrainSession:
             return self._no_model(task)
         goal = task.text
         if request.strip().casefold() != "resume":
-            correction = re.fullmatch(r"actually,? +(.+)", request.strip(), re.I)
-            if not correction:
-                return blocked()
+            raw_correction = request.strip()
             done = [s["request"] for s in task.steps if s["done"]]
             remaining = " then ".join(s["request"] for s in task.steps if not s["done"])
-            change = correction[1]
-            day = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
-            if match := re.fullmatch(rf"use ({day})", change, re.I):
-                change, n = re.subn(rf"\b{day}\b", match[1], remaining, flags=re.I)
+            if ambiguous_relative_date(raw_correction):
+                return blocked()
+            resolved_day = correction_date(raw_correction)
+            day = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Today|Yesterday|Tomorrow)"
+            if resolved_day:
+                change, n = re.subn(rf"\b{day}\b", resolved_day, remaining, flags=re.I)
                 if n != 1:
                     return blocked()
+            else:
+                correction = re.fullmatch(
+                    r"(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)(?:, *| +)(.+)",
+                    raw_correction,
+                    re.I,
+                )
+                if not correction:
+                    return blocked()
+                change = correction[1]
+                if match := re.fullmatch(rf"use ({day})", change, re.I):
+                    change, n = re.subn(rf"\b{day}\b", match[1], remaining, flags=re.I)
+                    if n != 1:
+                        return blocked()
             goal = " then ".join([*done, change])
         screened, redactions = self.privacy.scrub_request(goal)
         if redactions:

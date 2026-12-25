@@ -45,14 +45,18 @@ struct GeneralActionAccessTests {
                                          localPlanner: true, unpaired: true, monitor: true, risk: true,
                                          approvals: true, outsideLesson: true, outsideWatch: true)
         #expect(access.allowed)
+        #expect(access.sessionAllowed)
         var media = access
         media.localTurn = false
+        #expect(media.sessionAllowed)
+        #expect(!media.allowed)
         #expect(media.reuse(general: true) == .idle)
         #expect(media.reuse(general: false) == .idle)
         #expect(access.reuse(general: false) == .limited)
         #expect(access.reuse(general: true) == .ready)
         var revoked = access
         revoked.consent = false
+        #expect(!revoked.sessionAllowed)
         #expect(revoked.reuse(general: true) == .stop)
         #expect(DesktopActionExecutor.generalRiskReady)
         let required: [WritableKeyPath<GeneralActionAccess, Bool>] = [
@@ -63,6 +67,9 @@ struct GeneralActionAccessTests {
             var missing = access
             missing[keyPath: condition] = false
             #expect(!missing.allowed)
+            if condition != \.localTurn {
+                #expect(!missing.sessionAllowed)
+            }
         }
     }
 
@@ -99,7 +106,7 @@ struct GeneralActionAccessTests {
     }
 
     @Test(arguments: [true, false])
-    func firstMediaControlRetiresOnlyIdleDriveAndKeepsTheSharedWindow(screenFirst: Bool) throws {
+    func mediaFirstDriveKeepsGeneralSessionAndSharedWindow(screenFirst: Bool) throws {
         let domain = "MediaOrder." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
@@ -114,10 +121,8 @@ struct GeneralActionAccessTests {
         #expect(session.executor === general)
         session.isRunning = false
         session.prepareForTeaching(startingMedia: first)
-        #expect(session.executor == nil)
+        #expect(session.executor === general)
 
-        let limited = DesktopActionExecutor(ownerToken: "fixture")
-        session.executor = limited
         let generation = session.generation
         let target = try #require(DesktopTarget(pid: 100_001, bundle: "test.fixture",
                                                window: AXUIElementCreateApplication(100_001)))
@@ -129,7 +134,7 @@ struct GeneralActionAccessTests {
         if screenFirst { selectScreen() } else { session.micEnabled = true }
         session.prepareForTeaching(startingMedia: screenFirst ? .microphone : .screen)
         if screenFirst { session.micEnabled = true } else { selectScreen() }
-        #expect(session.executor === limited && session.generation == generation)
+        #expect(session.executor === general && session.generation == generation)
         #expect(session.micEnabled && session.screenCaptureEnabled && session.windowStream === stream)
         session.setScreenCaptureEnabled(false)
         #expect(!session.screenCaptureEnabled && session.windowStream == nil && session.micEnabled)
@@ -137,7 +142,7 @@ struct GeneralActionAccessTests {
     }
 
     @Test(arguments: [true, false])
-    func sharingStaysLimitedWhenATypedTurnJoinsStartup(turnBeforeAttempt: Bool) async throws {
+    func mediaFirstNegotiationAllowsGeneralDriveWhenATypedTurnJoins(turnBeforeAttempt: Bool) async throws {
         let domain = "MediaStartup." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
@@ -165,32 +170,74 @@ struct GeneralActionAccessTests {
         var pending = session.initialNegotiation()
         await Task.yield()
         if !turnBeforeAttempt { try join() }
-        #expect(pending.mediaFirst && pending.limited)
-        let retry = pending.retryLimited(requested: false, admitted: false)
-        #expect(!retry && pending.limited)
+        #expect(pending.mediaFirst && !pending.limited)
+        let retry = pending.retryLimited(requested: true, admitted: true)
+        #expect(!retry && !pending.limited)
         let executor = DesktopActionExecutor(ownerToken: "new")
         executor.generalActions = !pending.limited
         session.executor = executor
         session.finishTurn(.completed, summary: "Toolbar visible")
         session.prepareForTeaching(startingMedia: .microphone)
-        #expect(session.executor === executor && !executor.generalActions)
+        #expect(session.executor === executor && executor.generalActions)
         #expect(session.screenCaptureEnabled && session.windowStream === stream)
         session.setScreenCaptureEnabled(false)
-        #expect(!session.screenCaptureEnabled && session.windowStream == nil && pending.limited)
+        #expect(!session.screenCaptureEnabled && session.windowStream == nil)
     }
 
-    @Test func listeningAfterGeneralDriveNeedsANewTeachingConnection() {
+    @Test func onlyExplicitLessonGoalsRetireGeneralDriveConnection() {
         func reconnect(_ general: Bool, _ listening: Bool, _ goal: String, idle: Bool = true) -> Bool {
             GeneralActionAccess.needsTeachingConnection(idle: idle, general: general, startingMedia: listening ? .microphone : nil, goal: goal)
         }
         #expect(!reconnect(true, true, "", idle: false))
         #expect(!reconnect(true, false, "Teach me how to show the sidebar", idle: false))
-        #expect(reconnect(true, true, ""))
+        #expect(!reconnect(true, true, ""))
         #expect(!reconnect(false, true, ""))
         #expect(!reconnect(true, false, "Show the sidebar"))
         #expect(reconnect(true, false, "Teach me how to show the sidebar"))
         #expect(!reconnect(false, false, "Teach me how to show the sidebar"))
     }
+
+    @Test func midTaskCorrectionsAcceptEnglishHindiAndHinglish() {
+        for text in [
+            "Actually, use Friday",
+            "Actually use Friday",
+            "Instead, use Monday",
+            "Darasal, Friday wala kar do",
+            "Darasal Friday kar do",
+            "Nahi, Friday use karo",
+            "Nahin, Monday kar do",
+            "दरअसल, शुक्रवार वाला कर दो",
+            "नहीं, शुक्रवार कर दो",
+        ] {
+            #expect(LiveSessionController.isMidTaskCorrection(text), "Expected correction: \(text)")
+        }
+        for text in ["", "Resume", "Open Safari", "Nahi", "Darasal aaj mausam accha hai"] {
+            #expect(!LiveSessionController.isMidTaskCorrection(text), "Did not expect correction: \(text)")
+        }
+    }
+
+    #if DEBUG
+    @Test(arguments: ["Darasal, Friday wala kar do", "दरअसल, शुक्रवार वाला कर दो", "Nahi, Friday kar do"])
+    func pausedDriveTaskStagesHindiAndHinglishCorrections(_ correction: String) throws {
+        let domain = "CorrectionStage." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
+        defer {
+            defaults.removePersistentDomain(forName: domain)
+            try? FileManager.default.removeItem(at: file)
+        }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: ConversationStore(fileURL: file))
+        session.setHUDVisible(true)
+        session.activeMode = .drive
+        let steps = try JSONDecoder().decode([TaskStep].self, from: Data(
+            #"[{"request":"type \"Thursday\"","condition":"Date entered","done":false}]"#.utf8))
+        session.seedPausedRequestForTesting(UUID(), steps: steps, correction: nil)
+        #expect(session.sendCommand(correction, mode: .drive))
+        #expect(session.pendingCorrection == correction)
+        #expect(session.statusLine == "Change staged. Type Resume to continue.")
+    }
+    #endif
 
     @Test func driveLessonsRequireTheLimitedTeachingConnection() {
         for goal in ["Pip, teach me how to show the sidebar and toolbar in Finder",

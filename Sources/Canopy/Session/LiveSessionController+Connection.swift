@@ -14,9 +14,9 @@ struct GeneralActionNegotiation {
     let mediaFirst: Bool
     private(set) var limited: Bool
 
-    init(mediaFirst: Bool = false) {
+    init(mediaFirst: Bool = false, limited: Bool = false) {
         self.mediaFirst = mediaFirst
-        limited = mediaFirst
+        self.limited = limited
     }
 
     mutating func retryLimited(requested: Bool, admitted: Bool) -> Bool {
@@ -43,7 +43,8 @@ struct GeneralActionAccess {
     enum Media { case microphone, screen }
 
     static func needsTeachingConnection(idle: Bool, general: Bool, startingMedia: Media?, goal: String) -> Bool {
-        idle && general && (startingMedia != nil || startsLesson(goal))
+        _ = startingMedia
+        return idle && general && startsLesson(goal)
     }
 
     enum Reuse: Equatable { case idle, ready, limited, stop }
@@ -56,9 +57,13 @@ struct GeneralActionAccess {
         return allowed ? .ready : .stop
     }
 
-    var allowed: Bool {
-        drive && consent && localOwner && localTurn && localPlanner && unpaired &&
+    var sessionAllowed: Bool {
+        drive && consent && localOwner && localPlanner && unpaired &&
             monitor && risk && approvals && outsideLesson && outsideWatch
+    }
+
+    var allowed: Bool {
+        sessionAllowed && localTurn
     }
 }
 
@@ -312,7 +317,7 @@ extension LiveSessionController {
                 do {
                     general = !negotiation.limited && mode == .drive && driveConsent && confirmations &&
                         integrationMode == .canopyUsesPlanner &&
-                        generalAccess(localOwner: localOwner).allowed
+                        generalAccess(localOwner: localOwner).sessionAllowed
                     let revoked = drivePause.revoked
                     try await candidate.connect(
                         mode: mode, driveConsent: driveConsent, confirmations: confirmations,
