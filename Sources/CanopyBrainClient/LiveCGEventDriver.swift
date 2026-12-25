@@ -615,7 +615,18 @@ public final class LiveCGEventDriver {
                 modifiers: modifiers,
                 requireVerification: request.requireVerification
             )
-            return await click(clickReq, authority: authority, verifyTarget: verifyLiveTarget, verifyReadback: verifyReadback)
+            return await click(
+                clickReq,
+                authority: authority,
+                verifyTarget: {
+                    guard let snap = sampleSnapshot(),
+                          case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
+                        return nil
+                    }
+                    return targetIdentity
+                },
+                verifyReadback: verifyReadback
+            )
 
         case .drag(_, let modifiers, let speed):
             guard let endAX = postResolution.endAXPoint else {
@@ -633,7 +644,13 @@ public final class LiveCGEventDriver {
             return await dragAndDrop(
                 dragReq,
                 authority: authority,
-                verifySourceTarget: verifyLiveTarget,
+                verifySourceTarget: {
+                    guard let snap = sampleSnapshot(),
+                          case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
+                        return nil
+                    }
+                    return targetIdentity
+                },
                 verifyReadback: verifyReadback
             )
 
@@ -646,7 +663,17 @@ public final class LiveCGEventDriver {
                 anchorPoint: postResolution.startAXPoint,
                 modifiers: modifiers
             )
-            return await smoothScroll(scrollReq, authority: authority, verifyTarget: verifyLiveTarget)
+            return await smoothScroll(
+                scrollReq,
+                authority: authority,
+                verifyTarget: {
+                    guard let snap = sampleSnapshot(),
+                          case .success = VisualCoordinateValidator.validate(request, against: snap, displays: displays) else {
+                        return nil
+                    }
+                    return targetIdentity
+                }
+            )
         }
     }
 
@@ -826,7 +853,7 @@ public final class LiveCGEventDriver {
         requireVerification: Bool,
         label: String,
         authority: LiveExecutionAuthority,
-        verifyLive: @MainActor () -> NativeInputError?,
+        verifyLive: () -> NativeInputError?,
         verifyReadback: (@MainActor () -> DragDropReadback)?
     ) async -> NativeInputOutcome {
         guard let start = points.first, let end = points.last, points.count >= 2 else {
