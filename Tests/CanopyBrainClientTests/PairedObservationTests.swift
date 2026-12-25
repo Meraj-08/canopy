@@ -76,10 +76,23 @@ struct PairedObservationTests {
         #expect(unpaired["error_code"] as? String == "not_allowed")
         let denied = try await fixture.observe(task)
         #expect(denied["error_code"] as? String == "not_allowed")
-        _ = try await fixture.allow()
+        let granted = try await fixture.allow()
+        var dropped: [UUID] = []
+        fixture.port.observationGrantDropped = { dropped.append($0) }
         let copied = try await fixture.observe(task, peer: .init(auditIdentity: Data([2])))
         #expect(copied["error_code"] as? String == "not_allowed")
         #expect(fixture.readCount == 0)
+        // The other process gets its own row, off; the old grant is gone for both.
+        #expect(dropped == [granted])
+        let replaced = try #require(fixture.port.observationConsent.agents.first)
+        #expect(fixture.port.observationConsent.agents.count == 1)
+        #expect(replaced.id != granted)
+        #expect(!replaced.allowed)
+        let stale = try await fixture.observe(task)
+        #expect(stale["error_code"] as? String == "not_allowed")
+        #expect(fixture.readCount == 0)
+        // Only a fresh approval of the process now asking restores access.
+        _ = try await fixture.allow()
         let own = try await fixture.observe(task)
         #expect(own["task_id"] as? String == task)
         #expect(own["observation_version"] as? Int == 1)

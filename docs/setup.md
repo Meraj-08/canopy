@@ -66,7 +66,7 @@ CANOPY_TEST_BRAIN_PYTHON="$PWD/.venv/bin/python3" swift test --jobs 1 --filter A
 PYTHONPATH=brain/src python3 -m canopy_brain.cli mcp
 ```
 
-Without pairing, the server lists no tools. Pairing lets an agent request a task for your review and check or cancel its own task. Observation (`canopy_observe`) is off by default and can be turned on for one paired agent at a time under **Settings → Advanced → Paired agent observation**, with a **Revoke** button. Everything an agent reads is saved in History. Window descriptions remain disabled until the app's post-read gate is wired.
+Without pairing, the server lists no tools. Pairing lets an agent request a task for your review and check or cancel its own task. Observation (`canopy_observe`) is off by default and can be turned on for one paired agent at a time under **Settings → Advanced → Paired agent observation**, with a **Revoke** button. The permission belongs to one running process: if the agent restarts its MCP server, or another process uses the same token, it shows as off and needs approval again. Everything an agent reads is saved in History. Window descriptions remain disabled until the app's post-read gate is wired.
 
 For local pairing, generate a distinct random token for each host (for example, 32 random bytes encoded as hex). Give only that host the token via its stdio server's `CANOPY_MCP_TOKEN` environment variable. Launch the Mac app with `CANOPY_MCP_PAIRS` set to the comma-separated lowercase SHA-256 hex digests of the exact token strings, excluding any trailing newline. Remove a digest and restart the app to revoke access. Keep tokens out of tool arguments and logs.
 
