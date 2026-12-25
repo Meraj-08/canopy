@@ -20,16 +20,6 @@ struct WorkspacePresentationTests {
         #expect(entries.last?.steps.first?.verification.workspaceLabel == "Uncertain")
     }
 
-    @Test func migratesSavedDryRunModeToNonActingGuide() {
-        #expect(LiveSessionController.migratedSavedMode("dry-run") == .guide)
-        #expect(LiveSessionController.migratedSavedMode("Dry run") == .guide)
-        #expect(LiveSessionController.migratedSavedMode(nil) == .guide)
-        #expect(LiveSessionController.migratedSavedMode("unknown") == .guide)
-        #expect(LiveSessionController.migratedSavedMode("guide") == .guide)
-        #expect(LiveSessionController.migratedSavedMode("background") == .background)
-        #expect(LiveSessionController.migratedSavedMode("drive") == .drive)
-    }
-
     @Test func separatesMessagesOnlyAfterMeaningfulGaps() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!

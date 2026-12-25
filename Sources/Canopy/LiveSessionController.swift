@@ -656,15 +656,6 @@ final class LiveSessionController: ObservableObject {
     var grant: ExecutionBroker.Grant?
     var external = false
 
-    static func migratedSavedMode(_ raw: String?) -> BrainExecutionMode {
-        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "background": .background
-        case "drive": .drive
-        case "guide", "dry-run", "dry run": .guide
-        default: .guide
-        }
-    }
-
     func selectMode(_ mode: BrainExecutionMode) {
         guard mode != activeMode else { return }
         emergencyStop(reason: "Changing mode")
