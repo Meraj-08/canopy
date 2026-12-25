@@ -386,12 +386,12 @@ struct BrowserNavigationTests {
                 let start = ContinuousClock.now
                 switch ending {
                 case .success:
-                    page.webView(view, didFinish: currentNav)
+                    if starter != .open {
+                        page.webView(view, didFinish: currentNav)
+                    }
                     #expect(await waitTask.value == .ready(baseURL))
                 case .failure:
-                    // Stop the real fixture loadHTMLString so WebKit doesn't deliver a late
-                    // didStartProvisionalNavigation after we simulate this navigation's failure.
-                    view.stopLoading()
+                    if starter == .open { view.stopLoading() }
                     page.webView(view, didFailProvisionalNavigation: currentNav, withError: offline)
                     #expect(await waitTask.value == .failed(offline.localizedDescription))
                     #expect(page.error == offline.localizedDescription)
@@ -411,6 +411,7 @@ struct BrowserNavigationTests {
                     page.cancel()
                     #expect(await waitTask.value == .cancelled)
                 case .processTerminated:
+                    if starter == .open { view.stopLoading() }
                     page.webViewWebContentProcessDidTerminate(view)
                     #expect(await waitTask.value == .failed("The webpage closed unexpectedly. Reload to retry."))
                 }
