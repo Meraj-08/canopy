@@ -7,7 +7,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from . import adaptive
+from . import adaptive, manual_lessons
 from .commands import Command, CommandKind
 from .protocol import AXElement, ExecutionMode
 from .recovery import challenge_visible
@@ -48,6 +48,7 @@ class Observation:
     window: int
     step: int
     control: AXElement
+    generation: int = 0
 
     @classmethod
     def read(cls, session, goal=None):
@@ -64,6 +65,12 @@ class Observation:
                 raise Unverified
         except ValueError:
             raise Unverified from None
+        if isinstance(goal, manual_lessons.Pack):
+            try:
+                step, control = goal.read(session.elements.values())
+            except ValueError:
+                raise Unverified from None
+            return cls(scope, session.lesson_document, window, step, control, session.capture_generation)
         if goal:
             pending = []
             for target, inverse in goal.pairs:
@@ -98,7 +105,7 @@ class Observation:
 
 @dataclass
 class Lesson:
-    goal: adaptive.Goal | None = None
+    goal: adaptive.Goal | manual_lessons.Pack | None = None
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     current: Observation | None = None
     generation: int = 0
@@ -118,6 +125,19 @@ class Lesson:
         old = self.current
         if old and (old.scope != fresh.scope or old.window != fresh.window or old.document != fresh.document):
             raise Unverified
+        if isinstance(self.goal, manual_lessons.Pack):
+            if (after_press or (old and fresh.generation <= old.generation)
+                    or (fresh.step == 3 and (resuming or not old or not self.goal.advances(old.step, fresh.step)))):
+                raise Unverified
+            if old and not resuming and fresh.step != old.step and not self.goal.advances(old.step, fresh.step):
+                raise Unverified
+            if old and self.goal.workflow == "form_field" and (
+                old.control.ref != fresh.control.ref or old.control.label != fresh.control.label
+                or old.control.frame != fresh.control.frame
+            ):
+                raise Unverified
+            self.current = fresh
+            return fresh
         if after_press and (not old or fresh.step != (3 if self.goal else old.step + 1)):
             raise Unverified
         if fresh.step == 3 and (resuming or not old or old.step != (0 if self.goal else 2)):
@@ -128,7 +148,10 @@ class Lesson:
     def state(self, reason=None, code="unverified"):
         step = self.current.step if self.current else 0
         complete = step == 3
-        if self.goal:
+        if isinstance(self.goal, manual_lessons.Pack):
+            key = "completed" if complete else "adaptive"
+            cue = self.goal.cue(step)
+        elif self.goal:
             key = "completed" if complete else "adaptive"
             if complete:
                 cue = "I see " + " and ".join(pair[1] for pair in self.goal.pairs) + " now."
@@ -159,6 +182,8 @@ class Lesson:
             outcome["task"].pop("ref", None)
             outcome["task"].update(status="paused", summary="Lesson paused.")
             return outcome
+        if isinstance(self.goal, manual_lessons.Pack) and intent == "handoff":
+            return self.state("Continue this lesson manually.", "unavailable")
         if self.goal and intent == "handoff":
             if len(self.goal.pairs) != 1:
                 return self.state("This lesson supports manual guidance only.", "unavailable")
@@ -168,6 +193,8 @@ class Lesson:
         return None
 
     async def turn(self, session, intent, observe, emit):
+        if isinstance(self.goal, manual_lessons.Pack) and intent == "handoff":
+            return self.state("Continue this lesson manually.", "unavailable")
         try:
             while True:
                 if not await observe(False):

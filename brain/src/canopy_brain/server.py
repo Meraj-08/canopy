@@ -20,7 +20,7 @@ from typing import Any
 
 import websockets
 
-from . import adaptive, lesson
+from . import adaptive, lesson, manual_lessons
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
                         current_app_notes, read_app_notes, task_app_notes, without_app_notes)
 from .audio import LocalWhisperSTT, WhisperCppServerSTT, route
@@ -2160,10 +2160,11 @@ class CanopyBrainServer:
             if intent == "teach":
                 goal = None
                 if origin != "resume" and not lesson.TEACH.fullmatch(adaptive.clean(text)):
-                    goal = adaptive.parse(text, session.target_app or session.active_app)
+                    app = session.target_app or session.active_app
+                    goal = manual_lessons.parse(text, app) or adaptive.parse(text, app)
                     if not goal:
                         await emit("task.updated", {"task": {"status": "blocked",
-                            "summary": "I can’t verify that lesson. Try teaching a sidebar or toolbar change."}})
+                            "summary": "I can’t verify that lesson. Try a sidebar, toolbar, slide text box, or form field lesson."}})
                         return
                 if not current_lesson:
                     current_lesson = lesson.Lesson(goal=goal)

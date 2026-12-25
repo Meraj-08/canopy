@@ -91,3 +91,18 @@ checks took. Canopy cannot know on its own that it missed a job, so watches that
 lost track or ran out of time are listed instead.
 The injected reader excludes AX and WindowServer costs. Process wakeups include test
 runner activity. This fixture does not qualify any live application.
+
+## Cross-app workflows and manual Guide packs
+
+The declarative workflow catalog includes Mail and Gmail quote-table previews for Excel, Numbers, and Sheets. It also covers reading a date reference from Mail, Gmail, or Notes, checking the calendar in the source time zone, and previewing the event. Spreadsheet and event saves require explicit approval even with automatic continuation enabled. Mail workflows preview the invitation from the saved event and pause again before sending it. The runner takes its app operations from an injected executor. The offline fixtures supply synthetic inboxes, quotes, and event readbacks.
+
+With a supported window focused, start a Guide lesson with “Teach me to add a text box in PowerPoint,” “Teach me to add a text box in Keynote,” or “Walk me through this unfamiliar form field.” The slide pack looks for Insert and Text Box in PowerPoint or the Text toolbar control in Keynote, then checks for a focused text box. The form pack uses a uniquely labeled field in Safari or Chrome and checks that the same field receives focus. Guide uses these cues on complete accessibility scans in the original window. Both packs leave interaction and typing to the user.
+
+Run the focused offline tests from the repository root with the Python environment active.
+
+```sh
+PYTHONPATH=brain/src:brain/tests python3 -m unittest test_cross_app_workflows test_workflow_replay test_manual_lessons test_adaptive_lesson test_lesson
+swift test --filter 'ManualGuideTests|AdaptiveLessonTests|PhotoshopLessonTests|WorkflowPlanTests'
+```
+
+The voice fixtures cover layer rename, tool selection, timeline zoom and export, IDE build and test, and Terminal dependency readback. They use final transcripts and synthetic observations. They do not launch apps, access accounts, run build commands, or create exports.
