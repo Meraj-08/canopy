@@ -180,13 +180,13 @@ def risk_category(text: str) -> str | None:
     return None
 
 
-def contains_password_word(text: str) -> bool:
-    """True if text contains any password/credential word, even when another risk category also matches."""
+def contains_risk_category(text: str, *categories: str) -> bool:
+    """True if any word falls in one of the categories, even when an earlier category also matches."""
     if not text:
         return False
     words = risk_words(text)
     return any(
-        rule.category == "password" and any(rule.matches(word) for word in words)
+        rule.category in categories and any(rule.matches(word) for word in words)
         for rule in _RULES
     )
 

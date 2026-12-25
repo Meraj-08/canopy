@@ -17,7 +17,7 @@ from ..multilingual import (
     split_wake_prefix,
     written_reply,
 )
-from ..risk_words import contains_password_word, is_consequential_request, matches_confirm_label
+from ..risk_words import contains_risk_category, is_consequential_request, matches_confirm_label
 
 
 class VoiceIntentKind(str, Enum):
@@ -67,12 +67,12 @@ _COMMAND_START = re.compile(
     r"^(?:(?:please|कृपया) )?"
     r"(?:(?:open|launch|click|scroll|move|minimize|maximize|find|search|show|close|read) \S.+|"
     r"(?:save|undo|clear overlay)(?: it| that)?|"
-    r"(?:खोलो|दिखाओ|ढूँढो|खोजो|kholo|dikhao|dhundho) \S.+)",
+    r"(?:खोलो|दिखाओ|ढूँढो|ढूंढो|खोजो|kholo|dikhao|dhundho|khojo) \S.+)",
     re.I,
 )
 _COMMAND_END = re.compile(
-    r"^\S.+ (?:खोलो|खोल दो|दिखाओ|बंद करो|सेव करो|खोजो|ढूँढो|"
-    r"kholo|khol do|dikhao|band karo|save karo|dhundho|scroll karo)$", re.I,
+    r"^\S.+ (?:खोलो|खोल दो|दिखाओ|बंद करो|सेव करो|खोजो|ढूँढो|ढूंढो|स्क्रॉल करो|"
+    r"kholo|khol do|dikhao|band karo|save karo|dhundho|khojo|scroll karo)$", re.I,
 )
 _COMPOUND_COMMAND = re.compile(
     r"\b(?:and|or|then|aur|phir)\b|(?:^| )(?:और|या|फिर)(?: |$)|[;\n]", re.I,
@@ -89,9 +89,20 @@ _CLEAR_OVERLAY_COMMAND = re.compile(r"^(?:(?:please|कृपया) )?clear ove
 _CLOSE_APP_COMMAND = re.compile(r"^(?:(?:please|कृपया) )?(\S+(?:\s+\S+)?)\s+(?:बंद करो|band karo)$", re.I)
 _BLOCKED_CLOSE_TARGETS = frozenset({"all", "everything", "sab", "सब", "account", "खाता", "file", "फ़ाइल", "फाइल"})
 _READ_ONLY_COMMAND = re.compile(
-    r"^(?:(?:please|कृपया) )?(?:(?:find|search|read|show|scroll) \S.+|(?:ढूँढो|खोजो|dhundho) \S.+)$",
+    r"^(?:(?:please|कृपया) )?(?:"
+    # Verb first: "show my order status", "dikhao order status".
+    r"(?:open|find|search|read|show|scroll|खोलो|दिखाओ|खोजो|ढूँढो|ढूंढो|kholo|dikhao|khojo|dhundho) \S.+|"
+    # Verb last: "order status dikhao", "payment receipt खोलो".
+    r"\S.*? (?:खोलो|खोल दो|दिखाओ|खोजो|ढूँढो|ढूंढो|स्क्रॉल करो|"
+    r"kholo|khol do|dikhao|khojo|dhundho|scroll karo))$",
     re.I,
 )
+# Hindi and Hinglish negate or chain an action before the closing verb ("mat dikhao", "karke dikhao").
+_READ_ONLY_BLOCKER = re.compile(
+    r"(?:^| )(?:नहीं|मत|न|ना|nahi|nahin|mat|na|कर|करके|करो|करें|kar|karke|karo|karein)(?= |$)", re.I,
+)
+# The "karo" that belongs to the scroll verb itself is not a chained action.
+_SCROLL_VERB_END = re.compile(r" (?:scroll karo|स्क्रॉल करो)$", re.I)
 
 
 def _is_explicitly_supported_safe_command(clean: str) -> bool:
@@ -100,8 +111,8 @@ def _is_explicitly_supported_safe_command(clean: str) -> bool:
     if (
         _READ_ONLY_COMMAND.fullmatch(clean)
         and not _COMPOUND_COMMAND.search(clean)
-        and not _COMMAND_NEGATION.search(clean)
-        and not contains_password_word(clean)
+        and not _READ_ONLY_BLOCKER.search(_SCROLL_VERB_END.sub("", clean))
+        and not contains_risk_category(clean, "delete", "send", "password")
     ):
         return True
     match = _CLOSE_APP_COMMAND.fullmatch(clean)

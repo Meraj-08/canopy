@@ -113,6 +113,81 @@ class TestSharedRiskWords(unittest.TestCase):
                 self.assertIsNone(intent.payload)
 
 
+class TestReadOnlyRequestsWithRiskSubjects(unittest.TestCase):
+    def assert_routes(self, utterances: tuple[str, ...]) -> None:
+        for utterance in utterances:
+            with self.subTest(utterance=utterance):
+                intent = classify_utterance(utterance, WAKE)
+                self.assertEqual(intent.kind, VoiceIntentKind.DESKTOP_COMMAND)
+                self.assertEqual(intent.reason, "desktop_command")
+
+    def assert_asks(self, utterances: tuple[str, ...]) -> None:
+        for utterance in utterances:
+            with self.subTest(utterance=utterance):
+                intent = classify_utterance(utterance, WAKE)
+                self.assertEqual(intent.kind, VoiceIntentKind.WRITTEN_CONFIRMATION)
+                self.assertEqual(intent.reason, "requires_written_confirmation")
+                self.assertIsNone(intent.payload)
+
+    def test_english_read_requests_run(self) -> None:
+        self.assert_routes((
+            "Canopy, show my order status",
+            "Canopy, read the payment receipt",
+            "Canopy, open the payment receipt",
+        ))
+
+    def test_hindi_read_requests_run_in_either_word_order(self) -> None:
+        self.assert_routes((
+            "कैनोपी, ऑर्डर स्टेटस दिखाओ",
+            "कैनोपी, पेमेंट रसीद खोलो",
+            "कैनोपी, पेमेंट रसीद खोल दो",
+            "कैनोपी, ट्रेन बुकिंग खोजो",
+            "कैनोपी, ट्रेन बुकिंग ढूँढो",
+            "कैनोपी, ट्रेन बुकिंग ढूंढो",
+            "कैनोपी, पेमेंट हिस्ट्री स्क्रॉल करो",
+            "कैनोपी, दिखाओ ऑर्डर स्टेटस",
+        ))
+
+    def test_hinglish_read_requests_run_in_either_word_order(self) -> None:
+        self.assert_routes((
+            "Canopy, order status dikhao",
+            "Canopy, payment receipt खोलो",
+            "Canopy, payment receipt kholo",
+            "Canopy, payment receipt khol do",
+            "Canopy, train booking khojo",
+            "Canopy, train booking dhundho",
+            "Canopy, payment history Scroll Karo",
+            "Canopy, dikhao order status",
+        ))
+
+    def test_guards_still_ask_in_all_three_languages(self) -> None:
+        self.assert_asks((
+            # Send or delete carried by the object, including behind an earlier pay word.
+            "Canopy, show the delete payment button",
+            "Canopy, open send money",
+            "Canopy, payment karke receipt bhejne wala button dikhao",
+            "Canopy, order delete karke status dikhao",
+            "Canopy, paise bhej ke receipt dikhao",
+            "कैनोपी, ऑर्डर हटाकर स्टेटस दिखाओ",
+            "कैनोपी, पैसे भेज के रसीद दिखाओ",
+            # Chained actions without a conjunction.
+            "Canopy, payment karke receipt dikhao",
+            "Canopy, payment karke scroll karo",
+            "कैनोपी, पेमेंट करके रसीद दिखाओ",
+            # Compound.
+            "Canopy, order status dikhao aur payment karo",
+            "कैनोपी, ऑर्डर स्टेटस दिखाओ और पेमेंट करो",
+            # Negation anywhere before the closing verb.
+            "Canopy, order status mat dikhao",
+            "Canopy, payment receipt nahi kholo",
+            "कैनोपी, ऑर्डर स्टेटस मत दिखाओ",
+            # Credentials.
+            "Canopy, UPI PIN dikhao",
+            "Canopy, password kholo",
+            "कैनोपी, ओटीपी दिखाओ",
+        ))
+
+
 class TestMultilingualStopsAndCorrections(unittest.TestCase):
     def test_expanded_stop_variants_match_in_all_three_scripts(self) -> None:
         for phrase in (
