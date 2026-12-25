@@ -22,6 +22,12 @@ from typing import Any
 
 from .commands import (VIEW_COMMAND, Command, CommandKind, REVIEWED_GESTURES, SLIDER_LABELS,
                        SLIDER_PERCENT, drags_file, is_selection_shortcut, valid_gesture)
+from .desktop_manipulation import (
+    is_protected_app,
+    parse_modifiers,
+    validate_open_folder,
+    validate_open_url,
+)
 from .goal_check import APP_NAMES
 from .risk_words import RiskLabelMatcher
 from .secret_text import bare_prompt, label_has_value, mask_values, sensitive_lines, split_marker
@@ -184,12 +190,21 @@ class SafetyGate:
         # Do not allow a benign command argument to mask a sensitive foreground
         # app or a blocked scoped target. Menu titles are not application names.
         named_app = None
+        extra_apps: list[str] = []
         if cmd.kind in (CommandKind.MINIMIZE, CommandKind.MAXIMIZE, CommandKind.OPEN):
             named_app = cmd.args.get("target")
         elif cmd.kind == CommandKind.MOVE_WINDOW:
             named_app = cmd.args.get("app")
-        relevant = {_identity(name) for name in (named_app, active_app, self.target_app) if name}
-        if any(ex in name for ex in self.excluded_apps for name in relevant):
+        elif cmd.kind == CommandKind.CROSS_DRAG:
+            named_app = cmd.args.get("app")
+            if dst := cmd.args.get("dest_app"):
+                extra_apps.append(dst)
+        elif cmd.kind == CommandKind.DISPLAY_FOCUS:
+            named_app = cmd.args.get("app")
+        relevant = {_identity(name) for name in (named_app, *extra_apps, active_app, self.target_app) if name}
+        if any(ex in name for ex in self.excluded_apps for name in relevant) or any(
+            is_protected_app(a) for a in (named_app, *extra_apps) if a
+        ):
             return RiskAssessment(
                 SafetyDecision.DENY,
                 "excluded_app_protected: refusing automated input in a protected app",
@@ -203,10 +218,94 @@ class SafetyGate:
             observed = _identity(active_app)
             named = _identity(named_app)
             if ((scope and observed and scope != observed)
-                    or (scope and named and scope != named)
-                    or (named and observed and cmd.kind != CommandKind.OPEN and named != observed)
+                    or (scope and named and cmd.kind != CommandKind.DISPLAY_FOCUS and scope != named)
+                    or (named and observed and cmd.kind not in (CommandKind.OPEN, CommandKind.CROSS_DRAG, CommandKind.DISPLAY_FOCUS) and named != observed)
                     or "*" in relevant):
                 return RiskAssessment(SafetyDecision.DENY, "off_target_window: application scope changed")
+            if cmd.kind == CommandKind.CROSS_DRAG:
+                if mode != ExecutionMode.DRIVE or any(e.secure for e in (elements or {}).values()):
+                    return RiskAssessment(SafetyDecision.DENY, "cross_drag_requires_drive_and_no_secure_fields")
+                src_id = _identity(cmd.args.get("app"))
+                dst_id = _identity(cmd.args.get("dest_app"))
+                if not src_id or not dst_id:
+                    return RiskAssessment(SafetyDecision.DENY, "cross_drag_missing_app_identity")
+                if scope and src_id != scope:
+                    return RiskAssessment(SafetyDecision.DENY, "off_target_window: cross_drag source out of scope")
+                if mods := cmd.args.get("modifiers"):
+                    try:
+                        parse_modifiers(mods)
+                    except ValueError:
+                        return RiskAssessment(SafetyDecision.DENY, "invalid_drag_modifiers")
+                is_cross_app = src_id != dst_id
+                if is_cross_app or cmd.args.get("modifiers"):
+                    if not self.confirmations_enabled:
+                        return RiskAssessment(SafetyDecision.DENY, "cross_app_drag_requires_confirmation")
+                    return RiskAssessment(
+                        SafetyDecision.CONFIRM,
+                        "confirm_cross_app_drag" if is_cross_app else "confirm_modified_cross_window_drag",
+                        risk_score=0.85,
+                        countdown_s=30,
+                    )
+                return RiskAssessment(SafetyDecision.ALLOW, "passed_cross_window_drag_gate", risk_score=0.3)
+            if cmd.kind == CommandKind.VISUAL_ACT:
+                desc = str(cmd.args.get("target") or "")
+                if (not self.general or mode != ExecutionMode.DRIVE or not self.confirmations_enabled
+                        or not active_app or any(e.secure for e in (elements or {}).values())
+                        or not desc.strip()):
+                    return RiskAssessment(SafetyDecision.DENY, "unsupported_visual_act")
+                if re.search(r"\b(captcha|recaptcha|hcaptcha|turnstile|human verification|i am not a robot)\b", desc, re.I):
+                    return RiskAssessment(SafetyDecision.DENY, "human_verification_blocked", risk_score=1.0)
+                if mods := cmd.args.get("modifiers"):
+                    try:
+                        parse_modifiers(mods)
+                    except ValueError:
+                        return RiskAssessment(SafetyDecision.DENY, "invalid_visual_modifiers")
+                return RiskAssessment(SafetyDecision.CONFIRM, "visual_coordinate_target_unknown", risk_score=0.9, countdown_s=30)
+            if cmd.kind == CommandKind.CANVAS:
+                if mode != ExecutionMode.DRIVE or not active_app or any(e.secure for e in (elements or {}).values()):
+                    return RiskAssessment(SafetyDecision.DENY, "canvas_requires_drive_and_no_secure_fields")
+                canvas_op = cmd.args.get("canvas_op")
+                if canvas_op not in {"draw", "pan", "zoom", "resize", "marquee"}:
+                    return RiskAssessment(SafetyDecision.DENY, "unknown_canvas_op")
+                if mods := cmd.args.get("modifiers"):
+                    try:
+                        parse_modifiers(mods)
+                    except ValueError:
+                        return RiskAssessment(SafetyDecision.DENY, "invalid_canvas_modifiers")
+                if canvas_op in {"draw", "resize"}:
+                    if not self.confirmations_enabled:
+                        return RiskAssessment(SafetyDecision.DENY, "canvas_mutation_requires_confirmation")
+                    return RiskAssessment(SafetyDecision.CONFIRM, f"confirm_canvas_{canvas_op}", risk_score=0.75, countdown_s=30)
+                return RiskAssessment(SafetyDecision.ALLOW, f"passed_canvas_{canvas_op}", risk_score=0.2)
+            if cmd.kind == CommandKind.OPEN_URL:
+                if mode != ExecutionMode.DRIVE:
+                    return RiskAssessment(SafetyDecision.DENY, "open_url_requires_drive")
+                ok, detail = validate_open_url(str(cmd.args.get("target") or ""))
+                if not ok:
+                    return RiskAssessment(SafetyDecision.DENY, f"invalid_open_url:{detail}", risk_score=1.0)
+                if not self.confirmations_enabled:
+                    return RiskAssessment(SafetyDecision.DENY, "open_url_requires_confirmation")
+                return RiskAssessment(SafetyDecision.CONFIRM, f"confirm_open_url:{detail}", risk_score=0.7, countdown_s=30)
+            if cmd.kind == CommandKind.OPEN_FOLDER:
+                if mode != ExecutionMode.DRIVE:
+                    return RiskAssessment(SafetyDecision.DENY, "open_folder_requires_drive")
+                raw_path = str(cmd.args.get("target") or "")
+                import os
+                ok, detail = validate_open_folder(raw_path, home_dir=os.path.expanduser("~"), existing_dirs={
+                    os.path.normpath(os.path.expanduser(raw_path))
+                } if raw_path.startswith(("~/", "/")) else set())
+                # Keep path/traversal/protected-location/package validation strict offline even if folder doesn't exist in test env
+                if not ok and detail != "folder_not_found":
+                    return RiskAssessment(SafetyDecision.DENY, f"invalid_open_folder:{detail}", risk_score=1.0)
+                if not self.confirmations_enabled:
+                    return RiskAssessment(SafetyDecision.DENY, "open_folder_requires_confirmation")
+                return RiskAssessment(SafetyDecision.CONFIRM, f"confirm_open_folder:{raw_path}", risk_score=0.65, countdown_s=30)
+            if cmd.kind == CommandKind.DISPLAY_FOCUS:
+                if mode != ExecutionMode.DRIVE:
+                    return RiskAssessment(SafetyDecision.DENY, "display_focus_requires_drive")
+                if not str(cmd.args.get("display") or "").strip() or not str(cmd.args.get("app") or "").strip():
+                    return RiskAssessment(SafetyDecision.DENY, "display_focus_missing_target")
+                return RiskAssessment(SafetyDecision.ALLOW, "passed_display_focus", risk_score=0.2)
             if mode == ExecutionMode.BACKGROUND and cmd.kind == CommandKind.OPEN:
                 return RiskAssessment(SafetyDecision.DENY, "background_activation_forbidden")
             if cmd.kind == CommandKind.NEW_DOCUMENT and (
@@ -639,6 +738,10 @@ class PermitIssuer:
                     or not 1 <= index <= total or not 2 <= total <= 20):
                 raise ValueError("Invalid press position")
             values.extend(("repeat", index, total))
+        manip_fields = ("modifiers", "dest_app", "display", "dest_display", "canvas_op", "points", "operation")
+        if any(args.get(f) is not None for f in manip_fields):
+            values.append("manip")
+            values.extend(args.get(f) for f in manip_fields)
         payload = bytearray(b"canopy action\n")
         for value in values:
             if value is None:

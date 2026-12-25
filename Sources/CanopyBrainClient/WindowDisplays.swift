@@ -84,6 +84,14 @@ public enum DisplayCoordinateTransform {
         CGPoint(x: point.x, y: primaryTop - point.y)
     }
 
+    public static func axPointToDisplayLocal(_ point: CGPoint, displayBounds: CGRect) -> CGPoint {
+        CGPoint(x: point.x - displayBounds.minX, y: point.y - displayBounds.minY)
+    }
+
+    public static func displayLocalPointToAX(_ point: CGPoint, displayBounds: CGRect) -> CGPoint {
+        CGPoint(x: displayBounds.minX + point.x, y: displayBounds.minY + point.y)
+    }
+
     public static func axToDisplayLocal(_ rect: CGRect, displayBounds: CGRect) -> CGRect {
         CGRect(
             x: rect.minX - displayBounds.minX,
@@ -210,6 +218,88 @@ public enum DisplayCoordinateTransform {
             height: abs(l2.y - l1.y)
         )
         return displayLocalToAX(local, displayBounds: displayBounds)
+    }
+
+    public static func axPointToBackingPixel(
+        _ axPoint: CGPoint,
+        displayBounds: CGRect,
+        scale: CGFloat,
+        rotationDegrees: Int = 0,
+        cropOriginPx: CGPoint = .zero
+    ) -> CGPoint {
+        let local = axPointToDisplayLocal(axPoint, displayBounds: displayBounds)
+        let raw = displayLocalPointToBackingPixel(
+            local,
+            displaySizePt: displayBounds.size,
+            scale: scale,
+            rotationDegrees: rotationDegrees
+        )
+        return CGPoint(x: raw.x - cropOriginPx.x, y: raw.y - cropOriginPx.y)
+    }
+
+    public static func backingPixelToAXPoint(
+        _ pixelPoint: CGPoint,
+        displayBounds: CGRect,
+        scale: CGFloat,
+        rotationDegrees: Int = 0,
+        cropOriginPx: CGPoint = .zero
+    ) -> CGPoint {
+        let adjusted = CGPoint(x: pixelPoint.x + cropOriginPx.x, y: pixelPoint.y + cropOriginPx.y)
+        let local = backingPixelPointToDisplayLocal(
+            adjusted,
+            displaySizePt: displayBounds.size,
+            scale: scale,
+            rotationDegrees: rotationDegrees
+        )
+        return displayLocalPointToAX(local, displayBounds: displayBounds)
+    }
+
+    /// Maps normalized `[0, 1]` coordinates onto a specific display's global AX point space,
+    /// optionally clamping inside its safe `workArea` (respecting menu bar, Dock, and notch).
+    public static func normalizedToAXPoint(
+        nx: Double,
+        ny: Double,
+        on display: WindowDisplay,
+        withinWorkArea: Bool = true
+    ) -> CGPoint? {
+        guard nx.isFinite, ny.isFinite, (0.0...1.0).contains(nx), (0.0...1.0).contains(ny) else {
+            return nil
+        }
+        let area = withinWorkArea ? display.workArea : display.bounds
+        guard !area.isEmpty, area.width > 0, area.height > 0 else { return nil }
+        return CGPoint(
+            x: area.minX + CGFloat(nx) * area.width,
+            y: area.minY + CGFloat(ny) * area.height
+        )
+    }
+
+    /// Converts an image pixel inside a captured display or window image directly into global AX points
+    /// and verifies containment inside both the window bounds and target display bounds.
+    public static func imagePixelToAXPoint(
+        _ pixelPoint: CGPoint,
+        imageSizePx: CGSize,
+        windowBounds: CGRect,
+        display: WindowDisplay,
+        windowCrop: CGRect? = nil,
+        imageContent: CGRect? = nil
+    ) -> CGPoint? {
+        let scope = WindowCaptureScope(
+            pid: 1,
+            bundle: "canopy.transform",
+            windowID: 1,
+            bounds: windowBounds,
+            display: display.displayGeometry
+        )
+        guard let point = scope.axPoint(
+            fromImagePixel: pixelPoint,
+            imageSizePx: imageSizePx,
+            windowCrop: windowCrop,
+            imageContent: imageContent
+        ) else {
+            return nil
+        }
+        guard display.bounds.contains(point) else { return nil }
+        return point
     }
 
     /// Snaps a point-space rect onto the destination display's physical backing-pixel grid.
@@ -357,6 +447,71 @@ public struct WindowDisplay: Equatable, Sendable {
             rotationDegrees: rotationDegrees,
             cropOriginPx: cropOriginPx
         )
+    }
+
+    public func axPointToBackingPixel(_ point: CGPoint, cropOriginPx: CGPoint = .zero) -> CGPoint {
+        DisplayCoordinateTransform.axPointToBackingPixel(
+            point,
+            displayBounds: bounds,
+            scale: scale,
+            rotationDegrees: rotationDegrees,
+            cropOriginPx: cropOriginPx
+        )
+    }
+
+    public func backingPixelToAXPoint(_ pixel: CGPoint, cropOriginPx: CGPoint = .zero) -> CGPoint {
+        DisplayCoordinateTransform.backingPixelToAXPoint(
+            pixel,
+            displayBounds: bounds,
+            scale: scale,
+            rotationDegrees: rotationDegrees,
+            cropOriginPx: cropOriginPx
+        )
+    }
+
+    /// Returns true if `point` lies inside this display's bounds and outside any hardware notch cutout.
+    public func containsPointSafely(_ point: CGPoint) -> Bool {
+        guard point.x.isFinite, point.y.isFinite, bounds.contains(point) else { return false }
+        guard safeAreaInsets.hasNotch, safeAreaInsets.top > 0 else { return true }
+        let topBandMaxY = bounds.minY + safeAreaInsets.top
+        if point.y < topBandMaxY {
+            // Inside the top notch band: allow only the left/right auxiliary menu areas when known,
+            // otherwise exclude the top notch band entirely.
+            if !safeAreaInsets.auxiliaryTopLeft.isEmpty || !safeAreaInsets.auxiliaryTopRight.isEmpty {
+                return safeAreaInsets.auxiliaryTopLeft.contains(point) || safeAreaInsets.auxiliaryTopRight.contains(point)
+            }
+            return false
+        }
+        return true
+    }
+
+    /// Resolves the single display matching `id`, never falling back to primary.
+    public static func resolveDisplay(id: UInt32, in displays: [Self]) -> DisplayResolution {
+        guard id != 0 else { return .unavailable("Display ID must be non-zero.") }
+        let matches = displays.enumerated().filter { $0.element.id == id }
+        if matches.count == 1, let match = matches.first {
+            return .resolved(match.element, index: match.offset)
+        }
+        if matches.count > 1 {
+            return .ambiguous("Multiple displays share display ID \(id).")
+        }
+        return .unavailable("Display ID \(id) is not connected.")
+    }
+
+    /// Resolves the single display containing a global AX point, never falling back to primary.
+    public static func resolveDisplay(atAXPoint point: CGPoint, in displays: [Self]) -> DisplayResolution {
+        guard !displays.isEmpty else { return .unavailable("No displays available.") }
+        guard point.x.isFinite, point.y.isFinite else {
+            return .unavailable("Point coordinates must be finite.")
+        }
+        let matches = displays.enumerated().filter { $0.element.bounds.contains(point) }
+        if matches.count == 1, let match = matches.first {
+            return .resolved(match.element, index: match.offset)
+        }
+        if matches.count > 1 {
+            return .ambiguous("Point falls inside multiple overlapping displays.")
+        }
+        return .unavailable("Point does not lie on any connected display.")
     }
 
     /// Stable, deterministic hash across display IDs, bounds, workAreas, scales, rotations, and Spaces.
