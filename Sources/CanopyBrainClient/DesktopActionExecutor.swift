@@ -67,6 +67,14 @@ package struct EditDestination<Window: Equatable>: Equatable {
     }
 }
 
+/// A retained AX handle for read-only comparison off the main actor.
+package struct WindowReadTarget: @unchecked Sendable {
+    package let pid: pid_t
+    fileprivate let window: AXUIElement
+
+    package func matches(_ candidate: AXUIElement) -> Bool { CFEqual(window, candidate) }
+}
+
 /// A submission binds to a process and an AX window, never just a bundle name.
 /// A missing window can identify an app for Open but cannot authorize field edits.
 public struct DesktopTarget: Equatable {
@@ -82,6 +90,8 @@ public struct DesktopTarget: Equatable {
         self.bundle = bundle
         self.window = window
     }
+
+    package var readTarget: WindowReadTarget? { window.map { WindowReadTarget(pid: pid, window: $0) } }
 
     @MainActor public static func foreground() -> Self? {
         guard let app = NSWorkspace.shared.frontmostApplication, app.isActive, !app.isTerminated,

@@ -674,7 +674,8 @@ public actor BrainConnection {
                                windowShared: Bool = false,
                                sharing: SharingChoices = SharingChoices(),
                                observation: DesktopObservation? = nil,
-                               lesson: LessonEvidence? = nil) async throws {
+                               lesson: LessonEvidence? = nil,
+                               windowText: String? = nil) async throws {
         let encoded = try JSONEncoder().encode(elements)
         let jsonArray = try JSONSerialization.jsonObject(with: encoded)
         var data: [String: Any] = ["elements": jsonArray]
@@ -697,6 +698,7 @@ public actor BrainConnection {
             if binding.isRevoked { data["scope_revoked"] = true }
         }
         if let observation { addObservationMetadata(observation, to: &data) }
+        if screenAuthorized == true, windowShared, let windowText { data["window_text"] = windowText }
         lesson?.add(to: &data)
         try await sendEnvelope(type: "ax.elements", data: data)
     }
@@ -736,7 +738,8 @@ public actor BrainConnection {
                                   screenAuthorized: Bool? = nil,
                                   windowShared: Bool = false,
                                   sharing: SharingChoices = SharingChoices(),
-                                  lesson: LessonEvidence? = nil) async throws {
+                                  lesson: LessonEvidence? = nil,
+                                  windowText: String? = nil) async throws {
         var data: [String: Any] = ["request_id": id]
         if let micAuthorized { data["mic_authorized"] = micAuthorized }
         if let screenAuthorized { data["screen_authorized"] = screenAuthorized }
@@ -763,6 +766,7 @@ public actor BrainConnection {
         lesson?.add(to: &data)
         // A distinct type also keeps older helpers from treating unverified text as ready.
         let pending = screenAuthorized == true && observation != nil && frame == nil && frameSequence == nil
+        if pending, windowShared, let windowText { data["window_text"] = windowText }
         try await sendEnvelope(type: pending ? "ax.text.pending" : "ax.result", data: data)
         if observation != nil, let frame, !Task.isCancelled {
             try await sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq)
