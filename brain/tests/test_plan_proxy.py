@@ -6,7 +6,10 @@ import errno
 import socket
 import ssl
 import struct
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlsplit
 
@@ -186,6 +189,51 @@ class PlanProxyTests(unittest.IsolatedAsyncioTestCase):
                 _, writer, _ = await request(server, b"CONNECT api.openai.com:443")
                 writer.close()
             self.assertLess(await asyncio.wait_for(child.wait(), 2), 0)
+
+    async def test_only_an_ordinary_close_lets_codex_save(self):
+        child = """
+import pathlib, signal, sys, time
+saved, mode = pathlib.Path(sys.argv[1]), sys.argv[2]
+def term(*_):
+    if mode == "term": saved.write_text("saved"); sys.exit()
+signal.signal(signal.SIGTERM, term)
+print("ready", flush=True)
+sys.stdin.read()
+if mode == "eof": time.sleep(0.1); saved.write_text("saved"); sys.exit()
+while True: time.sleep(1)
+"""
+        for mode, ending, survives in (
+            ("eof", "close", True), ("term", "close", True), ("stuck", "close", False), ("eof", "cancel", False),
+            ("eof", "kill", False), ("eof", "refuse", False), ("eof", "turn", False), ("term", "turn", False),
+        ):
+            with self.subTest(mode=mode, ending=ending), tempfile.TemporaryDirectory() as folder:
+                saved = Path(folder) / "auth.json"
+                async with proxy.PlanProxy() as server:
+                    process = await server.spawn(sys.executable, "-c", child, str(saved), mode, stdin=asyncio.subprocess.PIPE,
+                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                 start_new_session=True)
+                    transport = codex.SubprocessCodexTransport(process, server)
+                    self.assertEqual(await asyncio.wait_for(transport.recv_line(), 5), "ready")
+                    client = codex.CodexAppServerClient(transport)
+                    started = asyncio.get_running_loop().time()
+                    if ending == "kill":
+                        transport.kill()
+                    elif ending == "refuse":
+                        with self.assertLogs(proxy._LOG):
+                            server._refuse("other.invalid")
+                    elif ending == "turn":
+                        client.turn_requested = True
+                    closing = asyncio.create_task(client.aclose())
+                    if ending == "cancel":
+                        await asyncio.sleep(0.03)
+                        self.assertTrue(server.active)
+                        closing.cancel()
+                    await asyncio.wait({closing})
+                    self.assertEqual(closing.cancelled(), ending == "cancel")
+                    self.assertLess(asyncio.get_running_loop().time() - started, 1.8)
+                    self.assertIsNotNone(process.returncode)
+                    self.assertFalse(server.active)
+                    self.assertEqual(saved.exists(), survives)
 
     async def test_session_auth_and_shutdown(self):
         async with proxy.PlanProxy() as first:

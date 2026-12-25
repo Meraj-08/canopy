@@ -838,31 +838,46 @@ class SubprocessCodexTransport:
         if self._closed:
             return
         self._closed = True
-        if self._proxy is not None:
-            await self._proxy.aclose()
+        try:
+            # A stopped proxy means kill() or a refused host: no more time for Codex.
+            if self._proxy is None or self._proxy.active:
+                await self._finish_process()
+        finally:
+            if self._proxy is not None:
+                await self._proxy.aclose()  # Kills Codex if it is still running.
+            self._close_stdin()
+        if self._stderr_drain is not None:
+            self._stderr_drain.cancel()
+            await asyncio.wait({self._stderr_drain})  # Unlike awaiting it, this never hides a Stop.
+
+    def _close_stdin(self) -> None:
         if self._proc.stdin is not None:
             try:
                 self._proc.stdin.close()
             except OSError:
                 pass
-        if self._proc.returncode is None:
+
+    async def _finish_process(self) -> None:
+        """Let Codex save a token refresh. Its connection stays open meanwhile.
+
+        Stay well inside the two seconds after which the app kills this helper
+        and could leave Codex behind.
+        """
+        self._close_stdin()
+        if self._proc.returncode is not None:
+            return
+        try:
+            await within(0.4, self._proc.wait())
+        except asyncio.TimeoutError:
             try:
-                await within(0.4, self._proc.wait())
+                self._proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await within(0.6, self._proc.wait())
             except asyncio.TimeoutError:
-                try:
-                    self._proc.terminate()
-                except ProcessLookupError:
-                    pass
-                try:
-                    # A token refresh may be finishing. Stay well inside the two seconds
-                    # after which the app kills this helper and could leave Codex behind.
-                    await within(0.6, self._proc.wait())
-                except asyncio.TimeoutError:
-                    _kill_process_group(self._proc)
-                    await self._proc.wait()
-        if self._stderr_drain is not None:
-            self._stderr_drain.cancel()
-            await asyncio.wait({self._stderr_drain})  # Unlike awaiting it, this never hides a Stop.
+                _kill_process_group(self._proc)
+                await self._proc.wait()
 
 
 class CodexAppServerClient:
@@ -876,6 +891,7 @@ class CodexAppServerClient:
         self._notifications: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
         self._server_requests: list[tuple[Any, str]] = []
         self.tool_event_seen = False
+        self.turn_requested = False
         self.turn_started = False
         self.response_completed = False
         self._write_lock = asyncio.Lock()
@@ -1058,6 +1074,9 @@ class CodexAppServerClient:
         if self._closed:
             return
         self._closed = True
+        if self.turn_requested and isinstance(self._transport, SubprocessCodexTransport):
+            # Nothing watches for tool calls after this, and more time could mean another paid request.
+            self._transport.kill()
         self._reader_task.cancel()
         try:
             await asyncio.wait({self._reader_task})  # Unlike awaiting it, this never hides a Stop.
@@ -1789,6 +1808,7 @@ class CodexSubscriptionAdapter:
 
             client.turn_started = False
             client.response_completed = False
+            client.turn_requested = True
             turn_params = _planner_turn(thread_id, model, input_items)
             try:
                 turn_resp = await client.request(
