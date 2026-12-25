@@ -56,7 +56,7 @@ enum PanelDraftGate {
 
 /// The execution modes the workspace already offers, with the labels the panel shows.
 enum PanelExecutionChoices {
-    static let modes: [BrainExecutionMode] = [.guide, .background, .drive]
+    static let modes: [BrainExecutionMode] = [.dryRun, .guide, .background, .drive]
 
     static func title(_ mode: BrainExecutionMode) -> String {
         switch mode {

@@ -352,6 +352,33 @@ jobs:
             echo "- \`SHA256SUMS\` (SHA-256 checksums)"
           } > "$RUNNER_TEMP/release-body.md"
 
+      - name: Remove stale assets from existing draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          err="$(mktemp)"
+          if is_draft="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>"$err")"; then
+            if [[ "$is_draft" != "true" ]]; then
+              echo "Error: Refusing to delete assets from non-draft release '${TAG}'." >&2
+              rm -f "$err"
+              exit 1
+            fi
+            while IFS= read -r asset_name; do
+              [[ -z "$asset_name" ]] && continue
+              gh release delete-asset "$TAG" "$asset_name" --yes
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
+          else
+            if ! grep -qiE 'release not found|HTTP 404' "$err"; then
+              echo "Error: Failed to check draft release '${TAG}' before upload:" >&2
+              cat "$err" >&2
+              rm -f "$err"
+              exit 1
+            fi
+          fi
+          rm -f "$err"
+
       - name: Create draft GitHub release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:

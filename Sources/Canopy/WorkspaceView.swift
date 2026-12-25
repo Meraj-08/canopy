@@ -617,6 +617,7 @@ private struct WorkspaceComposer: View {
     private var modePicker: some View {
         Menu {
             Picker("Mode", selection: Binding(get: { session.activeMode }, set: { session.selectMode($0) })) {
+                Text("Preview · No edits").tag(BrainExecutionMode.dryRun)
                 Text("Guide · No edits").tag(BrainExecutionMode.guide)
                 Text("Background · Act in target").tag(BrainExecutionMode.background)
                 Text("Drive · Allow focus changes").tag(BrainExecutionMode.drive)

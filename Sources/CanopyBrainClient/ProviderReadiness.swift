@@ -69,6 +69,7 @@ public enum RouteOwnership: String, CaseIterable, Codable, Sendable, Equatable {
     case localRuntime = "Local runtime (this Mac)"
     case userAPIAccount = "User API account"
     case userOwnedSubscription = "User-owned subscription host"
+    case unknown = "Unknown"
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
@@ -78,10 +79,7 @@ public enum RouteOwnership: String, CaseIterable, Codable, Sendable, Equatable {
         } else if raw.hasPrefix("Built-in ") && raw.hasSuffix("simulation") {
             self = .noModel
         } else {
-            throw DecodingError.dataCorruptedError(
-                in: container,
-                debugDescription: "Unknown RouteOwnership value: \(raw)"
-            )
+            self = .unknown
         }
     }
 }
@@ -102,10 +100,7 @@ public enum RouteCostBasis: String, CaseIterable, Codable, Sendable, Equatable {
         } else if raw.hasPrefix("$0.00 ") && raw.hasSuffix("(offline simulation)") {
             self = .zeroDirect
         } else {
-            throw DecodingError.dataCorruptedError(
-                in: container,
-                debugDescription: "Unknown RouteCostBasis value: \(raw)"
-            )
+            self = .unpriceable
         }
     }
 }
@@ -115,6 +110,28 @@ public struct RouteCostDetail: Codable, Sendable, Equatable {
     public let inputPer1MTokensUSD: Double?
     public let outputPer1MTokensUSD: Double?
     public let summary: String
+
+    private enum CodingKeys: String, CodingKey {
+        case basis, inputPer1MTokensUSD, outputPer1MTokensUSD, summary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawBasis = try container.decode(String.self, forKey: .basis)
+        let decodedBasis = try container.decode(RouteCostBasis.self, forKey: .basis)
+        let knownLegacyCost = rawBasis.hasPrefix("$0.00 ") && rawBasis.hasSuffix("(offline simulation)")
+        let recognized = RouteCostBasis(rawValue: rawBasis) != nil || knownLegacyCost
+        self.basis = decodedBasis
+        if recognized {
+            self.inputPer1MTokensUSD = try container.decodeIfPresent(Double.self, forKey: .inputPer1MTokensUSD)
+            self.outputPer1MTokensUSD = try container.decodeIfPresent(Double.self, forKey: .outputPer1MTokensUSD)
+            self.summary = try container.decode(String.self, forKey: .summary)
+        } else {
+            self.inputPer1MTokensUSD = nil
+            self.outputPer1MTokensUSD = nil
+            self.summary = "Unknown cost"
+        }
+    }
 
     public init(
         basis: RouteCostBasis,
@@ -630,6 +647,13 @@ public enum RouteReadinessEvaluator {
                 disclosedVersion: version
             )
             return updated
+        }
+
+        if route.ownership == .unknown {
+            return stamp(
+                .blocked,
+                "Saved route ownership is unrecognized; this route is unavailable."
+            )
         }
 
         if route.ownership == .noModel && route.providerSpec.isEmpty {

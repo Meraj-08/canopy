@@ -145,6 +145,18 @@ cat > "$SERVER_DIR/releases/tags/v1.0.3" <<JSON
 }
 JSON
 
+cat > "$SERVER_DIR/releases/tags/v1.0.4" <<JSON
+{
+  "tag_name": "v1.0.4",
+  "draft": false,
+  "assets": [
+    {"name": "Canopy-1.0.4-${ARCH}.dmg", "browser_download_url": "${BASE_URL}/download/v1.0.0/${DMG_NAME}"},
+    {"name": "Canopy-1.0.4-${ARCH}-adhoc.dmg", "browser_download_url": "${BASE_URL}/download/v1.0.0/${DMG_NAME}"},
+    {"name": "SHA256SUMS", "browser_download_url": "${BASE_URL}/download/v1.0.0/SHA256SUMS"}
+  ]
+}
+JSON
+
 /usr/bin/python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$SERVER_DIR" >/dev/null 2>&1 &
 SERVER_PID=$!
 
@@ -272,6 +284,15 @@ if [[ "$RC10" -ne 0 && "$OUT10" == *"Apple silicon (arm64) only"* && "$OUT10" ==
     pass "Intel (x86_64) reports Apple-silicon-only prebuilt downloads clearly"
 else
     fail "Intel error message test failed (rc=$RC10): $OUT10"
+fi
+
+# Test 11: Ambiguous multiple matching DMGs are refused instead of picking the first.
+OUT11="$(HOME="$HOME9" CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
+    bash "$INSTALL_SH" --version v1.0.4 --install-dir "$INSTALL9" 2>&1)" && RC11=0 || RC11=$?
+if [[ "$RC11" -ne 0 && "$OUT11" == *"Multiple Canopy DMGs matched"* ]]; then
+    pass "ambiguous matching DMGs refused"
+else
+    fail "ambiguous DMG test failed (rc=$RC11): $OUT11"
 fi
 
 echo "Summary: ${PASS_COUNT} pass, ${FAIL_COUNT} fail"

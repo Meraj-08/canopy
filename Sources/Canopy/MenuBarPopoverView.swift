@@ -74,6 +74,7 @@ public struct MenuBarPopoverView: View {
             }
 
             Picker("Mode", selection: $executionMode) {
+                Text("Preview").tag(BrainExecutionMode.dryRun)
                 Text("Guide").tag(BrainExecutionMode.guide)
                 Text("Background").tag(BrainExecutionMode.background)
                 Text("Drive").tag(BrainExecutionMode.drive)

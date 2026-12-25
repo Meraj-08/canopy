@@ -273,19 +273,28 @@ function run(argv) {
     throw new Error("Release is missing SHA256SUMS. Refusing to install without checksum verification.");
   }
 
-  var selected = null;
+  var archMatches = [];
   for (var j = 0; j < dmgCandidates.length; j++) {
     if (dmgCandidates[j].name.toLowerCase().indexOf(hostArch) !== -1) {
-      selected = dmgCandidates[j];
-      break;
+      archMatches.push(dmgCandidates[j]);
     }
   }
-  if (!selected) {
+  var selected = null;
+  if (archMatches.length > 1) {
+    throw new Error("Multiple Canopy DMGs matched " + hostArch + " in release '" + tag + "'. Refusing ambiguous download.");
+  } else if (archMatches.length === 1) {
+    selected = archMatches[0];
+  } else {
+    var universalMatches = [];
     for (var k = 0; k < dmgCandidates.length; k++) {
       if (dmgCandidates[k].name.toLowerCase().indexOf("universal") !== -1) {
-        selected = dmgCandidates[k];
-        break;
+        universalMatches.push(dmgCandidates[k]);
       }
+    }
+    if (universalMatches.length > 1) {
+      throw new Error("Multiple universal Canopy DMGs matched in release '" + tag + "'. Refusing ambiguous download.");
+    } else if (universalMatches.length === 1) {
+      selected = universalMatches[0];
     }
   }
   if (!selected) {
