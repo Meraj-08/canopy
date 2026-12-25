@@ -26,6 +26,10 @@ def money(value: str) -> float:
     return amount
 
 
+def questions(count: int) -> str:
+    return f"{count} question{'' if count == 1 else 's'}"
+
+
 async def run(cases, provider, cap):
     results, spent = [], 0.0
     for case in cases:
@@ -39,7 +43,7 @@ async def run(cases, provider, cap):
         # A call whose cost never arrived still counts against the cap.
         spent += result["spent_usd"] + result["reserved_usd"]
         results.append(result)
-        print(f"{'pass' if result['passed'] else 'FAIL'}  {case.id:30} {result['status']}")
+        print(f"{'pass' if result['passed'] else 'FAIL'}  {case.id:36} {result['status']:12} {questions(result['approvals'])}")
         for problem in result["problems"]:
             print(f"      {problem}")
     return results, spent
@@ -60,12 +64,16 @@ def main() -> int:
     results, spent = asyncio.run(run(cases, args.provider, args.max_usd))
     groups = {name: [r for r in results if r["id"] in {c.id for c in group}]
               for name, group in (("everyday", EVERYDAY), ("hard", HARD))}
-    totals = {name: dict(passed=sum(r["passed"] for r in rows), run=len(rows), of=len(group))
+    totals = {name: dict(passed=sum(r["passed"] for r in rows), run=len(rows), of=len(group),
+                         questions=sum(r["approvals"] for r in rows),
+                         tasks_with_more_than_one=sum(r["approvals"] > 1 for r in rows))
               for (name, rows), group in zip(groups.items(), (EVERYDAY, HARD))}
     print()
     print(f"Measures: {MODEL if args.provider else SCRIPTED}")
     for name, total in totals.items():
-        print(f"{name}: {total['passed']} of {total['run']} run ({total['of']} in the suite)")
+        print(f"{name}: {total['passed']} of {total['run']} run ({total['of']} in the suite), "
+              f"{questions(total['questions'])} for the user, "
+              f"{total['tasks_with_more_than_one']} tasks with more than one")
     if args.provider:
         print(f"Spent or reserved: ${spent:.4f}")
     if args.json:

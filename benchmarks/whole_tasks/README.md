@@ -55,6 +55,16 @@ The simulated reviewer in the goal check knows the expected result: it says
 "complete", to check that Canopy does not rely on it alone. So the suite does
 not measure how well a real reviewer judges.
 
+## Questions for the user
+
+Each line also shows how many approval questions the task raised, and the last
+lines show the total for each group. `--json` has the same numbers as
+`approvals` for each task and `questions` in `totals`. The simulated person says
+yes unless a task says otherwise, but a real user has to answer each one.
+
+The count never decides a pass. A task that stops early asks less, so compare
+two versions only on tasks that pass in both.
+
 ## With a real model
 
 ```sh
