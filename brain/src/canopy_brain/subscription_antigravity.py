@@ -273,7 +273,7 @@ def build_login_plan(
     """Build an allowlisted official sign-in command for Antigravity CLI."""
     resolved = resolve_agy_binary(binary)
     if not resolved:
-        raise SubscriptionError("unavailable", "Antigravity CLI (`agy`) is not installed.")
+        raise SubscriptionError("unavailable", "Antigravity is not installed.")
     if terminal_acp_login:
         argv = (resolved, "acp", "--login")
         display = "agy acp --login"
@@ -320,7 +320,7 @@ async def check_auth_status(
             available=False,
             authenticated=False,
             code="unavailable",
-            detail="Antigravity CLI (`agy`) is not installed.",
+            detail="Antigravity is not installed.",
         )
 
     if command_runner is None or settings_path is None:
@@ -332,7 +332,7 @@ async def check_auth_status(
             available=False,
             authenticated=False,
             code="auth_required",
-            detail="Antigravity CLI is configured for Gemini API key mode; switch back to Google Account sign-in.",
+            detail="Antigravity is set to use an API key. Switch it back to Google sign-in.",
         )
 
     try:
@@ -351,7 +351,7 @@ async def check_auth_status(
             available=False,
             authenticated=False,
             code="unavailable",
-            detail="Could not execute Antigravity CLI to verify authentication status.",
+            detail="Canopy could not check the Antigravity sign-in.",
         )
 
     if rc == 0:
@@ -367,7 +367,7 @@ async def check_auth_status(
         available=True,
         authenticated=False,
         code="auth_required",
-        detail="Sign in to Antigravity with `agy login`.",
+        detail="Sign in to Antigravity with Google.",
     )
 
 
@@ -396,7 +396,7 @@ async def login(
     except SubscriptionError:
         raise
     except OSError:
-        raise SubscriptionError("unavailable", "Could not launch Antigravity CLI sign-in.") from None
+        raise SubscriptionError("unavailable", "Canopy could not open the Antigravity sign-in.") from None
 
     if rc != 0:
         raise SubscriptionError("auth_required", "Antigravity sign-in did not complete.")
@@ -632,7 +632,7 @@ def classify_acp_error(code: int | None, message: str = "") -> SubscriptionError
     if code == -32000 or _AUTH_ERROR_RE.search(message):
         return SubscriptionError(
             "auth_required",
-            "Antigravity requires Google Account sign-in (`agy login`).",
+            "Sign in to Antigravity with Google.",
         )
     if _QUOTA_ERROR_RE.search(message):
         return SubscriptionError(
@@ -960,7 +960,7 @@ class AntigravitySubscriptionAdapter:
             await self.discover()
         evidence = self._evidence
         if evidence is None or not evidence.available or evidence.identity is not Identity.SUBSCRIPTION:
-            raise SubscriptionError("auth_required", "Sign in with your Google Account via `agy login`.")
+            raise SubscriptionError("auth_required", "Sign in to Antigravity with Google.")
         if evidence.billing is not Billing.INCLUDED or not (
             evidence.no_paid_fallback or (
                 allow_provider_managed_billing is True and evidence.provider_managed_eligible is True

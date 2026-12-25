@@ -71,7 +71,7 @@ async def run_isolated_login(
     """Phase A: agy's own sign-in with the real HOME. `agy login` accepts no isolation flags."""
     resolved = resolve_agy_binary(binary)
     if not resolved:
-        raise SubscriptionError("unavailable", "Antigravity CLI (`agy`) is not installed.")
+        raise SubscriptionError("unavailable", "Antigravity is not installed.")
     with await AntigravityProfile.acquire(profile_base) as profile:
         profile.prepare()
         env = profile.environment()

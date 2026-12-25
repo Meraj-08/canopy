@@ -14,7 +14,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from canopy_brain import agy_bridge, agy_profile, connections, grok_profile, plan_profile
+from canopy_brain import (agy_bridge, agy_profile, connections, grok_profile, plan_profile,
+                          subscription_antigravity, subscription_grok)
 from canopy_brain.agy_bridge import AntigravityToolBridge
 from canopy_brain.agy_profile import AntigravityProfile
 from canopy_brain.grok_bridge import GrokToolBridge
@@ -62,6 +63,9 @@ def group_alive(pid):
         states = subprocess.run(["/bin/ps", "-o", "stat=", "-g", str(pid)], capture_output=True, text=True).stdout
         return any(not state.startswith("Z") for state in states.split())
     return True
+
+
+LEAK = "/Users/someone/.gemini/creds someone@example.invalid ya29.secret-token"
 
 
 class Folder(unittest.IsolatedAsyncioTestCase):
@@ -302,6 +306,45 @@ class SignInAndRemoval(Folder):
         self.assertEqual(self.personal.read_text(), "personal")
         self.script("exit 3")
         self.assertEqual(await self.sign_out(), ("unavailable", 1))
+
+    def assert_no_leak(self, *shown):
+        for text in shown:
+            for part in ("/Users/", "someone", "ya29", "agy login", "grok login"):
+                self.assertNotIn(part, text)
+
+    def assert_errors_are_fixed_sentences(self, classify):
+        for code, cause in ((-32000, ""), (None, "quota exceeded"), (None, "unauthorized"),
+                            (None, "account suspended"), (None, "unsupported model"), (1, "boom")):
+            shown = classify(code, f"{cause} {LEAK}").detail
+            self.assertEqual(shown, classify(code, cause).detail)
+            self.assert_no_leak(shown)
+
+    def test_antigravity_failures_never_show_what_agy_printed(self):
+        self.script(f"echo '{LEAK}'; echo '{LEAK}' >&2; exit 1")
+        code, reply = self.main("login")
+        self.assertEqual((code, reply["ok"]), (1, False))
+        report, status = asyncio.run(run_action("logout", "antigravity-acp", allow_cloud=True))
+        self.assertEqual((report["code"], status), ("unavailable", 1))
+        self.assert_no_leak(json.dumps(reply), json.dumps(report))
+        self.assert_errors_are_fixed_sentences(subscription_antigravity.classify_acp_error)
+
+    def test_grok_failures_never_show_what_grok_printed(self):
+        self.script(f"echo '{LEAK}'; echo '{LEAK}' >&2; exit 1")
+
+        async def leaky(argv, env, timeout):
+            done = subprocess.run(argv, env={**env, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+            self.assertIn(LEAK, done.stdout + done.stderr)
+            return done.returncode
+
+        with patch.object(subscription_grok, "resolve_grok_binary", return_value=str(self.binary)):
+            report, status = asyncio.run(run_action("login", "grok-acp", allow_cloud=True))
+            self.assertEqual((report["code"], status), ("tools_unverified", 1))
+            self.assertFalse(self.calls.exists())  # Paused: grok never starts.
+            with self.assertRaises(SubscriptionError) as caught:
+                asyncio.run(login(interactive_runner=leaky, env={"HOME": str(self.temp)}))
+        self.assertEqual(caught.exception.detail, "Grok sign-in did not finish.")
+        self.assert_no_leak(json.dumps(report), caught.exception.detail)
+        self.assert_errors_are_fixed_sentences(subscription_grok.classify_acp_error)
 
     async def test_a_hung_sign_out_is_stopped_and_never_reported_as_done(self):
         self.script(f"echo $$ > '{self.temp}/pid'\ntrap '' TERM\nwhile :; do /bin/sleep 0.1; done")

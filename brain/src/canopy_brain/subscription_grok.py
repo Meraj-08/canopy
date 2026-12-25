@@ -369,7 +369,7 @@ def build_login_plan(
     """
     resolved = resolve_grok_binary(binary)
     if not resolved:
-        raise SubscriptionError("unavailable", "Grok Build CLI (`grok`) is not installed.")
+        raise SubscriptionError("unavailable", "Grok is not installed.")
     if device_auth or no_browser:
         argv = (resolved, "login", "--device-auth")
         display = "grok login --device-auth"
@@ -417,7 +417,7 @@ async def check_auth_status(
             available=False,
             authenticated=False,
             code="unavailable",
-            detail="Grok Build CLI (`grok`) is not installed.",
+            detail="Grok is not installed.",
         )
 
     adapter = GrokSubscriptionAdapter(
@@ -452,7 +452,7 @@ async def check_auth_status(
         available=True,
         authenticated=False,
         code="auth_required",
-        detail="Sign in to Grok Build with `grok login --oauth`.",
+        detail="Sign in to Grok first.",
     )
 
 
@@ -481,10 +481,10 @@ async def login(
     except SubscriptionError:
         raise
     except OSError:
-        raise SubscriptionError("unavailable", "Could not launch Grok Build CLI sign-in.") from None
+        raise SubscriptionError("unavailable", "Canopy could not open the Grok sign-in.") from None
 
     if rc != 0:
-        raise SubscriptionError("auth_required", "Grok Build sign-in did not complete.")
+        raise SubscriptionError("auth_required", "Grok sign-in did not finish.")
 
     if verify_after:
         status = await check_auth_status(
@@ -680,7 +680,7 @@ def classify_acp_error(code: int | None, message: str = "") -> SubscriptionError
     if code == -32000 or _AUTH_ERROR_RE.search(message):
         return SubscriptionError(
             "auth_required",
-            "Grok Build requires subscription sign-in (`grok login --oauth`).",
+            "Sign in to Grok first.",
         )
     if _QUOTA_ERROR_RE.search(message):
         return SubscriptionError(
@@ -966,7 +966,7 @@ class GrokSubscriptionAdapter:
             await self.discover()
         evidence = self._evidence
         if evidence is None or not evidence.available or evidence.identity is not Identity.SUBSCRIPTION:
-            raise SubscriptionError("auth_required", "Sign in to Grok Build with `grok login --oauth`.")
+            raise SubscriptionError("auth_required", "Sign in to Grok first.")
         if evidence.billing is not Billing.INCLUDED or not (
             evidence.no_paid_fallback or (
                 allow_provider_managed_billing is True and evidence.provider_managed_eligible is True
