@@ -393,9 +393,12 @@ public final class ExecutionBroker {
     func returned(_ grant: Grant, result: DesktopResult, verifiedAppTransition: Bool = false, opensStep: Bool = false) {
         // A duplicate reply for a stopped goal must not settle a newer pending input.
         guard active == grant, receipts[grant.id]?.state == .dispatching else { return }
-        returned(grant, verified: result.verified || result.partialChange || result.dispatchCertainty == .notSent ||
-                    result.dispatchCertainty == .dispatched,
-                 advanceActivation: result.verified && verifiedAppTransition)
+        let settled = (result.verified && result.dispatchCertainty == .observedEffect)
+            || result.partialChange
+            || result.dispatchCertainty == .notSent
+            || (result.ok && !result.verified && result.dispatchCertainty == .dispatched)
+        returned(grant, verified: settled,
+                 advanceActivation: result.verified && result.dispatchCertainty == .observedEffect && verifiedAppTransition)
         settleInput(result, opens: opensStep)
     }
 
