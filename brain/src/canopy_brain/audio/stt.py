@@ -17,6 +17,7 @@ import os
 import struct
 import tempfile
 import time
+import unicodedata
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -139,17 +140,59 @@ def _local_transcription(segments: object) -> tuple[str, float | None]:
     return text, min(scores) if scores else None
 
 
+def stabilize_partial_text(previous: str, candidate: str) -> str:
+    """Return a monotonic preview update while preserving real corrections.
+
+    Normalizes Unicode to NFC so Devanagari combining marks stay intact, drops
+    control or replacement characters, suppresses backward truncation flicker
+    when a shorter window returns a prefix of ``previous``, and allows
+    substantive revisions (e.g. Hindi/Hinglish word corrections).
+    """
+    prev = " ".join(unicodedata.normalize("NFC", previous).split())
+    if not isinstance(candidate, str) or "\ufffd" in candidate:
+        return prev
+    cleaned = " ".join(unicodedata.normalize("NFC", candidate).split())
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return prev
+    if not cleaned:
+        return prev
+    if not prev or cleaned == prev:
+        return cleaned
+    if cleaned.startswith(prev):
+        return cleaned
+    if prev.startswith(cleaned):
+        return prev
+    return cleaned
+
+
 class LocalWhisperSTT:
     """Offline whisper.cpp subprocess STT with automatic temp-file deletion."""
 
     expected_model: WhisperModel | None = None
+    partial_timeout: float = 8.0
 
-    def __init__(self, binary_path: Path, model_path: Path, grammar_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        binary_path: Path,
+        model_path: Path,
+        grammar_path: Path | None = None,
+        *,
+        partial_timeout: float = 8.0,
+    ) -> None:
         self.binary_path = binary_path
         self.model_path = model_path
         self.grammar_path = grammar_path
+        self.partial_timeout = partial_timeout
 
-    async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16_000, language_hint: str = "auto") -> STTResult:
+    async def _run_whisper(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int,
+        language_hint: str,
+        timeout: float,
+        partial: bool,
+    ) -> STTResult:
         t0 = time.perf_counter()
         mono16 = await asyncio.to_thread(_whisper_pcm, pcm16, sample_rate)
         wav_bytes = pcm16_to_wav_bytes(mono16, sample_rate=16_000)
@@ -181,7 +224,7 @@ class LocalWhisperSTT:
                 stderr=asyncio.subprocess.DEVNULL,
             )
             try:
-                await asyncio.wait_for(proc.communicate(), timeout=25.0)
+                await asyncio.wait_for(proc.communicate(), timeout=timeout)
             except (asyncio.CancelledError, TimeoutError):
                 if proc.returncode is None:
                     try:
@@ -206,8 +249,42 @@ class LocalWhisperSTT:
                 language=language_hint,
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 backend="whisper.cpp",
+                partial=partial,
                 confidence=confidence if text else None,
             )
+
+    async def transcribe(self, pcm16: bytes, *, sample_rate: int = 16_000, language_hint: str = "auto") -> STTResult:
+        return await self._run_whisper(
+            pcm16,
+            sample_rate=sample_rate,
+            language_hint=language_hint,
+            timeout=25.0,
+            partial=False,
+        )
+
+    async def transcribe_partial(
+        self,
+        pcm16: bytes,
+        *,
+        sample_rate: int = 16_000,
+        language_hint: str = "auto",
+    ) -> STTResult | None:
+        """Best-effort windowed preview; returns None to fall back to final-only."""
+        try:
+            result = await self._run_whisper(
+                pcm16,
+                sample_rate=sample_rate,
+                language_hint=language_hint,
+                timeout=self.partial_timeout,
+                partial=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except (RuntimeError, TimeoutError, OSError, ValueError):
+            return None
+        if not result.text:
+            return None
+        return result
 
 
 class OpenAIWhisperSTT:
