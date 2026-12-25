@@ -51,14 +51,17 @@ extension LiveSessionController {
 
     func canSelectPlannerModel(_ model: PlannerModelSelection) -> Bool {
         guard model.routeID.lowercased() != "fake" else { return false }
-        if let provider = PlannerModelCatalog.subscriptionProviders.first(where: { $0.id == model.routeID }) {
+        if let provider = PlannerModelCatalog.provider(for: model.routeID) {
             return canSelectPlannerModel && provider.canSignIn
         }
         return canSelectPlannerModel && !isRunning
     }
 
     func isSelectedPlannerModel(_ model: PlannerModelSelection) -> Bool {
-        (plannerSwitch.pending?.model ?? preferredPlannerModel) == model
+        guard let selected = plannerSwitch.pending?.model ?? preferredPlannerModel else { return false }
+        // Older versions saved Codex under its other name.
+        return selected.modelID == model.modelID
+            && ModelAccountCheck.canonicalRoute(selected.routeID) == ModelAccountCheck.canonicalRoute(model.routeID)
     }
 
     var plannerLocalOnly: Bool { preferences.effective.localOnly }
@@ -196,11 +199,11 @@ extension LiveSessionController {
     }
 
     func isSubscriptionModel(_ model: PlannerModelSelection) -> Bool {
-        PlannerModelCatalog.subscriptionProviders.contains { $0.id == model.routeID }
+        PlannerModelCatalog.provider(for: model.routeID) != nil
     }
 
     func isSupportedSubscriptionModel(_ model: PlannerModelSelection) -> Bool {
-        PlannerModelCatalog.subscriptionProviders.contains { $0.id == model.routeID && $0.canSignIn }
+        PlannerModelCatalog.provider(for: model.routeID)?.canSignIn == true
     }
 
     func effectiveFallback(for model: PlannerModelSelection) -> PlannerModelSelection? {

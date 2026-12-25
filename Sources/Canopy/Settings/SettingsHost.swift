@@ -158,11 +158,17 @@ final class SettingsHost: ObservableObject {
         }
         next.agreements = Set([main, session.plannerFallback].compactMap { $0 }.filter(ModelIdentity.isPlan)
             .compactMap { ModelIdentity($0).company }).sorted()
+        // The panel's picker can choose a plan too, so check what is really in use.
+        let inUse = connections.messagePlan.map { next.agreements.contains($0.recipient) } ?? false
+        next.planMessage = inUse ? nil : connections.planMessage
+        next.endingPlans = connections.endingCompanies
+        next.unfinishedDisconnects = Set(connections.unfinished.filter { $0.value.contains(.disconnect) }.keys)
+        next.unfinishedPlans = Set(connections.unfinished.keys)
     }
 
     /// Plans have one row. Other models have one row each.
     private static func row(_ model: PlannerModelSelection) -> String {
-        ModelIdentity.isPlan(model) ? model.routeID : model.providerSpec
+        ModelIdentity.isPlan(model) ? ModelAccountCheck.canonicalRoute(model.routeID) : model.providerSpec
     }
 
     private static func access(_ state: OnboardingPermission, _ permission: CanopyPermission) -> SettingsContent.Access {
@@ -268,8 +274,10 @@ final class SettingsHost: ObservableObject {
         case .clearKeys: delete(.keys)
         case .removeKey(let company):
             if !connections.removeKey(for: company) { notice = "macOS couldn’t remove this key. Try again." }
-        case .removePlan(let company): connections.removePlan(company)
-        case .stopPlan: session.preferredPlannerModel.flatMap { ModelIdentity($0).company }.map(connections.removePlan)
+        case .removePlan(let company): connections.disconnect(company)
+        case .signOut(let plan): connections.signOut(plan)
+        case .stopPlan:
+            if let company = session.preferredPlannerModel.flatMap({ ModelIdentity($0).company }) { connections.disconnect(company) }
         case .refresh: connections.look()
         case .check(let row):
             if ModelAccountCheck(rawValue: row.id) != nil { connections.look(askAbout: row.id) }

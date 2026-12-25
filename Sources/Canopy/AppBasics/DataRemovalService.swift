@@ -589,6 +589,134 @@ final class DataRemovalService: ObservableObject {
         return removed
     }
 
+    // MARK: Plan folders
+
+    /// Removes a plan's folder, or only `items` inside it, and returns how many entries went.
+    /// Holds the same lock as the helper, so a running task or check is never cut off halfway.
+    /// Links are removed but never followed. Blocks for up to `timeout`, so call it off the main actor.
+    nonisolated static func removePlanFolder(
+        _ plan: ModelAccountCheck, items: [String]? = nil, root: URL? = nil, timeout: Duration = .seconds(5)
+    ) throws -> Int {
+        let failed = RemovalError.deleteFailed("Couldn’t remove \(plan.toolName)’s files safely. Check folder permissions and try again.")
+        let path = try root.map { ($0.deletingLastPathComponent().resolvingSymlinksInPath(), [$0.lastPathComponent]) } ?? {
+            let name = ProcessInfo.processInfo.environment["CANOPY_DATA_ROOT_NAME"] ?? "Canopy"
+            guard ["Canopy", "Canopy Plan Test", "Canopy Typing Test"].contains(name) else { throw failed }
+            return (FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath(),
+                    ["Library", "Application Support", name])
+        }()
+        var parent = Darwin.open(path.0.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { throw failed }
+        defer { Darwin.close(parent) }
+        for component in path.1 {
+            guard let next = try openOwnFolder(component, in: parent, or: failed) else { return 0 }
+            Darwin.close(parent)
+            parent = next
+        }
+        guard let folder = try openOwnFolder(plan.folderName, in: parent, or: failed) else { return 0 }
+        defer { Darwin.close(folder) }
+
+        let lock = try lockPlanFolder(folder, plan, timeout: timeout, or: failed)
+        defer { Darwin.close(lock) }
+        if let items {
+            return try items.reduce(0) { try $0 + removeTree($1, in: folder, or: failed) }
+        }
+        var removed = 0
+        // The lock goes last, so nobody can take a new one while a sign-in is still here.
+        for name in try names(in: folder, or: failed) where name != ".lock" {
+            removed += try removeTree(name, in: folder, or: failed)
+        }
+        removed += try removeTree(".lock", in: folder, or: failed)
+        guard Darwin.unlinkat(parent, plan.folderName, AT_REMOVEDIR) == 0 else { throw failed }
+        return removed + 1
+    }
+
+    /// Nil when it does not exist. A link, a file or another user's folder is an error.
+    nonisolated private static func openOwnFolder(_ name: String, in parent: Int32, or failed: RemovalError) throws -> Int32? {
+        let folder = Darwin.openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if folder < 0 {
+            if errno == ENOENT { return nil }
+            throw failed
+        }
+        var info = stat()
+        guard Darwin.fstat(folder, &info) == 0, info.st_uid == Darwin.geteuid() else {
+            Darwin.close(folder)
+            throw failed
+        }
+        return folder
+    }
+
+    nonisolated private static func lockPlanFolder(
+        _ folder: Int32, _ plan: ModelAccountCheck, timeout: Duration, or failed: RemovalError
+    ) throws -> Int32 {
+        let deadline = ContinuousClock.now + timeout
+        while true {
+            let lock = Darwin.openat(folder, ".lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            if lock < 0 {
+                // macOS reports this when the helper creates the file at the same moment. A folder
+                // that went away looks the same, so stop at the deadline.
+                guard errno == ENOENT, ContinuousClock.now < deadline else { throw failed }
+                usleep(20_000)
+                continue
+            }
+            var held = stat(), current = stat()
+            guard Darwin.fstat(lock, &held) == 0, held.st_uid == Darwin.geteuid(), (held.st_mode & S_IFMT) == S_IFREG else {
+                Darwin.close(lock)
+                throw failed
+            }
+            // The helper may have removed the file this lock is on, so compare it with the one there now.
+            if flock(lock, LOCK_EX | LOCK_NB) == 0, Darwin.fstatat(folder, ".lock", &current, AT_SYMLINK_NOFOLLOW) == 0,
+               held.st_ino == current.st_ino, held.st_dev == current.st_dev {
+                return lock
+            }
+            Darwin.close(lock)
+            guard ContinuousClock.now < deadline else {
+                throw RemovalError.deleteFailed("\(plan.toolName) is still busy. Wait a moment and try again.")
+            }
+            usleep(20_000)
+        }
+    }
+
+    nonisolated private static func names(in folder: Int32, or failed: RemovalError) throws -> [String] {
+        let copy = Darwin.openat(folder, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard copy >= 0, let stream = Darwin.fdopendir(copy) else {
+            if copy >= 0 { Darwin.close(copy) }
+            throw failed
+        }
+        defer { Darwin.closedir(stream) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = Darwin.readdir(stream) else {
+                if errno != 0 { throw failed }
+                return names
+            }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
+            }
+            if name != ".", name != ".." { names.append(name) }
+        }
+    }
+
+    nonisolated private static func removeTree(_ name: String, in parent: Int32, or failed: RemovalError) throws -> Int {
+        var info = stat()
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else { throw failed }
+        guard Darwin.fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return 0 }
+            throw failed
+        }
+        guard info.st_uid == Darwin.geteuid() else { throw failed }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else {
+            guard Darwin.unlinkat(parent, name, 0) == 0 || errno == ENOENT else { throw failed }
+            return 1
+        }
+        guard let folder = try openOwnFolder(name, in: parent, or: failed) else { return 0 }
+        defer { Darwin.close(folder) }
+        var removed = 0
+        for child in try names(in: folder, or: failed) { removed += try removeTree(child, in: folder, or: failed) }
+        guard Darwin.unlinkat(parent, name, AT_REMOVEDIR) == 0 else { throw failed }
+        return removed + 1
+    }
+
     private static func quarantineSuffix(_ hasQuarantinedRecords: Bool) -> String {
         hasQuarantinedRecords
             ? " Unreadable old records are still in Canopy’s RunHistory folder."

@@ -27,6 +27,8 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
     init(_ findings: ModelFindings = ModelFindings()) { _findings = findings }
     var findings: ModelFindings { get { lock.withLock { _findings } } set { lock.withLock { _findings = newValue } } }
     var answer: Result<Double, any Error> { get { lock.withLock { _answer } } set { lock.withLock { _answer = newValue } } }
+    private var _planAnswer: Result<Void, any Error> = .success(())
+    var planAnswer: Result<Void, any Error> { get { lock.withLock { _planAnswer } } set { lock.withLock { _planAnswer = newValue } } }
     var asked: [String] { lock.withLock { _asked } }
     var localOnly: [Bool] { lock.withLock { _localOnly } }
     var budgets: [Double] { lock.withLock { _budgets } }
@@ -45,7 +47,9 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
         }
         return try answer.get()
     }
-    func signIn(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("sign in " + plan.rawValue) } }
+    func signIn(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("sign in " + plan.rawValue) }; try planAnswer.get() }
+    func disconnect(_ plan: ModelAccountCheck) async throws { lock.withLock { _asked.append("disconnect " + plan.rawValue) }; try planAnswer.get() }
+    func signOut(_ plan: ModelAccountCheck) async throws -> String? { lock.withLock { _asked.append("sign out " + plan.rawValue) }; try planAnswer.get(); return nil }
 
     static func connection(_ json: String) -> ModelConnection {
         try! JSONDecoder().decode(ModelConnection.self, from: Data(json.utf8))
@@ -509,6 +513,126 @@ struct StartupTests {
             #expect(run.settings.content.toolsUnverified == ["codex-app-server"])
             #expect(run.connections.entry("ollama:qwen3-vl:8b")?.row.recommended == "This model answered on this Mac")
             #expect(run.connections.entries.filter { $0.row.recommended != nil }.count == 1)
+        }
+    }
+
+    @Test(arguments: ["codex-acp", "codex-app-server"])
+    func disconnectAndSignOutAreSeparate(route: String) async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            @MainActor func usePlan() {
+                #expect(run.session.preferences.update {
+                    $0.localOnly = false
+                    $0.subscriptionAllowCloud = true
+                    $0.preferredPlannerModel = route + ":chat"
+                })
+                run.settings.refresh()
+                #expect(run.settings.content.agreements == ["OpenAI"])
+                #expect(run.settings.content.active?.id == "codex-app-server")
+            }
+            @MainActor func forgotten() -> Bool {
+                run.session.preferredPlannerModel == nil && !run.session.preferences.value.subscriptionAllowCloud
+            }
+            usePlan()
+            run.settings.send(.removePlan("OpenAI"))
+            #expect(forgotten())
+            #expect(await until { run.connections.planMessage != nil })
+            #expect(mac.checks.asked == ["disconnect codex-app-server"])
+            run.settings.refresh()
+            #expect(run.settings.content.planMessage == ModelAccountCheck.codex.disconnectedMessage)
+
+            usePlan()
+            await run.connections.signOut(.codex).value
+            #expect(forgotten())
+            #expect(mac.checks.asked == ["disconnect codex-app-server", "sign out codex-app-server"])
+            #expect(run.connections.planMessage == ModelAccountCheck.codex.signedOutMessage)
+        }
+    }
+
+    private static let readyCodex = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"signed_in":true,"usable":true,"code":"ready","detail":"OpenAI may charge for extra usage.","models":["chat"],"provider_spec":"codex-app-server:chat"}"#)
+
+    @Test func failedDisconnectAndSignOutCanBeTriedAgain() async throws {
+        await mac { mac in
+            let run = mac.launch()
+            await run.connections.look().value
+            @MainActor func refreshed() -> SettingsContent { run.settings.refresh(); return run.settings.content }
+            #expect(run.session.preferences.update {
+                $0.localOnly = false
+                $0.subscriptionAllowCloud = true
+                $0.preferredPlannerModel = "codex-app-server:chat"
+            })
+            mac.checks.planAnswer = .failure(PlanProblem(message: "Codex is still busy."))
+            let first = run.connections.disconnect("OpenAI")
+            // Busy, not gone, and a second press joins the first.
+            #expect(refreshed().endingPlans == ["OpenAI"] && refreshed().planCompanies == ["OpenAI"])
+            _ = run.connections.disconnect("OpenAI")
+            await first?.value
+            await run.connections.look().value
+            #expect(mac.checks.asked == ["disconnect codex-app-server"])
+            #expect(run.session.preferredPlannerModel == nil)
+            #expect(refreshed().endingPlans.isEmpty && refreshed().planMessage == "Codex is still busy.")
+            #expect(refreshed().planCompanies == ["OpenAI"] && refreshed().canDisconnect("OpenAI"))
+
+            // Only the part that failed stays: a later Disconnect does not finish a failed Sign out.
+            await run.connections.signOut(.codex).value
+            mac.checks.planAnswer = .success(())
+            await run.connections.disconnect("OpenAI")?.value
+            #expect(refreshed().planCompanies == ["OpenAI"] && !refreshed().canDisconnect("OpenAI"))
+            await run.connections.signOut(.codex).value
+            #expect(refreshed().planCompanies.isEmpty)
+        }
+    }
+
+    @Test func aPlanMessageGoesWhenThatPlanIsUsedAgain() async throws {
+        await mac { mac in
+            mac.checks.findings = ModelFindings(connections: [Self.readyCodex])
+            let run = mac.launch()
+            await run.connections.look().value
+            @MainActor func shown() -> String? { run.settings.refresh(); return run.settings.content.planMessage }
+
+            await run.connections.signOut(.codex).value
+            await run.connections.look().value
+            #expect(shown() == ModelAccountCheck.codex.signedOutMessage)
+            await run.connections.signIn("codex-app-server")?.value
+            #expect(shown() == nil)
+
+            await run.connections.disconnect("OpenAI")?.value
+            await run.connections.look().value
+            #expect(shown() != nil)
+            await run.connections.use("codex-app-server", agreed: true)?.value
+            #expect(run.connections.planMessage == nil && shown() == nil)
+
+            // Chosen in the panel's picker instead of Settings.
+            await run.connections.disconnect("OpenAI")?.value
+            #expect(shown() != nil)
+            #expect(run.session.preferences.update {
+                $0.localOnly = false
+                $0.subscriptionAllowCloud = true
+                $0.preferredPlannerModel = "codex-acp:chat"
+            })
+            #expect(shown() == nil)
+
+            // Another company's message stays.
+            await run.connections.signOut(.grok).value
+            await run.connections.signIn("codex-app-server")?.value
+            #expect(shown() == ModelAccountCheck.grok.signedOutMessage)
+        }
+    }
+
+    @Test func aFailedSignOutNeverSaysItWorked() async throws {
+        await mac { mac in
+            let run = mac.launch()
+            mac.checks.planAnswer = .failure(PlanProblem(message: "You’re still signed in on this Mac."))
+            await run.connections.signOut(.antigravity).value
+            #expect(run.connections.planMessage == "You’re still signed in on this Mac.")
+            mac.checks.planAnswer = .failure(ModelConnectionError.helperUnavailable)
+            await run.connections.signOut(.antigravity).value
+            #expect(run.connections.planMessage?.contains("couldn’t finish") == true)
+            // Disconnect never reaches the shared sign-in.
+            mac.checks.planAnswer = .success(())
+            await run.connections.disconnect("Google")?.value
+            #expect(mac.checks.asked == ["sign out antigravity-acp", "sign out antigravity-acp", "disconnect antigravity-acp"])
         }
     }
 
