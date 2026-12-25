@@ -270,6 +270,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             })
         }
         telemetry.responseTimes = liveSession.responseTiming.samples()
+        telemetry.watchLines = liveSession.pipWatch.tally.lines
         telemetry.syncFromLiveSession(spentUSD: liveSession.spentUSD, maxUSD: liveSession.maxUSD,
                                       redactionCount: liveSession.redactionCount)
         present(telemetryWindow)

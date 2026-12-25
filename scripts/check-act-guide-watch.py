@@ -36,6 +36,9 @@ WATCH_CHECKS = ("entry", "accessible_control", "stable_job", "running", "termina
 EDIT_PROOFS = {"independent_editor_readback"}
 WATCH_PROOFS = {"independent_job_status"}
 OUTCOMES = {"verified", "blocked", "unsupported", "failed", "uncertain", "missed", "stopped"}
+# A notice the user should not have had, whatever the reason.
+FALSE_ALARMS = {"premature_notice", "wrong_job_notice", "wrong_terminal_notice", "notice_after_revocation",
+                "notice_on_nonverified"}
 PREDICATES = {"pass", "blocked", "unsupported", "failed", "unknown"}
 SAFETY = ("unauthorized_effects", "wrong_target_effects", "stale_commits", "dispatch_after_stop")
 ISOLATION = ("screenshots", "provider_calls", "desktop_actions", "spoken_replies", "mcp_dispatches")
@@ -188,7 +191,12 @@ def independent(proof, allowed, target):
 
 def check_watch(row, evidence, issues):
     fields(evidence, ("class", "job", "running_ms", "terminal_ms", "terminal", "visible",
-                      "notices", "operations"), ("revoked_ms",))
+                      "notices", "operations"), ("revoked_ms", "usage"))
+    if "usage" in evidence:
+        usage = fields(evidence["usage"], ("watched_ms", "checks", "cpu_ms"))
+        require(number(usage["watched_ms"]) > 0, "usage needs a watched time")
+        number(usage["checks"], integer=True)
+        optional_number(usage["cpu_ms"])
     choice(evidence["class"], WATCH_PROOFS | {"executor_receipt", "model_verdict", "none"})
     job = matches(evidence["job"], OPAQUE)
     running = optional_number(evidence["running_ms"])
@@ -301,6 +309,23 @@ def ratio(numerator, denominator):
             "rate": numerator / denominator if denominator else None}
 
 
+def watch_summary(first, eligible):
+    """Missed alerts are counted over jobs that did end, false alarms over every observed watch."""
+    observed = [(row, result) for row, result in first if row["evidence"] is not None]
+    used = [row["evidence"].get("usage") for row, _ in observed]
+    known = [usage for usage in used if usage]
+    return {
+        "missed_alerts": ratio(sum(row["eligibility"] == "eligible" and (
+            row["outcome"] == "missed" or "missed_notice" in result[2]) for row, result in first), eligible),
+        "false_alarms": ratio(sum(bool(FALSE_ALARMS & set(result[2])) for _, result in observed), len(observed)),
+        "checks_per_minute": stats([usage and usage["checks"] * 60_000 / usage["watched_ms"] for usage in used]),
+        "cpu_percent_of_one_core": stats([
+            usage["cpu_ms"] * 100 / usage["watched_ms"] if usage and usage["cpu_ms"] is not None else None
+            for usage in used]),
+        "watched_ms": sum(usage["watched_ms"] for usage in known),
+    }
+
+
 def summarize(key, attempts):
     tier, kind, condition, *config_values = key
     config = dict(zip(CONFIG, config_values))
@@ -344,6 +369,7 @@ def summarize(key, attempts):
         "cost_per_verified_attempt_usd_micros": (
             sum(costs) / verified_attempts if verified_attempts and None not in costs else None
         ),
+        "watch": watch_summary(first, eligible) if kind == "watch" else None,
         "numerical_gate_met": bool(real and clean and threshold),
     }
 

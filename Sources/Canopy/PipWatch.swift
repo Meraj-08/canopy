@@ -162,11 +162,13 @@ final class PipWatchController: ObservableObject {
          observeEvents: @escaping PipWatchEvents.Install = PipWatchEvents.install,
          verifyVerb: @escaping (PipWatchKind.Verb) -> Bool = { $0.check() },
          bind: @escaping PipWatchSession.Bind = PipWatchSession.bind,
+         tally: WatchTally = WatchTally(),
          read: @escaping Read = { target, kind in
              guard let window = target.window else { return nil }
              return await PipWatchSampling.shared.sample(pid: target.pid, window: .init(window), kind: kind)
          }) {
         self.verifyVerb = verifyVerb
+        self.tally = tally
         self.now = now
         self.wait = wait
         self.observeFocus = observeFocus
@@ -182,7 +184,20 @@ final class PipWatchController: ObservableObject {
         if let removeObserver { Task { @MainActor in removeObserver() } }
     }
 
+    let tally: WatchTally
+
     private func close(as next: Phase, result: WatchPhase? = nil) {
+        if let startedAt {
+            let ending: WatchTally.Ending = switch (next, result) {
+            case (_, .finished), (_, .failed): .alerted
+            case (_, .timedOut): .timedOut
+            case (_, .nothingRunning): .nothingRunning
+            case (.ended, _): .quiet
+            case (.notice, _): .lost
+            default: .stopped
+            }
+            tally.ended(ending, after: now() - startedAt)
+        }
         outcome = result
         startedAt = nil
         if next == .closed { candidate = nil }
@@ -268,13 +283,19 @@ final class PipWatchController: ObservableObject {
         let end = start + .seconds(600)
         phase = .establishing(kind)
         guard generation == token else { return nil }
-        task = Task { [weak self, wait, read] in
+        task = Task { [weak self, wait, read, now, tally] in
+            @MainActor func check() async -> PipWatchReading? {
+                let began = now()
+                let sample = await read(target, kind)
+                tally.checked(for: now() - began)
+                return sample
+            }
             var delay = 2
             var anchor: PipWatchReading?
             var previousStart: ContinuousClock.Instant?
             while let started = self?.beginRead(token: token, end: end, previous: previousStart,
                                                target: target, current: current, stillEligible: stillEligible) {
-                let sample = await read(target, kind)
+                let sample = await check()
                 @MainActor func validated(_ sample: PipWatchReading?) -> PipWatchReading? {
                     guard let self, checkScope(token: token, target: target, current: current,
                                                stillEligible: stillEligible) else { return nil }
@@ -291,7 +312,7 @@ final class PipWatchController: ObservableObject {
                     // A scan can outlive the label it read. Confirm even when AX
                     // notifications are unsupported, within the original deadline.
                     self?.pendingChange = false
-                    let confirmation = await read(target, kind)
+                    let confirmation = await check()
                     guard let latest = validated(confirmation) else { return }
                     guard self?.pendingChange == false,
                           latest.signal == .failed || (reading.signal == .completed && latest.signal == .completed)
@@ -312,7 +333,7 @@ final class PipWatchController: ObservableObject {
                     self?.subscribe(token: token, pid: target.pid, handle: next.handle)
                     guard self?.generation == token else { return }
                 }
-                delay = anchor == nil || anchor?.percent != next.percent ? 2 : min(delay * 2, 5)
+                delay = Self.nextDelay(after: delay, moved: anchor == nil || anchor?.percent != next.percent)
                 anchor = next
                 do {
                     if let wait { try await wait() }
@@ -334,6 +355,9 @@ final class PipWatchController: ObservableObject {
         }
         return task
     }
+
+    /// Seconds until the next check. A job that shows no change is checked less often.
+    static func nextDelay(after delay: Int, moved: Bool) -> Int { moved ? 2 : min(delay * 2, 5) }
 
     private func subscribe(token: UUID, pid: pid_t, handle: PipWatchHandle) {
         let remove = observeEvents(pid, handle, { [weak self] in

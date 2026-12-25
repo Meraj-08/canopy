@@ -10,6 +10,7 @@ public final class TelemetryDashboardModel: ObservableObject {
     @Published public private(set) var notice = ""
     /// Measured on this Mac since Canopy opened. Empty until a task has run.
     @Published var responseTimes = [TelemetryClockSample]()
+    @Published var watchLines = [String]()
     /// True while a task is running. Only then does the window offer Stop.
     @Published public var isTaskActive = false
     @Published public var localOnlyMode = false
@@ -71,6 +72,7 @@ public struct TelemetryDashboardView: View {
             header
 
             if !model.responseTimes.isEmpty { responseTimes }
+            if !model.watchLines.isEmpty { watchUse }
 
             if !model.notice.isEmpty {
                 Text(model.notice)
@@ -128,6 +130,20 @@ public struct TelemetryDashboardView: View {
                 .foregroundStyle(Look.primary)
             ForEach(model.responseTimes) { sample in
                 Text("\(sample.label): \(sample.plainText)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(Look.secondary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private var watchUse: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Watch since Canopy opened")
+                .font(.headline)
+                .foregroundStyle(Look.primary)
+            ForEach(model.watchLines, id: \.self) { line in
+                Text(line)
                     .font(.subheadline.monospacedDigit())
                     .foregroundStyle(Look.secondary)
                     .textSelection(.enabled)

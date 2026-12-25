@@ -33,7 +33,7 @@ A spoken request normally waits for 500 ms of silence. During continuous listeni
 
 ## Response times
 
-**Settings → Advanced → View activity** shows how quickly Pip has answered since the app opened: request to first visible feedback (target 200 ms), request to the first verified reversible step (target 1.5 s), the whole response, and your input to a visible stop when you take over. They are measured on this Mac, kept in memory and hold no task content. A spoken request is timed from when its words reach the app, so speech and recognition are not included. A moment that was not measured is counted as missing, never as zero. The targets are goals, not results: no live timing run has been made for them yet.
+**Settings → Advanced → View activity** shows how quickly Pip has answered since the app opened: request to first visible feedback (target 200 ms), request to the first verified reversible step (target 1.5 s), the whole response, and your input to a visible stop when you take over. They are measured on this Mac, kept in memory and hold no task content. A spoken request is timed from when its words reach the app, so speech and recognition are not included. A moment that was not measured is counted as missing, never as zero. The targets are goals, not results: no live timing run has been made for them yet. The same page lists how watches ended and how much checking they did, also in memory only.
 
 ## What counts as success
 
