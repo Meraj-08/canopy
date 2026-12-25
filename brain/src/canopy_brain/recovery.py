@@ -294,11 +294,12 @@ class _LiveTurn:
         if FENCE.fullmatch(line):
             return None
         # Only the head can opt in. Suffix commands never reach dispatch.
-        if self.session.general_act and (match := re.fullmatch(r"advance ([12]) ((?:open|type) .+)", line)):
-            cmd = parse_command(match[2])
-            self.advance = int(match[1])
-            return cmd
+        match = self.session.general_act and re.fullmatch(r"advance ([12]) ((?:open|type) .+)", line)
+        if match:
+            line = match[2]
         cmd = parse_command(line)
+        if match:
+            self.advance = int(match[1])
         if cmd and cmd.kind in (K.TYPE, K.AX_SET) and "\\n" in line:
             # The request itself may spell out a path such as C:\new.
             key = "text" if cmd.kind == K.TYPE else "value"

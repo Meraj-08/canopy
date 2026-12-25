@@ -36,7 +36,7 @@ There are 30 everyday tasks: writing in TextEdit and Notes, folders and renames,
 lists, switches, forms, a fact from a page into a document, and work across two
 apps. Thirteen use the wording from the everyday trials.
 
-Another 38 are hard cases: a window that moves, a missing or shared name, the
+Another 39 are hard cases: a window that moves, a missing or shared name, the
 wrong app in front, a declined or expired approval, a reply after Stop, a
 correction, takeover before and after an input, and realistic bad replies.
 

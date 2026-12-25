@@ -7,6 +7,7 @@ import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "benchmarks/whole_tasks"))
@@ -14,6 +15,7 @@ from harness import run_case
 from tasks import CASES, EVERYDAY
 
 from canopy_brain.commands import CommandKind, parse_command
+from canopy_brain.recovery import _LiveTurn
 
 
 class WholeTaskTests(unittest.IsolatedAsyncioTestCase):
@@ -51,6 +53,16 @@ class WholeTaskTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LiteralTextTests(unittest.TestCase):
+    def test_a_path_in_the_request_keeps_its_backslash(self):
+        session = SimpleNamespace(general_act=True)
+        for prefix, advance in (("", 0), ("advance 1 ", 1)):
+            for goal, text in ((r'Open Notes then type "C:\new" then open Safari', r"C:\new"), ("Write two lines", "C:\new")):
+                with self.subTest(prefix=prefix, goal=goal):
+                    turn = _LiveTurn(session, 0, goal)
+                    cmd = turn.parse(prefix + r'type "C:\new"')
+                    self.assertEqual((cmd.args["text"], turn.advance), (text, advance))
+                    self.assertEqual(parse_command(cmd.raw), cmd)  # The risk check compares these.
+
     def test_text_is_typed_as_meant(self):
         for line, text in (
                 (r'type "milk\neggs"', "milk\neggs"), (r'type "C:\\new"', r"C:\new"), (r"type 'a\nb'", r"a\nb"),
