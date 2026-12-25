@@ -162,13 +162,13 @@ final class PipWatchController: ObservableObject {
          observeEvents: @escaping PipWatchEvents.Install = PipWatchEvents.install,
          verifyVerb: @escaping (PipWatchKind.Verb) -> Bool = { $0.check() },
          bind: @escaping PipWatchSession.Bind = PipWatchSession.bind,
-         tally: WatchTally = WatchTally(),
+         tally: WatchTally? = nil,
          read: @escaping Read = { target, kind in
              guard let window = target.window else { return nil }
              return await PipWatchSampling.shared.sample(pid: target.pid, window: .init(window), kind: kind)
          }) {
         self.verifyVerb = verifyVerb
-        self.tally = tally
+        self.tally = tally ?? WatchTally()
         self.now = now
         self.wait = wait
         self.observeFocus = observeFocus
