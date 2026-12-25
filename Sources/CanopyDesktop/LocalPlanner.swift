@@ -48,7 +48,7 @@ public enum LocalPlanner {
         Weather in CITY, Bengaluru airport route from ORIGIN, Search YouTube for QUERY, Find trains from Bengaluru to Mysore.
         Search APP for QUERY, Scroll down in APP, Scroll up in APP, Press Back in APP, Press Forward in APP.
         Draft in TextEdit: TEXT or Create PDF: TEXT. Keep each literal on a single line. Never split literal data into commands.
-        Read TextEdit or Read Preview reads a visible excerpt locally. Inspect APP checks the foreground window geometry.
+        Use Read APP for visible content in TextEdit, Preview, Finder, Mail, Safari, Chrome, Notes, Calendar, Numbers or Excel. Read Preview is one example. Inspect APP checks the foreground window geometry.
         Only when requested, put Save result to TextEdit or Save result as PDF immediately after a web lookup or document read.
         Save result as PDF can also follow a TextEdit draft or Save result to TextEdit. Each save counts as a step.
         APP must be one of: \(MacApp.allCases.map(\.rawValue).joined(separator: ", ")).

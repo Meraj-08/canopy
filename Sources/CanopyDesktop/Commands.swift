@@ -25,6 +25,7 @@ public enum Placement: String, Sendable, CaseIterable {
 
 public enum MacApp: String, CaseIterable, Sendable {
     case calculator = "Calculator", textEdit = "TextEdit", preview = "Preview", safari = "Safari"
+    case mail = "Mail", numbers = "Numbers", excel = "Microsoft Excel"
     case finder = "Finder", notes = "Notes", chrome = "Google Chrome", calendar = "Calendar"
     case photos = "Photos", maps = "Maps", chess = "Chess", clock = "Clock", music = "Music"
 
@@ -37,7 +38,7 @@ public enum MacApp: String, CaseIterable, Sendable {
             .textEdit: ["text edit","टेक्स्ट एडिट","टेक्स्टएडिट"], .preview: ["प्रीव्यू"],
             .safari: ["सफारी"], .finder: ["फाइंडर"], .notes: ["नोट्स"], .chrome: ["chrome","क्रोम","गूगल क्रोम"],
             .calendar: ["कैलेंडर"], .photos: ["फोटोज","फोटो"], .maps: ["मैप्स"], .chess: ["शतरंज"],
-            .clock: ["घड़ी"], .music: ["म्यूजिक"]
+            .excel: ["excel"], .clock: ["घड़ी"], .music: ["म्यूजिक"]
         ]
         return [rawValue.lowercased()] + (other[self] ?? [])
     }
@@ -54,6 +55,8 @@ public enum MacApp: String, CaseIterable, Sendable {
         case .finder: "com.apple.finder"
         case .clock: "com.apple.clock"
         case .music: "com.apple.Music"
+        case .numbers: "com.apple.iWork.Numbers"
+        case .excel: "com.microsoft.Excel"
         default: "com.apple." + rawValue
         }
     }
@@ -203,7 +206,7 @@ extension Commands {
                 if let query = try argument("Search " + name + " for ", limit: 512) {
                     return [.native(app, .search(query), "")]
                 }
-                if app == .textEdit || app == .preview {
+                if WindowReader.supports(app) {
                     if phrase.lowercased() == "read " + name || phrase.lowercased() == name + " पढ़ो" {
                         return [.read(app)]
                     }

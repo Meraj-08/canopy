@@ -32,6 +32,7 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app
+from .guardrails import PromptInjectionGuard
 from .instant import direct_request, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop
@@ -218,6 +219,7 @@ class BrainSession:
         self.scroll_memory = ScrollFollowupMemory()
         self.displays: list[DisplayInfo] = []
         self.elements: dict[int, AXElement] = {}
+        self.window_text: str | None = None
         self.observation_id = 0
         self.observation_invalidated = asyncio.Event()
         self.scope_id: str | None = None
@@ -428,6 +430,7 @@ class BrainSession:
             self.safety.drive_consent = drive_consent
 
     def invalidate_observation(self) -> None:
+        self.window_text = None
         self.scroll_memory = ScrollFollowupMemory()
         self.observation_invalidated.set()
         self.guidance_revision = None
@@ -436,6 +439,30 @@ class BrainSession:
         self.frame_observation = -1
         if self.review:
             self.review.invalidate()
+
+    def receive_window_text(self, data: dict[str, Any]) -> None:
+        """Accept only current, authorized text-only observations from the Mac."""
+        self.window_text = None
+        text = data.get("window_text")
+        if (not isinstance(text, str) or not 0 < len(text) <= 24_576
+                or data.get("screen_authorized") is not True or data.get("window_shared") is not True
+                or not self.screen_authorized or not self.window_shared
+                or data.get("capture_held") or data.get("scope_revoked")
+                or self.media_requirement != MediaRequirement.AX_SUFFICIENT
+                or self.capture_held or self.scope_revoked or self.observation_invalidated.is_set()
+                or self.has_secure_control() or private_window(self) or self.scan_status not in ("complete", "truncated")
+                or self.transient_layer or not self.scope_id):
+            return
+        try:
+            if len(text.encode("utf-8")) > 24_576:
+                return
+        except UnicodeEncodeError:
+            return
+        if self.privacy.scrub_area(text)[1] or self.privacy.scrub_request(text)[1]:
+            return
+        if PromptInjectionGuard().quarantine(text)[1]:
+            return
+        self.window_text = text
 
     def has_secure_control(self) -> bool:
         return any(el.secure for el in self.elements.values())
@@ -447,6 +474,7 @@ class BrainSession:
         new_generation: int | None = None,
         invalidate_review: bool = True,
     ) -> int:
+        self.window_text = None
         self.capture_held = True
         self.capture_hold_reason = reason
         self.capture_generation = max(self.capture_generation + 1, int(new_generation or 0))
@@ -469,6 +497,7 @@ class BrainSession:
 
     def revoke_capture_scope(self, reason: str = "scope_revoked") -> int:
         self.scroll_memory = ScrollFollowupMemory()
+        self.window_text = None
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
@@ -563,6 +592,7 @@ class BrainSession:
         self.observation_invalidated.clear()
         self.observation_id += 1
         self.elements = {el.ref: el for el in elements}
+        self.window_text = None
 
         if clear_hold and self.capture_held:
             self.capture_held = False
@@ -2841,6 +2871,7 @@ class CanopyBrainServer:
                         session.hold_capture(omission_str or "capture_held", new_generation=obs_gen)
                     if revoked_flag:
                         session.revoke_capture_scope(omission_str or "scope_revoked")
+                    session.receive_window_text(env.data)
                     screen_binding = None
                     if (isinstance(observed, str) and observed.strip() and observed == session.active_app
                             and session.scope_id and type(win_id) is int and win_id > 0

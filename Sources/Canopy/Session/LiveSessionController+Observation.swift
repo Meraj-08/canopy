@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CryptoKit
 import CanopyBrainClient
+import CanopyDesktop
 import CanopyOverlay
 import CanopySpeech
 import Foundation
@@ -154,6 +155,27 @@ extension LiveSessionController {
                 guard captureIsCurrent() else { throw CancellationError() }
                 guard windowAllowsText() else { return try await refuseSharedWindow() }
             }
+            var windowText: String?
+            if sharesText, !pinnedBackground, let target = observed.readTarget,
+               let app = MacApp.allCases.first(where: { $0.bundle == observed.bundle }), WindowReader.supports(app) {
+                let task = readGate.task
+                let binding = executor.currentCaptureBinding
+                let text: String?
+                do {
+                    text = try await WindowReader.read(app, boundTo: target)
+                } catch WindowReader.Failure.unsafe {
+                    guard captureIsCurrent() else { throw CancellationError() }
+                    return try await refuseSharedWindow()
+                } catch {
+                    text = nil
+                }
+                guard captureIsCurrent(), executor.currentCaptureBinding == binding else { throw CancellationError() }
+                guard windowAllowsText() else { return try await refuseSharedWindow() }
+                if let text, readGate.isConnected(to: executor) {
+                    windowText = readGate.release(text, for: task)?.text
+                }
+            }
+            let releasedWindowText = windowText
             let axBinding = executor.currentCaptureBinding
             var verifiedAfterSend = true
             if let voiceQuery {
@@ -165,7 +187,8 @@ extension LiveSessionController {
                         guidanceRevision: revision,
                         binding: axBinding,
                         micAuthorized: self.micEnabled,
-                        screenAuthorized: sharesText, windowShared: sharesWindow, sharing: choices, lesson: lessonEvidence
+                        screenAuthorized: sharesText, windowShared: sharesWindow, sharing: choices, lesson: lessonEvidence,
+                        windowText: releasedWindowText
                     )
                 }
                 if sharesText {
@@ -184,7 +207,7 @@ extension LiveSessionController {
                     binding: axBinding,
                     micAuthorized: micEnabled,
                     screenAuthorized: sharesText, windowShared: sharesWindow, sharing: sharingForBrain(),
-                    observation: observation, lesson: try evidence()
+                    observation: observation, lesson: try evidence(), windowText: releasedWindowText
                 )
             }
             guard verifiedAfterSend, !sharesText || (captureIsCurrent() && windowAllowsText()) else {
