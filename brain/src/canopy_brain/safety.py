@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from .commands import (Command, CommandKind, REVIEWED_GESTURES, SLIDER_PERCENT,
+from .commands import (VIEW_COMMAND, Command, CommandKind, REVIEWED_GESTURES, SLIDER_PERCENT,
                        is_selection_shortcut, valid_gesture)
 from .goal_check import APP_NAMES
 from .secret_text import bare_prompt, label_has_value, mask_values, sensitive_lines, split_marker
@@ -94,12 +94,6 @@ def _identity(name: str | None) -> str:
     return _APP_IDENTITIES.get(key, key)
 
 
-_VIEW_COMMAND = re.compile(
-    r"(?:Show|Hide) (?:Toolbar|Sidebar|Status Bar|Path Bar|Tab Bar|Ruler|Grid|"
-    r"Invisibles|Line Numbers|Preview|Bookmarks Bar|Favorites Bar|Formatting Bar|Bookmarks Sidebar|Navigator)"
-)
-
-
 def _reviewable_gesture(cmd: Command, app: str, elements: dict[int, AXElement]) -> bool:
     """Match GesturePreview.operation. Native hit testing and readback remain mandatory."""
     if (cmd.element_ref is not None or cmd.options or cmd.draw_id is not None
@@ -111,7 +105,7 @@ def _reviewable_gesture(cmd: Command, app: str, elements: dict[int, AXElement]) 
             return bool(re.fullmatch("[0-9]", target) and re.fullmatch("[0-9]{1,9}", effect)
                         and effect.endswith(target))
         return (app in {"com.apple.finder", "com.apple.Preview", "com.apple.TextEdit"}
-                and bool(_VIEW_COMMAND.fullmatch(target))
+                and bool(VIEW_COMMAND.fullmatch(target))
                 and effect == ("Hide" if target.startswith("Show") else "Show") + target[4:])
     if target == "selection":
         focused = [e for e in elements.values() if e.focused]
@@ -239,7 +233,7 @@ class SafetyGate:
                 if (mode != ExecutionMode.DRIVE or cmd.element_ref is not None
                         or set(cmd.args) != {"x", "y", "target", "expect"}
                         or any(type(cmd.args[k]) is not int or not 0 <= cmd.args[k] < 100000 for k in ("x", "y"))
-                        or not isinstance(title, str) or not _VIEW_COMMAND.fullmatch(title)
+                        or not isinstance(title, str) or not VIEW_COMMAND.fullmatch(title)
                         or cmd.args["expect"] != ("Hide" if title.startswith("Show") else "Show") + title[4:]
                         or len(matches) != 1 or matches[0].role != "AXButton" or matches[0].secure
                         or not matches[0].enabled or matches[0].ambiguous):
@@ -249,7 +243,7 @@ class SafetyGate:
                     return RiskAssessment(SafetyDecision.CONFIRM, "confirm_high_impact_menu", risk_score=0.85,
                                           countdown_s=30)
             elif cmd.kind == CommandKind.MENU:
-                if cmd.args.get("target") != "View" or not _VIEW_COMMAND.fullmatch(cmd.args.get("value", "")):
+                if cmd.args.get("target") != "View" or not VIEW_COMMAND.fullmatch(cmd.args.get("value", "")):
                     return RiskAssessment(SafetyDecision.DENY, "unsupported_menu_action")
             if cmd.kind in (CommandKind.TYPE, CommandKind.PRESS) and elements:
                 if any(e.focused and (e.secure or not e.enabled) for e in elements.values()):

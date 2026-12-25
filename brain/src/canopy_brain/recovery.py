@@ -13,7 +13,7 @@ from .decider import direct_only
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
-from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
+from .goal_check import (CheckNeedsText, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
                          normalize_app, receipt, requests_document, verify_goal)
 from .task_progress import account, input_identity, matching_inputs, navigation_step, repeats, target_changed, unconditional_sequence
@@ -1216,6 +1216,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                       "Check the app before retrying the remaining steps.")
     except AppNotesWindowChanged:
         return finish("stale", WINDOW_CHANGED)
+    except CheckNeedsText as exc:
+        return finish("unverified", str(exc))
     except (RuntimeError, PermissionError):
         return finish("failed", "Planner unavailable or budget exhausted")
     return finish("blocked", "Planning turn limit reached")

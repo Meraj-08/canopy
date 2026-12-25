@@ -28,7 +28,7 @@ from .egress.catalog import DECISIONS_RATE, MODEL_CATALOG, UNAVAILABLE
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 from .provider_routes import Billing, Capability, RouteRequest, select_route
 from . import subscription
-from .sharing import COMPANIES, THIS_MAC, is_local, pictures_needed, prompt_for, vendor_of, with_notes
+from .sharing import COMPANIES, THIS_MAC, ScreenPrompt, is_local, pictures_needed, prompt_for, vendor_of, with_notes
 
 
 @dataclass(slots=True, frozen=True)
@@ -1352,6 +1352,7 @@ class ModelRouter:
                 "provider": name,
                 "started_ns": started_ns,
                 "prompt_chars": len(text),
+                "shared_text": isinstance(prompt, ScreenPrompt) and text == prompt.shared,
                 "first_output_ns": None,
                 "first_line_ns": None,
                 "completed_ns": None,
