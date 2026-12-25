@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from canopy_brain.provider_routes import (
     Billing,
@@ -235,8 +236,84 @@ def _standard_agy_handler(
 
 
 class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_passive_installation_and_direct_calls_never_touch_account(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(Path, "home", return_value=Path(td)), \
+                patch.object(agy_mod, "_read_cli_settings") as settings, \
+                patch("asyncio.create_subprocess_exec") as launch:
+            for folder in (".npm-global", ".npm", ".volta"):
+                directory = Path(td) / folder / "bin"
+                directory.mkdir(parents=True)
+                binary = _make_fake_binary(directory)
+                self.assertEqual(agy_mod.resolve_agy_binary(search_path=".:relative"), binary)
+                adapter = AntigravitySubscriptionAdapter(binary=binary)
+                for operation in (adapter.discover(), check_auth_status(binary=binary), login(binary=binary)):
+                    with self.assertRaises(SubscriptionError) as error:
+                        await operation
+                    self.assertEqual(error.exception.code, "tools_unverified")
+                Path(binary).unlink()
+            settings.assert_not_called()
+            launch.assert_not_called()
+
+    async def test_split_model_requires_cli_and_correlated_session_confirmation(self):
+        for level_id, drift in (("thought_level", False), ("thinking_level", False), ("effort", True)):
+            with self.subTest(level=level_id), tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                binary = _make_fake_binary(tmp)
+                settings = tmp / "settings.json"
+                settings.write_text('{"useG1Credits":false}')
+                base = "gemini-4-neon"
+                model = base + "-high"
+                state = {"model": "gemini-4-carbon", level_id: "low"}
+                default = _standard_agy_handler()
+
+                async def runner(argv, env, timeout):
+                    return 0, {
+                        "login": "fixture",
+                        "usage": '{"useG1Credits":false,"remainingPercent":75}',
+                        "models": f"{model}  Gemini Neon High\n{base}-max Gemini Max\ngemini-other-high Other",
+                    }[argv[1]], ""
+
+                def handler(msg, proc):
+                    replies = default(msg, proc)
+                    if msg.get("method") in ("session/new", "session/set_config_option"):
+                        params = msg["params"]
+                        if "configId" in params:
+                            state[params["configId"]] = params["value"]
+                            if drift and params["configId"] == level_id:
+                                state["model"] = "gemini-4-carbon"
+                        replies[0]["result"]["configOptions"] = [
+                            {"id": key, "category": category, "type": "select", "currentValue": state[key],
+                             "options": [{"value": v} for v in values]}
+                            for key, category, values in (("model", "model", [base, "gemini-4-carbon"]),
+                                                          (level_id, "thought_level", ["low", "high"]))
+                        ]
+                    return replies
+
+                proc = _FakeAcpProcess(handler)
+
+                async def factory(*args):
+                    return proc
+
+                adapter = AntigravitySubscriptionAdapter(binary=binary, settings_path=settings,
+                                                         command_runner=runner, process_factory=factory)
+                try:
+                    evidence = await adapter.discover()
+                    self.assertEqual({o.model for o in evidence.models}, {base, "gemini-4-carbon", model})
+                    request = adapter.complete(model=model, system="fixture", user="fixture", images=[])
+                    if drift:
+                        with self.assertRaises(SubscriptionError) as err:
+                            await request
+                        self.assertEqual(err.exception.code, "model_pin_unverified")
+                    else:
+                        self.assertIn("Ready", await request)
+                    self.assertEqual([(m["params"]["configId"], m["params"]["value"]) for m in proc.received
+                                      if m.get("method") == "session/set_config_option"],
+                                     [("model", base), (level_id, "high")])
+                    self.assertEqual(sum(m.get("method") == "session/prompt" for m in proc.received), int(not drift))
+                finally:
+                    await adapter.aclose()
+
     async def test_no_real_acp_process_without_tool_isolation(self):
-        from unittest.mock import patch
         adapter = AntigravitySubscriptionAdapter()
         with patch("asyncio.create_subprocess_exec") as launch, self.assertRaises(SubscriptionError) as error:
             await adapter._start_acp("agy", {})
@@ -342,6 +419,15 @@ class AntigravitySubscriptionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(status.authenticated)
             self.assertEqual(status.code, "auth_required")
             self.assertFalse(called)
+
+    def test_conflicting_billing_and_ambiguous_options(self):
+        for usage in ({"payAsYouGo": False},
+                      {"payAsYouGo": "unknown", "useG1Credits": False},
+                      {"enableAiCreditOverages": True, "useG1Credits": False}):
+            self.assertFalse(parse_usage_payload(json.dumps(usage)).overage_explicitly_disabled)
+        option = {"type": "select", "id": "model", "options": [{"value": "example"}]}
+        for options in ([option, option], [dict(option, options=option["options"] * 2)]):
+            self.assertEqual(agy_mod._select_option({"configOptions": options}, {"model"}), ("", (), None))
 
     def test_parse_usage_payload_variants(self):
         ok = parse_usage_payload(

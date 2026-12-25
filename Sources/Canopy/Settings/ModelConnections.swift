@@ -70,9 +70,11 @@ final class ModelConnections: ObservableObject {
     @Published private(set) var keptSignIns: Set<String> = []
     /// The row whose check just failed.
     @Published var failed: String?
-    /// How the last Disconnect or Sign out went.
+    /// How the last Disconnect or Sign out went, or why sign-in could not start.
     @Published private(set) var planMessage: String?
     private(set) var messagePlan: ModelAccountCheck?
+    /// Disconnect and Sign out messages are stale once that plan is chosen again.
+    private(set) var hidesMessageWhenInUse = true
     enum Ending { case disconnect, signOut }
     /// What failed and can be tried again, by company. The plan itself is already off.
     @Published private(set) var unfinished: [String: Set<Ending>] = [:]
@@ -209,7 +211,7 @@ final class ModelConnections: ObservableObject {
         let name = ModelIdentity.plans[connection.id] ?? connection.name
         var entry = Entry(row: ModelRow(id: connection.id, name: name, company: plan.recipient, state: .found), kind: .plan)
         // A stale sign-in or billing result cannot override the current catalog.
-        if plan == .codex, connection.code != .notInstalled,
+        if plan == .codex || plan == .antigravity, connection.code != .notInstalled,
            let reason = PlannerModelCatalog.subscriptionProviders.first(where: { $0.id == connection.id })?.unavailableReason {
             entry.toolsUnverified = true
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
@@ -222,6 +224,9 @@ final class ModelConnections: ObservableObject {
         case .signedOut: entry.row.state = .signedOut
         case .limitReached:
             entry.row.state = .blocked(.planUsedUp(resets: connection.resetAt.map { Date(timeIntervalSince1970: Double($0)) }))
+        case .accessDenied:
+            entry.row.state = .blocked(.chargesUnclear(canAccept: false))
+            entry.note = connection.detail.isEmpty ? ModelAccountCheck.antigravitySuspended : connection.detail
         case .offline: entry.row.state = .blocked(.offline)
         case .timedOut: entry.row.state = .blocked(.busy)
         case .busy:
@@ -240,7 +245,13 @@ final class ModelConnections: ObservableObject {
             entry.row.recommended = reason
             entry.model = RunReceipt.friendlyModelName(model)
             entry.selection = PlannerModelSelection(routeID: connection.id, modelID: model)
-            entry.charge = plan == .codex ? "Model " + model + ". " + CodexDevice.disclosure : connection.detail
+            if plan == .codex {
+                entry.charge = "Model " + model + ". " + CodexDevice.disclosure
+            } else if plan == .antigravity {
+                entry.charge = "Model " + model + ". " + ModelAccountCheck.antigravityDisclosure
+            } else {
+                entry.charge = connection.detail
+            }
         default:
             entry.row.state = .blocked(.chargesUnclear(canAccept: false))
             entry.note = connection.detail
@@ -331,7 +342,7 @@ final class ModelConnections: ObservableObject {
         case "budget_exceeded": return .spendingLimit(Decimal(limit))
         case "price_unknown": return .priceUnknown
         case "quota_exhausted": return .planUsedUp(resets: nil)
-        case "tools_unverified", "billing_unverified", "key_override_unknown", "quota_unknown": return .chargesUnclear(canAccept: false)
+        case "access_suspended", "tools_unverified", "billing_unverified", "key_override_unknown", "quota_unknown": return .chargesUnclear(canAccept: false)
         case "offline": return entry.kind == .local ? .localServerOff : .offline
         case "local_unverified": return .noModel
         default: return .busy
@@ -377,14 +388,22 @@ final class ModelConnections: ObservableObject {
     func signIn(_ id: String) -> Task<Void, Never>? {
         guard let plan = ModelAccountCheck(rawValue: id), entry(id)?.toolsUnverified == false,
               endings[plan] == nil else { return nil }
-        guard plan == .codex, states[id] != .checking else { return nil }
+        guard (plan == .codex || plan == .antigravity), states[id] != .checking else { return nil }
         guard !session.isRunning, !session.liveEnabled else {
-            codexMessage = session.isRunning ? "Finish or stop the current task, then sign in to Codex."
-                : "Turn off live voice and screen, then sign in to Codex."
+            let message = session.isRunning
+                ? "Finish or stop the current task, then sign in to \(plan.toolName)."
+                : "Turn off live voice and screen, then sign in to \(plan.toolName)."
+            if plan == .codex {
+                codexMessage = message
+            } else {
+                planMessage = message
+                messagePlan = plan
+                hidesMessageWhenInUse = false
+            }
             return nil
         }
-        codexMessage = nil
         clearMessage(for: id)
+        if plan == .codex { codexMessage = nil }
         states[id] = .checking
         show()
         return Task { [weak self, checks] in
@@ -477,6 +496,7 @@ final class ModelConnections: ObservableObject {
         guard messagePlan?.rawValue == id else { return }
         planMessage = nil
         messagePlan = nil
+        hidesMessageWhenInUse = true
     }
 
     private func end(_ plan: ModelAccountCheck, _ ending: Ending, done: String,
@@ -494,6 +514,7 @@ final class ModelConnections: ObservableObject {
         planMessage = nil
         if plan == .codex { codexMessage = nil }
         messagePlan = plan
+        hidesMessageWhenInUse = true
         // Listed until it works, so the button is still there for another try.
         unfinished[company, default: []].insert(ending)
         let task = Task { [weak self, checks] in
@@ -589,10 +610,14 @@ actor LiveModelChecks: ModelChecking {
     }
 
     func signIn(_ plan: ModelAccountCheck) async throws {
-        if plan == .codex { return try await CodexSignIn().run(root: root) }
-        let report = try await PlannerProviderUtility.run(.login, routeID: plan.rawValue, repoRoot: root)
-        guard report.code == "signed_in" else {
-            throw PlanProblem(message: report.problem ?? "Signing in to \(plan.toolName) didn’t finish. Try again.")
+        switch plan {
+        case .codex:
+            try await CodexSignIn().run(root: root)
+        case .antigravity:
+            do { try await AntigravitySignIn.run(root: root) }
+            catch let error as AntigravitySignIn.Failure { throw PlanProblem(message: error.message) }
+        case .grok:
+            throw ModelConnectionError.helperUnavailable
         }
     }
 
@@ -616,7 +641,7 @@ actor LiveModelChecks: ModelChecking {
         // Without the tool's own answer a shared sign-in is still in the keychain, so never say it ended.
         // The others live only in Canopy's folder, so removing that ends them either way.
         guard report?.code == "signed_out" || !plan.sharesSignIn else {
-            throw PlanProblem(message: report?.problem ?? "Canopy couldn’t sign out of \(plan.toolName). You’re still signed in on this Mac.")
+            throw PlanProblem(message: plan.signOutFailure(code: report?.code, problem: report?.problem))
         }
         let removed = try await Task.detached { try DataRemovalService.removePlanFolder(plan) }.value
         return plan.signOutMessage(code: report?.code, problem: report?.problem, removed: removed)

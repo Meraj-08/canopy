@@ -112,8 +112,8 @@ def _standard_grok_handler(
     tool_call_update_during_prompt: bool = False,
 ):
     offered_auth = auth_methods if auth_methods is not None else [
-        {"id": "cached_token", "name": "Cached session token"},
-        {"id": "xai.api_key", "name": "xAI API key"},
+        {"id": "cached_token", "name": "cached_token"},
+        {"id": "grok.com", "name": "Grok"},
     ]
     model_list = models if models is not None else [
         {"value": "grok-4.7", "name": "Grok 4.7"},
@@ -155,7 +155,7 @@ def _standard_grok_handler(
                 }
             ]
         if method == "authenticate":
-            if params.get("methodId") != "cached_token" or not auth_succeeds:
+            if params.get("methodId") != "grok.com" or not auth_succeeds:
                 return [
                     {
                         "jsonrpc": "2.0",
@@ -342,7 +342,7 @@ class GrokSubscriptionTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res.signed_in)
             self.assertNotIn("XAI_API_KEY", captured_env)
 
-            # When ACP only offers xai.api_key (no cached_token), check_auth_status MUST report auth_required!
+            # An offered API key means Grok found one, so refuse without authenticating.
             api_only_proc = _FakeAcpProcess(
                 _standard_grok_handler(auth_methods=[{"id": "xai.api_key", "name": "API Key"}])
             )
@@ -352,7 +352,7 @@ class GrokSubscriptionTests(unittest.IsolatedAsyncioTestCase):
 
             status = await check_auth_status(binary=binary, process_factory=api_only_factory)
             self.assertFalse(status.authenticated)
-            self.assertEqual(status.code, "auth_required")
+            self.assertEqual(status.code, "key_override_unknown")
             auth_calls = [m for m in api_only_proc.received if m.get("method") == "authenticate"]
             self.assertEqual(auth_calls, [])
 

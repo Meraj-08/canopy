@@ -10,7 +10,6 @@ import stat
 import sys
 
 from . import subscription_codex as codex
-from .codex_profile import Profile
 from .subscription import SubscriptionError
 
 PAGE = "https://auth.openai.com/codex/device"
@@ -19,21 +18,6 @@ PAGE = "https://auth.openai.com/codex/device"
 async def session(action, send):
     adapter = codex.make_adapter("codex-app-server")
     adapter.erase_on_close = True
-    if action == "logout":
-        try:
-            async with adapter:
-                async with asyncio.timeout(25):
-                    return await adapter.logout(timeout_s=10.0)
-        except Exception as error:
-            # A version change must never prevent removal of the local sign-in.
-            profile = Profile()
-            try:
-                profile.erase()
-            finally:
-                profile.cleanup()
-            if isinstance(error, SubscriptionError) and error.code == "host_refused":
-                raise
-            return "local_only"
     if action != "login":
         return "unavailable"
 
@@ -57,7 +41,7 @@ async def main():
     if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in (0, 1)):
         return 1
     action = sys.stdin.buffer.readline(32)
-    if action not in (b"login\n", b"logout\n"):
+    if action != b"login\n":
         return 1
 
     def send(frame):

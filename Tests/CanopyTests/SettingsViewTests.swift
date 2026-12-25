@@ -112,6 +112,19 @@ struct SettingsViewTests {
         }
     }
 
+    @Test func aFailedAntigravitySignOutClaimsOnlyWhatIsKnown() {
+        let plan = ModelAccountCheck.antigravity
+        let busy = plan.signOutFailure(code: "busy", problem: "Fixture.")
+        #expect(busy.contains("is busy") && busy.contains("You’re still signed in"))
+        #expect(plan.signOutFailure(code: "not_installed", problem: "Fixture reason.") == "Fixture reason.")
+        // The tool may have signed out before it stopped answering.
+        for code in ["timeout", "unavailable", nil] {
+            let message = plan.signOutFailure(code: code, problem: "Provider check timed out. Try again.")
+            #expect(message.contains("couldn’t confirm") && message.contains("may still be signed in"))
+            #expect(!message.contains("Provider"))
+        }
+    }
+
     @Test func onlyTheSharedSignInWarnsAboutOtherApps() {
         #expect(ModelAccountCheck.antigravity.signOutWarning.contains("also signs out the Antigravity app, IDE, and command line"))
         for plan in [ModelAccountCheck.codex, .grok] {

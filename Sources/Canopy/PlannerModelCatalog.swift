@@ -23,7 +23,7 @@ struct PlannerCatalogProvider: Identifiable {
 final class PlannerModelCatalog: ObservableObject {
     static let subscriptionProviders: [PlannerCatalogProvider] = [
         .init(id: "codex-app-server", title: "Codex", isLocal: false, canSignIn: true),
-        .init(id: "antigravity-acp", title: "Antigravity", isLocal: false, canSignIn: false, unavailableReason: "Canopy can’t confirm that Antigravity’s tools are off."),
+        .init(id: "antigravity-acp", title: "Antigravity", isLocal: false, canSignIn: true),
         .init(id: "grok-acp", title: "Grok", isLocal: false, canSignIn: false, unavailableReason: "Canopy can’t confirm that Grok’s tools are off."),
         .init(
             id: "claude-code", title: "Claude Code", isLocal: false, canSignIn: false,
@@ -77,10 +77,12 @@ final class PlannerModelCatalog: ObservableObject {
         case "auth_required": "Sign in to see available models."
         case "signed_in": "Signed in. Refresh to check included usage."
         case "quota_exhausted": "Included usage is exhausted."
+        case "access_suspended", "access_denied": ModelAccountCheck.antigravitySuspended
         case "quota_unknown", "billing_unverified": "Included usage or paid overages could not be verified."
         case "tools_unverified" where id == ModelAccountCheck.codex.rawValue:
             "This Codex or macOS version hasn’t passed Canopy’s safety checks."
         case "tools_unverified": "\(Self.provider(for: id)?.title ?? "This provider") cannot verify that tools are disabled."
+        case "busy": "Another \(Self.provider(for: id)?.title ?? "provider") check is running. Try again when it finishes."
         case "timeout": "Provider check timed out. Try again."
         case "unsupported": "This provider does not support this operation."
         default: "Provider status unavailable."
@@ -105,19 +107,15 @@ final class PlannerModelCatalog: ObservableObject {
         defer { loggingIn.remove(id) }
         errors[id] = nil
         do {
-            if id == ModelAccountCheck.codex.rawValue {
-                try await CodexSignIn().run(root: repoRoot)
-                await check(id, repoRoot: repoRoot)
-                return
-            }
-            let report = try await PlannerProviderUtility.run(.login, routeID: id, repoRoot: repoRoot)
-            reports[id] = report
-            if report.code == "signed_in" {
-                await check(id, repoRoot: repoRoot)
+            if id == "antigravity-acp" {
+                try await AntigravitySignIn.run(root: repoRoot)
             } else {
-                errors[id] = report.problem ?? "Provider sign-in did not complete. Try again."
+                try await CodexSignIn().run(root: repoRoot)
             }
+            await check(id, repoRoot: repoRoot)
         } catch let error as CodexDevice.Failure {
+            errors[id] = error.message
+        } catch let error as AntigravitySignIn.Failure {
             errors[id] = error.message
         } catch {
             errors[id] = "Could not start provider sign-in. Check that Canopy Brain and the provider are installed."

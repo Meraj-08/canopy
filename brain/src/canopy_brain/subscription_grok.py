@@ -5,7 +5,7 @@ interfaces:
 - Interactive fast browser sign-in: ``grok login --oauth`` (or
   ``grok login --device-auth`` for SSH/headless environments)
 - Non-interactive subscription auth check: ACP ``initialize`` +
-  ``authenticate(methodId="cached_token", _meta={"headless": true})`` over
+  ``authenticate(methodId="grok.com", _meta={"headless": true})`` over
   ``grok agent --no-leader stdio`` (zero credential file extraction)
 - Subscription quota/billing status: ``grok usage --json``
 - Isolated planner inference: ``grok agent --no-leader stdio`` (ACP v1)
@@ -39,6 +39,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import tempfile
 import tomllib
 from typing import Any
@@ -57,20 +58,13 @@ from .provider_routes import (
 )
 from .providers import UnexpectedToolCallError, _check_no_nested_tool_line
 
-try:
-    from .subscription import SubscriptionError, image_mime_type
-except ImportError:  # pragma: no cover - standalone before runtime lead merge
-
-    class SubscriptionError(RuntimeError):  # type: ignore[no-redef]
-        """Provider-independent failure whose detail excludes payloads/secrets."""
-
-        def __init__(self, code: str, detail: str) -> None:
-            super().__init__(detail)
-            self.code = code
-            self.detail = detail
+from .acp_task import auth_method_ids
+from .plan_profile import signal_group, stop_group, within
+from .subscription import SubscriptionError, image_mime_type, tools_unverified
 
 
 ROUTE_ID = "grok-acp"
+AUTH_METHOD = "grok.com"
 
 OFFICIAL_DOCS: tuple[str, ...] = (
     "https://x.ai/build",
@@ -110,6 +104,7 @@ _STRIPPED_ENV_VARS: frozenset[str] = frozenset({
     "GROK_XAI_API_BASE_URL",
     "GROK_MODELS_BASE_URL",
     "GROK_MODELS_LIST_URL",
+    "GROK_HOME",
 })
 
 # Documented isolation overrides from https://docs.grok.com/build/settings/reference
@@ -291,9 +286,7 @@ def _sanitized_env(
 
 def _default_config_path(env: Mapping[str, str] | None = None) -> Path:
     source = os.environ if env is None else env
-    grok_home = str(source.get("GROK_HOME") or "").strip()
-    base = Path(grok_home).expanduser() if grok_home else Path.home() / ".grok"
-    return base / "config.toml"
+    return Path(str(source.get("HOME") or Path.home())) / ".grok" / "config.toml"
 
 
 def _read_byok_models(
@@ -377,7 +370,7 @@ def build_login_plan(
     """
     resolved = resolve_grok_binary(binary)
     if not resolved:
-        raise SubscriptionError("unavailable", "Grok Build CLI (`grok`) is not installed.")
+        raise SubscriptionError("unavailable", "Grok is not installed.")
     if device_auth or no_browser:
         argv = (resolved, "login", "--device-auth")
         display = "grok login --device-auth"
@@ -398,52 +391,16 @@ def build_login_plan(
     )
 
 
-async def _default_command_runner(
-    argv: Sequence[str],
-    env: Mapping[str, str],
-    timeout: float,
-) -> CommandResult:
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=dict(env),
-    )
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.CancelledError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        await proc.wait()
-        raise
-    except asyncio.TimeoutError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        with suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        raise SubscriptionError("unavailable", "Grok Build CLI command timed out.") from None
-    return (
-        int(proc.returncode if proc.returncode is not None else 1),
-        stdout_b.decode("utf-8", errors="replace"),
-        stderr_b.decode("utf-8", errors="replace"),
-    )
+def choose_auth_method(offered: set[str]) -> str | None:
+    """Return ``grok.com`` for a saved subscription sign-in, or None when signed out.
 
-
-async def _default_interactive_runner(
-    argv: Sequence[str],
-    env: Mapping[str, str],
-    timeout: float,
-) -> int:
-    proc = await asyncio.create_subprocess_exec(*argv, env=dict(env))
-    try:
-        return int(await asyncio.wait_for(proc.wait(), timeout=timeout))
-    except asyncio.TimeoutError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        with suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
-        raise SubscriptionError("auth_required", "Grok Build sign-in timed out.") from None
+    Grok lists ``cached_token`` only when a sign-in is saved. Without one,
+    authenticating with ``grok.com`` would start a browser sign-in, so never try.
+    """
+    if "xai.api_key" in offered:
+        # Grok only lists this when it found a key, which would be billed separately.
+        raise SubscriptionError("key_override_unknown", "Grok found an API key. Canopy uses only your Grok plan.")
+    return AUTH_METHOD if {"cached_token", AUTH_METHOD} <= offered else None
 
 
 async def check_auth_status(
@@ -453,7 +410,7 @@ async def check_auth_status(
     env: Mapping[str, str] | None = None,
     timeout: float = 10.0,
 ) -> AuthStatus:
-    """Verify Grok subscription ``cached_token`` auth via ACP without reading ``auth.json``."""
+    """Verify Grok subscription sign-in via ACP without reading ``auth.json``."""
     resolved = resolve_grok_binary(binary)
     if not resolved:
         return AuthStatus(
@@ -461,7 +418,7 @@ async def check_auth_status(
             available=False,
             authenticated=False,
             code="unavailable",
-            detail="Grok Build CLI (`grok`) is not installed.",
+            detail="Grok is not installed.",
         )
 
     adapter = GrokSubscriptionAdapter(
@@ -471,7 +428,7 @@ async def check_auth_status(
         timeout=timeout,
     )
     try:
-        ok = await adapter._check_cached_token_auth(resolved, _sanitized_env(env))
+        ok = await adapter._check_auth(resolved, _sanitized_env(env))
     except SubscriptionError as exc:
         return AuthStatus(
             route_id=ROUTE_ID,
@@ -489,14 +446,14 @@ async def check_auth_status(
             available=True,
             authenticated=True,
             code="signed_in",
-            detail="Grok Build ACP verified an active subscription session (`cached_token`).",
+            detail="Grok Build ACP verified an active subscription session.",
         )
     return AuthStatus(
         route_id=ROUTE_ID,
         available=True,
         authenticated=False,
         code="auth_required",
-        detail="Sign in to Grok Build with `grok login --oauth`.",
+        detail="Sign in to Grok first.",
     )
 
 
@@ -517,16 +474,18 @@ async def login(
         no_browser=no_browser,
         binary=binary,
     )
-    runner = interactive_runner or _default_interactive_runner
+    if interactive_runner is None:
+        # Paused until the user has reviewed the x.ai terms.
+        raise tools_unverified(ROUTE_ID)
     try:
-        rc = await runner(plan.argv, _sanitized_env(env, for_login=True), timeout)
+        rc = await interactive_runner(plan.argv, _sanitized_env(env, for_login=True), timeout)
     except SubscriptionError:
         raise
     except OSError:
-        raise SubscriptionError("unavailable", "Could not launch Grok Build CLI sign-in.") from None
+        raise SubscriptionError("unavailable", "Canopy could not open the Grok sign-in.") from None
 
     if rc != 0:
-        raise SubscriptionError("auth_required", "Grok Build sign-in did not complete.")
+        raise SubscriptionError("auth_required", "Grok sign-in did not finish.")
 
     if verify_after:
         status = await check_auth_status(
@@ -722,7 +681,7 @@ def classify_acp_error(code: int | None, message: str = "") -> SubscriptionError
     if code == -32000 or _AUTH_ERROR_RE.search(message):
         return SubscriptionError(
             "auth_required",
-            "Grok Build requires subscription sign-in (`grok login --oauth`).",
+            "Sign in to Grok first.",
         )
     if _QUOTA_ERROR_RE.search(message):
         return SubscriptionError(
@@ -808,7 +767,7 @@ class GrokSubscriptionAdapter:
     """Persistent ACP v1 subscription adapter for Grok Build (`grok agent --no-leader stdio`).
 
     Implements ``canopy_brain.subscription.SubscriptionAdapter``:
-    - ``discover()`` authenticates strictly via ACP ``cached_token`` (never
+    - ``discover()`` authenticates strictly via ACP ``grok.com`` (never
       ``xai.api_key``), inspects ``grok usage --json`` with fail-closed
       no-overage checks, filters to first-party included models, and returns
       ``RouteEvidence`` on the same persistent ACP connection.
@@ -833,7 +792,7 @@ class GrokSubscriptionAdapter:
     ) -> None:
         self._explicit_binary = binary
         self._config_path = config_path
-        self._command_runner = command_runner or _default_command_runner
+        self._command_runner = command_runner
         self._process_factory = process_factory
         self._env = env
         self._timeout = timeout
@@ -841,6 +800,7 @@ class GrokSubscriptionAdapter:
         self._proc: Any | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._tempdir: tempfile.TemporaryDirectory[str] | None = None
+        self._profile: Any = None
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._write_lock = asyncio.Lock()
@@ -860,6 +820,8 @@ class GrokSubscriptionAdapter:
         # Active turn buffers
         self._turn_chunks: list[str] = []
         self._turn_tool_violation = False
+        self._answering = False
+        self._kill_now = False
         self._active_turn_session_id: str | None = None
 
     async def discover(self) -> RouteEvidence:
@@ -871,8 +833,12 @@ class GrokSubscriptionAdapter:
         if not resolved:
             return RouteEvidence(route_id=ROUTE_ID, available=False)
 
-        sanitized = _sanitized_env(self._env)
-        config_ok, byok_models = _read_byok_models(self._config_path, self._env)
+        if self._process_factory is None:
+            sanitized = await self._open_profile(resolved)
+            config_ok, byok_models = True, frozenset()  # The private profile has no settings file.
+        else:
+            sanitized = _sanitized_env(self._env)
+            config_ok, byok_models = _read_byok_models(self._config_path, self._env)
         self._byok_models = byok_models
 
         if self._proc is None:
@@ -881,7 +847,7 @@ class GrokSubscriptionAdapter:
         if not self._initialized:
             init_res = await self._initialize_acp()
             self._initialized = True
-            self._authenticated = await self._authenticate_cached_token(init_res)
+            self._authenticated = await self._authenticate(init_res)
         if not self._authenticated:
             return RouteEvidence(route_id=ROUTE_ID, available=False, identity=None, billing=None)
 
@@ -1003,7 +969,7 @@ class GrokSubscriptionAdapter:
             await self.discover()
         evidence = self._evidence
         if evidence is None or not evidence.available or evidence.identity is not Identity.SUBSCRIPTION:
-            raise SubscriptionError("auth_required", "Sign in to Grok Build with `grok login --oauth`.")
+            raise SubscriptionError("auth_required", "Sign in to Grok first.")
         if evidence.billing is not Billing.INCLUDED or not (
             evidence.no_paid_fallback or (
                 allow_provider_managed_billing is True and evidence.provider_managed_eligible is True
@@ -1037,6 +1003,7 @@ class GrokSubscriptionAdapter:
             raise SubscriptionError("model_pin_unverified", "The requested Grok Build model cannot be pinned unambiguously.")
 
         # Isolate every turn after the initial virgin discovery session.
+        self._answering = True
         if self._session_id is None or self._session_used:
             await self._open_fresh_session()
 
@@ -1067,13 +1034,19 @@ class GrokSubscriptionAdapter:
         self._turn_tool_violation = False
         self._active_turn_session_id = self._session_id
         self._session_used = True
+        self._kill_now = True  # Nothing watches for tool calls or paid requests once this ends.
         try:
             prompt_res = await self._rpc_request(
                 "session/prompt",
                 {"sessionId": self._session_id, "prompt": prompt_blocks},
             )
+        except SubscriptionError:
+            if not self._turn_tool_violation:
+                raise
+            prompt_res = {}  # Killed for a tool request, which is reported below.
         finally:
             self._active_turn_session_id = None
+            self._answering = False
 
         if self._turn_tool_violation:
             raise SubscriptionError(
@@ -1100,6 +1073,12 @@ class GrokSubscriptionAdapter:
 
         return text
 
+    def _abort(self) -> None:
+        """Kill the real CLI at once: Stop or a time limit during an answer, or any tool request."""
+        self._kill_now = True
+        if self._proc is not None and self._process_factory is None:
+            signal_group(self._proc, signal.SIGKILL)
+
     async def aclose(self) -> None:
         """Close the persistent ACP subprocess and remove the temporary isolated workspace."""
         self._closed = True
@@ -1121,16 +1100,22 @@ class GrokSubscriptionAdapter:
             if getattr(proc, "stdin", None) is not None:
                 with suppress(Exception):
                     proc.stdin.close()
-            if proc.returncode is None:
+            if self._process_factory is None:
+                await stop_group(proc, now=self._kill_now)
+            elif proc.returncode is None:
                 with suppress(ProcessLookupError):
                     proc.terminate()
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                    await within(0.5, proc.wait())
                 except asyncio.TimeoutError:
                     with suppress(ProcessLookupError):
                         proc.kill()
                     with suppress(Exception):
-                        await asyncio.wait_for(proc.wait(), timeout=0.5)
+                        await within(0.5, proc.wait())
+
+        if self._profile is not None:
+            self._profile.close()
+            self._profile = None
 
         if self._tempdir is not None:
             with suppress(Exception):
@@ -1138,14 +1123,45 @@ class GrokSubscriptionAdapter:
             self._tempdir = None
 
     def _isolated_cwd(self) -> str:
+        if self._profile is not None:
+            return str(self._profile.work_dir)
         if self._tempdir is None:
             self._tempdir = tempfile.TemporaryDirectory(prefix="canopy-grok-iso-")
         return self._tempdir.name
 
-    async def _check_cached_token_auth(self, binary: str, env: Mapping[str, str]) -> bool:
+    async def _open_profile(self, binary: str) -> dict[str, str]:
+        from . import grok_profile
+        if not grok_profile.checked_binary(binary):
+            raise tools_unverified(ROUTE_ID)
+        if self._profile is None:
+            self._profile = await grok_profile.GrokProfile.acquire()
+            self._profile.prepare()
+        # Canopy's own sandbox is stricter, and macOS cannot nest a second one.
+        return {**_ISOLATION_ENV_OVERRIDES, "GROK_SANDBOX": "off", **self._profile.environment()}
+
+    async def _run_profile_command(
+        self, argv: Sequence[str], env: Mapping[str, str], timeout: float,
+    ) -> CommandResult:
+        from . import grok_profile
+        proc = await asyncio.create_subprocess_exec(
+            *grok_profile.sandbox_command(argv[0], self._profile), *argv[1:],
+            cwd=self._profile.work_dir, env=dict(env), stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
+        )
+        try:
+            out, err = await within(timeout, proc.communicate())
+        except asyncio.TimeoutError:
+            raise SubscriptionError("unavailable", "Grok Build CLI command timed out.") from None
+        finally:
+            await stop_group(proc)  # A cancelled check may be saving a refreshed sign-in.
+        return proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace")
+
+    async def _check_auth(self, binary: str, env: Mapping[str, str]) -> bool:
+        if self._process_factory is None:
+            env = await self._open_profile(binary)
         await self._start_acp(binary, env)
         init_res = await self._initialize_acp()
-        return await self._authenticate_cached_token(init_res)
+        return await self._authenticate(init_res)
 
     async def _initialize_acp(self) -> dict[str, Any]:
         init_res = await self._rpc_request(
@@ -1170,23 +1186,13 @@ class GrokSubscriptionAdapter:
         )
         return init_res
 
-    async def _authenticate_cached_token(self, init_res: Mapping[str, Any]) -> bool:
-        """Authenticate strictly via ``cached_token``; never select ``xai.api_key``."""
-        raw_methods = init_res.get("authMethods")
-        method_ids: set[str] = set()
-        if isinstance(raw_methods, list):
-            for entry in raw_methods:
-                if isinstance(entry, Mapping):
-                    mid = str(entry.get("id") or "").strip()
-                    if mid:
-                        method_ids.add(mid)
-        if "cached_token" not in method_ids:
+    async def _authenticate(self, init_res: Mapping[str, Any]) -> bool:
+        """Use the saved ``grok.com`` sign-in. Never ``xai.api_key``, never a browser."""
+        method = choose_auth_method(auth_method_ids(init_res))
+        if method is None:
             return False
         try:
-            await self._rpc_request(
-                "authenticate",
-                {"methodId": "cached_token", "_meta": {"headless": True}},
-            )
+            await self._rpc_request("authenticate", {"methodId": method, "_meta": {"headless": True}})
             return True
         except SubscriptionError as exc:
             if exc.code == "auth_required":
@@ -1194,8 +1200,11 @@ class GrokSubscriptionAdapter:
             raise
 
     async def _probe_usage(self, binary: str, env: Mapping[str, str]) -> UsageSnapshot | None:
+        runner = self._command_runner or (self._run_profile_command if self._profile is not None else None)
+        if runner is None:
+            return None
         try:
-            rc, stdout, stderr = await self._command_runner(
+            rc, stdout, stderr = await runner(
                 (binary, "usage", "--json"),
                 env,
                 min(self._timeout, 10.0),
@@ -1212,20 +1221,17 @@ class GrokSubscriptionAdapter:
         return parse_usage_payload(stdout)
 
     async def _start_acp(self, binary: str, env: Mapping[str, str]) -> None:
-        argv = [binary, "agent", "--no-leader", "stdio"]
-        cwd = self._isolated_cwd()
         try:
             if self._process_factory is not None:
-                self._proc = await self._process_factory(argv, cwd, env)
+                self._proc = await self._process_factory(
+                    [binary, "agent", "--no-leader", "stdio"], self._isolated_cwd(), env)
             else:
+                from . import grok_profile
                 self._proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    cwd=cwd,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=dict(env),
-                    limit=_RPC_LINE_LIMIT,
+                    *grok_profile.sandbox_command(binary, self._profile), *self._profile.acp_args(),
+                    cwd=self._profile.work_dir, env=dict(env), stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    limit=_RPC_LINE_LIMIT, start_new_session=True,
                 )
         except OSError:
             raise SubscriptionError("unavailable", "Could not start Grok Build ACP server.") from None
@@ -1261,9 +1267,16 @@ class GrokSubscriptionAdapter:
         self._pending[req_id] = fut
         try:
             await self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": dict(params)})
-            return await asyncio.wait_for(fut, timeout=self._timeout)
+            return await within(self._timeout, fut)
+        except asyncio.CancelledError:
+            self._pending.pop(req_id, None)
+            if self._answering:
+                self._abort()
+            raise
         except asyncio.TimeoutError:
             self._pending.pop(req_id, None)
+            if self._answering:
+                self._abort()
             raise SubscriptionError("unavailable", "Grok Build ACP request timed out.") from None
         except SubscriptionError:
             self._pending.pop(req_id, None)
@@ -1330,6 +1343,7 @@ class GrokSubscriptionAdapter:
         req_id = msg["id"]
         method = str(msg.get("method") or "")
         self._turn_tool_violation = True
+        self._abort()
         if method == "session/request_permission":
             await self._send_json(
                 {
@@ -1380,6 +1394,7 @@ class GrokSubscriptionAdapter:
         kind = str(update.get("sessionUpdate") or "")
         if kind in {"tool_call", "tool_call_update"}:
             self._turn_tool_violation = True
+            self._abort()
             if self._active_turn_session_id:
                 with suppress(Exception):
                     await self._send_json(

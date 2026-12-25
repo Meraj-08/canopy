@@ -214,6 +214,9 @@ extension SettingsContent {
         if row.id == ModelAccountCheck.codex.rawValue, codexMessage == CodexDevice.unsupportedAddress {
             return "This account uses an unsupported address."
         }
+        if toolsUnverified.contains(row.id), row.id == ModelAccountCheck.antigravity.rawValue {
+            return "Antigravity is installed. " + ModelAccountCheck.antigravityUnavailable
+        }
         if toolsUnverified.contains(row.id), row.id == ModelAccountCheck.codex.rawValue {
             return CodexDevice.unavailable
         }

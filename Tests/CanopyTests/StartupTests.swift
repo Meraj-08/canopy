@@ -502,6 +502,66 @@ struct StartupTests {
         #expect(LiveSessionController.canBackUp(key, with: model("gemini:d")))
     }
 
+    @Test func antigravityRequiresVerificationAgreementAndHandlesSuspendedAccess() async throws {
+        try await mac { mac in
+            let id = ModelAccountCheck.antigravity.rawValue
+            let unverified = ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"usable":false,"code":"tools_unverified","detail":"Unverified","models":[]}"#)
+            mac.checks.findings = ModelFindings(connections: [unverified])
+            let run = mac.launch()
+            await run.connections.look().value
+            let blocked = try #require(run.connections.entry(id))
+            #expect(blocked.toolsUnverified && !blocked.canUse)
+            #expect(blocked.selection == nil)
+            #expect(run.connections.signIn(id) == nil)
+            #expect(run.connections.use(id, agreed: true) == nil)
+            run.settings.refresh()
+            #expect(run.settings.content.status(blocked.row).contains(ModelAccountCheck.antigravityUnavailable))
+            #expect(!run.settings.content.canChoose(blocked.row))
+
+            let suspended = ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"signed_in":true,"usable":false,"code":"access_denied","detail":"Your Google Antigravity access is suspended. Check your account or appeal with Google.","models":[]}"#)
+            mac.checks.findings = ModelFindings(connections: [suspended])
+            await run.connections.look(askAbout: id).value
+            let denied = try #require(run.connections.entry(id))
+            #expect(!denied.canUse)
+            #expect(denied.note == ModelAccountCheck.antigravitySuspended)
+
+            let ready = ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"signed_in":true,"usable":false,"code":"billing_unverified","detail":"Plan","models":["gemini-4-neon-high"]}"#)
+            mac.checks.findings = ModelFindings(connections: [ready])
+            await run.connections.look(askAbout: id).value
+            let signedIn = try #require(run.connections.entry(id))
+            #expect(signedIn.canUse)
+            #expect(signedIn.charge?.contains("overages") == true)
+            #expect(signedIn.charge?.contains("improve products") == true)
+            #expect(signedIn.charge?.contains("Antigravity sign-in on this Mac") == true)
+        }
+    }
+
+    @Test func antigravityDisconnectNeverSignsOutAndBothWithdrawTheAgreement() async throws {
+        try await mac { mac in
+            let id = ModelAccountCheck.antigravity.rawValue
+            mac.checks.findings = ModelFindings(connections: [ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"signed_in":true,"usable":false,"code":"billing_unverified","detail":"Plan","models":["fixture"]}"#)])
+            let run = mac.launch()
+            for signOut in [false, true] {
+                await run.connections.look(askAbout: id).value
+                await run.connections.use(id, agreed: true)?.value
+                #expect(run.session.preferredPlannerModel?.providerSpec == "antigravity-acp:fixture")
+                let before = mac.checks.asked.count
+                if signOut {
+                    await run.connections.signOut(.antigravity).value
+                } else {
+                    await run.connections.disconnect("Google")?.value
+                }
+                let asked = mac.checks.asked.dropFirst(before)
+                #expect(asked.contains("disconnect " + id) == !signOut)
+                #expect(asked.contains("sign out " + id) == signOut)
+                #expect(run.session.preferredPlannerModel == nil)
+                #expect(run.session.preferences.value.providerManagedPlannerModel == nil)
+                #expect(run.connections.use(id, agreed: false) == nil)
+                #expect(run.connections.planMessage?.contains(signOut ? "Signed out" : "stay signed in") == true)
+            }
+        }
+    }
+
     @Test func codexRequiresAgreementAndWithdrawalClearsIt() async throws {
         try await mac { mac in
             let unsupported = ScriptedChecks.connection(#"{"route_id":"codex-app-server","name":"Codex","recipient":"OpenAI","local":false,"installed":true,"signed_in":true,"usable":false,"code":"account_address_unsupported","detail":"fixture","models":[]}"#)
@@ -679,6 +739,69 @@ struct StartupTests {
             await run.connections.signIn("codex-app-server")?.value
             #expect(mac.checks.asked == ["sign in codex-app-server", "account codex-app-server"])
             #expect(shown() == nil)
+        }
+    }
+
+    private static let readyAntigravity = ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"signed_in":true,"usable":true,"code":"ready","detail":"Uses your Google plan.","models":["gemini"],"provider_spec":"antigravity-acp:gemini"}"#)
+
+    @Test func antigravitySignInFeedbackStaysVisibleWhenGoogleIsInUse() async throws {
+        await mac { mac in
+            mac.checks.findings = ModelFindings(connections: [Self.readyAntigravity])
+            let run = mac.launch()
+            await run.connections.look().value
+            @MainActor func refreshed() -> SettingsContent { run.settings.refresh(); return run.settings.content }
+
+            // Google as main model.
+            #expect(run.session.preferences.update {
+                $0.localOnly = false
+                $0.subscriptionAllowCloud = true
+                $0.preferredPlannerModel = "antigravity-acp:gemini"
+                $0.plannerFallback = nil
+            })
+            #expect(refreshed().agreements == ["Google"])
+
+            run.session.isRunning = true
+            #expect(run.connections.signIn("antigravity-acp") == nil)
+            #expect(refreshed().planMessage == "Finish or stop the current task, then sign in to Antigravity.")
+            run.session.isRunning = false
+
+            for live in [\LiveSessionController.micEnabled, \.screenCaptureEnabled] {
+                run.session[keyPath: live] = true
+                #expect(run.connections.signIn("antigravity-acp") == nil)
+                #expect(refreshed().planMessage == "Turn off live voice and screen, then sign in to Antigravity.")
+                run.session[keyPath: live] = false
+            }
+
+            // Google as fallback model.
+            #expect(run.session.preferences.update {
+                $0.localOnly = false
+                $0.subscriptionAllowCloud = true
+                $0.preferredPlannerModel = "ollama:llama3"
+                $0.plannerFallback = "antigravity-acp:gemini"
+            })
+            #expect(refreshed().agreements == ["Google"])
+
+            run.session.isRunning = true
+            #expect(run.connections.signIn("antigravity-acp") == nil)
+            #expect(refreshed().planMessage == "Finish or stop the current task, then sign in to Antigravity.")
+            run.session.isRunning = false
+            #expect(mac.checks.asked.isEmpty)
+
+            // Normal sign-in clears the message.
+            await run.connections.signIn("antigravity-acp")?.value
+            #expect(mac.checks.asked == ["sign in antigravity-acp", "account antigravity-acp"])
+            #expect(refreshed().planMessage == nil)
+
+            // Disconnect/Sign out messages still hide once Google is chosen again.
+            await run.connections.disconnect("Google")?.value
+            #expect(refreshed().planMessage == ModelAccountCheck.antigravity.disconnectedMessage)
+            #expect(run.session.preferences.update {
+                $0.localOnly = false
+                $0.subscriptionAllowCloud = true
+                $0.preferredPlannerModel = "antigravity-acp:gemini"
+            })
+            #expect(refreshed().agreements == ["Google"])
+            #expect(refreshed().planMessage == nil)
         }
     }
 

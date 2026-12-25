@@ -19,7 +19,7 @@ struct PlannerModelCatalogTests {
         #expect(!grok.canSignIn)
         #expect(grok.models.isEmpty)
         #expect(grok.unavailableReason != nil)
-        #expect(catalog.providers.filter(\.canSignIn).map(\.id) == ["codex-app-server"])
+        #expect(catalog.providers.filter(\.canSignIn).map(\.id) == ["codex-app-server", "antigravity-acp"])
     }
 
     @Test(arguments: ["codex-app-server", "codex-acp", " Codex-ACP "])
@@ -66,8 +66,8 @@ struct PlannerModelCatalogTests {
         #expect(PlannerModelCatalog.provider(for: "openai") == nil)
         #expect(ModelAccountCheck(route: "claude-code") == nil)
         for plan in ModelAccountCheck.all {
-            // Antigravity and Grok stay off until their own tool checks are in.
-            #expect(PlannerModelCatalog.provider(for: plan.rawValue)?.canSignIn == (plan == .codex))
+            // Grok sign-in stays off until its terms and tool lockdown are confirmed.
+            #expect(PlannerModelCatalog.provider(for: plan.rawValue)?.canSignIn == (plan != .grok))
             #expect(ModelAccountCheck(company: plan.recipient) == plan)
         }
     }

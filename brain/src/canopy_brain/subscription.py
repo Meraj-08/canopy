@@ -36,7 +36,13 @@ class SubscriptionError(RuntimeError):
 def tools_unverified(route_id: str) -> SubscriptionError:
     if route_id in {"codex-app-server", "codex-acp"}:
         return SubscriptionError("tools_unverified", "Canopy could not verify Codex on this Mac.")
-    name = {"grok-acp": "Grok", "antigravity-acp": "Gemini via Antigravity"}.get(route_id, "Codex")
+    if route_id == "antigravity-acp":
+        return SubscriptionError(
+            "tools_unverified",
+            "Canopy can’t verify that Antigravity’s built-in tools are off or that requests stay within "
+            "your Google plan. Choose another model.",
+        )
+    name = "Grok" if route_id == "grok-acp" else "Codex"
     return SubscriptionError("tools_unverified", f"Canopy can't yet confirm that {name}'s own tools are off")
 
 
@@ -107,7 +113,9 @@ def _provider_environment() -> dict[str, str]:
 
 
 def make_adapter(route_id: str) -> SubscriptionAdapter:
-    if route_id not in {"codex-acp", "codex-app-server"} and route_id in SUBSCRIPTION_ROUTES:
+    if route_id not in {"codex-acp", "codex-app-server", "antigravity-acp"} and route_id in SUBSCRIPTION_ROUTES:
+        raise tools_unverified(route_id)
+    if route_id == "antigravity-acp" and not plan_isolation_verified(route_id):
         raise tools_unverified(route_id)
     module = _adapter_module(route_id)
     if route_id in {"codex-acp", "codex-app-server"}:
@@ -124,7 +132,7 @@ def image_mime_type(image: bytes) -> str | None:
 
 
 async def login(route_id: str) -> None:
-    if route_id in {"codex-acp", "codex-app-server"}:
+    if route_id in {"codex-acp", "codex-app-server", "antigravity-acp"}:
         raise SubscriptionError("unsupported", "Sign in from Canopy Settings > Models.")
     raise tools_unverified(route_id)
 

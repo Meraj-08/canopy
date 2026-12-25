@@ -9,6 +9,22 @@ public enum ModelAccountCheck: String, Sendable {
     case antigravity = "antigravity-acp"
     case grok = "grok-acp"
 
+    public static let antigravityUnavailable = """
+    Canopy can’t verify that Antigravity’s built-in tools are off or that requests stay within your Google plan. \
+    Choose another model.
+    """
+
+    public static let antigravityDisclosure = """
+    Uses your Google plan. Tasks can cost extra if overages are turned on in your Google account, and Canopy can’t \
+    check or limit that. Google may use interactions to improve products unless you opt out in Antigravity settings. \
+    Uses your Antigravity sign-in on this Mac. Disconnect removes Canopy’s Antigravity settings without signing out \
+    the Antigravity app.
+    """
+
+    public static let antigravitySuspended = """
+    Your Google Antigravity access is suspended. Check your account or appeal with Google.
+    """
+
     public var recipient: String {
         switch self {
         case .codex: "OpenAI"

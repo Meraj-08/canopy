@@ -373,7 +373,7 @@ class LivePathTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("account/login/start", outside_calls)
         self.assertFalse({"thread/start", "turn/start", "model/list"} & outside_calls)
 
-        self.assertEqual(await device.session("logout", self.fail), "removed")
+        self.assertIsNone(await codex.logout(env={"HOME": str(self.home)}))
         self.assertEqual(self.log("start")[-1]["args"][0], "logout")
         self.assertFalse(folder.exists())
         self.assertEqual((self.home / ".codex/auth.json").read_text(), "personal")
@@ -394,7 +394,9 @@ class LivePathTests(unittest.IsolatedAsyncioTestCase):
                 self.sign_in_fixture()
                 if name == "missing":
                     self.binary.unlink()
-                self.assertEqual(await device.session("logout", self.fail), "local_only")
+                with self.assertRaises(subscription.SubscriptionError) as error:
+                    await codex.logout(env={"HOME": str(self.home)})
+                self.assertEqual(error.exception.code, "local_only")
                 self.assertFalse((self.support / "Codex").exists())
 
     async def test_sign_out_waits_for_the_lock_and_never_removes_a_busy_profile(self):
@@ -404,6 +406,11 @@ class LivePathTests(unittest.IsolatedAsyncioTestCase):
             async with codex.make_adapter(lock_timeout_s=0.1) as adapter:
                 with self.assertRaises(subscription.SubscriptionError) as error:
                     await adapter.logout()
+            self.assertEqual(error.exception.code, "busy")
+            make = codex.make_adapter
+            with patch.object(codex, "make_adapter", lambda **options: make(lock_timeout_s=0.1, **options)), \
+                    self.assertRaises(subscription.SubscriptionError) as error:
+                await codex.logout(env={"HOME": str(self.home)})
             self.assertEqual(error.exception.code, "busy")
             self.assertTrue((owner.codex_home / "auth.json").exists())
         finally:

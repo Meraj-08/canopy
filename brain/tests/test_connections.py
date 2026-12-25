@@ -197,14 +197,20 @@ class Connections(unittest.IsolatedAsyncioTestCase):
 
     @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
     async def test_busy_plan_is_not_reported_as_offline(self):
-        busy = c.subscription.SubscriptionError("busy", "Close the other Codex check and try again.")
-        with patch.object(c, "_plan", side_effect=busy):
-            report, rows = await self.scan(check_online="codex-app-server")
-        row = rows["codex-app-server"]
-        self.assertEqual(row.code, "busy")
-        self.assertEqual(row.detail, "Another Codex check is running. Try again when it finishes.")
-        self.assertFalse(row.usable)
-        self.assertIsNone(report.recommended)
+        for route, name in (("codex-app-server", "Codex"), ("antigravity-acp", "Gemini via Antigravity"),
+                            ("grok-acp", "Grok")):
+            with self.subTest(route):
+                self.executable("agy", "exit 0")
+                self.executable("grok", "exit 0")
+                busy = c.subscription.SubscriptionError("busy", f"Close the other {name} check and try again.")
+                with patch.object(c, "_plan", side_effect=busy) as plan:
+                    report, rows = await self.scan(check_online=route)
+                plan.assert_called_once()
+                row = rows[route]
+                self.assertEqual(row.code, "busy")
+                self.assertEqual(row.detail, f"Another {name} check is running. Try again when it finishes.")
+                self.assertFalse(row.usable)
+                self.assertIsNone(report.recommended)
 
     # Exercise the protocol with synthetic, isolated transports only.
     @patch.object(c.subscription, "plan_isolation_verified", lambda _: True, create=True)
@@ -264,9 +270,9 @@ assert sys.argv[-3:] == ["agent", "--no-leader", "stdio"]
 for line in sys.stdin:
     msg = json.loads(line)
     if msg["method"] == "initialize":
-        result = {"protocolVersion": 1, "authMethods": [{"id": "cached_token"}]}
+        result = {"protocolVersion": 1, "authMethods": [{"id": "cached_token"}, {"id": "grok.com"}]}
     elif msg["method"] == "authenticate":
-        assert msg["params"]["methodId"] == "cached_token"
+        assert msg["params"]["methodId"] == "grok.com"
         result = {}
     elif msg["method"] == "session/new":
         result = {"sessionId": "test", "configOptions": [
