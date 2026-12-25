@@ -46,8 +46,8 @@ struct MilestoneATests {
     @Test @MainActor func cgEventDriverInterpolatesSmoothCursorTrajectory() {
         let start = CGPoint(x: 100, y: 100)
         let end = CGPoint(x: 700, y: 400)
-        let slowPts = LiveCGEventDriver.interpolatePoints(from: start, to: end, speed: .slow)
-        let fastPts = LiveCGEventDriver.interpolatePoints(from: start, to: end, speed: .fast)
+        let slowPts = LiveCGEventDriver.interpolatePoints(from: start, to: end, speed: .calm)
+        let fastPts = LiveCGEventDriver.interpolatePoints(from: start, to: end, speed: .quick)
         #expect(slowPts.count > fastPts.count)
         #expect(slowPts.last == end)
         #expect(fastPts.last == end)

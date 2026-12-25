@@ -48,7 +48,13 @@ public final class LiveCGEventDriver {
     }
 
     /// Moves the macOS cursor smoothly and clicks at normalized `[0.0, 1.0]` screen coordinates.
-    public func clickNormalized(nx: Double, ny: Double, doubleClick: Bool = false, speed: CursorSpeedPreset = .normal) async {
+    public func clickNormalized(
+        nx: Double,
+        ny: Double,
+        doubleClick: Bool = false,
+        speed: CursorSpeedPreset = .standard,
+        paceSleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         let target = CGPoint(
             x: screen.frame.minX + nx.clamped(to: 0.0...1.0) * screen.frame.width,
@@ -59,6 +65,7 @@ public final class LiveCGEventDriver {
             transport.post(.mouseMoved(point: pt, tag: magicTag))
             if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
         }
+        guard await speed.pauseBeforeAction(using: paceSleep) else { return }
 
         let clicks = doubleClick ? 2 : 1
         for clickIndex in 1...clicks {
@@ -123,7 +130,17 @@ public final class LiveCGEventDriver {
         }
 
         let deltas = SmoothScrollRequest.stepDeltas(dx: request.dx, dy: request.dy, steps: request.steps, roundToIntegers: true)
-        let perStepDelayMs = max(0, min(UInt64(request.durationMs / max(1, deltas.count)), stepSleepMs == 0 ? 0 : 100))
+        let baseStepDelayMs = UInt64(request.durationMs / max(1, deltas.count))
+        let pacedStepDelayMs = max(baseStepDelayMs, request.speed.scrollStepDelayMs)
+        let perStepDelayMs = stepSleepMs == 0 ? 0 : min(pacedStepDelayMs, 100)
+        if stepSleepMs > 0, !(await request.speed.pauseBeforeAction()) {
+            let released = releaseAllHeldInputs()
+            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
+        }
+        guard !Task.isCancelled, authority?.isActive != false else {
+            let released = releaseAllHeldInputs()
+            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
+        }
         var executed = 0
 
         for (stepIndex, delta) in deltas.enumerated() {
@@ -203,6 +220,12 @@ public final class LiveCGEventDriver {
             if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
         }
 
+        if stepSleepMs > 0 {
+            guard await request.speed.pauseBeforeAction() else {
+                let released = releaseAllHeldInputs()
+                return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
+            }
+        }
         if let err = checkEndpoints() { return .refused(err) }
         guard !Task.isCancelled, authority?.isActive != false else {
             return .refused(.authorityRevoked)

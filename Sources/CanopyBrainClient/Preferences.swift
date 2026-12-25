@@ -36,6 +36,9 @@ public final class Preferences: ObservableObject {
         var savedInputs: Data?
         var savedRoutes: Data?
         public var cursorSpeed: String?
+        public var actionPace: CursorSpeedPreset {
+            CursorSpeedPreset.parse(cursorSpeed) ?? .standard
+        }
         public var autoStartBrain: Bool?
         public var localOnly = true
         public var driveConsent = false
@@ -124,6 +127,10 @@ public final class Preferences: ObservableObject {
                   Self.valid(record), Self.legacyTypesAreValid(defaults) else { unreadable = true; return }
             saved = data
             value = record
+            if let rawSpeed = record.cursorSpeed, let migrated = CursorSpeedPreset.parse(rawSpeed),
+               migrated.rawValue != rawSpeed {
+                record.cursorSpeed = migrated.rawValue
+            }
             respectRevocations(&record)
             normalizeModels(&record)
             if defaults.bool(forKey: Self.completedKey), record.step != .finished {
@@ -152,7 +159,9 @@ public final class Preferences: ObservableObject {
             record.step = .finished
         }
         record.autoStartBrain = defaults.object(forKey: "canopy.autoStartBrain") as? Bool
-        record.cursorSpeed = defaults.string(forKey: "canopy.cursorSpeed")
+        record.cursorSpeed = defaults.string(forKey: "canopy.cursorSpeed").map {
+            CursorSpeedPreset.parse($0)?.rawValue ?? $0
+        }
         record.savedInputs = defaults.data(forKey: FirstRunSetupModel.inputPrefsDefaultsKey)
         record.savedRoutes = defaults.data(forKey: FirstRunSetupModel.roleRoutesDefaultsKey)
         record.localOnly = Self.localOnly(defaults)
