@@ -70,9 +70,11 @@ final class ModelConnections: ObservableObject {
     @Published private(set) var keptSignIns: Set<String> = []
     /// The row whose check just failed.
     @Published var failed: String?
-    /// How the last Disconnect or Sign out went.
+    /// How the last Disconnect or Sign out went, or why sign-in could not start.
     @Published private(set) var planMessage: String?
     private(set) var messagePlan: ModelAccountCheck?
+    /// Disconnect and Sign out messages are stale once that plan is chosen again.
+    private(set) var hidesMessageWhenInUse = true
     enum Ending { case disconnect, signOut }
     /// What failed and can be tried again, by company. The plan itself is already off.
     @Published private(set) var unfinished: [String: Set<Ending>] = [:]
@@ -396,6 +398,7 @@ final class ModelConnections: ObservableObject {
             } else {
                 planMessage = message
                 messagePlan = plan
+                hidesMessageWhenInUse = false
             }
             return nil
         }
@@ -493,6 +496,7 @@ final class ModelConnections: ObservableObject {
         guard messagePlan?.rawValue == id else { return }
         planMessage = nil
         messagePlan = nil
+        hidesMessageWhenInUse = true
     }
 
     private func end(_ plan: ModelAccountCheck, _ ending: Ending, done: String,
@@ -510,6 +514,7 @@ final class ModelConnections: ObservableObject {
         planMessage = nil
         if plan == .codex { codexMessage = nil }
         messagePlan = plan
+        hidesMessageWhenInUse = true
         // Listed until it works, so the button is still there for another try.
         unfinished[company, default: []].insert(ending)
         let task = Task { [weak self, checks] in

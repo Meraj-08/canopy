@@ -742,6 +742,69 @@ struct StartupTests {
         }
     }
 
+    private static let readyAntigravity = ScriptedChecks.connection(#"{"route_id":"antigravity-acp","name":"Antigravity","recipient":"Google","local":false,"installed":true,"signed_in":true,"usable":true,"code":"ready","detail":"Uses your Google plan.","models":["gemini"],"provider_spec":"antigravity-acp:gemini"}"#)
+
+    @Test func antigravitySignInFeedbackStaysVisibleWhenGoogleIsInUse() async throws {
+        await mac { mac in
+            mac.checks.findings = ModelFindings(connections: [Self.readyAntigravity])
+            let run = mac.launch()
+            await run.connections.look().value
+            @MainActor func refreshed() -> SettingsContent { run.settings.refresh(); return run.settings.content }
+
+            // Google as main model.
+            #expect(run.session.preferences.update {
+                $0.localOnly = false
+                $0.subscriptionAllowCloud = true
+                $0.preferredPlannerModel = "antigravity-acp:gemini"
+                $0.plannerFallback = nil
+            })
+            #expect(refreshed().agreements == ["Google"])
+
+            run.session.isRunning = true
+            #expect(run.connections.signIn("antigravity-acp") == nil)
+            #expect(refreshed().planMessage == "Finish or stop the current task, then sign in to Antigravity.")
+            run.session.isRunning = false
+
+            for live in [\LiveSessionController.micEnabled, \.screenCaptureEnabled] {
+                run.session[keyPath: live] = true
+                #expect(run.connections.signIn("antigravity-acp") == nil)
+                #expect(refreshed().planMessage == "Turn off live voice and screen, then sign in to Antigravity.")
+                run.session[keyPath: live] = false
+            }
+
+            // Google as fallback model.
+            #expect(run.session.preferences.update {
+                $0.localOnly = false
+                $0.subscriptionAllowCloud = true
+                $0.preferredPlannerModel = "ollama:llama3"
+                $0.plannerFallback = "antigravity-acp:gemini"
+            })
+            #expect(refreshed().agreements == ["Google"])
+
+            run.session.isRunning = true
+            #expect(run.connections.signIn("antigravity-acp") == nil)
+            #expect(refreshed().planMessage == "Finish or stop the current task, then sign in to Antigravity.")
+            run.session.isRunning = false
+            #expect(mac.checks.asked.isEmpty)
+
+            // Normal sign-in clears the message.
+            await run.connections.signIn("antigravity-acp")?.value
+            #expect(mac.checks.asked == ["sign in antigravity-acp", "account antigravity-acp"])
+            #expect(refreshed().planMessage == nil)
+
+            // Disconnect/Sign out messages still hide once Google is chosen again.
+            await run.connections.disconnect("Google")?.value
+            #expect(refreshed().planMessage == ModelAccountCheck.antigravity.disconnectedMessage)
+            #expect(run.session.preferences.update {
+                $0.localOnly = false
+                $0.subscriptionAllowCloud = true
+                $0.preferredPlannerModel = "antigravity-acp:gemini"
+            })
+            #expect(refreshed().agreements == ["Google"])
+            #expect(refreshed().planMessage == nil)
+        }
+    }
+
     @Test func aFailedSignOutNeverSaysItWorked() async throws {
         await mac { mac in
             let run = mac.launch()

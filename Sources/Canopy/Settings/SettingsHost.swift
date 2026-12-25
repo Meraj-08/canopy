@@ -160,8 +160,9 @@ final class SettingsHost: ObservableObject {
         }
         next.agreements = Set([main, session.plannerFallback].compactMap { $0 }.filter(ModelIdentity.isPlan)
             .compactMap { ModelIdentity($0).company }).sorted()
-        // The panel's picker can choose a plan too, so check what is really in use.
-        let inUse = connections.messagePlan.map { next.agreements.contains($0.recipient) } ?? false
+        // The panel's picker can choose a plan too, so hide stale ending messages once it is in use again.
+        let inUse = connections.hidesMessageWhenInUse
+            && (connections.messagePlan.map { next.agreements.contains($0.recipient) } ?? false)
         next.planMessage = inUse ? nil : connections.planMessage
         next.endingPlans = connections.endingCompanies
         next.unfinishedDisconnects = Set(connections.unfinished.filter { $0.value.contains(.disconnect) }.keys)
