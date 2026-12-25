@@ -137,4 +137,39 @@ struct TargetReidentificationTests {
         }
         print("Offline only, 160 generated nodes, median of 31: traversal \(scans.sorted()[15]), match \(matches.sorted()[15])")
     }
+
+    @MainActor @Test func productionMovedControlMatcherReidentifiesOrStopsWhenCovered() {
+        let moved = button(frame: [220, 60, 80, 30])
+        let original = scan(row(button()))
+        let current = scan(row(moved))
+        let win = scope()
+
+        let accepted = DesktopActionExecutor.resolveMovedControl(
+            ref: 2, original: original, current: current,
+            originalScope: win, currentScope: win, isCovered: { false }
+        )
+        #expect(accepted == .success(moved))
+
+        let covered = DesktopActionExecutor.resolveMovedControl(
+            ref: 2, original: original, current: current,
+            originalScope: win, currentScope: win, isCovered: { true }
+        )
+        #expect(covered == .failure(.covered))
+        #expect(!TargetRefusal.covered.message.isEmpty)
+
+        var checkedCoverage = false
+        let ambiguous = DesktopActionExecutor.resolveMovedControl(
+            ref: 2, original: original, current: scan(row(moved) + [button(4, "Shоw Sidebar")]),
+            originalScope: win, currentScope: win,
+            isCovered: { checkedCoverage = true; return false }
+        )
+        #expect(ambiguous == .failure(.lookAlike))
+        #expect(!checkedCoverage)
+
+        let missingEvidence = DesktopActionExecutor.resolveMovedControl(
+            ref: 2, original: nil, current: current,
+            originalScope: win, currentScope: win, isCovered: { false }
+        )
+        #expect(missingEvidence == .failure(.unavailable))
+    }
 }

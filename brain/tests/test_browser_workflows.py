@@ -499,3 +499,71 @@ class BrowserPlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["provider_error"], "no_model")
         session.router.stream_plan.assert_not_awaited()
         session.desktop.execute.assert_not_awaited()
+
+    async def test_bound_browser_workflow_writes_to_original_document_when_another_is_open(self):
+        from unittest.mock import AsyncMock
+        from canopy_brain.protocol import AXElement, ExecutionMode
+        from canopy_brain.providers import ProviderSpec
+        from canopy_brain.server import BrainSession
+
+        for providers in ([], [ProviderSpec("ollama", "local")]):
+            with self.subTest(model=bool(providers)):
+                with tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    port = LocalPages(root)
+                    browser_session = BrowserTaskSession(port)
+                    task_id = browser_session.start()
+                    workflow = browser_session.resume(task_id)
+                    workflow.step('open local page "bulletin"')
+                    self.assertEqual(port.front, "other")
+
+                    session = BrainSession(providers=providers, mode=ExecutionMode.DRIVE, drive_consent=True)
+                    session.active_app = "com.apple.Safari"
+                    session.update_elements([AXElement(1, "AXButton", "Continue", (1, 2, 3, 4))])
+                    session.desktop = AsyncMock()
+                    session.bound_browser_workflow = workflow
+                    session.router.stream_plan = AsyncMock(return_value=("local:script", ['type "wrong"'], 1))
+
+                    result = await session.run_task(COPY)
+                    self.assertEqual(result["task"]["status"], "completed")
+                    self.assertIn("original document", result["task"]["summary"])
+                    self.assertEqual((root / "original").read_text(), "original\nनई दिल्ली")
+                    self.assertEqual((root / "other").read_text(), "other\n")
+                    self.assertEqual(port.writes, 1)
+                    session.router.stream_plan.assert_not_awaited()
+                    session.desktop.execute.assert_not_awaited()
+
+    async def test_bound_browser_workflow_respects_empty_origin_and_human_challenge(self):
+        from unittest.mock import AsyncMock
+        from canopy_brain.protocol import AXElement, ExecutionMode
+        from canopy_brain.providers import ProviderSpec
+        from canopy_brain.server import BrainSession
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            port = LocalPages(root)
+            port.front = ""
+            browser_session = BrowserTaskSession(port)
+            workflow = browser_session.resume(browser_session.start())
+
+            session = BrainSession(providers=[ProviderSpec("ollama", "local")],
+                                   mode=ExecutionMode.DRIVE, drive_consent=True)
+            session.active_app = "com.apple.Safari"
+            session.update_elements([AXElement(1, "AXButton", "Continue", (1, 2, 3, 4))])
+            session.desktop = AsyncMock()
+            session.bound_browser_workflow = workflow
+            result = await session.run_task(COPY)
+            self.assertEqual(result["task"]["status"], "handoff")
+            self.assertIn("original document", result["task"]["summary"])
+            self.assertEqual(port.writes, 0)
+
+            port2 = LocalPages(root)
+            browser_session2 = BrowserTaskSession(port2)
+            workflow2 = browser_session2.resume(browser_session2.start())
+            workflow2.step('open local page "bulletin"')
+            session.bound_browser_workflow = workflow2
+            session.update_elements([AXElement(1, "AXButton", "Verify your humanity", (1, 2, 3, 4))])
+            result2 = await session.run_task(COPY)
+            self.assertEqual(result2["task"]["status"], "handoff")
+            self.assertIn("human verification", result2["task"]["summary"])
+            self.assertEqual(port2.writes, 0)

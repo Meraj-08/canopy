@@ -163,7 +163,7 @@ private extension DesktopAction.Arguments {
 enum TargetRefusal: Error, Equatable {
     case staleFrame, windowChanged, windowMoved, displayChanged, incompleteScan
     case missing, replaced, ambiguous, lookAlike, roleChanged, labelChanged, incompleteLabel
-    case neighboursChanged, unavailable, protectedContent, outsideWindow
+    case neighboursChanged, unavailable, protectedContent, outsideWindow, covered
 
     var message: String {
         switch self {
@@ -183,6 +183,7 @@ enum TargetRefusal: Error, Equatable {
         case .unavailable: "I can’t confirm that control is available."
         case .protectedContent: "I can’t use this window while protected information is visible."
         case .outsideWindow: "I can’t see the whole control in this window."
+        case .covered: "Something is covering that control."
         }
     }
 }
