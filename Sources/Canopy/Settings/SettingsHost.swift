@@ -73,6 +73,7 @@ final class SettingsHost: ObservableObject {
     /// The window opened, or came back.
     func open() {
         login.refresh()
+        session.voiceChoice.refreshMicrophones()
         content.hasActivity = hasActivity()
         if !connections.isChecking { connections.look() }
         Task { await session.voiceChoice.inspect() }
@@ -112,6 +113,26 @@ final class SettingsHost: ObservableObject {
         next.whisperBusy = voice.busy
         next.canDownloadWhisper = voice.helper != nil
         next.voiceNote = voice.helper == nil && !next.whisperInstalled ? "This copy of Canopy came without the Whisper tool." : voice.status.isEmpty ? nil : voice.status
+        if voice.showsMicrophoneChoice {
+            next.microphones = voice.availableMicrophones.map {
+                SettingsContent.MicrophoneOption(id: $0.id, name: $0.name)
+            }
+            if let uid = voice.selectedMicrophoneUID,
+               !next.microphones.contains(where: { $0.id == uid }) {
+                next.microphones.append(
+                    SettingsContent.MicrophoneOption(
+                        id: uid,
+                        name: "\(voice.selectedMicrophoneName ?? "Saved microphone") (Unavailable)"
+                    )
+                )
+            }
+            next.microphone = voice.selectedMicrophoneUID
+            next.microphoneNote = voice.microphoneStatusMessage.isEmpty ? nil : voice.microphoneStatusMessage
+        } else {
+            next.microphones = []
+            next.microphone = nil
+            next.microphoneNote = nil
+        }
         next.externalTools = session.claudeExternalAgent.optInEnabled
         next.notes = session.appNotes.library.map { [$0.name] } ?? []
         next.updateNote = Self.words(updates.state)
@@ -225,6 +246,9 @@ final class SettingsHost: ObservableObject {
             defaults.set((next.steady ? PointerTolerance.assistive : .standard).rawValue, forKey: PointerTolerance.defaultsKey)
         }
         if next.speech != old.speech || next.language != old.language { applyVoice(next) }
+        if next.microphone != old.microphone, session.voiceChoice.showsMicrophoneChoice {
+            session.voiceChoice.selectMicrophone(next.microphone)
+        }
         if next.externalTools != old.externalTools {
             session.claudeExternalAgent.setOptIn(next.externalTools, liveSession: session)
         }

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import Foundation
 
 /// Pure-Swift PCM16 24kHz mono converter and RMS audio-level meter for live voice input streaming.
@@ -198,7 +199,7 @@ public struct BoundedAudioChunkBuffer: Sendable {
 public final class AudioCaptureStreamer {
     public static let audioOutputEnabled: Bool = AudioOutputPolicy.isAudioOutputEnabled
 
-    private let engine = AVAudioEngine()
+    private var engine: AVAudioEngine?
     private var isCapturing = false
     private var seq: UInt32 = 0
 
@@ -214,18 +215,48 @@ public final class AudioCaptureStreamer {
     }
 
     public func startMicrophone(
+        preferredDeviceID: AudioDeviceID? = nil,
         onChunk: @escaping @Sendable (Data, UInt32, Double) -> Void
     ) throws {
-        try startMicrophone { chunk in
+        try startMicrophone(preferredDeviceID: preferredDeviceID) { chunk in
             onChunk(chunk.pcm16, chunk.seq, chunk.rms)
         }
     }
 
     public func startMicrophone(
+        preferredDeviceID: AudioDeviceID? = nil,
         onTaggedChunk: @escaping @Sendable (AudioCaptureChunk) -> Void
     ) throws {
         guard !isCapturing else { return }
-        let input = engine.inputNode
+        // Create a fresh engine per session so clearing a previous microphone choice
+        // never keeps recording from the previously bound CoreAudio input unit.
+        let sessionEngine = AVAudioEngine()
+        let input = sessionEngine.inputNode
+        try Self.verifyPreferredDeviceBinding(preferredDeviceID) { target in
+            guard target != kAudioObjectUnknown,
+                  let audioUnit = input.audioUnit else { return .unavailable }
+            var device = target
+            let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            guard AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &device,
+                size
+            ) == noErr else { return .setFailed }
+            var actual = AudioDeviceID(kAudioObjectUnknown)
+            var actualSize = size
+            guard AudioUnitGetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &actual,
+                &actualSize
+            ) == noErr else { return .unconfirmed }
+            return .bound(actual)
+        }
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0 else {
             throw BrainProtocolError.invalidEnvelope("No active microphone input device available")
@@ -253,12 +284,15 @@ public final class AudioCaptureStreamer {
             }
         }
 
-        engine.prepare()
+        sessionEngine.prepare()
         do {
-            try engine.start()
+            try sessionEngine.start()
+            engine = sessionEngine
             isCapturing = true
         } catch {
             input.removeTap(onBus: 0)
+            sessionEngine.stop()
+            engine = nil
             _ = inputBuffer.revokeAndPurge()
             throw error
         }
@@ -287,6 +321,30 @@ public final class AudioCaptureStreamer {
         inputBuffer.drainCurrent()
     }
 
+    package enum DeviceBindOutcome: Equatable {
+        case unavailable, setFailed, unconfirmed
+        case bound(AudioDeviceID)
+    }
+
+    package static func verifyPreferredDeviceBinding(
+        _ preferredDeviceID: AudioDeviceID?,
+        bind: (AudioDeviceID) -> DeviceBindOutcome
+    ) throws {
+        guard let preferredDeviceID else { return }
+        switch bind(preferredDeviceID) {
+        case .unavailable:
+            throw BrainProtocolError.invalidEnvelope("Saved microphone is unavailable. Connect it or choose another in Settings.")
+        case .setFailed:
+            throw BrainProtocolError.invalidEnvelope("Could not switch to the selected microphone. Choose another in Settings.")
+        case .unconfirmed:
+            throw BrainProtocolError.invalidEnvelope("Could not confirm the selected microphone. Choose another in Settings.")
+        case .bound(let actual):
+            guard actual == preferredDeviceID else {
+                throw BrainProtocolError.invalidEnvelope("Could not confirm the selected microphone. Choose another in Settings.")
+            }
+        }
+    }
+
     /// Explicitly rejects any model audio playback attempt (audio is input-only).
     @discardableResult
     public func attemptAudioOutput(pcm16: Data) -> Result<Void, AudioOutputGuardError> {
@@ -299,12 +357,17 @@ public final class AudioCaptureStreamer {
     @discardableResult
     public func revokeAndPurge() -> (generation: UInt64, purgedChunks: Int, purgedBytes: Int) {
         let purged = inputBuffer.revokeAndPurge()
-        if isCapturing {
-            engine.inputNode.removeTap(onBus: 0)
+        if let engine {
+            if isCapturing {
+                engine.inputNode.removeTap(onBus: 0)
+                isCapturing = false
+            }
+            if engine.isRunning {
+                engine.stop()
+            }
+            self.engine = nil
+        } else {
             isCapturing = false
-        }
-        if engine.isRunning {
-            engine.stop()
         }
         return purged
     }

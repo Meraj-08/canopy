@@ -41,8 +41,15 @@ struct SettingsContent {
     var appleAvailable = false
     var whisperInstalled = false
     var holdToTalk = false
-    var microphones: [String] = []
+    struct MicrophoneOption: Identifiable, Equatable {
+        let id: String
+        let name: String
+    }
+
+    var microphones: [MicrophoneOption] = []
+    /// Selected microphone CoreAudio UID, or nil for System default.
     var microphone: String?
+    var microphoneNote: String?
     var externalTools = false
     var hasActivity = false
     var notes: [String] = []

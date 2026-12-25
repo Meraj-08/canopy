@@ -90,6 +90,8 @@ class VoiceInput:
         on_error: Callable[[str], Coroutine[Any, Any, None]],
         on_stop: Callable[[str], Awaitable[None]] | None = None,
         on_dictation: Callable[[str, VoiceContext], Awaitable[None]] | None = None,
+        on_partial: Callable[[str], Awaitable[None]] | None = None,
+        on_partial_clear: Callable[[], Awaitable[None]] | None = None,
         lesson_active: Callable[[], bool] | None = None,
         on_draft_offer: Callable[[str], Awaitable[bool]] | None = None,
         stt: Transcriber | None = None,
@@ -103,6 +105,9 @@ class VoiceInput:
         self.on_error = on_error
         self.on_stop = on_stop
         self.on_dictation = on_dictation
+        self.on_partial = on_partial
+        self.on_partial_clear = on_partial_clear
+        self._has_partial = False
         self.lesson_active = lesson_active
         self.on_draft_offer = on_draft_offer
         self.stt = (
@@ -167,8 +172,15 @@ class VoiceInput:
                 reason="microphone_stalled",
             ))
 
+    async def _clear_partial(self) -> None:
+        if self._has_partial:
+            self._has_partial = False
+            if self.on_partial_clear is not None:
+                await self.on_partial_clear()
+
     async def _halt(self, message: str, *, reason: str) -> None:
         self._enabled = False
+        await self._clear_partial()
         if self.on_stop:
             await self.on_stop(message)
         else:
@@ -323,6 +335,7 @@ class VoiceInput:
         except Exception:
             # Neither raw provider errors nor user speech belong in logs.
             if self._current(epoch):
+                await self._clear_partial()
                 await self._halt(
                     "Speech recognition failed. Check the transcription configuration or type your request.",
                     reason="recognition_failed",
@@ -339,10 +352,17 @@ class VoiceInput:
         )
         intent = classify_utterance(result.text, context, is_final=not result.partial)
         if intent.kind == VoiceIntentKind.URGENT_STOP:
+            await self._clear_partial()
             await self._halt(intent.written_reply, reason="voice_stop")
             return
         if result.partial:
+            # Surface partial words for display only; never dispatch an action from a partial.
+            preview = " ".join(result.text.strip().split())
+            if preview and self.on_partial is not None and self._current(epoch):
+                self._has_partial = True
+                await self.on_partial(preview)
             return
+        await self._clear_partial()
         if self._interrupt:
             await asyncio.shield(self._interrupt)
         if not self._current(epoch):

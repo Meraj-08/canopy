@@ -459,4 +459,47 @@ struct ActionRiskTests {
             Issue.record("Expected a refusal"); return
         }
     }
+
+    @Test func sharedMultilingualRiskWordFixtureMatchesPython() throws {
+        struct Fixture: Decodable {
+            struct AskCase: Decodable {
+                let id: String
+                let category: String
+                let language: String
+                let text: String
+                let note: String
+            }
+            let version: Int
+            let ask_cases: [AskCase]
+            let safe_labels: [String]
+        }
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("protocol/risk-words-v1.json"))
+        let fixture = try JSONDecoder().decode(Fixture.self, from: data)
+        #expect(fixture.version == 1)
+        for item in fixture.ask_cases {
+            #expect(ActionRisk.danger(in: item.text) != nil, "\(item.id): \(item.text)")
+            #expect(press(item.text) == .ask, "\(item.id): \(item.text)")
+        }
+        for label in fixture.safe_labels {
+            #expect(ActionRisk.danger(in: label) == nil, "safe label flagged: \(label)")
+        }
+    }
+
+    @Test func liveTranscriptEventAcceptsPartialsAndClearSignalOnly() throws {
+        let partial = try String(decoding: JSONSerialization.data(withJSONObject: [
+            "type": "live.transcript",
+            "data": ["text": "  Canopy, open Safari  ", "final": false],
+        ]), as: UTF8.self)
+        #expect(BrainServerEvent.parse(jsonString: partial) == .liveTranscript(text: "Canopy, open Safari", isFinal: false))
+        // Final events carry no transcript payload; they only clear the live preview.
+        let final = try String(decoding: JSONSerialization.data(withJSONObject: [
+            "type": "live.transcript",
+            "data": ["text": "Open Safari", "final": true],
+        ]), as: UTF8.self)
+        #expect(BrainServerEvent.parse(jsonString: final) == .liveTranscript(text: "", isFinal: true))
+    }
 }

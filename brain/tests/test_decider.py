@@ -25,7 +25,8 @@ CLOUD = DecisionConfig("openai:gpt-6-luna", allow_text=True, allow_paid=True)
 STRUCTURED = DecisionConfig("structured:vllm:fixture/model", allow_text=True)
 SPEECH = {"transcript": "Canopy open Notes"}
 CLAIM = {"expect": "Notes", "actual": "Canopy opened Notes"}
-ACTION = {"line": "click #1", "element_label": "Share"}
+# Share is now caught locally by Tier-1 risk rules, so use an ambiguous label to exercise Tier-2.
+ACTION = {"line": "click #1", "element_label": "Export"}
 
 
 def decisions(answer):
@@ -340,6 +341,30 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
         self.response = structured('{"answer":"routine","confidence":0.9}')
         await self.engine(STRUCTURED, sharing=lambda: False).decide(K.IS_RISKY, ACTION)
         self.assertEqual(len(self.requests), 1)
+
+    async def test_typing_into_credential_labeled_field_escalates_locally(self):
+        for label in ("Password", "पासवर्ड", "OTP", "ओटीपी", "UPI PIN"):
+            with self.subTest(label=label):
+                decision = await self.engine().decide(
+                    K.IS_RISKY, {"line": "type 'hello'", "element_label": label}
+                )
+                self.assertTrue(decision.answer)
+                self.assertEqual((decision.backend, decision.reason), ("local", "high_risk_pattern_detected"))
+        self.assertEqual(self.requests, [])
+
+    async def test_legacy_high_risk_terms_still_trigger_locally(self):
+        for term in (
+            "delete", "erase", "rm -rf /tmp/x", "send email", "send message",
+            "transfer", "pay", "purchase", "wire", "submit order", "drop table",
+        ):
+            with self.subTest(term=term):
+                click = await self.engine().decide(K.IS_RISKY, {"line": "click #1", "element_label": term})
+                self.assertTrue(click.answer)
+                self.assertEqual((click.backend, click.reason), ("local", "high_risk_pattern_detected"))
+                typed = await self.engine().decide(K.IS_RISKY, {"line": f"type '{term}'", "element_label": "Draft"})
+                self.assertTrue(typed.answer)
+                self.assertEqual((typed.backend, typed.reason), ("local", "high_risk_pattern_detected"))
+        self.assertEqual(self.requests, [])
 
     async def test_transport_cannot_suppress_caller_cancellation(self):
         started = asyncio.Event()

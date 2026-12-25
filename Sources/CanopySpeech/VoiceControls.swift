@@ -1,5 +1,6 @@
 import AVFoundation
 import Accelerate
+import CoreAudio
 import os
 import Speech
 import SwiftUI
@@ -98,30 +99,62 @@ private final class StreamingMicrophone: Sendable {
     func tap(for request: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNodeTapBlock {
         { [self] buffer, _ in
             request.append(buffer)
-            let duration = Double(buffer.frameLength) / buffer.format.sampleRate
-            var rms: Float = 0
-            if let data = buffer.floatChannelData, buffer.frameLength > 0 {
-                vDSP_rmsqv(data[0], vDSP_Stride(buffer.stride), &rms, vDSP_Length(buffer.frameLength))
+            self.recordMetrics(buffer)
+        }
+    }
+
+    func fileTap(converter: AVAudioConverter, outputFormat: AVAudioFormat, file: AVAudioFile) -> AVAudioNodeTapBlock {
+        { [self] buffer, _ in
+            self.recordMetrics(buffer)
+            let ratio = outputFormat.sampleRate / max(1, buffer.format.sampleRate)
+            let frameCapacity = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up)) + 16))
+            guard let converted = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frameCapacity) else { return }
+            var supplied = false
+            var conversionError: NSError?
+            let status = converter.convert(to: converted, error: &conversionError) { _, outStatus in
+                if supplied {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                supplied = true
+                outStatus.pointee = .haveData
+                return buffer
             }
-            meter.withLock { [rms] in
-                $0.elapsed += duration
-                $0.rms = max($0.rms, rms)
-            }
+            guard status != .error, conversionError == nil, converted.frameLength > 0 else { return }
+            try? file.write(from: converted)
+        }
+    }
+
+    private func recordMetrics(_ buffer: AVAudioPCMBuffer) {
+        let duration = Double(buffer.frameLength) / max(1, buffer.format.sampleRate)
+        var rms: Float = 0
+        if let data = buffer.floatChannelData, buffer.frameLength > 0 {
+            vDSP_rmsqv(data[0], vDSP_Stride(buffer.stride), &rms, vDSP_Length(buffer.frameLength))
+        }
+        meter.withLock { [rms] in
+            $0.elapsed += duration
+            $0.rms = max($0.rms, rms)
         }
     }
 }
 
 enum SpokenInterrupt {
     private static let phrases: Set<String> = [
-        "stop", "stop stop", "stop listening", "stop recording", "stop the task", "stop the current task",
+        "stop", "stop stop", "stop it", "stop that", "stop karo", "stop listening", "stop recording",
+        "stop the task", "stop the current task",
         "cancel", "cancel it", "cancel that", "cancel recording", "cancel the task", "cancel the current task",
-        "abort", "halt", "take over", "takeover", "i'll take over", "i will take over", "let me take over",
-        "ruko", "ruko ruko", "roko", "ruk jao", "rok do", "rukiye", "band karo", "band kar do", "cancel karo",
-        "chhod do", "chhodo", "bas karo", "sunna band karo", "sunna band kar do",
+        "abort", "abort karo", "halt", "take over", "takeover", "i'll take over", "i will take over", "let me take over",
+        "ruko", "ruko ruko", "roko", "roko roko", "ruk", "ruk ja", "ruk jaa", "ruk jao", "rok do",
+        "rukiye", "rokiye", "band karo", "band kar do", "bandh karo", "bandh kar do", "cancel karo",
+        "chhod do", "chhodo", "chhod", "bas kar", "bas karo", "mat kar", "mat karo",
+        "sunna band karo", "sunna band kar do",
         "main sambhal lunga", "main sambhal lungi", "main sambhalta hoon", "main sambhalta hun", "main sambhalti hoon",
         "nahi ruko",
-        "रोको", "रुको", "रुको रुको", "रुक जाओ", "रोक दो", "रुकिए", "बंद करो", "बंद कर दो", "रद्द करो",
-        "छोड़ दो", "बस करो", "सुनना बंद करो", "सुनना बंद कर दो",
+        "स्टॉप", "कैंसल", "कैंसल करो",
+        "रोको", "रोको रोको", "रुको", "रुको रुको", "रुक जा", "रुक जाओ", "रोक दो", "रोक दीजिए", "रुकिए",
+        "बंद करो", "बंद कर दो", "बन्द करो", "बन्द कर दो", "बंद कीजिए", "बन्द कीजिए", "रद्द करो", "रद करो",
+        "छोड़ दो", "छोड़ो", "छोड़", "बस कर", "बस करो", "मत करो",
+        "सुनना बंद करो", "सुनना बंद कर दो", "सुनना बन्द करो", "सुनना बन्द कर दो",
         "मैं संभाल लूँगा", "मैं संभाल लूंगा", "मैं संभाल लूँगी", "मैं संभालता हूँ", "मैं संभालता हूं", "मैं संभालती हूँ"
     ]
 
@@ -209,12 +242,14 @@ public enum VoiceControlActivity: Equatable, Sendable {
 @MainActor
 package final class VoiceSession: ObservableObject {
     package var resolve: @MainActor () -> ReviewedRoute? = { nil }
+    package var selectedMicrophoneUID: @MainActor () -> String? = { nil }
     package var contextGuard: @MainActor () -> (@MainActor () -> Bool) = { { true } }
     package var onEnd: @MainActor () -> Void = {}
     private var contextWatch: Task<Void, Never>?
     private var validContext: (@MainActor () -> Bool)?
     private var route: ReviewedRoute?
     @Published package private(set) var status = ""
+    @Published package private(set) var liveTranscript = ""
     @Published package private(set) var hasSound = false
     @Published private(set) var state = VoiceState()
     @Published private var stoppedActivity: VoiceControlActivity = .idle
@@ -231,6 +266,8 @@ package final class VoiceSession: ObservableObject {
     private var recorder: AVAudioRecorder?
     private var engine: AVAudioEngine?
     private var streamingMicrophone: StreamingMicrophone?
+    private var recordingFile: AVAudioFile?
+    private var audioConverter: AVAudioConverter?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var directory: URL?
     private var recognition: SFSpeechRecognitionTask?
@@ -274,7 +311,24 @@ package final class VoiceSession: ObservableObject {
         if let directory { try? FileManager.default.removeItem(at: directory) }
         directory = nil
         deliver = nil
+        liveTranscript = ""
         status = message
+    }
+
+    /// Updates the read-only live preview while speaking. Never delivers or runs an action.
+    /// Clears immediately when final text arrives or on Stop.
+    package func applyPartialTranscript(_ text: String, token: UUID, isFinal: Bool) {
+        guard state.id == token else { return }
+        if isFinal {
+            liveTranscript = ""
+            return
+        }
+        guard state.phase == .recording || state.phase == .transcribing else { return }
+        if SpokenInterrupt.matches(text, isFinal: false) {
+            stop()
+            return
+        }
+        liveTranscript = text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func fail(_ message: String) { cancel(message, activity: .blocked) }
@@ -377,26 +431,47 @@ package final class VoiceSession: ObservableObject {
         guard current else { return stop() }
         guard authorized else { return fail("Enable Microphone in Privacy & Security.") }
         if let stillHeld, !stillHeld() { return stop() }
-        guard inputDevice.start(onInterruption: { [weak self] in
-            guard let self, self.state.id == token else { return }
-            self.fail(VoiceInputDeviceMonitor.interruptionMessage)
-        }) else { return fail("No microphone available. Connect a microphone or type your request.") }
+        let selectedUID = selectedMicrophoneUID()
+        let selectedDeviceID: AudioDeviceID?
+        if let selectedUID {
+            guard let resolved = VoiceInputDeviceMonitor.inputDevice(forUID: selectedUID) else {
+                return fail(VoiceInputDeviceMonitor.selectedUnavailableMessage)
+            }
+            selectedDeviceID = resolved
+            guard inputDevice.start(targetDevice: {
+                VoiceInputDeviceMonitor.inputDevice(forUID: selectedUID)
+            }, onInterruption: { [weak self] in
+                guard let self, self.state.id == token else { return }
+                self.fail(VoiceInputDeviceMonitor.interruptionMessage)
+            }) else { return fail(VoiceInputDeviceMonitor.selectedUnavailableMessage) }
+        } else {
+            selectedDeviceID = nil
+            guard inputDevice.start(onInterruption: { [weak self] in
+                guard let self, self.state.id == token else { return }
+                self.fail(VoiceInputDeviceMonitor.interruptionMessage)
+            }) else { return fail("No microphone available. Connect a microphone or type your request.") }
+        }
         do {
             if let recognizer {
-                try beginStreaming(recognizer, token: token)
+                try beginStreaming(recognizer, token: token, deviceID: selectedDeviceID)
             } else {
                 let dir = FileManager.default.temporaryDirectory.appendingPathComponent(token.uuidString)
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
                                                         attributes: [.posixPermissions: 0o700])
                 directory = dir
-                let recorder = try AVAudioRecorder(url: dir.appendingPathComponent("command.wav"), settings: [
-                    AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000,
-                    AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
-                    AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
-                ])
-                self.recorder = recorder
-                recorder.isMeteringEnabled = true
-                guard recorder.record(forDuration: 30) else { return fail("Could not start the microphone.") }
+                let fileURL = dir.appendingPathComponent("command.wav")
+                if let selectedDeviceID {
+                    try beginWhisperEngineRecording(to: fileURL, deviceID: selectedDeviceID)
+                } else {
+                    let recorder = try AVAudioRecorder(url: fileURL, settings: [
+                        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000,
+                        AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
+                        AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
+                    ])
+                    self.recorder = recorder
+                    recorder.isMeteringEnabled = true
+                    guard recorder.record(forDuration: 30) else { return fail("Could not start the microphone.") }
+                }
             }
             guard state.advance(token) else { return fail("Could not start the microphone.") }
             continuity = MicrophoneContinuity(startedAt: ProcessInfo.processInfo.systemUptime)
@@ -425,11 +500,67 @@ package final class VoiceSession: ObservableObject {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
                 if self?.state.id == token { self?.fail("Recording limit reached. Try a shorter request.") }
             }
+        } catch let error as MicrophoneBindingError {
+            fail(error.message)
         } catch { fail("Unable to record. Check the input device.") }
     }
 
-    private func beginStreaming(_ recognizer: SFSpeechRecognizer, token: UUID) throws {
+    private struct MicrophoneBindingError: Error {
+        let message: String
+    }
+
+    private func beginWhisperEngineRecording(to url: URL, deviceID: AudioDeviceID) throws {
         let engine = AVAudioEngine()
+        guard VoiceInputDeviceMonitor.bindInputDevice(deviceID, to: engine) else {
+            throw MicrophoneBindingError(message: VoiceInputDeviceMonitor.bindingFailedMessage)
+        }
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        guard let outputFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        ), let converter = AVAudioConverter(from: format, to: outputFormat) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let file = try AVAudioFile(
+            forWriting: url,
+            settings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: 16000,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false
+            ],
+            commonFormat: .pcmFormatInt16,
+            interleaved: false
+        )
+        let microphone = StreamingMicrophone()
+        input.installTap(
+            onBus: 0,
+            bufferSize: 1024,
+            format: format,
+            block: microphone.fileTap(converter: converter, outputFormat: outputFormat, file: file)
+        )
+        self.engine = engine
+        streamingMicrophone = microphone
+        recordingFile = file
+        audioConverter = converter
+        try engine.start()
+    }
+
+    private func beginStreaming(_ recognizer: SFSpeechRecognizer, token: UUID, deviceID: AudioDeviceID? = nil) throws {
+        let engine = AVAudioEngine()
+        if let deviceID {
+            guard VoiceInputDeviceMonitor.bindInputDevice(deviceID, to: engine) else {
+                throw MicrophoneBindingError(message: VoiceInputDeviceMonitor.bindingFailedMessage)
+            }
+        }
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else {
@@ -462,6 +593,10 @@ package final class VoiceSession: ObservableObject {
                         self.fail("Speech recognition ended early. Record again or type your request.")
                     }
                 }
+            } else if let text {
+                Task { @MainActor in
+                    self?.applyPartialTranscript(text, token: token, isFinal: false)
+                }
             }
         }
         try engine.start()
@@ -474,6 +609,8 @@ package final class VoiceSession: ObservableObject {
         }
         engine = nil
         streamingMicrophone = nil
+        recordingFile = nil
+        audioConverter = nil
     }
 
     private func microphoneIsContinuous() -> Bool {
@@ -510,6 +647,7 @@ package final class VoiceSession: ObservableObject {
             stopStreamingCapture()
             recognitionRequest.endAudio()
         } else if let route, let whisper = route.helper, let model = route.model, let directory, let audio {
+            stopStreamingCapture()
             let process = Process()
             process.executableURL = whisper
             let output = directory.appendingPathComponent("transcript")

@@ -77,6 +77,7 @@ extension LiveSessionController {
         }
         settleCorrection(accepted: false)
         if reviewedVoice.isActive { reviewedVoice.stop() }
+        livePartialTranscript = ""
         inputMonitor.stop()
         authority = nil
         takeoverDetector?.disarm()
