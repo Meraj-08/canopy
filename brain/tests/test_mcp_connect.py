@@ -13,6 +13,7 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
+from canopy_brain import mcp_connect
 from canopy_brain.mcp_connect import AGENTS, AGENTS_BY_ID, ConnectError, apply_plan, plan_agent, run_connect_cli
 
 
@@ -221,6 +222,52 @@ class TestMCPConnect(unittest.TestCase):
         cursor.write_text('{"other": true}\n')
         with self.assertRaises(ConnectError):
             apply_plan(plan)
+
+    def _run_partial_failure(self, *, yes=True, input_fn=None):
+        """Connect three agents and capture stderr; the caller makes the second one fail."""
+        for rel in (".claude.json", ".cursor/mcp.json"):
+            path = self.home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}\n")
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            code, out = self._run(
+                "connect", agents=["claude-code", "cursor", "copilot"], yes=yes, input_fn=input_fn
+            )
+        self.assertEqual(code, 1)
+        claude = self.home / ".claude.json"
+        self.assertIn("canopy", json.loads(claude.read_text())["mcpServers"])
+        backup = next(self.home.glob(".claude.json.bak.*"))
+        self.assertIn(f"Updated Claude Code: {claude} (backup: {backup})", out)
+        cursor = self.home / ".cursor/mcp.json"
+        errors = err.getvalue()
+        self.assertIn(f"Cursor ({cursor}) failed", errors)
+        self.assertIn(f"Not attempted: {self.home / '.copilot/mcp-config.json'}", errors)
+        self.assertIn("already applied", errors)
+        self.assertNotIn("Nothing was changed", out + errors)
+        self.assertFalse((self.home / ".copilot/mcp-config.json").exists())
+        return cursor
+
+    def test_reports_applied_changes_when_later_config_changes_during_prompt(self):
+        def edit_then_confirm(_):
+            (self.home / ".cursor/mcp.json").write_text('{"other": true}\n')
+            return "y"
+
+        with patch("sys.stdin.isatty", return_value=True):
+            cursor = self._run_partial_failure(yes=False, input_fn=edit_then_confirm)
+        self.assertEqual(json.loads(cursor.read_text()), {"other": True})
+
+    def test_reports_applied_changes_when_later_write_raises_oserror(self):
+        real_write = mcp_connect._atomic_write
+
+        def write(path, content, mode):
+            if path.parent.name == ".cursor":
+                raise PermissionError("read-only directory")
+            real_write(path, content, mode)
+
+        with patch.object(mcp_connect, "_atomic_write", write):
+            cursor = self._run_partial_failure()
+        self.assertEqual(cursor.read_text(), "{}\n")
 
     def test_codex_preserves_comments_for_neighboring_tables_and_eof(self):
         codex = self.home / ".codex/config.toml"

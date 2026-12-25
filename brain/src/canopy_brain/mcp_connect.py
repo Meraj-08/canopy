@@ -403,7 +403,7 @@ def apply_plan(plan: PlanResult) -> PlanResult:
         return plan
     exists, current_text, mode = _read_regular_file(plan.path)
     if (exists and current_text != plan.old_text) or (not exists and plan.status != "create"):
-        raise ConnectError(f"Config changed before writing: {plan.path}. Nothing was changed.")
+        raise ConnectError(f"Config changed before writing: {plan.path}. This file was left unchanged.")
     backup = _backup_file(plan.path) if exists else None
     _atomic_write(plan.path, plan.new_text, mode)
     return PlanResult(
@@ -483,17 +483,28 @@ def run_connect_cli(
             print("Cancelled. No files were changed.", file=out)
             return 0
 
-    try:
-        results = [apply_plan(plan) for plan in pending]
-    except ConnectError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    for result in results:
+    verb = "Updated" if action == "connect" else "Removed Canopy from"
+    applied = 0
+    failed = False
+    for index, plan in enumerate(pending):
+        try:
+            result = apply_plan(plan)
+        except (ConnectError, OSError) as exc:
+            out.flush()
+            print(f"Error: {plan.agent.display_name} ({plan.path}) failed: {exc}", file=sys.stderr)
+            skipped = ", ".join(str(later.path) for later in pending[index + 1:])
+            if skipped:
+                print(f"Not attempted: {skipped}", file=sys.stderr)
+            if applied:
+                print("Changes reported above were already applied and remain in place.", file=sys.stderr)
+            failed = True
+            break
+        applied += 1
         note = f" (backup: {result.backup_path})" if result.backup_path else ""
-        verb = "Updated" if action == "connect" else "Removed Canopy from"
-        print(f"{verb} {result.agent.display_name}: {result.path}{note}", file=out)
+        print(f"{verb} {result.agent.display_name}: {result.path}{note}", file=out, flush=True)
 
+    if failed and not applied:
+        return 1
     if action == "connect":
         print(
             "Next: run `scripts/claude-mcp.py --init --host <agent>` once for each connected agent "
@@ -501,4 +512,4 @@ def run_connect_cli(
             "to the comma-separated digests.",
             file=out,
         )
-    return 0
+    return 1 if failed else 0
