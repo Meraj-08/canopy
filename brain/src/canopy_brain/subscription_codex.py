@@ -872,8 +872,9 @@ class SubprocessCodexTransport:
                 except ProcessLookupError:
                     pass
                 try:
-                    # A token refresh may be finishing. Give it a moment before the hard stop.
-                    await asyncio.wait_for(self._proc.wait(), timeout=2)
+                    # A token refresh may be finishing. Stay well inside the two seconds
+                    # after which the app kills this helper and could leave Codex behind.
+                    await asyncio.wait_for(self._proc.wait(), timeout=0.6)
                 except asyncio.TimeoutError:
                     _kill_process_group(self._proc)
                     await self._proc.wait()

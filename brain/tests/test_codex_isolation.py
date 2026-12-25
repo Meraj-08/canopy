@@ -346,6 +346,21 @@ class LivePathTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outside.read_text(), "untouched")
         self.assertEqual(os.listdir(self.base / "elsewhere"), [])
 
+    async def test_repeated_stops_cannot_interrupt_cleanup(self):
+        done = asyncio.Event()
+
+        async def cleanup():
+            await asyncio.sleep(0.05)
+            done.set()
+
+        task = asyncio.create_task(codex._finish(cleanup()))
+        for _ in range(3):
+            await asyncio.sleep(0.005)
+            task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(done.is_set())
+
     async def test_cancelled_wait_never_keeps_the_lock(self):
         owner = profile.Profile()
         waits = [asyncio.create_task(profile.Profile.acquire(lock_timeout_s=5)) for _ in range(5)]
