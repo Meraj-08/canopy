@@ -1177,9 +1177,12 @@ class CodexSubscriptionAdapterTests(unittest.IsolatedAsyncioTestCase):
                     return FakeCodexTransport(handler)
 
                 async with mod.make_adapter(binary_path="/bin/codex", transport_factory=spawn) as adapter:
+                    await adapter.discover()
+                    self.assertFalse(adapter._client.turn_requested)
                     answer = adapter.complete(model="gpt-5.4", system="sys", user="fixture", images=[])
                     if allowed:
                         self.assertEqual(await answer, "done")
+                        self.assertTrue(adapter._client.turn_requested)  # Closing now stops Codex at once.
                         continue
                     with self.assertRaises(mod.SubscriptionError) as error:
                         await answer
