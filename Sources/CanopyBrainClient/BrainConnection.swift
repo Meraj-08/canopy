@@ -462,7 +462,7 @@ public actor BrainConnection {
         // Native code makes the final risk decision, so this only tells the Brain
         // which commands this Mac can classify, ask about and report.
         let requestGeneral = generalActions && mode == .drive && driveConsent && confirmations && reportTaskStarts &&
-            !lessons && !writtenHintOnly && integrationMode == .canopyUsesPlanner &&
+            !writtenHintOnly && integrationMode == .canopyUsesPlanner &&
             BrainProcessManager.isValidOwnerToken(ownerToken) && BrainProcessManager.isLoopbackHost(url.host ?? "")
         if requestGeneral, var features = payload["capabilities"] as? [String] {
             features.append(contentsOf: Self.generalFeatures)

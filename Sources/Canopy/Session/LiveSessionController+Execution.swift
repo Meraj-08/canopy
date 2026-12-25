@@ -98,7 +98,7 @@ extension LiveSessionController {
                 }
             }
         }
-        if executor.generalActions {
+        if executor.generalActions, action.kind != "lesson_press", lesson == nil {
             guard let gate, let detector = takeoverDetector, let grant, let conversation,
                   taskStarted, generalAccess().allowed else {
                 return emergencyStop(reason: "Local Drive approval expired. Pip can’t type or click.")
