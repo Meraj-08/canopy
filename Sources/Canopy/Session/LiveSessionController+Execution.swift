@@ -166,6 +166,7 @@ extension LiveSessionController {
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate, revision != nil, gate?.activeRevision == revision,
               !Task.isCancelled else { return await reconcile() }
+        responseTiming.acted(kind: action.kind, verified: result.verified)
         recordPairedObservationStep(kind: action.kind, verified: result.verified,
                                     certainty: result.dispatchCertainty)
         if action.kind == "lesson_press", !result.verified {

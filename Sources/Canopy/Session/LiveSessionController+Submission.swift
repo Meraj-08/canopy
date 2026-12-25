@@ -22,6 +22,7 @@ extension LiveSessionController {
     func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false) -> Bool {
+        let arrived = ResponseTiming.uptimeMs()
         guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let continuation = trimmed.lowercased() == "resume"
@@ -128,6 +129,7 @@ extension LiveSessionController {
         // idle, before reserving this request or capturing its generation.
         prepareForTeaching(goal: trimmed)
         guard beginTurn(goal: trimmed, target: target, mode: mode, transientReply: notes != nil) else { return false }
+        responseTiming.begin(at: arrived)
         if continuation { taskView.steps = Self.visibleSteps(taskSteps, running: false) }
         tracingTextEdit = textEditEntry
         guard reserve(trimmed, mode: mode) else {

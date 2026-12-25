@@ -269,6 +269,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 [weak self] in self?.liveSession.emergencyStop()
             })
         }
+        telemetry.responseTimes = liveSession.responseTiming.samples()
         telemetry.syncFromLiveSession(spentUSD: liveSession.spentUSD, maxUSD: liveSession.maxUSD,
                                       redactionCount: liveSession.redactionCount)
         present(telemetryWindow)

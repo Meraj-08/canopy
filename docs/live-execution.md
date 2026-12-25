@@ -27,6 +27,14 @@ A failed stream cannot switch providers after any text arrives. Stop cancels pen
 
 After a verified vertical scroll, “again” and “a little more” can repeat or halve that scroll for 15 seconds in the same session, mode and window scope. Without a matching receipt Canopy replies in writing and sends no input.
 
+## Acting while you speak
+
+A spoken request normally waits for 500 ms of silence. During continuous listening in Drive or Background, a request that is exactly “scroll down” or “scroll up”, in English, Hindi or Hinglish, can start 200 ms into that pause. It takes the same path as any spoken command: a fresh observation, a single-use permit, the native checks and a readback. If you keep talking and ask for something else, Canopy first scrolls back, but only when the early scroll was verified. At the very end of a page that can go slightly past where you started. Stop still ends everything at once. Only one early step is possible per utterance. It is off for dictation, lessons, remote speech recognition, and while a review or another task is open. Transcribing in the pause also lets every other request reuse the words, so it is not transcribed twice.
+
+## Response times
+
+**Settings → Advanced → View activity** shows how quickly Pip has answered since the app opened: request to first visible feedback (target 200 ms), request to the first verified reversible step (target 1.5 s), the whole response, and your input to a visible stop when you take over. They are measured on this Mac, kept in memory and hold no task content. A spoken request is timed from when its words reach the app, so speech and recognition are not included. A moment that was not measured is counted as missing, never as zero. The targets are goals, not results: no live timing run has been made for them yet.
+
 ## What counts as success
 
 1. The client and brain authenticate using a per-launch owner token. Only one task runs per connection. A second request receives a busy error.

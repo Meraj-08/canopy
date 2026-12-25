@@ -262,6 +262,7 @@ final class LiveSessionController: ObservableObject {
             return false
         }
         if liveVoice { beginSharingForTask() }
+        responseTiming.begin()
         return true
     }
 
@@ -279,6 +280,7 @@ final class LiveSessionController: ObservableObject {
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
         tracingTextEdit = false
         currentTurn = nil
+        responseTiming.finish(answered: status != .stopped && status != .interrupted)
     }
 
     @Published var isRunning: Bool = false { didSet { if isRunning { writtenHints.cancel() } } }
@@ -477,6 +479,7 @@ final class LiveSessionController: ObservableObject {
     var executor: DesktopActionExecutor?
     /// Outlives every executor and connection. See ReadContentGate.
     let readGate = ReadContentGate()
+    let responseTiming = ResponseTiming()
     var authority: LiveExecutionAuthority?
     var takeoverDetector: HumanTakeoverDetector?
     @Published var boundTarget: DesktopTarget? {
