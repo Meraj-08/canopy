@@ -329,6 +329,7 @@ extension LiveSessionController {
             break
 
         case .voiceFeedback(let message):
+            livePartialTranscript = ""
             updateVoiceFeedback(message)
 
         case .voiceDraftOffer(let recording, let command):
@@ -344,6 +345,7 @@ extension LiveSessionController {
             livePartialTranscript = text
 
         case .error:
+            livePartialTranscript = ""
             if awaitingCorrection {
                 emergencyStop(reason: "Pip couldn’t resume this task.", interrupted: true)
                 return

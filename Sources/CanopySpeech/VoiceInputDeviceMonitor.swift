@@ -19,6 +19,29 @@ public struct VoiceInputDevice: Identifiable, Equatable, Sendable {
 package final class VoiceInputDeviceMonitor {
     package static let interruptionMessage = "Microphone disconnected or changed. Start listening again or type your request."
     package static let selectedUnavailableMessage = "Saved microphone is unavailable. Connect it or choose another in Settings."
+    package static let bindingFailedMessage = "Could not confirm the selected microphone. Choose another in Settings."
+
+    package enum Resolution: Equatable, Sendable {
+        case systemDefault
+        case selected(VoiceInputDevice)
+        case unavailable(String)
+    }
+
+    /// Pure resolution helper: returns the exact selected device or fails closed (never falls back).
+    package static func resolve(selectedUID: String?, available: [VoiceInputDevice]) -> Resolution {
+        guard let selectedUID else { return .systemDefault }
+        guard !selectedUID.isEmpty, let match = available.first(where: { $0.id == selectedUID }) else {
+            return .unavailable(selectedUnavailableMessage)
+        }
+        return .selected(match)
+    }
+
+    /// Verifies that the device bound to the capture engine matches what the UI shows.
+    package static func confirmBinding(expected: AudioDeviceID?, actual: AudioDeviceID?) -> String? {
+        guard let expected else { return nil }
+        guard actual == expected else { return bindingFailedMessage }
+        return nil
+    }
 
     private let defaultInputProvider: () -> AudioDeviceID?
     private var activeResolver: (() -> AudioDeviceID?)?

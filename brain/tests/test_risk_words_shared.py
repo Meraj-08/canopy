@@ -21,7 +21,7 @@ from canopy_brain.commands import Command, CommandKind
 from canopy_brain.decider import HIGH_RISK_TEXT_RE
 from canopy_brain.guardrails import VoiceEvidence
 from canopy_brain.live import LiveSession
-from canopy_brain.multilingual import correction_date, is_urgent_stop
+from canopy_brain.multilingual import ambiguous_relative_date, correction_date, is_urgent_stop
 from canopy_brain.protocol import AXElement, ExecutionMode
 from canopy_brain.risk_words import is_consequential_request, matches_confirm_label, risk_category
 from canopy_brain.safety import CONFIRM_ELEMENT_LABELS, SafetyDecision, SafetyGate
@@ -75,6 +75,7 @@ class TestSharedRiskWords(unittest.TestCase):
     def test_supported_clear_overlay_close_app_and_lesson_turns_route(self) -> None:
         for utterance, expected_reason in (
             ("Canopy, clear overlay", "desktop_command"),
+            ("Canopy, close Safari", "desktop_command"),
             ("Canopy, Safari band karo", "desktop_command"),
             ("कैनोपी, सफारी बंद करो", "desktop_command"),
             ("Canopy, teach me how to remove the background in Photoshop", "lesson"),
@@ -84,7 +85,14 @@ class TestSharedRiskWords(unittest.TestCase):
                 self.assertEqual(intent.kind, VoiceIntentKind.DESKTOP_COMMAND)
                 self.assertEqual(intent.reason, expected_reason)
 
+        # Harmless + risky combined, risky targets, and unsure phrases all ask in writing across all 3 languages.
         for blocked in (
+            "Canopy, close Safari and delete everything",
+            "Canopy, Safari band karo aur sab delete karo",
+            "कैनोपी, सफारी बंद करो और सब हटा दो",
+            "Canopy, maybe close Safari",
+            "Canopy, shayad Safari band karo",
+            "कैनोपी, शायद सफारी बंद करो",
             "Canopy, account band karo",
             "Canopy, my account band karo",
             "Canopy, payment band karo",
@@ -144,20 +152,17 @@ class TestMultilingualStopsAndCorrections(unittest.TestCase):
             ("make it tomorrow instead", "Tomorrow"),
             ("actually, today", "Today"),
             ("use today instead", "Today"),
-            ("nahi, kal wala", "kal"),
-            ("nahin, kal wala", "kal"),
-            ("nahi, kal ka", "kal"),
-            ("kal wala kar do", "kal"),
             ("nahi, aaj wala", "Today"),
             ("aaj ka kar do", "Today"),
-            ("parso wala kar do", "parso"),
-            ("darasal, kal wala", "kal"),
-            ("नहीं, कल वाला", "kal"),
-            ("नहीं, कल का", "kal"),
-            ("कल वाला कर दो", "kal"),
             ("नहीं, आज वाला", "Today"),
-            ("दरअसल, कल वाला", "kal"),
-            ("परसों का कर दो", "parso"),
+            ("nahi, beete kal wala", "Yesterday"),
+            ("नहीं, बीते कल वाला", "Yesterday"),
+            ("nahi, aane wale kal ka", "Tomorrow"),
+            ("नहीं, आने वाले कल का", "Tomorrow"),
+            ("nahi, beete parso wala", "Day before yesterday"),
+            ("नहीं, बीते परसों वाला", "Day before yesterday"),
+            ("nahi, aane wale parso ka", "Day after tomorrow"),
+            ("नहीं, आने वाले परसों का", "Day after tomorrow"),
         ]
         for text, expected_date in expected_cases:
             with self.subTest(text=text):
@@ -165,6 +170,29 @@ class TestMultilingualStopsAndCorrections(unittest.TestCase):
                 intent = classify_utterance(text, ACTIVE)
                 self.assertEqual(intent.kind, VoiceIntentKind.GOAL_CORRECTION)
                 self.assertEqual(intent.payload, expected_date)
+
+        # Unsettled 'kal' / 'parso' must never insert the literal word as a date — ask instead.
+        for ambiguous, expected_word in (
+            ("nahi, kal wala", "kal"),
+            ("nahin, kal wala", "kal"),
+            ("nahi, kal ka", "kal"),
+            ("kal wala kar do", "kal"),
+            ("darasal, kal wala", "kal"),
+            ("नहीं, कल वाला", "kal"),
+            ("नहीं, कल का", "kal"),
+            ("कल वाला कर दो", "kal"),
+            ("दरअसल, कल वाला", "kal"),
+            ("parso wala kar do", "parso"),
+            ("परसों का कर दो", "parso"),
+        ):
+            with self.subTest(ambiguous=ambiguous):
+                self.assertIsNone(correction_date(ambiguous))
+                self.assertEqual(ambiguous_relative_date(ambiguous), expected_word)
+                intent = classify_utterance(ambiguous, ACTIVE)
+                self.assertEqual(intent.kind, VoiceIntentKind.WRITTEN_CONFIRMATION)
+                self.assertEqual(intent.reason, "ambiguous_relative_date")
+                self.assertIsNone(intent.payload)
+                self.assertTrue(intent.written_reply)
 
     def test_dictated_or_casual_date_words_do_not_trigger_correction(self) -> None:
         for text in (
@@ -178,16 +206,23 @@ class TestMultilingualStopsAndCorrections(unittest.TestCase):
 
 
 class TestVoicePartialPreview(unittest.IsolatedAsyncioTestCase):
-    async def test_partial_text_calls_preview_only_and_never_dispatches(self) -> None:
+    async def test_partial_text_calls_preview_only_and_clears_on_final_stop_and_error(self) -> None:
         live = LiveSession()
         partials = asyncio.Queue()
+        clears = asyncio.Queue()
         commands = asyncio.Queue()
         errors = asyncio.Queue()
         dictations = asyncio.Queue()
+        results = iter([
+            STTResult("  Canopy, open   Safari  ", "en", 1.0, "fake", partial=True, confidence=0.99),
+            STTResult("Canopy, open Safari", "en", 1.0, "fake", partial=False, confidence=0.99),
+            STTResult("Canopy, open", "en", 1.0, "fake", partial=True, confidence=0.99),
+            STTResult("Stop", "en", 1.0, "fake", partial=True, confidence=None),
+        ])
 
         class PartialSTT:
             async def transcribe(self, pcm16: bytes, *, sample_rate: int, language_hint: str) -> STTResult:
-                return STTResult("  Canopy, open   Safari  ", "en", 1.0, "fake", partial=True, confidence=0.99)
+                return next(results)
 
         voice = VoiceInput(
             live,
@@ -197,6 +232,7 @@ class TestVoicePartialPreview(unittest.IsolatedAsyncioTestCase):
             on_interrupt=AsyncMock(),
             on_dictation=lambda t, c: dictations.put((t, c)),
             on_partial=partials.put,
+            on_partial_clear=lambda: clears.put(True),
         )
         self.addAsyncCleanup(voice.stop)
         live.start()
@@ -207,6 +243,46 @@ class TestVoicePartialPreview(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(commands.empty())
         self.assertTrue(dictations.empty())
         self.assertTrue(errors.empty())
+        # Final clears preview and dispatches command.
+        voice.feed(2, SENTENCE)
+        self.assertTrue(await asyncio.wait_for(clears.get(), 1.0))
+        self.assertEqual(await asyncio.wait_for(commands.get(), 1.0), "open Safari")
+        # Stop after a partial also clears preview.
+        voice.feed(3, SENTENCE)
+        self.assertEqual(await asyncio.wait_for(partials.get(), 1.0), "Canopy, open")
+        voice.feed(4, SENTENCE)
+        self.assertTrue(await asyncio.wait_for(clears.get(), 1.0))
+
+    async def test_partial_clears_on_recognition_error(self) -> None:
+        live = LiveSession()
+        partials = asyncio.Queue()
+        clears = asyncio.Queue()
+        calls = 0
+
+        class FailingSTT:
+            async def transcribe(self, pcm16: bytes, *, sample_rate: int, language_hint: str) -> STTResult:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return STTResult("Canopy, open", "en", 1.0, "fake", partial=True, confidence=0.99)
+                raise RuntimeError("boom")
+
+        voice = VoiceInput(
+            live,
+            stt=FailingSTT(),
+            on_command=AsyncMock(),
+            on_error=AsyncMock(),
+            on_interrupt=AsyncMock(),
+            on_partial=partials.put,
+            on_partial_clear=lambda: clears.put(True),
+        )
+        self.addAsyncCleanup(voice.stop)
+        live.start()
+        self.assertTrue(voice.start("en"))
+        voice.feed(1, SENTENCE)
+        self.assertEqual(await asyncio.wait_for(partials.get(), 1.0), "Canopy, open")
+        voice.feed(2, SENTENCE)
+        self.assertTrue(await asyncio.wait_for(clears.get(), 1.0))
 
 
 if __name__ == "__main__":

@@ -316,9 +316,14 @@ package final class VoiceSession: ObservableObject {
     }
 
     /// Updates the read-only live preview while speaking. Never delivers or runs an action.
+    /// Clears immediately when final text arrives or on Stop.
     package func applyPartialTranscript(_ text: String, token: UUID, isFinal: Bool) {
-        guard state.id == token, !isFinal,
-              state.phase == .recording || state.phase == .transcribing else { return }
+        guard state.id == token else { return }
+        if isFinal {
+            liveTranscript = ""
+            return
+        }
+        guard state.phase == .recording || state.phase == .transcribing else { return }
         if SpokenInterrupt.matches(text, isFinal: false) {
             stop()
             return
@@ -495,13 +500,19 @@ package final class VoiceSession: ObservableObject {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
                 if self?.state.id == token { self?.fail("Recording limit reached. Try a shorter request.") }
             }
+        } catch let error as MicrophoneBindingError {
+            fail(error.message)
         } catch { fail("Unable to record. Check the input device.") }
+    }
+
+    private struct MicrophoneBindingError: Error {
+        let message: String
     }
 
     private func beginWhisperEngineRecording(to url: URL, deviceID: AudioDeviceID) throws {
         let engine = AVAudioEngine()
         guard VoiceInputDeviceMonitor.bindInputDevice(deviceID, to: engine) else {
-            throw CocoaError(.fileReadUnknown)
+            throw MicrophoneBindingError(message: VoiceInputDeviceMonitor.bindingFailedMessage)
         }
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -547,7 +558,7 @@ package final class VoiceSession: ObservableObject {
         let engine = AVAudioEngine()
         if let deviceID {
             guard VoiceInputDeviceMonitor.bindInputDevice(deviceID, to: engine) else {
-                throw CocoaError(.fileReadUnknown)
+                throw MicrophoneBindingError(message: VoiceInputDeviceMonitor.bindingFailedMessage)
             }
         }
         let input = engine.inputNode

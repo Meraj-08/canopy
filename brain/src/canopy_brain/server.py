@@ -2249,6 +2249,10 @@ class CanopyBrainServer:
             if session.mic_authorized and not session.stopped and text:
                 await emit("live.transcript", {"text": text, "final": False})
 
+        async def voice_partial_clear() -> None:
+            if not session.stopped:
+                await emit("live.transcript", {"text": "", "final": True})
+
         async def voice_dictation(text: str, context: VoiceContext) -> None:
             nonlocal worker
             if not session.mic_authorized or current_lesson:
@@ -2320,6 +2324,7 @@ class CanopyBrainServer:
                 on_stop=spoken_stop,
                 on_dictation=voice_dictation,
                 on_partial=voice_partial,
+                on_partial_clear=voice_partial_clear,
                 stt=recognizer,
                 local_only=session.local_only,
                 egress=session.egress,

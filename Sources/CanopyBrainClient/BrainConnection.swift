@@ -271,9 +271,13 @@ public enum BrainServerEvent: Sendable, Equatable {
             else { return nil }
             return .voiceDraftOffer(recording: recording, command: command)
         case "live.transcript":
+            guard let isFinal = data["final"] as? Bool else { return nil }
+            if isFinal {
+                // Final/clear signal empties the live preview only; never delivers final text from this event.
+                return .liveTranscript(text: "", isFinal: true)
+            }
             guard let text = (data["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !text.isEmpty,
-                  let isFinal = data["final"] as? Bool, !isFinal
+                  !text.isEmpty
             else { return nil }
             return .liveTranscript(text: text, isFinal: false)
         case "observation.held":

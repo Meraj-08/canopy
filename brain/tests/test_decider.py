@@ -352,6 +352,20 @@ class Decisions(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((decision.backend, decision.reason), ("local", "high_risk_pattern_detected"))
         self.assertEqual(self.requests, [])
 
+    async def test_legacy_high_risk_terms_still_trigger_locally(self):
+        for term in (
+            "delete", "erase", "rm -rf /tmp/x", "send email", "send message",
+            "transfer", "pay", "purchase", "wire", "submit order", "drop table",
+        ):
+            with self.subTest(term=term):
+                click = await self.engine().decide(K.IS_RISKY, {"line": "click #1", "element_label": term})
+                self.assertTrue(click.answer)
+                self.assertEqual((click.backend, click.reason), ("local", "high_risk_pattern_detected"))
+                typed = await self.engine().decide(K.IS_RISKY, {"line": f"type '{term}'", "element_label": "Draft"})
+                self.assertTrue(typed.answer)
+                self.assertEqual((typed.backend, typed.reason), ("local", "high_risk_pattern_detected"))
+        self.assertEqual(self.requests, [])
+
     async def test_transport_cannot_suppress_caller_cancellation(self):
         started = asyncio.Event()
 

@@ -466,16 +466,17 @@ struct ActionRiskTests {
         }
     }
 
-    @Test func liveTranscriptEventAcceptsPartialsOnly() throws {
+    @Test func liveTranscriptEventAcceptsPartialsAndClearSignalOnly() throws {
         let partial = try String(decoding: JSONSerialization.data(withJSONObject: [
             "type": "live.transcript",
             "data": ["text": "  Canopy, open Safari  ", "final": false],
         ]), as: UTF8.self)
         #expect(BrainServerEvent.parse(jsonString: partial) == .liveTranscript(text: "Canopy, open Safari", isFinal: false))
+        // Final events carry no transcript payload; they only clear the live preview.
         let final = try String(decoding: JSONSerialization.data(withJSONObject: [
             "type": "live.transcript",
             "data": ["text": "Open Safari", "final": true],
         ]), as: UTF8.self)
-        #expect(BrainServerEvent.parse(jsonString: final) == nil)
+        #expect(BrainServerEvent.parse(jsonString: final) == .liveTranscript(text: "", isFinal: true))
     }
 }

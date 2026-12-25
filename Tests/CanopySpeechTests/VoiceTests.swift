@@ -308,10 +308,32 @@ struct VoiceTests {
         voice.applyPartialTranscript("Open Safari", token: token, isFinal: false)
         #expect(voice.liveTranscript.isEmpty)
         #expect(delivered.isEmpty)
+        // Final clears live words without delivering from the partial path.
+        voice.applyPartialTranscript("Open Safari", token: token, isFinal: true)
+        #expect(voice.liveTranscript.isEmpty)
+        #expect(delivered.isEmpty)
         // Stop on a partial cancels immediately without delivering anything.
         voice.stop()
         #expect(voice.liveTranscript.isEmpty)
         #expect(delivered.isEmpty)
+    }
+
+    @Test @MainActor func microphoneResolutionSequenceCoversUsbToDefaultAndUnplugged() {
+        let builtIn = VoiceInputDevice(id: "built-in-uid", name: "MacBook Pro Microphone", audioDeviceID: 10)
+        let usb = VoiceInputDevice(id: "usb-uid", name: "USB Desk Mic", audioDeviceID: 42)
+
+        // 1. USB mic selected while connected -> exact USB device.
+        #expect(VoiceInputDeviceMonitor.resolve(selectedUID: "usb-uid", available: [builtIn, usb]) == .selected(usb))
+        #expect(VoiceInputDeviceMonitor.confirmBinding(expected: usb.audioDeviceID, actual: 42) == nil)
+        // Mismatched CoreAudio readback fails closed instead of recording from the wrong mic.
+        #expect(VoiceInputDeviceMonitor.confirmBinding(expected: usb.audioDeviceID, actual: 10) == VoiceInputDeviceMonitor.bindingFailedMessage)
+
+        // 2. Stop, switch to System default (nil) -> systemDefault (never retains USB 42).
+        #expect(VoiceInputDeviceMonitor.resolve(selectedUID: nil, available: [builtIn, usb]) == .systemDefault)
+        // 3. USB unplugged, System default selected -> still allowed on default.
+        #expect(VoiceInputDeviceMonitor.resolve(selectedUID: nil, available: [builtIn]) == .systemDefault)
+        // 4. USB unplugged, USB still selected -> fails closed with plain message.
+        #expect(VoiceInputDeviceMonitor.resolve(selectedUID: "usb-uid", available: [builtIn]) == .unavailable(VoiceInputDeviceMonitor.selectedUnavailableMessage))
     }
 
     @Test func codesUsedByLocalRecognition() {

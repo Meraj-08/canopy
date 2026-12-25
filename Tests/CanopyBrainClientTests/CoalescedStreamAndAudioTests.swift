@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreAudio
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -191,5 +192,38 @@ struct CoalescedStreamAndAudioTests {
         #expect(pcm.count == 8)
         #expect(rms == 0.0)
         #expect(pcm == Data(repeating: 0, count: 8))
+    }
+
+    @Test @MainActor func microphoneBindingSequenceSwitchesToDefaultAndFailsClosed() throws {
+        var boundCalls: [AudioDeviceID] = []
+        // 1. USB mic selected -> bound & confirmed.
+        try AudioCaptureStreamer.verifyPreferredDeviceBinding(42) { id in
+            boundCalls.append(id)
+            return .bound(id)
+        }
+        #expect(boundCalls == [42])
+
+        // 2. Stop, switch to System default (nil) -> does not re-bind stale USB mic 42.
+        try AudioCaptureStreamer.verifyPreferredDeviceBinding(nil) { id in
+            boundCalls.append(id)
+            return .bound(id)
+        }
+        #expect(boundCalls == [42])
+
+        // 3. Mismatched binding fails closed with plain message.
+        do {
+            try AudioCaptureStreamer.verifyPreferredDeviceBinding(42) { _ in .bound(10) }
+            Issue.record("Expected binding mismatch to throw")
+        } catch let error as BrainProtocolError {
+            #expect(error == .invalidEnvelope("Could not confirm the selected microphone. Choose another in Settings."))
+        }
+
+        // 4. Unplugged USB mic fails closed.
+        do {
+            try AudioCaptureStreamer.verifyPreferredDeviceBinding(42) { _ in .unavailable }
+            Issue.record("Expected unavailable device to throw")
+        } catch let error as BrainProtocolError {
+            #expect(error == .invalidEnvelope("Saved microphone is unavailable. Connect it or choose another in Settings."))
+        }
     }
 }

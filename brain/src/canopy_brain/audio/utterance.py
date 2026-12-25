@@ -9,7 +9,14 @@ from enum import Enum
 
 from ..guardrails import VoiceEvidence
 from ..instant import match_instant_command
-from ..multilingual import correction_date, detect_language, is_urgent_stop, split_wake_prefix, written_reply
+from ..multilingual import (
+    ambiguous_relative_date,
+    correction_date,
+    detect_language,
+    is_urgent_stop,
+    split_wake_prefix,
+    written_reply,
+)
 from ..risk_words import is_consequential_request, matches_confirm_label
 
 
@@ -187,6 +194,21 @@ def classify_utterance(
             language, "Checking the remaining steps.", "बाकी चरण जाँच रहा हूँ।",
             "Baaki steps check kar raha hoon.",
         ), "date_correction", payload=day)
+
+    if ambig := ambiguous_relative_date(clean):
+        if ambig == "kal":
+            return VoiceIntent(VoiceIntentKind.WRITTEN_CONFIRMATION, language, written_reply(
+                language,
+                "Do you mean yesterday or tomorrow? Please type the date.",
+                "क्या आपका मतलब बीता कल है या आने वाला कल? कृपया तारीख़ लिखें।",
+                "Beeta kal ya aane wala kal? Kripya exact date likhein.",
+            ), "ambiguous_relative_date")
+        return VoiceIntent(VoiceIntentKind.WRITTEN_CONFIRMATION, language, written_reply(
+            language,
+            "Do you mean the day before yesterday or the day after tomorrow? Please type the date.",
+            "क्या आपका मतलब बीता परसों है या आने वाला परसों? कृपया तारीख़ लिखें।",
+            "Beeta parso ya aane wala parso? Kripya exact date likhein.",
+        ), "ambiguous_relative_date")
 
     if (not directed or clean.endswith("?") or TRAILING_INCOMPLETE_RE.search(clean)
             or _COMMAND_NEGATION.search(clean)):

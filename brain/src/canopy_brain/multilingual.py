@@ -144,13 +144,28 @@ _RELATIVE_DATES = {
     "आज": "Today",
     "yesterday": "Yesterday",
     "tomorrow": "Tomorrow",
-    # "kal" / "parso" can mean either direction in Hindi/Hinglish; keep ambiguous rather than guessing.
-    "kal": "kal",
-    "कल": "kal",
-    "parso": "parso",
-    "parson": "parso",
-    "परसों": "parso",
 }
+_DIRECTIONAL_RELATIVE_DATES = (
+    (re.compile(r"(?:beete|pichle|बीते|पिछले)\s+(?:kal|कल)(?:\s+(?:वाला|वाली|का|की|के|wala|wali|waala|ka|ki|ke))?", re.I), "Yesterday"),
+    (re.compile(r"(?:aane\s+wale|agle|आने\s+वाले|अगले)\s+(?:kal|कल)(?:\s+(?:वाला|वाली|का|की|के|wala|wali|waala|ka|ki|ke))?", re.I), "Tomorrow"),
+    (re.compile(r"(?:beete|pichle|बीते|पिछले)\s+(?:parso|parson|परसों)(?:\s+(?:वाला|वाली|का|की|के|wala|wali|waala|ka|ki|ke))?", re.I), "Day before yesterday"),
+    (re.compile(r"(?:aane\s+wale|agle|आने\s+वाले|अगले)\s+(?:parso|parson|परसों)(?:\s+(?:वाला|वाली|का|की|के|wala|wali|waala|ka|ki|ke))?", re.I), "Day after tomorrow"),
+)
+_AMBIGUOUS_RELATIVE_DATE_RE = re.compile(
+    r"^(?:(?:actually|instead|no|नहीं|nahi|nahin|दरअसल|darasal)[, ]+)?"
+    r"(?:(?:use|make it|(?:change|switch) (?:it|the date) to) )?"
+    r"(?P<word>kal|कल|parso|parson|परसों)"
+    r"(?:\s+(?:वाला|वाली|का|की|के|wala|wali|waala|ka|ki|ke))?"
+    r"(?:\s+instead|\s+one|\s+(?:का |को |के लिए |वाला |वाली |ka |ko |ke liye |wala |wali )?(?:कर दो|करो|kar do|karo))?$",
+    re.I,
+)
+_DIRECTIONAL_CORRECTION_RE = re.compile(
+    r"^(?:(?P<lead>actually|instead|no|नहीं|nahi|nahin|दरअसल|darasal)[, ]+)?"
+    r"(?:(?P<use>use|make it|(?:change|switch) (?:it|the date) to) )?"
+    r"(?P<body>.+?)"
+    r"(?P<suffix> instead| one| (?:का |को |के लिए |वाला |वाली |ka |ko |ke liye |wala |wali )?(?:कर दो|करो|kar do|karo))?$",
+    re.I,
+)
 _ALL_DATE_WORDS = {**_WEEKDAYS, **_RELATIVE_DATES}
 _DATE_CHANGE = re.compile(
     r"(?:(?P<lead>actually|instead|no|नहीं|nahi|nahin|दरअसल|darasal)[, ]+)?"
@@ -162,9 +177,31 @@ _DATE_CHANGE = re.compile(
 )
 
 
-def correction_date(text: str) -> str | None:
-    """Accept one explicit date replacement only. Never extract a date from a larger goal."""
+def ambiguous_relative_date(text: str) -> str | None:
+    """Return 'kal' or 'parso' when a date correction leaves past vs future unsettled."""
     cleaned = " ".join(text.casefold().replace("’", "'").split()).rstrip(".!।")
+    match = _AMBIGUOUS_RELATIVE_DATE_RE.fullmatch(cleaned)
+    if not match:
+        return None
+    # Require an explicit correction cue so bare 'kal' in small talk does not trigger.
+    has_cue = bool(re.match(r"^(?:actually|instead|no|नहीं|nahi|nahin|दरअसल|darasal|use|make it|change|switch)[, ]", cleaned, re.I)) or bool(
+        re.search(r"(?:वाला|वाली|का|की|के|wala|wali|waala|ka|ki|ke|कर दो|करो|kar do|karo|instead|one)$", cleaned, re.I)
+    )
+    if not has_cue:
+        return None
+    word = match.group("word")
+    return "kal" if word in ("kal", "कल") else "parso"
+
+
+def correction_date(text: str) -> str | None:
+    """Accept one explicit, unambiguous date replacement only. Never insert literal 'kal'/'parso'."""
+    cleaned = " ".join(text.casefold().replace("’", "'").split()).rstrip(".!।")
+    if dir_match := _DIRECTIONAL_CORRECTION_RE.fullmatch(cleaned):
+        body = dir_match.group("body").strip()
+        if dir_match["lead"] or dir_match["use"] or dir_match["suffix"]:
+            for pat, resolved in _DIRECTIONAL_RELATIVE_DATES:
+                if pat.fullmatch(body):
+                    return resolved
     match = _DATE_CHANGE.fullmatch(cleaned)
     if not match:
         return None
