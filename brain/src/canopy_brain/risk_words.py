@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 # Categories aligned with ActionRisk.swift.
 ASK_CATEGORIES = frozenset({"delete", "pay", "send", "password"})
+ACTION_CATEGORIES = frozenset({"delete", "pay", "send"})
 
 _CAMEL_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")
 _EXTRA_ACCESS_PHRASES = (
@@ -184,9 +185,19 @@ def matches_confirm_label(text: str) -> bool:
     return risk_category(text) is not None
 
 
+def matches_shell_danger(text: str) -> bool:
+    """True if text contains dangerous shell/SQL patterns (e.g. rm -rf, drop table)."""
+    return bool(_SHELL_DANGER_RE.search(text or ""))
+
+
+def matches_action_or_shell_risk(text: str) -> bool:
+    """True if text mentions delete/pay/send words or dangerous shell/SQL patterns."""
+    return risk_category(text) in ACTION_CATEGORIES or matches_shell_danger(text)
+
+
 def matches_high_risk_text(text: str) -> bool:
     """True if action text or element label matches send/delete/pay/password or dangerous shell patterns."""
-    return risk_category(text) in ASK_CATEGORIES or bool(_SHELL_DANGER_RE.search(text or ""))
+    return risk_category(text) in ASK_CATEGORIES or matches_shell_danger(text)
 
 
 def is_consequential_request(text: str) -> bool:
