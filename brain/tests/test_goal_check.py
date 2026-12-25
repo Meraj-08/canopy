@@ -49,7 +49,8 @@ class GoalCheckTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_verifier_cannot_dispatch_or_complete_with_extra_lines(self):
         for verdict in [["incomplete"], ["complete", "open Safari"], ["open Safari"], []]:
-            status = await self.run_case([["open Calculator"], ["done ok"], verdict])
+            # The planner may look again twice. The reviewer still never acts or completes the task.
+            status = await self.run_case([["open Calculator"], *([["done ok"], verdict] * 3)])
             self.assertEqual(status, "unverified")
             self.assertEqual(len(self.issued), 1)
 

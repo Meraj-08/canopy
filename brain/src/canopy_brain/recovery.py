@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shlex
 from contextlib import AsyncExitStack, aclosing
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -15,7 +16,7 @@ from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
 from .goal_check import (advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, goal_activation_requirement,
-                         normalize_app, receipt, requests_document, verify_goal)
+                         normalize_app, receipt, requested_app, requested_input, requests_document, verify_goal)
 from .task_progress import account, input_identity, matching_inputs, navigation_step, repeats, target_changed, unconditional_sequence
 from .guardrails import PromptInjectionGuard
 from .instant import open_conflicts_with_request
@@ -59,6 +60,7 @@ If explicitly asked to create a new blank document, first open TextEdit in Drive
 then issue new_document (no arguments). Opening an app never proves creation.
 Wait for the verified new_document feedback before typing into its focused editor.
 Use type for insertion. Preserve exact requested capitalization and punctuation.
+In quoted text \\n starts a new line and \\\\ is a backslash.
 Supported: open "App", move_window "App" left|right|center, maximize "App",
 minimize "App", focus #N, ax_set #N "text", type "text", scroll 640 400 0 -420,
 ax_press #N (presentation checkbox, radio or Show/Hide button), inspect "App",
@@ -89,7 +91,7 @@ Verified step numbers are complete. Never replay sent or verified actions. Dispa
 means accepted without proof. Skipped steps lack proof. Check fresh controls.
 Drive: open "App" by name even if running, never focus to switch apps. For explicit
 blank document creation open TextEdit then new_document, await verified creation
-before type. Preserve exact text. Commands:
+before type. Preserve exact text. In quotes \\n starts a new line, \\\\ is a backslash. Commands:
 ax_press #N, focus #N, type "text", ax_set #N "text", press cmd+f, press return
 (may submit), menu "File" "New Folder", select #N "Large", drag #N 75 (zoom/size),
 scroll 640 400 0 -420, inspect "App", verify "label", wait 500 (50-1500 ms twice
@@ -100,6 +102,7 @@ for unique reversible AXButton or pixel_click X Y "target" with user review if n
 For explicit sequences prefix open or type with advance 1 or advance 2 to also
 perform up to that many following requested app opens or named tab selections
 after verified results. Example: advance 2 type "Hello". Never predict refs.
+Send plain command text, never prose or code fences.
 Use done "summary" when finished or say "reason" to hand back control."""
 
 
@@ -116,6 +119,8 @@ ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCU
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT, K.PIXEL_CLICK, *REVIEWED_GESTURES}
 GUARD = PromptInjectionGuard()
+# A reply may arrive in a code fence. The fence itself is never a command.
+FENCE = re.compile(r"\s*```\w*\s*")
 # Longer than a native 30s question and its 35s permit.
 NATIVE_QUESTION_S = 40.0
 
@@ -273,8 +278,9 @@ def prompt_chars(router, prompt: str) -> int:
 class _LiveTurn:
     """Own the provider and checks for exactly one observation and one possible action."""
 
-    def __init__(self, session: BrainSession, snapshot_ready_ns: int):
+    def __init__(self, session: BrainSession, snapshot_ready_ns: int, goal: str = ""):
         self.session = session
+        self.goal = goal
         self.snapshot_ready_ns = snapshot_ready_ns
         self.risk: StreamingRiskPipeline | None = None
         self.producer: asyncio.Task | None = None
@@ -285,19 +291,29 @@ class _LiveTurn:
         self.advance = 0
 
     def parse(self, line):
+        if FENCE.fullmatch(line):
+            return None
         # Only the head can opt in. Suffix commands never reach dispatch.
         if self.session.general_act and (match := re.fullmatch(r"advance ([12]) ((?:open|type) .+)", line)):
             cmd = parse_command(match[2])
             self.advance = int(match[1])
             return cmd
-        return parse_command(line)
+        cmd = parse_command(line)
+        if cmd and cmd.kind in (K.TYPE, K.AX_SET) and "\\n" in line:
+            # The request itself may spell out a path such as C:\new.
+            key = "text" if cmd.kind == K.TYPE else "value"
+            spelled = cmd.args[key].replace("\n", "\\n")
+            if spelled in self.goal:
+                target = f" #{cmd.element_ref}" if cmd.element_ref is not None else ""
+                return parse_command(f"{cmd.kind.value}{target} {shlex.quote(spelled)}")
+        return cmd
 
     def batch_head(self, lines):
         head = None
         for line in lines:
             if head is None:
                 head = self.parse(line)
-            else:
+            elif not FENCE.fullmatch(line):
                 parse_command(line)
         return head
 
@@ -360,7 +376,13 @@ class _LiveTurn:
                         return
                     if not isinstance(line, str) or len(line) > 16384 or len(line.splitlines()) > 1:
                         raise CommandParseError("Invalid planner line")
-                    cmd = self.parse(line) if self.first is None else parse_command(line)
+                    try:
+                        cmd = (self.parse(line) if self.first is None
+                               else None if FENCE.fullmatch(line) else parse_command(line))
+                    except CommandParseError:
+                        if self.first is None:
+                            raise
+                        return  # An explanation after the command. It could never run.
                     if cmd is None:
                         continue
                     if self.first is None:
@@ -564,7 +586,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             history.append(dict(action=row["action"], status="verified", after=row["after"]))
     used = None
     inference = 0.0
-    rejected = waits = turns = 0
+    rejected = waits = turns = reminders = 0
     completed = set()
     verified_edits = set()
     replay_blocked = False
@@ -580,6 +602,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     asked_inputs, asked_names = set(), set()
     sent_keys, sent_names = set(), set()
     offered = set()
+    # Counts new text and explicit focus changes, and keeps the count from when each step last ran.
+    work = 0
+    work_at = {}
     activation = activation_targets(goal)
     _, activate_each_once = goal_activation_requirement(goal)
     needs_document = requests_document(goal)
@@ -630,6 +655,24 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             ok=False,
             failed_reason=status,
         )
+
+    def unfinished(evidence):
+        """Tell the planner what is missing, instead of ending a task it left half done."""
+        nonlocal reminders
+        reminders += 1
+        record_turn_failure("incomplete", "Finished too early")
+        missing = [s["request"][:80] for s in named_steps()][:3]
+        history.append(dict(action="done", status="incomplete", app=session.active_app, evidence=(
+            f"No input sent. {evidence} " + (f"Not done yet: {'; '.join(missing)}. " if missing else "")
+            + "Do only what is missing and never repeat a step. If you cannot, use say.")))
+
+    def named_steps():
+        """Open steps that name an app or quote a button or text. Other wording is not certain."""
+        def named(request):
+            wanted = requested_input(request)
+            return requested_app(request) or wanted and request.endswith(
+                tuple(a + wanted[1] + b for a, b in ('""', "“”", "‘’", "''")))
+        return [s for s in task.steps if s["state"] == "pending" and named(s["request"])]
 
     def finish(status, message):
         if status not in {"completed", "response"}:
@@ -766,7 +809,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 active_turn_ctx["snapshot_ready_ns"] = snapshot_ready_ns
                 if hasattr(session.router, "last_timing"):
                     session.router.last_timing = None
-                turn = _LiveTurn(session, snapshot_ready_ns)
+                turn = _LiveTurn(session, snapshot_ready_ns, goal)
                 try:
                     # Only a complete, allowlisted Drive sequence can bypass inference.
                     if (activation and len(activation[0]) > 1 and mode.value == "drive"
@@ -778,6 +821,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         cmd = parse_command(local)
                     else:
                         used, cmd, latency = await turn.propose(cleanup, prompt, frame, redactions)
+                except CommandParseError:
+                    # Nothing from this reply was sent, so asking again is safe.
+                    if rejected >= 2 or session.stopped:
+                        raise
+                    rejected += 1
+                    record_turn_failure("parse_error", "Invalid planner output")
+                    history.append(dict(action="reply", status="invalid", app=app,
+                                        evidence="No input sent. That was not a command. Send one command line only."))
+                    continue
                 except Exception:
                     last_timing = getattr(session.router, "last_timing", None)
                     if isinstance(last_timing, dict):
@@ -839,11 +891,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 repeated_open = cmd.kind == K.OPEN and (destination == app or activate_each_once) and any(
                     r["action"] == "open" and r["after"] == destination for r in receipts
                 )
+                if sent and cmd.kind == K.DONE and not reminders and named_steps():
+                    unfinished("The task is not finished.")
+                    continue
                 if sent and (cmd.kind == K.DONE or (repeated_open and not activation)):
                     # The planner's opinion is not evidence. Say what was sent.
                     return finish("dispatched", sent_summary(sent))
                 if cmd.kind == K.DONE or (repeated_open and not activation):
-                    if not receipts or history[-1]["status"] != "verified":
+                    # Replies that sent nothing do not undo earlier proof. An input
+                    # without proof has already ended the task or counts as sent.
+                    if not receipts:
                         return finish("unverified", "No verified actions")
                     await cleanup.aclose()
                     turn.check_stream()
@@ -866,6 +923,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             revision != session.observation_id or session.observation_invalidated.is_set()
                             or session.current_capture_binding() != binding):
                         return finish("stale", "Observation changed during goal verification")
+                    if not passed and cmd.kind == K.DONE and reminders < 2:
+                        unfinished("The verified steps do not cover the whole request.")
+                        continue
                     if not passed:
                         return finish("unverified", "Verified steps do not establish the full goal")
                     done_trace = AttemptTrace(
@@ -986,7 +1046,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 distinct_row = (name in sent_names and cmd.kind in (K.AX_PRESS, K.CLICK)
                                 and not replay and not verified_repeat and not ambiguous_replay
                                 and any(old[0] == effect[0] for old in unproven))
-                needs_replan = repeated and key not in offered and not distinct_row
+                # New Folder, a name, Return, then New Folder again: what was written in
+                # between shows new work. Ask the user instead of refusing the plan.
+                text_step = cmd.kind in (K.TYPE, K.AX_SET)
+                marks = [work_at[k] for k in (key, name, effect[0]) if k in work_at]
+                worked = not text_step and bool(marks) and work > max(marks)
+                next_round = repeated and not verified_repeat and worked
+                needs_replan = repeated and key not in offered and not distinct_row and not next_round
                 if needs_replan and rejected < 2:
                     replay_blocked |= replay
                     offered.add(key)
@@ -996,19 +1062,24 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                         evidence="No input sent. That step already ran and may have worked. Choose "
                                                  "another, or finish. Repeating requires user approval."))
                     continue
-                if repeated and ambiguous_replay:
+                if repeated and ambiguous_replay and not next_round:
                     return finish("dispatched", sent_summary(sent))
                 if needs_replan:
                     return finish("blocked", "Repeated input needs confirmation")
-                if verified_repeat and not general and not (activation and cmd.kind == K.OPEN):
+                refocus = cmd.kind == K.FOCUS and worked  # Back to a field after working in another.
+                if verified_repeat and not general and not refocus and not (activation and cmd.kind == K.OPEN):
                     return finish("blocked", "Repeated action after verification")
-                if cmd.element_ref is not None and cmd.element_ref not in refs:
+                shared_name = bool(control and control.ambiguous and cmd.kind not in (K.AX_PRESS, K.CLICK))
+                if cmd.element_ref is not None and (cmd.element_ref not in refs or shared_name):
                     if rejected >= 2:
                         return finish("stale", "Planner referenced an unknown control")
                     rejected += 1
                     record_turn_failure("stale", "Planner referenced an unknown control")
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="stale",
-                                        app=app, evidence="No input sent. Use only listed, enabled controls."))
+                                        app=app, evidence="No input sent. " + (
+                                            "Several controls share this name. Only ax_press can pick one."
+                                            if shared_name and cmd.element_ref in refs
+                                            else "Use only listed, enabled controls.")))
                     continue
                 turn.check_stream()
                 if turn.risk is None and session.decider.config.allow_plan_age and not cmd.is_read_only:
@@ -1074,7 +1145,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # A press can open or close a window of the same app. The next turn
                 # binds to whatever is there now. Another app is never followed.
                 # Native text steps never reopen themselves: a repeat would double the words.
-                text_step = cmd.kind in (K.TYPE, K.AX_SET)
                 moved = accepted and not text_step and result.get("change_observed") is True and session.active_app == app
                 if session.target_app != target or (cmd.kind not in (K.OPEN, K.NEW_DOCUMENT)
                         and (window_changed or scope_changed) and not (minimized or selected or moved)):
@@ -1143,6 +1213,19 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         if name is not None:
                             sent_names.add(name)
                     evidence = result["evidence"]
+                if result["ok"] and cmd.kind in GENERAL_STEPS and (not repeated or next_round) and (verified or moved):
+                    # A new step worked, so earlier refusals say nothing about the next one.
+                    rejected = reminders = 0
+                    if verified:
+                        visits.clear()
+                    if verified and text_step:
+                        # New words the user reviewed. Other steps still count towards the no-progress limit.
+                        stalled = 0
+                        work += 1
+                if verified and cmd.kind == K.FOCUS:
+                    work += 1
+                if result["ok"] and not text_step and not cmd.is_read_only:
+                    work_at.update((k, work) for k in (key, name, effect[0]) if k is not None)
                 screened, sensitive = session.privacy.scrub_area(evidence)
                 if sensitive:
                     result.pop("evidence", None)

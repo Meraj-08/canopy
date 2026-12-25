@@ -262,7 +262,11 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         task = (await self.s.run_task("Find a button"))["task"]
         self.assertEqual(task["status"], "failed")
         self.assertNotIn("private provider", str(task))
-        task = await self.exercise([["focus #1", "bad-command"]], [])
+        # Asked again twice, and nothing from a bad reply ever runs.
+        self.prompts.clear()
+        task = await self.exercise([["focus #1", "bad-command"]] * 3, [])
+        self.assertEqual(len(self.prompts), 3)
+        self.assertEqual(self.prompts[-1]["feedback"][-1]["status"], "invalid")
         self.assertEqual(task["status"], "parse_error")
         self.assertFalse(self.actions)
 

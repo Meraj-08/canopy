@@ -13,6 +13,8 @@
     {"kind": "press", "bundle": "com.apple.systempreferences", "role": "AXCheckBox", "label": "Play sound", "decision": "ask"},
     {"kind": "press", "bundle": "com.apple.systempreferences", "role": "AXCheckBox", "label": "Alerts", "decision": "ask"},
     {"kind": "press", "bundle": "com.apple.systempreferences", "role": "AXCheckBox", "label": "Alerts for Home", "decision": "ask"},
+    {"kind": "press", "bundle": "com.apple.systempreferences", "role": "AXCheckBox", "label": "Show weekday", "decision": "ask"},
+    {"kind": "press", "bundle": "com.apple.systempreferences", "role": "AXCheckBox", "label": "Flash time", "decision": "ask"},
     {"kind": "press", "bundle": "com.apple.Notes", "role": "AXButton", "label": "New Note", "decision": "run"},
     {"kind": "press", "bundle": "com.apple.Notes", "role": "AXCell", "label": "Trip", "decision": "ask"},
     {"kind": "press", "bundle": "com.apple.Notes", "role": "AXCell", "label": "Trips", "decision": "ask"},
