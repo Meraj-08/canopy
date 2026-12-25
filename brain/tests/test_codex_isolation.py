@@ -560,11 +560,26 @@ class LivePathTests(unittest.IsolatedAsyncioTestCase):
         make = codex.make_adapter
         chance = random.Random(122)
         reached = set()
-        for index in range(100):
+        # Random sleeps can miss the entire handshake on a fast runner. Also
+        # interrupt discovery at six distinct replies, independent of CPU speed.
+        recv = codex.SubprocessCodexTransport.recv_line
+        for index, target in enumerate([None] * 100 + list(range(1, 7))):
             kind = ("stop", "double stop", "takeover", "capture hold")[index % 4]
             with self.subTest(index=index, kind=kind):
                 revision = 0
                 fired = asyncio.Event()
+
+                paused = asyncio.Event()
+                replies = 0
+
+                async def pause_on_reply(transport):
+                    nonlocal replies
+                    line = await recv(transport)
+                    replies += 1
+                    if replies == target:
+                        paused.set()
+                        await fired.wait()
+                    return line
 
                 def slow_adapter(*args, **kwargs):
                     adapter = make(*args, **kwargs)
@@ -579,10 +594,20 @@ class LivePathTests(unittest.IsolatedAsyncioTestCase):
                     adapter.discover = held
                     return adapter
 
-                with patch.object(codex, "make_adapter", slow_adapter):
+                with patch.object(codex, "make_adapter", slow_adapter), patch.object(
+                    codex.SubprocessCodexTransport, "recv_line", pause_on_reply if target else recv
+                ):
                     task = asyncio.create_task(self.router(lambda: revision).stream_plan(prompt="private"))
                     before = len(self.log())
-                    await asyncio.sleep(chance.uniform(0, 0.25))
+                    if target:
+                        try:
+                            await asyncio.wait_for(paused.wait(), timeout=5)
+                        except TimeoutError:
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                            raise
+                    else:
+                        await asyncio.sleep(chance.uniform(0, 0.25))
                     reached.add(len(self.log()) - before)
                     if "stop" in kind:
                         task.cancel()
