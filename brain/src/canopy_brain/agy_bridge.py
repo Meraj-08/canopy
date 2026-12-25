@@ -9,6 +9,7 @@ are rejected). Stop kills the entire process group.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
 import json
@@ -40,37 +41,24 @@ MAX_PROMPT_CHARS = 8_000
 DEFAULT_MAX_SECONDS = 120.0
 ALLOWED_ACP_TOOL_PREFIX = f"mcp_{MCP_SERVER_NAME}_"
 ALLOWED_ACP_TOOL_NAMES = frozenset(f"{ALLOWED_ACP_TOOL_PREFIX}{t}" for t in ALLOWED_TOOLS)
-ALLOWED_SUBSCRIPTION_AUTH_METHODS = frozenset({"oauth-personal"})
-REJECTED_AUTH_METHODS = frozenset({"gemini-api-key", "agent-platform"})
+SUBSCRIPTION_AUTH_METHOD = "oauth-personal"
+_RPC_LINE_LIMIT = 4 * 1024 * 1024
 
 
-def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
-    try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        with suppress(ProcessLookupError):
-            proc.terminate()
+def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+    # Every child starts its own session, so its pid is also its group id. The
+    # group can outlive the leader, so never skip it because the leader exited.
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, sig)
 
 
 async def _terminate_and_reap(proc: asyncio.subprocess.Process, grace: float = 2.0) -> None:
-    if proc.returncode is not None:
-        return
-    _kill_process_group(proc)
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=grace)
-        return
-    except TimeoutError:
-        pass
-    try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-    with suppress(Exception):
+    if proc.returncode is None:
+        _signal_group(proc, signal.SIGTERM)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=grace)
+    _signal_group(proc, signal.SIGKILL)
+    with suppress(TimeoutError):
         await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
@@ -96,18 +84,17 @@ class AntigravityToolBridge:
         cloud_code_endpoint: str | None = None,
         extra_env: dict[str, str] | None = None,
         extra_settings: dict[str, Any] | None = None,
-        auth_method: str | None = None,
-        allow_test_auth_method: bool = False,
+        offline_test_auth: str | None = None,
         verify_binary: bool = True,
         max_steps: int = DEFAULT_MAX_STEPS,
         max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
         max_seconds: float = DEFAULT_MAX_SECONDS,
     ) -> None:
-        if auth_method in REJECTED_AUTH_METHODS and not allow_test_auth_method:
-            raise SubscriptionError(
-                "auth_required",
-                "Antigravity subscription mode accepts Google Account sign-in (oauth-personal) only.",
-            )
+        # The offline tests answer as a fake local Gemini with a placeholder key.
+        # That path can never reach the network, so it can never reach an account.
+        offline = not allow_https and (cloud_code_endpoint or "").startswith("http://127.0.0.1:")
+        if (offline_test_auth or extra_env or extra_settings) and not offline:
+            raise ValueError("Test settings require an offline local endpoint.")
         self._explicit_binary = binary
         self._profile_base = profile_base
         self._allow_https = allow_https
@@ -115,8 +102,7 @@ class AntigravityToolBridge:
         self._cloud_code_endpoint = cloud_code_endpoint
         self._extra_env = dict(extra_env or {})
         self._extra_settings = dict(extra_settings or {})
-        self._auth_method = auth_method
-        self._allow_test_auth_method = allow_test_auth_method
+        self._offline_test_auth = offline_test_auth
         self._verify_binary = verify_binary
         self._max_steps = max_steps
         self._max_tool_calls = max_tool_calls
@@ -127,7 +113,11 @@ class AntigravityToolBridge:
     def stop(self) -> None:
         self._stopped = True
         if self._proc is not None:
-            _kill_process_group(self._proc)
+            _signal_group(self._proc, signal.SIGTERM)
+
+    def _check_stopped(self) -> None:
+        if self._stopped:
+            raise SubscriptionError("stopped", "Task stopped.")
 
     async def run_task(
         self,
@@ -181,6 +171,7 @@ class AntigravityToolBridge:
                 )
                 env = profile.environment()
                 env.update(self._extra_env)
+                self._check_stopped()
 
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -188,8 +179,9 @@ class AntigravityToolBridge:
                     env=env,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
                     start_new_session=True,
+                    limit=_RPC_LINE_LIMIT,
                 )
                 self._proc = proc
                 try:
@@ -197,8 +189,11 @@ class AntigravityToolBridge:
                         self._drive_acp(proc, profile, mcp, prompt=prompt, model=model),
                         timeout=self._max_seconds,
                     )
-                except TimeoutError:
-                    mcp.stop()
+                except SubscriptionError:
+                    self._check_stopped()
+                    raise
+                except OSError:  # Includes TimeoutError and a pipe closed by Stop.
+                    self._check_stopped()
                     raise SubscriptionError(
                         "timeout",
                         "Antigravity reached the task time limit and was stopped.",
@@ -221,8 +216,7 @@ class AntigravityToolBridge:
         next_id = 0
         pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         chunks: list[str] = []
-        violation: list[str] = []
-        session_id_box: list[str] = []
+        violated = asyncio.Event()
 
         async def send_json(obj: dict[str, Any]) -> None:
             data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
@@ -248,6 +242,17 @@ class AntigravityToolBridge:
             result = msg.get("result")
             return result if isinstance(result, dict) else {}
 
+        def abort() -> None:
+            violated.set()
+            mcp.stop()
+            _signal_group(proc, signal.SIGKILL)
+            fail_pending(tools_unverified(ROUTE_ID))
+
+        def fail_pending(error: SubscriptionError) -> None:
+            for fut in pending.values():
+                if not fut.done():
+                    fut.set_exception(error)
+
         async def reader() -> None:
             while True:
                 line = await proc.stdout.readline()
@@ -260,36 +265,10 @@ class AntigravityToolBridge:
                 if not isinstance(msg, dict):
                     continue
 
+                # Permission, file, terminal and every other host request ends the task.
                 if "method" in msg and "id" in msg:
-                    rid = msg["id"]
-                    method = str(msg.get("method") or "")
-                    if method == "session/request_permission":
-                        params = msg.get("params") or {}
-                        options = params.get("options") if isinstance(params, dict) else None
-                        reject_id = None
-                        if isinstance(options, list):
-                            for opt in options:
-                                if isinstance(opt, dict) and str(opt.get("kind") or "").startswith("reject"):
-                                    reject_id = opt.get("optionId")
-                                    break
-                        outcome = (
-                            {"outcome": "selected", "optionId": reject_id}
-                            if reject_id
-                            else {"outcome": "cancelled"}
-                        )
-                        await send_json({"jsonrpc": "2.0", "id": rid, "result": {"outcome": outcome}})
-                    else:
-                        await send_json(
-                            {
-                                "jsonrpc": "2.0",
-                                "id": rid,
-                                "error": {
-                                    "code": -32601,
-                                    "message": "Host capabilities are disabled.",
-                                },
-                            }
-                        )
-                    continue
+                    abort()
+                    return
 
                 if "id" in msg and msg["id"] in pending:
                     fut = pending[msg["id"]]
@@ -304,18 +283,11 @@ class AntigravityToolBridge:
                         continue
                     kind = str(update.get("sessionUpdate") or "")
                     if kind in {"tool_call", "tool_call_update"}:
-                        tool_name = str(update.get("name") or "")
-                        if tool_name and tool_name not in ALLOWED_ACP_TOOL_NAMES:
-                            violation.append(tool_name)
-                            if session_id_box:
-                                with suppress(Exception):
-                                    await send_json(
-                                        {
-                                            "jsonrpc": "2.0",
-                                            "method": "session/cancel",
-                                            "params": {"sessionId": session_id_box[0]},
-                                        }
-                                    )
+                        name = update.get("name")
+                        # Updates may omit the name; the call that starts one may not.
+                        if name not in ALLOWED_ACP_TOOL_NAMES and (name or kind == "tool_call"):
+                            abort()
+                            return
                     elif kind == "agent_message_chunk":
                         content = update.get("content")
                         if isinstance(content, dict) and content.get("type") in {None, "text"}:
@@ -323,9 +295,7 @@ class AntigravityToolBridge:
                             if isinstance(text, str) and text:
                                 chunks.append(text)
 
-            for fut in list(pending.values()):
-                if not fut.done():
-                    fut.set_exception(SubscriptionError("unavailable", "Antigravity closed unexpectedly."))
+            fail_pending(SubscriptionError("unavailable", "Antigravity closed unexpectedly."))
 
         read_task = asyncio.create_task(reader())
         try:
@@ -346,14 +316,11 @@ class AntigravityToolBridge:
                 for a in (init_res.get("authMethods") or [])
                 if isinstance(a, dict)
             }
-            if not self._allow_test_auth_method:
-                if auth_methods and not (auth_methods & ALLOWED_SUBSCRIPTION_AUTH_METHODS):
-                    raise SubscriptionError(
-                        "auth_required",
-                        "Antigravity did not offer Google Account sign-in (oauth-personal).",
-                    )
-            elif self._auth_method and self._auth_method in auth_methods:
-                await request("authenticate", {"methodId": self._auth_method}, timeout=20.0)
+            wanted = self._offline_test_auth or SUBSCRIPTION_AUTH_METHOD
+            if wanted not in auth_methods:
+                raise SubscriptionError("auth_required", "Antigravity did not offer Google sign-in.")
+            if self._offline_test_auth:
+                await request("authenticate", {"methodId": wanted}, timeout=20.0)
 
             new_res = await request(
                 "session/new",
@@ -363,7 +330,6 @@ class AntigravityToolBridge:
             session_id = str(new_res.get("sessionId") or "")
             if not session_id:
                 raise SubscriptionError("unavailable", "Antigravity did not return a session ID.")
-            session_id_box.append(session_id)
 
             if model:
                 await request(
@@ -372,6 +338,7 @@ class AntigravityToolBridge:
                     timeout=15.0,
                 )
 
+            self._check_stopped()
             prompt_res = await request(
                 "session/prompt",
                 {
@@ -380,13 +347,9 @@ class AntigravityToolBridge:
                 },
                 timeout=self._max_seconds,
             )
-            if self._stopped:
-                raise SubscriptionError("stopped", "Task stopped.")
-            if violation:
-                raise SubscriptionError(
-                    "tools_unverified",
-                    f"Antigravity attempted an unexpected tool ({violation[0]}). Stopped.",
-                )
+            self._check_stopped()
+            if violated.is_set():
+                raise tools_unverified(ROUTE_ID)
             summary = mcp.audit.finished_summary or "".join(chunks).strip()
             return TaskRunResult(
                 summary=summary,
@@ -408,7 +371,7 @@ async def run_isolated_login(
     no_browser: bool = False,
     timeout: float = 300.0,
 ) -> int:
-    """Phase A: Start agy's own sign-in with real HOME preserved (never overrides HOME)."""
+    """Phase A: agy's own sign-in with the real HOME. `agy login` accepts no isolation flags."""
     resolved = resolve_agy_binary(binary)
     if not resolved:
         raise SubscriptionError("unavailable", "Antigravity CLI (`agy`) is not installed.")
@@ -430,9 +393,9 @@ async def run_isolated_login(
 
 
 def run_disconnect(*, profile_base: Path | None = None) -> None:
-    """Safe Disconnect: wipe Canopy/Antigravity/{gemini,app-data} via O_NOFOLLOW without calling agy logout."""
+    """Safe Disconnect: remove Canopy's Antigravity folder contents without calling agy logout."""
     with AntigravityProfile(profile_base) as profile:
-        profile.disconnect()
+        profile.wipe()
 
 
 async def run_sign_out(
@@ -462,8 +425,15 @@ async def run_sign_out(
         except (TimeoutError, asyncio.CancelledError):
             await _terminate_and_reap(proc)
             raise
-        profile.disconnect()
+        profile.wipe()
         return rc
+
+
+async def _cancel_on_sigterm(job: Coroutine[Any, Any, int]) -> int:
+    """Settings stops this helper with SIGTERM. Cancel first, so agy is stopped too."""
+    task = asyncio.create_task(job)
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    return await task
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -471,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
     action = args[0] if args else "status"
     try:
         if action == "login":
-            rc = asyncio.run(run_isolated_login())
+            rc = asyncio.run(_cancel_on_sigterm(run_isolated_login()))
             print(json.dumps({"ok": rc == 0, "code": "signed_in" if rc == 0 else "auth_required"}))
             return 0 if rc == 0 else 1
         if action == "disconnect":
@@ -479,13 +449,16 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": True, "code": "disconnected"}))
             return 0
         if action == "logout":
-            rc = asyncio.run(run_sign_out())
+            rc = asyncio.run(_cancel_on_sigterm(run_sign_out()))
             print(json.dumps({"ok": rc == 0, "code": "signed_out" if rc == 0 else "unavailable"}))
             return 0 if rc == 0 else 1
         print(json.dumps({"ok": False, "code": "unsupported"}))
         return 2
     except SubscriptionError as exc:
         print(json.dumps({"ok": False, "code": exc.code, "detail": exc.detail}))
+        return 1
+    except (OSError, asyncio.CancelledError):  # OSError includes TimeoutError.
+        print(json.dumps({"ok": False, "code": "unavailable"}))
         return 1
 
 

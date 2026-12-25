@@ -196,7 +196,7 @@ class AntigravityToolBridgeTests(unittest.IsolatedAsyncioTestCase):
                     cloud_code_endpoint=base,
                     extra_env={"GEMINI_API_KEY": "probe-not-a-key", "GOOGLE_GEMINI_BASE_URL": base},
                     extra_settings={"modelProvider": "gemini"},
-                    auth_method="gemini-api-key",
+                    offline_test_auth="gemini-api-key",
                     max_seconds=60.0,
                 )
                 with self.assertRaises(SubscriptionError) as exc_info:
@@ -262,7 +262,7 @@ class AntigravityToolBridgeTests(unittest.IsolatedAsyncioTestCase):
                         "GOOGLE_GEMINI_BASE_URL": base,
                     },
                     extra_settings={"modelProvider": "gemini"},
-                    auth_method="gemini-api-key",
+                    offline_test_auth="gemini-api-key",
                     max_seconds=60.0,
                 )
                 result = await bridge.run_task(

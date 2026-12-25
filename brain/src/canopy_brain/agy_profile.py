@@ -5,8 +5,9 @@ Per docs/architecture/byo-subscriptions.md (§4.2.2, §5.2, §6):
   via real HOME, and zalando/go-keyring shares macOS login Keychain across Antigravity surfaces.
 - Isolate config, custom agent, MCP config, settings, logs, and work state via native flags:
   --gemini-dir <realpath(Canopy/Antigravity/gemini)>
-  --app-data-dir <realpath(Canopy/Antigravity/app-data)>
+  --app-data-dir app-data (agy 1.6.2 requires a name relative to --gemini-dir)
   --include-default-customizations=false
+  Only `agy acp` accepts these flags; login, logout, status and usage reject them.
 - Serialize auth/discovery/turns with an exclusive flock on Canopy/Antigravity/.lock.
 - Phase B uses a deny-default macOS sandbox-exec profile with an explicitly scoped
   agy-only Keychain exception (allow_agy_keyring=True), while keeping /bin/sh, user files,
@@ -30,6 +31,7 @@ from .tool_provider_mcp import ALLOWED_TOOLS
 ROUTE_ID = "antigravity-acp"
 AGENT_NAME = "canopy-assistant"
 MCP_SERVER_NAME = "canopy"
+APP_DATA_NAME = "app-data"
 
 # Exact tested agy 1.6.2 binary and macOS build verified offline against the
 # custom-agent + eager-MCP + sandbox-exec isolation checks.
@@ -242,7 +244,7 @@ class AntigravityProfile:
     """Exclusive private Antigravity profile preserving real HOME.
 
     Isolates config, custom agents, MCP config, settings, logs, and work state under
-    Canopy/Antigravity/{gemini,app-data,work,tmp} using native agy 1.6.2 flags.
+    Canopy/Antigravity/{gemini,work,tmp} using native agy 1.6.2 flags.
     Never overrides HOME and never reads, copies, stores, or forwards OAuth tokens.
     """
 
@@ -283,7 +285,7 @@ class AntigravityProfile:
 
     @property
     def app_data_dir(self) -> Path:
-        return self.root / "app-data"
+        return self.gemini_dir / APP_DATA_NAME
 
     @property
     def config_dir(self) -> Path:
@@ -310,12 +312,11 @@ class AntigravityProfile:
             "LANG": "en_US.UTF-8",
         }
 
-    def clear_transient(self) -> None:
-        """Reset Canopy's isolated Antigravity subdirectories via O_NOFOLLOW."""
-        for sub in (self.gemini_dir, self.app_data_dir, self.work_dir, self.tmp_dir):
-            _safe_rmtree_nofollow(sub)
-            ensure_private_dir(sub)
-        ensure_private_dir(self.config_dir)
+    def wipe(self) -> None:
+        """Remove everything Canopy keeps for Antigravity. The sign-in is in the Keychain, not here."""
+        # app-data and home are layouts from earlier builds.
+        for name in ("gemini", "app-data", "work", "tmp", "home"):
+            _safe_rmtree_nofollow(self.root / name)
 
     def prepare(
         self,
@@ -325,7 +326,9 @@ class AntigravityProfile:
         extra_settings: dict | None = None,
     ) -> None:
         """Write isolated custom agent, optional eager MCP config, and strict permissions."""
-        self.clear_transient()
+        self.wipe()
+        for sub in (self.gemini_dir, self.app_data_dir, self.config_dir, self.work_dir, self.tmp_dir):
+            ensure_private_dir(sub)
         agents_dir = self.config_dir / "agents" / AGENT_NAME
         ensure_private_dir(agents_dir)
         agent_file = agents_dir / "agent.md"
@@ -377,27 +380,20 @@ class AntigravityProfile:
             "--disable-telemetry",
             "--include-default-customizations=false",
             "--gemini-dir", os.path.realpath(self.gemini_dir),
-            "--app-data-dir", os.path.realpath(self.app_data_dir),
+            "--app-data-dir", APP_DATA_NAME,
             "--agent", AGENT_NAME,
         ]
         if cloud_code_endpoint is not None:
             args.extend(["--cloud_code_endpoint", cloud_code_endpoint])
         return args
 
-    def disconnect(self) -> None:
-        """Wipe Canopy/Antigravity/{gemini,app-data,work,tmp} via O_NOFOLLOW without calling agy logout."""
-        for sub in (self.gemini_dir, self.app_data_dir, self.work_dir, self.tmp_dir):
-            _safe_rmtree_nofollow(sub)
-        # Also remove any legacy home/ directory from earlier builds.
-        _safe_rmtree_nofollow(self.root / "home")
-
     def close(self) -> None:
         if self._lock_fd is not None:
             try:
+                # agy keeps conversations (screen text) and the MCP token on disk.
                 if self._locked and self.root.exists():
-                    for sub in (self.work_dir, self.tmp_dir):
-                        _safe_rmtree_nofollow(sub)
-            except OSError:
+                    self.wipe()
+            except (OSError, SubscriptionError):
                 pass
             finally:
                 os.close(self._lock_fd)
