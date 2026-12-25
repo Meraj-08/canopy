@@ -13,7 +13,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from canopy_brain.action_batch import (
+    ALWAYS_SAFE_BATCH_KINDS,
     ActionBatch,
+    NEVER_BATCH_KINDS,
     classify_batch_step,
     execute_safe_batch,
 )
@@ -59,6 +61,8 @@ def _el(
 
 class TestSafeActionBatching(unittest.IsolatedAsyncioTestCase):
     def test_classify_safe_vs_approval_required(self) -> None:
+        self.assertNotIn(K.ANSWER, ALWAYS_SAFE_BATCH_KINDS)
+        self.assertTrue(ALWAYS_SAFE_BATCH_KINDS.isdisjoint(NEVER_BATCH_KINDS))
         self.assertTrue(classify_batch_step(parse_command("focus #1")).safe)
         self.assertTrue(classify_batch_step(parse_command("scroll 100 100 0 -120")).safe)
         self.assertTrue(classify_batch_step(parse_command('move_window "Finder" left')).safe)
@@ -346,6 +350,44 @@ class TestAXDeltaEncoding(unittest.TestCase):
         self.assertEqual(r1["ax"]["controls"][0]["label"], "")
         self.assertTrue(s1["ax"]["controls"][0]["label"].startswith("Draft Note"))
 
+    def test_describe_with_delta_local_only_does_not_pollute_redacted_encoder(self) -> None:
+        elements = {i: _el(i, role="AXStaticText", label=f"Draft Note {i}") for i in range(1, 16)}
+        session = SimpleNamespace(
+            mode=ExecutionMode.DRIVE,
+            active_app="com.apple.TextEdit",
+            observed_window_id=10,
+            bound_display_id=1,
+            bound_display_scale=2.0,
+            scan_status="complete",
+            transient_layer="",
+            memory_text="",
+            privacy=PrivacyShield(),
+            local_only=True,
+            observation_id=1,
+            elements=elements,
+            has_secure_control=lambda: False,
+            shares_window=lambda: False,
+        )
+        redacted_enc = AXDeltaEncoder()
+
+        with patch("canopy_brain.recovery.private_window", return_value=False):
+            local_payload = json.loads(
+                describe_with_delta(session, redacted_enc, None, [], "edit")
+            )
+            self.assertEqual(local_payload["ax"]["mode"], "full")
+            self.assertTrue(local_payload["ax"]["controls"][0]["label"].startswith("Draft Note"))
+            # redacted_encoder must remain completely untouched after a local_only turn.
+            self.assertEqual(redacted_enc.full_count, 0)
+            self.assertEqual(redacted_enc.delta_count, 0)
+
+            session.local_only = False
+            session.observation_id = 2
+            remote_prompt = describe_with_delta(session, redacted_enc, None, [], "edit")
+            remote_payload = json.loads(str(remote_prompt))
+            self.assertEqual(remote_payload["ax"]["mode"], "full")
+            self.assertEqual(remote_payload["ax"]["controls"][0]["label"], "")
+            self.assertEqual(redacted_enc.full_count, 1)
+
 
 class TestWarmCodexSessionReuse(unittest.IsolatedAsyncioTestCase):
     def _make_adapter(self, handler, *, idle_timeout_s: float = 30.0):
@@ -470,6 +512,43 @@ class TestWarmCodexSessionReuse(unittest.IsolatedAsyncioTestCase):
         await adapter2.stop()
         self.assertTrue(killed)
         self.assertTrue(dummy._closed)
+
+    async def test_complete_evicts_idle_client_before_in_flight_flag(self) -> None:
+        handler, _ = make_standard_handler()
+        adapter, created = self._make_adapter(handler, idle_timeout_s=60.0)
+        try:
+            await adapter.discover()
+            self.assertEqual(len(created), 1)
+            # Simulate idle deadline having elapsed before background timer fires.
+            adapter._cancel_idle_timer()
+            adapter._last_used_monotonic = adapter._last_used_monotonic - 120.0
+            await adapter.complete(
+                model="gpt-5.4",
+                system="plan",
+                user="after elapsed idle",
+                images=[],
+                allow_provider_managed_billing=True,
+            )
+            self.assertEqual(len(created), 2)
+            self.assertTrue(created[0].closed)
+            self.assertEqual(adapter.idle_evictions, 1)
+            self.assertEqual(adapter.cold_starts, 2)
+        finally:
+            await adapter.aclose()
+
+    async def test_tool_event_closure_not_counted_as_idle_eviction(self) -> None:
+        handler, _ = make_standard_handler()
+        adapter, created = self._make_adapter(handler, idle_timeout_s=60.0)
+        try:
+            await adapter.discover()
+            adapter._client.tool_event_seen = True
+            await adapter._ensure_connected()
+            self.assertEqual(len(created), 2)
+            self.assertTrue(created[0].closed)
+            self.assertEqual(adapter.idle_evictions, 0)
+            self.assertEqual(adapter.cold_starts, 2)
+        finally:
+            await adapter.aclose()
 
 
 if __name__ == "__main__":

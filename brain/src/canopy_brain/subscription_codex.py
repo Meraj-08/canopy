@@ -1259,17 +1259,19 @@ class CodexSubscriptionAdapter:
         if self._closed:
             raise SubscriptionError("unavailable", "Codex subscription adapter is closed.")
         if self._client is not None:
+            is_idle_expired = (
+                self._last_used_monotonic is not None
+                and not self._in_flight
+                and (time.monotonic() - self._last_used_monotonic) >= self._idle_timeout_s
+            )
             stale = (
                 self._client._closed
                 or self._client.tool_event_seen
-                or (
-                    self._last_used_monotonic is not None
-                    and not self._in_flight
-                    and (time.monotonic() - self._last_used_monotonic) >= self._idle_timeout_s
-                )
+                or is_idle_expired
             )
             if stale:
-                self.idle_evictions += 1
+                if is_idle_expired and not self._client._closed and not self._client.tool_event_seen:
+                    self.idle_evictions += 1
                 self._cancel_idle_timer()
                 await self._close_client()
             else:
@@ -1790,6 +1792,7 @@ class CodexSubscriptionAdapter:
     ) -> str:
         """Run one isolated, ephemeral planner turn on the verified model."""
         self._cancel_idle_timer()
+        await self.evict_if_idle()
         self._in_flight = True
         try:
             async with asyncio.timeout(min(20.0, self._turn_timeout_s)):

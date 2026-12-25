@@ -417,7 +417,7 @@ def describe_with_delta(
         return json.dumps(body, ensure_ascii=False, separators=(",", ":"))
 
     if session.local_only:
-        return render(True, shared_encoder or redacted_encoder)
+        return render(True, shared_encoder if shared_encoder is not None else AXDeltaEncoder())
     shared_payload = (
         render(True, shared_encoder)
         if shared_encoder is not None and session.shares_window()

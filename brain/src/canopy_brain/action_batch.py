@@ -57,18 +57,21 @@ NEVER_BATCH_KINDS: frozenset[K] = frozenset({
 }) | REVIEWED_GESTURES
 
 # Commands safe to batch unconditionally when Stop/target checks pass.
-ALWAYS_SAFE_BATCH_KINDS: frozenset[K] = frozenset({
-    K.INSPECT,
-    K.AX_READ,
-    K.VERIFY,
-    K.WAIT,
-    K.FOCUS,
-    K.SCROLL,
-    K.MOVE_WINDOW,
-    K.MAXIMIZE,
-    K.MINIMIZE,
-    K.NOTE,
-}) | DRAW_KINDS
+ALWAYS_SAFE_BATCH_KINDS: frozenset[K] = (
+    frozenset({
+        K.INSPECT,
+        K.AX_READ,
+        K.VERIFY,
+        K.WAIT,
+        K.FOCUS,
+        K.SCROLL,
+        K.MOVE_WINDOW,
+        K.MAXIMIZE,
+        K.MINIMIZE,
+        K.NOTE,
+    })
+    | DRAW_KINDS
+) - NEVER_BATCH_KINDS
 
 _HALT_STATUSES: frozenset[str] = frozenset({
     "blocked",
