@@ -9,6 +9,8 @@ public enum OpenGoalReview: Sendable, Equatable {
     static let applications = [
         "calculator": "com.apple.calculator", "textedit": "com.apple.TextEdit",
         "safari": "com.apple.Safari", "google chrome": "com.google.Chrome",
+        "brave browser": "com.brave.Browser", "microsoft edge": "com.microsoft.edgemac",
+        "firefox": "org.mozilla.firefox",
         "finder": "com.apple.finder", "notes": "com.apple.Notes",
         "preview": "com.apple.Preview", "calendar": "com.apple.iCal",
         "photos": "com.apple.Photos", "maps": "com.apple.Maps",
