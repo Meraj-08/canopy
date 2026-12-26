@@ -1479,7 +1479,8 @@ class BrainSession:
 
         if self.privacy.scrub_request(request)[1]:
             return self.private_request_stop()
-        if not saved or self.stopped or self.mode != ExecutionMode.DRIVE or not self.safety.drive_consent:
+        if (not saved or self.stopped or self.mode != ExecutionMode.DRIVE
+                or getattr(self, "scoped_background", False) or not self.safety.drive_consent):
             return blocked()
         task, route, usage, old_session, app, window, *notes = saved
         # Without a record of who used the app notes, the task may only continue on this Mac.
@@ -2012,7 +2013,8 @@ class CanopyBrainServer:
                     return
 
     def _pause(self, session: BrainSession, task: TaskRecord) -> bool:
-        if session.pending_effect or not task.resumable:
+        if (session.mode != ExecutionMode.DRIVE or getattr(session, "scoped_background", False)
+                or session.pending_effect or not task.resumable):
             return False
         if self.checkpoints:
             _, route, budget, old_session, app, window, notes = session.checkpoint(task)

@@ -17,6 +17,7 @@ else:
     from checkpoint_scenario import segment
     from test_general_act import GeneralActFixture, button, verified
 
+from canopy_brain.protocol import ExecutionMode
 from canopy_brain.server import CanopyBrainServer, TaskRecord
 from canopy_brain.storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
 from canopy_brain.task_progress import target_context
@@ -113,6 +114,36 @@ class RecoveryChanges(GeneralActFixture):
         task = TaskRecord("old", 'first type "blue" then type "green"',
                           checkpoint_target=(self.s.active_app, 41), checkpoint_context=target_context(self.s.elements))
         return task, self.s.route_digest(), self.s.budget.__class__(max_calls=4, calls=1), "previous", self.s.active_app, 41, None
+
+    async def test_background_queue_cannot_save_or_resume_drive_work(self):
+        server = CanopyBrainServer()
+        saved = self.saved()
+        for mode, scoped in [(ExecutionMode.BACKGROUND, False), (ExecutionMode.DRIVE, True)]:
+            with self.subTest(mode=mode, scoped=scoped):
+                self.s.mode = mode
+                self.s.scoped_background = scoped
+                self.assertFalse(server._pause(self.s, saved[0]))
+                self.assertFalse(server.paused)
+                self.assertEqual((await self.s.resume_task(saved, "resume"))["task"]["status"], "blocked")
+                self.assertFalse(self.commands)
+
+    @durable
+    async def test_session_only_state_is_absent_even_from_decrypted_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = CanopyBrainServer(owner_token=OWNER, checkpoint_db=Path(directory) / "resume.sqlite")
+            task = self.saved()[0]
+            task.steps = [dict(done=False)]
+            self.s.live_bridge = "fixture-private-live"
+            self.s.app_hints = "fixture-private-hints"
+            self.s.latest_frame_jpeg = b"fixture-private-frame"
+            self.s.window_text = "fixture-private-screen"
+            self.s.review = "fixture-private-approval"
+            self.assertTrue(server._pause(self.s, task))
+            payload = server.checkpoints.take(task.resume_id, True)
+            self.assertIsNotNone(payload)
+            self.assertNotIn("fixture-private", str(payload))
+            self.assertNotIn(OWNER, str(payload))
+            self.assertNotIn(task.resume_id, str(payload))
 
     async def test_exhausted_call_cap_survives_resume(self):
         saved = self.saved()
