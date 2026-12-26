@@ -7,7 +7,9 @@ import asyncio
 import base64
 import json
 import os
+import re
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -784,6 +786,14 @@ class Launch(unittest.TestCase):
 
 
 class Dialing(unittest.IsolatedAsyncioTestCase):
+    def test_the_package_requires_a_version_the_connector_accepts(self):
+        root = Path(__file__).resolve().parents[2]
+        declared = tomllib.loads((root / "brain/pyproject.toml").read_text())["project"]["dependencies"]
+        [requirement] = [d for d in declared if d.startswith("websockets")]
+        # Version 15 added the proxy option that the connector turns off.
+        self.assertGreaterEqual(int(re.fullmatch(r"websockets>=(\d+)(?:\.\d+)*", requirement)[1]), 15)
+        self.assertIn(f"`{requirement}`", (root / "docs/packaging.md").read_text())
+
     async def test_the_real_connector_sends_the_key_once_and_follows_no_redirect(self):
         seen = []
 
