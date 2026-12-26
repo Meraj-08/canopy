@@ -11,6 +11,19 @@ struct GeneralActionTests {
         var answer = true
         var current = true
         var ready = true
+        var windows = [1, 2]
+        var focused: Int? = 1
+        var main: Int? = 1
+        var behind = false
+        var owner: pid_t? = 42
+        var document = "fixture"
+        var opensWindow = false
+        var onEffect: () -> Void = {}
+        @MainActor func grounded() -> Bool {
+            GeneralAction.matchesWindow(1, windows: windows, focused: focused, main: main,
+                                        behind: behind, owner: owner, pid: 42,
+                                        document: document, observedDocument: "fixture")
+        }
         var requireVerification = false
         var risk = ActionRisk.run
         var effect = GeneralAction.Effect.none
@@ -47,9 +60,60 @@ struct GeneralActionTests {
             confirm: approvals ? { app.asked.append($0); app.onAsk(); return app.answer } : nil,
             current: { app.current }, recheck: { app.risk },
             ready: { app.onReady(); return app.ready }, requireVerification: app.requireVerification,
-            write: { app.writes += 1; app.onWrite(); return app.delivery }, effect: { app.effect },
+            grounded: app.grounded, openedWindow: { app.opensWindow },
+            write: { app.writes += 1; app.onWrite(); return app.delivery },
+            effect: { app.onEffect(); return app.effect },
             evidence: "Pressed.", timing: .init(settle: .milliseconds(60), interval: .milliseconds(10)))
         return gate.endCommand(result)
+    }
+
+    @Test func staleOrAmbiguousWindowAfterApprovalNeverWrites() async throws {
+        let changes: [(App) -> Void] = [
+            { $0.windows = [2] }, { $0.windows = [1, 1] }, { $0.windows = [] },
+            { $0.focused = 2 }, { $0.main = 2 }, { $0.focused = nil },
+            { $0.behind = true; $0.focused = nil },
+            { $0.owner = 99 }, { $0.owner = nil }, { $0.document = "replacement" }
+        ]
+        for change in changes {
+            let app = App()
+            app.risk = .ask("Review fixture")
+            app.onReady = { [unowned app] in change(app) }
+            let result = try await run(app)
+            #expect(app.asked.count == 1 && app.writes == 0)
+            #expect(result.dispatchCertainty == .notSent && !result.retryable)
+        }
+    }
+
+    @Test func soleBackgroundMainWindowCanProveItsOwnEffect() async throws {
+        let app = App()
+        app.behind = true
+        app.windows = [1]
+        app.focused = nil
+        app.effect = .verified("Fixture matched")
+        let result = try await run(app)
+        #expect(app.writes == 1 && result.verified)
+    }
+
+    @Test(arguments: [false, true])
+    func matchingEffectAcrossWindowSwitchIsUncertain(duringRead: Bool) async throws {
+        let app = App()
+        app.effect = .verified("Fixture matched")
+        var reads = 0
+        app.onWrite = { [unowned app] in if !duringRead { app.focused = 2 } }
+        app.onEffect = { [unowned app] in reads += 1; app.focused = 2 }
+        let result = try await run(app)
+        #expect(reads == (duringRead ? 1 : 0))
+        #expect(app.writes == 1 && !result.ok && !result.verified && !result.retryable)
+        #expect(result.dispatchCertainty == .possiblySent && result.evidence.isEmpty)
+    }
+
+    @Test func expectedNewWindowOnlyReportsDispatch() async throws {
+        let app = App()
+        app.opensWindow = true
+        app.onWrite = { [unowned app] in app.focused = 2 }
+        app.effect = .verified("Unrelated editor")
+        let result = try await run(app)
+        #expect(app.writes == 1 && !result.verified && result.dispatchCertainty == .dispatched)
     }
 
     @Test func stopDuringPressIdentityScanDoesNotAskOrRetry() async throws {
