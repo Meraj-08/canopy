@@ -87,6 +87,10 @@ final class SettingsHost: ObservableObject {
 
     // MARK: Reading
 
+    private var canChangeAppHints: Bool {
+        !session.isRunning && !session.liveEnabled && !session.nativeActionPending && !session.conversations.isPrivate
+    }
+
     func refresh() {
         let saved = session.preferences.value, voice = session.voiceChoice
         var next = content
@@ -150,6 +154,9 @@ final class SettingsHost: ObservableObject {
         } else {
             nil
         }
+        next.learnAppHints = session.appExperience.hints.enabled
+        next.canChangeAppHints = canChangeAppHints
+        next.hasAppHints = !session.appExperience.hints.entries.isEmpty
         next.notes = session.appNotes.library.map { [$0.name] } ?? []
         next.updateNote = Self.words(updates.state)
         next.checkingUpdate = updates.state == .checking
@@ -246,6 +253,9 @@ final class SettingsHost: ObservableObject {
             notice = next.liveView ? "Canopy couldn’t save this. Live view stays off."
                 : "Canopy couldn’t save this. Live view is off until you quit. Try again before restarting."
         }
+        if next.learnAppHints != old.learnAppHints && canChangeAppHints {
+            session.appExperience.hints.enabled = next.learnAppHints
+        }
         if next.login != old.login { login.setEnabled(next.login) }
         if next.showPip != old.showPip {
             choices.setShowPip(next.showPip)
@@ -328,6 +338,8 @@ final class SettingsHost: ObservableObject {
         case .checkUpdates: Task { await updates.checkForUpdates() }
         case .openRelease: updates.openReleasePage()
         case .history: actions.history()
+        case .forgetAppHints:
+            if canChangeAppHints { session.appExperience.hints.clear() }
         case .addNote, .editNote:
             if session.conversations.isPrivate { notice = "Notes aren’t available while tasks are not being saved." } else { sheet = .notes }
         case .clearHistory: delete(.history)

@@ -97,6 +97,9 @@ struct SettingsContent {
     var pairedAgents: [PairedAgentRow] = []
     var pairedObservationBlock: String?
     var hasActivity = false
+    var learnAppHints = false
+    var canChangeAppHints = false
+    var hasAppHints = false
     var notes: [String] = []
     var discovery = Discovery.looking
     var active: ModelRow?
@@ -231,6 +234,7 @@ struct SettingsContent {
 
 enum SettingsRequest {
     case allow(CanopyPermission), reopen, introduction, licences, source, history, clearHistory
+    case forgetAppHints
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
     case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
