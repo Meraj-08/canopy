@@ -21,7 +21,8 @@ from .goal_check import (_FIXED_EVIDENCE, CheckNeedsText, ReviewGap, advance_ste
                          normalize_app, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
-from .task_progress import account, input_identity, matching_inputs, navigation_step, repeats, target_changed, unconditional_sequence
+from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
+                            repeats, target_changed, target_context, unconditional_sequence)
 from .guardrails import PromptInjectionGuard, normalize_obfuscated_text
 from .instant import APP_ALIASES, open_conflicts_with_request
 from .protocol import AXElement
@@ -1043,6 +1044,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
 
     async def publish():
         task.checkpoint_target = (session.active_app, session.observed_window_id)
+        task.checkpoint_context = target_context(session.elements)
         if session.on_progress:
             await session.on_progress(task)
 
@@ -1239,9 +1241,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             if resuming and (not task.resumable or cursor >= len(task.steps)
                              or not await inspect(session.active_app, session.mode, session.scope_id)
                              or session.has_secure_control() or session.scan_status != "complete"
-                             or session.transient_layer or session.capture_held or session.scope_revoked):
+                             or session.transient_layer or session.capture_held or session.scope_revoked
+                             or challenge_visible(session.elements)
+                             or (task.checkpoint_context and task.checkpoint_context != target_context(session.elements))):
                 return finish("blocked", "Could not recheck the paused task and its target")
+            admission = session._subscription_snapshot()
             await publish()
+            if session._subscription_snapshot() != admission:
+                return finish("stale", "Target changed while reporting progress")
             for turns in range(1, max_turns + 1):
                 task.attempts += 1
                 await cleanup.aclose()
@@ -1279,6 +1286,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 mode = session.mode
                 scope = session.scope_id
                 binding = session.current_capture_binding()
+                observed_window = session.observed_window_id
                 target = session.target_app
                 if session.observation_invalidated.is_set():
                     if not app or rejected >= 2 or not await inspect(app, mode, scope):
@@ -1408,7 +1416,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 inference += latency
                 if used.startswith("fake:"):
                     return finish("blocked", "Configure a planner for non-local commands")
-                if not app or (session.active_app, session.mode, session.scope_id, session.target_app) != (app, mode, scope, target):
+                if (not app or (session.active_app, session.mode, session.scope_id, session.target_app)
+                        != (app, mode, scope, target)
+                        or session.observed_window_id != observed_window):
                     return finish("stale", "Authorized target or mode changed during planning")
                 if revision != session.observation_id or session.observation_invalidated.is_set():
                     # No action was issued. Inspect a local hold before using any new refs.
@@ -1649,8 +1659,23 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                     or not target_matches):
                                 mismatch = INSERT_MISMATCH if expected_edit.kind == K.TYPE else FIELD_MISMATCH
                 effect = input_identity(app, binding.window_id, cmd, control, session.elements)
-                if repeats(effect, prior_inputs):
+                if repeats(effect, prior_inputs) or (task.restored_effects and fingerprint(effect[0]) in task.restored_effects):
                     return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")
+                # Re-numbering is harmless. Rebinding pending dictation to a different
+                # editor, document or selected row after a wait/refusal/resume is not.
+                if resuming and cmd.kind in (K.TYPE, K.AX_SET) and cursor >= len(task.steps):
+                    return finish("blocked", "No requested edits remain after resuming.")
+                if cmd.kind in (K.TYPE, K.AX_SET) and cursor < len(task.steps):
+                    wanted = requested_input(task.steps[cursor]["request"])
+                    value = cmd.args.get("value", cmd.args.get("text"))
+                    if (wanted and wanted[0] == "edit" and cursor not in edits_by_clause
+                            and (resuming or value == wanted[1])):
+                        if task.checkpoint_context != target_context(session.elements):
+                            return finish("stale", "The intended editor changed. Check the remaining text.")
+                        if resuming and (not edit_target or not edit_target.focused or edit_target.ambiguous
+                                         or not edit_target.enabled or edit_target.secure
+                                         or value != wanted[1]):
+                            return finish("blocked", "The paused edit no longer matches the focused editor or text.")
                 replay = key in sent_keys or repeats(effect, unproven)
                 verified_repeat = key in completed or repeats(effect, verified_edits)
                 general = session.general_act and cmd.kind in GENERAL_STEPS
@@ -1731,6 +1756,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stale", MOVING_WINDOW)
                     continue
                 previous_refs = set(session.elements)
+                # Adjacent literal dictation shares a destination. The edit itself may
+                # change its value but cannot authorize another field.
+                next_input = (requested_input(task.steps[cursor + 1]["request"])
+                              if text_step and cursor + 1 < len(task.steps) and cursor + 1 not in edits_by_clause
+                              else None)
+                editor_before = (target_context(session.elements, include_values=False)
+                                 if next_input and next_input[0] == "edit" else None)
                 pending_dispatch = not cmd.is_read_only
                 previously_safe = task.resumable
                 if general and (repeated or changed_again):
@@ -1960,10 +1992,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             # An editor binding cannot survive a new Drive connection.
                             task.resumable = previously_safe and not document_action
                 if cursor != prior_cursor:
+                    redirected = (editor_before is not None and cursor == prior_cursor + 1
+                                  and target_context(session.elements, include_values=False) != editor_before)
+                    if redirected:
+                        task.resumable = False
                     if not accepted:
                         visits.clear()
                     observation = session._subscription_snapshot()
                     await publish()
+                    if redirected:
+                        return finish("stale", "Focus changed after the edit. Check the remaining text.")
                     if session.stopped:
                         return finish("stopped", "Stopped")
                     if session._subscription_snapshot() != observation:

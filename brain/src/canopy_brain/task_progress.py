@@ -1,4 +1,6 @@
 """Task-local accounting. No command creation, permissions or model verdicts."""
+import hashlib
+import json
 import re
 from collections import Counter
 
@@ -120,3 +122,17 @@ def navigation_step(steps, cursor, app, elements):
     if tab.role == "AXTab" and tab.enabled and not (tab.secure or tab.ambiguous or tab.same_label):
         return f"ax_press #{tab.ref}"
     return None
+
+
+def fingerprint(value) -> str:
+    """Internal equality check only. Persist exclusively inside the encrypted checkpoint."""
+    return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
+
+def target_context(elements, *, include_values=True) -> str:
+    # AX references churn. Pin the editor, visible before-state and selected document/tab,
+    # ignoring unrelated banners and changes in enumeration order.
+    return fingerprint(sorted(fingerprint((
+        e.role, e.label, tuple(map(float, e.frame)), e.focused, e.selected,
+        e.enabled, e.ambiguous, e.secure, e.value_preview if include_values else None, e.detail,
+    )) for e in elements.values() if e.focused or e.selected))

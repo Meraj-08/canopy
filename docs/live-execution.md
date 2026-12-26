@@ -27,6 +27,25 @@ A failed stream cannot switch providers after any text arrives. Stop cancels pen
 
 After a verified vertical scroll, “again” and “a little more” can repeat or halve that scroll for 15 seconds in the same session, mode and window scope. Without a matching receipt Canopy replies in writing and sends no input.
 
+## Recovering a paused Drive task
+
+The Python server keeps paused tasks in memory by default. A launcher can opt into durable pauses by installing the brain's `checkpoints` extra and adding `--checkpoint-db /path/to/private/drive.sqlite` to the existing authenticated loopback `serve` command. Use a dedicated database in an owner-only directory. The Mac launcher and release bundle do not enable this option yet.
+
+A pause or detected disconnect can save a verified prefix and remaining request once the planner has stopped. A possible write blocks recovery. Only a matching native `task.unsent` during pause can resolve an interrupted command as unsent. A hard crash before the database commits the pause leaves no recoverable grant. Inspect the destination before starting a new task.
+
+- Keep the original client-held resume ID and the same per-launch owner identity across a brain restart. Losing either ends recovery. The database stores up to 16 AES-GCM encrypted pauses, including the screened goal, progress, effect fingerprints, route, app-notes company restriction and budget. It contains no permits, approvals, screenshots or app notes.
+- Reconnect with current Drive consent, confirmations and the offline revocation list. An explicit `task.resume` consumes one grant atomically. After five minutes the client must also confirm the remaining steps. Grants expire after 30 minutes. Expired rows are removed on startup, on the next save or on attempted use.
+- Recheck the app, window and focused or selected controls before and after a fresh inspection. The planner compares the observable editor state independently of AX reference numbers. It cannot distinguish two documents that expose identical state in the same window. The Mac must still recheck the destination, contents and selection and review each resumed text edit. A correction can change only the unfinished suffix.
+- No learning or approval protocol change is required. Tasks with attached app notes stay ineligible for resume. The router retains any existing company restriction. A checkpoint never supplies a new grant to use notes or send information to another provider.
+
+For an offline timing drill, run the following from the repository root with the extra installed. Each segment starts a new Python process. The transport, planner responses, approval decisions and desktop effects are simulated. Real elapsed time includes injected planner delays. No microphone, desktop access or provider is needed.
+
+```sh
+python brain/tests/checkpoint_scenario.py --seed 20675 --seconds 150 --ending finish
+python brain/tests/checkpoint_scenario.py --seed 20674 --seconds 150 --ending redirect
+python brain/tests/checkpoint_scenario.py --seed 20673 --seconds 150 --ending duplicate
+```
+
 ## Acting while you speak
 
 A spoken request normally waits for 500 ms of silence. During continuous listening in Drive or Background, a request that is exactly “scroll down” or “scroll up”, in English, Hindi or Hinglish, can start 200 ms into that pause. It takes the same path as any spoken command: a fresh observation, a single-use permit, the native checks and a readback. If you keep talking and ask for something else, Canopy first scrolls back, but only when the early scroll was verified. At the very end of a page that can go slightly past where you started. Stop still ends everything at once. Only one early step is possible per utterance. It is off for dictation, lessons, remote speech recognition, and while a review or another task is open. Transcribing in the pause also lets every other request reuse the words, so it is not transcribed twice.

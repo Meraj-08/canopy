@@ -13,9 +13,11 @@ from copy import deepcopy
 import hmac
 import math
 import re
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 import websockets
@@ -34,7 +36,7 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
                        MAX_INK_TEXT, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
-from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt
+from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt, task_steps
 from .guardrails import PromptInjectionGuard
 from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
 from .instant import InstantMatch, direct_request, match_instant_command, only_refuses_open
@@ -68,6 +70,8 @@ from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, Provi
 from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
 from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
+from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
+from .task_progress import fingerprint, target_context
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
@@ -99,6 +103,9 @@ class TaskRecord:
     resumable: bool = True
     attempts: int = 0
     checkpoint_target: tuple = ()
+    checkpoint_context: str = ""
+    restored_effects: list[str] = field(default_factory=list)
+    resumed: bool = False
     active_seconds: float = 0
     created_at: float = field(default_factory=time.time)
     # Shared with the router while the task runs. None means it is not known who used the app notes.
@@ -131,8 +138,6 @@ GENERAL_CAPABILITY = "act.general.v1"
 APP_NOTES_CAPABILITY = "app.notes.v1"
 PRODUCTION_E2E_EVIDENCE = "production.e2e.evidence.v1"
 REPEAT_CAPABILITY = "act.repeat.v1"
-PAUSE_SECONDS = 30 * 60
-REVIEW_AFTER_SECONDS = 5 * 60
 
 
 @dataclass(slots=True)
@@ -1169,7 +1174,8 @@ class BrainSession:
                 and cmd.args.get("keys") == "return"
                 and assessment.reason == "confirm_destructive_shortcut:return"
             )
-            if repeated or unrequested or (assessment.decision == SafetyDecision.CONFIRM
+            resumed_edit = task and task.resumed and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)
+            if repeated or resumed_edit or unrequested or (assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
                             and not defer_return_to_mac):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})
@@ -1452,7 +1458,8 @@ class BrainSession:
         # Session limits follow the task across reconnects. Unknown usage
         # stays charged even if the original transport has gone away.
         b = self.budget
-        usage = BudgetGuard(max_usd=b.max_usd, max_tokens=b.max_tokens,
+        usage = BudgetGuard(max_usd=b.max_usd, max_tokens=b.max_tokens, max_calls=b.max_calls,
+                            calls=b.calls + sum(r.status == "pending" for r in b.reservations),
                             spent_usd=b.spent_usd, reserved_usd=b.reserved_usd,
                             price_unknown=b.price_unknown, provider_managed_attempts=b.provider_managed_attempts,
                             input_tokens=b.input_tokens, reserved_tokens=b.reserved_tokens, output_tokens=b.output_tokens,
@@ -1485,7 +1492,9 @@ class BrainSession:
                 or not app or not window or (self.active_app, self.observed_window_id) != (app, window)
                 or not self.scope_id or self.scope_revoked or self.capture_held
                 or self.has_secure_control() or self.observation_invalidated.is_set()
-                or self.scan_status != "complete" or self.transient_layer):
+                or self.scan_status != "complete" or self.transient_layer or challenge_visible(self.elements)
+                or not self.review_enabled or self.review
+                or (task.checkpoint_context and task.checkpoint_context != target_context(self.elements))):
             return blocked()
         if not self.router.specs:
             return self._no_model(task)
@@ -1521,9 +1530,14 @@ class BrainSession:
             return self.private_request_stop()
         self.vision.forget_earlier()
         task.text = screened
+        task.resumed = True
         task.resume_id = str(uuid.uuid4())
         task.status = "running"
         self.tasks[task.task_id] = task
+        self.budget.calls += usage.calls
+        if usage.max_calls is not None:
+            self.budget.max_calls = (usage.max_calls if self.budget.max_calls is None
+                                     else min(self.budget.max_calls, usage.max_calls))
         self.budget.max_tokens = min(self.budget.max_tokens, usage.max_tokens)
         self.budget.max_usd = min(self.budget.max_usd, usage.max_usd)
         self.budget.spent_usd += usage.spent_usd
@@ -1890,6 +1904,7 @@ class CanopyBrainServer:
         providers: list[ProviderSpec] | None = None,
         decider_backend: str | DecisionConfig = "local",
         owner_token: str | None = None,
+        checkpoint_db: Path | None = None,
         action_timeout: float = 12.0,
         max_cost_usd: float = 2.00,
         max_tokens: int = 500_000,
@@ -1921,7 +1936,14 @@ class CanopyBrainServer:
         if self.decider_backend.allow_paid and local_only:
             raise ValueError("Local-only mode blocks cloud decisions")
         self.owner_token = owner_token
-        # One-use, process-local continuations. Never keep a connection or AX refs.
+        self.checkpoints = None
+        self._failed_revocations: set[str] = set()
+        if checkpoint_db is not None:
+            if (host not in LOOPBACK_HOSTS or not owner_token or len(owner_token) < 32
+                    or any(c.isspace() for c in owner_token)):
+                raise ValueError("Durable checkpoints require an authenticated loopback server")
+            self.checkpoints = CheckpointStore(checkpoint_db, owner_token)
+        # The default remains memory-only. Never maintain a second copy of a durable grant.
         self.paused: dict[str, tuple[asyncio.TimerHandle, tuple]] = {}
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
@@ -1938,6 +1960,13 @@ class CanopyBrainServer:
         self.sessions: dict[str, BrainSession] = {}
 
     def _take_checkpoint(self, token: str) -> tuple | None:
+        if self.checkpoints:
+            try:
+                self.checkpoints.discard(token)
+                self._failed_revocations.discard(token)
+            except (OSError, sqlite3.Error):
+                self._failed_revocations.add(token)
+            return None
         entry = self.paused.pop(token, None)
         if entry is None:
             return None
@@ -1947,6 +1976,24 @@ class CanopyBrainServer:
         return saved if asyncio.get_running_loop().time() < expiry.when() else None
 
     def _resume_checkpoint(self, token: str, confirmed: bool) -> tuple | None:
+        if self.checkpoints:
+            if token in self._failed_revocations:
+                return None
+            try:
+                data = self.checkpoints.take(token, confirmed)
+            except (OSError, sqlite3.Error):
+                return None
+            if not data:
+                return None
+            task = TaskRecord(**data["task"], resume_id=token, status="stopped",
+                              restored_effects=data["effects"])
+            task.checkpoint_target = tuple(task.checkpoint_target)
+            task.steps = task_steps(task.text)
+            # For suffix correction only. The planner re-verifies every prefix receipt.
+            for step in task.steps[:len(task.verified_prefix)]:
+                step.update(done=True, state="verified")
+            return (task, data["route"], BudgetGuard(**data["budget"]), data["session"],
+                    *task.checkpoint_target, data["notes"])
         entry = self.paused.get(token)
         if entry and not confirmed:
             remaining = entry[0].when() - asyncio.get_running_loop().time()
@@ -1964,7 +2011,36 @@ class CanopyBrainServer:
                     task.resumable = False
                     return
 
-    def _pause(self, session: BrainSession, task: TaskRecord) -> None:
+    def _pause(self, session: BrainSession, task: TaskRecord) -> bool:
+        if session.pending_effect or not task.resumable:
+            return False
+        if self.checkpoints:
+            _, route, budget, old_session, app, window, notes = session.checkpoint(task)
+            if (not app or not window or not task.checkpoint_context
+                    or len(task.verified_prefix) >= len(task.steps)
+                    or len(task.verified_prefix) != len(task.verified_inputs) + len(task.restored_effects)):
+                return False
+            # Never persist a command, approval, AX ref, peer list, frame, note or reservation.
+            # Without co-visible peers, a repeated logical effect is always ambiguous.
+            effects = task.restored_effects + [fingerprint(key) for key, _, _ in task.verified_inputs]
+            fields = ("task_id", "text", "mode", "commands_dispatched", "commands_blocked",
+                      "commands_verified", "attempts", "active_seconds", "created_at",
+                      "checkpoint_target", "checkpoint_context", "saw_directives")
+            receipt_fields = ("action", "before", "after", "evidence", "evidence_source", "activated",
+                              "matched_steps", "position", "matching_literal_ids", "literal_in_goal",
+                              "control_literal_ids", "focus_literal_ids", "dictation_clauses", "control_in_goal")
+            prefix = [{k: row[k] for k in receipt_fields if k in row} for row in task.verified_prefix]
+            usage = ("max_usd", "max_tokens", "max_calls", "calls", "spent_usd", "reserved_usd",
+                     "price_unknown", "provider_managed_attempts", "input_tokens", "reserved_tokens",
+                     "output_tokens", "cache_read_tokens", "cache_creation_tokens")
+            try:
+                self.checkpoints.save(task.resume_id, dict(
+                    task={**{k: getattr(task, k) for k in fields}, "verified_prefix": prefix},
+                    effects=effects, route=route, session=old_session, notes=notes,
+                    budget={k: getattr(budget, k) for k in usage}))
+            except (OSError, sqlite3.Error, ValueError):
+                return False  # A failed durable save cannot issue a memory-only grant.
+            return True
         if len(self.paused) >= 16:
             self._take_checkpoint(next(iter(self.paused)))
         # Stop after takeover may be entirely offline. Bound both the lifetime
@@ -1972,6 +2048,7 @@ class CanopyBrainServer:
         token = task.resume_id
         expiry = asyncio.get_running_loop().call_later(PAUSE_SECONDS, self.paused.pop, token, None)
         self.paused[token] = expiry, session.checkpoint(task)
+        return True
 
     async def serve_forever(self) -> None:
         async with websockets.serve(self.handle_connection, self.host, self.port):
@@ -2664,8 +2741,8 @@ class CanopyBrainServer:
                 if (pending and task and task.status == "stopped" and task.resumable
                         and task.checkpoint_target and task.steps and session.on_progress
                         and not session.pending_effect and session.mode == ExecutionMode.DRIVE):
-                    self._pause(session, task)
-                    token = task.resume_id
+                    if self._pause(session, task):
+                        token = task.resume_id
                 await emit("task.paused", {"resume_id": token, "uncertain": session.pending_effect is not None})
 
             pause_job = asyncio.create_task(settle_pause())
@@ -2958,7 +3035,6 @@ class CanopyBrainServer:
             if reason != "disconnect":
                 for task in session.tasks.values():
                     task.resumable = False
-                    self._take_checkpoint(task.resume_id)
             current_lesson = None
             model, pending_model = pending_model, None
             if idle_switch and not idle_switch.done():
@@ -2986,6 +3062,11 @@ class CanopyBrainServer:
                 state = session.live.stop("voice_stop" if reason == "voice_stop" else "client_stop")
             else:
                 session.stop_all()
+            if reason != "disconnect":
+                # Only an explicitly paused connection can already have a saved grant.
+                # Revoke input before touching disk and avoid I/O per historical task.
+                if correction_paused and (paused_task := next(reversed(session.tasks.values()), None)):
+                    self._take_checkpoint(paused_task.resume_id)
             if pause_job and not pause_job.done():
                 pause_job.cancel()
                 jobs.add(pause_job)
@@ -3076,8 +3157,11 @@ class CanopyBrainServer:
                         if not isinstance(revoked, list) or not all(isinstance(t, str) for t in revoked):
                             await emit("error", {"code": "bad_revocations", "message": "Invalid task revocations"})
                             return
-                        for token in revoked:
+                        for token in self._failed_revocations.union(revoked):
                             self._revoke_checkpoint(token)
+                        if self._failed_revocations:
+                            await emit("error", {"code": "bad_revocations", "message": "Could not revoke paused tasks"})
+                            return
                         revocations_processed = True
                         reply["revocations_processed"] = True
                     self.sessions[session.session_id] = session

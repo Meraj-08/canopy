@@ -1,0 +1,221 @@
+"""No desktop, provider, speech or real owner credential."""
+import asyncio
+import importlib.util
+import sqlite3
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+if __package__:
+    from .checkpoint_scenario import segment
+    from .test_general_act import GeneralActFixture, button, verified
+else:
+    from checkpoint_scenario import segment
+    from test_general_act import GeneralActFixture, button, verified
+
+from canopy_brain.server import CanopyBrainServer, TaskRecord
+from canopy_brain.storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
+from canopy_brain.task_progress import target_context
+
+OWNER = "fixture-owner-for-isolated-recovery-tests"
+durable = unittest.skipUnless(importlib.util.find_spec("cryptography"), "install checkpoints extra")
+
+
+@durable
+class DurableCheckpoints(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = Path(temp.name) / "resume.sqlite"
+        self.store = CheckpointStore(self.db, OWNER)
+
+    def test_authenticated_loopback_only(self):
+        for options in ({}, dict(owner_token="short"), dict(host="0.0.0.0", owner_token=OWNER)):
+            with self.assertRaises(ValueError):
+                CanopyBrainServer(checkpoint_db=self.db, **options)
+
+    def test_restart_and_concurrent_claim(self):
+        self.store.save("id", {"text": "private fixture"})
+        self.assertIsNone(CheckpointStore(self.db, OWNER + "x").take("id", True))
+        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+        other = CheckpointStore(self.db, OWNER)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda s: s.take("id", True), [other, self.store]))
+        self.assertCountEqual(results, [None, {"text": "private fixture"}])
+
+    def test_expiry_confirmation_rollback_and_corruption(self):
+        for age, needs_review, valid in [(REVIEW_AFTER_SECONDS, True, True),
+                                         (PAUSE_SECONDS, False, False), (-10, False, False)]:
+            with patch("canopy_brain.storage.checkpoints.time.time", return_value=100):
+                self.store.save("id", {"ok": True})
+            with patch("canopy_brain.storage.checkpoints.time.time", return_value=100 + age):
+                if needs_review:
+                    self.assertIsNone(self.store.take("id", False))
+                self.assertEqual(self.store.take("id", True), {"ok": True} if valid else None)
+                self.assertIsNone(self.store.take("id", True))
+        self.store.save("id", {"ok": True})
+        with sqlite3.connect(self.db) as db:
+            db.execute("UPDATE drive_pauses SET sealed = zeroblob(length(sealed))")
+        db.close()
+        self.assertIsNone(self.store.take("id", True))
+
+    def test_busy_database_declines_claim(self):
+        server = CanopyBrainServer(owner_token=OWNER, checkpoint_db=self.db)
+        self.store.save("id", {"ok": True})
+        db = sqlite3.connect(self.db)
+        self.addCleanup(db.close)
+        db.execute("BEGIN IMMEDIATE")
+        self.assertIsNone(server._resume_checkpoint("id", True))
+        db.rollback()
+        self.assertEqual(self.store.take("id", True), {"ok": True})
+
+    def test_revocation_and_bound(self):
+        for i in range(17):
+            self.store.save(str(i), {"index": i})
+        self.assertIsNone(self.store.take("0", True))
+        CanopyBrainServer(owner_token=OWNER, checkpoint_db=self.db)._revoke_checkpoint("16")
+        self.assertIsNone(self.store.take("16", True))
+
+    async def test_real_server_restart(self):
+        words = ["amber", "cobalt", "silver"]
+        for ending in ("finish", "redirect", "duplicate", "uncertain"):
+            with self.subTest(ending=ending):
+                token = None
+                for i in range(3):
+                    result = await segment(dict(db=str(self.db), words=words, index=i, token=token,
+                                                ref=7 + i, delay=0,
+                                                disruption=ending if i == 2 or ending == "uncertain" else "pause"))
+                    if token:
+                        self.assertIsNone(self.store.take(token, True))
+                    token = result.get("token")
+                    if not token:
+                        break
+                    self.assertEqual(result["word"], words[i])
+                    for path in self.db.parent.iterdir():
+                        for value in (token, OWNER, *words, "Draft", result["permit"]):
+                            self.assertNotIn(value.encode(), path.read_bytes())
+                self.assertEqual(result["result"], {"finish": "completed", "uncertain": "uncertain"}.get(ending, "blocked"))
+
+
+class RecoveryChanges(GeneralActFixture):
+    def setUp(self):
+        super().setUp()
+        self.s.scope_id = "fresh"
+        self.s.scan_status = "complete"
+        self.editor = button(1, "Draft", "AXTextArea", focused=True)
+        self.s.update_elements([self.editor], window_id=41)
+
+    def saved(self):
+        task = TaskRecord("old", 'first type "blue" then type "green"',
+                          checkpoint_target=(self.s.active_app, 41), checkpoint_context=target_context(self.s.elements))
+        return task, self.s.route_digest(), self.s.budget.__class__(max_calls=4, calls=1), "previous", self.s.active_app, 41, None
+
+    async def test_exhausted_call_cap_survives_resume(self):
+        saved = self.saved()
+        saved[2].calls = 4
+        self.assertEqual((await self.s.resume_task(saved, "resume"))["task"]["status"], "blocked")
+        self.assertEqual(self.s.budget.max_calls, 4)
+        self.assertEqual(self.s.budget.calls, 4)
+        self.assertFalse(self.commands)
+
+    async def test_wrong_editor_or_missing_consent_blocks_before_inspection(self):
+        saved = self.saved()
+        self.s.update_elements([button(1, "Other", "AXTextArea", focused=True)], window_id=41)
+        self.assertEqual((await self.s.resume_task(saved, "resume"))["task"]["status"], "blocked")
+        self.s.update_elements([self.editor], window_id=41)
+        self.s.review_enabled = False
+        self.assertEqual((await self.s.resume_task(saved, "resume"))["task"]["status"], "blocked")
+        self.assertFalse(self.commands)
+
+    async def test_completed_suffix_cannot_add_another_edit(self):
+        saved = self.saved()
+        saved[0].text = 'type "blue"'
+        self.outcomes = [(verified(evidence), [self.editor], self.s.active_app, 41)
+                         for evidence in ("Inspected", "AX selection replacement matched")]
+        self.s.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ['type "blue"'], 1), ("local:fixture", ['type "extra"'], 1)])
+        reply = await self.s.resume_task(saved, "resume")
+        self.assertEqual(reply["task"]["status"], "blocked")
+        self.assertEqual([c["kind"] for c in self.commands], ["inspect", "type"])
+        self.assertEqual(self.commands[-1]["args"]["review"], "required")
+
+    async def test_switching_window_while_planning_cannot_rebind(self):
+        async def plan(**_):
+            self.s.update_elements([self.editor], window_id=42)
+            return "local:fixture", ['type "blue"'], 1
+        self.s.router.stream_plan = plan
+        outcome = await self.s.run_task(self.saved()[0].text)
+        self.assertEqual(outcome["task"]["status"], "stale")
+        self.assertFalse(self.commands)
+
+    async def test_wait_does_not_retarget_pending_text(self):
+        changed = button(1, "Other", "AXTextArea", focused=True)
+        task = await self.run_goal(["wait 50", 'type "blue"'],
+                                   [(verified("Inspected"), [changed], self.s.active_app, 41)], self.saved()[0].text)
+        self.assertEqual(task["status"], "stale")
+        self.assertEqual([c["kind"] for c in self.commands], ["inspect"])
+
+    async def test_focus_moved_by_first_edit_stops_adjacent_dictation(self):
+        changed = button(2, "Other", "AXTextArea", focused=True)
+        task = await self.run_goal(['type "blue"', 'type "green"'],
+                                   [(verified("AX selection replacement matched"), [changed], self.s.active_app, 41)],
+                                   self.saved()[0].text)
+        self.assertEqual(task["status"], "stale")
+        self.assertEqual([s["done"] for s in task["steps"]], [True, False])
+        self.assertFalse(next(iter(self.s.tasks.values())).resumable)
+        self.assertEqual([c["args"]["text"] for c in self.commands], ["blue"])
+
+    async def test_resume_cannot_change_literal_or_use_unfocused_editor(self):
+        for proposal in ('type "green"', 'ax_set #2 "blue"'):
+            with self.subTest(proposal=proposal):
+                self.setUp()
+                controls = [self.editor, button(2, "Other", "AXTextField")]
+                self.outcomes = [(verified("Inspected"), controls, self.s.active_app, 41)]
+                self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", [proposal], 1))
+                reply = await self.s.resume_task(self.saved(), "resume")
+                self.assertEqual(reply["task"]["status"], "blocked")
+                self.assertEqual([c["kind"] for c in self.commands], ["inspect"])
+
+    @durable
+    async def test_limits_and_notes_affinity_survive_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = dict(owner_token=OWNER, checkpoint_db=Path(directory) / "resume.sqlite")
+            server = CanopyBrainServer(**options)
+            task = self.saved()[0]
+            task.steps = [dict(done=False)]
+            task.notes_tie = ["openai"]
+            task.saw_directives = True
+            task.active_seconds = 239.5
+            task.attempts = 29
+            self.s.budget.max_calls = 3
+            self.s.budget.calls = 1
+            self.s.budget.reserve("ollama", 8, 8, model="local")
+            self.assertTrue(server._pause(self.s, task))
+            saved = CanopyBrainServer(**options)._resume_checkpoint(task.resume_id, False)
+            self.assertEqual(saved[-1], "openai")
+            self.assertTrue(saved[0].saw_directives)
+            self.assertEqual((saved[0].attempts, saved[0].active_seconds), (29, 239.5))
+            self.assertEqual((saved[2].max_calls, saved[2].calls), (3, 2))
+            self.assertEqual(saved[2].reserved_tokens, self.s.budget.reserved_tokens)
+            self.assertFalse(saved[2].reservations)
+            self.assertIsNone(server._resume_checkpoint(task.resume_id, True))
+
+    @durable
+    async def test_disk_failure_never_falls_back_to_another_grant(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = CanopyBrainServer(owner_token=OWNER, checkpoint_db=Path(directory) / "resume.sqlite")
+            task = self.saved()[0]
+            task.steps = [dict(done=False)]
+            with patch.object(server.checkpoints, "save", side_effect=sqlite3.OperationalError):
+                self.assertFalse(server._pause(self.s, task))
+            self.assertFalse(server.paused)
+            self.assertTrue(server._pause(self.s, task))
+            with patch.object(server.checkpoints, "discard", side_effect=sqlite3.OperationalError):
+                server._revoke_checkpoint(task.resume_id)
+            self.assertIsNone(server._resume_checkpoint(task.resume_id, True))
+            server._revoke_checkpoint(task.resume_id)
+            self.assertIsNone(server.checkpoints.take(task.resume_id, True))
