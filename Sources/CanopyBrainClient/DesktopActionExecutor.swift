@@ -426,8 +426,10 @@ public final class DesktopActionExecutor {
 
     private func withReferenceScan<T>(_ revision: ReferenceRevision,
         _ body: (inout PointingHistory, DesktopObservation, VisualFrameBinding) throws -> T) throws -> T {
+        // An event queued for a retired observation cannot invalidate the current points.
+        guard referenceRevision == revision else { throw TargetRefusal.staleFrame }
         do {
-            guard referenceRevision == revision, let (frame, _) = visualFrame, let stream = visualStream,
+            guard let (frame, _) = visualFrame, let stream = visualStream,
                   let scan = lastObservation, let display = frame.scope.display,
                   display.bounds.contains(frame.scope.bounds), display.scale.isFinite, display.scale > 0,
                   observedTarget == stream.target, stream.matches(frame, exactRevision: true) else {

@@ -163,6 +163,27 @@ struct PointingReferenceTests {
         }
     }
 
+    @Test func retiredEventsCannotEraseTheCurrentPoint() throws {
+        try exercise { executor, bind, _ in
+            let clean = scan([control(), drop])
+            let retired = try bind(clean)
+            executor.clearReferences()
+            let current = try bind(clean)
+            try executor.recordPoint(start, at: .now, revision: current)
+            #expect(throws: TargetRefusal.staleFrame) {
+                try executor.recordPoint(end, at: .now, revision: retired)
+            }
+            #expect(throws: TargetRefusal.staleFrame) {
+                try executor.resolveReference(.that, at: .now, revision: retired)
+            }
+            let result = try executor.resolveReference(.thisOne, at: .now, revision: current)
+            #expect(result.revision == current)
+            #expect(result.source.ref == 1)
+            #expect(result.source.point == start)
+            #expect(result.destination == nil)
+        }
+    }
+
     @Test func rejectsQueuedPointPreBindingCueAndUndeliveredRevision() throws {
         try exercise { executor, bind, output in
             let clean = scan([control()])
