@@ -6,6 +6,9 @@ public enum WebTarget: String, CaseIterable, Identifiable, Sendable {
     case weather = "Weather"
     case video = "YouTube"
     case rail = "Trains"
+    case form = "Form"
+
+    static let lookupTargets = allCases.filter { $0 != .form }
 
     public var id: String { rawValue }
 
@@ -15,6 +18,7 @@ public enum WebTarget: String, CaseIterable, Identifiable, Sendable {
         case .music: "Royalty-free music"
         case .weather: "Bangalore weather now"
         case .video: "Varun Mayya Build What Moves India finale"
+        case .form: ""
         case .rail: "Bengaluru to Mysore"
         }
     }
@@ -25,6 +29,7 @@ public enum WebTarget: String, CaseIterable, Identifiable, Sendable {
         case .music: "Pixabay"
         case .weather: "Weather search"
         case .video: "Channel or video"
+        case .form: "HTTPS address"
         case .rail: "ixigo"
         }
     }
@@ -37,6 +42,10 @@ public enum WebTarget: String, CaseIterable, Identifiable, Sendable {
         var components = URLComponents()
         components.scheme = "https"
         switch self {
+        case .form:
+            guard let url = URL(string: query, encodingInvalidCharacters: false), Self.permitted(url),
+                  !Self.humanCheck(url, title: nil) else { return nil }
+            return url
         case .maps:
             components.host = "www.google.com"
             components.path = "/maps/dir/"

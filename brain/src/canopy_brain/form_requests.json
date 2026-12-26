@@ -1,0 +1,7 @@
+{
+  "read_form": "read (?:the|this) form",
+  "fill": "fill(?: in)? \"(?P<field>[^\"]+)\" with \"(?P<value>[^\"]*)\"",
+  "check": "(?:check|tick) \"(?P<field>[^\"]+)\"",
+  "uncheck": "(?:uncheck|untick) \"(?P<field>[^\"]+)\"",
+  "choose": "(?:choose|select) \"(?P<value>[^\"]+)\" (?:for|in) \"(?P<field>[^\"]+)\""
+}

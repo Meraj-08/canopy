@@ -7,11 +7,13 @@ reversible View menu item. Key chords and URLs are not invented here.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib.resources import files
 
 from .commands import Command, CommandKind, parse_command
 from .protocol import AXElement
@@ -447,12 +449,10 @@ def browser_request(request: str) -> tuple[str, str] | None:
     return None
 
 
-_FORM_REQUESTS = (
-    ("read_form", re.compile(r"read (?:the|this) form", re.I)),
-    ("fill", re.compile(r'fill(?: in)? "(?P<field>[^"]+)" with "(?P<value>[^"]*)"', re.I)),
-    ("check", re.compile(r'(?:check|tick) "(?P<field>[^"]+)"', re.I)),
-    ("uncheck", re.compile(r'(?:uncheck|untick) "(?P<field>[^"]+)"', re.I)),
-    ("choose", re.compile(r'(?:choose|select) "(?P<value>[^"]+)" (?:for|in) "(?P<field>[^"]+)"', re.I)),
+# Shared with the native WebKit planner. Only the original request enters this grammar.
+_FORM_REQUESTS = tuple(
+    (action, re.compile(pattern, re.I))
+    for action, pattern in json.loads(files(__package__).joinpath("form_requests.json").read_text(encoding="utf-8")).items()
 )
 
 

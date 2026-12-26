@@ -6,7 +6,7 @@ import WebKit
 struct BrowserTests {
     @Test func destinations() throws {
         let hosts = ["www.google.com", "pixabay.com", "www.google.com", "www.youtube.com", "www.ixigo.com"]
-        #expect(WebTarget.allCases.map { $0.destination($0.seed)?.host ?? "" } == hosts)
+        #expect(WebTarget.lookupTargets.map { $0.destination($0.seed)?.host ?? "" } == hosts)
         #expect(WebTarget.rail.destination("")?.path == "/by-train-rail/bengaluru-to-mysore-by-train")
         #expect(WebTarget.music.destination("")?.absoluteString == "https://pixabay.com/music/")
         #expect(WebTarget.video.destination(" ") == nil)
