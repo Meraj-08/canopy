@@ -86,3 +86,28 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.journal.unresolved_count(), 1)
         self.assertFalse(self.graph.inspect())
         self.assertNotIn("polyline", self.docs["b"].svg())
+
+    async def test_identical_user_stroke_breaks_only_that_documents_chain(self):
+        self.host.transition("drive")
+        await self.host.draw(self.steps("ab"))
+        await self.docs["a"].apply(self.stroke("a"), undo=False, delay=0)
+        preserved = self.docs["a"].svg()
+        await self.host.draw(self.steps("a"))
+        await self.host.undo()
+        await self.host.undo()
+        self.assertNotIn("polyline", self.docs["b"].svg())
+        with self.assertRaises(ValueError):
+            await self.host.undo()
+        self.assertEqual(self.docs["a"].svg(), preserved)
+
+    async def test_interrupt_even_when_uncertain_update_fails(self):
+        from unittest.mock import Mock
+        import sqlite3
+        doc = self.docs["a"]
+        doc.apply = AsyncMock(side_effect=RuntimeError("interrupted"))
+        doc.interrupt = Mock()
+        self.journal.mark = Mock(side_effect=[True, sqlite3.OperationalError("disk")])
+        self.host.transition("drive")
+        with self.assertRaises(sqlite3.OperationalError):
+            await self.host.draw(self.steps("a"))
+        doc.interrupt.assert_called_once()

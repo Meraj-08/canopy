@@ -164,8 +164,10 @@ class Studio:
                         or epoch != self._epoch or surface != doc.surface or revision != doc.revision()):
                     raise RuntimeError("Independent readback required")
             except BaseException:
-                self._journal.mark(action, JournalStatus.UNCERTAIN)
-                doc.interrupt()
+                try:
+                    doc.interrupt()
+                finally:
+                    self._journal.mark(action, JournalStatus.UNCERTAIN)
                 raise
             if not self._journal.mark(action, JournalStatus.VERIFIED, reason="verified", generation=self._generation):
                 raise RuntimeError("History changed")
@@ -177,6 +179,11 @@ class Studio:
                         self._undo[index] = Stroke(prior.document, revision, prior.points)
                         break
             else:
+                # Never rebase our Undo history across another writer's edit.
+                prior = next((item for item in reversed(self._undo) if item.document == stroke.document), None)
+                if prior and prior.revision != stroke.revision:
+                    self._undo = deque((item for item in self._undo if item.document != stroke.document),
+                                       maxlen=self._undo.maxlen)
                 self._undo.append(Stroke(stroke.document, revision, stroke.points))
             self.delay = max(0.008, self.delay * 0.95)
             if self._memory is not None:
