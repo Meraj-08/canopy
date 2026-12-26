@@ -238,7 +238,7 @@ struct ContinuousVisionTests {
             minInterval: .milliseconds(10),
             baseInterval: .milliseconds(20),
             maxInterval: .milliseconds(60),
-            actionBoostWindow: .milliseconds(250),
+            actionBoostWindow: .seconds(5),
             backoffFactor: 2.0,
             idleFactor: 2.0
         )
@@ -262,6 +262,9 @@ struct ContinuousVisionTests {
         }), cadence: cadence)
 
         pump.start(updates.stream)
+        // Drain the initial lookup before enqueuing one wakeup per sample.
+        for _ in 0..<200 where pump.unchangedCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(pump.unchangedCount == 1)
         let unchangedTotal = VisionFramePump.maxAttempts + 2
         for i in 0..<unchangedTotal {
             let seq = UInt32(2 + i)
@@ -299,6 +302,22 @@ struct ContinuousVisionTests {
         #expect(pump.acceptedCount == 1)
         #expect(pump.currentInterval == cadence.minInterval)
         #expect(sent.last == changedSeq)
+
+        // A queued wakeup for the just-bound picture must not cancel the boost.
+        updates.continuation.yield(.freshSnapshot(changedFrame, layoutChanged: false))
+        for _ in 0..<200 where pump.unchangedCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(pump.unchangedCount == 1)
+        #expect(pump.currentInterval == cadence.minInterval)
+
+        // The Brain can also report an unchanged JPEG after a local change.
+        acceptNext = false
+        let duplicate = frame(changedSeq + 1, "changed")
+        latest = duplicate
+        updates.continuation.yield(.freshSnapshot(duplicate, layoutChanged: false))
+        for _ in 0..<200 where pump.droppedCount == unchangedTotal { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(pump.droppedCount == unchangedTotal + 1)
+        #expect(pump.currentInterval == cadence.minInterval)
+        #expect(bindings == [changedSeq])
 
         pump.stop()
     }

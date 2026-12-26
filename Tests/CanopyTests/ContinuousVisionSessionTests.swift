@@ -136,7 +136,7 @@ struct ContinuousVisionSessionTests {
         }
 
         /// A changed window reaches the production output, encoder and cache.
-        func show(_ level: UInt8) async throws {
+        func show(_ level: UInt8, streamCallback: Bool = true) async throws {
             var made: CVPixelBuffer?
             CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, nil, &made)
             let buffer = try #require(made)
@@ -145,6 +145,7 @@ struct ContinuousVisionSessionTests {
             memset_pattern4(try #require(CVPixelBufferGetBaseAddress(buffer)), &opaque, CVPixelBufferGetDataSize(buffer))
             CVPixelBufferUnlockBaseAddress(buffer, [])
             surface = CIContext().createCGImage(CIImage(cvPixelBuffer: buffer), from: CGRect(x: 0, y: 0, width: 64, height: 48))
+            guard streamCallback else { return }
             let previous = stream.latest()?.seq
             output.receive(status: .complete, pixels: buffer, age: 0, now: Date().timeIntervalSince1970)
             guard stream.isStreaming else { return }
@@ -442,6 +443,36 @@ struct ContinuousVisionSessionTests {
             #expect(log.first { $0.type == "action.result" }?.ok == true)
             #expect(log.first { $0.type == "media.frame.meta" }?.seq.map(Int.init) == action.permit?.frameSeq)
             #expect(fixture.session.isRunning)
+        }
+    }
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func silentWindowChangesReachPlanningAndTheOutstandingPress() async throws {
+        try await withFixture(replies: ["hold", "ax_press #1", "compare"]) { fixture in
+            var release: CheckedContinuation<Void, Never>?
+            defer { release?.resume() }
+            fixture.duringPress = { await withCheckedContinuation { release = $0 } }
+            try await fixture.start()
+            // The first still is unchanged and must not trigger another request.
+            try await fixture.until("the unchanged still is sampled") { fixture.stream.metrics.publishedCount >= 2 }
+            #expect(try fixture.pictures().count == 1)
+            try await fixture.show(120, streamCallback: false)
+            try await fixture.until("the changed still drives the press") { release != nil }
+            fixture.session.grant = nil
+            let gate = try #require(fixture.session.authority)
+            try await fixture.show(230, streamCallback: false)
+            try await fixture.until("action feedback pauses the writer") { gate.isRevoked }
+            let log = try fixture.log()
+            let pictures = log.compactMap(\.picture)
+            try #require(pictures.count == 3)
+            #expect(Set(pictures).count == 3)
+            #expect(log.compactMap(\.model) == [[pictures[0]], Array(pictures.prefix(2)), Array(pictures.suffix(2))])
+            #expect(!fixture.pressReturned && fixture.pressed.count == 1)
+            #expect(!fixture.stream.isStreaming && fixture.session.visionPump == nil)
+            release?.resume()
+            release = nil
+            try await fixture.until("the cancelled press unwinds") { fixture.pressReturned }
         }
     }
 

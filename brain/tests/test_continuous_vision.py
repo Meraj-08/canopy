@@ -451,6 +451,21 @@ class LaterFrameAdmission(VisionFixture):
         self.socket.inbox.put_nowait(encode_media_frame(MediaKind.SCREEN_FRAME, jpeg("first"), 3))
         await self.settle(lambda: self.session.latest_frame_jpeg == jpeg("first"))
 
+    async def test_refresh_cannot_rewind_but_can_reuse_an_exact_still(self):
+        await self.ready()
+        stamp = time.time()
+        self.assertIsNone(await self.later(3, "current", 1, ts=stamp))
+        self.observe()
+        await self.settle(lambda: self.session.observation_id == 2)
+        for seq, ts, name in [(2, stamp + .01, "older"), (4, stamp - .01, "earlier"),
+                              (3, stamp, "different"), (4, float("nan"), "bad")]:
+            raw = encode_media_frame(MediaKind.SCREEN_FRAME, jpeg(name), seq, ts)
+            self.assertEqual(self.session.ingest_binary_frame(raw)["kind"], "frame_dropped")
+        self.assertIsNone(self.session.latest_frame_jpeg)
+        self.socket.inbox.put_nowait(encode_media_frame(MediaKind.SCREEN_FRAME, jpeg("current"), 3, stamp))
+        await self.settle(lambda: self.session.latest_frame_seq == 3)
+        self.assertEqual(len(self.session.vision), 2)
+
     async def test_rate_is_bounded(self):
         await self.ready()
         with patch("canopy_brain.capture.vision.MIN_INTERVAL_S", MIN_INTERVAL_S):
@@ -486,6 +501,18 @@ class LaterFrameAdmission(VisionFixture):
         self.socket, self.generation = Socket(), 1
         self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
         await self.ready()
+
+    async def test_picture_recipients_cannot_inherit_a_previous_observation(self):
+        await self.ready()
+        self.observe(sharing={"openai": {"pictures": True}})
+        await self.settle(lambda: self.session.observation_id == 2)
+        self.assertEqual(self.session.vision.retained_bytes, 0)
+        self.observe(3, "new")
+        await self.settle(lambda: self.session.latest_frame_seq == 3)
+        self.assertEqual([f.jpeg for f in self.session.vision._frames], [jpeg("new")])
+        self.observe(window_shared=False)
+        await self.settle(lambda: self.session.observation_id == 4)
+        self.assertEqual(self.session.vision.retained_bytes, 0)
 
     async def test_a_different_window_starts_a_new_history(self):
         await self.ready()
@@ -660,6 +687,27 @@ class DuringAction(VisionFixture):
         self.assertEqual([p for _, p in pictures(self.bodies[1])], [jpeg("start"), jpeg("warning")])
         self.assertEqual(len(self.bodies), 2)
 
+    async def test_immediate_change_and_return_to_original_are_ordered_with_task_context(self):
+        await self.dispatch()
+        self.release.clear()
+        with patch("canopy_brain.capture.vision.MIN_INTERVAL_S", MIN_INTERVAL_S):
+            self.assertIsNone(await self.later(2, "progress", 1, cmd_id=self.command))
+            await asyncio.wait_for(self.arrived.wait(), 2)
+            self.assertEqual(await self.later(3, "burst", 1, cmd_id=self.command), "rate_limited")
+        self.assertIsNone(await self.later(4, "start", 1, cmd_id=self.command))
+        self.assertEqual(await self.later(3, "old", 1, cmd_id=self.command), "stale_frame")
+        self.decide = lambda shown: "wait"
+        self.release.set()
+        await self.settle(lambda: len(self.bodies) == 3)
+        for body in self.bodies[1:]:
+            context = json.loads(body["messages"][0]["content"][0]["text"])
+            self.assertEqual(context["goal"], "Press Next")
+            self.assertEqual(context["action_in_progress"], "ax_press")
+            self.assertEqual(context["verified_goal_steps_1_based"], [])
+        self.assertEqual([p for _, p in pictures(self.bodies[2])], [jpeg("progress"), jpeg("start")])
+        self.assertEqual(self.session.latest_frame_seq, 1)
+        self.assertFalse(self.session.action_vision.paused)
+
     async def test_subscription_compares_the_same_two_frames(self):
         host = AsyncMock()
         host.__aenter__.return_value = host
@@ -710,6 +758,20 @@ class DuringAction(VisionFixture):
         while not self.socket.sent.empty():
             self.assertNotIn(self.socket.sent.get_nowait().type, ("action.pause", "action.execute"))
 
+    async def test_post_action_refresh_respects_the_latest_temporary_change(self):
+        await self.dispatch()
+        self.decide = lambda shown: "wait"
+        stamp = time.time()
+        self.assertIsNone(await self.later(4, "busy", 1, cmd_id=self.command, ts=stamp))
+        self.observe(cmd_id=self.command)
+        await self.settle(lambda: self.session.observation_id == 2)
+        for seq, ts, name in [(3, stamp - .01, "late"), (4, stamp, "substitution")]:
+            raw = encode_media_frame(MediaKind.SCREEN_FRAME, jpeg(name), seq, ts)
+            self.assertEqual(self.session.ingest_binary_frame(raw)["kind"], "frame_dropped")
+        self.socket.inbox.put_nowait(encode_media_frame(MediaKind.SCREEN_FRAME, jpeg("busy"), 4, stamp))
+        await self.settle(lambda: self.session.latest_frame_seq == 4)
+        self.assertEqual([f.jpeg for f in self.session.vision._frames], [jpeg("start"), jpeg("busy")])
+
     async def test_post_action_observation_supersedes_inflight_reasoning(self):
         await self.dispatch()
         self.release.clear()
@@ -735,7 +797,9 @@ class DuringAction(VisionFixture):
         watch = self.session.action_vision
         self.session.hold_capture()
         await self.settle(watch.worker.done)
+        self.assertIsNone(watch.previous)
         self.assertIsNone(watch.latest)
+        self.assertEqual(watch.prompt, "")
         self.assertFalse(watch.paused)
         self.assertEqual(await self.later(3, "private", 1, cmd_id=self.command), "capture_blocked")
         self.assertEqual(len(self.bodies), 2)
