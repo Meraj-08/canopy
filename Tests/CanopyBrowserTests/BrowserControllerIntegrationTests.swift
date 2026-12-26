@@ -115,14 +115,32 @@ private final class DynamicLoopbackSite: @unchecked Sendable {
                 <section aria-label="Details for Bengaluru">
                   <label>City Bengaluru<input value="Bengaluru"></label>
                   <label>Routes<select><option>Via Bengaluru</option></select></label>
-                  <button type="button">Show Bengaluru</button>
-                  <a href="/Bengaluru">Visit Bengaluru</a>
+                  <button type="button"><em>Sh</em>ow Bengaluru</button>
+                  <a href="/Bengaluru">Vis<span style="display:contents">it</span> Bengaluru</a>
+                  <div role="status">City: <strong>Beng<span hidden>decoy</span>a</strong>luru</div>
+                  <div>First<br>Second</div><div>Third</div>
                 </section>
                 """, 0)
         case "/many-controls":
             let details = "<button type='button'>Details</button>"
             let others = String(repeating: "<button type='button'>Other</button>", count: 199)
             return ("200 OK", "text/html", details + others + details, 0)
+        case "/idle-search":
+            return ("200 OK", "text/html", """
+                <div role="search">
+                  <label>Find route<input type="search"></label>
+                  <button type="button" onclick="window.clicks++">Filter</button>
+                </div>
+                <p role="status" id="status">Loading</p>
+                <div id="host"></div>
+                <script>
+                  window.clicks = 0;
+                  const root = document.getElementById('host').attachShadow({mode:'open'});
+                  const nested = root.appendChild(document.createElement('div')).attachShadow({mode:'open'});
+                  nested.innerHTML = '<input type="password" hidden>';
+                  function showPassword() { nested.querySelector('input').hidden = false; }
+                </script>
+                """, 0)
         case "/static-search":
             return ("200 OK", "text/html", """
                 <form action="/"><input type="search" name="s" oninput="this.classList.toggle('typed')"><button type="submit">Search</button></form>
@@ -428,6 +446,58 @@ struct BrowserControllerIntegrationTests {
         _ = try await controller.observe(authorized: { true })
     }
 
+    @Test(arguments: [false, true])
+    func statusDuringApprovalCannotVerifyANoOp(search: Bool) async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        _ = try await controller.open(base.appendingPathComponent("idle-search"), authorized: { true }) { _ in true }
+        func approve(_ review: BrowserActionReview) async -> Bool {
+            do {
+                _ = try await controller.view.evaluateJavaScript("document.getElementById('status').textContent = 'Ready'")
+                return true
+            } catch { Issue.record("Fixture failed: \(error)"); return false }
+        }
+        do {
+            if search {
+                _ = try await controller.search("metro", authorized: { true }, approve: approve)
+            } else {
+                _ = try await controller.clickControl(named: "Filter", authorized: { true }, approve: approve)
+            }
+            Issue.record("An earlier status update must not verify this action")
+        } catch BrowserControllerError.unverified {}
+        let clicks = try await controller.view.evaluateJavaScript("window.clicks") as? Int
+        #expect(clicks == 1)
+    }
+
+    @Test(arguments: ["approval", "input", "change"])
+    func searchStopsAtNewShadowCredential(phase: String) async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        _ = try await controller.open(base.appendingPathComponent("idle-search"), authorized: { true }) { _ in true }
+        let reveal = phase == "approval" ? "showPassword()"
+            : "document.querySelector('input').addEventListener('\(phase)', showPassword)"
+        await #expect(throws: BrowserControllerError.credentials) {
+            _ = try await controller.search("metro", authorized: { true }) { _ in
+                do { _ = try await controller.view.evaluateJavaScript(reveal); return true }
+                catch { Issue.record("Fixture failed: \(error)"); return false }
+            }
+        }
+        let clicks = try await controller.view.evaluateJavaScript("window.clicks") as? Int
+        let typed = try await controller.view.evaluateJavaScript("document.querySelector('input').value") as? String
+        #expect(clicks == 0)
+        #expect(typed == (phase == "approval" ? "" : "metro"))
+    }
+
     @Test func searchWithoutResultsUpdateIsUnverified() async throws {
         let site = try DynamicLoopbackSite()
         defer { site.stop() }
@@ -604,6 +674,7 @@ struct BrowserControllerIntegrationTests {
         for text in [result.observation.textSummary, page.summary, section.summary] {
             #expect(text.contains("Options"))
             #expect(!text.contains("Decoy"))
+            #expect(!text.contains("More info"))
         }
     }
 
@@ -622,7 +693,11 @@ struct BrowserControllerIntegrationTests {
         #expect(observation.controls.count == 1)
         #expect(observation.links.count == 1)
         let json = String(decoding: try JSONEncoder().encode(observation), as: UTF8.self)
-        #expect(!json.contains("Bengaluru"))
+        #expect(!json.contains("Benga") && !json.contains("luru"))
+        #expect(observation.controls.first?.label == "Show [redacted]")
+        #expect(observation.links.first?.label == "Visit [redacted]")
+        #expect(observation.liveRegions.first?.text == "City: [redacted]")
+        #expect(observation.textSummary.contains("First Second Third"))
     }
 
     @Test func duplicateBeyondControlLimitRefusesApproval() async throws {

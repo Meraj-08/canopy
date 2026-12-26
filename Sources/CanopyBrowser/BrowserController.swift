@@ -440,23 +440,13 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
         let after = try await observeInternal(authorized: authorized, requireNoCredentials: true)
         let urlChanged = currentURL != sourceURL
-        let controlStateChanged: Bool = {
-            if let updated = after.controls.first(where: {
-                $0.label == target.label && $0.group == target.group && $0.role == target.role
-            }) {
-                return updated.selected != target.selected
-                    || updated.expanded != target.expanded
-                    || updated.pressed != target.pressed
-            }
-            return true
-        }()
+        // Updates that finished while the card was open cannot verify this click.
         let domChanged = urlChanged
-            || controlStateChanged
-            || after.liveRegions != before.liveRegions
-            || after.textSummary != before.textSummary
-            || after.fields != before.fields
-            || after.links != before.links
-            || after.controls != before.controls
+            || after.liveRegions != fresh.liveRegions
+            || after.textSummary != fresh.textSummary
+            || after.fields != fresh.fields
+            || after.links != fresh.links
+            || after.controls != fresh.controls
 
         guard domChanged else {
             throw BrowserControllerError.unverified("Clicked “\(target.label)”, but no DOM update or state change was observed.")
@@ -502,7 +492,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         let sourceURL = try requireCurrentURL()
         let navID = navigationID
 
-        let before = try await observeInternal(authorized: authorized, requireNoCredentials: true)
+        _ = try await observeInternal(authorized: authorized, requireNoCredentials: true)
         let plan = try await inspectSearchTarget(sourceURL: sourceURL, query: query)
 
         switch plan {
@@ -562,6 +552,8 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
                   freshLabel == fieldLabel, freshTrigger == triggerButtonLabel else {
                 throw BrowserControllerError.stale("Search input changed during approval.")
             }
+            let fresh = try await observeInternal(authorized: authorized, requireNoCredentials: true)
+            try validateActiveState(authorized: authorized, expectLoaded: true, expectedURL: sourceURL, expectedNavID: navID)
             let replyJSON = try await evalController(
                 Self.liveSearchScript,
                 arguments: [
@@ -602,9 +594,9 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             let urlChanged = currentURL != sourceURL
             // Transient mutations (e.g. focus styling) are useful only for settling.
             let domChanged = urlChanged
-                || after.liveRegions != before.liveRegions
-                || after.textSummary != before.textSummary
-                || after.links != before.links
+                || after.liveRegions != fresh.liveRegions
+                || after.textSummary != fresh.textSummary
+                || after.links != fresh.links
             guard domChanged else {
                 throw BrowserControllerError.unverified("The query was typed, but no results update was observed.")
             }
@@ -1863,16 +1855,17 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
     private static let domSupportJS = #"""
     const parentOf = e => e.parentElement || (e.getRootNode() instanceof ShadowRoot ? e.getRootNode().host : null);
+    const hiddenByStyle = (node, style) => node.matches('[hidden],[inert],[aria-hidden="true"]')
+      || style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0';
     const rendered = e => {
       if (!e || !e.getClientRects().length) return false;
       for (let node = e; node; node = parentOf(node)) {
-        if (node.matches && node.matches('[hidden],[inert],[aria-hidden="true"]')) return false;
-        const style = getComputedStyle(node);
-        if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0') return false;
+        if (hiddenByStyle(node, getComputedStyle(node))) return false;
       }
       return true;
     };
-    const visible = e => rendered(e) && Array.from(e.getClientRects()).some(r => r.width > 0 && r.height > 0);
+    const hasArea = e => Array.from(e.getClientRects()).some(r => r.width > 0 && r.height > 0);
+    const visible = e => rendered(e) && hasArea(e);
     // An empty results container may have zero height until its asynchronous request finishes.
     const pageBusy = () => Array.from(document.querySelectorAll('[aria-busy="true"]')).some(rendered);
     const clean = s => (s || '').replace(/\s+/g, ' ').trim();
@@ -1891,17 +1884,31 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     };
     const textWithoutInputs = e => {
       if (!e || !visible(e)) return '';
-      // Detached clones lose the computed visibility of panels and their ancestors.
+      // Keep adjacent inline text intact so highlighting cannot split a private value.
+      // Only rendered line and block breaks introduce spaces between text nodes.
       const parts = [];
-      const walker = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
-      let node;
-      while ((node = walker.nextNode())) {
-        const parent = node.parentElement;
-        if (!parent || parent.closest('input,select,textarea,script,style,noscript') || !visible(parent)) continue;
-        const text = clean(node.nodeValue);
-        if (text) parts.push(text);
-      }
-      return clean(parts.join(' '));
+      const collect = node => {
+        if (node.nodeType === Node.TEXT_NODE) {
+          parts.push(node.nodeValue);
+          return;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE || node.matches('input,select,textarea,script,style,noscript')) return;
+        const style = getComputedStyle(node);
+        if (hiddenByStyle(node, style)) return;
+        if (node.tagName === 'BR') { parts.push(' '); return; }
+        if (style.display !== 'contents' && !hasArea(node)) return;
+        const boundary = style.display !== 'contents' && !style.display.startsWith('inline');
+        if (boundary) parts.push(' ');
+        if (node.tagName === 'DETAILS' && !node.open) {
+          const summary = node.querySelector(':scope > summary');
+          if (summary) collect(summary);
+        } else {
+          for (const child of node.childNodes) collect(child);
+        }
+        if (boundary) parts.push(' ');
+      };
+      collect(e);
+      return clean(parts.join(''));
     };
     const labelOfField = e => {
       const ids = clean(e.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
@@ -1932,6 +1939,18 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     const actionOf = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'action').get;
     const methodOf = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'method').get;
     const hasChallengeDOM = () => (\#(BrowserPage.domChallengeCheckJS));
+    const visibleSearchFields = () => {
+      const fields = [];
+      const walk = root => {
+        for (const e of root.querySelectorAll('*')) {
+          if (e.shadowRoot) walk(e.shadowRoot);
+          if ((e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement || e instanceof HTMLSelectElement)
+              && visible(e)) fields.push(e);
+        }
+      };
+      walk(document);
+      return fields;
+    };
     const hasCredentialInputs = (elements) => elements.some(e =>
       e.type === 'password'
       || /password|one-time-code|cc-/i.test(e.getAttribute('autocomplete') || '')
@@ -2212,17 +2231,10 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
     private static let inspectSearchScript = domSupportJS + #"""
     const challenge = hasChallengeDOM();
-    const allFields = [];
-    const walkFields = root => {
-      for (const e of root.querySelectorAll('*')) {
-        if (e.shadowRoot) walkFields(e.shadowRoot);
-        if (e instanceof HTMLInputElement && visible(e)) allFields.push(e);
-      }
-    };
-    if (!challenge) walkFields(document);
+    const allFields = challenge ? [] : visibleSearchFields();
     const credentials = hasCredentialInputs(allFields);
     const searchInputs = allFields.filter(e =>
-      e.type === 'search' || e.getAttribute('role') === 'searchbox'
+      e instanceof HTMLInputElement && (e.type === 'search' || e.getAttribute('role') === 'searchbox')
     );
     if (challenge || credentials || searchInputs.length !== 1) {
       return JSON.stringify({
@@ -2309,8 +2321,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         || s.input.value !== s.value) return reply('changed');
     const input = s.input;
     if (hasChallengeDOM()) return reply('challenge');
-    const allInputs = Array.from(document.querySelectorAll('input')).filter(visible);
-    if (hasCredentialInputs(allInputs)) return reply('credentials');
+    if (hasCredentialInputs(visibleSearchFields())) return reply('credentials');
 
     const probe = input.cloneNode(false);
     probe.value = query;
@@ -2326,13 +2337,12 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       // Page handlers can replace or repurpose the approved button synchronously.
       if (location.href !== address || input.value !== query || !s.matches()) return reply('triggerChanged');
       if (hasChallengeDOM()) return reply('challenge');
-      if (hasCredentialInputs(Array.from(document.querySelectorAll('input')).filter(visible))) return reply('credentials');
+      if (hasCredentialInputs(visibleSearchFields())) return reply('credentials');
       s.trigger.click();
     }
     await waitForSettlement(settleTimeoutMs, quietMs);
     if (hasChallengeDOM()) return reply('challenge');
-    const postInputs = Array.from(document.querySelectorAll('input')).filter(visible);
-    if (hasCredentialInputs(postInputs)) return reply('credentials');
+    if (hasCredentialInputs(visibleSearchFields())) return reply('credentials');
     if (input.value === query) (globalThis.canopyApprovedValues ??= new WeakMap()).set(input, query);
     return reply('applied', input.value);
     """#
