@@ -8,8 +8,10 @@ used.
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -164,8 +166,25 @@ class HeldOutComplexAcceptance(unittest.TestCase):
             auto_approve_confirm=True,
             journal=self.journal,
         )
+        original = builtin_workflows()["gmail-calendar-schedule"]
+        workflow = replace(
+            original,
+            steps=tuple(
+                replace(
+                    step,
+                    params=step.params
+                    | {
+                        "reviewed_title": SYNTHETIC_DATE_REFERENCE["title"],
+                        "reviewed_recipient": SYNTHETIC_DATE_REFERENCE["recipient"],
+                    },
+                )
+                if step.step_id == "save"
+                else step
+                for step in original.steps
+            ),
+        )
 
-        save_gate = runner.run(builtin_workflows()["gmail-calendar-schedule"], dry_run=False)
+        save_gate = runner.run(workflow, dry_run=False)
         self.assertEqual(save_gate.records[-1].step_id, "save")
         self.assertEqual(save_gate.records[-1].status, "awaiting_confirm")
         self.assertEqual(fixture.effects, [])
@@ -183,9 +202,13 @@ class HeldOutComplexAcceptance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No matching pending workflow"):
             runner.approve_and_resume(send_gate, "send")
 
-        exported = str(self.journal.export_redacted())
-        self.assertNotIn(SYNTHETIC_DATE_REFERENCE["recipient"], exported)
-        self.assertNotIn(SYNTHETIC_DATE_REFERENCE["title"], exported)
+        exported = self.journal.export_redacted()
+        self.assertTrue(
+            any(receipt["command_kind"] == "calendar.save" for receipt in exported["receipts"])
+        )
+        serialized = json.dumps(exported, sort_keys=True)
+        self.assertNotIn(SYNTHETIC_DATE_REFERENCE["recipient"], serialized)
+        self.assertNotIn(SYNTHETIC_DATE_REFERENCE["title"], serialized)
 
     def test_clearing_history_invalidates_a_paused_complex_workflow(self) -> None:
         fixture = _ComplexWorkflowFixture()
