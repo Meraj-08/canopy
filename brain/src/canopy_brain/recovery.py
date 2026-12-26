@@ -1933,8 +1933,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             and result.get("dispatch_certainty") == DispatchCertainty.OBSERVED_EFFECT)
                 # Minimize can reveal another window of this app. A native tab
                 # selection rotates scope but must keep the same window.
-                minimized = (verified and cmd.kind == K.MINIMIZE and result.get("evidence") == "AX minimized state matched"
-                             and (scope is None or session.scope_id) and (binding.window_id is None or session.observed_window_id))
+                minimize_proof = (verified and cmd.kind == K.MINIMIZE
+                                  and result.get("evidence") == "AX minimized state matched")
+                # A verified minimize can leave only app identity. Record the
+                # receipt and hand back control without another planner request.
+                last_window_minimized = (
+                    minimize_proof and turn.scoped is not None and turn.scoped.planner is session.local_planner
+                    and destination == app == session.active_app and session.mode == mode
+                    and session.local_app_only and session.capture_generation > binding.capture_generation
+                )
+                minimized = (minimize_proof and (scope is None or session.scope_id)
+                             and (binding.window_id is None or session.observed_window_id or last_window_minimized))
                 selected = (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and not window_changed
                             and control and control.role in ("AXTab", "AXRadioButton")
                             and scope and session.scope_id and result.get("evidence") == "AX tab selected")
@@ -2119,6 +2128,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     # A pause may drain a result that was delivered before the
                     # fence. Its progress is valid, its continuation is not.
                     raise asyncio.CancelledError
+                if last_window_minimized:
+                    return finish("handoff", "The window was minimized. No visible window remains for planning.")
                 if result["ok"] and not accepted:
                     if (not sent and cursor == len(task.steps) and not challenge_visible(session.elements)
                             and layout_complete(goal, receipts, session.active_app)):

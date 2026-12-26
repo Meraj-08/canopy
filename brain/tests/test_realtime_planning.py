@@ -503,6 +503,76 @@ class LocalPlanning(PlanningFixture):
         self.assertEqual([a["kind"] for a in self.actions()], ["inspect"])
         self.assertEqual(len(self.bodies), 1)
 
+    def windowless(self, **changes):
+        self.generation += 1
+        self.submit("ax.elements", **({
+            "active_app": APP, "scope_id": "A7E8041E-7F6D-4B89-B2E3-A84D044763F3",
+            "capture_generation": self.generation, "media_requirement": "ax_sufficient",
+            "scan_status": "unavailable", "elements": [], "screen_authorized": False, "window_shared": False,
+        } | changes))
+
+    async def minimize_last_window(self, evidence="AX minimized state matched", **changes):
+        await self.connect(LOCAL_CAPS, local_planner_consent=True)
+        self.decide = lambda body: 'minimize "Finder"'
+        self.observe(media_requirement="ax_sufficient", window_shared=False, screen_authorized=False)
+        self.submit("input.text.append", text="Minimize Finder then press Next")
+        action = (await self.read("action.execute")).data
+        self.check_signature(action)
+        self.assertEqual(action["kind"], "minimize")
+        self.windowless(cmd_id=action["cmd_id"], **changes)
+        self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                    evidence=evidence, dispatch_certainty="observed_effect")
+        task = await self.result()
+        self.assertEqual(self.actions(), [action])
+        self.assertEqual(len(self.bodies), 1)
+        return task
+
+    async def test_verified_minimize_retains_receipt_without_a_new_window(self):
+        task = await self.minimize_last_window()
+        self.assertEqual((task["status"], task["commands_verified"]), ("handoff", 1))
+        current = next(iter(self.session.tasks.values()))
+        self.assertEqual([step["state"] for step in current.steps], ["verified", "pending"])
+        self.assertIsNone(self.session.local_scope)
+        self.assertIsNone(self.session.bound_window_id)
+        self.assertIsNone(self.session.bound_display_id)
+
+    async def test_windowless_minimize_needs_exact_native_proof(self):
+        task = await self.minimize_last_window(evidence="Window changed")
+        self.assertEqual((task["status"], task["commands_verified"]), ("stale", 0))
+
+    async def test_windowless_minimize_rejects_changed_app(self):
+        task = await self.minimize_last_window(active_app="com.apple.Notes")
+        self.assertEqual((task["status"], task["commands_verified"]), ("stale", 0))
+
+    async def test_missing_window_with_controls_is_not_minimize_proof(self):
+        task = await self.minimize_last_window(elements=[control(8, "Next")])
+        self.assertEqual((task["status"], task["commands_verified"]), ("stale", 0))
+
+    async def test_windowless_minimize_requires_fresh_generation(self):
+        task = await self.minimize_last_window(capture_generation=self.generation + 1)
+        self.assertEqual((task["status"], task["commands_verified"]), ("stale", 0))
+
+    async def test_windowless_open_uses_only_instant_route(self):
+        await self.connect(LOCAL_CAPS, local_planner_consent=True)
+        self.windowless()
+        self.submit("input.text.append", text="Open Notes")
+        action = (await self.read("action.execute")).data
+        self.assertEqual((action["kind"], action["args"]["target"]), ("open", "Notes"))
+        self.assertIsNone(action["permit"].get("window_id"))
+        self.observe(media_requirement="ax_sufficient", window_shared=False, screen_authorized=False,
+                     active_app="com.apple.Notes", cmd_id=action["cmd_id"])
+        self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                    evidence="Frontmost application verified", dispatch_certainty="observed_effect")
+        self.assertEqual((await self.result())["status"], "completed")
+        self.assertFalse(self.bodies or self.hosts)
+
+    async def test_windowless_observation_never_starts_inference(self):
+        await self.connect(LOCAL_CAPS, local_planner_consent=True)
+        self.windowless()
+        self.submit("input.text.append", text="Press Next")
+        self.assertEqual((await self.result())["status"], "stale")
+        self.assertFalse(self.bodies or self.hosts or self.actions())
+
     async def test_image_requirement_does_not_grant_sharing(self):
         await self.connect(LOCAL_CAPS, local_planner_consent=True)
         self.observe(1, "withheld", window_shared=False, screen_authorized=False)

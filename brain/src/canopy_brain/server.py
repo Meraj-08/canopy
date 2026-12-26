@@ -282,6 +282,7 @@ class BrainSession:
         # Separate opt-ins. Neither provider can approve or dispatch an action.
         self.local_planner: LocalPlannerSession | None = None
         self.local_scope: LiveScope | None = None
+        self.local_app_only = False
         self.observed_display_id: int | None = None
         self.live_bridge: LiveBridge | None = None
         self.live_provider: str | None = None  # The route this launch may use. Part of its digest.
@@ -835,6 +836,20 @@ class BrainSession:
                       != (scope.app_id, scope.window_id, scope.scope_id, scope.display_id)
                       or self.has_secure_control() or challenge_visible(self.elements)):
             self.close_local_planner()
+        self.local_app_only = bool(
+            self.local_planner and self.active_app and self.scope_id and self.scan_status == "unavailable"
+            and type(capture_generation) is int and capture_generation == self.capture_generation > 0
+            and media_requirement == MediaRequirement.AX_SUFFICIENT and not self.window_shared
+            and window_id is None and display_id is None and display_scale is None and window_bounds is None
+            and not elements and not omission_reason and not self.capture_held and not self.scope_revoked
+        )
+        if self.local_app_only:
+            # An app-only observation must not inherit a minimized window's
+            # permit metadata, even for a subsequent explicit Open request.
+            self.bound_window_id = None
+            self.bound_display_id = None
+            self.bound_display_scale = None
+            self.bound_window_bounds = None
         if window_id is not None:
             self.bound_window_id = int(window_id)
         if display_id is not None:
