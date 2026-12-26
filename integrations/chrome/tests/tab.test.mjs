@@ -191,7 +191,7 @@ test("scroll verifies heading and refuses expired or missing script acknowledgem
   await assert.rejects(f.run(scroll, "dispatch", bound));
 });
 
-for (const mode of ["read", "navigate", "stop", "changed", "disconnect"]) {
+for (const mode of ["read", "navigate", "stop", "changed", "disconnect", "switch", "focus", "detach", "replace", "remove"]) {
   test("popup handshake · " + mode, async t => {
     const f = fixture(t);
     const fields = {code: {value: "ABCDEFGH2345"}, approve: {hidden: true}};
@@ -204,6 +204,11 @@ for (const mode of ["read", "navigate", "stop", "changed", "disconnect"]) {
       postMessage(message) { messages.push(message); },
       disconnect() { disconnected = true; }
     };
+    const events = {};
+    for (const name of ["onFocusChanged", "onActivated", "onDetached", "onRemoved", "onReplaced"]) {
+      const owner = name === "onFocusChanged" ? f.api.windows : f.api.tabs;
+      owner[name] = {addListener: cb => { events[name] = cb; }};
+    }
     f.api.runtime = {connectNative(name) {
       assert.equal(name, "dev.canopy.tab");
       return port;
@@ -240,6 +245,18 @@ for (const mode of ["read", "navigate", "stop", "changed", "disconnect"]) {
     fields.approve.onclick();
     await flush(() => messages.length === 3);
     assert.deepEqual(messages[2], {phase: "approve", binding: messages[1].binding, ticket: "unique"});
+    events.onRemoved(15); // Unrelated tab.
+    if (mode === "switch") {
+      events.onActivated({windowId: 3, tabId: 9});
+      events.onActivated({windowId: 3, tabId: 7});
+    }
+    if (mode === "focus") {
+      events.onFocusChanged(8);
+      events.onFocusChanged(3);
+    }
+    if (mode === "detach") events.onDetached(7);
+    if (mode === "remove") events.onRemoved(7);
+    if (mode === "replace") events.onReplaced(12, 7);
     if (mode === "stop") fields.stop.onclick();
     if (mode === "disconnect") disconnect();
     if (mode === "changed") f.node.href += "x";

@@ -5,7 +5,22 @@ let port, reply, approved, timer;
 let open = true;
 const live = () => open;
 const key = crypto.randomUUID();
-const invoked = active(chrome).catch(() => null);
+// Point-in-time checks alone miss switching away and back during review.
+// These listeners live only in the toolbar popup. No background monitoring.
+const invoked = active(chrome).then(initial => {
+  const revoke = () => finish("Tab or window changed. Check Chrome and start a new review.");
+  chrome.windows.onFocusChanged.addListener(id => {
+    if (id !== initial.window) revoke();
+  });
+  chrome.tabs.onActivated.addListener(({windowId, tabId}) => {
+    if (windowId === initial.window && tabId !== initial.tab) revoke();
+  });
+  const lost = id => { if (id === initial.tab) revoke(); };
+  chrome.tabs.onDetached.addListener(lost);
+  chrome.tabs.onRemoved.addListener(lost);
+  chrome.tabs.onReplaced.addListener((_, previous) => lost(previous));
+  return initial;
+}).catch(() => null);
 
 function finish(status) {
   if (!open) return;
