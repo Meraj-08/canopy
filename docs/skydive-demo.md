@@ -20,9 +20,36 @@ observer logic run `python3 -B -m unittest discover -s scripts -p test_skydive_d
 The suite covers simulated action halts, observation deltas and fake warm sessions
 across chapters. Even a green run contributes zero timed live observations.
 
-## Timed cases and evidence
+## Integration status for the automated pass
 
-Before starting, reserve an isolated desktop **after microphone and creative work**.
+Live speech is deferred. Run automation without microphone capture or a desktop
+slot. On baseline `8d82eb4b`, the fixture runner passed 102 Python and 53 Swift
+tests. All 39 live observations across seven chapters remain unverified.
+
+The following results came from the respective owners on separate local revisions.
+Keep them outside the baseline counts and the timed sheet.
+
+- **Browser, `490fbf4c`.** 56 browser and 8 AX/risk tests passed. WebKit fixtures
+  exercised profile and navigation identity, challenge detection and independent form
+  readback. A separate test read zoom at 1.25 and 0.75. Live source freshness, human
+  completion and natural-language zoom still need independent evidence.
+- **Approval tests, `3d07d4a1`.** 25 Python and 38 Swift tests passed. The owner
+  used a temporary signed test copy after a build interruption. Moving a freshness
+  check before risk assessment reduced a synthetic stale-target case from two prompts
+  to one. Native policy savings and destination state remain unmeasured.
+- **Cadence and reuse, `28daed58`.** 64 Python and 16 Swift tests passed. Two Swift
+  bridge tests were skipped. Mock frames and loopback connections exercise suppression
+  and reuse. They supply no live capture timing or chapter offsets.
+
+Before integration, rerun on one combined revision. Check that action-bound
+`media.frame.meta` and pause events preserve identity and freshness through cadence
+changes. Verify approval at dispatch and observe the destination independently.
+E2E preflight, creative input validation and frame counters alone cannot establish
+spoken Hindi, Photoshop layer state or completion within the budget.
+
+## Timed cases and evidence for a future live attempt
+
+Only when live work resumes, reserve an isolated desktop **after microphone and creative work**.
 Use only already available, authorized, cost-free applications, permissions and sources.
 Never use personal accounts, private windows, identifiable media or paid services.
 Block unavailable steps. Preselect disposable window identities, two distinct test
