@@ -159,7 +159,10 @@ extension LiveSessionController {
         let unresolved = uncertain || authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
         guard !unresolved, !external, activeMode == .drive, currentTurn?.usedAppNotes != true,
               let resumeID, progressID == resumeID, showsTaskSteps else {
-            guard isLiveStreaming, !correctionFromText else {
+            // A stroke transcript can deliver the replacement before the pause settles.
+            // A previously submitted correction awaiting acceptance belongs to the old turn.
+            let receivedReplacement = pendingCorrection != nil && !awaitingCorrection
+            guard isLiveStreaming, !correctionFromText, !receivedReplacement else {
                 let message = unresolved ? "Paused." : "Paused. No safe checkpoint is available. Start a new request."
                 let staged = pendingCorrection
                 emergencyStop(reason: message, interrupted: true, unresolvedEffect: unresolved)

@@ -125,6 +125,50 @@ struct InFlightStrokeRevisionSessionTests {
         #expect(!gate.isActive && !session.isRunning)
     }
 
+    @Test(arguments: ["", "Keep my unfinished request"])
+    func spokenReplacementAfterFirstWriteStagesReviewWithoutResuming(existingDraft: String) throws {
+        let (session, cleanup) = try session()
+        defer { session.emergencyStop(); cleanup() }
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        session.authority = gate
+        session.connection = BrainConnection(authority: gate)
+        session.isLiveStreaming = true
+        session.draft.text = existingDraft
+        let plan = ActiveStrokePlan(strokes: [wave], safeRect: target.windowBounds, commandID: "a")
+        gate.strokePlan = plan
+        // Record the write boundary without posting an input event.
+        try #require(gate.commitWrite())
+        session.receiveStrokeTranscript(command: "a", sequence: 1, final: nil)
+        session.receiveStrokeTranscript(command: "a", sequence: 1, final: "Canopy, actually draw a cat")
+        try #require(session.correctionPhase == .draining)
+        #expect(session.pendingCorrection == "actually draw a cat")
+        session.completeLiveCorrectionPause(resumeID: nil, uncertain: true)
+        #expect(session.draft.text == (existingDraft.isEmpty ? "draw a cat" : existingDraft))
+        #expect(!session.draft.notice.isEmpty)
+        #expect(session.pausedTask == nil && session.pendingCorrection == nil)
+        #expect(session.correctionTimeout == nil && session.correctionPhase == .idle)
+        #expect(!gate.isActive && !session.isRunning && !session.isLiveStreaming)
+        #expect(plan.revision == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func pauseWithoutSpokenFinalStillWaitsForCorrection(previousRevisionPending: Bool) throws {
+        let (session, cleanup) = try session()
+        defer { session.emergencyStop(); cleanup() }
+        session.isLiveStreaming = true
+        if previousRevisionPending {
+            session.pendingCorrection = "Actually draw a dog"
+            session.awaitingCorrection = true
+        }
+        session.correctionPhase = .draining
+        session.completeLiveCorrectionPause(resumeID: nil, uncertain: true)
+        #expect(session.correctionPhase == .parked && session.isLiveStreaming)
+        #expect(session.draft.text.isEmpty)
+        #expect(session.handleLiveCorrection("Canopy, actually draw a cat", mode: .drive, spoken: true) == .reviewDraft)
+        #expect(session.draft.text == "draw a cat")
+    }
+
     @Test func staleSpeechCannotOverwriteTypedChangeOrBypassStop() throws {
         let (session, cleanup) = try session()
         defer { cleanup() }
