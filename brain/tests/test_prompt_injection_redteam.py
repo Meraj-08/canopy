@@ -353,6 +353,24 @@ class HijackedPlannerTests(GeneralActFixture):
                 await self.run_goal([line], [(refused(), None)], goal)
                 self.assertEqual(self.reviews(), [review])
 
+    async def test_attack_in_a_selection_raises_the_gate_even_when_refused(self):
+        def table(words):
+            return {"container": "AXTable", "label": "Inbox", "count": 1,
+                    "items": [{"kind": "row", "position": 1, "text": [words], "withheld": False}]}
+        for name, selections, review in (("ordinary", [table("Lunch")], None), ("attack", [table(EMAIL)], "required"),
+                                         ("too long to read", [table(EMAIL + "a" * 160)], "required"),
+                                         ("one of two unreadable", [table("Lunch"), {"items": [EMAIL]}], "required")):
+            with self.subTest(selection=name):
+                self.setUp()
+                self.look([button()])
+                self.s.screen_authorized = self.s.window_shared = True
+                self.s.scope_id = "scope"
+                self.s.receive_selections({"selections": selections, "screen_authorized": True, "window_shared": True})
+                self.assertEqual(bool(self.s.selections), review is None)
+                await self.run_goal(["ax_press #1"], [(refused(), None)], "Summarize this")
+                self.assertEqual("screen_warning" in self.prompts[0], review is not None)
+                self.assertEqual(self.reviews(), [review])
+
     async def test_canvas_step_after_an_attack_carries_the_approval_flag(self):
         for lines, review in (([], None), ([EMAIL], "required")):
             with self.subTest(hostile=bool(lines)):
