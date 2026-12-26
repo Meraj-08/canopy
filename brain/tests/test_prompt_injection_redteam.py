@@ -332,7 +332,9 @@ class HijackedPlannerTests(GeneralActFixture):
             ("row left out", [*many, text(300, EMAIL, "AXRow")], []),
             ("line left out", [], [*(f"Paragraph {i} about the weather" for i in range(200)), EMAIL]),
             # A code hides every row and line, but the picture still shows them.
-            ("withheld", [text(300, "Your code is 482913", "AXRow")], [EMAIL])):
+            ("withheld", [text(300, "Your code is 482913", "AXRow")], [EMAIL]),
+            # One line over the limit refuses the reading before anything in it is checked.
+            ("refused", [], [EMAIL, "a" * 1001])):
             with self.subTest(where=name):
                 self.setUp()
                 self.look([button(), *rows], lines)

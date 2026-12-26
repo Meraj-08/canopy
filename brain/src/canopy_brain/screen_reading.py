@@ -59,6 +59,9 @@ def receive(session: BrainSession, raw: Any) -> None:
 
     reading = ScreenText.from_wire(raw)
     session.screen_text = reading
+    if isinstance(raw, dict) and raw.get("lines") and not (reading and reading.lines):
+        # Refused unread, so nothing is known about what it says. A picture may still show it.
+        session.window_text_withheld = True
     if not (reading and reading.lines) and not any(e.role == ROW for e in session.elements.values()):
         return
     if session.capture_held or session.scope_revoked or session.has_secure_control() or private_window(session):
