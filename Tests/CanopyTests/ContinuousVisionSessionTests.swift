@@ -139,7 +139,8 @@ struct ContinuousVisionSessionTests {
                 }
             }
             try await until("the task starts") { self.session.taskStarted }
-            #expect(session.visionPump?.isActive == true)
+            // A press takes over the picture, and a scripted one can begin before this look.
+            #expect(session.visionPump?.isActive == true || session.nativeActionPending)
         }
 
         /// A changed window reaches the production output, encoder and cache.
@@ -621,6 +622,7 @@ struct ContinuousVisionSessionTests {
         class Far:
             "The provider's end of the hosted conversation, from the Brain's own tests."
             accept, hosted_turns, verdict = True, [], staticmethod(lambda turn: "wait")
+            refuse = staticmethod(lambda event: False)
             @staticmethod
             def reply(turn):
                 said = live_tests.asked(turn)["user_message"]
