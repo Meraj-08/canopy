@@ -47,7 +47,7 @@ Private windows are refused. A visible password, one-time code or card field lea
 
 `BrowserWorkflow` accepts `read the form`, `fill "Email" with "…"`, `check`, `uncheck` and `choose "…" for "…"` under the same rules, one field per approval.
 
-This does not reach the user's own Safari or Chrome, and no planner command calls it yet. Those browsers are still filled through Accessibility, where a window is now read in full up to 1,200 nodes (it was 400) if its app answers in time. A larger or slower window lists its form controls but stays `truncated`, which blocks input, and so does one with more than 160 controls. The limit has not been timed against real apps yet. `DOMFormTests` and `test_browser_forms.py` cover this with local fixtures only.
+This does not reach the user's own Safari or Chrome, and no planner command calls it yet. Those browsers are still filled through Accessibility, where a window is now read in full up to 1,200 nodes (it was 400) if its app answers in time. A larger or slower window lists its form controls but stays `truncated`, which blocks input, and so does one with more than 160 controls. A control nested more than 64 levels deep, or whose parents cannot be traced to the window, also makes the scan `truncated`. The limit has not been timed against real apps yet. `DOMFormTests` and `test_browser_forms.py` cover this with local fixtures only.
 
 ## Act (Safari / Chrome-family) vs Canopy Browser Pane
 

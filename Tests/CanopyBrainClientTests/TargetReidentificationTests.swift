@@ -211,7 +211,7 @@ struct TargetReidentificationTests {
             let found = AXWindowScan(traversal, root: nodes.first, bundle: "test.editor",
                                      general: general, reader: reader, label: { $0.label })
             return DesktopActionExecutor.reidentificationObservation(
-                from: found, traversalStatus: .complete, layerStatus: .complete,
+                from: found, layerStatus: .complete,
                 bundle: "test.editor", scopeID: identity, layerRole: nil,
                 general: general, controlLimit: controlLimit,
                 roleOf: { $0.role }, subroleOf: { $0.subrole },
@@ -317,7 +317,7 @@ struct TargetReidentificationTests {
                                  general: true, reader: reader, label: { $0.label })
         var unshaped: [Int: AXElementSnapshot] = [:]
         let current = DesktopActionExecutor.reidentificationObservation(
-            from: found, traversalStatus: .complete, layerStatus: .complete,
+            from: found, layerStatus: .complete,
             bundle: "test.editor", scopeID: identity, layerRole: nil,
             general: true, controlLimit: 160,
             roleOf: { $0.role }, subroleOf: { $0.subrole },

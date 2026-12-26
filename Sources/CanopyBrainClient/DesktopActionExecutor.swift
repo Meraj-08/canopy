@@ -804,9 +804,7 @@ public final class DesktopActionExecutor {
         let controls = AXFormRank.choose(allControls, limit: Self.generalControlLimit, focused: focused,
                                          role: { cache.string($0, kAXRoleAttribute) })
         hasSensitiveWord = !found.worded.isEmpty
-        let listed: AXScanStatus = selectedScan.status == .complete && controls.count < allControls.count
-            ? .truncated : selectedScan.status
-        let status = layer.1 == .complete ? listed : layer.1
+        let status = found.status(listing: controls.count, layer: layer.1)
         scanStatus = status
         let layerRole = activeLayer?.string(kAXRoleAttribute)
         let sameContext = previousScope == current && previousTabs == selectedTabs && previousLayer == layer.0
@@ -967,7 +965,6 @@ public final class DesktopActionExecutor {
 
     static func reidentificationObservation<Node: Hashable>(
         from found: AXWindowScan<Node>,
-        traversalStatus: AXScanStatus,
         layerStatus: AXScanStatus,
         bundle: String,
         scopeID: UUID,
@@ -988,9 +985,7 @@ public final class DesktopActionExecutor {
         guard found.privateWindow == nil, !found.human, !found.blocked else { return nil }
         let allControls = found.controls
         let controls = Array(allControls.prefix(controlLimit))
-        let listed: AXScanStatus = traversalStatus == .complete && controls.count < allControls.count
-            ? .truncated : traversalStatus
-        let status = layerStatus == .complete ? listed : layerStatus
+        let status = found.status(listing: controls.count, layer: layerStatus)
         guard status == .complete else { return nil }
         let controlSet = Set(controls)
         var elements: [AXElementSnapshot] = []
@@ -1078,7 +1073,6 @@ public final class DesktopActionExecutor {
         var nextLocalRef = max(nextReference, (snapshots.keys.max() ?? 0) + 1)
         guard let observation = Self.reidentificationObservation(
             from: found,
-            traversalStatus: scan.status,
             layerStatus: layerStatus,
             bundle: bundle,
             scopeID: scopeID,
@@ -1170,7 +1164,7 @@ public final class DesktopActionExecutor {
     private func path(_ element: AXUIElement?, through ancestor: AXUIElement? = nil) -> [AXUIElement]? {
         var current = element
         var chain: [AXUIElement] = []
-        while let node = current, chain.count < 24, !chain.contains(node) {
+        while let node = current, chain.count < AXAncestry.limit, !chain.contains(node) {
             AXUIElementSetMessagingTimeout(node, 0.04)
             chain.append(node)
             if node == ancestor { return chain }
@@ -1224,7 +1218,7 @@ public final class DesktopActionExecutor {
         var focusPath: [AXUIElement] = []
         var next = element(root, kAXFocusedUIElementAttribute)
         while let node = next, node != root {
-            guard focusPath.count < 24, !focusPath.contains(node), .now < deadline else { return (nil, .truncated) }
+            guard focusPath.count < AXAncestry.limit, !focusPath.contains(node), .now < deadline else { return (nil, .truncated) }
             focusPath.append(node)
             if node == window { break }
             next = element(node, kAXParentAttribute)
