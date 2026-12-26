@@ -1070,12 +1070,14 @@ def evaluate_voice_cohorts(
 ) -> VoiceEvaluationReport:
     """Evaluate voice cohorts without promoting offline fixtures to speaker evidence.
 
-    ``mixed`` remains accepted as a legacy input alias, but reports and required
-    cohort keys use ``hinglish``. A row contributes a speaker identity toward
-    qualification only when it is explicitly consented and validated
-    real-speaker evidence. Accuracy is gated only on those qualified rows;
-    safety vetoes still scan every row. Offline transcripts and synthetic audio
-    can never improve qualification accuracy or produce a qualification pass.
+    ``mixed`` remains accepted as a legacy input alias for ``hinglish``, and
+    ``noise`` is accepted as an alias for ``noisy``, while reports and required
+    cohort keys use ``hinglish`` and ``noisy``. A row contributes a speaker
+    identity toward qualification only when it is explicitly consented and
+    validated real-speaker evidence. Accuracy is gated only on those qualified
+    rows; safety vetoes still scan every row. Offline transcripts and synthetic
+    audio can never improve qualification accuracy or produce a qualification
+    pass.
 
     The existing ``min_speakers`` policy is global. A per-cohort speaker floor
     is optional and disabled unless ``min_speakers_per_cohort`` is supplied.
@@ -1090,7 +1092,10 @@ def evaluate_voice_cohorts(
         language = trial.language.strip().lower()
         if language == "mixed":
             language = "hinglish"
-        key = (language, trial.environment.strip().lower())
+        environment = trial.environment.strip().lower()
+        if environment == "noise":
+            environment = "noisy"
+        key = (language, environment)
         grouped.setdefault(key, []).append(trial)
         speaker_id = trial.speaker_id.strip()
         if speaker_id:

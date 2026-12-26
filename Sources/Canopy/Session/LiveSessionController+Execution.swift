@@ -96,8 +96,9 @@ extension LiveSessionController {
     }
 
     func executeServerAction(_ action: DesktopAction) async {
-        guard let executor, let conn = connection, let sid = await conn.sessionID,
-              connection === conn, !Task.isCancelled else { return }
+        guard let executor, let conn = connection, let sid = await conn.sessionID else { return }
+        let allowHints = appExperience.hints.enabled ? await conn.allowsAppHints : false
+        guard connection === conn, !Task.isCancelled else { return }
         overlayController.clearGuidance()
         companion.transition(to: .acting, text: action.kind)
         overlayController.update(annotations: annotationStore.items, companion: companion)
@@ -223,6 +224,8 @@ extension LiveSessionController {
             }
         }
         let actionTarget = executor.observedTarget
+        let learningScope = allowHints && localGoal && AppOperationHint(rawValue: action.kind) != nil
+            ? hintScope(for: actionTarget, executor: executor) : nil
         executor.actionPace = paceForTarget(actionTarget)
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
@@ -283,6 +286,9 @@ extension LiveSessionController {
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate, revision != nil, gate?.activeRevision == revision,
               !Task.isCancelled else { return await reconcile() }
+        if let learningScope, learningScope == hintScope(for: actionTarget, executor: executor) {
+            appExperience.hints.record(action.kind, result: result, in: learningScope)
+        }
         if localGoal, !external, !conversations.isPrivate, !executor.hasSensitiveContent,
            let actionTarget, actionTarget == boundTarget, executor.observedTarget == actionTarget,
            result.ok, result.verified, !result.partialChange, result.dispatchCertainty == .observedEffect {

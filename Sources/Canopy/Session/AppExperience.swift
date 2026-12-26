@@ -11,6 +11,7 @@ struct AppExperience {
         var capabilities: Set<String>
     }
 
+    var hints = AppHints()
     private(set) var routes: [Route] = []
     private var recovery: [(bundle: String, remaining: Int)] = []
 
@@ -37,6 +38,7 @@ struct AppExperience {
     }
 
     mutating func takeover(in bundle: String) {
+        hints.forget(bundle: bundle)
         recovery.removeAll { $0.bundle == bundle }
         recovery.append((bundle, 3))
         if recovery.count > 8 { recovery.removeFirst() }

@@ -337,7 +337,11 @@ public final class DesktopActionExecutor {
     private var preparedLesson: LessonReview?
     private var approvedLesson: (LessonReview, DesktopAction)?
     private var usedReviews = Set<String>()
-    private var visualFrame: (VisualFrameBinding, UInt64)?
+    private var pointing = PointingHistory()
+    private var referenceSession: UUID?
+    private var visualFrame: (VisualFrameBinding, UInt64)? {
+        didSet { if visualFrame == nil { clearReferences() } }
+    }
     private weak var visualStream: WindowFrameStream?
     private var lastObservation: DesktopObservation?
     private var lastObservationScope: WindowCaptureScope?
@@ -365,11 +369,88 @@ public final class DesktopActionExecutor {
     }
 
     package func bindVisualFrame(_ frame: CapturedObservationFrame, stream: WindowFrameStream) {
+        referenceSession = UUID()
+        pointing.bind(frame, layout: stream.currentLayoutRevision, sameStream: visualStream === stream)
         let generation = bindObservationScope(frame.scope, mediaRequirement: .imageRequired,
                                               hasSecureControl: hasSecureControl)
         visualFrame = (VisualFrameBinding(frame, layoutRevision: stream.currentLayoutRevision), generation)
         visualStream = stream
         gestureAppearance = GestureAppearance(frame, revision: stream.currentLayoutRevision)
+    }
+
+    /// Retire queued events as well as resolved points until the next observation.
+    package func clearReferences() {
+        referenceSession = nil
+        pointing = PointingHistory()
+    }
+
+    /// Snapshot this when the user points. An event queued against an earlier picture
+    /// must never be hit-tested against a newer one.
+    package var referenceRevision: ReferenceRevision? {
+        guard !Task.isCancelled, let referenceSession, let (frame, generation) = visualFrame,
+              generation == captureGeneration,
+              let authority, let turn = authority.activeRevision, !authority.hasUnresolvedWrite,
+              !invalidated, !visualHold, !requiresHuman, !hasSensitiveContent, !captureHeld, !scopeRevoked,
+              frame.scope == boundScope, mediaRequirement == .imageRequired else { return nil }
+        return .init(observation: referenceSession, generation: generation, sequence: frame.seq, turn: turn)
+    }
+
+    package func recordPoint(_ point: CGPoint, at time: ContinuousClock.Instant,
+                             revision: ReferenceRevision) throws {
+        try withReferenceScan(revision) { history, scan, frame in
+            guard time >= frame.boundAt else { throw TargetRefusal.staleFrame }
+            let ref = try history.record(point, at: time, now: .now, revision: revision, scan: scan, scope: frame.scope)
+            guard referenceHit(ref, at: point) else { throw TargetRefusal.covered }
+        }
+    }
+
+    /// Use the current revision for re-projection and the time of the cue, not transcription completion.
+    package func resolveReference(_ cue: PointingReference, at time: ContinuousClock.Instant,
+                                  revision: ReferenceRevision) throws -> ReferenceEvidence {
+        try withReferenceScan(revision) { history, scan, _ in
+            let evidence = try history.resolve(cue, at: time, now: .now, revision: revision, scan: scan)
+            for target in [evidence.source, evidence.destination].compactMap({ $0 }) {
+                guard referenceHit(target.ref, at: target.point) else { throw TargetRefusal.covered }
+            }
+            return evidence
+        }
+    }
+
+    private func referenceHit(_ ref: Int, at point: CGPoint) -> Bool {
+        #if DEBUG
+        if let syntheticWindow { return syntheticWindow.hitTest?(ref, point) ?? true }
+        #endif
+        guard let element = handles[ref] else { return false }
+        return hit(element, point: point)
+    }
+
+    private func withReferenceScan<T>(_ revision: ReferenceRevision,
+        _ body: (inout PointingHistory, DesktopObservation, VisualFrameBinding) throws -> T) throws -> T {
+        // An event queued for a retired observation cannot invalidate the current points.
+        guard referenceRevision == revision else { throw TargetRefusal.staleFrame }
+        do {
+            guard let (frame, _) = visualFrame, let stream = visualStream,
+                  let scan = lastObservation, let display = frame.scope.display,
+                  display.bounds.contains(frame.scope.bounds), display.scale.isFinite, display.scale > 0,
+                  observedTarget == stream.target, stream.matches(frame, exactRevision: true) else {
+                throw TargetRefusal.staleFrame
+            }
+            guard let scope = captureScope(), scope.invalidationReason(comparedTo: frame.scope) == nil,
+                  scope.bounds == frame.scope.bounds, scope.display == display else { throw TargetRefusal.windowChanged }
+            guard !WindowCaptureScope.containsSecureControl(in: scan.elements),
+                  let fresh = currentControls(), !fresh.sensitive else { throw TargetRefusal.protectedContent }
+            guard Self.describesSameControls(scan, fresh.observation) else { throw TargetRefusal.incompleteScan }
+            var candidate = pointing
+            let result = try body(&candidate, scan, frame)
+            guard stream.matches(frame, exactRevision: true), referenceRevision == revision else {
+                throw TargetRefusal.staleFrame
+            }
+            pointing = candidate
+            return result
+        } catch {
+            pointing = PointingHistory()
+            throw error
+        }
     }
 
     /// Identifies the observation that a later picture belongs to.
@@ -417,6 +498,7 @@ public final class DesktopActionExecutor {
         let scope: WindowCaptureScope
         var observation: DesktopObservation
         var sensitive = false
+        var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
         /// Takes the place of the final input, once the permit, grant and authority have allowed it.
         var press: (@MainActor (DesktopAction) async -> DesktopResult)?
     }
@@ -767,6 +849,21 @@ public final class DesktopActionExecutor {
     public func observe(bundleID: String? = nil, mediaRequirement: MediaRequirement = .axSufficient,
                         matching expected: DesktopTarget? = nil, allowWindowChange: Bool = false,
                         adaptiveLesson: Bool = false) -> DesktopObservation? {
+        // Losing a visual binding normally retires every point. Only a complete
+        // same-surface rescan followed by a newer bound frame can carry it forward.
+        let before = lastObservation
+        let prior = visualFrame?.0
+        var pending = pointing
+        defer {
+            if !pending.isEmpty, mediaRequirement == .imageRequired, !allowWindowChange,
+               !hasSensitiveContent, !visualHold, !requiresHuman {
+                let current = lastObservationScope?.revalidatedAXScope(
+                    previous: prior?.scope, sameWindow: visualStream?.target == observedTarget,
+                    sameSurface: before?.scopeID == lastObservation?.scopeID)
+                pending.rescan(from: before, to: lastObservation, frame: prior, currentScope: current)
+                pointing = pending
+            }
+        }
         self.mediaRequirement = mediaRequirement
         visualFrame = nil
         lessonStatusVerified = false
@@ -1888,6 +1985,7 @@ public final class DesktopActionExecutor {
               authority.beginCommand(revision: revision, expiresAt: permit.expiresAt) else {
             return .refused("Execution expired, busy or awaiting verification")
         }
+        clearReferences()
         interruptedEdit = nil
         let sourceBundle = app?.bundleIdentifier ?? isolatedManipulation?.source?.identity.bundleID
         let repeated, askAboutTwin: Bool

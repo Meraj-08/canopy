@@ -248,15 +248,20 @@ enum GeneralAction {
             guard let confirm else {
                 return .refused(reason + " Canopy must ask first, and approvals are turned off.")
             }
-            if let refusal = identity?.before() {
-                return .refused(refusal.message + " Nothing was sent.", refresh: true)
-            }
-            // The identity scan can outlast the original AX handle and frame check.
-            // Reject a stale press before asking. A refreshed press still needs consent.
-            if action.kind == "ax_press", identity != nil {
-                let stillCurrent = current()
+            if let identity {
+                // The scan can outlast the original frame, selection or editor contents.
+                // A fresh target still needs its own approval.
+                let refusal = identity.before()
+                let stillCurrent = refusal == nil && current()
                 guard !Task.isCancelled, authority.activeRevision == turn, !authority.hasUnresolvedWrite else {
                     return .refused("Stopped before the action. Nothing was sent.")
+                }
+                guard let permit = action.permit, permit.cmdID == action.id,
+                      permit.expiresAt > Date().timeIntervalSince1970 else {
+                    return .refused("Action expired or stopped")
+                }
+                if let refusal {
+                    return .refused(refusal.message + " Nothing was sent.", refresh: true)
                 }
                 guard stillCurrent else {
                     return .refused("Control changed before the action", refresh: true)
