@@ -36,6 +36,8 @@ class PlanningTurn:
     scope: LiveScope
     providers: frozenset[str]
     still_current: Callable[[], bool]
+    # Recovery may inspect the same target again, never reuse its old proposal.
+    can_refresh: Callable[[], bool]
 
 
 class StaleProposal(RuntimeError):

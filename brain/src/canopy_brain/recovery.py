@@ -1305,6 +1305,21 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 and not session.observation_invalidated.is_set()
                 and (session.active_app, session.mode, session.scope_id) == (app, mode, scope))
 
+    async def refresh_controls(app, mode, scope, scoped: PlanningTurn | None) -> str | None:
+        """Discard a proposal and refresh only its original authorized target."""
+        nonlocal rejected
+        if rejected >= 2:
+            return "Layout kept changing during planning"
+        rejected += 1
+        if session.observation_invalidated.is_set() and not await inspect(app, mode, scope):
+            return "Could not refresh the authorized target"
+        if scoped and not scoped.can_refresh():
+            return "Planner scope changed during refresh"
+        record_turn_failure("stale", "Layout changed during planning")
+        history.append(dict(action="observe", app=app, status="stale",
+                            evidence="Layout changed. Use only current controls."))
+        return None
+
     try:
         async with asyncio.timeout(deadline) as task_timeout, AsyncExitStack() as cleanup:
             if resuming and (not task.resumable or cursor >= len(task.steps)
@@ -1449,6 +1464,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 except StaleProposal:
                     if session.stopped or task.status == "stopped":
                         return finish("stopped", "Stopped")
+                    if not turn.scoped or not turn.scoped.can_refresh():
+                        return finish("stale", "Planner scope changed")
+                    if revision != session.observation_id or session.observation_invalidated.is_set():
+                        if reason := await refresh_controls(app, mode, scope, turn.scoped):
+                            return finish("stale", reason)
+                        continue
                     if (session._subscription_snapshot() == snapshot and session.vision.revision != picture
                             and replans < MAX_REPLANS):
                         replans += 1
@@ -1504,15 +1525,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         or session.observed_window_id != observed_window):
                     return finish("stale", "Authorized target or mode changed during planning")
                 if revision != session.observation_id or session.observation_invalidated.is_set():
-                    # No action was issued. Inspect a local hold before using any new refs.
-                    if rejected >= 2:
-                        return finish("stale", "Layout kept changing during planning")
-                    rejected += 1
-                    if session.observation_invalidated.is_set() and not await inspect(app, mode, scope):
-                        return finish("stale", "Could not refresh the authorized target")
-                    record_turn_failure("stale", "Layout changed during planning")
-                    history.append(dict(action="observe", app=app, status="stale",
-                                        evidence="Layout changed. Use only current controls."))
+                    if reason := await refresh_controls(app, mode, scope, turn.scoped):
+                        return finish("stale", reason)
                     continue
                 if binding != session.current_capture_binding():
                     return finish("stale", "Capture binding changed during planning")

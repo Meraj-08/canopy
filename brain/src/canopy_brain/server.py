@@ -419,34 +419,44 @@ class BrainSession:
         sharing = self.sharing, self.screen_authorized, self.window_shared
         frame = self.latest_frame_seq, self.vision.revision
 
-        def current() -> bool:
+        def can_refresh() -> bool:
+            # AX invalidation drops the picture and closes local streams. It
+            # does not by itself revoke permission to inspect the same window.
             if (owner.cancelling() or self.stopped or task.status != "running"
                     or not self.general_act or self.mode != ExecutionMode.DRIVE
                     or not self.safety.drive_consent or not self.tracked_observations
                     or self.integration_mode != "canopy_uses_planner" or self.pending_effect or self.review
-                    or not scope.complete or self.observation_invalidated.is_set() or not binding.is_actionable
-                    or self._subscription_snapshot() != snapshot or self.current_capture_binding() != binding
+                    or not scope.complete or self.active_app != scope.app_id or self.scope_id != scope.scope_id
                     or self.target_app != target or (self.sharing, self.screen_authorized, self.window_shared) != sharing
-                    or frame != (self.latest_frame_seq, self.vision.revision)
-                    or self.is_visual_turn_blocked() or challenge_visible(self.elements)
+                    or not self.current_capture_binding().is_actionable or challenge_visible(self.elements)
                     or self.router is not router or router.adapters is not adapters or tuple(router.specs) != specs
                     or self.observed_window_id != scope.window_id or self.observed_display_id != scope.display_id):
                 return False
             if local:
+                return self.local_planner is local
+            return (self.live_bridge is bridge and bridge.epoch == epoch and bridge.scope() == scope
+                    and self.budget.record_spend is not None and not self.local_only and not self.egress.local_only_mode
+                    and (self.observation_invalidated.is_set() or bridge.allowed()))
+
+        def current() -> bool:
+            if (self.observation_invalidated.is_set() or self._subscription_snapshot() != snapshot
+                    or self.current_capture_binding() != binding or frame != (self.latest_frame_seq, self.vision.revision)
+                    or self.is_visual_turn_blocked() or not can_refresh()):
+                return False
+            if local:
                 # An AX-only observation needs no picture grant. Never infer
                 # permission to use pixels from an image requirement alone.
-                return (self.local_planner is local and self.local_scope is scope
+                return (self.local_scope is scope
                         and (not self.latest_frame_jpeg or self.screen_authorized and self.window_shared
                              and self.visual_binding_complete and self.frame_observation == self.observation_id))
-            return (self.live_bridge is bridge and bridge.epoch == epoch and bridge.scope() == scope
-                    and bridge.allowed() and self.budget.record_spend is not None)
+            return True
 
         if not current():
             if local:
                 self.close_local_planner()
                 raise StaleProposal
             return None
-        return PlanningTurn(local or bridge, scope, names, current)
+        return PlanningTurn(local or bridge, scope, names, current, can_refresh)
 
     def _scroll_target(self) -> str:
         if (not self.active_app or not (self.scope_id or self.observed_window_id)

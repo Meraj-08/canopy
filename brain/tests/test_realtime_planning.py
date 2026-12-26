@@ -31,6 +31,15 @@ class PlanningFixture(LiveFixture):
     async def result(self):
         return (await self.read("task.updated")).data["task"]
 
+    async def inspection(self):
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["kind"], "inspect")
+        return action["cmd_id"]
+
+    def inspected(self, cmd_id):
+        self.submit("action.result", cmd_id=cmd_id, ok=True, verified=True, evidence="Inspected.",
+                    dispatch_certainty="not_sent")
+
     def check_signature(self, action):
         permit = DispatchPermit(**action["permit"])
         verifier = PermitIssuer(secret=TOKEN.encode())
@@ -154,6 +163,54 @@ class HostedPlanning(PlanningFixture):
         await self.result()
         self.assertFalse(self.actions())
         self.assertEqual(len(self.bodies), 1)
+
+    async def test_unanswered_proposal_refreshes_controls(self):
+        await self.warm()
+        self.verdict = lambda turn: None
+        with patch.object(live, "PLAN_TIMEOUT_S", 0.1):
+            await self.ready()
+            await self.settle(lambda: self.hosted_turns)
+            self.submit("ax.invalidated")
+            cmd_id = await self.inspection()
+        self.hosts[0].answer(self.hosted_turns[0], "ax_press #1")
+        self.verdict = lambda turn: "ax_press #8"
+        self.observe(3, "refreshed", cmd_id=cmd_id, elements=[control(8, "Next")])
+        self.inspected(cmd_id)
+        action = (await self.read("action.execute")).data
+        self.check_signature(action)
+        self.assertEqual((action["element"], action["permit"]["frame_seq"]), (8, 3))
+        self.assertEqual([a["kind"] for a in self.actions()], ["inspect", "ax_press"])
+        self.assertEqual(shown(self.hosted_turns[-1]), [jpeg("refreshed")])
+        self.assertEqual(len(self.bodies), 1)
+
+    async def test_repeated_invalidations_cannot_loop_or_replay(self):
+        await self.warm()
+        self.verdict = lambda turn: None
+        await self.ready()
+        for index in range(3):
+            await self.settle(lambda: len(self.hosted_turns) == index + 1)
+            self.submit("ax.invalidated")
+            await self.settle(self.session.observation_invalidated.is_set)
+            self.hosts[0].answer(self.hosted_turns[index], "ax_press #1")
+            if index < 2:
+                cmd_id = await self.inspection()
+                self.observe(index + 3, f"refresh {index}", cmd_id=cmd_id)
+                self.inspected(cmd_id)
+        self.assertEqual((await self.result())["status"], "stale")
+        self.assertEqual([a["kind"] for a in self.actions()], ["inspect", "inspect"])
+        self.assertEqual(len(self.bodies), 1)
+
+    async def test_invalidation_with_consent_loss_cannot_inspect(self):
+        await self.warm()
+        self.verdict = lambda turn: None
+        await self.ready()
+        await self.settle(lambda: self.hosted_turns)
+        self.submit("ax.invalidated")
+        await self.settle(self.session.observation_invalidated.is_set)
+        self.session.safety.drive_consent = False
+        self.hosts[0].answer(self.hosted_turns[0], "ax_press #1")
+        self.assertEqual((await self.result())["status"], "stale")
+        self.assertFalse(self.actions())
 
     async def test_new_frame_supersedes_unfinished_proposal(self):
         await self.warm()
@@ -385,6 +442,66 @@ class LocalPlanning(PlanningFixture):
         self.assertEqual(starts, [0, 1, 2])  # Press, done, independent review.
         self.assertIn("Back", json.dumps(self.bodies[1]))
         self.assertIsNone(self.session.local_scope)
+
+    async def invalidate_and_refresh(self, **changes):
+        await asyncio.wait_for(self.arrived.wait(), 2)
+        self.arrived.clear()
+        self.submit("ax.invalidated")
+        cmd_id = await self.inspection()
+        self.observe(media_requirement="ax_sufficient", window_shared=False, screen_authorized=False,
+                     cmd_id=cmd_id, elements=[control(8, "Next")], **changes)
+        self.inspected(cmd_id)
+
+    async def test_refresh_replans_once_from_new_refs(self):
+        self.release.clear()
+        await self.begin_local()
+        await self.invalidate_and_refresh()
+        self.decide = lambda body: "ax_press #8"
+        self.release.set()
+        action = (await self.read("action.execute")).data
+        self.check_signature(action)
+        self.assertEqual(action["element"], 8)
+        self.assertEqual([a["kind"] for a in self.actions()], ["inspect", "ax_press"])
+        self.assertEqual(len(self.bodies), 2)
+
+    async def test_refresh_is_bounded(self):
+        self.release.clear()
+        await self.begin_local()
+        for _ in range(2):
+            await self.invalidate_and_refresh()
+        await asyncio.wait_for(self.arrived.wait(), 2)
+        self.submit("ax.invalidated")
+        self.assertEqual((await self.result())["status"], "stale")
+        self.assertEqual([a["kind"] for a in self.actions()], ["inspect", "inspect"])
+        self.assertEqual(len(self.bodies), 3)
+
+    async def assert_changed_target_stops(self, **changes):
+        self.release.clear()
+        await self.begin_local()
+        await self.invalidate_and_refresh(**changes)
+        self.assertEqual((await self.result())["status"], "stale")
+        self.assertEqual(len(self.bodies), 1)
+        self.assertEqual([a["kind"] for a in self.actions()], ["inspect"])
+
+    async def test_changed_display_after_refresh_stops(self):
+        await self.assert_changed_target_stops(display_id=2)
+
+    async def test_changed_window_after_refresh_stops(self):
+        await self.assert_changed_target_stops(window_id=8)
+
+    async def test_changed_app_after_refresh_stops(self):
+        await self.assert_changed_target_stops(active_app="com.apple.Notes")
+
+    async def test_stop_during_refresh_prevents_replanning(self):
+        self.release.clear()
+        await self.begin_local()
+        await asyncio.wait_for(self.arrived.wait(), 2)
+        self.submit("ax.invalidated")
+        await self.inspection()
+        self.submit("task.dismiss")
+        self.assertEqual((await self.result())["status"], "stopped")
+        self.assertEqual([a["kind"] for a in self.actions()], ["inspect"])
+        self.assertEqual(len(self.bodies), 1)
 
     async def test_image_requirement_does_not_grant_sharing(self):
         await self.connect(LOCAL_CAPS, local_planner_consent=True)
