@@ -4,7 +4,7 @@ import json
 import sys
 import unittest
 from importlib.util import find_spec
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from test_continuous_vision import APP, CAPABILITIES, TOKEN, jpeg
 from test_live_view import LIVE, PLANNER, LiveFixture, asked, shown
@@ -95,6 +95,7 @@ class HostedPlanning(PlanningFixture):
 
     async def test_declined_native_approval_never_replays(self):
         await self.warm(goal="Continue to the next page", elements=[control(1, "Send")])
+        before = self.session.router.before_planner_turn = AsyncMock()
         self.verdict = lambda turn: "ax_press #1"
         await self.ready()
         action = (await self.read("action.execute")).data
@@ -105,6 +106,7 @@ class HostedPlanning(PlanningFixture):
         self.assertEqual((await self.result())["status"], "failed")
         self.assertEqual(self.actions(), [action])
         self.assertEqual(len(self.hosted_turns), 1)
+        before.assert_awaited_once_with()
 
     async def test_no_fresh_observation_no_success_or_retry(self):
         await self.warm()
@@ -184,6 +186,7 @@ class HostedPlanning(PlanningFixture):
         await self.warm()
         self.verdict = lambda turn: None
         self.decide = lambda body: "ax_press #1"
+        before = self.session.router.before_planner_turn = AsyncMock()
         with patch.object(live, "PLAN_TIMEOUT_S", 0.05):
             await self.ready()
             action = (await self.read("action.execute")).data
@@ -193,6 +196,7 @@ class HostedPlanning(PlanningFixture):
         self.assertEqual((await self.result())["status"], "failed")
         self.assertEqual(len(self.bodies), 2)
         self.assertEqual(self.actions(), [action])
+        before.assert_awaited_once_with()
 
     async def test_credentials_in_model_reply_never_reach_the_desktop_or_feedback(self):
         await self.warm()
@@ -339,24 +343,34 @@ class LocalNegotiation(PlanningFixture):
 class LocalPlanning(PlanningFixture):
     launch = LocalNegotiation.launch
 
-    async def begin_local(self, **observation):
-        created = await self.connect(LOCAL_CAPS + ["planner.model.switch"], local_planner_consent=True)
-        self.assertIn(LOCAL_PLANNER_CAPABILITY, created.data["capabilities"])
+    async def begin_local(self, *, before_turn=None, **observation):
+        created = await self.connect(LOCAL_CAPS + ["planner.model.switch"], local_planner_consent=True,
+                                     revoked_tasks=[])
+        self.assertTrue(set(LOCAL_CAPS).issubset(created.data["capabilities"]))
+        self.assertIs(created.data["revocations_processed"], True)
+        self.assertNotIn("checker_company", created.data)
+        self.assertNotIn("live_provider", created.data)
         self.assertNotIn("planner.model.switch", created.data["capabilities"])
         self.assertIsNone(self.session.live_bridge)
+        self.session.router.before_planner_turn = before_turn
         self.observe(media_requirement="ax_sufficient", window_shared=False, screen_authorized=False, **observation)
         self.submit("input.text.append", text="Press Next")
 
     async def test_local_ax_only_uses_scoped_connection_then_independent_review(self):
         lines = iter(["ax_press #1", 'done "Finished"', "complete"])
         self.decide = lambda body: next(lines)
-        await self.begin_local()
+        # Local negotiation disables model switching. Instrument the same hook
+        # that the adapter inherits from this session's router.
+        starts = []
+        await self.begin_local(before_turn=AsyncMock(side_effect=lambda: starts.append(len(self.bodies))))
         planner = self.session.local_planner
         action = (await self.read("action.execute")).data
         self.check_signature(action)
         self.assertIsNotNone(self.session.local_scope)
         self.assertEqual(self.session.local_scope.provider, LOCAL)
         self.assertEqual(action["permit"]["frame_seq"], 0)
+        self.assertEqual(starts, [0])
+        self.assertNotIn("image_url", json.dumps(self.bodies))
         with patch.object(planner, "prepare_plan_lines", wraps=planner.prepare_plan_lines) as prepare:
             self.observe(media_requirement="ax_sufficient", window_shared=False, screen_authorized=False,
                          cmd_id=action["cmd_id"], elements=[control(7, "Back")])
@@ -368,6 +382,7 @@ class LocalPlanning(PlanningFixture):
         self.assertFalse(self.hosts)
         self.assertEqual(self.actions(), [action])
         self.assertEqual(len(self.bodies), 3)
+        self.assertEqual(starts, [0, 1, 2])  # Press, done, independent review.
         self.assertIn("Back", json.dumps(self.bodies[1]))
         self.assertIsNone(self.session.local_scope)
 

@@ -805,25 +805,30 @@ class _LiveTurn:
         audited = getattr(stream, "__func__", None) is ModelRouter.stream_plan_lines
         if audited:
             self.scoped = self.session.planning_turn(task)
-            source = None
-            if self.scoped:
+            if self.scoped is None:
+                source = await router.prepare_plan_lines(**params, on_submit=audit)
+            else:
                 turn = self.scoped
-                if not self.session.local_planner and router.before_planner_turn:
-                    await router.before_planner_turn()
+                fallback = None
+                if turn.planner is self.session.live_bridge:
+                    # Preparation resolves the turn hook once. The lazy stream
+                    # cannot submit or spend unless the live planner declines.
+                    fallback = await router.prepare_plan_lines(**params, on_submit=audit)
+                    stack.push_async_callback(fallback.aclose)
                     if not turn.still_current():
                         raise StaleProposal
-                # The hosted connection references only the latest admitted picture.
-                scoped_system = single_image_system if turn.planner is self.session.live_bridge else system
+                    # Hosted planning references only the latest admitted picture.
+                    system = single_image_system
+                # The local adapter prepares its own router and owns its hook.
                 source = await turn.planner.prepare_plan_lines(
-                    system=scoped_system.replace(ADVANCE_INSTRUCTIONS, ""), prompt=prompt,
+                    system=system.replace(ADVANCE_INSTRUCTIONS, ""), prompt=prompt,
                     frame_jpeg=frame, scope=turn.scope,
                     still_current=turn.still_current, on_submit=audit)
                 if source is None:
-                    if not turn.still_current() or self.session.local_planner:
+                    if fallback is None or not turn.still_current():
                         raise StaleProposal
                     self.scoped = None
-            if source is None:
-                source = await router.prepare_plan_lines(**params, on_submit=audit)
+                    source = fallback
             if router.has_subscription:
                 name, lines, elapsed = await router.collect_plan(source)
                 return name, self.batch_head(lines), elapsed
