@@ -30,6 +30,14 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             ?? MissingModelChecks() as any ModelChecking
     )
     private var settingsHost: SettingsHost?
+    private var reopening = false
+    private lazy var updates = UpdateCheckService(
+        defaults: liveSession.defaults, installer: UpdateInstaller.installed(),
+        networkAllowed: { [weak self] in
+            guard let self, self.productionE2ERunner == nil else { return false }
+            return !self.liveSession.preferences.unreadable && !self.liveSession.plannerLocalOnly
+        }
+    )
     private lazy var history = HistoryModel(store: liveSession.conversations)
     /// The app the user had open before Canopy came forward. Only to go back to it for the first task.
     private var lastApp: NSRunningApplication?
@@ -58,6 +66,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 let runner = ProductionE2ERunner(configuration: configuration, session: liveSession)
                 productionE2ERunner = runner
                 Task { await runner.run() }
+            } else {
+                Task { await updates.checkAutomaticallyIfDue() }
             }
         } catch {
             fputs("\(error.localizedDescription)\n", stderr)
@@ -94,6 +104,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        Task { await updates.checkAutomaticallyIfDue() }
         refreshReadiness()
     }
 
@@ -132,6 +143,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         assistant.stop()
         annotations.canvas.cancelActiveDrawing()
         liveSession.shutdownOnQuit()
+        if !reopening { updates.installOnQuit() }
     }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
@@ -211,6 +223,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                             "canopy-reopen", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath]
         // Without it Canopy would only quit.
         guard (try? helper.run()) != nil else { return }
+        reopening = true
         NSApp.terminate(nil)
     }
 
@@ -241,7 +254,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             conversationsDirectory: scratch, runHistoryDirectory: scratch, notesStore: InMemorySecretStore(), apiKeysStore: session.keychain)
         let host = SettingsHost(
             session: session, shortcut: shortcut, connections: connections, permissions: permissions, choices: choices,
-            login: OpenAtLoginService(), updates: UpdateCheckService(), removal: DataRemovalService(store: store),
+            login: OpenAtLoginService(), updates: updates, removal: DataRemovalService(store: store),
             hasActivity: { [telemetry] in telemetry.refresh(); return !telemetry.receipts.isEmpty })
         host.actions = .init(
             showPip: { [weak self] on in on ? self?.assistant.showCompact() : self?.assistant.hide() },

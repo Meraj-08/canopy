@@ -40,11 +40,18 @@ extension SettingsScreen {
         CardSection {
             SettingRow("Show the introduction again") { Button("Show introduction") { send(.introduction) } }
             RowDivider()
+            ToggleRow("Install updates automatically",
+                      detail: content.canInstallUpdates
+                        ? "Check GitHub daily when active. Download and verify stable releases when you quit."
+                        : "Requires a writable, Developer ID signed installation of Canopy.",
+                      isOn: $content.automaticUpdates)
+                .disabled(!content.canInstallUpdates || (content.localOnly && !content.automaticUpdates))
+            RowDivider()
             SettingRow("Updates", detail: content.updateNote) {
                 if content.checkingUpdate { BusyRing() }
                 if content.updateReady { Button("Open download page") { send(.openRelease) } }
                 else { Button("Check for updates") { send(.checkUpdates) }.disabled(content.checkingUpdate) }
-            }
+            }.disabled(content.localOnly)
             RowDivider()
             SettingRow("Help", detail: "How Pip works, and how to stop it") { Button("Open help") { send(.openHelp) } }
             RowDivider()

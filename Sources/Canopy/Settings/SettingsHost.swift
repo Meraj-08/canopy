@@ -151,7 +151,20 @@ final class SettingsHost: ObservableObject {
             nil
         }
         next.notes = session.appNotes.library.map { [$0.name] } ?? []
+        next.automaticUpdates = updates.automaticUpdates
+        next.canInstallUpdates = updates.canInstall
         next.updateNote = Self.words(updates.state)
+        if session.plannerLocalOnly {
+            next.updateNote = "Updates are paused while everything stays on this Mac."
+        } else if updates.automaticUpdates {
+            if case .updateAvailable(_, let release, _) = updates.state {
+                next.updateNote = release.hasInstallerAssets
+                    ? "Canopy will try to install \(release.version.displayString) when you quit."
+                    : "Version \(release.version.displayString) has no automatic download for this Mac."
+            } else if updates.state == .idle {
+                next.updateNote = "Automatic updates are on."
+            }
+        }
         next.checkingUpdate = updates.state == .checking
         if case .updateAvailable = updates.state { next.updateReady = true } else { next.updateReady = false }
         readModels(into: &next, saved: saved)
@@ -240,6 +253,10 @@ final class SettingsHost: ObservableObject {
         let old = content
         notice = nil
         if let failure = next.saveSharing(changedFrom: old, session: session) { notice = failure }
+        if next.automaticUpdates != old.automaticUpdates {
+            updates.setAutomaticUpdates(next.automaticUpdates)
+            if next.automaticUpdates { Task { await updates.checkAutomaticallyIfDue() } }
+        }
         if next.login != old.login { login.setEnabled(next.login) }
         if next.showPip != old.showPip {
             choices.setShowPip(next.showPip)
@@ -356,7 +373,7 @@ final class SettingsHost: ObservableObject {
                 notice = "Canopy can’t tell which company your saved model uses. Choose another model on the Model page."
                 return
             }
-            if on { connections.cancelOnlineChecks() }
+            if on { connections.cancelOnlineChecks(); updates.invalidateCheck() }
             save { $0.localOnly = on }
         case .goOnline(let shown):
             if !session.confirmOnline(shown) { notice = "Your models changed, so nothing was turned on. Try again." }

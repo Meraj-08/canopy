@@ -113,6 +113,7 @@ struct OpenAtLoginServiceTests {
 private final class FakeUpdateTransport: UpdateCheckTransport, @unchecked Sendable {
     var requestedURLs: [URL] = []
     var result: Result<UpdateHTTPResponse, Error>
+    var beforeResponse: (@MainActor @Sendable () -> Void)?
 
     init(result: Result<UpdateHTTPResponse, Error>) {
         self.result = result
@@ -120,6 +121,7 @@ private final class FakeUpdateTransport: UpdateCheckTransport, @unchecked Sendab
 
     func fetchLatestRelease(url: URL) async throws -> UpdateHTTPResponse {
         requestedURLs.append(url)
+        await beforeResponse?()
         return try result.get()
     }
 }
@@ -240,6 +242,147 @@ struct UpdateCheckServiceTests {
             }
             #expect(opened.isEmpty)
         }
+    }
+
+    private func feed(tag: String = "v1.10.0", prerelease: Bool = false, draft: Bool = false,
+                      page: String? = nil, files: [String] = ["SHA256SUMS", "Canopy-1.10.0-universal.dmg"]) -> FakeUpdateTransport {
+        let assets = files.map { name in
+            """
+            {"name":"\(name)","browser_download_url":"https://github.com/Meraj-08/canopy/releases/download/\(tag)/\(name)"}
+            """
+        }.joined(separator: ",")
+        let json = """
+        {"tag_name":"\(tag)","draft":\(draft),"prerelease":\(prerelease),
+         "html_url":"https://github.com/Meraj-08/canopy/releases/tag/\(page ?? tag)","assets":[\(assets)]}
+        """
+        return FakeUpdateTransport(result: .success(UpdateHTTPResponse(statusCode: 200, body: Data(json.utf8))))
+    }
+
+    @Test func onlyAuthenticatedInstallerBytesArePassedToTheShell() throws {
+        let helper = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: helper) }
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        try Data("abc".utf8).write(to: helper)
+        #expect(try UpdateInstaller.verifiedScript(at: helper, digest: digest) == "abc")
+        try Data("changed".utf8).write(to: helper)
+        #expect(throws: CocoaError.self) { try UpdateInstaller.verifiedScript(at: helper, digest: digest) }
+    }
+
+    @Test func optedInChecksThrottleAcrossLaunchesAndInstallOnceOnQuit() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = feed()
+        var launches = [String]()
+        var date = Date()
+        var online = true
+        func service(_ version: String = "1.9.0") -> UpdateCheckService {
+            UpdateCheckService(currentVersionString: version, transport: transport, now: { date },
+                               defaults: defaults, installer: UpdateInstaller { launches.append($0) },
+                               networkAllowed: { online })
+        }
+        let first = service()
+        await first.checkAutomaticallyIfDue()
+        #expect(transport.requestedURLs.isEmpty)
+        await first.checkForUpdates()
+        first.installOnQuit()
+        #expect(launches.isEmpty)
+        first.setAutomaticUpdates(true)
+        let app = service()
+        #expect(app.automaticUpdates)
+        online = false
+        await app.checkAutomaticallyIfDue()
+        #expect(transport.requestedURLs.count == 1)
+        online = true
+        await app.checkAutomaticallyIfDue()
+        await app.checkAutomaticallyIfDue()
+        await service().checkAutomaticallyIfDue()
+        #expect(transport.requestedURLs.count == 2)
+        online = false
+        app.installOnQuit()
+        online = true
+        date.addTimeInterval(86_400)
+        app.installOnQuit()
+        #expect(launches.isEmpty)
+        await app.checkAutomaticallyIfDue()
+        #expect(transport.requestedURLs.count == 3)
+        app.installOnQuit()
+        app.installOnQuit()
+        #expect(launches == ["v1.10.0"])
+        #expect(service("1.10.0").state == .idle)
+        app.setAutomaticUpdates(false)
+        #expect(!service().automaticUpdates)
+    }
+
+    @Test func rejectsUnstableMismatchedAndReplayedUpdates() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for transport in [feed(tag: "v2.0.0-rc.1"), feed(prerelease: true), feed(draft: true),
+                          feed(tag: "v1.10"), feed(page: "v1.11.0"), feed(tag: "v1.9.0+new"), feed(tag: "v1.8.0")] {
+            let app = UpdateCheckService(currentVersionString: "1.9.0", transport: transport, defaults: defaults,
+                                         installer: UpdateInstaller { _ in Issue.record("Unexpected handoff") })
+            app.setAutomaticUpdates(true)
+            await app.checkForUpdates()
+            app.installOnQuit()
+            if case .updateAvailable = app.state { Issue.record("Unexpected release") }
+        }
+    }
+
+    @Test func missingOrAmbiguousAssetsRemainManualOnly() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let dmg = "Canopy-1.10.0-universal.dmg"
+        for files in [[], [dmg], ["SHA256SUMS", dmg, dmg], ["SHA256SUMS", "Canopy-1.10.0-arm64-adhoc.dmg"]] {
+            let app = UpdateCheckService(currentVersionString: "1.0.0", transport: feed(files: files), defaults: defaults,
+                                         installer: UpdateInstaller { _ in Issue.record("Unexpected handoff") })
+            app.setAutomaticUpdates(true)
+            await app.checkForUpdates()
+            guard case .updateAvailable(_, let release, _) = app.state else {
+                Issue.record("Missing manual release page")
+                return
+            }
+            #expect(!release.hasInstallerAssets)
+            app.installOnQuit()
+        }
+    }
+
+    @Test func lateResponseCannotRequeueAfterOptOut() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = feed()
+        let app = UpdateCheckService(currentVersionString: "1.0.0", transport: transport, defaults: defaults,
+                                     installer: UpdateInstaller { _ in Issue.record("Unexpected handoff") })
+        app.setAutomaticUpdates(true)
+        transport.beforeResponse = { [weak app] in app?.setAutomaticUpdates(false) }
+        await app.checkAutomaticallyIfDue()
+        #expect(!app.automaticUpdates)
+        #expect(app.state == .idle)
+        app.installOnQuit()
+    }
+
+    @Test func optOutCancelsQueuedWorkAndFailedHandoffIsVisibleOnRelaunch() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var attempts = 0
+        let app = UpdateCheckService(currentVersionString: "1.0.0", transport: feed(), defaults: defaults,
+                                     installer: UpdateInstaller { _ in attempts += 1; throw CocoaError(.fileNoSuchFile) })
+        app.setAutomaticUpdates(true)
+        await app.checkForUpdates()
+        app.setAutomaticUpdates(false)
+        app.installOnQuit()
+        #expect(attempts == 0)
+        app.setAutomaticUpdates(true)
+        await app.checkForUpdates()
+        app.installOnQuit()
+        #expect(attempts == 1)
+        guard case .failed = app.state else { Issue.record("Missing launch error"); return }
+        let relaunched = UpdateCheckService(currentVersionString: "1.0.0", transport: feed(), defaults: defaults)
+        #expect(!relaunched.canInstall)
+        guard case .failed = relaunched.state else { Issue.record("Missing recovery message"); return }
     }
 
     @Test func handlesNoPublishedReleases404() async {

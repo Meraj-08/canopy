@@ -149,6 +149,8 @@ struct SettingsContent {
     var updateNote = ""
     var checkingUpdate = false
     var updateReady = false
+    var automaticUpdates = false
+    var canInstallUpdates = false
     /// Only show switches when the host has loaded the effective choices.
     var sharingSwitches = false
 

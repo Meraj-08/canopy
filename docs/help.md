@@ -44,6 +44,6 @@ You can manage permissions anytime in **System Settings > Privacy & Security**.
 
 ## Updates, source code, and removing Canopy
 
-- **Updates:** Canopy never checks for or installs updates automatically. When you click **Check for updates**, Canopy checks the latest release on GitHub (`https://github.com/Meraj-08/canopy/releases`) and opens the release page in your browser if you choose.
+- **Updates** are manual by default. In **Settings > General**, turn on **Install updates automatically** to check GitHub at most daily when Canopy becomes active and install verified stable updates after quitting. Turn it off before quitting to cancel. Local-only mode pauses updates. See [setup and recovery](setup.md#install-once-a-release-is-published).
 - **Source & issues:** [github.com/Meraj-08/canopy](https://github.com/Meraj-08/canopy) · [Report a problem](https://github.com/Meraj-08/canopy/issues).
 - **Remove data or uninstall:** Delete task history, app notes, or saved API keys separately in **Settings > Privacy**, or follow the Uninstall guide to remove all files, settings, Keychain entries, and macOS permissions.

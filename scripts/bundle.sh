@@ -1398,6 +1398,13 @@ make_dock_icon() (
     mv -f "$scratch/Canopy.icns" "$output"
 )
 
+stage_update_installer() {
+    local contents="$1/Contents" installer_sha
+    cp "$REPO_ROOT/install.sh" "$contents/Resources/install.sh"
+    installer_sha="$(shasum -a 256 "$contents/Resources/install.sh" | awk '{print $1}')"
+    plutil -insert CanopyInstallerSHA256 -string "$installer_sha" "$contents/Info.plist"
+}
+
 sign_path() {
     local target="$1"
     if [[ -n "${LOCAL_KEYCHAIN:-}" ]]; then
@@ -1513,6 +1520,7 @@ for name in Canopy FieldNotes; do
 PLIST
     if [[ "$name" == Canopy ]]; then
         mkdir -p "$bundle/Contents/Resources"
+        stage_update_installer "$bundle"
         cp Resources/hindi.gbnf Resources/Freefall-LICENSE.txt "$bundle/Contents/Resources/"
         make_dock_icon Resources/CanopyIcon.png "$bundle/Contents/Resources/Canopy.icns"
         plist="$bundle/Contents/Info.plist"

@@ -6,19 +6,21 @@
 
 > **No published release exists yet.** Until a release is published on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), `install.sh` exits with a clear message pointing back to [Build from source](#build-from-source).
 
-Once a release exists, install on **macOS 14+ (Apple silicon `arm64`)** without `sudo` or developer tools (Intel `x86_64` Macs should [build from source](#build-from-source) until an Intel release build is added):
+On **macOS 14+ (Apple silicon)**, start with a trusted copy of `install.sh`. Obtain the public ten-character Canopy Developer ID team ID from the maintainer through a trusted channel independent of the download and set `CANOPY_TEAM_ID` to it. Until that ID and a notarized, signed image are available, use the source build. Intel Macs need a matching Intel or universal image.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Meraj-08/canopy/main/install.sh | bash
+bash install.sh --team-id "${CANOPY_TEAM_ID:?Set the trusted public Canopy team ID}"
 ```
 
-Optional flags:
+Open `~/Applications/Canopy.app`. No developer tools or administrator privileges are needed. Later runs of `bash install.sh` can use the verified installed team. The installer requires the same bundle ID, team and designated requirement to preserve permission identity. macOS controls the actual grants.
 
-- `--version <tag>`: install a specific release tag (for example `v0.1.0`).
-- `--install-dir <dir>`: install into a different writable folder (default: `~/Applications`; never uses `sudo`).
-- `--dry-run`: resolve the release and asset name without installing.
+- Use `--version <tag>` for a specific newer version, including an explicit prerelease.
+- Use `--install-dir <dir>` for a different writable folder.
+- Use `--dry-run` to check for a matching asset without downloading or authenticating its contents.
 
-`install.sh` downloads only from `github.com/Meraj-08/canopy/releases`, verifies `SHA256SUMS` before mounting or copying, refuses to replace a running Canopy app or `canopy_brain` process silently, and keeps existing settings, history, and login Keychain items.
+In **Settings > General**, **Check for updates** lets you review a release. **Install updates automatically** is off by default. A writable Developer ID installation can check GitHub when Canopy opens or becomes active, at most once per day. When you quit, Canopy downloads and verifies a newer stable release, then installs it in place. Leave Canopy closed until the install finishes. Turning the switch off before quitting cancels the pending update. **Keep everything on this Mac** pauses checks and installation.
+
+If an update fails, check free disk space and close other Canopy copies. Check again in Settings or run the installer from a trusted checkout for a detailed error. See [recovery](packaging.md#installer-and-update-recovery). Settings, history and login Keychain items stay in place.
 
 **First-open steps for ad-hoc signed builds (`-adhoc.dmg`):** Developer ID signing and notarization are optional and stay off unless signing secrets are configured. On first open, right-click `Canopy.app` in Finder and choose **Open** (or use **System Settings > Privacy & Security > Open Anyway**). Grant **Accessibility** to `Canopy.app` (and **Screen Recording** only if you use window sharing).
 
