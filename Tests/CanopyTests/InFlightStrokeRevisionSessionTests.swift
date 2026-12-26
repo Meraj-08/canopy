@@ -1,0 +1,149 @@
+@testable import CanopyBrainClient
+import CoreGraphics
+import Foundation
+import Testing
+@testable import Canopy
+
+@MainActor
+@Suite("In-flight stroke revision session seam", .serialized)
+struct InFlightStrokeRevisionSessionTests {
+    private let target = InputTargetIdentity(
+        bundleID: "com.apple.freeform", pid: 4_201, windowID: 701,
+        windowBounds: CGRect(x: 100, y: 100, width: 900, height: 650),
+        documentPath: nil, requireDocumentIdentity: false, displayID: 1, captureGeneration: 8)
+    private let wave = [CGPoint(x: 220, y: 300), CGPoint(x: 500, y: 360), CGPoint(x: 780, y: 300)]
+
+    private func session() throws -> (LiveSessionController, () -> Void) {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.activeMode = .drive
+        session.taskStarted = true
+        session.isRunning = true
+        return (session, { defaults.removePersistentDomain(forName: domain) })
+    }
+
+    @Test func noActiveDrawingFallsBackToPauseReview() throws {
+        let (session, cleanup) = try session()
+        defer { cleanup() }
+        #expect(!session.admitsInFlightStrokeRevision)
+        #expect(session.handleLiveCorrection("Actually, a bit left", mode: .drive) == .handled)
+        #expect(!session.isRunning) // Existing revise path: no connection, so it stops safely.
+    }
+
+    @Test func replayTranscriptDuringRealDriverDispatch() async throws {
+        let (session, cleanup) = try session()
+        defer { cleanup() }
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        session.authority = gate
+        session.isLiveStreaming = true
+        defer { session.isLiveStreaming = false }
+        let transport = RecordingEventTransport()
+        let driver = LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false)
+        let surface = CanvasSurface(target: target, canvasBounds: target.windowBounds)
+        let request = CanvasRequest(surface: surface, operation: .drawStrokes(strokes: [wave]))
+        let onset = #"{"type":"live.stroke","session":"s","data":{"cmd_id":"a","seq":1}}"#
+        let final = #"{"type":"live.stroke","session":"s","data":{"cmd_id":"a","seq":1,"text":"Canopy, a bit lower"}}"#
+        #expect(BrainServerEvent.parse(jsonString: final, expectedSession: "other") == nil)
+        #expect(BrainServerEvent.parse(jsonString: final) == nil)
+        func deliver(_ wire: String) {
+            guard case .strokeTranscript(let id, let seq, let text) = BrainServerEvent.parse(
+                jsonString: wire, expectedSession: "s") else { Issue.record("Missing stroke event"); return }
+            session.receiveStrokeTranscript(command: id, sequence: seq, final: text)
+        }
+        var drags = 0
+        transport.onPost = { event, _ in
+            guard case .mouseDragged = event else { return }
+            drags += 1
+            switch drags {
+            case 1: deliver(final) // No onset
+            case 2: deliver(onset)
+            case 3:
+                #expect(gate.strokePlan?.revision == 0)
+                deliver(final)
+            case 4:
+                deliver(onset)
+                deliver(final)
+                #expect(gate.strokePlan?.revision == 1)
+            default: break
+            }
+        }
+        let result = await driver.performCanvas(request, commandID: "a", authority: gate,
+                                                verifyTarget: { target }, confirm: { _ in true })
+        #expect(result.ok && session.isRunning && session.correctionPhase == .idle)
+        #expect(session.statusLine == "Moving the rest of the drawing down.")
+        let original = CanvasStrokePlanner.streamingWaypoints(wave)
+        let shift = max(4, (wave[2].x - original[3].x) * 0.05)
+        let expectedTail = original.dropFirst(3).map { CGPoint(x: $0.x, y: $0.y + shift) }
+        var segments: [[CGPoint]] = []
+        var penDown = false
+        for event in transport.events {
+            switch event {
+            case .mouseDown(_, let point, _, _):
+                #expect(!penDown)
+                penDown = true
+                segments.append([point])
+            case .mouseDragged(_, let point, _):
+                try #require(penDown)
+                segments[segments.count - 1].append(point)
+            case .mouseUp(_, let point, _, _):
+                #expect(penDown && point == segments.last?.last)
+                penDown = false
+            default: break
+            }
+        }
+        #expect(!penDown && gate.strokePlan == nil)
+        #expect(segments == [Array(original.prefix(4)), expectedTail])
+        transport.onPost = { event, _ in
+            guard case .mouseDragged = event else { return }
+            deliver(onset)
+            deliver(final)
+            #expect(gate.strokePlan?.revision == 0)
+        }
+        let next = await driver.performCanvas(request, commandID: "b", authority: gate,
+                                              verifyTarget: { target }, confirm: { _ in true })
+        #expect(next.ok && gate.strokePlan == nil)
+    }
+
+    @Test func speechDuringApprovalPausesOnlyTheMatchingDispatch() throws {
+        let (session, cleanup) = try session()
+        defer { cleanup() }
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        session.authority = gate
+        session.isLiveStreaming = true
+        session.nativeActionPending = true
+        let action = try JSONDecoder().decode(DesktopAction.self, from: Data(
+            #"{"cmd_id":"a","kind":"canvas","args":{"canvas_op":"draw"}}"#.utf8))
+        gate.received(.execute(action))
+        session.receiveStrokeTranscript(command: "other", sequence: 1, final: nil)
+        #expect(session.isRunning && gate.isActive)
+        session.receiveStrokeTranscript(command: "a", sequence: 2, final: nil)
+        #expect(!gate.isActive && !session.isRunning)
+    }
+
+    @Test func staleSpeechCannotOverwriteTypedChangeOrBypassStop() throws {
+        let (session, cleanup) = try session()
+        defer { cleanup() }
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        session.authority = gate
+        let plan = ActiveStrokePlan(strokes: [wave], safeRect: target.windowBounds, commandID: "a")
+        gate.strokePlan = plan
+        session.receiveStrokeTranscript(command: "a", sequence: 1, final: nil)
+        session.isLiveStreaming = true
+        session.receiveStrokeTranscript(command: "a", sequence: 1, final: "Canopy, bigger")
+        session.receiveStrokeTranscript(command: "a", sequence: 2, final: nil)
+        session.receiveStrokeTranscript(command: "a", sequence: 2, final: "bigger")
+        #expect(plan.revision == 0)
+        session.receiveStrokeTranscript(command: "a", sequence: 3, final: nil)
+        #expect(session.correctionControlAvailable("Actually, a bit left"))
+        #expect(session.handleLiveCorrection("Actually, a bit left", mode: .drive) == .handled)
+        session.receiveStrokeTranscript(command: "a", sequence: 3, final: "Canopy, bigger")
+        #expect(plan.revision == 1 && session.correctionPhase == .idle && session.pendingCorrection == nil)
+        session.receiveStrokeTranscript(command: "a", sequence: 4, final: nil)
+        session.receiveStrokeTranscript(command: "a", sequence: 4, final: "Canopy, Stop")
+        #expect(!session.isRunning && !gate.isActive && plan.revision == 1)
+    }
+}

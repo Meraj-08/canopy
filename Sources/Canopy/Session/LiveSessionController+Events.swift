@@ -143,7 +143,7 @@ extension LiveSessionController {
                 productionE2EObserver?(.plannerActive(turnID: turnID, model: model))
             }
 
-        case .actionPause: return // Consumed by the socket reader during execution.
+        case .actionPause, .strokeTranscript: return // Consumed by the socket reader during execution.
         case .visionFrame: return // Handled first, above.
         case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
         case .appNotesBypassed:

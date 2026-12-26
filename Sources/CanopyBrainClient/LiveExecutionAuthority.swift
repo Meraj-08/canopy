@@ -56,6 +56,7 @@ public final class LiveExecutionAuthority: Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State())
     @MainActor private var interruptedEditSettlement: (() -> Bool)?
+    @MainActor package internal(set) weak var strokePlan: ActiveStrokePlan?
     public let mode: BrainExecutionMode
 
     public init(mode: BrainExecutionMode) {
@@ -149,6 +150,10 @@ public final class LiveExecutionAuthority: Sendable {
         default:
             break
         }
+    }
+
+    package func awaitingFirstWrite(of command: String) -> Bool {
+        state.withLock { $0.active && $0.unwrittenCommand == command }
     }
 
     func takeUnsentCorrectionCommand() -> String? {

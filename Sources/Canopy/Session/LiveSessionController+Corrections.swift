@@ -34,6 +34,7 @@ extension LiveSessionController {
     var admitsLiveCorrections: Bool { !external && lesson == nil && lessonResume == nil }
 
     func correctionControlAvailable(_ text: String) -> Bool {
+        if admitsInFlightStrokeRevision, StrokeRevisionParser.parse(text) != nil { return true }
         guard isRunning || pausedTask != nil || correctionPhase != .idle,
               let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) else {
             return false
@@ -44,6 +45,9 @@ extension LiveSessionController {
 
     func handleLiveCorrection(_ text: String, mode: BrainExecutionMode,
                               spoken: Bool = false) -> LiveCorrectionHandling {
+        if !spoken, !SpokenInterrupt.matches(text), let handled = handleTypedStrokeRevision(text, mode: mode) {
+            return handled
+        }
         guard mode == activeMode, correctionControlAvailable(text),
               let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) else {
             return .unrecognized

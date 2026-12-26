@@ -2864,7 +2864,35 @@ class CanopyBrainServer:
             pause_job = asyncio.create_task(settle_pause())
             return pause_job
 
+        # Only an opted-in local recording can revise a dispatched drawing. Bind speech
+        # at VAD onset, before STT can yield to a different command or a new target.
+        stroke_changes = False
+        stroke_command: str | None = None
+        stroke_sequence = 0
+
+        def drawing_command() -> str | None:
+            desktop = session.desktop
+            if (stroke_changes and session.mode == ExecutionMode.DRIVE and not current_lesson
+                    and session.mic_authorized and not session.stopped and not correction_paused
+                    and isinstance(desktop, DesktopDispatch) and desktop.pending
+                    and not desktop.pending[1].done() and worker and not worker.done()):
+                return desktop.drawing_command
+            return None
+
         async def settled_correction(text: str, context: VoiceContext) -> bool:
+            if stroke_command is not None:
+                # Consume a late final even if the original action has finished. It must
+                # never become another desktop request or change a subsequent drawing.
+                if stroke_command != drawing_command():
+                    return True
+                command, addressed = split_wake_prefix(text)
+                if (addressed and command.strip() and not context.evidence.rejection_reason()
+                        and len(text.encode()) <= 200 and not session.privacy.scrub_request(text)[1]):
+                    await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
+                                               "text": text.strip()})
+                else:
+                    await voice_feedback("Start with Canopy and repeat, or type the change.")
+                return True
             if not correction_paused:
                 return False
             if session.mic_authorized and not session.stopped:
@@ -2885,7 +2913,9 @@ class CanopyBrainServer:
                     await switch_result(model[0], "failed", code="cancelled")
 
         async def correction_interrupt() -> None:
-            if current_lesson:
+            if stroke_command is not None:
+                await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence})
+            elif current_lesson:
                 await interrupt()
             elif (worker and not worker.done()) or correction_paused:
                 if job := pause_for_correction():
@@ -2910,7 +2940,10 @@ class CanopyBrainServer:
         early_step: tuple[asyncio.Task, set[str], PreliminaryAction | None, str | None, int | None] | None = None
 
         def on_speech_start(started_ns: int) -> None:
-            nonlocal speech_start_ns, early_step
+            nonlocal speech_start_ns, early_step, stroke_command, stroke_sequence
+            stroke_command = drawing_command()
+            if stroke_command is not None:
+                stroke_sequence += 1
             speech_start_ns = started_ns
             early_step = None
 
@@ -2918,7 +2951,8 @@ class CanopyBrainServer:
             nonlocal early_step
             # The same fresh observation, permit and native checks as any spoken
             # command. Only an idle session that may act can start one early.
-            if (correction_paused or not session.mic_authorized or session.stopped or current_lesson or session.review is not None
+            if (stroke_command is not None or correction_paused or not session.mic_authorized
+                    or session.stopped or current_lesson or session.review is not None
                     or session.pending_effect or pending_model is not None
                     or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
                     or (worker and not worker.done())):
@@ -2949,7 +2983,8 @@ class CanopyBrainServer:
 
         async def voice_preliminary(action: PreliminaryAction) -> bool:
             nonlocal early_step
-            if (correction_paused or not session.mic_authorized or session.stopped or current_lesson
+            if (stroke_command is not None or correction_paused or not session.mic_authorized
+                    or session.stopped or current_lesson
                     or session.review is not None or session.pending_effect or pending_model is not None
                     or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
                     or (worker and not worker.done())):
@@ -3061,7 +3096,7 @@ class CanopyBrainServer:
                 preparation = None
 
         async def begin_voice(data: dict) -> None:
-            nonlocal voice, preparation
+            nonlocal voice, preparation, stroke_changes
             selected = None
             try:
                 if self.host not in LOOPBACK_HOSTS:
@@ -3103,6 +3138,8 @@ class CanopyBrainServer:
                                and data.get("review_draft") is True and session.local_only
                                and session.mode != ExecutionMode.DRIVE)
             can_preliminary = refresh_voice and isinstance(recognizer, (LocalWhisperSTT, WhisperCppServerSTT))
+            stroke_changes = bool(selected and data.get("live_corrections") is True
+                                  and data.get("stroke_revisions") is True)
             voice = VoiceInput(
                 session.live,
                 on_command=voice_command,
