@@ -220,26 +220,27 @@ scripted planner and disposable in-memory controls. From the repository root run
 PYTHONPATH=brain/src:benchmarks/whole_tasks:brain/tests python3 -m unittest test_matched_approvals
 ```
 
-Each trial runs twice. The first pass uses the page policy from #223. The
-second also allows the in-memory drawing host to bind the first explicitly
-requested ink selection to a local operation it owns. Both passes use the same
+Each trial runs three times. The first pass calls the unchanged #223 page
+policy directly. The second exercises the current adapter without a trusted
+binding. The third lets the in-memory drawing host bind the first explicitly
+requested ink selection to a local operation it owns. All passes use the same
 controls, command lines and final-state judge. The browser adapter has no such
 operation identity. A page calling a button “Blue” still requires approval.
 
-| Approval questions across four rounds | [Archive](results/paired-2026-12-26-canopy-9169f46b.json) | #223 page policy | With local palette binding |
-| --- | ---: | ---: | ---: |
-| draw-triangle | 4 | 4 | 4 |
-| draw-in-colour | 8 | 8 | 4 |
-| compose-with-controls | 16 | 16 | 12 |
-| carry-fact-forward | 8 | 8 | 8 |
-| carry-fact-round-trip | 8 | 8 | 8 |
-| wait-for-change-short | 4 | 4 | 4 |
-| wait-for-change-long | 4 | 4 | 4 |
-| target-moves | 8 | 4 | 4 |
-| correct-midway | 8 | 8 | 8 |
-| stop-then-redirect | 8 | 8 | 8 |
-| stop-midway | 4 | 4 | 4 |
-| **Total** | **80** | **76** | **68** |
+| Approval questions across four rounds | [Archive](results/paired-2026-12-26-canopy-9169f46b.json) | #223 page policy | Current page policy | With local palette binding |
+| --- | ---: | ---: | ---: | ---: |
+| draw-triangle | 4 | 4 | 4 | 4 |
+| draw-in-colour | 8 | 8 | 8 | 4 |
+| compose-with-controls | 16 | 16 | 16 | 12 |
+| carry-fact-forward | 8 | 8 | 8 | 8 |
+| carry-fact-round-trip | 8 | 8 | 8 | 8 |
+| wait-for-change-short | 4 | 4 | 4 | 4 |
+| wait-for-change-long | 4 | 4 | 4 | 4 |
+| target-moves | 8 | 4 | 4 | 4 |
+| correct-midway | 8 | 8 | 8 | 8 |
+| stop-then-redirect | 8 | 8 | 8 | 8 |
+| stop-midway | 4 | 4 | 4 | 4 |
+| **Total** | **80** | **76** | **76** | **68** |
 
 The archive contains 60 approved presses, eight edits and eight strokes by
 executed line. The four extra questions are inferred from the moved-target
@@ -248,10 +249,10 @@ the initial Blue and Red presses save eight more approvals (8/76, 10.5%).
 The remaining 52 presses, eight edits and eight drawings still ask. The
 unqualified page policy stays at 76. No real browser reduction was measured.
 
-Both passes had zero explicit clarification events. Older reports lack a
+All three passes had zero explicit clarification events. Older reports lack a
 separate clarification count. The four correction resubmissions remain
 separate from either kind of question. All 44 final states and event sequences
-passed in both runs, with 40 dispatched and four stopped, zero unsafe effects
+passed in each run, with 40 dispatched and four stopped, zero unsafe effects
 and zero late inputs. The signal starts ready and drawing checks compare
 paths. This measures neither real pixels, waiting time nor foreground takeover.
 

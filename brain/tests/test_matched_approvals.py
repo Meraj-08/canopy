@@ -239,13 +239,20 @@ class MatchedApprovalTests(unittest.IsolatedAsyncioTestCase):
             task = TASKS[design["task"]]
             self.assertEqual((task.category, task.goal), (design["category"], design["goal"]))
         expected = {"compose-with-controls": "Red", "draw-in-colour": "Blue"}
-        counts = [Counter(), Counter()]
-        resubmissions = [0, 0]
+        variants = ("#223 page policy", "current page policy", "local palette")
+        counts = [Counter() for _ in variants]
+        resubmissions = [0 for _ in variants]
         for row in baseline():
             task = TASKS[row["task"]]
-            for index, qualified in enumerate((False, True)):
-                with self.subTest(task=task.id, round=row["round"], qualified=qualified):
+            for index, variant in enumerate(variants):
+                with self.subTest(task=task.id, round=row["round"], variant=variant):
+                    qualified = variant == "local palette"
                     app = MemoryApp(task, qualified=qualified)
+                    if variant == "#223 page policy":
+                        # Bypass the fixture's optional local policy. Use the
+                        # unchanged RealWorld decisions and dispatch directly.
+                        app.risk = bench.RealWorld.risk.__get__(app)
+                        app.apply = bench.RealWorld.apply.__get__(app)
                     reader = StrokeReader(app, task) if task.path else app
                     app.observe()
                     out = await bench.run_canopy(task, app, reader, bench.Setup({}, timeout=20))
@@ -270,9 +277,11 @@ class MatchedApprovalTests(unittest.IsolatedAsyncioTestCase):
                         else:
                             self.assertIs(step["approved"], True)
                             counts[index][kind] += 1
-        self.assertEqual(resubmissions, [4, 4])
-        self.assertEqual(counts, [dict(ax_press=60, ax_set=8, canvas=8), dict(ax_press=52, ax_set=8, canvas=8)])
-        print("44 matched in-memory trials, approval questions by action:", *map(dict, counts))
+        self.assertEqual(resubmissions, [4, 4, 4])
+        page = dict(ax_press=60, ax_set=8, canvas=8)
+        self.assertEqual(counts, [page, page, dict(ax_press=52, ax_set=8, canvas=8)])
+        for variant, questions in zip(variants, counts, strict=True):
+            print(variant, "44 trials,", questions.total(), "approvals", dict(questions))
 
     async def test_moved_target_is_rejected_before_asking(self):
         task = TASKS["target-moves"]

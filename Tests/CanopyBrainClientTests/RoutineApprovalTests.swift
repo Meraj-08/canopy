@@ -53,6 +53,23 @@ struct RoutineApprovalTests {
         return (questions, writes)
     }
 
+    @Test func requestedViewIsSpentEvenOnGrantMismatchOrCancellation() throws {
+        let grant = UUID()
+        var pending = QuietMenu.PendingView()
+        let request = try #require(QuietMenu.RequestedView("show markup toolbar", observation: UUID(), revision: 1))
+        for wrong in [UUID(), nil] {
+            pending.bind(request, grantID: grant)
+            #expect(pending.take(grantID: wrong) == nil)
+            #expect(pending.take(grantID: grant) == nil)
+        }
+        pending.bind(request, grantID: grant)
+        pending.clear()
+        #expect(pending.take(grantID: grant) == nil)
+        pending.bind(request, grantID: grant)
+        #expect(pending.take(grantID: grant)?.label == request.label)
+        #expect(pending.take(grantID: grant) == nil)
+    }
+
     @Test func requestedViewBudget() async throws {
         let observation = UUID(), now = ContinuousClock.now
         for direction in ["Show", "Hide"] {

@@ -708,6 +708,7 @@ public final class DesktopActionExecutor {
 
     @discardableResult
     public func revokeCaptureScope() -> UInt64 {
+        requestedView.clear()
         visualFrame = nil
         captureGeneration &+= 1
         scopeRevoked = true
@@ -718,6 +719,7 @@ public final class DesktopActionExecutor {
     public func invalidateIfScopeChanged(currentScope: WindowCaptureScope) -> CaptureInvalidationReason? {
         guard let boundScope else { return .scopeRevoked }
         if let reason = boundScope.invalidationReason(comparedTo: currentScope) {
+            requestedView.clear()
             captureGeneration &+= 1
             if reason == .scopeRevoked {
                 scopeRevoked = true
@@ -867,6 +869,7 @@ public final class DesktopActionExecutor {
         self.mediaRequirement = mediaRequirement
         visualFrame = nil
         lessonStatusVerified = false
+        requestedView.clear()
         binding = UUID()
         captureGeneration &+= 1
         let previousHandles = handles
@@ -1575,18 +1578,20 @@ public final class DesktopActionExecutor {
 
     public func resetVisualHold() { visualHold = false }
 
-    private var requestedView: QuietMenu.RequestedView?
+    private var requestedView = QuietMenu.PendingView()
 
-    package func bindRequestedView(_ request: String, target: DesktopTarget) {
-        requestedView = nil
+    package func clearRequestedView() { requestedView.clear() }
+
+    package func bindRequestedView(_ request: String, target: DesktopTarget, grantID: UUID) {
+        requestedView.clear()
         guard generalActions, authority?.mode == .drive, let revision = authority?.activeRevision,
               target.bundle == "com.apple.Preview", diagnosticObservation(background: false) == target,
               observationCurrent(binding), !hasSensitiveContent else { return }
-        requestedView = QuietMenu.RequestedView(request, observation: binding, revision: revision)
+        requestedView.bind(QuietMenu.RequestedView(request, observation: binding, revision: revision), grantID: grantID)
     }
 
     package func clearNewDocumentBinding() {
-        requestedView = nil
+        requestedView.clear()
         createdDocument = nil
         madeDocument = nil
         madeFolder = nil
@@ -1662,6 +1667,7 @@ public final class DesktopActionExecutor {
     private var editLease: EditLease?
 
     public func clearReview() {
+        requestedView.clear()
         editLease = nil
         if captureHeld {
             _ = releaseCaptureHold()
@@ -1988,8 +1994,7 @@ public final class DesktopActionExecutor {
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                         grant: ExecutionBroker.Grant? = nil) async -> DesktopResult {
         // Consume even on refusal, another action, Stop or an invalid permit.
-        let view = requestedView
-        requestedView = nil
+        let view = requestedView.take(grantID: grant?.id)
         guard let authority, authority.mode == mode, let revision = authority.activeRevision else {
             clearReview()
             return .refused("Execution revoked")

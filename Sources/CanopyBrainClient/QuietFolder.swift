@@ -76,6 +76,23 @@ struct MadeFolder: Equatable, Sendable {
 /// Menu items and exact controls that may run without a question, by app, menu and full title.
 /// Similar titles are different commands: "New Folder with Selection" moves files.
 enum QuietMenu {
+    /// A reused connection must not carry intent into another broker grant.
+    struct PendingView {
+        private var pending: (grantID: UUID, view: RequestedView)?
+
+        mutating func bind(_ view: RequestedView?, grantID: UUID) {
+            pending = view.map { (grantID, $0) }
+        }
+
+        mutating func clear() { pending = nil }
+
+        mutating func take(grantID: UUID?) -> RequestedView? {
+            defer { clear() }
+            guard let pending, pending.grantID == grantID else { return nil }
+            return pending.view
+        }
+    }
+
     /// Only a local typed submission can create this. Retain no request text.
     /// The observation identifies the app instance, window and document.
     struct RequestedView {

@@ -291,8 +291,9 @@ extension LiveSessionController {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else {
                     if typed, mode == .drive, !external, !liveEnabled, !micEnabled, !localReview,
-                       !conversations.isPrivate, notes == nil, correction == nil, let target {
-                        executor?.bindRequestedView(trimmed, target: target)
+                       !conversations.isPrivate, notes == nil, correction == nil, let target, let grant {
+                        try Task.checkCancellation()
+                        executor?.bindRequestedView(trimmed, target: target, grantID: grant.id)
                     }
                     try await appNotes.sendTask(
                         trimmed, on: conn,
@@ -314,6 +315,7 @@ extension LiveSessionController {
                         },
                         isPrivate: { [weak self] in self?.conversations.isPrivate != false || self?.external == true },
                         willAttach: { [weak self] name in
+                            self?.executor?.clearRequestedView()
                             self?.markAppNotesAttached(to: requestedTurn, appName: name)
                         },
                         revoke: { [weak self] in
@@ -322,9 +324,14 @@ extension LiveSessionController {
                                                interrupted: true)
                         }
                     )
+                    if Task.isCancelled, requestedGeneration == generation, currentTurn === requestedTurn {
+                        executor?.clearRequestedView()
+                    }
                 }
             } catch {
-                guard requestedGeneration == generation, currentTurn === requestedTurn, correctionPhase == .idle else { return }
+                guard requestedGeneration == generation, currentTurn === requestedTurn else { return }
+                executor?.clearRequestedView()
+                guard correctionPhase == .idle else { return }
                 if backgroundSchedule.running {
                     return emergencyStop(reason: "Queue stopped before submission. Check the window and connection.")
                 }
