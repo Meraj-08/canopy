@@ -135,6 +135,24 @@ struct LocalPlannerSessionTests {
         }
     }
 
+    @Test func localAdmissionRequiresGeneralDriveAndOverridesBackgroundExecution() async throws {
+        try await withSession { session in
+            try #require(session.setLocalPlanner(true))
+            let native = DesktopActionExecutor(ownerToken: "fixture", authority: LiveExecutionAuthority(mode: .drive))
+            #expect(!session.admitLocalPlanner(native, mode: .drive))
+            native.generalActions = true
+            native.worksBehind = true
+            #expect(session.admitLocalPlanner(native, mode: .drive))
+            #expect(native.generalActions && !native.worksBehind)
+            #expect(!session.admitLocalPlanner(native, mode: .background))
+            session.external = true
+            #expect(!session.admitLocalPlanner(native, mode: .drive))
+            session.external = false
+            try #require(session.setLocalPlanner(false))
+            #expect(!session.admitLocalPlanner(native, mode: .drive))
+        }
+    }
+
     @Test(arguments: ["provider", "reservation", "revocation"])
     func unexpectedEventsStopBeforeRoutingOrApproval(_ event: String) async throws {
         try await withSession { session in

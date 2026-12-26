@@ -423,14 +423,13 @@ extension LiveSessionController {
             native.generalActions = DesktopActionExecutor.allowsGeneralActions(
                 requested: general && generalAccess(localOwner: localOwner).sessionAllowed, granted: granted,
                 paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
-            // Never downgrade a local handshake or let its executor work behind another app.
-            if localPlanner && (!native.generalActions || !localPlannerChosen || localPlannerRefusal(for: mode) != nil) {
+            native.worksBehind = native.generalActions && !negotiation.mediaFirst
+            // A partial echo may already have enabled the general planner.
+            // Never install a narrow executor on that session.
+            if localPlanner && !admitLocalPlanner(native, mode: mode) {
                 await candidate.stopAndDisconnect()
                 throw CancellationError()
             }
-            native.worksBehind = native.generalActions && !negotiation.mediaFirst && !localPlanner
-            // A partial echo may already have enabled the general planner.
-            // Never install a narrow executor on that session.
             if negotiation.retryLimited(requested: general, admitted: native.generalActions) {
                 try await candidate.discardGeneralHandshake()
                 guard canInstallConnection(gate) else { throw CancellationError() }

@@ -62,6 +62,13 @@ extension LiveSessionController {
         return general && !backgroundSchedule.running
     }
 
+    /// Apply after general executor setup and before any limited retry.
+    func admitLocalPlanner(_ native: DesktopActionExecutor, mode: BrainExecutionMode) -> Bool {
+        native.worksBehind = false
+        return native.generalActions && mode == .drive && !external && !backgroundSchedule.running &&
+            localPlannerChosen && localPlannerRefusal(for: mode) == nil
+    }
+
     func localPlannerSettingsChanged(from old: Preferences.Record, to next: Preferences.Record) -> Bool {
         guard old.localPlannerConsent == true || next.localPlannerConsent == true else { return false }
         return old.localPlannerConsent != next.localPlannerConsent || old.providerChain != next.providerChain ||
