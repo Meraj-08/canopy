@@ -224,3 +224,54 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
         await session.run_task(QUESTION)
         self.assertEqual(len(session.telemetry.samples), 2)
         self.assertEqual(self.export(session), [])
+
+    async def test_subscription_model_mismatch_never_counts_setup_as_inference(self):
+        from canopy_brain import subscription_codex
+        if __package__:
+            from .test_subscription_codex import FakeCodexTransport, make_standard_handler, _verified_billing_fixture
+        else:
+            from test_subscription_codex import FakeCodexTransport, make_standard_handler, _verified_billing_fixture
+
+        handler, state = make_standard_handler(thread_model_override="gpt-5.4-mini")
+
+        async def spawn(binary, env, cwd):
+            return FakeCodexTransport(handler)
+
+        host = subscription_codex.make_adapter("codex-acp", binary_path="/bin/codex", transport_factory=spawn)
+        session = fixture(lambda _: self.fail("Unexpected HTTP"), "codex-acp:gpt-5.4")
+        session.router.subscription_allow_cloud = True
+        self.enterContext(patch.object(type(host), "_read_rate_limits", _verified_billing_fixture))
+        with patch("canopy_brain.subscription.make_adapter", return_value=host):
+            result = await session.run_task(QUESTION)
+        self.assertEqual(result["provider_error"], "model_pin_unverified")
+        self.assertEqual(state["turn_starts"], [])
+        self.assertEqual(self.export(session), [])
+
+    async def test_subscription_quota_fallback_only_exports_confirmed_inventory(self):
+        from canopy_brain.subscription import SubscriptionError
+        if __package__:
+            from .test_subscription_runtime import PRIMARY, SECONDARY, adapter
+        else:
+            from test_subscription_runtime import PRIMARY, SECONDARY, adapter
+
+        for during_setup in (True, False):
+            with self.subTest(during_setup=during_setup):
+                primary = adapter(PRIMARY, quota_available=not during_setup)
+                if not during_setup:
+                    primary.complete.side_effect = SubscriptionError("quota_exhausted", "Unknown send")
+                backup = adapter(SECONDARY)
+                session = fixture(lambda _: self.fail("Unexpected HTTP"), PRIMARY + ":model", SECONDARY + ":model")
+                session.router.subscription_allow_cloud = True
+                session.router.subscription_allow_fallback = True
+                hosts = {PRIMARY: primary, SECONDARY: backup}
+                with patch("canopy_brain.subscription.make_adapter", side_effect=hosts.__getitem__):
+                    await session.run_task(QUESTION)
+                backup.complete.assert_awaited_once()
+                if during_setup:
+                    primary.complete.assert_not_awaited()
+                    calls, = self.export(session)
+                    self.assertEqual([call["model"] for call in calls], [SECONDARY + ":model"])
+                    self.assertIsNone(calls[0]["usage"])
+                else:
+                    primary.complete.assert_awaited_once()
+                    self.assertEqual(self.export(session), [])

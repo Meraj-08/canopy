@@ -1599,6 +1599,7 @@ class ModelRouter:
             if capture is not None:
                 capture.pending += 1
             submitted = False
+            subscription_confirmed = False
             output_chars = 0
             count = 0
             usage: tuple[int, int, int, int] | None = None
@@ -1623,11 +1624,8 @@ class ModelRouter:
                     except Exception:
                         raise EgressViolation("Planner submission audit failed") from None
                 submitted = True
-                if capture is not None and not is_sse:
-                    if is_subscription:
-                        capture.sent(name)
-                    else:
-                        capture.complete = False
+                if capture is not None and not (is_sse or is_subscription):
+                    capture.complete = False
                 if managed_billing:
                     self.budget.provider_managed_attempts += 1
 
@@ -1678,6 +1676,11 @@ class ModelRouter:
                             before_prompt=before_prompt, allow_cloud=self.subscription_allow_cloud,
                             managed_billing=managed_billing,
                         )
+                    # before_prompt precedes host-side model and billing checks.
+                    # A returned reply confirms inference even if parsing fails.
+                    if capture is not None:
+                        capture.sent(name)
+                        subscription_confirmed = True
                     fragment(output)
                     lines = [line.strip() for line in output.splitlines() if line.strip()]
                     if len(lines) > _MAX_LINES:
@@ -1786,6 +1789,8 @@ class ModelRouter:
                     raise RuntimeError(f"Planner failed ({type(exc).__name__})") from None
             finally:
                 if capture is not None:
+                    if is_subscription and submitted and not subscription_confirmed:
+                        capture.complete = False
                     capture.pending -= 1
                 timing["completed_ns"] = time.monotonic_ns()
                 self.last_timing = timing
