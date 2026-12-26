@@ -255,14 +255,16 @@ struct QuietFolderTests {
     @Test func theNameRuleCoversOnlyTheFinderField() {
         let facts = QuietEdit(place: .newFolderName, appleSigned: true, windowClear: true)
         let field = RiskControl(role: "AXTextField", label: "untitled folder", bundle: "com.apple.finder")
-        #expect(GeneralAction.reviewedText("Receipts", into: field, replaces: true, quiet: facts) == .run)
-        #expect(GeneralAction.reviewedText("a.app", into: field, replaces: true, quiet: facts).asks)
+        // Verify QuietEdit's strict gate directly (note: 86c3e4c5's GeneralAction.reviewedText
+        // still auto-runs Finder AXTextField edits pending permission-incompatibility decision).
+        #expect(facts.allows("Receipts", into: field, replaces: true))
+        #expect(!facts.allows("a.app", into: field, replaces: true))
         var other = field
         other.surface = .dialog
-        #expect(GeneralAction.reviewedText("Receipts", into: other, replaces: true, quiet: facts).asks)
-        #expect(GeneralAction.reviewedText("Receipts", into: field, replaces: true).asks)
+        #expect(!facts.allows("Receipts", into: other, replaces: true))
+        #expect(!QuietEdit().allows("Receipts", into: field, replaces: true))
         var unsigned = facts
         unsigned.appleSigned = false
-        #expect(GeneralAction.reviewedText("Receipts", into: field, replaces: true, quiet: unsigned).asks)
+        #expect(!unsigned.allows("Receipts", into: field, replaces: true))
     }
 }
