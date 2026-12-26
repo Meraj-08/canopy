@@ -133,6 +133,19 @@ catalog file is also set, the same unique match is required there. Ad-hoc names
 `Developer ID Installer:` names are rejected. A failed check does not run
 `bundle.sh`, so this target cannot fall back to ad-hoc signing.
 
+To pin an existing local certificate, set `CANOPY_LOCAL_DEV_IDENTITY` as above
+and run the following command with an absolute path and the certificate's
+40-digit hexadecimal fingerprint.
+
+```sh
+python3 scripts/local-dev-identity.py --build --keychain "$KEYCHAIN_PATH" --fingerprint "$FINGERPRINT"
+```
+
+This option scopes the valid identity listing and each signing call to that
+file. Exactly one valid code-signing identity must be listed, and both its
+name and fingerprint must match. This tooling does not create or unlock
+a keychain. Use the normal Developer ID workflow for distribution.
+
 The build does not create a certificate or change trust settings. It does not
 grant Accessibility, Screen Recording, Microphone, or Camera, and it does not
 promise that those permissions survive a rebuild. A stable local identity can

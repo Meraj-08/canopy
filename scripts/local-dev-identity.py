@@ -30,7 +30,7 @@ PRODUCTION_PREFIXES = (
 )
 DEFAULT_ENUMERATOR = ["security", "find-identity", "-p", "codesigning", "-v"]
 ENUMERATOR_ARGS = ["find-identity", "-p", "codesigning", "-v"]
-IDENTITY_LINE = re.compile(r'\s*\d+\)\s+[0-9A-Fa-f]+\s+"([^"\r\n]*)"\s*')
+IDENTITY_LINE = re.compile(r'\s*\d+\)\s+([0-9A-Fa-f]+)\s+"([^"\r\n]*)"\s*')
 SUMMARY_LINE = re.compile(r"\s*\d+ valid identities found\s*")
 
 
@@ -167,17 +167,17 @@ def enumerator_argv() -> list[str]:
     return [str(program), *ENUMERATOR_ARGS]
 
 
-def parse_enumerated(text: str) -> list[str]:
-    identities: list[str] = []
+def parse_enumerated(text: str) -> list[tuple[str, str]]:
+    identities = []
     for line in text.splitlines():
         if line.strip() == "":
             continue
         matched = IDENTITY_LINE.fullmatch(line)
         if matched:
-            name = matched.group(1)
+            fingerprint, name = matched.groups()
             if name == "":
                 die(6, "local dev identity enumeration failed")
-            identities.append(name)
+            identities.append((name, fingerprint.upper()))
             continue
         if SUMMARY_LINE.fullmatch(line):
             continue
@@ -185,8 +185,13 @@ def parse_enumerated(text: str) -> list[str]:
     return identities
 
 
-def enumerate_identities() -> list[str]:
+def enumerate_identities(keychain: str | None) -> list[tuple[str, str]]:
     argv = enumerator_argv()
+    if keychain is not None:
+        path = Path(keychain)
+        if not path.is_absolute() or path.is_symlink() or not path.is_file():
+            die(6, "local dev keychain must be an absolute, regular file")
+        argv.append(keychain)
     try:
         result = subprocess.run(argv, capture_output=True, check=False)
     except OSError:
@@ -214,9 +219,11 @@ def bundle_script() -> Path:
     return executable_file(override, "bundle path")
 
 
-def run_verified_build(identity: str) -> None:
-    enumerated = enumerate_identities()
-    require_unique(identity, enumerated, "listed identities")
+def run_verified_build(identity: str, keychain: str | None, fingerprint: str | None) -> None:
+    enumerated = enumerate_identities(keychain)
+    require_unique(identity, [name for name, _ in enumerated], "listed identities")
+    if keychain is not None and enumerated != [(identity, fingerprint)]:
+        die(4, "dedicated keychain must have exactly one valid identity matching the name and fingerprint")
     catalog_path = pick(None, "CANOPY_LOCAL_DEV_IDENTITIES_FILE", required=False)
     if catalog_path is not None:
         require_unique(identity, load_catalog(catalog_path), "catalog")
@@ -224,10 +231,13 @@ def run_verified_build(identity: str) -> None:
     if identity.casefold() in AD_HOC_NAMES or identity.startswith(PRODUCTION_PREFIXES):
         die(5, "local dev identity is rejected")
     env = os.environ.copy()
-    env["CANOPY_SIGN_IDENTITY"] = identity
+    command = [str(script)]
+    if keychain is not None:
+        command.extend(["--local-keychain", keychain])
+    env["CANOPY_SIGN_IDENTITY"] = fingerprint or identity
     print("local dev identity verified", file=sys.stderr)
     try:
-        result = subprocess.run([str(script)], env=env, check=False)
+        result = subprocess.run(command, env=env, check=False)
     except OSError:
         die(6, "local dev bundle path failed")
     code = result.returncode
@@ -245,7 +255,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--identity")
     parser.add_argument("--catalog")
+    parser.add_argument("--keychain", help="absolute path of an existing dedicated keychain")
+    parser.add_argument("--fingerprint", help="40 hex digits identifying the local signing certificate")
     args = parser.parse_args(argv)
+    if (args.keychain is None) != (args.fingerprint is None) or (args.plan and args.keychain is not None):
+        die(2, "--keychain and --fingerprint require each other and --build")
+    if args.fingerprint is not None:
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", args.fingerprint):
+            die(2, "invalid certificate fingerprint")
+        args.fingerprint = args.fingerprint.upper()
     if args.plan == args.build:
         die(2, "choose exactly one of --plan or --build")
     return args
@@ -268,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         if current is not None and current != args.catalog:
             die(2, "CANOPY_LOCAL_DEV_IDENTITIES_FILE and the matching flag disagree")
         os.environ["CANOPY_LOCAL_DEV_IDENTITIES_FILE"] = args.catalog
-    run_verified_build(identity)
+    run_verified_build(identity, args.keychain, args.fingerprint)
     return 0
 
 

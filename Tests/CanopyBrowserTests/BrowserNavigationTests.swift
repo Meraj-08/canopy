@@ -403,8 +403,17 @@ struct BrowserNavigationTests {
                 let currentNav: WKNavigation?
                 switch starter {
                 case .open:
+                    // For injected endings, drive both callbacks ourselves. stopLoading()
+                    // alone can leave a queued WebKit start that clears the injected error.
+                    let simulated = ending == .failure || ending == .processTerminated
+                    if simulated { view.navigationDelegate = nil }
                     page.open(baseURL)
-                    currentNav = lastNav
+                    let opened = try #require(lastNav)
+                    currentNav = opened
+                    if simulated {
+                        view.stopLoading()
+                        page.webView(view, didStartProvisionalNavigation: currentNav)
+                    }
                 case .back:
                     page.beginSameDocumentBackForTesting()
                     if ending != .sameDocument {
@@ -433,7 +442,6 @@ struct BrowserNavigationTests {
                     }
                     #expect(await waitTask.value == .ready(baseURL))
                 case .failure:
-                    if starter == .open { view.stopLoading() }
                     page.webView(view, didFailProvisionalNavigation: currentNav, withError: offline)
                     #expect(await waitTask.value == .failed(offline.localizedDescription))
                     #expect(page.error == offline.localizedDescription)
@@ -453,7 +461,6 @@ struct BrowserNavigationTests {
                     page.cancel()
                     #expect(await waitTask.value == .cancelled)
                 case .processTerminated:
-                    if starter == .open { view.stopLoading() }
                     page.webViewWebContentProcessDidTerminate(view)
                     #expect(await waitTask.value == .failed("The webpage closed unexpectedly. Reload to retry."))
                 }

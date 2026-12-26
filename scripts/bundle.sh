@@ -21,6 +21,7 @@ ALLOW_DEV_PATHS=0
 PYTHON_RUNTIME_DIR="${CANOPY_PYTHON_RUNTIME_DIR:-}"
 SITE_PACKAGES_DIR="${CANOPY_SITE_PACKAGES_DIR:-}"
 SIGN_IDENTITY="${CANOPY_SIGN_IDENTITY:--}"
+LOCAL_KEYCHAIN=""
 BUNDLE_ID_PREFIX="${CANOPY_BUNDLE_ID_PREFIX:-dev.canopy}"
 APP_VERSION="${CANOPY_APP_VERSION:-0.1}"
 BUILD_NUMBER="${CANOPY_BUILD_NUMBER:-1}"
@@ -42,6 +43,7 @@ Options:
                         existing bundles if present) without building or signing.
   --metadata-only       Verify without executing the packaged Python interpreter.
   --optional-fieldnotes Allow absent FieldNotes.app, validating it when present.
+  --local-keychain <p>  Dedicated keychain for a fingerprint-pinned local build only.
   --bundle-dir <path>   Directory containing Canopy.app and FieldNotes.app (default: <repo-root>/dist).
   --repo-root <path>    Repository root to validate against (default: script parent directory).
   --python-runtime <p>  Stage a relocatable Python 3.11+ runtime into Contents/Resources/python
@@ -91,6 +93,14 @@ while [[ $# -gt 0 ]]; do
         --dry-run)
             MODE="dry-run"
             shift
+            ;;
+        --local-keychain)
+            [[ $# -ge 2 && -z "$LOCAL_KEYCHAIN" && "$2" == /* && -f "$2" && ! -L "$2" ]] || {
+                echo "Expected one absolute local keychain file" >&2
+                exit 2
+            }
+            LOCAL_KEYCHAIN="$2"
+            shift 2
             ;;
         --bundle-dir)
             [[ $# -ge 2 ]] || { echo "Missing value for --bundle-dir" >&2; exit 2; }
@@ -167,6 +177,13 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$LOCAL_KEYCHAIN" ]]; then
+    [[ "$MODE" == build && "$CHECK_NOTARY" -eq 0 && "$SIGN_IDENTITY" =~ ^[0-9A-F]{40}$ ]] || {
+        echo "A dedicated keychain requires a local build and a certificate fingerprint" >&2
+        exit 2
+    }
+fi
 
 if [[ -n "$PYTHON_RUNTIME_DIR" ]]; then
     STAGE_BRAIN=1
@@ -1383,7 +1400,9 @@ make_dock_icon() (
 
 sign_path() {
     local target="$1"
-    if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]]; then
+    if [[ -n "${LOCAL_KEYCHAIN:-}" ]]; then
+        codesign --force --keychain "$LOCAL_KEYCHAIN" --sign "$SIGN_IDENTITY" "$target"
+    elif [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]]; then
         if [[ "$(basename "$target")" == "Canopy.app" ]]; then
             local ent_file="$REPO_ROOT/Resources/Canopy.entitlements"
             [[ -f "$ent_file" ]] || { echo "Missing entitlements file: $ent_file" >&2; exit 1; }

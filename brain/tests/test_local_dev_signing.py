@@ -412,6 +412,52 @@ class LocalDevSigningTests(unittest.TestCase):
         )
         self.assert_tools_unused()
 
+    def test_pin_scopes_listing_and_signer_to_one_existing_keychain(self) -> None:
+        keychain = self.tmp / "fixture with spaces"
+        keychain.touch()
+        source = BUNDLE_SCRIPT.read_text()
+        sign = source[source.index("sign_path() {"):source.index("run_verification() {")]
+        stub = self.write_executable(
+            "bundle-fixture", "#!/bin/bash\nset -eu\n"
+            '[[ "$1" == --local-keychain && $# == 2 ]]\n'
+            'LOCAL_KEYCHAIN="$2"\nSIGN_IDENTITY="$CANOPY_SIGN_IDENTITY"\n'
+            'codesign() { printf "%s\\n" "$@"; }\n' + sign + 'sign_path "Test App"\n',
+        )
+        result = self.run_plan(
+            ["--build", "--identity", IDENTITY, "--keychain", str(keychain), "--fingerprint", "a" * 40],
+            {"CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(self.write_enumerator([IDENTITY])),
+             "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(stub)},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.tmp / "enum-args").read_text().splitlines(),
+                         ["find-identity", "-p", "codesigning", "-v", str(keychain)])
+        self.assertEqual(result.stdout.splitlines(), ["--force", "--keychain", str(keychain),
+                                                      "--sign", "A" * 40, "Test App"])
+        self.assert_tools_unused()
+
+    def test_pin_failures_never_start_the_bundle(self) -> None:
+        keychain = self.tmp / "fixture"
+        keychain.touch()
+        link = self.tmp / "link"
+        link.symlink_to(keychain)
+        bundle, log = self.write_bundle_stub()
+        pin = ["--fingerprint", "A" * 40]
+        chain = ["--keychain", str(keychain)]
+        for names, flags in [
+            ([IDENTITY], pin), ([IDENTITY], chain), ([IDENTITY], chain + ["--fingerprint", "AA"]),
+            ([IDENTITY], chain + ["--fingerprint", "B" * 40]), ([IDENTITY], pin + ["--keychain", str(link)]),
+            (["Other"], chain + pin), ([IDENTITY, "Other"], chain + pin), ([IDENTITY, IDENTITY], chain + pin),
+        ]:
+            with self.subTest(names=names, flags=flags):
+                result = self.run_plan(
+                    ["--build", "--identity", IDENTITY, *flags],
+                    {"CANOPY_LOCAL_DEV_IDENTITY_ENUMERATOR": str(self.write_enumerator(names)),
+                     "CANOPY_LOCAL_DEV_BUNDLE_SCRIPT": str(bundle)},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(log.exists())
+        self.assert_tools_unused()
+
     def test_build_fails_closed_without_running_the_bundle(self) -> None:
         bundle, log = self.write_bundle_stub()
         missing_enum = self.write_enumerator(["Other Local Dev"])
