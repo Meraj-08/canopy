@@ -1474,7 +1474,8 @@ class BrainSession:
                             spent_usd=b.spent_usd, reserved_usd=b.reserved_usd,
                             price_unknown=b.price_unknown, provider_managed_attempts=b.provider_managed_attempts,
                             input_tokens=b.input_tokens, reserved_tokens=b.reserved_tokens, output_tokens=b.output_tokens,
-                            cache_read_tokens=b.cache_read_tokens, cache_creation_tokens=b.cache_creation_tokens)
+                            cache_read_tokens=b.cache_read_tokens, cache_creation_tokens=b.cache_creation_tokens,
+                            carried_usd=b.committed_by_vendor())
         notes = task.notes_tie[0] if task.notes_tie else THIS_MAC
         return task, self.route_digest(), usage, self.session_id, *task.checkpoint_target, notes
 
@@ -1553,6 +1554,8 @@ class BrainSession:
         self.budget.cache_read_tokens += usage.cache_read_tokens
         self.budget.cache_creation_tokens += usage.cache_creation_tokens
         self.budget.output_tokens += usage.output_tokens
+        for vendor, usd in usage.carried_usd.items():
+            self.budget.carried_usd[vendor] = self.budget.carried_usd.get(vendor, 0.0) + usd
         try:
             self.budget.check_before_call()
         except BudgetExceededError:

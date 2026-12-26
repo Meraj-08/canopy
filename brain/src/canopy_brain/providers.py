@@ -330,6 +330,8 @@ class BudgetGuard:
     failed_attempts: int = 0
     provider_managed_attempts: int = 0
     reservations: list[BudgetReservation] = field(default_factory=list)
+    # What each vendor was committed to before a reconnect. Already part of the totals above.
+    carried_usd: dict[str, float] = field(default_factory=dict)
     _seq: int = 0
     price_unknown: bool = False
     subscription_plan: bool = False
@@ -461,8 +463,13 @@ class BudgetGuard:
 
     def committed_to(self, vendor: str) -> float:
         """What one vendor has cost, plus everything it may still cost."""
-        return sum(r.actual_usd if r.status == "settled" else r.reserved_usd
-                   for r in self.reservations if r.vendor == vendor and r.status != "released")
+        return self.carried_usd.get(vendor, 0.0) + sum(
+            r.actual_usd if r.status == "settled" else r.reserved_usd
+            for r in self.reservations if r.vendor == vendor and r.status != "released")
+
+    def committed_by_vendor(self) -> dict[str, float]:
+        return {vendor: self.committed_to(vendor)
+                for vendor in {*self.carried_usd, *(r.vendor for r in self.reservations)}}
 
     async def reserve_recorded(self, vendor: str, max_in_tok: int, max_out_tok: int, *,
                                model: str, role: str, server: CompatibleServer | None = None,
