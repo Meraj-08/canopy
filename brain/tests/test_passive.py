@@ -104,3 +104,27 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+class WatchCommandTests(unittest.TestCase):
+    def test_stdin_to_secondary_display_alert(self):
+        import base64
+        import json
+        import subprocess
+        import sys
+
+        frame = dict(width=3, height=3, pixels=base64.b64encode(b"abcDEF123").decode())
+        sample = dict(scope="fixture", frame=frame, template=frame,
+                      displays=[dict(id=2, origin=[-200, 0], width_pt=200, height_pt=200, scale=2)],
+                      crops=[dict(display=2, plane=frame, offset=[10, 20])])
+        lines = [json.dumps(dict(sample, at=t)) for t in range(6)]
+        args = [sys.executable, "-m", "canopy_brain.capture.watch", "fixture", "label"]
+        result = subprocess.run(args, input="\n".join(lines), capture_output=True, text=True, check=True)
+        alert = json.loads(result.stdout)
+        self.assertEqual(alert["suggestion"], [2, [-194.5, 10.5]])
+        self.assertFalse(alert["executable"])
+        self.assertEqual(alert["at"], 3)
+        result = subprocess.run(args, input=json.dumps(dict(sample, scope="changed", at=0)),
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(result.stdout)
