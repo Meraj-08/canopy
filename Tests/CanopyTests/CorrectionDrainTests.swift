@@ -5,6 +5,75 @@ import Testing
 
 @MainActor
 struct CorrectionDrainTests {
+    @Test(arguments: [false, true])
+    func spokenPreviewCorrectionCannotBecomeTyped(beforePause: Bool) throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        defer { session.emergencyStop() }
+        session.activeMode = .drive
+        session.isLiveStreaming = true
+        session.correctionPhase = .draining
+        let text = "show markup toolbar"
+        if !beforePause {
+            session.completeLiveCorrectionPause(resumeID: nil, uncertain: false)
+            try #require(session.correctionPhase == .parked)
+        }
+        let result = session.handleLiveCorrection("Canopy, actually, " + text, mode: .drive, spoken: true)
+        #expect(result == (beforePause ? .handled : .reviewDraft))
+        if beforePause { session.completeLiveCorrectionPause(resumeID: nil, uncertain: false) }
+        #expect(session.correctionPhase == .idle && !session.isLiveStreaming)
+        #expect(session.pendingCorrection == nil && session.draft.text == text)
+        #expect(session.draft.reviewingVoice && !session.draft.isTypedSubmission(text))
+
+        // Submit unchanged without opening a writer journal or a transport.
+        session.enterPlanOnly()
+        try #require(session.submitDraft())
+        #expect(session.activeRequest == text && session.connection == nil)
+        session.emergencyStop()
+        session.draft.text = text
+        #expect(session.draft.isTypedSubmission(text))
+    }
+
+    @Test func latestCorrectionKeepsItsOwnOriginAndProtectsAnExistingDraft() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        defer { session.emergencyStop() }
+        session.activeMode = .drive
+        session.correctionPhase = .draining
+        let typed = "hide markup toolbar"
+        let spoken = "Canopy, actually, show markup toolbar"
+        _ = session.handleLiveCorrection("Actually, " + typed, mode: .drive)
+        _ = session.handleLiveCorrection(spoken, mode: .drive, spoken: true)
+        session.completeLiveCorrectionPause(resumeID: nil, uncertain: true)
+        #expect(session.draft.reviewingVoice && session.draft.text == "show markup toolbar")
+        session.draft.load(typed)
+        session.correctionPhase = .parked
+        _ = session.handleLiveCorrection(spoken, mode: .drive, spoken: true)
+        #expect(session.draft.isTypedSubmission(typed))
+    }
+
+    @Test(arguments: [false, true])
+    func rejectedResumeRestoresCorrectionOrigin(spoken: Bool) throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        defer { session.emergencyStop() }
+        session.activeMode = .drive
+        session.correctionPhase = .draining
+        let correction = "Actually, hide markup toolbar"
+        _ = session.handleLiveCorrection(correction, mode: .drive, spoken: spoken)
+        session.awaitingCorrection = true
+        session.settleCorrection(accepted: false)
+        #expect(session.pendingCorrection == nil && session.draft.text == correction)
+        #expect(session.draft.reviewingVoice == spoken)
+        #expect(session.draft.isTypedSubmission(correction) == !spoken)
+    }
+
     @Test func queuedProgressSurvivesPauseButStaleCompletionCannotFinishIt() async throws {
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))

@@ -16,8 +16,7 @@ extension LiveSessionController {
             requestLessonHandoff()
             return lessonHandoffRequested
         }
-        return submitCommand(text, mode: mode, notes: nil,
-                             typed: !draft.reviewingVoice && draft.pendingTranscript == nil && draft.text == text)
+        return submitCommand(text, mode: mode, notes: nil, typed: draft.isTypedSubmission(text))
     }
 
     func submitCommand(_ text: String, mode: BrainExecutionMode,
@@ -95,7 +94,7 @@ extension LiveSessionController {
                 return false
             }
             if correcting {
-                pendingCorrection = trimmed
+                pendingCorrectionDraft = LiveCorrectionDraft(text: trimmed, voiceDerived: !typed)
                 statusLine = "Change staged. Type Resume to continue."
                 return true
             }

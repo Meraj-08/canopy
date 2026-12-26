@@ -59,8 +59,12 @@ final class GoalDraft: ObservableObject {
         reviewingVoice = false
     }
 
-    func load(_ source: String) {
-        reviewingVoice = false
+    func isTypedSubmission(_ request: String) -> Bool {
+        !reviewingVoice && pendingTranscript == nil && text == request
+    }
+
+    func load(_ source: String, voiceDerived: Bool = false) {
+        reviewingVoice = voiceDerived
         text = source
         notice = "Review the goal and mode before submitting. Nothing has been sent."
     }

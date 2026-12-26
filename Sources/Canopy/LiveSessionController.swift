@@ -363,18 +363,24 @@ final class LiveSessionController: ObservableObject {
         _ = submitCommand("Resume", mode: .drive, notes: nil, confirmedResume: true)
     }
 
-    @Published var pendingCorrection: String?
+    @Published var pendingCorrectionDraft: LiveCorrectionDraft?
+    var pendingCorrection: String? {
+        get { pendingCorrectionDraft?.text }
+        set { pendingCorrectionDraft = newValue.map { LiveCorrectionDraft(text: $0, voiceDerived: false) } }
+    }
     var awaitingCorrection = false
 
     func settleCorrection(accepted: Bool) {
-        guard awaitingCorrection, let pendingCorrection else { return }
+        guard awaitingCorrection, let replacement = pendingCorrectionDraft else { return }
         awaitingCorrection = false
-        self.pendingCorrection = nil
+        pendingCorrectionDraft = nil
         guard !accepted else { return }
         drivePause.stop()
-        if draft.text.isEmpty || draft.text.lowercased() == "resume" { draft.load(pendingCorrection) }
+        if draft.text.isEmpty || draft.text.lowercased() == "resume" {
+            draft.load(replacement.text, voiceDerived: replacement.voiceDerived)
+        }
         if taskState != .ended(.mayHaveChanged) {
-            taskView.state = .ended(.needsWholeRequest(pending: pendingCorrection))
+            taskView.state = .ended(.needsWholeRequest(pending: replacement.text))
         }
     }
     var progressID: UUID?
