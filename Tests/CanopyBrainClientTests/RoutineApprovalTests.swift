@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -116,6 +117,33 @@ struct RoutineApprovalTests {
         var conflicting = item
         conflicting.menuParents = ["Share"]
         #expect(QuietMenu.risk(conflicting, appleSigned: true, windowClear: true, privateFolder: false).asks)
+    }
+
+    @Test func destinationEvidenceFromAXAttributes() async throws {
+        let address = "https://example.invalid/destination"
+        let destination = try #require(URL(string: address))
+        let values: [CFTypeRef?] = [destination as NSURL, address as NSString, "" as NSString, nil]
+        for value in values {
+            let expected = value == nil || (value as? String) == "" ? nil : address
+            var item = menu("com.apple.Preview", "Go", "First Page")
+            var button = RiskControl(role: "AXButton", label: "New Reminder", bundle: "com.apple.reminders")
+            var link = RiskControl(role: "AXLink", bundle: "com.apple.Safari")
+            func read(_ key: String) -> CFTypeRef? {
+                #expect(key == kAXURLAttribute)
+                return value
+            }
+            item.readURL(read)
+            button.readURL(read)
+            link.readURL(read)
+            #expect(item.url == expected)
+            #expect(button.url == expected)
+            #expect(link.url == expected)
+            let result = try await replay(item)
+            #expect(result.questions == (expected == nil ? 0 : 1))
+            #expect(result.writes == (expected == nil ? 1 : 0))
+            let risk = QuietMenu.buttonRisk(button, appleSigned: true, windowClear: true, windowTitle: "Errands")
+            #expect((risk == .run) == (expected == nil))
+        }
     }
 
     @Test func nativeButtonExceptionsRespectAdditionalEvidence() {

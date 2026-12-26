@@ -412,9 +412,15 @@ extension RiskControl {
         }
         surface = roles.dropFirst().contains(kAXMenuRole) ? .menu : dialog ? .dialog : .window
         isDefault = (ancestors + [window]).contains { $0.element(kAXDefaultButtonAttribute) == element }
-        if role == "AXLink" {
-            url = (element.read(kAXURLAttribute) as? URL)?.absoluteString ?? element.string(kAXURLAttribute)
-        }
+        readURL(element.read)
+    }
+
+    /// Native buttons and menu items can expose a destination even without a link role.
+    mutating func readURL(_ read: (String) -> CFTypeRef?) {
+        guard role == "AXLink" || role == kAXMenuItemRole || role == kAXButtonRole else { return }
+        let value = read(kAXURLAttribute)
+        let address = (value as? URL)?.absoluteString ?? (value as? String)
+        url = address.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     /// Browsers publish few forms, so an input control close to the button
