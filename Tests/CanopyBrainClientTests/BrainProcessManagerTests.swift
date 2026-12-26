@@ -54,9 +54,10 @@ struct BrainProcessManagerTests {
         #expect(environment["HOME"] == ProcessInfo.processInfo.environment["HOME"])
         let shell: Set = ["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"]
         let allowed = shell.union(PlannerProviderUtility.inheritedNames)
-            .union(["CANOPY_OWNER_TOKEN", "PYTHONPATH", "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE",
+            .union(["CANOPY_OWNER_TOKEN", BrainChild.lifelineVariable, "PYTHONPATH", "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE",
                     "CANOPY_STT", "CANOPY_WHISPER_BIN", "CANOPY_WHISPER_MODEL", "CANOPY_WHISPER_SERVER_URL"])
         #expect(Set(environment.keys).subtracting(allowed).isEmpty)
+        #expect(environment[BrainChild.lifelineVariable] == "1", "Only a fixed marker, never a value from this Mac")
     }
 
     @Test func aPaidKeyRouteStillGetsItsKeys() async throws {

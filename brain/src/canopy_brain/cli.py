@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .app_lifeline import serve_until_stopped, take_lifeline
 from .decider import DecisionConfig
 from .external_claude import (
     AUTH_METHODS as CLAUDE_EXTERNAL_AUTH_METHODS,
@@ -719,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             parser.error(str(exc))
     if args.cmd == "serve":
+        lifeline = take_lifeline()
         try:
             specs = _providers(args.provider)
             decider = _decision_config(args)
@@ -747,7 +749,7 @@ def main(argv: list[str] | None = None) -> int:
         if not specs:
             print("no_model: Pip can follow direct commands. Connect a model for everything else.", file=sys.stderr)
         print(f"Canopy Brain listening on ws://{args.host}:{args.port}/v1/session", file=sys.stderr)
-        asyncio.run(server.serve_forever())
+        asyncio.run(serve_until_stopped(server.serve_forever(), lifeline))
         return 0
     if args.cmd == "mcp":
         server = CanopyMCPServer()
