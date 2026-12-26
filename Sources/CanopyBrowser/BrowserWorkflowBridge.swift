@@ -51,7 +51,18 @@ final class BrowserWorkflowBridge {
     private var history: [URL] = []
     private var navigation: UUID?
     private var running = false
-    private var stopped = false
+    private(set) var stopped = false
+
+    // WKWebView holds its delegate weakly and may outlive the SwiftUI bridge.
+    @MainActor
+    private final class DiscardedNavigation: NSObject, WKNavigationDelegate {
+        static let shared = DiscardedNavigation()
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+            decisionHandler(.cancel)
+        }
+    }
 
     init(fixtureOrigin: URL? = nil) {
         loader = BrowserSnapshotLoader(fixtureOrigin: fixtureOrigin)
@@ -62,7 +73,9 @@ final class BrowserWorkflowBridge {
     func stop() {
         stopped = true
         loader.stop()
-        page.reset()
+        view.isHidden = true
+        view.navigationDelegate = DiscardedNavigation.shared
+        page.cancel()
         history.removeAll()
     }
 
@@ -193,7 +206,8 @@ final class BrowserWorkflowBridge {
         // No submit, hidden inputs, button clicks or page-provided parameter values.
         let script = #"""
         const inputs = Array.from(document.querySelectorAll('input[type="search"]')).filter(e => {
-          if (!e.getClientRects().length || e.closest('[hidden],[inert],[aria-hidden=true]')) return false;
+          if (!Array.from(e.getClientRects()).some(r => r.width > 0 && r.height > 0)
+              || e.closest('[hidden],[inert],[aria-hidden=true]')) return false;
           for (let p=e; p; p=p.parentElement) {
             const s = getComputedStyle(p);
             if (s.opacity === '0' || s.visibility !== 'visible') return false;

@@ -55,6 +55,11 @@ private final class Bulletin: @unchecked Sendable {
             """
         case "/search?q=red%20line": return "<title>Results</title><a href='/article'>Metro Express</a>"
         case "/article": return "<title>Metro Express</title><div style='height:1900px'>Bulletin</div><h2>Schedule</h2><p>Arrival 09:30</p>"
+        case "/restricted": return "<title>Restricted</title><p>Member area</p><input type=password>"
+        case "/scaled": return """
+            <title>News</title><p>Bulletin</p>
+            <form action="/search"><input type=search name=q style="transform:scale(0)"></form>
+            """
         case "/check": return "<title>Challenge</title><p>Verify you are human</p>"
         default: return "<title>Unexpected</title><p>Unexpected request</p>"
         }
@@ -80,6 +85,52 @@ struct BrowserWorkflowBridgeTests {
             let url = try #require(URL(string: raw))
             #expect(!loader.permits(url))
         }
+    }
+
+    @Test func failedInspectionDiscardsSnapshotAndPreservesError() async throws {
+        let site = try Bulletin()
+        defer { site.stop() }
+        let base = try await site.start()
+        let host = window()
+        defer { host.contentView = nil }
+        let state = BrowserWorkflowState()
+        let original = BrowserWorkflowBridge(fixtureOrigin: base)
+        state.bridge = original
+        host.contentView = original.view
+        do {
+            _ = try await original.execute(.text("open " + base.absoluteString + "restricted"),
+                                           authorized: { true }) { _ in true }
+            Issue.record("Accepted a password page")
+        } catch {
+            state.failed(error, on: original)
+        }
+        #expect(original.view.isHidden)
+        #expect(original.view.navigationDelegate != nil)
+        #expect(state.bridge !== original)
+        #expect(!state.bridge.stopped)
+        #expect(state.bridge.view.url == nil)
+        #expect(state.outcome == WebTaskError.noEvidence.localizedDescription)
+        #expect(site.paths == ["/restricted"])
+    }
+
+    @Test func zeroAreaSearchNeverRequestsApproval() async throws {
+        let site = try Bulletin()
+        defer { site.stop() }
+        let base = try await site.start()
+        let host = window()
+        let bridge = BrowserWorkflowBridge(fixtureOrigin: base)
+        defer { bridge.stop(); host.contentView = nil }
+        host.contentView = bridge.view
+        _ = try await bridge.execute(.text("open " + base.absoluteString + "scaled"),
+                                     authorized: { true }) { _ in true }
+        do {
+            _ = try await bridge.execute(.reviewedTranscript("search red line"), authorized: { true }) { _ in
+                Issue.record("Offered a query for a zero-area input")
+                return false
+            }
+            Issue.record("Accepted a zero-area input")
+        } catch WebTaskError.noEvidence {}
+        #expect(site.paths == ["/scaled"])
     }
 
     @Test func typedAndReviewedNavigation() async throws {

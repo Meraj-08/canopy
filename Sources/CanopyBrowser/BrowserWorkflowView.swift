@@ -1,7 +1,7 @@
 import SwiftUI
 
 @MainActor
-private final class WorkflowState: ObservableObject {
+final class BrowserWorkflowState: ObservableObject {
     @Published var bridge = BrowserWorkflowBridge()
     @Published var command = ""
     @Published var outcome = ""
@@ -12,6 +12,14 @@ private final class WorkflowState: ObservableObject {
         let reply = review?.1
         review = nil
         reply?.resume(returning: approved)
+    }
+
+    func failed(_ error: Error, on source: BrowserWorkflowBridge) {
+        guard bridge === source else { return }
+        if source.stopped { bridge = BrowserWorkflowBridge() }
+        outcome = (error as? NamedLinkError)?.localizedDescription
+            ?? (error as? WebTaskError)?.localizedDescription
+            ?? "Browser step could not be verified."
     }
 
     func clear() {
@@ -26,7 +34,7 @@ private final class WorkflowState: ObservableObject {
 }
 
 public struct BrowserWorkflowView: View {
-    @StateObject private var state = WorkflowState()
+    @StateObject private var state = BrowserWorkflowState()
     private let draft: String
     private let reviewedTranscript: Bool
     private let allowed: @MainActor () -> Bool
@@ -92,11 +100,7 @@ public struct BrowserWorkflowView: View {
                 }
                 if !Task.isCancelled { state.outcome = result }
             } catch {
-                if !Task.isCancelled {
-                    state.outcome = (error as? NamedLinkError)?.localizedDescription
-                        ?? (error as? WebTaskError)?.localizedDescription
-                        ?? "Browser step could not be verified. Stop and clear to start again."
-                }
+                if !Task.isCancelled { state.failed(error, on: bridge) }
             }
         }
     }
