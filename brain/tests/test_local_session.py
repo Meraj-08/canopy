@@ -178,3 +178,41 @@ class LocalTests(unittest.IsolatedAsyncioTestCase):
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
+
+    async def test_buffered_stop_revokes_idle_worker_before_dispatch(self):
+        import os
+        from unittest.mock import patch
+        from canopy_brain.realtime.local import main
+
+        reader, writer = os.pipe()
+        session = AsyncMock()
+        with os.fdopen(reader, "rb") as source, os.fdopen(writer, "wb", buffering=0) as sink, patch(
+            "sys.stdin", source
+        ), patch("canopy_brain.realtime.local.LocalSession", return_value=session), patch("builtins.print") as output:
+            sink.write(b'{"ask":"queued"}\n{"stop":true}\n')
+            await asyncio.wait_for(main(), 2)
+        session.ask.assert_not_awaited()
+        output.assert_not_called()
+        session.stop.assert_awaited_once_with()
+
+    async def test_stop_suppresses_late_reply_when_provider_catches_cancellation(self):
+        from canopy_brain.realtime.local import serve
+
+        session = AsyncMock()
+        incoming = asyncio.Queue()
+        incoming.put_nowait(b'{"ask":"active"}')
+        emit = AsyncMock()
+
+        async def ask(question, reply):
+            incoming.put_nowait(b'{"ask":"queued"}')
+            incoming.put_nowait(b'{"stop":true}')
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await reply({"text": "late"})
+
+        session.ask.side_effect = ask
+        await asyncio.wait_for(serve(session, incoming.get, emit), 2)
+        session.ask.assert_awaited_once()
+        emit.assert_not_awaited()
+        session.stop.assert_awaited_once_with()

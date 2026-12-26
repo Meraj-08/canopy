@@ -135,13 +135,15 @@ async def main():
 
 async def serve(session, read, emit):
     pending = asyncio.Queue(maxsize=16)
+    stopping = False
 
     async def process():
-        while True:
+        while not stopping:
             seq, request = await pending.get()
 
             async def reply(record, number=seq):
-                await emit(dict(record, seq=number))
+                if not stopping:
+                    await emit(dict(record, seq=number))
 
             try:
                 if "select" in request:
@@ -155,6 +157,7 @@ async def serve(session, read, emit):
                 pending.task_done()
 
     async def ingest():
+        nonlocal stopping
         number = 0
         while raw := await read():
             number += 1
@@ -166,6 +169,10 @@ async def serve(session, read, emit):
                 if not isinstance(request, dict) or len(request) != 1:
                     raise ValueError
                 if request.get("stop") is True:
+                    # A buffered ask may already have scheduled the idle worker.
+                    # Revoke before yielding to the task waiting for ingest to finish.
+                    stopping = True
+                    worker.cancel()
                     break
                 pending.put_nowait((number, request))
             except (ValueError, RecursionError, asyncio.QueueFull) as exc:
@@ -179,7 +186,7 @@ async def serve(session, read, emit):
     try:
         # A failed output stream can leave queued requests without a consumer.
         done, _ = await asyncio.wait((worker, reader), return_when=asyncio.FIRST_COMPLETED)
-        if worker in done:
+        if worker in done and not (stopping and worker.cancelled()):
             await worker
         await reader
     finally:
