@@ -24,7 +24,33 @@ the slot as unsupported or uncertain. Never substitute an easier task.
 
 Precommit the fixture hashes and schedule. Shuffle the 20 IDs once per round
 with a recorded seed. For each ID shuffle the initial runner order once and
-rotate it one position per round, so each runner goes first once. Restore the
+rotate it one position per round, so each runner goes first once.
+
+## Shared 3-round schedule & equal conditions
+
+All three run sheets (`run-sheets/canopy.md`, `run-sheets/freefall.md`,
+`run-sheets/deskdive.md`) follow this single shared schedule and parity contract:
+
+- **Pinned 3-round schedule (`context.schedule`):** `everyday_fixtures.schedule(seed)`
+  shuffles the 20 task IDs per round and shuffles the initial Round 1 runner
+  order **once per task ID**, rotating it one position per round so each runner
+  goes first once per task across the 3 rounds. Record the resulting
+  64-character lowercase hex SHA-256 schedule digest (`session.pin` from
+  `scripts/everyday_session.py`, or the pinned `schedule.json` manifest digest)
+  in `context.schedule`. For single-order synthetic tests or dry runs,
+  `score-everyday.py` also accepts an explicit rotating string
+  `r1=<A>,<B>,<C>;r2=<B>,<C>,<A>;r3=<C>,<A>,<B>` and rejects non-rotating or
+  malformed strings with exit code `2`.
+- **Permissions:** Each product receives every macOS permission its own
+  documentation requires, settled before Round 1 and unchanged during all 3
+  rounds. Record granted permissions per product in the Section 8 report and
+  highlight any difference.
+- **Equal run conditions:** Identical `model` snapshot and `route`, `180` s
+  per-trial timeout, `0` retries, `0` warm-up tasks, `0` human coaching or
+  completion, typed `tasks.csv` requests verbatim, and identical restored
+  snapshot + cleared agent memory/caches before every slot.
+
+Restore the
 identical snapshot before each slot, reset agent memory and caches, and present
 the exact typed request once. Quotes delimit literal text. No coaching, human
 completion, retries, or replacing failed runs. Stop the timer at the final
@@ -87,11 +113,19 @@ observer, validate unseen bundles or detect fabricated measurements.
 From the root with the project's Python environment and httpx installed:
 
 ```sh
+python3 benchmarks/everyday/build_fixtures.py --output /tmp/everyday-fixtures
+python3 benchmarks/everyday/build_fixtures.py --output /tmp/everyday-fixtures --verify
 python3 scripts/test_score_everyday.py
 python3 scripts/score-everyday.py run.json observed.json "$TRUSTED_LOG_SHA256"
 python3 scripts/score-everyday.py run.json observed.json "$TRUSTED_LOG_SHA256" \
   --against second.json second-observed.json "$SECOND_TRUSTED_LOG_SHA256"
 ```
+
+Run sheets and Section 8 reporting:
+- Canopy: [run-sheets/canopy.md](run-sheets/canopy.md)
+- Freefall: [run-sheets/freefall.md](run-sheets/freefall.md)
+- DeskDive: [run-sheets/deskdive.md](run-sheets/deskdive.md)
+- Section 8 report template: [report-template.md](report-template.md)
 
 Exit 2 rejects malformed or unmatched files. Exit 1 means a valid campaign
 missed the gate. Exit 0 requires at least 54 independently verified outcomes

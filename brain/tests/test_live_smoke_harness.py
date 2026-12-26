@@ -1,8 +1,11 @@
 """Exercise the protocol-only launcher with simulated runners on loopback."""
 import asyncio
+import contextlib
+import io
 from pathlib import Path
 import runpy
 import secrets
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -12,9 +15,41 @@ import websockets
 from canopy_brain.protocol import Envelope, make_owner_proof
 
 
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "smoke-live.py"
+
+
+class SmokeLauncherTests(unittest.TestCase):
+    def test_no_implicit_or_retired_desktop_mode(self):
+        smoke = runpy.run_path(str(SCRIPT))
+        for args in ([], ["--textedit-app"], ["--native-app"], ["--review-app"], ["--local-loop"],
+                     ["--launch-only"], ["--loop"], ["--voice-only", "en"], ["--model", "fixture"],
+                     ["--visual-model", "fixture"], ["--protocol-only", "--delivery-only"]):
+            with self.subTest(args=args), patch.object(sys, "argv", [str(SCRIPT), *args]), \
+                    contextlib.redirect_stderr(io.StringIO()), patch("subprocess.run") as run, \
+                    patch("subprocess.call") as call:
+                with self.assertRaises(SystemExit) as error:
+                    smoke["main"]()
+                self.assertEqual(error.exception.code, 2)
+                run.assert_not_called()
+                call.assert_not_called()
+
+    def test_protocol_compiles_only_client_and_fixture(self):
+        smoke = runpy.run_path(str(SCRIPT))
+        with patch.object(sys, "argv", [str(SCRIPT), "--protocol-only"]), \
+                patch("subprocess.run") as build, \
+                patch.dict(smoke["main"].__globals__, exercise=AsyncMock(return_value=0)):
+            self.assertEqual(smoke["main"](), 0)
+        build.assert_called_once()
+        command = build.call_args.args[0]
+        sources = [path for path in command if str(path).endswith(".swift")]
+        self.assertEqual(sources, sorted((ROOT / "Sources/CanopyBrainClient").rglob("*.swift"))
+                         + [ROOT / "scripts/ProtocolSmoke.swift"])
+
+
 class LiveSmokeHarnessTests(unittest.IsolatedAsyncioTestCase):
     async def test_protocol_cases_isolate_uncertain_writes(self):
-        smoke = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "smoke-live.py"))
+        smoke = runpy.run_path(str(SCRIPT))
         sessions = []
         cases = {
             "protocol-en": ("type Canopy", "Canopy"),

@@ -45,6 +45,18 @@ class PermissionRequestScopeTests(unittest.TestCase):
                 self.assertRegex(source, r"case \.allow\(let permission\):\s*Task \{\s*await permissions\.ask\(permission\)")
         self.assertCountEqual(callers, HOSTS)
 
+    def test_smoke_tools_do_not_build_a_permission_app_or_control_the_desktop(self):
+        controls = re.compile(r"\b(?:AXIsProcessTrusted|AXUIElementCreate\w+|AXObserverCreate\w*|"
+                              r"CGWindowListCreateImage|CGEventTapCreate|CGEventPost|SCStream)\s*\("
+                              r"|\b(?:CGEvent\.tapCreate|SCScreenshotManager|SCShareableContent|postToPid)\b")
+        for path in (ROOT / "scripts").glob("*Smoke.swift"):
+            self.assertNotRegex(path.read_text(), controls)
+        for path in (ROOT / "scripts").glob("*.sh"):
+            self.assertNotIn("dev.canopy.CanopyLiveSmoke", path.read_text())
+        self.assertFalse((ROOT / "scripts/build-smoke.sh").exists())
+        for path in (ROOT / "scripts/smoke-live.py", ROOT / "docs/live-execution.md"):
+            self.assertNotIn("CanopyLiveSmoke.app", path.read_text())
+
     def test_helper_cannot_prompt_directly_or_through_the_manager(self):
         for call in ("AXIsProcessTrustedWithOptions(options)", "CGRequestListenEventAccess()",
                      "CGRequestScreenCaptureAccess()", "CGRequestPostEventAccess()", "IOHIDRequestAccess(x)",
