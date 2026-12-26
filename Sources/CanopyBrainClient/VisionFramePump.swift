@@ -151,7 +151,13 @@ package final class VisionFramePump {
             guard await self?.offer() == true else { return }
             for await update in updates {
                 // A moved or lost window belongs to the observation watch.
-                guard !Task.isCancelled, case .freshSnapshot = update else { break }
+                guard !Task.isCancelled else { return }
+                switch update {
+                case .freshSnapshot, .checkStill: break
+                case .layoutRecovered, .invalidated:
+                    self?.stop()
+                    return
+                }
                 guard await self?.offer() == true else { return }
             }
             self?.stop()
