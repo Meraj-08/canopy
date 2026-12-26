@@ -41,7 +41,14 @@ extension ConversationEntry {
         }
     }
 
-    var workspaceMode: String { mode == "dry-run" ? "Preview only, nothing was changed" : mode.capitalized }
+    var workspaceMode: String {
+        switch mode.lowercased() {
+        case "dry-run": "Preview only, nothing was changed"
+        // Older entries keep the names those modes had.
+        case "drive", "background": "Act"
+        default: mode.capitalized
+        }
+    }
 }
 
 extension ConversationStep.Verification {

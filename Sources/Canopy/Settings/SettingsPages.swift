@@ -21,6 +21,10 @@ extension SettingsScreen {
             permission(.accessibility, "So Pip can find buttons, click and type")
             RowDivider()
             permission(.screenRecording, "So Pip can look at a window when names are not enough")
+            if content.needsInputMonitoring {
+                RowDivider()
+                permission(.inputMonitoring, "So Pip notices when you take over")
+            }
         }
         CardSection {
             SettingRow("Show the introduction again") { Button("Show introduction") { send(.introduction) } }

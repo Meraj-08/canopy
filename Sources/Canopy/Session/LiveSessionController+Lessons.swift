@@ -186,7 +186,7 @@ extension LiveSessionController {
             return emergencyStop(reason: "The control changed before handoff. Check the window and try again.")
         }
         guard driveLessonEnabled else {
-            statusLine = "Enable Drive consent and confirmations in Settings before handing over."
+            statusLine = "Let Pip use your pointer and keyboard in Settings before it takes over."
             return
         }
         guard sample.workflow == .photoshop || executor?.nativeLessonControl(ref: sample.control.ref) == true else {
@@ -211,17 +211,17 @@ extension LiveSessionController {
         guard sample.workflow == .photoshop, driveLessonEnabled, let document = executor?.observedDocument,
               let target = boundTarget,
               lessonTargetCurrent(sample) else {
-            return emergencyStop(reason: "Check Photoshop, Drive consent and confirmations before handing over.")
+            return emergencyStop(reason: "Check Photoshop and your pointer setting before Pip takes over.")
         }
         let current = generation
         limitLessonTurn(seconds: 32)
-        pendingApproval = "Review the switch to Drive"
+        pendingApproval = "Review the switch to Act"
         overlayController.clearGuidance()
         reviewPanel.presentLesson(document: document, step: sample.step.label, effect: "", switchMode: true) {
             [weak self] approved in
             guard let self, current == self.generation else { return }
             guard approved, self.driveLessonEnabled, self.lessonTargetCurrent(sample), self.guidanceObservationIsCurrent() else {
-                return self.emergencyStop(reason: "Drive switch declined or target changed")
+                return self.emergencyStop(reason: "You said no, or the window changed.")
             }
             // Retire the entire Guide socket, including mic, frames, references and authority.
             self.selectMode(.drive)
@@ -280,7 +280,7 @@ extension LiveSessionController {
                 overlayController.clearGuidance()
                 lessonHandoffRequested = false
                 guard driveLessonEnabled, activeMode != .drive || grant != nil else {
-                    return emergencyStop(reason: "Enable Drive consent and confirmations before handing over.")
+                    return emergencyStop(reason: "Let Pip use your pointer and keyboard in Settings before it takes over.")
                 }
             } else {
                 guard (start.origin == "check" && (lesson?.phase == .clicked || lesson?.phase == .rechecking))
@@ -368,7 +368,7 @@ extension LiveSessionController {
                 let message = switch update.reason {
                 case "changed": "The lesson target changed. Start again in the intended window."
                 case "denied": "The handoff ended without approval."
-                case "consent": "Drive consent and confirmations are required to hand over."
+                case "consent": "Pip needs your OK to use your pointer and keyboard first."
                 case "unavailable": "That instruction is unavailable at this step. Start a new lesson to change the goal."
                 default: "I couldn’t find one clear matching control in this window. Check that it’s visible and try again."
                 }

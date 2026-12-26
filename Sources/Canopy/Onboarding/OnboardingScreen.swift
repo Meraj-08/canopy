@@ -131,6 +131,8 @@ struct OnboardingTask: Equatable {
         case choosing
         /// Before the first Act task ever: may Pip use the pointer and keyboard?
         case askingPointer
+        /// The user keeps the pointer to themselves and this task cannot run without it. Nothing started.
+        case needsPointer
         /// macOS refused to tell Canopy about the user's own input.
         case inputMonitoring(OnboardingPermission)
         /// Running in the command panel, or ended there.
@@ -172,6 +174,10 @@ struct OnboardingRequest: Equatable {
 
     /// Needs no internet, no model, and touches nothing the user already has.
     static let act = Self(text: "Open a new TextEdit document and type \"Hello from Pip\"", mode: .act)
+    /// A new TextEdit document is made with the pointer and keyboard.
+    @MainActor var needsPointer: Bool {
+        text == Self.act.text || LiveSessionController.isNewTextEditSubmission(text)
+    }
     static let guide = Self(text: "Show me how to make a new folder in Finder", mode: .guide)
 }
 
@@ -192,5 +198,5 @@ enum OnboardingAction: Equatable {
     // Permissions
     case allow(CanopyPermission), openSystemSettings(CanopyPermission), reopenCanopy
     // First task
-    case start(OnboardingRequest), allowPointer, declinePointer, stopTask, tryAnotherTask, fixAccessibility
+    case start(OnboardingRequest), allowPointer, declinePointer, openSettings, stopTask, tryAnotherTask, fixAccessibility
 }

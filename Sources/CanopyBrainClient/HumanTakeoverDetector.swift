@@ -388,7 +388,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 kind: .mouseDisplacement,
                 timestampMs: eventMs,
                 displacementPx: dist,
-                detail: String(format: "Physical mouse moved %.1fpx during Drive mode", dist)
+                detail: String(format: "Physical mouse moved %.1fpx while Pip was working", dist)
             )
             state.armed = false
             state.totalTakeovers += 1
@@ -505,7 +505,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             var event = TakeoverEvent(
                 kind: .keyPress,
                 timestampMs: nowMs,
-                detail: "Physical keyboard input (keyCode=\(keyCode)) during Drive mode"
+                detail: "Physical keyboard input (keyCode=\(keyCode)) while Pip was working"
             )
             event.inTargetApp = state.scope != .everything
             state.armed = false

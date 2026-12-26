@@ -128,8 +128,7 @@ struct LiveWorkflowTests {
         #expect(all.contains("LiveSessionController(preferences: preferences, modelExists: RetiredModels.exists)"))
         #expect(!all.contains(".sendCommand("))
         // The menu bar and command panel submit through ConnectedPanel. Onboarding keeps its own preview submit.
-        let submitters = ["WorkspaceView.swift", "CanopyHUD.swift", "Onboarding/OnboardingHost.swift",
-                          "Panel/ConnectedPanel.swift"]
+        let submitters = ["WorkspaceView.swift", "Onboarding/OnboardingHost.swift", "Panel/ConnectedPanel.swift"]
         #expect(sources["CanopyApp.swift"]?.contains(".submitDraft(") == false)
         #expect(sources["CanopyApp.swift"]?.contains("openHistory: openHistory") == true)
         #expect(sources["CanopyApp.swift"]?.contains("openHistory: openWorkspace") == false)

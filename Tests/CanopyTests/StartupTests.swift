@@ -324,6 +324,56 @@ struct StartupTests {
             #expect(host.screen.task.phase == .choosing && !run.session.preferences.value.driveConsent)
             host.send(.allowPointer)
             #expect(!run.session.preferences.value.driveConsent)
+            // Asked once. A task that can stay inside one app goes on, and still grants nothing.
+            let inside = OnboardingRequest(text: "Scroll down", mode: .act)
+            host.send(.start(inside))
+            #expect(await until { run.runner.started == [inside] })
+            #expect(!run.session.preferences.value.driveConsent)
+        }
+    }
+
+    @Test func theExampleSaysItNeedsThePointerAfterNotNow() async throws {
+        try await mac { mac in
+            mac.granted = [.accessibility, .inputMonitoring]
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            var opened = 0
+            host.openSettings = { opened += 1 }
+            host.send(.start(.act))
+            host.send(.declinePointer)
+
+            host.send(.start(.act))
+            #expect(host.screen.task.phase == .needsPointer)
+            // It explains. It is not the question again, so Allow means nothing here.
+            host.send(.allowPointer)
+            #expect(host.screen.task.phase == .needsPointer && !run.session.preferences.value.driveConsent)
+            host.send(.openSettings)
+            #expect(opened == 1 && !run.session.preferences.value.driveConsent)
+            #expect(run.runner.started.isEmpty && !run.session.isRunning && run.session.grant == nil)
+            #expect(mac.asked.isEmpty)
+
+            host.send(.tryAnotherTask)
+            #expect(host.screen.task.phase == .choosing)
+            host.send(.start(.act))
+            #expect(host.screen.task.phase == .needsPointer)
+
+            // Only the user's own switch in Settings changes it, and Start is still theirs to press.
+            var next = run.settings.content
+            next.pointer = true
+            run.settings.apply(next)
+            #expect(run.session.preferences.value.driveConsent)
+            #expect(await until { host.screen.task.phase == .choosing })
+            #expect(run.runner.started.isEmpty)
+            host.send(.start(.act))
+            #expect(await until { run.runner.started == [.act] })
+        }
+    }
+
+    @Test func allowingThePointerStillNeedsInputMonitoring() async throws {
+        try await mac { mac in
+            mac.granted = [.accessibility]
+            let run = mac.launch()
+            let host = try #require(run.introduction)
             host.send(.start(.act))
             host.send(.allowPointer)
             #expect(run.session.preferences.value.driveConsent)

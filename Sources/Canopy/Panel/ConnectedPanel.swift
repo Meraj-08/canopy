@@ -103,10 +103,14 @@ struct PanelConnection {
         case .newPrivateTask:
             if !session.isRunning { session.conversations.setPrivate(true) }
         case .connectModel, .chooseModel, .openModelSettings, .signIn, .replaceKey, .acceptCharges,
-             .useLocalModel, .changeLimit, .allowAccessibility, .allowScreenRecording,
+             .useLocalModel, .changeLimit, .allowAccessibility, .allowScreenRecording, .allowInputMonitoring,
              .continueWithoutPicture, .usePicture, .shareNamesOnce, .shareNamesAlways, .declineSharing,
              .openSettings:
             openSettings()
+        case .allowPointer:
+            if session.allowPointer(), mode != .watch { submitReviewed(session.draft.text) }
+        case .declinePointer:
+            session.declinePointer()
         case .openHistory:
             openHistory()
         case .hidePip:
@@ -337,7 +341,6 @@ struct ConnectedCommandPanel: View {
     var closePanel: () -> Void
     var availableWidth: CGFloat = Theme.Size.panelWidth
     @KitState private var stopPending = false
-    @KitState private var returnMode = BrainExecutionMode.dryRun
     @KitState private var watchOpen = false
     @StateObject private var talk = PanelTalk()
     @AppStorage("canopy.holdToTalk") private var holdToTalk = false
@@ -353,8 +356,7 @@ struct ConnectedCommandPanel: View {
                      notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice),
                      width: min(link.state.task.state == .asking ? link.state.approvalWidth : Theme.Size.panelWidth,
                                 availableWidth),
-                     actTitle: actTitle,
-                     perform: apply, chooseExecutionMode: chooseExecution) {
+                     perform: apply) {
             VStack(alignment: .leading, spacing: 0) {
                 PauseReview(session: session)
                 ApprovalArea(session: session)
@@ -364,47 +366,18 @@ struct ConnectedCommandPanel: View {
         }
         .onChange(of: session.taskView.state) { _, _ in clearStopIfIdle() }
         .onChange(of: session.isRunning) { _, _ in clearStopIfIdle() }
-        .onChange(of: session.activeMode) { _, mode in
-            if mode != .guide { returnMode = mode }
-        }
         .onReceive(session.pipWatch.$phase) { phase in watchOpen = phase != .closed }
         .onAppear {
             talk.attach()
-            if session.activeMode != .guide { returnMode = session.activeMode }
             watchOpen = session.pipWatch.phase != .closed
         }
         .onReceive(session.reviewedVoice.objectWillChange) { _ in talk.sync(session.reviewedVoice) }
         .onDisappear { talk.cancel(session.reviewedVoice) }
     }
 
-    private var choice: PanelModeChoice {
-        PanelModeChoice(returnMode: returnMode, watching: false, active: session.activeMode,
-                        watchOpen: watchOpen)
-    }
-
     private var panelMode: Binding<PipMode> {
-        Binding(get: { choice.selection }, set: { applyMode($0) })
-    }
-
-    private var actTitle: String { choice.actTitle }
-
-    private func applyMode(_ next: PipMode) {
-        if next == .watch {
-            session.pipWatch.prepare(session.pipWatchTarget())
-            watchOpen = session.pipWatch.phase != .closed
-            openPip()
-            return
-        }
-        session.pipWatch.dismiss()
-        watchOpen = false
-        if let mode = choice.executionMode(for: next) { session.selectMode(mode) }
-    }
-
-    private func chooseExecution(_ mode: BrainExecutionMode) {
-        session.pipWatch.dismiss()
-        watchOpen = false
-        if mode != .guide { returnMode = mode }
-        session.selectMode(mode)
+        // `watchOpen` redraws this view. The session decides which mode is shown.
+        Binding(get: { watchOpen ? .watch : session.chosenMode }, set: { session.chooseMode($0, openPip: openPip) })
     }
 
     private var connection: PanelConnection {
@@ -417,7 +390,7 @@ struct ConnectedCommandPanel: View {
         if handleVoice(action) { return }
         let next = connection.perform(action)
         stopPending = next.stopPending
-        if next.mode == .guide { session.selectMode(.guide) }
+        if action == .guideInWriting { session.selectMode(.guide) }
     }
 
     private func handleVoice(_ action: PanelAction) -> Bool {
@@ -447,7 +420,6 @@ struct ConnectedMenuBar: View {
     var openHistory: () -> Void
     var openSettings: () -> Void
     @KitState private var stopPending = false
-    @KitState private var returnMode = BrainExecutionMode.dryRun
     @KitState private var watchOpen = false
     @StateObject private var talk = PanelTalk()
     @AppStorage("canopy.holdToTalk") private var holdToTalk = false
@@ -464,20 +436,15 @@ struct ConnectedMenuBar: View {
             if handleVoice(action) { return }
             let next = link.perform(action)
             stopPending = next.stopPending
-            if next.mode == .guide { session.selectMode(.guide) }
+            if action == .guideInWriting { session.selectMode(.guide) }
         }, notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
-           notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice), actTitle: actTitle,
-           chooseExecutionMode: chooseExecution) {
+           notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice)) {
             PauseReview(session: session)
         }
-        }
-        .onChange(of: session.activeMode) { _, mode in
-            if mode != .guide { returnMode = mode }
         }
         .onReceive(session.pipWatch.$phase) { phase in watchOpen = phase != .closed }
         .onAppear {
             talk.attach()
-            if session.activeMode != .guide { returnMode = session.activeMode }
             watchOpen = session.pipWatch.phase != .closed
         }
         .onReceive(session.reviewedVoice.objectWillChange) { _ in talk.sync(session.reviewedVoice) }
@@ -487,32 +454,9 @@ struct ConnectedMenuBar: View {
         }
     }
 
-    private var choice: PanelModeChoice {
-        PanelModeChoice(returnMode: returnMode, watching: false, active: session.activeMode,
-                        watchOpen: watchOpen)
-    }
-
-    private var panelMode: Binding<PipMode> { Binding(get: { choice.selection }, set: { applyMode($0) }) }
-
-    private var actTitle: String { choice.actTitle }
-
-    private func applyMode(_ next: PipMode) {
-        if next == .watch {
-            session.pipWatch.prepare(session.pipWatchTarget())
-            watchOpen = session.pipWatch.phase != .closed
-            openPip()
-            return
-        }
-        session.pipWatch.dismiss()
-        watchOpen = false
-        if let mode = choice.executionMode(for: next) { session.selectMode(mode) }
-    }
-
-    private func chooseExecution(_ mode: BrainExecutionMode) {
-        session.pipWatch.dismiss()
-        watchOpen = false
-        if mode != .guide { returnMode = mode }
-        session.selectMode(mode)
+    private var panelMode: Binding<PipMode> {
+        // `watchOpen` redraws this view. The session decides which mode is shown.
+        Binding(get: { watchOpen ? .watch : session.chosenMode }, set: { session.chooseMode($0, openPip: openPip) })
     }
 
     private func handleVoice(_ action: PanelAction) -> Bool {

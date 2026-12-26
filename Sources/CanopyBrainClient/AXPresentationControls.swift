@@ -258,7 +258,7 @@ struct AXPresentationControls {
             guard control.set(kAXValueAttribute, choice as CFString, authority: authority) else { return .failure("AX dropdown rejected value") }
         } else {
             // A transient pop-up could steal focus. Only open one in Drive.
-            guard mode == .drive, stillCurrent() else { return .refused("This dropdown needs Drive mode") }
+            guard mode == .drive, stillCurrent() else { return .refused(pointerNeededMessage) }
             guard perform(kAXPressAction, on: control) else { return .failure("Dropdown open unverified") }
             var menu: AXUIElement?
             let deadline = ContinuousClock.now + .milliseconds(300)

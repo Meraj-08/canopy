@@ -68,6 +68,9 @@ struct GeneralActionAccess {
     }
 }
 
+/// Act never starts unless Pip can notice the user taking over.
+struct TakeoverListenerUnavailable: Error {}
+
 extension LiveSessionController {
     /// Retire the previous socket before the caller captures its generation.
     func prepareForTeaching(startingMedia: GeneralActionAccess.Media? = nil, goal: String = "") {
@@ -97,8 +100,8 @@ extension LiveSessionController {
 
     private func explainLimitedDrive(mediaFirst: Bool = false) {
         let line = mediaFirst
-            ? "This session started without a Drive task. Pip can only use basic steps. Stop sharing and the microphone, then start a new Drive session to enable typing and clicking."
-            : "Drive is limited. Pip can’t type or click outside the basic supported steps in this session."
+            ? "This session started without a task. Pip can only use basic steps. Stop sharing and the microphone, then start a new task to enable typing and clicking."
+            : "Pip is limited here. It can’t type or click outside the basic supported steps in this session."
         statusLine = line
         companion.transition(to: .thinking, text: line)
         if let currentTurn {
@@ -176,7 +179,7 @@ extension LiveSessionController {
             case .idle, .ready: break
             case .limited: explainLimitedDrive(mediaFirst: executor?.startedWithoutTask == true)
             case .stop:
-                emergencyStop(reason: "Drive approval changed. Pip can’t type or click in this session.")
+                emergencyStop(reason: "Your approval changed. Pip can’t type or click in this session.")
                 throw CancellationError()
             }
             return
@@ -242,7 +245,7 @@ extension LiveSessionController {
         let confirmations = preferences.effective.confirmations
 
         if mode == .drive && !driveConsent {
-            throw BrainProtocolError.invalidEnvelope("Drive consent is required")
+            throw BrainProtocolError.invalidEnvelope("Pip needs your OK to use your pointer and keyboard.")
         }
         let gate = LiveExecutionAuthority(mode: mode)
         let takeoverConfig = HumanTakeoverConfig(pointerTolerance: PointerTolerance(
@@ -255,7 +258,7 @@ extension LiveSessionController {
                 self.emergencyStop(reason: event.kind == .monitorUnavailable
                     ? "Pip stopped because it could no longer notice your own clicks and keys."
                     : event.inTargetApp ? "Pip stopped because you used the app it was working in."
-                    : event.kind == .doubleEscape ? "Stopped (Esc×2)" : "Drive stopped by human input",
+                    : event.kind == .doubleEscape ? "Stopped (Esc×2)" : "Pip stopped because you took over.",
                     takeover: event.kind != .monitorUnavailable)
                 if event.kind != .monitorUnavailable { self.responseTiming.takenOver(inputMs: event.timestampMs) }
             }
@@ -264,7 +267,8 @@ extension LiveSessionController {
         if mode == .background { detector?.watch(.nothing) }
         guard gate.admit(detector: detector) else {
             detector?.stopLiveMonitor()
-            throw BrainProtocolError.invalidEnvelope("Drive requires an active input monitor. Check Input Monitoring permission.")
+            if !inputMonitoringAllowed() { taskView.blocker = .noInputMonitoring }
+            throw TakeoverListenerUnavailable()
         }
         if mode == .background, detector?.isMonitoring != true {
             detector?.stopLiveMonitor()

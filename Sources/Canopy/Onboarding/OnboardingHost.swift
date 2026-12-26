@@ -27,6 +27,7 @@ final class OnboardingHost: ObservableObject {
 
     var close: () -> Void = {}
     var reopen: () -> Void = {}
+    var openSettings: () -> Void = {}
     var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
     private let session: LiveSessionController
@@ -79,6 +80,8 @@ final class OnboardingHost: ObservableObject {
             // Allowed now. Start stays the user's own press.
             phase = state == .allowed ? .choosing : .inputMonitoring(state)
         }
+        // Turned on in Settings. Start stays the user's own press.
+        if phase == .needsPointer, session.preferences.effective.driveConsent { phase = .choosing }
         next.task = OnboardingTask(phase: phase, hasAccessibility: next.permissions.accessibility.isAllowed,
                                    hasModel: session.hasPlannerModel && !session.needsOnlineConfirmation)
         if next != screen { screen = next }
@@ -137,14 +140,17 @@ final class OnboardingHost: ObservableObject {
         case .start(let request): begin(request)
         case .allowPointer:
             guard phase == .askingPointer, let request = pending else { return }
-            guard session.preferences.update({ $0.driveConsent = true }) else {
+            guard session.preferences.update({ $0.driveConsent = true; $0.pointerAnswered = true }) else {
                 problem = "Canopy couldn’t save your choice. Nothing was changed."
                 return
             }
             begin(request)
         case .declinePointer:
+            // Remembered, so the question comes once. It never turns the pointer on.
+            session.preferences.update { $0.pointerAnswered = true }
             pending = nil
             phase = .choosing
+        case .openSettings: openSettings()
         case .stopTask:
             if let starting {
                 starting.cancel()
@@ -200,8 +206,15 @@ final class OnboardingHost: ObservableObject {
 
     private func begin(_ request: OnboardingRequest) {
         pending = request
-        if request.mode == .act {
-            guard session.preferences.value.driveConsent else {
+        let saved = session.preferences.value
+        if request.mode == .act, !saved.driveConsent, saved.pointerAnswered == true, request.needsPointer {
+            // Already answered, so this explains and never asks again.
+            pending = nil
+            phase = .needsPointer
+            return
+        }
+        if request.mode == .act, saved.driveConsent || saved.pointerAnswered != true {
+            guard saved.driveConsent else {
                 phase = .askingPointer
                 return
             }

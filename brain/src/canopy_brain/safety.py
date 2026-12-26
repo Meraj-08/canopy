@@ -181,7 +181,7 @@ class SafetyGate:
         if mode == ExecutionMode.DRIVE and not self.drive_consent:
             return RiskAssessment(
                 SafetyDecision.DENY,
-                "drive_consent_required: enable 'Allow Drive mode' in Settings first",
+                "drive_consent_required: turn on 'Let Pip use my pointer and keyboard' in Canopy Settings first",
                 tier=1,
                 risk_score=0.9,
             )

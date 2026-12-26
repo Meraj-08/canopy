@@ -324,7 +324,7 @@ struct MenuBarRecipientDisclosureTests {
 
     @Test func menuBarPopoverViewSupportsLegacyAndDisclosureInitializers() {
         var text = ""
-        var mode = BrainExecutionMode.dryRun
+        var mode = PipMode.act
         var mic = false
         var screen = false
         var diagnosticsOpened = false

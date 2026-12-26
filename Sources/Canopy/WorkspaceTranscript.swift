@@ -134,12 +134,12 @@ struct WorkspaceTranscript: View {
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 9) {
-                    starter("Preview a scroll", goal: "Scroll down", icon: "arrow.down")
+                    starter("Scroll down", goal: "Scroll down", icon: "arrow.down")
                     starter("Open Calculator", goal: "Open Calculator", icon: "plus.forwardslash.minus")
                     starter("Try Hindi", goal: "कैलकुलेटर खोलो", icon: "text.bubble")
                 }.fixedSize(horizontal: true, vertical: false)
                 VStack(spacing: 8) {
-                    starter("Preview a scroll", goal: "Scroll down", icon: "arrow.down")
+                    starter("Scroll down", goal: "Scroll down", icon: "arrow.down")
                     starter("Open Calculator", goal: "Open Calculator", icon: "plus.forwardslash.minus")
                     starter("Try Hindi", goal: "कैलकुलेटर खोलो", icon: "text.bubble")
                 }

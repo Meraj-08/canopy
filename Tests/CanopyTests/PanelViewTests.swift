@@ -68,7 +68,8 @@ private enum Sample {
         ("no-screen-recording", .noScreenRecording), ("names-and-text", .needsNamesAndText), ("no-window", .noWindow),
         ("unreadable-window", .unreadableWindow), ("window-too-big", .windowTooBig), ("password", .passwordOnScreen),
         ("secret", .secretOnScreen), ("secret-in-request", .secretInRequest),
-        ("human-check", .humanCheck), ("restarted", .helperRestarted(changed: nil)), ("busy", .busy)
+        ("human-check", .humanCheck), ("restarted", .helperRestarted(changed: nil)), ("busy", .busy),
+        ("needs-pointer", .needsPointer), ("no-input-monitoring", .noInputMonitoring)
     ]
 
     static let ambiguousApps = PanelAppChoice(
@@ -266,9 +267,11 @@ struct PanelViewTests {
             case .humanCheck: 22
             case .helperRestarted: 23
             case .busy: 24
+            case .needsPointer: 25
+            case .noInputMonitoring: 26
             }
         }
-        #expect(Set(Sample.blockers.map { number($0.1) }) == Set(0...24))
+        #expect(Set(Sample.blockers.map { number($0.1) }) == Set(0...26))
     }
 
     @Test func liveVoiceUnavailableUsesWrittenGuideFallback() {

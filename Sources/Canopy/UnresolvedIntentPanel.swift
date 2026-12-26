@@ -17,7 +17,7 @@ final class UnresolvedIntentPanel: NSObject, NSWindowDelegate {
     func present(_ review: ExecutionBroker.UnresolvedIntentReview, reply: @escaping (Bool) -> Void) {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 500, height: 365),
                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        panel.title = "Canopy · Review interrupted Drive"
+        panel.title = "Canopy · Review interrupted task"
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
@@ -61,7 +61,7 @@ private struct UnresolvedIntentReviewView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("A previous Drive request may have changed an app")
+            Text("An earlier task may have changed an app")
                 .font(.headline)
             Text("Switch to the affected apps and inspect them yourself before acknowledging. These receipts contain only IDs and command counts. If you can’t identify the affected apps, cancel.")
             ScrollView {

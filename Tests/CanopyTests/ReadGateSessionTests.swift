@@ -113,7 +113,7 @@ struct ReadGateSessionTests {
         let handoff = try #require(all.first { $0.name == "LiveSessionController+Handoff.swift" }).text
         #expect(handoff.contains("readGate.beginTask(alreadyRead: self.agentMayHaveRead(pending.id))"))
         #expect(handoff.contains("goalPort?.agentMayHaveRead(task) ?? true"))
-        #expect(handoff.contains("presentGoal(text, mode: activeMode, agentMayHaveRead: agentMayHaveRead(pending.id))"))
+        #expect(handoff.contains("presentGoal(text, mode: mode, agentMayHaveRead: agentMayHaveRead(pending.id))"))
         let agent = try #require(all.first { $0.name == "ClaudeExternalAgentController.swift" }).text
         let parts = agent.components(separatedBy: "session.sendHandoff(")
         #expect(parts.count == 2 && parts[0].suffix(250).contains("screenTextShown(toToken: activeScopedToken)"))

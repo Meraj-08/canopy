@@ -91,7 +91,7 @@ final class SettingsHost: ObservableObject {
         let saved = session.preferences.value, voice = session.voiceChoice
         var next = content
         next.notice = notice
-        next.permissions = Dictionary(uniqueKeysWithValues: [CanopyPermission.accessibility, .screenRecording, .microphone].map {
+        next.permissions = Dictionary(uniqueKeysWithValues: [CanopyPermission.accessibility, .screenRecording, .microphone, .inputMonitoring].map {
             ($0, Self.access(permissions.state($0), $0))
         })
         next.login = login.status.isOn
@@ -250,7 +250,7 @@ final class SettingsHost: ObservableObject {
             shortcut?.select(picked)
         }
         if next.holdToTalk != old.holdToTalk { shortcut?.setHoldEnabled(next.holdToTalk) }
-        if next.pointer != old.pointer { save { $0.driveConsent = next.pointer } }
+        if next.pointer != old.pointer { save { $0.driveConsent = next.pointer; $0.pointerAnswered = true } }
         if next.showAgentCursor != old.showAgentCursor {
             save { $0.showAgentCursor = next.showAgentCursor }
             session.setAgentCursorVisible(session.preferences.effective.agentCursorVisible)
