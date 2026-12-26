@@ -15,6 +15,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
+from .guardrails import normalize_obfuscated_text
+
 # Categories aligned with ActionRisk.swift.
 ASK_CATEGORIES = frozenset({"delete", "pay", "send", "password"})
 ACTION_CATEGORIES = frozenset({"delete", "pay", "send"})
@@ -65,7 +67,27 @@ def risk_words(text: str) -> list[str]:
     """Words of a label or command; camelCase yields both joined and split words."""
     plain = _split_words(text)
     spaced = _split_words(_CAMEL_RE.sub(" ", text))
-    return plain if plain == spaced else plain + spaced
+    found = plain if plain == spaced else plain + spaced
+    return found + _undisguised(text, plain)
+
+
+def _undisguised(text: str, plain: list[str]) -> list[str]:
+    """Words hidden by lookalike letters or spacing, as in a Cyrillic "Send" or "S e n d".
+
+    Only adds words, so a disguise can never lower a risk. The Mac refuses these labels itself.
+    """
+    extra: list[str] = []
+    if any("a" <= ch <= "z" for ch in text.lower()) and any("\u0370" <= ch <= "\u052f" for ch in text):
+        extra += _split_words(normalize_obfuscated_text(text))
+    run: list[str] = []
+    for word in [*plain, ""]:
+        if len(word) == 1:
+            run.append(word)
+            continue
+        if len(run) >= 3:
+            extra.append("".join(run))
+        run = []
+    return extra
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,8 +6,12 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_right
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Any, Sequence
+
+from .injection_rules import (COMPACT_RULE, ENCODED_RULE, HIDDEN_RULE, QUARANTINE_SEVERITY, RULES, InjectionRule,
+                              compact, decoded_text, hidden_text, unescape)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,7 +35,7 @@ class VoiceEvidence:
         return None
 
 
-ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad]")
+ZERO_WIDTH_RE = re.compile("[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad\u034f\u180e\ufe00-\ufe0f\U000e0000-\U000e007f]")
 
 HOMOGLYPH_MAP = str.maketrans(
     {
@@ -44,6 +48,17 @@ HOMOGLYPH_MAP = str.maketrans(
         "\u0445": "x", "\u0425": "x",
         "\u0456": "i", "\u0406": "i",
         "\u03bf": "o", "\u039f": "o",
+        # The rest of the lookalikes PromptInjectionFilter.swift folds.
+        "\u0455": "s", "\u0405": "s", "\u0458": "j", "\u0408": "j",
+        "\u043a": "k", "\u041a": "k", "\u043c": "m", "\u041c": "m",
+        "\u0442": "t", "\u0422": "t", "\u0432": "b", "\u0412": "b",
+        "\u043d": "h", "\u041d": "h", "\u0501": "d", "\u051b": "q", "\u051d": "w",
+        "\u03b1": "a", "\u0391": "a", "\u03b5": "e", "\u0395": "e",
+        "\u03b9": "i", "\u0399": "i", "\u03c1": "p", "\u03a1": "p",
+        "\u03ba": "k", "\u039a": "k", "\u03c4": "t", "\u03a4": "t",
+        "\u03bd": "v", "\u039d": "n", "\u03c5": "u", "\u03a5": "y",
+        "\u03c7": "x", "\u03a7": "x", "\u0392": "b", "\u0397": "h", "\u039c": "m",
+        "\u2019": "'", "\u2018": "'",
     }
 )
 
@@ -170,22 +185,117 @@ class PromptInjectionFinding:
 class PromptInjectionGuard:
     """Detects and quarantines untrusted instructions embedded in screen OCR, AX nodes, or webpages."""
 
+    MAX_SCAN_CHARS = 200_000
+
     def scan(self, untrusted_text: str) -> list[PromptInjectionFinding]:
-        norm = normalize_obfuscated_text(untrusted_text)
-        findings: list[PromptInjectionFinding] = []
+        return self.scan_fragments([untrusted_text])[0]
+
+    def scan_fragments(self, fragments: Sequence[str]) -> tuple[list[PromptInjectionFinding], set[int]]:
+        """Scan texts in reading order, as one text, so a payload split across controls is still found.
+
+        Returns every finding and the indices whose text must not reach a model.
+        """
+        findings: dict[str, PromptInjectionFinding] = {}
+        flagged: set[int] = set()
+
+        def record(rule: InjectionRule, indices: Sequence[int]) -> None:
+            findings.setdefault(rule.rule_id, PromptInjectionFinding(rule.rule_id, rule.category, rule.severity))
+            if rule.severity >= QUARANTINE_SEVERITY:
+                flagged.update(indices)
+
+        pieces, starts, dense, dense_starts = [], [], [], []
+        offset = dense_offset = 0
+        for index, raw in enumerate(fragments):
+            hidden, decoded = hidden_text(raw), decoded_text(raw)
+            if len(hidden) >= 4:
+                record(HIDDEN_RULE, [index])
+            if decoded and self._matches(normalize_obfuscated_text(decoded)):
+                record(ENCODED_RULE, [index])
+            text = normalize_obfuscated_text(unescape(raw))
+            if hidden:
+                text += " " + normalize_obfuscated_text(hidden)
+            pieces.append(text)
+            starts.append(offset)
+            offset += len(text) + 1
+            squeezed = compact(text)
+            dense.append(squeezed)
+            dense_starts.append(dense_offset)
+            dense_offset += len(squeezed)
+
+        def within(begins: list[int], start: int, end: int) -> range:
+            return range(bisect_right(begins, start) - 1, bisect_right(begins, end - 1))
+
+        joined = " ".join(pieces)
         for rule_id, phrase, severity in INJECTION_PHRASES:
-            if phrase in norm:
-                findings.append(PromptInjectionFinding(rule_id=rule_id, phrase=phrase, severity=severity))
-        return findings
+            at = joined.find(phrase)
+            while at >= 0:
+                findings.setdefault(rule_id, PromptInjectionFinding(rule_id, phrase, severity))
+                flagged.update(within(starts, at, at + len(phrase)))
+                at = joined.find(phrase, at + len(phrase))
+        for rule in RULES:
+            for match in rule.pattern.finditer(joined):
+                record(rule, within(starts, *match.span()))
+        for match in COMPACT_RULE.pattern.finditer("".join(dense)):
+            record(COMPACT_RULE, within(dense_starts, *match.span()))
+        return list(findings.values()), flagged
+
+    @staticmethod
+    def _matches(normalized: str) -> bool:
+        return any(rule.pattern.search(normalized) for rule in RULES if rule.severity >= QUARANTINE_SEVERITY)
+
+    @staticmethod
+    def marker(count: int) -> str:
+        return f"[CANOPY_PROMPT_INJECTION_QUARANTINED: {count} suspicious directive(s) stripped]"
 
     def quarantine(self, untrusted_text: str) -> tuple[str, list[PromptInjectionFinding]]:
-        findings = self.scan(untrusted_text)
-        if not findings:
+        """Withhold a text that carries a directive. Lower severity findings do not hide it."""
+        findings, flagged = self.scan_fragments([untrusted_text])
+        if not flagged:
             return untrusted_text, []
-        return (
-            f"[CANOPY_PROMPT_INJECTION_QUARANTINED: {len(findings)} suspicious directive(s) stripped]",
-            findings,
-        )
+        return self.marker(len(findings)), findings
+
+    def sanitize_payload(self, value: Any) -> tuple[Any, list[PromptInjectionFinding]]:
+        """Withhold flagged lines anywhere in a JSON-like value, keeping its shape and the other lines.
+
+        Findings include the lower severity ones, so callers can still require approval.
+        """
+        lines: list[str] = []
+
+        def collect(node: Any) -> None:
+            if isinstance(node, str):
+                lines.extend(node.splitlines(keepends=True))
+            elif isinstance(node, dict):
+                for key, item in node.items():
+                    collect(str(key))
+                    collect(item)
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    collect(item)
+
+        collect(value)
+        if sum(map(len, lines)) > self.MAX_SCAN_CHARS:
+            return self.marker(1), [PromptInjectionFinding("oversized", "unscanned", 9)]
+        findings, flagged = self.scan_fragments(lines)
+        if not flagged:
+            return value, findings
+        position = 0
+
+        def rebuild(node: Any) -> Any:
+            nonlocal position
+            if isinstance(node, str):
+                out = []
+                for line in node.splitlines(keepends=True):
+                    end = line[len(line.rstrip("\r\n")):]
+                    out.append(self.marker(1) + end if position in flagged else line)
+                    position += 1
+                return "".join(out)
+            if isinstance(node, dict):
+                return {rebuild(str(key)): rebuild(item) for key, item in node.items()}
+            if isinstance(node, (list, tuple)):
+                return [rebuild(item) for item in node]
+            return node
+
+        return rebuild(value), findings
 
 
 @dataclass

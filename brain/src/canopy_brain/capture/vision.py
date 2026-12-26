@@ -32,6 +32,8 @@ class VisualFrame:
     ts: float
     jpeg: bytes = field(repr=False)
     decision: str = ""
+    # The observation it was taken with carried text posing as instructions.
+    directives: bool = False
 
 
 class FrameSequence(bytes):
@@ -86,6 +88,11 @@ class VisualMemory:
         return len(self._frames)
 
     @property
+    def saw_directives(self) -> bool:
+        """An earlier picture can still show a directive after its observation is replaced."""
+        return any(f.directives for f in self._frames)
+
+    @property
     def retained_bytes(self) -> int:
         return sum(len(f.jpeg) for f in self._frames)
 
@@ -117,7 +124,8 @@ class VisualMemory:
         self.dropped[reason] = self.dropped.get(reason, 0) + 1
         return reason
 
-    def remember(self, *, seq: int, ts: float, jpeg: bytes, scope: tuple, now: float, later: bool) -> None:
+    def remember(self, *, seq: int, ts: float, jpeg: bytes, scope: tuple, now: float, later: bool,
+                 directives: bool = False) -> None:
         if not self.enabled:
             return
         if scope != self._scope:
@@ -125,9 +133,10 @@ class VisualMemory:
             self._scope = scope
         if self._frames and self._frames[-1].jpeg == jpeg:
             # A new observation of an unchanged window is not another moment.
-            self._frames[-1] = replace(self._frames[-1], seq=seq, ts=ts)
+            self._frames[-1] = replace(self._frames[-1], seq=seq, ts=ts,
+                                       directives=self._frames[-1].directives or directives)
         else:
-            self._frames.append(VisualFrame(seq, ts, jpeg))
+            self._frames.append(VisualFrame(seq, ts, jpeg, directives=directives))
         while len(self._frames) > 1 and (len(self._frames) > MAX_FRAMES or self.retained_bytes > MAX_HISTORY_BYTES):
             self._frames.popleft()
         self._accepted_at = now

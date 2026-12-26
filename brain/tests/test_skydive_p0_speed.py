@@ -12,6 +12,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from canopy_brain.capture.vision import VisualMemory
 from canopy_brain.action_batch import (
     ALWAYS_SAFE_BATCH_KINDS,
     ActionBatch,
@@ -322,6 +323,9 @@ class TestAXDeltaEncoding(unittest.TestCase):
             bound_display_scale=2.0,
             scan_status="complete",
             transient_layer="",
+            window_text=None,
+            window_text_withheld=False,
+            vision=VisualMemory(),
             memory_text="",
             privacy=PrivacyShield(),
             local_only=False,
@@ -360,6 +364,9 @@ class TestAXDeltaEncoding(unittest.TestCase):
             bound_display_scale=2.0,
             scan_status="complete",
             transient_layer="",
+            window_text=None,
+            window_text_withheld=False,
+            vision=VisualMemory(),
             memory_text="",
             privacy=PrivacyShield(),
             local_only=True,
