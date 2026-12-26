@@ -26,7 +26,7 @@ LOCAL_PLANNER_ROUTES = frozenset({"ollama", "lmstudio", "vllm"})
 
 
 def spoken_phrase(token: str) -> str:
-    return f"Canopy show the disposable window line {token}"
+    return f"Canopy show the sample identifier {token}"
 
 
 def running_pids(name: str) -> set[int]:
@@ -45,7 +45,7 @@ def prepare_workspace(path: Path, *, preflight: bool, timeout: int) -> tuple[Pat
     token = "Canopy" + secrets.token_hex(6)
     (path / MARKER).write_text(str(run_id), encoding="utf-8")
     (path / "target.txt").write_text(
-        f"Disposable Canopy production E2E window.\nVisible token: {token}\n",
+        f"Disposable Canopy production E2E window.\nSample identifier: {token}\n",
         encoding="utf-8",
     )
     config = {

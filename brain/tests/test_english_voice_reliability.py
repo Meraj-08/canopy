@@ -1,12 +1,14 @@
 """Negative and recovery cases for voice admission and the fixture comparison."""
 
 import importlib.util
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 
 from canopy_brain.audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from canopy_brain.guardrails import VoiceEvidence
+from canopy_brain.safety import PrivacyShield
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "score-english-voice-subset.py"
 SPEC = importlib.util.spec_from_file_location("english_reliability_scorer", SCRIPT)
@@ -22,12 +24,18 @@ CLEAR = VoiceContext(evidence=VoiceEvidence(0.99, 0.08, 0.01))
 
 class EnglishReliabilityTests(unittest.TestCase):
     def test_production_e2e_phrase_is_a_single_admitted_read_only_command(self):
-        token = "Canopy0123456789"
-        phrase = E2E.spoken_phrase(token)
-        self.assertEqual(phrase, f"Canopy show the disposable window line {token}")
-        intent = classify_utterance(phrase, CLEAR)
-        self.assertEqual(intent.kind, VoiceIntentKind.DESKTOP_COMMAND)
-        self.assertEqual(intent.payload, f"show the disposable window line {token}")
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder) / "isolated"
+            _, identifier = E2E.prepare_workspace(workspace, preflight=False, timeout=60)
+            phrase = E2E.spoken_phrase(identifier)
+            self.assertEqual(phrase, f"Canopy show the sample identifier {identifier}")
+            intent = classify_utterance(phrase, CLEAR)
+            self.assertEqual(intent.kind, VoiceIntentKind.DESKTOP_COMMAND)
+            self.assertEqual(intent.payload, f"show the sample identifier {identifier}")
+            self.assertEqual(PrivacyShield().scrub_request(phrase), (phrase, {}))
+            document = (workspace / "target.txt").read_text(encoding="utf-8")
+            self.assertIn(f"Sample identifier: {identifier}", document)
+            self.assertEqual(PrivacyShield().scrub_area(document), (document, {}))
 
     def test_conversational_takeover_cannot_stop_a_partial_or_longer_sentence(self):
         for words in ("I will take it from here", "Let me take it from here", "Stop voice capture"):
