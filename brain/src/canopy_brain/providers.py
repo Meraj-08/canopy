@@ -26,7 +26,7 @@ import httpx
 
 from .capture.vision import captioned_images, earlier_frames
 from .compatible import CompatibleServer
-from .egress.catalog import DECISIONS_RATE, MODEL_CATALOG, UNAVAILABLE
+from .egress.catalog import DECISIONS_RATE, LIVE_RATE, MODEL_CATALOG, UNAVAILABLE
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 from .provider_routes import Billing, Capability, RouteRequest, select_route
 from . import subscription
@@ -70,6 +70,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 # Never bill a mixed-media stream using a text-only rate.
 _RATES = {entry.spec: entry for entry in MODEL_CATALOG if not entry.realtime}
 _RATES["decisions:" + DECISIONS_RATE.spec] = DECISIONS_RATE
+_RATES["live:" + LIVE_RATE.spec] = LIVE_RATE
 MODEL_PRICING_PER_1M = {vendor: (0.0, 0.0) for vendor in LOCAL_VENDORS}
 CACHE_RATES: dict[str, tuple[float, float | None]] = {}
 for _key, _entry in _RATES.items():
@@ -96,6 +97,8 @@ def _price_key(vendor: str, model: str, role: str = "planner", inputs: int = 0) 
     key = f"{vendor}:{model}"
     if role == "decider" and key == DECISIONS_RATE.spec:
         key = "decisions:" + key
+    elif role == "live" and key == LIVE_RATE.spec:
+        key = "live:" + key
     return _tier(key, inputs)
 
 

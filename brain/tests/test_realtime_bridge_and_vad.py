@@ -138,10 +138,17 @@ class TestTextOnlyEnforcement(unittest.TestCase):
 
     def test_setup_payloads_request_text_only_and_input_audio_only(self) -> None:
         oa = OpenAIRealtimeClient().build_setup_payload("Help the user.")
-        self.assertEqual(oa["session"]["modalities"], ["text"])
-        self.assertEqual(oa["session"]["input_audio_format"], "pcm16")
-        self.assertNotIn("output_audio_format", oa["session"])
-        self.assertTrue(oa["session"]["turn_detection"]["interrupt_response"])
+        self.assertEqual((oa["session"]["type"], oa["session"]["output_modalities"]), ("realtime", ["text"]))
+        self.assertEqual(oa["session"]["audio"]["input"]["format"], {"type": "audio/pcm", "rate": 24_000})
+        self.assertNotIn("output", oa["session"]["audio"])
+        self.assertTrue(oa["session"]["audio"]["input"]["turn_detection"]["interrupt_response"])
+        # Local servers still speak the older protocol, which OpenAI itself retired.
+        old = OpenAIRealtimeClient(dialect="v1").build_setup_payload("Help the user.")["session"]
+        self.assertEqual((old["modalities"], old["input_audio_format"]), (["text"], "pcm16"))
+        self.assertNotIn("output_audio_format", old)
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}):
+            self.assertNotIn("OpenAI-Beta", OpenAIRealtimeClient().headers())
+            self.assertIn("OpenAI-Beta", OpenAIRealtimeClient(dialect="v1").headers())
 
         gm = GeminiLiveClient(model="fixture").build_setup_payload("Help the user.")
         self.assertEqual(gm["setup"]["generationConfig"]["responseModalities"], ["TEXT"])
@@ -318,7 +325,7 @@ class TestLifecycleBargeInAndHooks(unittest.TestCase):
         bridge.add_cancel_listener(lambda reason, ep, gen: events_seen.append((reason, ep, gen)))
 
         setup = bridge.prepare_setup("Sys", url="wss://api.openai.com/v1/realtime?model=fixture-realtime")
-        self.assertEqual(setup["session"]["modalities"], ["text"])
+        self.assertEqual(setup["session"]["output_modalities"], ["text"])
         self.assertEqual(bridge.state, RealtimeSessionState.CONNECTING)
         bridge.mark_ready()
         self.assertEqual(bridge.state, RealtimeSessionState.READY)
