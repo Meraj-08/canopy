@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -345,8 +346,8 @@ class RecoveryChanges(GeneralActFixture):
                 self.assertEqual(result["task"]["status"], "stale" if changed else "completed", result)
 
     async def test_resumed_note_creation_tracks_new_selection_until_write(self):
-        for redirected in (False, True):
-            with self.subTest(redirected=redirected):
+        for verb, redirected in product(("Make", "Create", "Write"), (False, True)):
+            with self.subTest(verb=verb, redirected=redirected):
                 self.setUp()
                 self.s.active_app = "com.apple.Notes"
                 existing = button(2, "Existing", "AXRow", selected=True)
@@ -356,7 +357,7 @@ class RecoveryChanges(GeneralActFixture):
                 after_wait = [existing, editor] if redirected else created
                 self.s.update_elements(before, window_id=41)
                 saved = self.saved()
-                saved[0].text = 'Make a note that says "Call Ravi"'
+                saved[0].text = f'{verb} a note that says "Call Ravi"'
                 self.outcomes = [(verified(evidence), controls, self.s.active_app, 41)
                                  for evidence, controls in (("Inspected", before),
                                                             ("AX new item editor focused", created),
@@ -370,6 +371,7 @@ class RecoveryChanges(GeneralActFixture):
                 self.assertEqual([c["kind"] for c in self.commands], expected)
                 self.assertEqual(result["task"]["status"], "stale" if redirected else "completed", result)
                 if not redirected:
+                    self.assertEqual(self.commands[-1]["args"]["text"], "Call Ravi")
                     self.assertEqual(self.commands[-1]["args"]["review"], "required")
 
     async def test_verified_new_note_editor_cannot_be_redirected_after_wait(self):

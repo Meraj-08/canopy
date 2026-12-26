@@ -1300,6 +1300,9 @@ def requested_input(part: str) -> tuple[str, str] | None:
     """Exact user text only. Labels are compared locally, never interpreted as instructions."""
     if part.lower().startswith("focus ") and _QUOTED.fullmatch(part[6:]):
         return "focus", part[7:-1]
+    match = NOTE_CREATION.fullmatch(part)
+    if match:
+        return "edit", match[1][1:-1]
     for kind, prefix, suffix in (
         ("press", "press|click|select tab|दबाओ|dabao", "दबाओ|dabao|click karo"),
         ("edit", "type|insert|write|enter|लिखो|likho", "लिखो|likho|type karo"),
@@ -1308,9 +1311,6 @@ def requested_input(part: str) -> tuple[str, str] | None:
         if match:
             value = match[1]
             return kind, value[1:-1] if _QUOTED.fullmatch(value) else value
-    match = NOTE_CREATION.fullmatch(part)
-    if match:
-        return "edit", match[1][1:-1]
     return None
 
 
