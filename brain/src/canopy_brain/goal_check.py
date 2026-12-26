@@ -222,9 +222,9 @@ def receipt(
 ) -> dict:
     """Preserve operation scope and readback. Do not copy text values or screenshots."""
     row: dict[str, Any] = dict(action=cmd.kind.value, before=app, after=after, evidence=evidence)
-    if control_label:
+    if control_label is not None:
         # Copy only the user's spelling, never the observed name.
-        if len(control_label) <= 80:
+        if control_label and len(control_label) <= 80:
             phrase = re.search(r"(?<!\w)" + re.escape(control_label) + r"(?!\w)", goal, re.I)
             if phrase:
                 row["control_in_goal"] = phrase[0]
@@ -612,12 +612,14 @@ class FieldEdit:
     value_id: int
     field: str | None
     value: str
+    focus_id: int | None = None
 
     def matches_receipt(self, row: dict) -> bool:
         targets = row.get("control_literal_ids", ())
         if self.field_id is None:
             target_matches = (self.clause in row.get("matched_steps", ())
-                              and row.get("focus_literal_ids") == targets)
+                              and row.get("focus_literal_ids") == targets
+                              and (self.focus_id is None or self.focus_id in targets))
         else:
             target_matches = self.field_id in targets
         return (target_matches and row.get("action") == self.kind.value
@@ -631,6 +633,7 @@ def label_literal_ids(goal: str, label: str) -> list[int]:
 
 
 _LITERAL_ID = r"\ufffc([0-9]{1,8})\ufffc"
+_QUOTED_FOCUS = re.compile(rf"focus {_LITERAL_ID}", re.I)
 
 
 def field_assignments(goal: str) -> tuple[list[FieldEdit], bool]:
@@ -640,8 +643,11 @@ def field_assignments(goal: str) -> tuple[list[FieldEdit], bool]:
     values = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
     edits = []
     exhaustive = True
-    for index, part in enumerate(_clauses(goal)):
+    clauses = _clauses(goal)
+    for index, part in enumerate(clauses):
         part = part.lower()
+        if _QUOTED_FOCUS.fullmatch(part):
+            continue
         if match := re.fullmatch(
             rf"(type|enter|write|put|insert) {_LITERAL_ID} (?:in|into) (?:the )?{_LITERAL_ID}(?: field)?", part
         ):
@@ -658,9 +664,11 @@ def field_assignments(goal: str) -> tuple[list[FieldEdit], bool]:
             if part and not re.match(r"^(?:leave .+ (?:alone|untouched|unchanged)$|do not |don't |without )", part):
                 exhaustive = False
             continue
-        edits.append(FieldEdit(index, kind, field, value, values[field] if field is not None else None, values[value]))
+        focus = _QUOTED_FOCUS.fullmatch(clauses[index - 1]) if index and field is None else None
+        edits.append(FieldEdit(index, kind, field, value, values[field] if field is not None else None,
+                               values[value], int(focus[1]) if focus else None))
     # Ordinary dictation without a named field keeps its existing handling.
-    return (edits if any(edit.field is not None for edit in edits) else []), exhaustive
+    return (edits if any(edit.field is not None or edit.focus_id is not None for edit in edits) else []), exhaustive
 
 
 def _matches_parameters(index: int, part: str, row: dict) -> bool:
@@ -789,6 +797,13 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
                     or not _verified_document_receipt(created, created.get("document_id"))):
                 return False
             document_id = created["document_id"]
+            continue
+        if focus := _QUOTED_FOCUS.fullmatch(part):
+            hit = next((r for r in remaining if r["action"] == "focus"
+                        and (scope is None or r["after"] == scope)), None)
+            if (hit is None or int(focus[1]) not in hit.get("control_literal_ids", ())
+                    or not advance_step(steps, hit, index)):
+                return False
             continue
         if (re.match(r"^(?:bring|open|activate|launch|switch (?:back )?to|focus) ", part)
                 or part.endswith((" खोलो", " kholo"))):
@@ -1272,6 +1287,8 @@ def requested_app(part: str) -> str | None:
 
 def requested_input(part: str) -> tuple[str, str] | None:
     """Exact user text only. Labels are compared locally, never interpreted as instructions."""
+    if part.lower().startswith("focus ") and _QUOTED.fullmatch(part[6:]):
+        return "focus", part[7:-1]
     for kind, prefix, suffix in (
         ("press", "press|click|select tab|दबाओ|dabao", "दबाओ|dabao|click karo"),
         ("edit", "type|insert|write|enter|लिखो|likho", "लिखो|likho|type karo"),
@@ -1326,7 +1343,10 @@ def advance_step(steps: list[dict], row: dict, index: int, *, edit: FieldEdit | 
     elif _NEW_DOCUMENT.match(part) and allows_textedit_creation(part):
         matched = row["action"] == "new_document" and _verified_document_receipt(row, row.get("document_id"))
     elif target := requested_input(part):
-        if target[0] == "edit":
+        if target[0] == "focus":
+            matched = (row["action"] == "focus" and row["evidence"] == "AX focus matched"
+                       and index in row.get("matched_steps", ()))
+        elif target[0] == "edit":
             matched = (row["action"] in _WRITES and row["evidence"] == _DOCUMENT_EVIDENCE[row["action"]]
                        and index in row.get("matched_steps", ()))
         else:

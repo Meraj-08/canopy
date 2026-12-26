@@ -9,8 +9,8 @@ from .goal_check import advance_step, requested_app, requested_input, APP_NAMES
 def matching_inputs(steps, cmd, control):
     if cmd.kind in (K.TYPE, K.AX_SET):
         target = ("edit", cmd.args.get("value") or cmd.args.get("text"))
-    elif cmd.kind in (K.AX_PRESS, K.CLICK) and control and not control.secure and not control.ambiguous:
-        target = ("press", control.label)
+    elif cmd.kind in (K.AX_PRESS, K.CLICK, K.FOCUS) and control and not control.secure and not control.ambiguous:
+        target = ("focus" if cmd.kind == K.FOCUS else "press", control.label)
     else:
         return []
     return [i for i, step in enumerate(steps) if requested_input(step["request"]) == target]

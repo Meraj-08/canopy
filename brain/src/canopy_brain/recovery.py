@@ -230,13 +230,15 @@ def _input_target(session: BrainSession, cmd: Command) -> tuple:
     return ()
 
 
-def _focused_identity(session: BrainSession, goal: str) -> tuple | None:
+def _focused_identity(session: BrainSession, goal: str, expected: AXElement | None = None) -> tuple | None:
     """Task-local identity for untargeted dictation. Never serialize screen text."""
     focused = [e for e in session.elements.values() if e.focused]
     if len(focused) != 1:
         return None
     e = focused[0]
     if e.secure or e.ambiguous or not e.enabled:
+        return None
+    if expected is not None and (e.role, e.label) != (expected.role, expected.label):
         return None
     identity = (session.active_app, session.observed_window_id, session.scope_id, e.role, e.frame, e.label)
     return identity, label_literal_ids(goal, e.label)
@@ -1285,7 +1287,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # Pin the focus before the planner can redirect this clause.
                 current_edit = edits_by_clause.get(cursor)
                 if current_edit and current_edit.field is None and cursor not in focus_bindings:
-                    focus_bindings[cursor] = _focused_identity(session, goal)
+                    focus = _focused_identity(session, goal)
+                    if current_edit.focus_id is not None and (not focus or current_edit.focus_id not in focus[1]):
+                        return finish("stale", "The requested field is no longer focused.")
+                    focus_bindings[cursor] = focus
                 offered_controls = select(session, _priority(goal, task.steps, gap.clause)).all
                 refs = {e.ref for e in offered_controls if e.enabled and (not e.ambiguous or e.same_label)}
                 snapshot = session._subscription_snapshot()
@@ -1915,6 +1920,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                       == DispatchCertainty.NOT_SENT and safe == "AX placement already matched")
                     if matched:
                         receipts[-1]["matched_steps"] = matched
+                    if cmd.kind == K.FOCUS and matched:
+                        # Pin the correlated observation before progress callbacks
+                        # or a retry can move dictation to a different editor.
+                        focus = _focused_identity(session, goal, control)
+                        if not verified or safe != "AX focus matched" or focus is None:
+                            return finish("unverified", "Could not verify focus on the requested control.")
+                        if cursor in matched:
+                            focus_bindings[cursor + 1] = focus
                     if expected_edit is not None:
                         if expected_edit.field is None:
                             _, focus_ids = focus_bindings[expected_edit.clause]

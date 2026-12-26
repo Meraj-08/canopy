@@ -160,6 +160,76 @@ class AutonomousPlanningTests(GeneralActFixture):
         self.assertEqual(task["status"], "blocked")
         self.assertEqual(len(self.commands), 1)
 
+    async def test_named_focus_binds_following_dictation_before_assignment(self):
+        fields = [button(1, "Search", "AXTextField"), button(2, "City", "AXTextField")]
+        focused = [button(7, "Search", "AXTextField", focused=True), fields[1]]
+        self.s.update_elements(fields)
+        goal = 'Focus "Search" then type "Ada" then set "City" to "Paris"'
+        task = await self.run_goal(
+            ['focus #1', 'type "Ada"', 'ax_set #2 "Paris"', 'done "checked"', "complete"],
+            [(verified("AX focus matched"), focused), (verified("AX selection replacement matched"), focused),
+             (verified("AX field value matched"), focused)], goal)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual(self.prompts[1]["verified_goal_steps_1_based"], [1])
+        focus, typed, assigned = self.prompts[-1]["receipts"]
+        self.assertEqual(typed["focus_literal_ids"], [0])
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        for rows in ([typed, assigned], [dict(focus, evidence="AX tab selected"), typed, assigned],
+                     [dict(focus, control_literal_ids=[]), typed, assigned],
+                     [focus, dict(typed, control_literal_ids=[], focus_literal_ids=[]), assigned]):
+            self.assertFalse((await verify_goal(self.s, goal, rows, {}))[0])
+        self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_named_focus_requires_matching_observation(self):
+        self.s.update_elements([button(1, "Search", "AXTextField")])
+        other = [button(2, "Other", "AXTextField", focused=True)]
+        task = await self.run_goal(
+            ['focus #1'], [(verified("AX focus matched"), other)],
+            'Focus "Search" then type "Ada" then set "City" to "Paris"')
+        self.assertEqual(task["status"], "unverified")
+        self.assertEqual([c["kind"] for c in self.commands], ["focus"])
+
+    async def test_resumed_dictation_checks_previous_focus_before_planning(self):
+        from canopy_brain.recovery import run_live_plan
+        from canopy_brain.server import TaskRecord
+
+        goal = 'Focus "Search" then type "Ada"'
+        app = self.s.active_app
+        row = dict(action="focus", before=app, after=app, evidence="AX focus matched",
+                   matched_steps=[0], control_literal_ids=[0])
+        task = TaskRecord("resume-focus", goal, verified_prefix=[row])
+        self.s.scan_status = "complete"
+        self.outcomes = [(verified("Inspected"), [button(2, "Other", "AXTextField", focused=True)])]
+        self.s.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
+        result = await run_live_plan(self.s, task, goal, {}, resuming=True)
+        self.assertEqual(result["task"]["status"], "stale")
+        self.assertEqual([c["kind"] for c in self.commands], ["inspect"])
+        self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_named_focus_retry_cannot_redirect_dictation(self):
+        self.s.update_elements([button(1, "Search", "AXTextField")])
+        focused = [button(1, "Search", "AXTextField", focused=True)]
+        moved = [button(2, "Other", "AXTextField", focused=True)]
+        task = await self.run_goal(
+            ['focus #1'] + ['type "Ada"'] * 3,
+            [(verified("AX focus matched"), focused), (refused("Moved", retryable=True), moved)],
+            'Focus "Search" then type "Ada" then set "City" to "Paris"')
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual([c["kind"] for c in self.commands], ["focus", "type"])
+
+    async def test_unlabeled_focused_editor_retains_empty_literal_ids(self):
+        fields = [button(1, "", "AXTextField", focused=True), button(2, "City", "AXTextField")]
+        self.s.update_elements(fields)
+        task = await self.run_goal(
+            ['type "Ada"', 'ax_set #2 "Paris"', 'done "checked"', "complete"],
+            [(verified("AX selection replacement matched"), fields),
+             (verified("AX field value matched"), fields)], 'Type "Ada" then set "City" to "Paris"')
+        self.assertEqual(task["status"], "completed", task)
+        typed = self.prompts[-1]["receipts"][0]
+        self.assertEqual(typed["control_literal_ids"], [])
+        self.assertEqual(typed["focus_literal_ids"], [])
+        self.assertNotIn("control_in_goal", typed)
+
     async def test_retry_cannot_redirect_first_dictation(self):
         self.s.update_elements([button(1, "Search", "AXTextField", focused=True)])
         moved = [button(2, "Other", "AXTextField", focused=True)]
