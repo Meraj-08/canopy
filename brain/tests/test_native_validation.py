@@ -77,6 +77,30 @@ class InventoryTests(unittest.TestCase):
             blocked()
             browser.assert_not_called()
 
+    def test_inaccessible_candidate_preserves_other_rows_in_both_modes(self):
+        self.bundle("chrome")
+        self.bundle("brave")
+        exists = Path.exists
+
+        def restricted(path):
+            if path == Path(native.APPS["resolve"].path):
+                raise PermissionError(f"private path: {path}")
+            return exists(path)
+
+        for mode, status in (("preflight", "ready"), ("run", "passed")):
+            argv = ["probe", mode, "--app", "chrome", "--app", "resolve", "--app", "brave"]
+            with self.subTest(mode=mode), patch.object(Path, "exists", restricted), \
+                    patch.object(native, "browser_probe", return_value={"status": "passed"}) as probe, \
+                    patch.object(sys, "argv", argv), patch.object(sys, "stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(native.main(), 2)
+                rows = json.loads(output.getvalue())["apps"]
+                self.assertEqual([(r["app"], r["status"]) for r in rows],
+                                 [("chrome", status), ("resolve", "blocked"), ("brave", status)])
+                self.assertEqual(rows[1]["reason"], "preflight_io_error")
+                self.assertNotIn("private path", output.getvalue())
+                self.assertNotIn(str(self.root), output.getvalue())
+                self.assertEqual(probe.call_count, 2 if mode == "run" else 0)
+
     def test_failure_is_redacted_and_other_apps_are_still_reported(self):
         self.bundle("chrome")
         self.bundle("brave")

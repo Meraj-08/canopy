@@ -219,7 +219,12 @@ def blender_probe() -> dict:
 
 
 def validate(name: str, *, run: bool) -> dict:
-    row = preflight(name)
+    try:
+        row = preflight(name)
+    except OSError:
+        return dict(app=name, bundle=APPS[name].bundle, status="blocked", reason="preflight_io_error")
+    except Exception:
+        return dict(app=name, bundle=APPS[name].bundle, status="failed", reason="preflight_error")
     if not run or row["status"] != "ready":
         return row
     try:
