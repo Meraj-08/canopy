@@ -12,6 +12,7 @@ from .commands import Command, CommandKind
 from .protocol import AXElement, Envelope
 from .recovery import challenge_visible
 from .safety import CONFIRM_ELEMENT_LABELS
+from .screen_reading import MAX_ELEMENTS, ROW
 
 if TYPE_CHECKING:
     from .server import BrainSession, TaskRecord
@@ -53,7 +54,7 @@ def matches_snapshot(reply: dict, editor: AXElement, controls: dict[int, AXEleme
     # No field values travel back to the brain. The native executor compares
     # the old contents and selection locally, immediately before the write.
     elements = reply.get("elements")
-    if not isinstance(elements, list) or not 1 <= len(elements) <= 160:
+    if not isinstance(elements, list) or not 1 <= len(elements) <= MAX_ELEMENTS:
         return False
     refreshed = {}
     for raw in elements:
@@ -65,13 +66,15 @@ def matches_snapshot(reply: dict, editor: AXElement, controls: dict[int, AXEleme
                 or type(raw.get("ambiguous", False)) is not bool
                 or any(type(raw.get(k)) is not bool for k in ("secure", "focused", "enabled"))):
             return False
+        if raw["role"] == ROW:
+            continue  # Content beside the editor. The Mac compares the field itself.
         refreshed[ref] = AXElement(ref, raw["role"], raw["label"], tuple(raw["frame"]),
                                    raw["enabled"], raw["focused"], raw["secure"],
                                    ambiguous=raw.get("ambiguous", False))
     if challenge_visible(refreshed) or sum(el.focused for el in refreshed.values()) > 1:
         return False
     if controls is not None and refreshed != {
-        ref: replace(element, value_preview=None) for ref, element in controls.items()
+        ref: replace(element, value_preview=None) for ref, element in controls.items() if element.role != ROW
     }:
         return False
     return not editor.ambiguous and refreshed.get(editor.ref) == replace(editor, value_preview=None)

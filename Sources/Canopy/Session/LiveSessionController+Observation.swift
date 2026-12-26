@@ -61,6 +61,8 @@ extension LiveSessionController {
                   windowStream === stream, observationID == observationGeneration,
                   mediaID == mediaGeneration else { throw CancellationError() }
         }
+        // A lesson points at known controls and has no use for the rest of the window.
+        executor.readsText = lesson == nil && readsScreenText(sharesWindow: sharesWindow)
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
               let rawObservation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
                                                  allowWindowChange: allowWindowChange,

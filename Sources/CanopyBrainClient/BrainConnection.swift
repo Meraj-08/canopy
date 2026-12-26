@@ -760,6 +760,7 @@ public actor BrainConnection {
         data["scope_id"] = observation.scopeID.uuidString
         data["scan_status"] = observation.scanStatus
         if let layer = observation.layer { data["transient_layer"] = layer }
+        data["screen_text"] = observation.reading.wire
     }
 
     /// Release only the pending text observation for this voice query.

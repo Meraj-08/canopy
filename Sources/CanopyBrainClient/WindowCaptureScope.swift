@@ -199,7 +199,7 @@ public struct WindowCaptureScope: Sendable, Equatable {
             element.secure ||
                 element.role == (kAXSecureTextFieldSubrole as String) ||
                 element.role == "AXSecureTextField" ||
-                !allowsText(element.label) ||
+                !allowsText(element.label) || !allowsText(element.detail ?? "") ||
                 (element.value.map { !allowsText($0) } ?? false)
         }
     }

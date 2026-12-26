@@ -121,14 +121,18 @@ public struct DesktopObservation: Sendable {
     public let scopeID: UUID
     public let scanStatus: String
     public let layer: String?
+    /// Visible text and how complete it is. Off unless the user shares text.
+    public let reading: ScreenReading
 
     init(bundleID: String, elements: [AXElementSnapshot], scopeID: UUID = UUID(),
-         scanStatus: String = AXScanStatus.complete.rawValue, layer: String? = nil) {
+         scanStatus: String = AXScanStatus.complete.rawValue, layer: String? = nil,
+         reading: ScreenReading = .off) {
         self.bundleID = bundleID
         self.elements = elements
         self.scopeID = scopeID
         self.scanStatus = scanStatus
         self.layer = layer
+        self.reading = reading
     }
 
     var focusedEditor: AXElementSnapshot? {
@@ -653,7 +657,7 @@ public final class DesktopActionExecutor {
               !handle.sensitive, handle.string(kAXRoleAttribute) == snapshot.role,
               let frame = AXTreeCrawler.frameAttribute(handle),
               snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height],
-              label(handle) == snapshot.label else { return nil }
+              displayLabel(currentName(handle, role: snapshot.role)) == snapshot.label else { return nil }
         if app.bundleIdentifier == VerifiedTarget.photoshop, snapshot.role == kAXButtonRole {
             guard app.isActive, let scope = boundScope, VerifiedTarget.resolve(scope) == scope,
                   AXTreeCrawler.frameAttribute(window) == scope.bounds, scope.bounds.contains(frame),
@@ -748,6 +752,8 @@ public final class DesktopActionExecutor {
         lastObservationScope = nil
         let previousSnapshots = snapshots
         handles.removeAll()
+        evidenceRefs.removeAll()
+        let readTask = readGate?.task
         states.removeAll()
         presentationStates.removeAll()
         snapshots.removeAll()
@@ -937,6 +943,10 @@ public final class DesktopActionExecutor {
         }
         guard budget.available else { return unavailableScan() }
         if found.blocked { hasSecureControl = true }
+        // Later checks compare controls with controls, so rows are kept apart.
+        let controlsOnly = elements
+        let reading = readScreen(selectedScan, root: layer.1 != .ambiguous ? layer.0 ?? win : nil,
+                                 task: readTask, deadline: deadline, elements: &elements, reference: reference)
         // Without a scope there is no image of this window.
         if !requiresHuman, !hasSensitiveContent {
             let fresh = WindowCaptureScope.focused(pid: target.processIdentifier, bundle: bundle, observedWindow: win)
@@ -955,9 +965,11 @@ public final class DesktopActionExecutor {
             boundScope = resolved
         }
         let observation = DesktopObservation(bundleID: bundle, elements: visualHold ? [] : elements, scopeID: scopeID,
-                                             scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole)
+                                             scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole,
+                                             reading: visualHold ? .off : reading)
         if !visualHold {
-            lastObservation = observation
+            lastObservation = DesktopObservation(bundleID: bundle, elements: controlsOnly, scopeID: scopeID,
+                                                 scanStatus: status.rawValue, layer: layerRole)
             lastObservationScope = boundScope
         }
         return observation
@@ -1176,6 +1188,61 @@ public final class DesktopActionExecutor {
               }, children: children, acceptsText: { $0.acceptsText })
     }
 
+    /// Adds rows to the listed elements and returns the visible text. Nothing is
+    /// read unless the user shares text, and all of it goes through the read gate.
+    private func readScreen(_ scan: AXTraversal<AXUIElement>, root: AXUIElement?,
+                            task: ReadContentGate.TaskToken?, deadline: ContinuousClock.Instant,
+                            elements: inout [AXElementSnapshot],
+                            reference: (AXUIElement, String, String) -> Int) -> ScreenReading {
+        guard readsText, let root, let task, let readGate, readGate.isConnected(to: self) else { return .off }
+        guard !hasSensitiveContent, !requiresHuman else { return ScreenReading(status: .withheld, lines: [], moreRows: 0) }
+        let withinBudget = { ContinuousClock.now < deadline }
+        let beyond = scan.status == .truncated
+            ? AXScreenReading.beyond(scan.nodes, reader: reader, visibleRows: {
+                $0.read(kAXVisibleRowsAttribute) as? [AXUIElement]
+            }, rowCount: {
+                var count: CFIndex = 0
+                return AXUIElementGetAttributeValueCount($0, kAXRowsAttribute as CFString, &count) == .success ? count : nil
+            }, withinBudget: withinBudget) : .init()
+        guard !beyond.protected else {
+            hasSecureControl = true
+            return ScreenReading(status: .withheld, lines: [], moreRows: 0)
+        }
+        let found = AXScreenReading(scan.nodes + beyond.nodes, complete: scanStatus == .complete, root: root, reader: reader,
+                                    focused: focused, unreadRows: beyond.unread,
+                                    selectedRows: { $0.read(kAXSelectedRowsAttribute) as? [AXUIElement] ?? [] },
+                                    withinBudget: withinBudget)
+        let everything = found.rows.map { $0.name + " " + $0.detail } + found.reading.lines
+        guard !everything.isEmpty else { return found.reading }
+        guard readGate.release(everything.joined(separator: "\n"), for: task) != nil else { return .off }
+        let listed = found.rows.prefix(max(0, AXScreenReadingLimits.listed - elements.count))
+        let twins = AXScreenReading.twins(found.rows, complete: scanStatus == .complete && found.reading.moreRows == 0)
+        for row in listed {
+            guard let chain = path(row.node, through: root) else { continue }
+            let label = row.label, frame = row.frame ?? .zero, ref = reference(row.node, kAXRowRole, label)
+            var snapshot = AXElementSnapshot(ref: ref, role: kAXRowRole, label: label,
+                                             frame: [frame.minX, frame.minY, frame.width, frame.height],
+                                             enabled: row.node.bool(kAXEnabledAttribute) != false,
+                                             ambiguous: twins[label] != nil)
+            snapshot.sameLabel = twins[label]?.place(of: row.node)
+            snapshot.detail = row.detail.isEmpty ? nil : row.detail
+            snapshot.selected = row.selected ? true : nil
+            handles[ref] = row.node
+            ancestry[ref] = chain
+            fullNames[ref] = row.name
+            snapshots[ref] = snapshot
+            elements.append(snapshot)
+        }
+        return ScreenReading(status: found.reading.status, lines: found.reading.lines,
+                             moreRows: found.reading.moreRows + found.rows.count - listed.count)
+    }
+
+    /// What the control is called now. A row has no title, so its text is read again.
+    private func currentName(_ element: AXUIElement, role: String) -> String {
+        guard role == kAXRowRole else { return element.rawLabel }
+        return AXScreenReading.name(of: element, focused: focused, reader: reader) ?? ""
+    }
+
     /// Look at the window again and require the same controls with the same
     /// name, in the same order, places and surroundings.
     private func sameLabelUnchanged(_ ref: Int, bundle: String, window: AXUIElement) -> Bool {
@@ -1341,7 +1408,7 @@ public final class DesktopActionExecutor {
                     return statusFrame(snapshot, handle: el, window: window) == nil
                 }
                 let frame = AXTreeCrawler.frameAttribute(el) ?? .zero
-                return label(el) != snapshot.label || (el.bool(kAXEnabledAttribute) != false) != snapshot.enabled
+                return displayLabel(currentName(el, role: snapshot.role)) != snapshot.label || (el.bool(kAXEnabledAttribute) != false) != snapshot.enabled
                     || snapshot.frame != [frame.minX, frame.minY, frame.width, frame.height]
                     || presentationStates[ref].map { AXPresentationControls.state(el, role: snapshot.role) != $0 } == true
                     || states[ref].map { el.binaryState != $0 } == true
@@ -1526,6 +1593,10 @@ public final class DesktopActionExecutor {
     package var confirmAction: (@MainActor (ActionConfirmation, @escaping @MainActor () -> Bool) async -> Bool)?
     private static let generalScanLimit = 400
     private static let generalControlLimit = 160
+    /// Set when the user shares text with a model that may get this window.
+    package var readsText = false
+    /// Numbers for controls that only the check around an approval has seen.
+    private var evidenceRefs: [AXUIElement: Int] = [:]
 
     private func performReviewed(_ action: DesktopAction, authority: LiveExecutionAuthority,
                                  window: AXUIElement, stillCurrent: () -> Bool) async -> DesktopResult {
@@ -1897,11 +1968,15 @@ public final class DesktopActionExecutor {
             guard scanAllows(action) else { return .refused("AX subtree incomplete", refresh: true) }
             // Only a press may name one of several controls with the same label.
             let pressing = generalActions && ["ax_press", "click"].contains(action.kind)
+            let row = snapshots[id]?.role == kAXRowRole
+            guard !row || action.kind == "select" else {
+                return .refused("A row can only be selected by its name.", refresh: true)
+            }
             guard let el = handles[id], let old = snapshots[id],
-                  old.ambiguous != true || pressing && old.sameLabel != nil, path(el, through: activeLayer ?? window) == ancestry[id],
+                  old.ambiguous != true || (pressing || row) && old.sameLabel != nil, path(el, through: activeLayer ?? window) == ancestry[id],
                   ancestry[id] != nil, old.role == el.string(kAXRoleAttribute),
-                  !generalActions || fullNames[id] == el.rawLabel,
-                  old.label == label(el), old.enabled, el.bool(kAXEnabledAttribute) != false,
+                  !generalActions || fullNames[id] == currentName(el, role: old.role),
+                  row || old.label == label(el), old.enabled, el.bool(kAXEnabledAttribute) != false,
                   pressing ? el.sensitivity(in: bundle) != .blocking : !el.sensitive
             else { return .refused("Stale, disabled or ambiguous AX reference", refresh: true) }
             let frame = AXTreeCrawler.frameAttribute(el) ?? .zero
@@ -2009,6 +2084,9 @@ public final class DesktopActionExecutor {
         case .choice:
             guard let ref = action.element, let control = referenced, let snapshot = snapshots[ref] else {
                 return .refused("Use an observed control")
+            }
+            if snapshot.role == kAXRowRole {
+                return await selectRow(action, row: control, snapshot: snapshot, in: context)
             }
             if !generalActions {
                 guard let choice = action.args.value, let state = presentationStates[ref],
@@ -2605,6 +2683,7 @@ public final class DesktopActionExecutor {
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(label, limit: .max) + "?",
                                   detail: windowDetail(window), place: twin?.place,
                                   mark: prompt.mark ?? AXTreeCrawler.frameAttribute(control), controlName: label, link: seen, in: context),
+            identity: approvalIdentity(snapshot.ref, name: label, in: context),
             current: { sameTwins && unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: {
                 before = AXChangeProbe(root: context.root, target: control)
@@ -2711,7 +2790,7 @@ public final class DesktopActionExecutor {
         } }
         let result = await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
-            confirm: confirm,
+            confirm: confirm, identity: approvalIdentity(ref, name: label, in: context),
             current: {
                 // Contents and selection are compared last: they are what the edit was planned against.
                 editDestination == destination &&
@@ -3158,6 +3237,146 @@ public final class DesktopActionExecutor {
         return nil
     }
 
+    /// Everything that could be mistaken for the approved control, read fresh.
+    private func evidence(rows wantsRows: Bool, in context: GeneralContext) -> Result<(DesktopObservation, WindowCaptureScope), TargetRefusal> {
+        let deadline = ContinuousClock.now + .milliseconds(700)
+        let budget = AXReadBudget(deadline: deadline), root = activeLayer ?? context.window
+        let scan = AXTraversal.scan([root], limit: Self.generalScanLimit, withinBudget: { budget.available }, children: children)
+        let layer = transientLayer(root: context.root, window: context.window, observed: activeLayer == nil ? scan : nil,
+                                   deadline: deadline)
+        guard scan.status == .complete, layer.1 == .complete else { return .failure(.incompleteScan) }
+        guard layer.0 == activeLayer else { return .failure(.windowChanged) }
+        let found = AXWindowScan(scan, root: root, bundle: context.bundle, general: true, reader: budget.limiting(reader),
+                                 label: { budget.available ? $0.rawLabel : "" }, withinBudget: { budget.available })
+        guard budget.available else { return .failure(.incompleteScan) }
+        guard !found.blocked, !found.human else { return .failure(.protectedContent) }
+        // A row and a button with one name are different things, so each is compared with its own kind.
+        let rows = wantsRows
+            ? AXScreenReading(scan.nodes, complete: true, root: root, reader: reader, focused: focused,
+                              selectedRows: { _ in [] }, withinBudget: { budget.available }).rows : []
+        guard budget.available else { return .failure(.incompleteScan) }
+        let known = Dictionary(handles.map { ($0.value, $0.key) }, uniquingKeysWith: min)
+        let rowNames = Dictionary(grouping: rows, by: \.name)
+        func item(_ node: AXUIElement, role: String, name: String, shared: Bool) -> AXElementSnapshot {
+            let frame = AXTreeCrawler.frameAttribute(node) ?? .zero
+            let ref = known[node] ?? evidenceRefs[node] ?? {
+                defer { nextReference += 1 }
+                evidenceRefs[node] = nextReference
+                return nextReference
+            }()
+            return AXElementSnapshot(ref: ref, role: role, label: name,
+                                     frame: [frame.minX, frame.minY, frame.width, frame.height],
+                                     enabled: node.bool(kAXEnabledAttribute) != false, ambiguous: shared)
+        }
+        let elements = wantsRows
+            ? rows.map { item($0.node, role: kAXRowRole, name: $0.name, shared: (rowNames[$0.name]?.count ?? 0) > 1) }
+            : found.controls.map { node in
+                let name = node.rawLabel
+                return item(node, role: node.string(kAXRoleAttribute), name: name, shared: found.groups[name] != nil)
+            }
+        guard let bounds = AXTreeCrawler.frameAttribute(context.window),
+              let id = VerifiedTarget.frontWindowID(pid: context.target.processIdentifier, bounds: bounds) else {
+            return .failure(.windowChanged)
+        }
+        let display = DisplayGeometry.containing(windowBounds: bounds, in: WindowDisplay.currentDisplayGeometries())
+        return .success((DesktopObservation(bundleID: context.bundle, elements: elements, scopeID: scopeID,
+                                            layer: activeLayer.map { $0.string(kAXRoleAttribute) }),
+                         WindowCaptureScope(pid: context.target.processIdentifier, bundle: context.bundle,
+                                            windowID: id, bounds: bounds, display: display)))
+    }
+
+    /// An answer can take half a minute. Prove from fresh evidence that it still
+    /// names the same control in the same place, with a new picture when the
+    /// plan was made from one. A control without a name keeps the handle checks only.
+    private func approvalIdentity(_ ref: Int, name: String, in context: GeneralContext) -> GeneralAction.Identity? {
+        guard generalActions, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let isRow = snapshots[ref]?.role == kAXRowRole, shared = snapshots[ref]?.sameLabel != nil, layer = layerFrame, binding = binding
+        let pictured = visualFrame.map { $0.0.hasScopedImage } == true ? visualStream : nil
+        var original: (DesktopObservation, WindowCaptureScope)?
+        func check(_ now: (DesktopObservation, WindowCaptureScope), frame: VisualFrameBinding?) -> TargetRefusal? {
+            guard let original, self.binding == binding else { return .windowChanged }
+            if shared {
+                guard original.1 == now.1 else { return .windowChanged }
+                let before = original.0.elements.filter { $0.label == name }, after = now.0.elements.filter { $0.label == name }
+                guard before == after else { return .neighboursChanged }
+                return VerifiedTarget.hasLookAlike(name, in: now.0.elements) ? .lookAlike : nil
+            }
+            let result: Result<AXElementSnapshot, TargetRefusal>
+            if let frame, let pictured {
+                result = VerifiedTarget.reidentify(
+                    ref: ref, from: original.0, in: now.0, originalScope: original.1, currentScope: now.1, frame: frame,
+                    generation: pictured.generation, layoutRevision: pictured.currentLayoutRevision,
+                    sequence: frame.seq, now: Date().timeIntervalSince1970, fullNames: true, surface: layer)
+            } else {
+                result = VerifiedTarget.reidentify(ref: ref, from: original.0, in: now.0, originalScope: original.1,
+                                                   currentScope: now.1, fullNames: true, surface: layer)
+            }
+            if case .failure(let refusal) = result { return refusal }
+            return nil
+        }
+        return .init(before: { [self] in
+            switch evidence(rows: isRow, in: context) {
+            case .failure(let refusal): return refusal
+            case .success(let found):
+                original = found
+                return check(found, frame: nil)
+            }
+        }, after: { [self] in
+            let answered = Date().timeIntervalSince1970
+            guard case .success(let found) = evidence(rows: isRow, in: context) else { return .incompleteScan }
+            guard let pictured else { return check(found, frame: nil) }
+            guard let picture = try? await pictured.frame(since: answered), pictured.isCurrent(picture) else { return .staleFrame }
+            return check(found, frame: VisualFrameBinding(picture, layoutRevision: pictured.currentLayoutRevision))
+        })
+    }
+
+    /// Selects one row of a native list by replacing the selection. It never opens it.
+    private func selectRow(_ action: DesktopAction, row: AXUIElement, snapshot: AXElementSnapshot,
+                           in context: GeneralContext) async -> DesktopResult {
+        guard generalActions, context.mode == .drive else { return .refused("Selecting a row needs Drive mode") }
+        guard action.args.value == snapshot.label, let name = fullNames[snapshot.ref], let chain = ancestry[snapshot.ref],
+              let list = row.element(kAXParentAttribute),
+              [kAXTableRole, kAXOutlineRole].contains(list.string(kAXRoleAttribute)),
+              !chain.contains(where: { $0.string(kAXRoleAttribute) == "AXWebArea" }),
+              list.accepts(kAXSelectedRowsAttribute) else {
+            return .refused("This row cannot be selected. Choose another control.", refresh: true)
+        }
+        if let focused, focused.editable, path(focused, through: list) != nil {
+            return .refused("Finish the name you are editing first.", refresh: true)
+        }
+        let window = context.window, identity = binding
+        func selected() -> [AXUIElement]? { list.read(kAXSelectedRowsAttribute) as? [AXUIElement] }
+        guard let before = selected() else { return .refused("The selection is not readable.", refresh: true) }
+        guard before != [row] else { return .refused("This is already selected.", refresh: true) }
+        let decision = AXRowSelection.risk(bundle: context.bundle, row: snapshot, name: name, selected: before.count,
+                                           dialog: activeLayer != nil)
+        var seen = 0
+        return await GeneralAction.perform(action, authority: context.authority, risk: decision, repeated: context.repeated,
+            pace: actionPace, sleep: paceSleep,
+            confirm: confirmation(action, title: "Select " + ActionConfirmation.quoted(name, limit: .max) + "?",
+                                  detail: windowDetail(window), place: snapshot.sameLabel?.place,
+                                  mark: AXTreeCrawler.frameAttribute(row), controlName: name, in: context),
+            identity: approvalIdentity(snapshot.ref, name: name, in: context),
+            current: { [self] in
+                guard context.sameFocus(), observationCurrent(identity), !row.sensitive, selected() == before,
+                      path(row, through: activeLayer ?? window) == chain, row.string(kAXRoleAttribute) == kAXRowRole,
+                      row.bool(kAXEnabledAttribute) != false, currentName(row, role: kAXRowRole) == name,
+                      let frame = AXTreeCrawler.frameAttribute(row) else { return false }
+                return snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height]
+            }, recheck: { decision }, ready: context.stillCurrent, write: {
+                AXUIElementSetAttributeValue(list, kAXSelectedRowsAttribute as CFString, [row] as CFArray) == .success
+                    ? .delivered : .unknown
+            }, effect: { [self] in
+                guard selected() == [row], currentName(row, role: kAXRowRole) == name else {
+                    seen = 0
+                    return selected() == before ? .none : .changed
+                }
+                seen += 1
+                // Some lists put the old selection back a moment later.
+                return seen > 1 ? .verified("AX row selected") : .changed
+            }, evidence: "Selected the row once.")
+    }
+
     private func controlsMenuCurrent(_ context: GeneralContext, menu: AXUIElement) -> Bool {
         guard scopeMatches(root: context.root, window: context.window) else { return false }
         let layer = transientLayer(root: context.root, window: context.window)
@@ -3194,7 +3413,7 @@ public final class DesktopActionExecutor {
         var before: AXChangeProbe?
         return await GeneralAction.perform(action, authority: context.authority, risk: approved, repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
-            confirm: ask,
+            confirm: ask, identity: approvalIdentity(snapshot.ref, name: label, in: context),
             current: { unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: control) },
             ready: context.stillCurrent, requireVerification: !generalActions, write: { [self] in

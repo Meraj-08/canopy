@@ -198,6 +198,12 @@ extension LiveSessionController {
         return active == imageProvider && taskSharing.allows(.pictures, providerSpec: active)
     }
 
+    /// Rows and visible text are read only when a model that may get this window is
+    /// allowed to have them. A task that stays on this Mac needs no company's choice.
+    func readsScreenText(sharesWindow: Bool) -> Bool {
+        !external && (sharesWindow && textAllowed || plannerLocalOnly)
+    }
+
     var textAllowed: Bool {
         let choices = taskSharing
         return connectedProviders.contains { choices.allows(.text, providerSpec: $0) }
