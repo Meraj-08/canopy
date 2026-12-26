@@ -85,7 +85,7 @@ Bring the intended app and window forward before starting a task. Supported desk
 | --- | --- | --- |
 | **Act** | Executes supported steps in your Mac apps and asks before sending, deleting, paying, passwords, or uncertain actions. | Offline checks exist. Full end-to-end blank-document verification in the reworked app is **unverified**. |
 | **Guide** | Points out a control or gives written directions without clicking or typing. | Offline checks and earlier Calculator cursor check exist. Live rich-app guidance is **unverified**. |
-| **Watch** | Monitors one chosen window for up to 10 minutes for export, download, upload, render, or build completion. | Offline fixture tests exist. Real-app missed completions, false alerts, and idle resource cost are **unverified**. |
+| **Watch** | Monitors one chosen window for up to 10 minutes by default (choose 1, 4 or 8 hours before starting) for export, download, upload, render, or build completion. | Offline fixture tests exist. Real-app missed completions, false alerts, and idle resource cost are **unverified**. |
 
 Direct commands (`open Safari`, window placement, scrolling, exact typing) run locally on this Mac without a model or internet connection. Free-form planning requires a local model or a configured API key.
 
