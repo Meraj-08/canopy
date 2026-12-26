@@ -265,7 +265,7 @@ enum ManipulationDispatch {
                     verifyTarget: {
                         ready() && points.first.map(onCanvas) == true && points.last.map(onCanvas) == true
                             ? source.identity : nil
-                    }, confirm: timedAsk, verifyPoint: onCanvas)
+                    }, confirm: timedAsk, verifyPoint: { onCanvas($0) })
                 if expired { return .refused("The approval left too little time to finish writing. Ask again.") }
                 outcome = drawn
             }

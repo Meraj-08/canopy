@@ -636,7 +636,7 @@ public final class LiveCGEventDriver {
                     expectedTopologyRevision: WindowDisplay.topologyRevision(for: displays),
                     requireVerification: request.requireVerification)
                 return await clickOnDisplay(displayRequest, displaysProvider: displaysProvider, authority: authority,
-                                            verifyTarget: verifyLiveTarget, verifyReadback: verifyReadback)
+                                            verifyTarget: { verifyLiveTarget() }, verifyReadback: verifyReadback)
             }
             let clickReq = MouseClickRequest(
                 target: targetIdentity,
@@ -649,7 +649,7 @@ public final class LiveCGEventDriver {
             return await click(
                 clickReq,
                 authority: authority,
-                verifyTarget: verifyLiveTarget,
+                verifyTarget: { verifyLiveTarget() },
                 verifyReadback: verifyReadback
             )
 
@@ -669,7 +669,7 @@ public final class LiveCGEventDriver {
             return await dragAndDrop(
                 dragReq,
                 authority: authority,
-                verifySourceTarget: verifyLiveTarget,
+                verifySourceTarget: { verifyLiveTarget() },
                 verifyReadback: verifyReadback
             )
 
@@ -685,7 +685,7 @@ public final class LiveCGEventDriver {
             return await smoothScroll(
                 scrollReq,
                 authority: authority,
-                verifyTarget: verifyLiveTarget
+                verifyTarget: { verifyLiveTarget() }
             )
         }
     }
