@@ -14,6 +14,7 @@ import secrets
 import subprocess
 import tempfile
 import time
+from xml.parsers.expat import ExpatError
 
 FLAG = "--canopy-installed-model-trial-v1"
 PORTS = {"ollama": 11434, "lmstudio": 1234, "vllm": 8000}
@@ -68,7 +69,9 @@ def inspect_app(app: Path) -> dict:
         return {"version": info.get("CFBundleShortVersionString"), "build": info.get("CFBundleVersion"),
                 "signing": signing,
                 "executableSHA256": hashlib.sha256(binary).hexdigest()}
-    except (OSError, ValueError, RuntimeError, plistlib.InvalidFileException, subprocess.TimeoutExpired):
+    except (ExpatError, plistlib.InvalidFileException):
+        return {"blocker": "invalid Info.plist"}
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         return {"blocker": "cannot inspect bundle or verify signature"}
 
 

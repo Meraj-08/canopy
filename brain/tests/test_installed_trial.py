@@ -69,6 +69,21 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_truncated_xml_plist_blocks_both_modes_without_launching(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(harness, "discover", return_value={"eligibleCount": 1}), \
+             mock.patch.object(harness.subprocess, "run") as launch:
+            app = Path(tmp) / "Canopy.app"
+            (app / "Contents").mkdir(parents=True)
+            (app / "Contents/Info.plist").write_bytes(b"<plist><dict>")
+            for args in (["preflight"], ["run", "--planner", PLANNER, "--confirm-local-only"]):
+                with self.subTest(mode=args[0]), contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(harness.main([*args, "--app", str(app)]), 2)
+                    report = json.loads(output.getvalue())
+                    self.assertEqual(report["outcome"], "blocked")
+                    self.assertEqual(report["bundle"]["blocker"], "invalid Info.plist")
+            launch.assert_not_called()
+
     def test_old_wrong_external_or_unsigned_app_cannot_launch(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(harness.subprocess, "run") as verify:
             app = Path(tmp) / "Canopy.app"
