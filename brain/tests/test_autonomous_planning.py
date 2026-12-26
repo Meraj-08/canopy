@@ -1,0 +1,159 @@
+"""Closed-loop Brain tests with disposable observations and no external provider."""
+import json
+import os
+from pathlib import Path
+import sys
+import unittest
+import uuid
+from unittest.mock import AsyncMock
+
+from canopy_brain.protocol import AXElement, Envelope
+from canopy_brain.goal_check import ReviewGap, verify_goal
+
+if __package__:
+    from .test_general_act import GeneralActFixture, button, refused, verified
+else:
+    from test_general_act import GeneralActFixture, button, refused, verified
+
+
+class AutonomousPlanningTests(GeneralActFixture):
+    async def test_reviewer_refocuses_crowded_screen_then_replans_after_pre_dispatch_failure(self):
+        goal = 'Visit "Caraway" then leave "Marjoram" in view without editing anything'
+        first = button(1, "Caraway", "AXTab")
+        self.s.update_elements([first])
+        crowded = [button(i, "Caraway", "AXTab") for i in range(2, 175)]
+        crowded.append(button(198, "Marjoram", "AXTab"))
+        task = await self.run_goal(
+            ["ax_press #1", 'done "finished"', "incomplete 2", "ax_press #198",
+             "ax_press #204", 'done "finished"', "complete"],
+            [(verified(), crowded), (refused("Moved", retryable=True), [button(204, "Marjoram", "AXTab")]),
+             (verified(), [])], goal)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([c["element"] for c in self.commands], [1, 198, 204])
+        self.assertEqual(len(set(p["permit_id"] for p in self.permits)), 3)
+        self.assertNotIn(198, [c["ref"] for c in self.prompts[1]["controls"]])
+        self.assertIn(198, [c["ref"] for c in self.prompts[3]["controls"]])
+        self.assertEqual(self.prompts[3]["review_gap"], 2)
+        self.assertEqual(self.prompts[4]["goal"], goal)
+        self.assertNotIn("review_gap", self.prompts[5])
+        self.assertEqual([r["control_literal_ids"] for r in self.prompts[-1]["receipts"]], [[0], [1]])
+
+    async def test_reviewer_cannot_inject_a_plan_or_choose_nonexistent_clause(self):
+        rows = [dict(action="focus", before=self.s.active_app, after=self.s.active_app,
+                     evidence="AX focus matched")]
+        gap = ReviewGap()
+        for answer in (["incomplete 1", "open Safari"], ["incomplete 2"], ["incomplete 0"],
+                       ["incomplete 1 open Safari"], ["complete now"]):
+            gap.clause = 1
+            self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", answer, 0))
+            self.assertEqual(await verify_goal(self.s, "Find the next excerpt", rows, {}, gap=gap), (False, 0))
+            self.assertIsNone(gap.clause)
+        self.assertFalse(self.commands)
+
+    async def test_wrong_control_fails_before_reviewer(self):
+        self.s.update_elements([button(7, "Birch", "AXTab")])
+        task = await self.run_goal(["ax_press #7"] * 3, [], 'Select tab "Larch"')
+        self.assertEqual(task["status"], "blocked")
+        self.assertFalse(self.commands)
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        row = dict(action="ax_press", before=self.s.active_app, after=self.s.active_app,
+                   evidence="AX tab selected", matched_steps=[])
+        ok, _ = await verify_goal(self.s, 'Select tab "Larch"', [row], {})
+        self.assertFalse(ok)
+        self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_effects_survive_compaction_without_stale_refs_or_screen_text(self):
+        names = ["Indigo", "Scarlet", "Ochre", "Unmentioned fixture title"]
+        tabs = [button(i + 1, name, "AXTab") for i, name in enumerate(names)]
+        self.s.update_elements(tabs)
+        await self.run_goal([f"ax_press #{i}" for i in range(1, 5)] + ['say "Check"'],
+                            [(verified(), tabs)] * 4, 'Compare "Indigo", "Scarlet", "Ochre" and the last tab')
+        effects = self.prompts[-1]["recent_effects"]
+        self.assertEqual([r["control_literal_ids"] for r in effects], [[0], [1], [2], []])
+        self.assertNotIn(names[-1], json.dumps(effects))
+        self.assertTrue(all("ref" not in row for row in effects))
+
+    async def test_explicit_field_order_and_wrong_target_replan(self):
+        fields = [button(i, label, "AXTextField") for i, label in enumerate(["Bay", "Spare", "Dock"], 1)]
+        self.s.update_elements(fields)
+        task = await self.run_goal(
+            ['ax_set #1 "Merlin"', 'ax_set #2 "Oriole"', 'ax_set #3 "Oriole"',
+             'ax_set #1 "Merlin"', 'done "checked"', "complete"],
+            [(verified("AX field value matched"), fields)] * 2,
+            'Put "Oriole" into "Dock" then fill "Bay" with "Merlin" and leave Spare untouched')
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([c["element"] for c in self.commands], [3, 1])
+        self.assertEqual([r["control_literal_ids"] for r in self.prompts[-1]["receipts"]], [[1], [2]])
+
+    async def test_premature_done_and_unrelated_edit_are_replanned_before_dispatch(self):
+        fields = [button(1, "Ledger", "AXTextField"), button(2, "Account", "AXTextField")]
+        self.s.update_elements(fields)
+        task = await self.run_goal(
+            ['done "finished"', 'ax_set #2 "wrong"', 'ax_set #1 "Willow"', 'done "ok"', "complete"],
+            [(verified("AX field value matched"), fields)], 'Enter "Willow" into "Ledger"')
+        self.assertEqual(task["status"], "completed")
+        self.assertEqual([c["element"] for c in self.commands], [1])
+        self.assertEqual(self.prompts[1]["feedback"][-1]["status"], "incomplete")
+
+    async def test_wrong_destination_readback_vetoes_exact_value(self):
+        row = dict(action="ax_set", before=self.s.active_app, after=self.s.active_app,
+                   evidence="AX field value matched", matching_literal_ids=[1], control_literal_ids=[])
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        ok, _ = await verify_goal(self.s, 'Set "Harbour" to "Beryl"', [row], {})
+        self.assertFalse(ok)
+        self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_unquoted_controls_keep_only_the_users_spelling(self):
+        self.s.update_elements([button(1, "WILLOW", "AXTab")])
+        await self.run_goal(["ax_press #1", 'say "Check"'], [(verified(), [])],
+                            "Could you bring Willow into view without changing the draft?")
+        effect = self.prompts[-1]["recent_effects"][0]
+        self.assertEqual(effect["control_in_goal"], "Willow")
+        self.assertNotIn("WILLOW", json.dumps(effect))
+
+
+@unittest.skipUnless(os.getenv("CANOPY_REAL_APPS") == "1", "Opt in to disposable headless Chrome")
+class BrowserFormTests(GeneralActFixture):
+    async def test_disposable_form_with_fixture_planner_and_independent_dom_readback(self):
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2] / "benchmarks/whole_tasks"), *sys.path]):
+            from real_apps import Browser, CHROME, PAGE, Reader, RealWorld
+
+        browser = self.enterContext(Browser(CHROME))
+        page = PAGE % dict(title="Atlas", script="", body=(
+            '<input aria-label="Parcel"><input aria-label="Memo"><input aria-label="Route">'))
+        targets = {CHROME: browser.page(page)}
+        world = RealWorld(targets, CHROME)
+        self.addCleanup(world.close)
+        reader = Reader(targets)
+        self.addCleanup(reader.close)
+        self.s.active_app = CHROME
+
+        def observe():
+            self.s.update_elements([
+                AXElement(e["ref"], e["role"], e["label"], tuple(e["frame"]), focused=e["focused"])
+                for e in world.observe()["elements"]
+            ])
+
+        async def dispatch(raw):
+            cmd = Envelope.from_json(raw).data
+            self.assertEqual(cmd["permit"]["target_app"], CHROME)
+            self.assertEqual(cmd["kind"], "ax_set")
+            effect = world.apply(cmd)
+            self.assertTrue(effect.verified)
+            observe()
+            data = dict(cmd_id=cmd["cmd_id"], **verified(effect.evidence))
+            self.assertTrue(self.s.desktop.receive(Envelope("action.result", data, session=self.s.session_id)))
+
+        from canopy_brain.dispatch import DesktopDispatch
+        self.s.desktop = DesktopDispatch(self.s.session_id, dispatch, 5)
+        self.s.enable_general_act()
+        observe()
+        route, parcel = ("sample-" + uuid.uuid4().hex[:6] for _ in range(2))
+        task = await self.run_goal(
+            [f'ax_set #2 "{route}"', f'ax_set #3 "{route}"', f'ax_set #1 "{parcel}"', 'done "checked"', "complete"],
+            [], f'Put "{route}" into "Route" then set "Parcel" to "{parcel}" and leave Memo untouched')
+        state = reader.read()[CHROME]
+        self.assertEqual(state["fields"], dict(Route=route, Parcel=parcel, Memo=""))
+        self.assertEqual(state["trusted"], [["edit", "Route"], ["edit", "Parcel"]])
+        self.assertEqual(task["status"], "completed")
