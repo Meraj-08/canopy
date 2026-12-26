@@ -19,6 +19,10 @@ public struct AXSameLabel: Codable, Sendable, Equatable {
     }
 }
 
+/// How far up a control's parents are followed, itself included. Web pages nest
+/// deeply. A control past this is never judged, so its window blocks input.
+enum AXAncestry { static let limit = 64 }
+
 /// Reads of one Accessibility tree. The executor passes live reads and the
 /// fixtures pass a described window, so both run the same decisions.
 struct AXNodeReader<Node: Hashable> {
@@ -34,17 +38,6 @@ struct AXNodeReader<Node: Hashable> {
     func rawLabel(_ node: Node) -> String {
         let title = text(node, kAXTitleAttribute)
         return title.isEmpty ? text(node, kAXDescriptionAttribute) : title
-    }
-
-    func path(_ node: Node, through ancestor: Node) -> [Node]? {
-        var current: Node? = node
-        var chain: [Node] = []
-        while let node = current, chain.count < 24, !chain.contains(node) {
-            chain.append(node)
-            if node == ancestor { return chain }
-            current = parent(node)
-        }
-        return nil
     }
 }
 
@@ -118,6 +111,9 @@ struct AXWindowScan<Node: Hashable> {
         }
     }
 
+    /// How much of the window was judged. A node that could not be traced to the
+    /// root was read but not judged, and it may be a password field.
+    private(set) var status: AXScanStatus
     /// In tree order, ending at a human check.
     private(set) var findings: [Finding] = []
     private(set) var controls: [Node] = []
@@ -131,14 +127,16 @@ struct AXWindowScan<Node: Hashable> {
     /// `general` is false for sessions that keep the older, stricter policy.
     init(_ traversal: AXTraversal<Node>, root: Node?, bundle: String, general: Bool, reader: AXNodeReader<Node>,
          label: (Node) -> String, withinBudget: () -> Bool = { true }) {
+        status = traversal.status
         guard let root else { return }
         var chains: [Node: [Node]] = [:]
         var visible: [Node] = []
         for node in traversal.nodes {
-            guard let chain = reader.path(node, through: root) else { continue }
+            guard let chain = Self.path(node, through: root, known: chains, reader: reader) else { continue }
             chains[node] = chain
             visible.append(node)
         }
+        if status == .complete, visible.count < traversal.nodes.count { status = .truncated }
         var names: [String: [Node]] = [:]
         for node in visible {
             let role = reader.role(node)
@@ -185,12 +183,37 @@ struct AXWindowScan<Node: Hashable> {
         }
         let texts = visible.filter { reader.role($0) == kAXStaticTextRole }
         for (name, nodes) in names where nodes.count > 1 {
-            groups[name] = Group(complete: traversal.status == .complete, members: nodes.map { node in
+            groups[name] = Group(complete: status == .complete, members: nodes.map { node in
                 .init(node: node, role: reader.role(node), frame: reader.frame(node),
                       context: general && withinBudget()
                         ? Self.context(node, named: name, among: nodes, chains: chains, texts: texts, reader: reader) : nil)
             })
         }
+    }
+
+    /// The node's parents up to `root`. Nil if they are too many, repeat or end
+    /// elsewhere. Paths already read in this pass are reused, so each parent is
+    /// read once, which leaves time for the nodes themselves.
+    private static func path(_ node: Node, through root: Node, known: [Node: [Node]],
+                             reader: AXNodeReader<Node>) -> [Node]? {
+        var current: Node? = node
+        var chain: [Node] = []
+        while let next = current, chain.count < AXAncestry.limit, !chain.contains(next) {
+            if let rest = known[next] {
+                guard chain.count + rest.count <= AXAncestry.limit, !rest.contains(where: chain.contains) else { return nil }
+                return chain + rest
+            }
+            chain.append(next)
+            if next == root { return chain }
+            current = reader.parent(next)
+        }
+        return nil
+    }
+
+    /// The status to report when `listed` controls are sent. Input needs `complete`.
+    func status(listing listed: Int, layer: AXScanStatus) -> AXScanStatus {
+        guard layer == .complete else { return layer }
+        return status == .complete && listed < controls.count ? .truncated : status
     }
 
     /// Read the window again, for the check right before a press.
