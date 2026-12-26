@@ -24,10 +24,10 @@ class EnglishReliabilityTests(unittest.TestCase):
     def test_production_e2e_phrase_is_a_single_admitted_read_only_command(self):
         token = "Canopy0123456789"
         phrase = E2E.spoken_phrase(token)
-        self.assertEqual(phrase, f"Canopy show the visible disposable window token {token}")
+        self.assertEqual(phrase, f"Canopy show the disposable window line {token}")
         intent = classify_utterance(phrase, CLEAR)
         self.assertEqual(intent.kind, VoiceIntentKind.DESKTOP_COMMAND)
-        self.assertEqual(intent.payload, f"show the visible disposable window token {token}")
+        self.assertEqual(intent.payload, f"show the disposable window line {token}")
 
     def test_conversational_takeover_cannot_stop_a_partial_or_longer_sentence(self):
         for words in ("I will take it from here", "Let me take it from here", "Stop voice capture"):

@@ -26,7 +26,7 @@ LOCAL_PLANNER_ROUTES = frozenset({"ollama", "lmstudio", "vllm"})
 
 
 def spoken_phrase(token: str) -> str:
-    return f"Canopy show the visible disposable window token {token}"
+    return f"Canopy show the disposable window line {token}"
 
 
 def running_pids(name: str) -> set[int]:
