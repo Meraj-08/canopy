@@ -25,7 +25,7 @@ from canopy_brain.capture.vision import (
 )
 from canopy_brain.protocol import AXElement, Envelope, MediaKind, encode_media_frame, make_owner_proof
 from canopy_brain.providers import AnthropicAdapter, GeminiAdapter, OpenAICompatibleAdapter, ProviderSpec, SubscriptionPlannerAdapter, parse_provider_spec
-from canopy_brain.recovery import describe, screen_directives
+from canopy_brain.recovery import MAX_WAITS, describe, run_live_plan, screen_directives
 from canopy_brain.server import CanopyBrainServer
 
 APP = "com.apple.finder"
@@ -181,6 +181,37 @@ class LaterFramesReachTheModel(VisionFixture):
         outcome = await self.read("task.updated")
         self.assertEqual(outcome.data["task"]["status"], "blocked")
         self.assertTrue(all(pictures(body) == [("", jpeg("start"))] for body in self.bodies))
+
+    async def test_new_frames_do_not_replenish_the_wait_budget(self):
+        await self.begin()
+        for seq in range(2, MAX_WAITS + 2):
+            await self.settle(lambda: self.session.vision._frames[-1].decision == "wait")
+            self.assertIsNone(await self.later(seq, f"progress {seq}", seq - 1))
+        task = (await self.read("task.updated")).data["task"]
+        self.assertEqual((task["status"], task["summary"]), ("blocked", "Wait limit exceeded"))
+        self.assertEqual(task["commands_dispatched"], 0)
+        self.assertEqual(len(self.bodies), MAX_WAITS + 1)
+
+    async def test_stop_interrupts_a_long_vision_wait(self):
+        with patch.object(self.socket, "send", wraps=self.socket.send) as sent:
+            await self.begin()
+            await self.settle(lambda: self.session.vision._frames[-1].decision == "wait")
+            self.submit("task.dismiss")
+            task = (await asyncio.wait_for(self.read("task.updated"), 1)).data["task"]
+            self.assertEqual(task["status"], "stopped")
+            await self.settle(lambda: not self.session.planner_producers)
+            self.assertNotIn("action.execute", [Envelope.from_json(c.args[0]).type for c in sent.await_args_list])
+
+    async def test_task_deadline_interrupts_a_long_vision_wait(self):
+        async def short_task(*args, **kwargs):
+            return await run_live_plan(*args, **dict(kwargs, deadline=0.5))
+
+        with patch("canopy_brain.server.run_live_plan", short_task):
+            await self.begin()
+            await self.settle(lambda: self.session.vision._frames[-1].decision == "wait")
+            task = (await self.read("task.updated")).data["task"]
+        self.assertEqual((task["status"], task["commands_dispatched"]), ("timeout", 0))
+        self.assertEqual(len(self.bodies), 1)
 
     async def test_a_frame_during_inference_retires_the_decision_in_flight(self):
         self.decide = lambda shown: "wait 50" if shown[-1] == jpeg("dialog") else "ax_press #1"

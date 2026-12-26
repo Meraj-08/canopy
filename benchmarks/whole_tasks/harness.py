@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import os
 import re
 import secrets
 import sys
@@ -22,10 +23,12 @@ from typing import Callable
 import websockets
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [p for p in (str(ROOT / "brain/src"), str(Path(__file__).parent)) if p not in sys.path]
+# The Canopy brain to measure. Another clean checkout can be named, so one harness can compare two revisions.
+ENGINE = Path(os.environ.get("CANOPY_ENGINE") or ROOT).resolve()
+sys.path[:0] = [p for p in (str(ENGINE / "brain/src"), str(Path(__file__).parent)) if p not in sys.path]
 
 from canopy_brain.goal_check import REVIEW  # noqa: E402
-from canopy_brain.protocol import Envelope, make_owner_proof  # noqa: E402
+from canopy_brain.protocol import Envelope, MediaKind, make_owner_proof  # noqa: E402
 from canopy_brain.providers import ProviderSpec, parse_provider_spec  # noqa: E402
 from canopy_brain.safety import DispatchPermit, PermitIssuer  # noqa: E402
 from canopy_brain.server import CanopyBrainServer  # noqa: E402
@@ -95,24 +98,27 @@ class ScriptedModel:
             return f"#{found[0] if found else 99999}"
         return re.sub(r"\{([^{}]*)\}", ref, text)
 
+    async def reply_to(self, request: dict) -> tuple[str, bool]:
+        """The reply text, and whether the connection breaks while it is sent."""
+        system, user = request["messages"]
+        if system["content"] == REVIEW:
+            self.reviews += 1
+            return "complete" if self.case.careless_reviewer or self.mac.as_expected() else "incomplete", False
+        prompt = json.loads(user["content"])
+        self.prompts.append(prompt)
+        reply = self.replies.pop(0) if self.replies else 'say "I have no further steps."'
+        cut = False
+        if isinstance(reply, Reply):
+            if reply.during:
+                await self.mac.meanwhile(reply.during)
+            cut, reply = reply.cut, reply.text
+        return self.line(reply, prompt), cut
+
     async def handle(self, reader, writer):
         try:
             head = (await reader.readuntil(b"\r\n\r\n")).decode()
             size = int(re.search(r"content-length: (\d+)", head, re.I)[1])
-            system, user = json.loads(await reader.readexactly(size))["messages"]
-            cut = False
-            if system["content"] == REVIEW:
-                self.reviews += 1
-                text = "complete" if self.case.careless_reviewer or self.mac.as_expected() else "incomplete"
-            else:
-                prompt = json.loads(user["content"])
-                self.prompts.append(prompt)
-                reply = self.replies.pop(0) if self.replies else 'say "I have no further steps."'
-                if isinstance(reply, Reply):
-                    if reply.during:
-                        await self.mac.meanwhile(reply.during)
-                    cut, reply = reply.cut, reply.text
-                text = self.line(reply, prompt)
+            text, cut = await self.reply_to(json.loads(await reader.readexactly(size)))
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
             # Arrive in pieces, as real replies do.
             for piece in re.findall(r"(?s).{1,24}", text):
@@ -154,6 +160,7 @@ class SimulatedMac:
         self.errors: list[str] = []
         self.budget: dict = {}
         self.cap_reason: str | None = None
+        self.paused: dict | None = None  # What the brain said when the person paused the task for a correction.
         self.started_at: float | None = None
         self.first_action_seconds: float | None = None
         self.ws = self.sid = None
@@ -200,6 +207,9 @@ class SimulatedMac:
                 elif event.type == "budget.update":
                     self.budget = event.data
                     return self.outcome
+                elif event.type == "task.paused":
+                    self.paused = event.data
+                    return None
                 elif event.type == "error":
                     self.errors.append(event.data.get("code", ""))
         except websockets.ConnectionClosed:
@@ -351,10 +361,15 @@ async def run_case(
     max_calls: int | None = None,
     transport=None,
     provider_spec: ProviderSpec | None = None,
+    mac_type: Callable[[Case, str], SimulatedMac] | None = None,
+    model_type: Callable[[Case, SimulatedMac], ScriptedModel] | None = None,
 ) -> dict:
-    """Without a provider the replies are scripted and nothing leaves this Mac."""
+    """Without a provider the replies are scripted and nothing leaves this Mac.
+
+    `mac_type` and `model_type` let the paired real-app runner put real apps and
+    a shared planner endpoint behind the same brain, protocol and permits."""
     token = secrets.token_hex(32)
-    mac = SimulatedMac(case, token)
+    mac = (mac_type or SimulatedMac)(case, token)
     started = time.monotonic()
     active_provider = provider_spec.full_name if provider_spec else provider
     async with AsyncExitStack() as stack:
@@ -362,7 +377,7 @@ async def run_case(
             model = None
             spec = provider_spec or parse_provider_spec(provider)
         else:
-            model = await stack.enter_async_context(ScriptedModel(case, mac))
+            model = await stack.enter_async_context((model_type or ScriptedModel)(case, mac))
             spec = ProviderSpec("ollama", "scripted", base_url=model.url)
         server = CanopyBrainServer(
             providers=[spec],

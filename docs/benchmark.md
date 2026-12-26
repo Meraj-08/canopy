@@ -9,7 +9,7 @@ The Skydive walkthrough stays outside the 180 matched attempts.
 
 The primary benchmark is the [Skydive walkthrough](https://youtu.be/nZ7w6HxRoNU). The original target ends at 12 minutes. The supplied summary extends through 12:55, so lighting and gradient mapping are tracked as additional work. Hindi replaces Kannada for Canopy. The [competitor video](https://youtu.be/NjYIQEp_hS8) covers **several products**. Its published chapters explicitly attribute YouTube-to-Sheets and iPhone control to Skydive. Those examples do not establish Freefall support. Only public chapter information was available for that video.
 
-Freefall is the engineering baseline. Inspecting its source establishes implemented interfaces, not completion rates or reliability on this Mac. No head-to-head run has been completed.
+Freefall is the engineering baseline. Inspecting its source establishes implemented interfaces, not completion rates or reliability on this Mac. The only head-to-head runs so far use a [fixed planner in real browsers](../benchmarks/whole_tasks/README.md#canopy-and-freefall-on-real-browsers). They do not cover either Mac app, any real model or handwriting.
 
 ## Source audit before the transcript follow-up
 
@@ -43,7 +43,7 @@ A structural scan read all 677 tracked files in Freefall at 9f629e4, including 6
 | [Planner adapters](https://github.com/walidboulanouar/freefall/tree/9f629e4/src/freefall/providers) | Ollama and LM Studio adapters accept text only. No real model has been qualified. | Equivalent typed and visual tasks run on at least two planners with identical safety checks. |
 | [Speech and live sessions](https://github.com/walidboulanouar/freefall/tree/9f629e4/src/freefall/live) | Manual recording and review lack live correction, spoken replies and hands-free interruption. | Measure first correct feedback, correction latency, stop latency and transcript error by language. |
 | [MCP](https://github.com/walidboulanouar/freefall/tree/9f629e4/src/freefall/mcp) and [CLI](https://github.com/walidboulanouar/freefall/blob/9f629e4/src/freefall/cli.py) | No external job API or provider onboarding. | A registered client can preview and cancel its own job. No permission escalation or access to other jobs. |
-| [Benchmark methodology](https://github.com/walidboulanouar/freefall/blob/9f629e4/BENCHMARKS.md) | Canopy has unit and smoke tests but no paired workload runner. | Publish successes, abstentions, unsafe actions and latency distributions on identical hardware and app states. Separate simulations from actual apps. |
+| [Benchmark methodology](https://github.com/walidboulanouar/freefall/blob/9f629e4/BENCHMARKS.md) | A [paired runner](../benchmarks/whole_tasks/README.md#canopy-and-freefall-on-real-browsers) covers 11 tasks in real browsers with a fixed planner. Native apps and real models are not measured. | Publish successes, abstentions, unsafe actions and latency distributions on identical hardware and app states. Separate simulations from actual apps. |
 
 ## Acceptance checks from the supplied transcript
 

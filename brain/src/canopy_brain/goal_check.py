@@ -394,6 +394,8 @@ async def verify_goal(session: BrainSession, goal: str, receipts: list[dict],
 APP_NAMES = {
     "com.apple.calculator": "Calculator", "com.apple.TextEdit": "TextEdit",
     "com.apple.Safari": "Safari", "com.google.Chrome": "Google Chrome",
+    "com.brave.Browser": "Brave Browser", "com.microsoft.edgemac": "Microsoft Edge",
+    "org.mozilla.firefox": "Firefox",
     "com.apple.finder": "Finder", "com.apple.Notes": "Notes", "com.apple.Preview": "Preview",
     "com.apple.iCal": "Calendar", "com.apple.Photos": "Photos", "com.apple.Maps": "Maps",
     "com.apple.Music": "Music", "com.apple.freeform": "Freeform", "com.apple.PhotoBooth": "Photo Booth",

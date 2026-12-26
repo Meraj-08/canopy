@@ -90,7 +90,8 @@ With a current window image in Drive, visual_click X Y "Show Sidebar" "Hide Side
 targets a unique observed AXButton at top-left-origin JPEG pixels. Only reversible
 Show/Hide view buttons and their exact inverse title qualify. Never guess pixels.
 If a control is still loading, use wait 500 to refresh this app without input
-(50 to 1500 ms, twice per verified step). Use the new refs. Waiting never proves success.
+(50 to 1500 ms, up to 12 times per verified step). Also wait like this for a change the user
+asked you to wait for. Use the new refs. Waiting never proves success.
 For window placement use a half, quadrant,
 center, or maximize optionally followed by on display N (1-based), or frame X Y W H
 on a visible display. Never use global shortcuts or raw coordinate drag.
@@ -119,8 +120,8 @@ blank document creation open TextEdit then new_document, await verified creation
 before type. Preserve exact text. In quotes \\n starts a new line, \\\\ is a backslash. Commands:
 ax_press #N, focus #N, type "text", ax_set #N "text", press cmd+f, press return
 (may submit), menu "File" "New Folder", menu "Format" "Font > Bold", select #N "Large", drag #N 75 (zoom/size),
-scroll 640 400 0 -420, inspect "App", verify "label", wait 500 (50-1500 ms twice
-per verified step), move_window "App" left|right|center|quadrant [on display N]
+scroll 640 400 0 -420, inspect "App", verify "label", wait 500 (50-1500 ms, up
+to 12 per verified step, also for a change the user is waiting for), move_window "App" left|right|center|quadrant [on display N]
 or frame X Y W H, maximize "App", minimize "App". No global shortcuts.
 With current Drive image only: visual_click X Y "Show Sidebar" "Hide Sidebar"
 for unique reversible AXButton or pixel_click X Y "target" with user review if no ref fits.
@@ -152,6 +153,10 @@ perform up to that many following requested app opens or named tab selections
 after verified results. Example: advance 2 type "Hello". Never predict refs.
 Send plain command text, never prose or code fences.
 Use done "summary" when finished or say "reason" to hand back control."""
+
+
+# Waiting only looks again. It sends nothing, so it is bounded by count and not treated as a stuck screen.
+MAX_WAITS = 12
 
 
 def sent_summary(count: int) -> str:
@@ -1491,11 +1496,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("blocked", "Only application switching was requested")
                 if cmd.kind == K.WAIT:
                     delay = cmd.args["ms"]
-                    if not 50 <= delay <= 1500 or waits >= 2:
+                    if not 50 <= delay <= 1500 or waits >= MAX_WAITS:
                         return finish("blocked", "Wait limit exceeded")
                     waits += 1
                     await cleanup.aclose()
                     turn.check_stream()
+                    # Waiting spends its own budget, even when a new frame arrives.
+                    # It isn't an attempted input or proof of task progress.
+                    visits[state] -= 1
+                    stalled -= 1
                     if seen and session.vision.enabled:
                         # The Mac sends the next picture of this observation, or invalidates it.
                         # Either way the current one stays valid without another inspection.
@@ -1505,7 +1514,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         if (session.active_app, session.mode, session.scope_id) != (app, mode, scope):
                             return finish("stale", "Wait ended without a fresh target")
                         if moved:
-                            waits = replans = 0
+                            replans = 0
                         history.append(dict(action="wait", status="refreshed" if moved else "unchanged", app=app, ms=delay))
                         continue
                     if not await inspect(app, mode, scope, delay=delay):

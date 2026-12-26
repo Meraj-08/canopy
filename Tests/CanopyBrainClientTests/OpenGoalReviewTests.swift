@@ -59,8 +59,15 @@ struct OpenGoalReviewTests {
         #expect(OpenGoalReview.resolve(notes, among: [other]) == nil)
     }
 
+    // Page controls ask in a browser only when ActionRisk knows it is one.
+    @Test func everyOpenableBrowserHasBrowserApprovals() {
+        for name in ["safari", "google chrome", "brave browser", "microsoft edge", "firefox"] {
+            #expect(OpenGoalReview.applications[name].map(ActionRisk.isBrowser) == true, "\(name)")
+        }
+    }
+
     @Test func checkOnlyExplicitOpenDrafts() {
-        for text in ["Open Notes.", "open Chrome", "open Calculator फिर टेक्स्ट एडिट खोलो",
+        for text in ["Open Notes.", "open Chrome", "open Brave Browser", "open Microsoft Edge", "open Firefox", "open Calculator फिर टेक्स्ट एडिट खोलो",
                      "open Safari on the right", "type open example.com", "describe Notes"] {
             #expect(OpenGoalReview.check(text, isPrivate: false) == .unchanged)
         }
