@@ -373,13 +373,27 @@ public final class DesktopActionExecutor {
     /// A later picture may stand in for the bound one only while the window still has the same
     /// controls and nothing private. Looks at Accessibility again without changing any reference.
     package func canReplaceVisualFrame(with frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
+        canShare(frame, stream: stream, baseline: visualFrame)
+    }
+
+    /// A committed input can consume visualFrame. Keep only a read-only check against
+    /// the original picture, without ever restoring it as an input target.
+    package func actionFrameCheck(stream: WindowFrameStream) -> @MainActor (CapturedObservationFrame) -> Bool {
+        let baseline = visualFrame
+        return { [weak self] frame in
+            self?.canShare(frame, stream: stream, baseline: baseline) == true
+        }
+    }
+
+    private func canShare(_ frame: CapturedObservationFrame, stream: WindowFrameStream,
+                          baseline: (VisualFrameBinding, UInt64)?) -> Bool {
         func scopeIsCurrent() -> Bool {
             captureScope()?.invalidationReason(comparedTo: frame.scope) == nil && captureScope() != nil
         }
-        guard canAdvance(to: frame, stream: stream), scopeIsCurrent(), let before = lastObservation,
+        guard canAdvance(to: frame, stream: stream, baseline: baseline), scopeIsCurrent(), let before = lastObservation,
               let fresh = currentControls(), !fresh.sensitive else { return false }
         return Self.describesSameControls(before, fresh.observation) && scopeIsCurrent()
-            && canAdvance(to: frame, stream: stream)
+            && canAdvance(to: frame, stream: stream, baseline: baseline)
     }
 
     private func currentControls() -> (observation: DesktopObservation, sensitive: Bool)? {
@@ -412,14 +426,15 @@ public final class DesktopActionExecutor {
 
     /// Keep the capture generation: the Brain accepted this picture for the same binding.
     package func replaceVisualFrame(with frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
-        guard canAdvance(to: frame, stream: stream) else { return false }
+        guard canAdvance(to: frame, stream: stream, baseline: visualFrame) else { return false }
         visualFrame = (VisualFrameBinding(frame, layoutRevision: stream.currentLayoutRevision), captureGeneration)
         gestureAppearance = GestureAppearance(frame, revision: stream.currentLayoutRevision)
         return true
     }
 
-    private func canAdvance(to frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
-        guard let (bound, generation) = visualFrame, generation == captureGeneration, visualStream === stream,
+    private func canAdvance(to frame: CapturedObservationFrame, stream: WindowFrameStream,
+                            baseline: (VisualFrameBinding, UInt64)?) -> Bool {
+        guard let (bound, generation) = baseline, generation == captureGeneration, visualStream === stream,
               !captureHeld, !scopeRevoked, !invalidated, !visualHold, !requiresHuman, !hasSensitiveContent,
               mediaRequirement == .imageRequired, frame.scope == boundScope else { return false }
         return bound.canAdvance(to: frame, layoutRevision: stream.currentLayoutRevision)
@@ -1979,6 +1994,7 @@ public final class DesktopActionExecutor {
             guard route == .button, let press = synthetic.press, authority.commitWrite() else {
                 return .refused("No synthetic input")
             }
+            visualFrame = nil
             return await press(action)
         }
         #endif

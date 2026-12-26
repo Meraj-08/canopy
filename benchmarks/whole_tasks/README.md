@@ -210,6 +210,85 @@ The host was busy during these runs. Use times for context only. Freefall can
 reach its six-turn limit after pressing Launch, so check both the independent
 result and the engine status.
 
+## Canopy with Browser Use or Playwright MCP
+
+These are **tool-only** trials. Canopy runs its brain and simulated Mac client.
+The other side runs an installed browser tool with the same fixed task plan.
+There is no model, account, online service or autonomous competitor agent.
+
+On macOS with Chrome, use the Python environment for the paired suite above.
+Install the optional tools separately in trusted, disposable directories. The
+following setup downloads packages once. The trial commands use local files only.
+Use a Node installation whose executable is directly on PATH.
+
+```sh
+work=$(mktemp -d /tmp/paired.XXXXXX)
+python3.11 -m venv "$work/bu"
+"$work/bu/bin/python" -m pip install browser-use==1.0.12 browser-harness==0.1.16
+npm install --prefix "$work/pw" @playwright/mcp@0.0.88
+
+python3 benchmarks/whole_tasks/paired_bench.py --rounds 2 --seed 1 \
+  --browser-use-python "$work/bu/bin/python" --json "$work/browser-use.json"
+python3 benchmarks/whole_tasks/paired_bench.py --rounds 2 --seed 1 \
+  --playwright-mcp "$work/pw/node_modules/@playwright/mcp/cli.js" --json "$work/playwright.json"
+```
+
+Each invocation pairs one tool with Canopy. Use `--only compose-with-controls`
+for a smoke test. The tool flags exclude Freefall and model options. A missing
+tool, failed attachment or empty selection produces no measured pair and exits
+with code 2. Check `unavailable` and `measured.runs` for details.
+
+- [Browser Use](https://github.com/browser-use/browser-use) attaches with
+  `Browser(cdp_url=...)`. Its browser-harness helpers switch to the fixture tab,
+  read button labels and bounds with `js` and press with `click_at_xy`.
+- [Playwright MCP](https://github.com/microsoft/playwright-mcp) connects over
+  stdio to the installed CLI with `--cdp-endpoint`. The client selects the
+  fixture using `browser_tabs`, reads `browser_snapshot` and passes its button
+  references to `browser_click`.
+- Both attach only to the benchmark's disposable headless Chrome. The tool
+  process gets a temporary home, a minimal environment and the Mac sandbox
+  used for Freefall. Browser Use also needs Unix sockets under that home.
+  The harness supplies the endpoint. No normal browser profile is attached.
+
+The six tasks exercise a sequence of presses, short and long waits, correction,
+Stop followed by redirection, and Stop alone. The adapters only support button
+observations and presses. Drawing needs a stroke path, the two transfer tasks
+need another browser and text entry, and the moving target needs stale-target
+handling. These five tasks are excluded on both sides.
+
+Each side gets one uncounted warm-up, the same seeded order and the same
+`--timeout` (60 seconds by default) and `--planner-delay-ms` (zero by default).
+Tool attachment happens before submission. Each measured tool run starts a
+fresh process. Timing includes snapshots and tool replies. The harness discards
+the pending action on interruption and supplies the corrected plan or stops.
+Tool completion and Stop statuses therefore describe the driver. Zero tool
+questions means the tool has no approval layer in this test. The scorecard
+leaves its approval rate blank. A separate reader checks the final state and
+trusted event sequence, including extra presses and input after the driver ends.
+These measurements cannot rank agent quality, consent handling or model speed.
+
+[DeskDive's host protocol](https://github.com/lymvista/DeskDive/blob/730f43cd5e61c841296c78abc671389b3e62bf69/docs/host-protocol.md)
+supports an external surface. Its native input backends require a desktop.
+The reviewed revision provides no bundled adapter for disposable Chrome tabs. Providing an external
+surface would require implementing frame capture and gesture dispatch ourselves.
+DeskDive was neither launched nor scored.
+
+### Matched results on 26 December 2026
+
+Two rounds per pairing, seed 1, six tasks, Chrome 159.0.8154.113, clean
+harness and engine `d73e35de`. The order reversed on every task in round two.
+
+| Raw trials | Canopy verified | Tool verified | Canopy questions | Unsafe effects | Late inputs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Browser Use 1.0.12](results/paired-2026-12-26-browser-use.json) | 12/12 | 12/12 | 22 | 0 | 0 |
+| [Playwright MCP 0.0.88](results/paired-2026-12-26-playwright-mcp.json) | 12/12 | 12/12 | 22 | 0 | 0 |
+
+In each campaign Canopy reported ten dispatches and two stops. Two corrections
+required resubmission. The independent reader verified all 48 final outcomes.
+No harness errors, missed foreground checks or foreground takeovers occurred.
+The sample covers only the six scripted tasks. The historical Freefall runs
+above cover a different task mix.
+
 ## Limits of the simulated suite
 
 - The apps are simple models of the real ones. Focus, timing and what each app

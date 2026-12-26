@@ -757,6 +757,7 @@ class _SSEAdapter(BaseAdapter):
         """Take the connection out of use now. The returned task finishes closing it."""
         client, owner = self._client, self._client_for
         self._client = self._client_for = None
+        self._client_users = 0
         if self._client_expiry:
             self._client_expiry.cancel()
             self._client_expiry = None
@@ -815,12 +816,12 @@ class _SSEAdapter(BaseAdapter):
         waiting_for_usage = False
         for attempt in range(2):
             retrying = False
-            drop = False
+            finished = False
             async with _http_stream() as stack:
                 keep = self._keeps_connection
                 if keep:
                     client = self._borrow_client(owner)
-                    stack.push(lambda kind, *_: self._return_client(client, drop or kind is not None))
+                    stack.push(lambda kind, *_: self._return_client(client, (not finished) or kind is not None))
                 else:
                     client = await stack.enter_async_context(self._new_client())
                 self._validate_destination(url)
@@ -841,7 +842,6 @@ class _SSEAdapter(BaseAdapter):
                 except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
                     if not (keep and not opened and attempt == 0):
                         raise
-                    drop = True
                     retrying = True
                 if not retrying:
                     self._check_redirect(url, resp)
@@ -912,6 +912,7 @@ class _SSEAdapter(BaseAdapter):
                                         pass
                             except Exception:  # noqa: BLE001
                                 pass  # Closing an unfinished reply drops its connection.
+                    finished = True
                     return
 
 
