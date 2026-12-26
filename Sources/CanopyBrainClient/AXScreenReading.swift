@@ -25,6 +25,25 @@ enum AXScreenReadingLimits {
     static let listed = 400
     /// Extra elements read for the rows in view when the scan had no room for them.
     static let beyondScan = 400
+
+    /// The longest texts the helper accepts, in code points. One character can hold many.
+    /// It drops the whole reading for one long line, and cuts or drops the others.
+    static let lineScalars = 1000
+    static let detailScalars = 400
+    static let contextScalars = 160
+}
+
+extension StringProtocol {
+    /// Whole characters only, within both limits.
+    func prefix(_ characters: Int, scalars: Int) -> String {
+        var end = startIndex, room = scalars
+        for index in indices.prefix(characters) {
+            room -= self[index].unicodeScalars.count
+            guard room >= 0 else { break }
+            end = self.index(after: index)
+        }
+        return String(self[..<end])
+    }
 }
 
 /// Rows of native lists and the text around them, from one finished scan.
@@ -47,7 +66,7 @@ struct AXScreenReading<Node: Hashable> {
     static func twins(_ rows: [Row], complete: Bool) -> [String: AXWindowScan<Node>.Group] {
         Dictionary(grouping: rows, by: \.label).filter { $0.value.count > 1 }.mapValues { same in
             .init(complete: complete, members: same.map {
-                .init(node: $0.node, role: kAXRowRole, frame: $0.frame, context: $0.detail.isEmpty ? nil : String($0.detail.prefix(80)))
+                .init(node: $0.node, role: kAXRowRole, frame: $0.frame, context: $0.detail.isEmpty ? nil : $0.detail.prefix(80, scalars: AXScreenReadingLimits.contextScalars))
             })
         }
     }
@@ -208,7 +227,7 @@ struct AXScreenReading<Node: Hashable> {
             if texts.count > 6 { break }
         }
         guard let name = texts.first else { return nil }
-        return (name, clip(texts.dropFirst().joined(separator: " · "), 160))
+        return (name, clip(texts.dropFirst().joined(separator: " · "), 160, scalars: AXScreenReadingLimits.detailScalars))
     }
 
     private static func clean(_ text: String) -> String {
@@ -216,10 +235,11 @@ struct AXScreenReading<Node: Hashable> {
     }
 
     private static func lines(_ text: String) -> [String] {
-        text.prefix(textLimit).split(whereSeparator: \.isNewline).map { clip(clean(String($0)), 400) }.filter { !$0.isEmpty }
+        text.prefix(textLimit).split(whereSeparator: \.isNewline).map { clip(clean(String($0)), 400, scalars: AXScreenReadingLimits.lineScalars) }.filter { !$0.isEmpty }
     }
 
-    private static func clip(_ text: String, _ limit: Int) -> String {
-        text.count > limit ? text.prefix(limit - 1) + "…" : text
+    private static func clip(_ text: String, _ limit: Int, scalars: Int) -> String {
+        text.count > limit || text.unicodeScalars.count > scalars
+            ? text.prefix(limit - 1, scalars: scalars - 1) + "…" : text
     }
 }
