@@ -21,6 +21,7 @@ from typing import Any
 import websockets
 
 from . import adaptive, lesson, manual_lessons, screen_reading
+from .app_hints import AppHints
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
                         current_app_notes, read_app_notes, task_app_notes, without_app_notes)
 from .audio import LocalWhisperSTT, WhisperCppServerSTT, route
@@ -244,6 +245,7 @@ class BrainSession:
         # Text, rows or a selection posing as instructions were dropped from this observation.
         # An image may still show them.
         self.window_text_withheld = False
+        self.app_hints: AppHints | None = None
         self.observation_id = 0
         self.observation_invalidated = asyncio.Event()
         self.scope_id: str | None = None
@@ -457,12 +459,14 @@ class BrainSession:
     def set_mode(self, mode: ExecutionMode, *, drive_consent: bool | None = None) -> None:
         if self.review:
             self.review.invalidate()
+        self.app_hints = None
         self.scroll_memory = ScrollFollowupMemory()
         self.mode = mode
         if drive_consent is not None:
             self.safety.drive_consent = drive_consent
 
     def invalidate_observation(self) -> None:
+        self.app_hints = None
         self.window_text = None
         self.screen_text = None
         self.selections = ()
@@ -667,6 +671,7 @@ class BrainSession:
         if self.action_vision:
             self.action_vision.cancel()
         self.observation_id += 1
+        self.app_hints = None
         self.elements = {el.ref: el for el in elements}
         self.window_text_withheld = False
         self.window_text = None
@@ -1467,6 +1472,8 @@ class BrainSession:
                 "provider_error": "no_model", "budget": self.budget.report()}
 
     async def resume_task(self, saved: tuple | None, request: str) -> dict:
+        self.app_hints = None
+
         def blocked():
             return dict(task=dict(status="blocked", summary="Cannot safely resume. Check the target and remaining work."))
 
@@ -1586,6 +1593,7 @@ class BrainSession:
                     early=early,
                 )
         finally:
+            self.app_hints = None
             self.vision.forget_earlier()
 
     async def _run_task(self, text: str, *, routine_param: str,
@@ -3413,6 +3421,9 @@ class CanopyBrainServer:
                         clear_hold=not held_flag,
                         clear_revoked=not revoked_flag,
                     )
+                    if (self.owner_token and env.session == session.session_id and bind_observation
+                            and not speech and cmd_id is None and not held_flag and not revoked_flag):
+                        session.app_hints = AppHints.receive(session, env.data.get("app_hints"))
                     if held_flag:
                         session.hold_capture(omission_str or "capture_held", new_generation=obs_gen)
                     if revoked_flag:

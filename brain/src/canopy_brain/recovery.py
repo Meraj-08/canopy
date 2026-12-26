@@ -588,6 +588,15 @@ def _prompt_parts(session: BrainSession, feedback, goal: str, steps, unproven, r
         "ax_scan": session.scan_status, "transient_layer": clean(session.transient_layer or ""),
     }
 
+    if session.app_hints and not (suspicious or feedback or unproven or receipts or review_gap):
+        operations = session.app_hints.relevant(session, goal)
+        if operations:
+            facts["untrusted_fields"].append("app_history")
+            facts["app_history"] = {
+                "previously_verified_operations": operations,
+                "scope": "Past results only. Check current conditions. No approval or evidence for this task.",
+            }
+
     if steps and session.general_act:
         # Keep goal-derived hints bounded. A pending clause may already have
         # succeeded via a route the local progress matcher cannot recognize.
