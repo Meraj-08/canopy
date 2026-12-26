@@ -1,4 +1,4 @@
-import ApplicationServices
+import AppKit
 import CoreGraphics
 
 /// Whose input ends Pip's turn.
@@ -21,17 +21,14 @@ package enum TakeoverScope: Equatable, Sendable {
 /// Decides whether one physical input reaches a process. An answer that cannot
 /// be read always counts as reaching it.
 struct TouchProbe: Sendable {
-    /// Nil when the app does not answer.
-    var isFrontmost: @Sendable (pid_t) -> Bool?
+    /// One workspace lookup per event, independent of the number of queued apps.
+    var frontmostPID: @Sendable () -> pid_t?
     /// Every on-screen window, front to back, as CGWindowList reports it.
     var windows: @Sendable () -> [[String: Any]]?
 
-    static let live = TouchProbe(isFrontmost: { pid in
-        // Runs on the input thread. Never use a system-wide element here: its
-        // timeout applies to every Accessibility call in this process.
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.05)
-        return app.bool(kAXFrontmostAttribute)
+    static let live = TouchProbe(frontmostPID: {
+        // Per-app AX timeouts can add up to more than the event tap heartbeat.
+        NSWorkspace.shared.frontmostApplication?.processIdentifier
     }, windows: {
         CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]
     })
@@ -46,7 +43,11 @@ struct TouchProbe: Sendable {
     func pointer(at point: CGPoint, reachesAny pids: Set<pid_t>, own: pid_t = getpid()) -> Bool {
         guard let rows = windows() else { return true }
         var menuBar = false, statusItem = false
-        func appMenu() -> Bool { menuBar && !statusItem && pids.contains { isFrontmost($0) != false } }
+        func appMenu() -> Bool {
+            guard menuBar, !statusItem else { return false }
+            guard let pid = frontmostPID() else { return true }
+            return pids.contains(pid)
+        }
         for row in rows {
             guard let bounds = row[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
@@ -71,13 +72,8 @@ struct TouchProbe: Sendable {
     func key(_ code: UInt16, flags: CGEventFlags, reachesAny pids: Set<pid_t>, own: pid_t = getpid()) -> Bool {
         // The system app switcher takes Command-Tab. It is how people leave the target.
         if code == 48, flags.contains(.maskCommand), flags.isDisjoint(with: [.maskControl, .maskAlternate]) { return false }
-        var unknown = false
-        for pid in pids {
-            guard let front = isFrontmost(pid) else { unknown = true; continue }
-            if front { return true }
-        }
-        guard unknown else { return false }
-        // A busy app cannot answer. The front window still shows who has the keyboard.
+        if let pid = frontmostPID() { return pids.contains(pid) }
+        // If the workspace has no frontmost app, check the first ordinary window.
         let front = windows()?.first {
             ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 &&
                 ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value != own
