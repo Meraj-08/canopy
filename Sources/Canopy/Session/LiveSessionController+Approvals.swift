@@ -67,7 +67,7 @@ extension LiveSessionController {
         guard checkEditDestination(executor) else { return }
         let detector = takeoverDetector
         guard activeMode != .drive || detector?.isMonitoring == true else {
-            return emergencyStop(reason: "Drive stopped because input monitoring failed")
+            return emergencyStop(reason: "Pip stopped because it could no longer notice your own clicks and keys.")
         }
         let ticket = EditReviewAdmission.Ticket(reviewID: review.reviewID, taskID: review.taskID,
             generation: generation, revision: turn, deadline: .now + .seconds(30))

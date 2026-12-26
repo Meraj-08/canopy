@@ -26,7 +26,7 @@ public enum FirstRunStep: Int, CaseIterable, Codable, Sendable {
         case .preflightChecks:
             "Verify helper, permissions, broker, apps, scope, and model capabilities without changing anything."
         case .guidedPractice:
-            "Practice Guide, separate Drive consent, Stop/interrupt, verification, and supported Undo."
+            "Practice Guide, allowing the pointer, Stop/interrupt, verification, and supported Undo."
         }
     }
 }
@@ -101,7 +101,7 @@ public struct ModeUsabilitySnapshot: Sendable, Equatable {
             denied.append("Camera")
         }
         if preferences.inputAuthorityOptIn && !permissions.inputMonitoring {
-            denied.append("Input Monitoring (Drive authority)")
+            denied.append("Input Monitoring")
         }
         self.deniedCapabilities = denied
     }
@@ -113,7 +113,7 @@ public struct ModeUsabilitySnapshot: Sendable, Equatable {
         if voiceUsable { modes.append("Voice (Mic)") }
         if screenImagesUsable { modes.append("Screen Images") }
         if cameraUsable { modes.append("Camera") }
-        if driveAuthorityUsable { modes.append("Drive Authority") }
+        if driveAuthorityUsable { modes.append("Pointer and keyboard") }
         return modes
     }
 }
@@ -860,7 +860,7 @@ public final class FirstRunSetupModel: ObservableObject {
                 title: "Accessibility (AX read access)",
                 status: axStatus,
                 detail: permissions.accessibility
-                    ? "Accessibility granted for reading UI controls (separate from Drive input authority)."
+                    ? "Accessibility granted for reading UI controls (this does not move the pointer)."
                     : "Accessibility not granted. Typed input and local Dry Run remain usable.",
                 actionableFix: permissions.accessibility ? nil : "Open System Settings → Privacy & Security → Accessibility and enable Canopy, then click Recheck All.",
                 systemSettingsPermission: .accessibility
@@ -1052,7 +1052,7 @@ public final class FirstRunSetupModel: ObservableObject {
             practiceAuthority = LiveExecutionAuthority(mode: .dryRun)
             practiceState.liveAuthorityActive = false
             practiceState.eventLog.append(
-                "Drive consent recorded for practice (\(practiceState.connectionKind.badgeLabel)); live OS authority remains inactive."
+                "Pointer and keyboard allowed for practice (\(practiceState.connectionKind.badgeLabel)); live OS authority remains inactive."
             )
             return
         }
@@ -1061,13 +1061,13 @@ public final class FirstRunSetupModel: ObservableObject {
         let admitted = authority.admit(startMonitor: { { true } })
         practiceAuthority = authority
         practiceState.liveAuthorityActive = admitted && authority.isActive
-        practiceState.eventLog.append("Drive granted separately for \(practiceState.targetName).")
+        practiceState.eventLog.append("Pointer and keyboard allowed separately for \(practiceState.targetName).")
     }
 
     /// Starts a disposable edit and applies it (requires separate Drive grant).
     public func beginAndApplyDisposableChange() {
         guard practiceState.driveGrantedSeparately else {
-            practiceState.eventLog.append("Blocked change: grant Drive separately before modifying the disposable target.")
+            practiceState.eventLog.append("Blocked change: allow the pointer and keyboard before modifying the disposable target.")
             return
         }
         practiceState.inFlightPracticeStep = true
@@ -1127,12 +1127,12 @@ public final class FirstRunSetupModel: ObservableObject {
         Connection: \(connectionLine)
         Remote Sharing: \(noRemoteSharing ? "Disabled (local-only default)" : "Opted in") · Spend Cap: $\(String(format: "%.2f", maxSpendUSD))
         Usable Modes: \(usableModes)
-        AX Read Access: \(permissions.accessibility ? "Granted" : "Not granted") · Drive Input Authority: \(practiceState.liveAuthorityActive ? "Active" : "Inactive")
+        AX Read Access: \(permissions.accessibility ? "Granted" : "Not granted") · Pointer and keyboard: \(practiceState.liveAuthorityActive ? "Active" : "Inactive")
         Speech: Check Voice in Settings. Typing remains available.
         Routes:
         \(routeLines)
         Preflight: \(preflightReport?.summaryLine ?? "Not run yet")
-        Practice Milestones: Guide=\(practiceState.practicedGuide ? "done" : "pending"), Drive=\(practiceState.driveGrantedSeparately ? "granted" : "pending"), Stop=\(practiceState.triggeredStopInterrupt ? "done" : "pending"), Verify=\(practiceState.verifiedChange ? "done" : "pending"), Undo=\(practiceState.triedSupportedUndo ? "done" : "pending")
+        Practice Milestones: Guide=\(practiceState.practicedGuide ? "done" : "pending"), Pointer=\(practiceState.driveGrantedSeparately ? "granted" : "pending"), Stop=\(practiceState.triggeredStopInterrupt ? "done" : "pending"), Verify=\(practiceState.verifiedChange ? "done" : "pending"), Undo=\(practiceState.triedSupportedUndo ? "done" : "pending")
         """
         practiceState.writtenReadinessSummary = summary
         return summary

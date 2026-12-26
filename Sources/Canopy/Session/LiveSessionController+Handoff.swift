@@ -105,7 +105,10 @@ extension LiveSessionController {
         activeEntryID = nil
         targetBundle = nil
         companion.transition(to: .confirming, text: statusLine)
-        reviewPanel.presentGoal(text, mode: activeMode, agentMayHaveRead: agentMayHaveRead(pending.id)) { [weak self] approved in
+        // An agent never raises the pointer question. Without that yes, or a window, Pip only plans.
+        let plansOnly = (activeMode == .drive || activeMode == .background) && (!preferences.effective.driveConsent || foreground() == nil)
+        let mode: BrainExecutionMode = plansOnly ? .dryRun : activeMode
+        reviewPanel.presentGoal(text, mode: mode, agentMayHaveRead: agentMayHaveRead(pending.id)) { [weak self] approved in
             guard let self, self.grant == pending else { return }
             self.pendingApproval = nil
             guard approved else { self.declineExternal(); return }
@@ -114,9 +117,10 @@ extension LiveSessionController {
             self.readGate.beginTask(alreadyRead: self.agentMayHaveRead(pending.id))
             let target = self.foreground()
             self.targetBundle = target?.bundle
-            guard self.canStart(self.activeMode, target: target) else { self.declineExternal(reason: self.statusLine); return }
-            self.pairedObservationAllowsWindowlessTask = self.activeMode == .dryRun && target == nil
-            self.start(text, mode: self.activeMode, target: target, notes: nil)
+            if plansOnly { self.enterPlanOnly() }
+            guard self.canStart(mode, target: target) else { self.declineExternal(reason: self.statusLine); return }
+            self.pairedObservationAllowsWindowlessTask = mode == .dryRun && target == nil
+            self.start(text, mode: mode, target: target, notes: nil)
         }
     }
 

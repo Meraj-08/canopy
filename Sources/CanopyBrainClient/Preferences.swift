@@ -44,6 +44,10 @@ public final class Preferences: ObservableObject {
         public var autoStartBrain: Bool?
         public var localOnly = true
         public var driveConsent = false
+        /// The user answered the pointer question, either way. An answer is never the permission itself.
+        public var pointerAnswered: Bool?
+        /// The mode the user picked last. It is a starting place, never a permission.
+        public var lastMode: String?
         public var confirmations = true
         public var subscriptionAllowCloud = false
         public var integration = BrainIntegrationMode.canopyUsesPlanner.rawValue

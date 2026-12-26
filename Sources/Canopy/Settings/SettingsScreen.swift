@@ -56,6 +56,11 @@ struct SettingsContent {
     var whisperSize: String
     var keyCompanies: [String]
     var permissions: [CanopyPermission: Access] = [:]
+    /// Listed only while Act is held up by it.
+    var needsInputMonitoring: Bool {
+        guard pointer, let access = permissions[.inputMonitoring] else { return false }
+        return access != .allowed
+    }
     var login = false
     var showPip = true
     var saveHistory = true

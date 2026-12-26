@@ -224,7 +224,8 @@ struct AppNotesTests {
         session.draft.load("Watch this build.")
         #expect(session.reviewAppNotes() == nil)
         #expect(session.submitDraftWithAppNotes(review, selected: selected))
-        #expect(session.pipWatch.phase == .closed)
+        // Only the picker opens. Nothing is watched until the user starts it there.
+        #expect(session.pipWatch.phase == .choosing(bundle))
         #expect(session.connectionState == .disconnected)
         #expect(session.conversations.selectedConversation?.entries.last?.reply?.contains(note) == false)
 

@@ -36,7 +36,6 @@ struct CanopyHUD: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @AppStorage("canopy.driveConsent") private var driveConsent = false
     @AppStorage("canopy.holdToTalk") private var holdToTalk = false
     @FocusState private var fieldFocused: Bool
     @ObservedObject private var voice: VoiceSession
@@ -84,14 +83,6 @@ struct CanopyHUD: View {
     private var canStop: Bool { capturingVoice || liveSession.isRunning || liveSession.liveEnabled }
     private var compactActivity: Bool { !expanded && canStop && activity != nil }
     private var voiceAvailable: Bool { !liveSession.isRunning && !liveSession.liveEnabled }
-    private var needsDriveConsent: Bool { liveSession.activeMode == .drive && !driveConsent }
-    private var preview: Bool { liveSession.activeMode == .dryRun || liveSession.activeMode == .guide }
-    private var submitTitle: String { preview ? "Preview goal" : "Run goal" }
-    private var canSubmit: Bool {
-        liveSession.canSubmitDraft && !capturingVoice && draft.pendingTranscript == nil &&
-            (!needsDriveConsent || liveSession.reviewedWatchSubmission != nil)
-    }
-
     private var sessionStatus: String? {
         if liveSession.companion.state == .stopped && phase == .reviewing {
             return liveSession.statusLine
@@ -383,163 +374,6 @@ struct CanopyHUD: View {
         }
     }
 
-    private var messageControls: some View {
-        HStack(spacing: 4) {
-            optionsMenu
-            TextField("Message Canopy", text: $draft.text,
-                      prompt: Text("Message Canopy").foregroundColor(.commandDetail(scheme)), axis: .vertical)
-                .id(liveSession.contextRevision)
-                .textFieldStyle(.plain)
-                .font(.body)
-                .lineLimit(1...3)
-                .focused($fieldFocused)
-                .accessibilityLabel("Describe a goal")
-                .frame(minWidth: 38, maxWidth: .infinity)
-            modeMenu
-            iconButton("Voice input", icon: "mic", selected: editor.voiceOpen) {
-                fieldFocused = false
-                editor.voiceOpen.toggle()
-            }
-            .disabled(!liveSession.canRecord)
-            workspaceButton
-            Button(action: submit) {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 13, weight: .semibold))
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(CommandSendStyle())
-            .keyboardShortcut(.defaultAction)
-            .disabled(!canSubmit)
-            .accessibilityLabel(submitTitle)
-            .help(submitHelp)
-        }
-    }
-
-    private var activeControls: some View {
-        HStack(spacing: 8) {
-            if capturingVoice || editor.voiceOpen {
-                Image(systemName: "mic").accessibilityHidden(true)
-                    .foregroundStyle(Color.commandDetail(scheme))
-            }
-            optionsMenu
-            workspaceButton
-            if liveSession.voiceDraftReview.stage != .editing && (liveSession.waitingForLessonClick || liveSession.lessonPaused) {
-                Button(liveSession.lessonPaused ? "Resume" : "Pause") { liveSession.toggleLessonPause() }
-                    .help(liveSession.lessonPaused ? "Resume this lesson in the same window" : "Pause this lesson")
-            }
-            if liveSession.voiceDraftReview.stage == .editing {
-                TextField("Voice suggestion", text: $draft.text)
-                    .textFieldStyle(.plain)
-                    .focused($fieldFocused)
-                    .accessibilityLabel("Edit voice suggestion")
-                Button("Discard", action: liveSession.discardVoiceDraft)
-                Button(submitTitle, action: submit)
-                    .buttonStyle(SubmitGoalStyle())
-                    .disabled(!canSubmit)
-            } else if liveSession.canHandoffLesson {
-                TextField("Actually, you do it", text: $draft.text)
-                    .textFieldStyle(.plain)
-                    .focused($fieldFocused)
-                    .accessibilityLabel("Type Actually, you do it and press Return to request handoff")
-                    .onSubmit {
-                        if liveSession.canHandoffLesson { submit() }
-                    }
-                Button("You do it") { liveSession.requestLessonHandoff() }
-                    .buttonStyle(SubmitGoalStyle())
-                    .help("Ask Pip to take over from this step")
-            } else {
-                Spacer(minLength: 0)
-            }
-            if liveSession.pendingApproval != nil {
-                Button("Review") {
-                    expanded = false
-                    liveSession.bringPendingReviewForward()
-                }
-                .buttonStyle(SubmitGoalStyle())
-                .help("Open the native approval window")
-            }
-            stopButton
-        }
-    }
-
-    private var workspaceButton: some View {
-        iconButton("Open Workspace", icon: "macwindow") { handoffToWorkspace() }
-    }
-
-    private var optionsMenu: some View {
-        Menu {
-            Button("Watch progress…") {
-                liveSession.pipWatch.prepare(liveSession.pipWatchTarget())
-            }
-            .disabled(canStop || liveSession.activeMode == .dryRun)
-            Button("Task History") { handoffToWorkspace(showHistory: true) }
-            if liveSession.activeEntryID != nil || editor.showsRunDetails {
-                Button(editor.showsRunDetails ? "Hide task details" : "Show task details") {
-                    editor.showsRunDetails.toggle()
-                }
-            }
-            if liveSession.canRequestUndo {
-                Button("Request Undo") {
-                    expanded = false
-                    fieldFocused = false
-                    liveSession.requestUndo()
-                }
-            }
-            Button("Routing & Settings…", action: openSettings)
-            Button("Setup…", action: openSetup)
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 13, weight: .semibold))
-                .frame(width: 23, height: 27)
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .accessibilityLabel("Canopy options")
-        .help("Canopy options")
-    }
-
-    private var modeTitle: String {
-        switch liveSession.activeMode {
-        case .dryRun: "Preview"
-        case .guide: "Guide"
-        case .background: "Background"
-        case .drive: "Drive"
-        }
-    }
-
-    private var submitHelp: String {
-        if preview { return "\(modeTitle) · No desktop edits" }
-        return "Bring the intended app forward before running"
-    }
-
-    private var modeMenu: some View {
-        Menu {
-            Picker("Mode", selection: Binding(
-                get: { liveSession.activeMode },
-                set: { liveSession.selectMode($0) }
-            )) {
-                Text("Preview").tag(BrainExecutionMode.dryRun)
-                Text("Guide").tag(BrainExecutionMode.guide)
-                Text("Background · Act in target").tag(BrainExecutionMode.background)
-                Text("Drive · Allow focus changes").tag(BrainExecutionMode.drive)
-            }
-        } label: {
-            Text(modeTitle)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Color.commandDetail(scheme))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .background(.primary.opacity(0.06), in: Capsule())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .accessibilityLabel("Mode")
-        .accessibilityValue(modeTitle)
-        .help(submitHelp)
-    }
-
     private func handoffToWorkspace(showHistory: Bool = false) {
         if capturingVoice { voice.stop() }
         expanded = false
@@ -598,60 +432,8 @@ struct CanopyHUD: View {
         if liveSession.isRunning || liveSession.liveEnabled { liveSession.emergencyStop(reason: "Stopped") }
     }
 
-    private var stopButton: some View {
-        Button(role: .destructive, action: stop) {
-            Label("Stop", systemImage: "stop.fill").font(.caption.weight(.semibold))
-                .foregroundStyle(scheme == .dark ? Color.white : Color.black)
-        }
-        .buttonStyle(.bordered)
-        .help("Stop the current activity")
-    }
-
-    private func iconButton(_ title: String, icon: String, selected: Bool = false,
-                            action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: 28, height: 27)
-                .background(Color.primary.opacity(selected ? 0.1 : 0), in: RoundedRectangle(cornerRadius: 7))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .help(title)
-    }
-
     private func focusComposer() {
         fieldFocused = expanded && !capturingVoice && (!liveSession.isRunning || liveSession.canHandoffLesson)
-    }
-
-    private func reviewTranscript(_ text: String) {
-        if draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            draft.text = text
-            draft.reviewingVoice = true
-            editor.voiceOpen = false
-        } else {
-            draft.pendingTranscript = text
-        }
-    }
-
-    private func submit() {
-        guard canSubmit, draft.readyToSubmit(isPrivate: liveSession.conversations.isPrivate) else { return }
-        let watchSubmission = liveSession.reviewedWatchSubmission
-        if watchSubmission == nil || watchSubmission?.isStop == true {
-            expanded = false
-            fieldFocused = false
-        }
-        // Once explicitly submitted, show the command result even if admission fails.
-        draft.reviewingVoice = false
-        voice.reset()
-        if liveSession.submitDraft() {
-            editor.voiceOpen = false
-        } else {
-            expanded = true
-            focusComposer()
-        }
     }
 }
 

@@ -5,20 +5,8 @@ import Testing
 @testable import Canopy
 
 struct PanelSessionFactsTests {
-    @Test func launchPreviewIsNotLabeledActAndGuideSubmitsGuide() {
-        let launch = PanelModeChoice(returnMode: .dryRun, watching: false, active: .dryRun, watchOpen: false)
-        #expect(launch.selection == .act)
-        #expect(launch.actTitle == "Preview")
-        #expect(launch.executionMode(for: .act) == .dryRun)
-        #expect(launch.executionMode(for: .guide) == .guide)
-
-        var drive = PanelModeChoice(returnMode: .drive, watching: false, active: .drive, watchOpen: false)
-        #expect(drive.actTitle == "Drive")
-        #expect(drive.executionMode(for: .guide) == .guide)
-        drive.active = .guide
-        #expect(drive.selection == .guide)
-        #expect(drive.actTitle == "Drive")
-        #expect(drive.executionMode(for: .act) == .drive)
+    @Test func everyControlNamesTheSameThreeModes() {
+        #expect(PipMode.allCases.map(\.title) == ["Act", "Guide", "Watch"])
     }
 
     @Test @MainActor func anOpenAliasIsNotSubmittedUntilTheCanonicalNameIsConfirmed() async {
@@ -49,11 +37,14 @@ struct PanelSessionFactsTests {
         #expect(!refused && draft.text == "click send")
     }
 
-    @Test func aPreparedWatchJobSelectsWatchWithoutChangingExecutionMode() {
-        let open = PanelModeChoice(returnMode: .drive, watching: false, active: .drive, watchOpen: true)
-        #expect(open.selection == .watch)
-        #expect(open.executionMode(for: .watch) == nil)
-        #expect(open.executionMode(for: .act) == .drive)
+    @Test @MainActor func aPreparedWatchJobSelectsWatchWithoutChangingTheMode() {
+        let session = LiveSessionController(defaults: UserDefaults(suiteName: UUID().uuidString)!, foreground: { nil })
+        var opened = false
+        session.chooseMode(.watch) { opened = true }
+        #expect(opened && session.activeMode == .drive && session.preferences.value.lastMode == nil)
+        #expect((session.chosenMode == .watch) == (session.pipWatch.phase != .closed))
+        session.chooseMode(.act, openPip: {})
+        #expect(session.chosenMode == .act && session.pipWatch.phase == .closed)
     }
 
     @Test func theAssistantKeepsTranscriptReviewAndTheExpandedWatchPicker() throws {
@@ -97,7 +88,7 @@ struct PanelSessionFactsTests {
                                      openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
         _ = acting.perform(.continueTask)
         #expect(session.draft.text == "keep this correction")
-        #expect(session.statusLine == "No paused Drive task in this conversation.")
+        #expect(session.statusLine == "No paused task in this conversation.")
 
         session.drivePause.hold(UUID(), now: .now - .seconds(301))
         let freshResume = session.drivePause.allowsResume(confirmed: false)
@@ -163,14 +154,9 @@ struct PanelSessionFactsTests {
         #expect(PanelSessionFacts.savedRoute(preferred: "openai:gpt", providerChain: "anthropic:claude") == "openai:gpt")
     }
 
-    @Test func aClosedWatchReturnsTheComposerAndATaskModeClearsThePicker() {
-        let open = PanelModeChoice(returnMode: .drive, watching: false, active: .drive, watchOpen: true)
-        #expect(open.selection == .watch)
-        #expect(!PanelPresentation(state: PanelState(), mode: open.selection).showsComposer)
-        let closed = PanelModeChoice(returnMode: .drive, watching: false, active: .drive, watchOpen: false)
-        #expect(closed.selection == .act)
-        #expect(PanelPresentation(state: PanelState(), mode: closed.selection).showsComposer)
-        #expect(closed.executionMode(for: .act) == .drive)
+    @Test func aClosedWatchReturnsTheComposer() {
+        #expect(!PanelPresentation(state: PanelState(), mode: .watch).showsComposer)
+        #expect(PanelPresentation(state: PanelState(), mode: .act).showsComposer)
     }
 
     @Test @MainActor func aClosedPanelCannotKeepAClickToTalkTake() throws {
@@ -223,13 +209,6 @@ struct PanelSessionFactsTests {
         #expect(!PanelVoiceClick.offers(holdToTalk: true, canRecord: true, running: false, listening: false))
         #expect(PanelVoiceClick.offers(holdToTalk: false, canRecord: false, running: false, listening: true))
         #expect(!PanelVoiceClick.offers(holdToTalk: false, canRecord: true, running: true, listening: false))
-    }
-
-    @Test func everyExecutionModeStaysReachableBesideTheCurrentLabel() {
-        #expect(PanelExecutionChoices.modes == [.dryRun, .guide, .background, .drive])
-        #expect(PanelExecutionChoices.title(.dryRun) == "Preview")
-        #expect(PanelExecutionChoices.title(.background) == "Background")
-        #expect(PanelExecutionChoices.title(.drive) == "Drive")
     }
 
     @Test func theShownModelIsTheActiveRouteNotTheSavedCompany() {

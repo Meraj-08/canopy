@@ -22,11 +22,13 @@ extension LiveSessionController {
             statusLine = "Continuous listening requires a verified Whisper model. Choose Voice in Settings or keep typing."
             return
         }
+        followPointerChoice()
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
         if joiningTask {
             guard target == boundTarget else { return }
         } else {
+            if !liveEnabled { selectMode(activeMode) }
             discardPausedTask()
             prepareForTeaching(startingMedia: .microphone)
             // A new recording starts with a fresh read gate. Joining a task keeps its history.
@@ -106,8 +108,10 @@ extension LiveSessionController {
             return
         }
         guard hudVisible != false, !isRunning, !reviewedVoice.isActive, correctionPhase == .idle else { return }
+        followPointerChoice()
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
+        if !liveEnabled { selectMode(activeMode) }
         guard let target, target.window != nil else {
             taskView.blocker = .noWindow
             statusLine = "Focus an accessible window outside Canopy to share it"

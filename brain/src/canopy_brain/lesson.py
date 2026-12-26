@@ -189,7 +189,7 @@ class Lesson:
                 return self.state("This lesson supports manual guidance only.", "unavailable")
             if (session.mode != ExecutionMode.DRIVE or session.target_app != self.app
                     or not session.safety.drive_consent or not session.review_enabled):
-                return self.state("Start a Drive lesson in this app before handing over.", "unavailable")
+                return self.state("Start a lesson in this app in Act before handing over.", "unavailable")
         return None
 
     async def turn(self, session, intent, observe, emit):
@@ -207,15 +207,15 @@ class Lesson:
                 if not self.current or fresh != self.current or fresh.step == 3:
                     raise Unverified
                 if self.goal and (session.mode != ExecutionMode.DRIVE or session.target_app != self.app):
-                    return self.state("Start a Drive lesson in this app before handing over.", "unavailable")
+                    return self.state("Start a lesson in this app in Act before handing over.", "unavailable")
                 if session.mode in (ExecutionMode.GUIDE, ExecutionMode.DRY_RUN):
-                    outcome = self.state("Switch to Drive and review this step before I can press it.")
+                    outcome = self.state("Switch to Act and review this step before I can press it.")
                     outcome["task"]["switch_required"] = True
                     return outcome
                 if (session.mode != ExecutionMode.DRIVE or not session.safety.drive_consent
                         or not session.review_enabled or session.review or session.pending_effect
                         or fresh.step in self.attempted):
-                    return self.state("I need Drive permission and an unused, reviewable step.")
+                    return self.state("I need your OK to use your pointer and keyboard, and a step you can review.")
                 if not await self.press(session, fresh, observe, emit):
                     return self.state("I stopped. You can continue the lesson.")
                 if self.observe(session, after_press=True).step == 3:

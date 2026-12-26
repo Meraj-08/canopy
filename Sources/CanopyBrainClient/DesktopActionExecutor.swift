@@ -1794,7 +1794,7 @@ public final class DesktopActionExecutor {
         }
         guard !isolated else { return .failure("Window or Accessibility unavailable") }
         guard !generalActions || (mode == .drive && generalConsent?() == true && confirmAction != nil) else {
-            return .refused("Pip can’t type or click without local Drive approval.")
+            return .refused("Pip can’t type or click until you allow your pointer and keyboard on this Mac.")
         }
         guard let target = app, let observedTarget, target.bundleIdentifier == bundle,
               mode == .background || (target.isActive && observedTarget == DesktopTarget.foreground())
@@ -2810,7 +2810,7 @@ public final class DesktopActionExecutor {
     }
 
     private func shortcutGeneral(_ action: DesktopAction, in context: GeneralContext) async -> DesktopResult {
-        guard context.mode == .drive else { return .refused("Shortcuts need Drive mode") }
+        guard context.mode == .drive else { return .refused(pointerNeededMessage) }
         guard action.element == nil, let raw = action.args.keys, let keys = ActionRisk.canonicalKeys(raw) else {
             return .refused("Unknown shortcut.", refresh: true)
         }
@@ -2950,7 +2950,7 @@ public final class DesktopActionExecutor {
               let x = action.args.x, let y = action.args.y, let name = action.args.target,
               let point = bound.scope.axPoint(fromImagePixel: CGPoint(x: x, y: y), imageSizePx: bound.imageSizePx),
               bound.scope.bounds.contains(point), bound.scope.display?.bounds.contains(point) == true else {
-            return .refused("A pixel click needs Drive mode and the current shared window image")
+            return .refused("Clicking a spot needs Act, your pointer and a current picture of the window")
         }
         func hitTarget() -> AXUIElement? {
             var hit: AXUIElement?
@@ -3171,7 +3171,7 @@ public final class DesktopActionExecutor {
             return .refused("Use an observed pop-up button", refresh: true)
         }
         // An open pop-up menu takes focus, so it stays a foreground action.
-        guard context.mode == .drive else { return .refused("This choice needs Drive mode") }
+        guard context.mode == .drive else { return .refused(pointerNeededMessage) }
         let window = context.window, identity = binding, label = control.rawLabel
         func value() -> String { control.string(kAXValueAttribute) }
         guard value() != choice else { return .refused("This is already selected.", refresh: true) }

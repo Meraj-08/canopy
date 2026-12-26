@@ -24,13 +24,13 @@ public enum CanopyPermission: String, CaseIterable, Identifiable, Sendable {
         case .screenRecording:
             "Captures only the approved window when screen images are opted in. Password managers are excluded."
         case .accessibility:
-            "AX read access: reads UI controls and window structure. Separate from real mouse/keyboard Drive input authority."
+            "AX read access: reads UI controls and window structure. This does not move the pointer."
         case .microphone:
             "Audio input only (push-to-talk or live voice). Opted in independently of screen images and camera."
         case .camera:
             "Optional camera input for participant-consented tasks. Opted in independently of microphone and screen images."
         case .inputMonitoring:
-            "Input authority for Drive mode takeover and global Esc×2 kill-switch monitoring."
+            "Lets Pip notice when you take over, and stop when you press Esc twice."
         }
     }
 

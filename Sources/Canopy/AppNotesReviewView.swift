@@ -28,7 +28,7 @@ struct AppNotesReviewView: View {
 
     var body: some View {
         Group {
-            if !conversations.isPrivate, session.activeMode == .dryRun, session.canSubmitDraft,
+            if !conversations.isPrivate, session.canSubmitDraft,
                let library = notes.library, library.enabled, library.bundle == editor.activeBundle {
                 if let review = editor.review {
                     reviewEditor(review, appName: library.name)
@@ -49,7 +49,7 @@ struct AppNotesReviewView: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(verbatim: "App notes for \(appName)").bold()
             Text(verbatim: review.target.bundle).foregroundStyle(.secondary)
-            Text("Select notes to include with the goal shown below. Your planner, including any allowed cloud fallback, can receive them. Canopy keeps the goal in history and shows the preview reply here without saving it.")
+            Text("Select notes to include with the request below. Pip will only reply. Nothing on your Mac will change. Your planner, including any allowed cloud fallback, can receive them. Canopy keeps the goal in history and shows the preview reply here without saving it.")
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(review.notes) { note in

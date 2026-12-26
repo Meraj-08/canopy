@@ -4,7 +4,7 @@ import SwiftUI
 /// Native menu-bar popover for fast voice/text commands, mode switching, live spend metering, and instant stop.
 public struct MenuBarPopoverView: View {
     @Binding public var commandText: String
-    @Binding public var executionMode: BrainExecutionMode
+    @Binding public var executionMode: PipMode
     @Binding public var micEnabled: Bool
     @Binding public var screenCaptureEnabled: Bool
     public let isRunning: Bool
@@ -23,7 +23,7 @@ public struct MenuBarPopoverView: View {
 
     public init(
         commandText: Binding<String>,
-        executionMode: Binding<BrainExecutionMode>,
+        executionMode: Binding<PipMode>,
         micEnabled: Binding<Bool>,
         screenCaptureEnabled: Binding<Bool>,
         isRunning: Bool,
@@ -74,10 +74,9 @@ public struct MenuBarPopoverView: View {
             }
 
             Picker("Mode", selection: $executionMode) {
-                Text("Preview").tag(BrainExecutionMode.dryRun)
-                Text("Guide").tag(BrainExecutionMode.guide)
-                Text("Background").tag(BrainExecutionMode.background)
-                Text("Drive").tag(BrainExecutionMode.drive)
+                Text("Act").tag(PipMode.act)
+                Text("Guide").tag(PipMode.guide)
+                Text("Watch").tag(PipMode.watch)
             }
             .pickerStyle(.segmented)
             .disabled(isRunning || micEnabled || screenCaptureEnabled)
@@ -86,7 +85,7 @@ public struct MenuBarPopoverView: View {
                 TextField("Ask in English, Hindi, or Hinglish…", text: $commandText)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(onRun)
-                Button(executionMode == .dryRun || executionMode == .guide ? "Preview" : "Run goal", action: onRun)
+                Button("Start", action: onRun)
                     .buttonStyle(.borderedProminent)
                     .disabled(!canSubmit || commandText.trimmingCharacters(in: .whitespaces).isEmpty || isRunning)
             }

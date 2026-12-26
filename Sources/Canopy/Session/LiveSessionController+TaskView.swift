@@ -67,6 +67,8 @@ extension LiveSessionController {
         case "preview", "response": taskView.state = .ended(.reply(summary))
         case "no_model":
             taskView.blocker = preferences.value.retiredModel.map(Blocker.modelRetired) ?? .noModel
+            // The request can be sent again once a model is connected.
+            if !external, draft.text.isEmpty { draft.text = taskView.request }
         case "dispatched", "sent": taskView.state = .ended(.sentNotChecked)
         case "partial", "partly": taskView.state = .ended(.partly)
         case "question": taskView.state = .ended(.question(summary))

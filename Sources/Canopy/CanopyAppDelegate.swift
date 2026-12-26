@@ -181,6 +181,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             startingAt: place, shortcut: { [weak self] in self?.shortcut.active })
         host.close = { [weak self] in self?.setupWindow?.close() }
         host.reopen = { [weak self] in self?.reopenCanopy() }
+        host.openSettings = { [weak self] in self?.openSettings() }
         let window = makeWindow("Welcome to Canopy", content: OnboardingHostView(host: host))
         window.delegate = self
         window.styleMask.remove(.resizable)

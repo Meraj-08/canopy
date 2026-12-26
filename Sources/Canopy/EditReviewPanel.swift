@@ -219,7 +219,7 @@ final class EditReviewPanel {
                        reply: @escaping @MainActor (Bool) -> Void) {
         present(title: "Canopy · " + appName, pointer: pointer, reply: reply) { finish in
             VStack(alignment: .leading, spacing: 14) {
-                Text(switchMode ? "Switch from Guide to Drive?" : "Press “\(step)” in \(appName)?")
+                Text(switchMode ? "Let Pip do this step?" : "Press “\(step)” in \(appName)?")
                     .font(.title3.bold())
                 Text(verbatim: document).lineLimit(3).truncationMode(.middle)
                 Text(switchMode
@@ -230,7 +230,7 @@ final class EditReviewPanel {
                     Text("Expires in 30 seconds").font(.caption)
                     Spacer()
                     Button("Decline") { finish(false) }
-                    allowButton(switchMode ? "Switch to Drive" : "Allow once", finish: finish)
+                    allowButton(switchMode ? "Switch to Act" : "Allow once", finish: finish)
                 }
             }.padding(20).frame(width: 460, height: 335)
         }
@@ -238,11 +238,23 @@ final class EditReviewPanel {
 
     static let agentReadNotice = "This agent may have read your screen, so a page could have shaped this request."
 
+    static func goalTitle(_ mode: BrainExecutionMode) -> String {
+        switch mode {
+        case .dryRun: "Let Pip plan this request?"
+        case .guide: "Let Pip guide you through this request?"
+        case .background, .drive: "Let Pip do this request?"
+        }
+    }
+
     func presentGoal(_ text: String, mode: BrainExecutionMode, agentMayHaveRead: Bool,
                      reply: @escaping @MainActor (Bool) -> Void) {
         present(title: "Canopy · Paired client request", reply: reply) { finish in
             VStack(alignment: .leading, spacing: 12) {
-                Text("Run this request in \(mode.rawValue) mode?").font(.title3.bold())
+                Text(Self.goalTitle(mode)).font(.title3.bold())
+                if mode == .dryRun {
+                    Text("Pip will only plan it. Nothing on your Mac will change.")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
                 if agentMayHaveRead {
                     Text(Self.agentReadNotice).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
@@ -254,7 +266,7 @@ final class EditReviewPanel {
                     Text("Expires in 30 seconds").font(.caption)
                     Spacer()
                     Button("Decline") { finish(false) }
-                    allowButton("Run once", finish: finish)
+                    allowButton(mode == .dryRun ? "Plan once" : "Run once", finish: finish)
                 }
             }.padding(20).frame(width: 460, height: 335)
         }

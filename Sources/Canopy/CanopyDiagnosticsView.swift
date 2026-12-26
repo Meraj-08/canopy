@@ -276,10 +276,9 @@ private struct CanopyDiagnosticsContent: View {
 
     private func modeTitle(_ mode: BrainExecutionMode) -> String {
         switch mode {
-        case .dryRun: "Preview"
+        case .dryRun: "Plan only"
         case .guide: "Guide"
-        case .background: "Background"
-        case .drive: "Drive"
+        case .background, .drive: "Act"
         }
     }
 

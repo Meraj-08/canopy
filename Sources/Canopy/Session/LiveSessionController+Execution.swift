@@ -26,7 +26,7 @@ extension LiveSessionController {
         companion.transition(to: .acting, text: action.kind)
         overlayController.update(annotations: annotationStore.items, companion: companion)
         if activeMode == .drive && !preferences.effective.driveConsent {
-            emergencyStop(reason: "Drive consent withdrawn")
+            emergencyStop(reason: "You turned off pointer and keyboard use, so Pip stopped.")
             return
         }
         if action.id.hasPrefix("review-"), ["type", "ax_set"].contains(action.kind),
@@ -79,7 +79,7 @@ extension LiveSessionController {
         if ["reviewed_click", "reviewed_drag"].contains(action.kind) {
             guard let detector = takeoverDetector, let gate = authority, activeMode == .drive,
                   !external, screenCaptureEnabled, detector.isMonitoring else {
-                return emergencyStop(reason: "Visual review requires local Drive and screen sharing")
+                return emergencyStop(reason: "Pip needs Act and a shared window for this step.")
             }
             executor.passiveOverlayID = { [weak self] in self?.overlayController.passiveWindowID }
             executor.gestureConsent = { [weak self, weak executor] in
@@ -113,7 +113,7 @@ extension LiveSessionController {
         if executor.generalActions, action.kind != "lesson_press", lesson == nil {
             guard let gate, let detector = takeoverDetector, let grant, let conversation,
                   taskStarted, generalAccess().allowed else {
-                return emergencyStop(reason: "Local Drive approval expired. Pip can’t type or click.")
+                return emergencyStop(reason: "Your approval expired. Pip can’t type or click.")
             }
             executor.generalConsent = { [weak self] in
                 guard let self else { return false }

@@ -44,6 +44,9 @@ public enum TaskEnd: Equatable, Sendable {
 public enum TaskState: Equatable, Sendable { case idle, looking, working, asking, ended(TaskEnd) }
 
 /// Why Pip cannot start or go on. Section 3.9.
+/// Said wherever a step cannot run because the user keeps the pointer to themselves.
+public let pointerNeededMessage = "Pip needs your pointer and keyboard for this. You can allow them in Canopy Settings > Safety."
+
 public enum Blocker: Equatable, Sendable {
     case noModel, signedOut, planUsedUp(resets: Date?), badKey, chargesUnclear(canAccept: Bool)
     /// The company no longer offers this model. Carries its friendly name.
@@ -52,6 +55,10 @@ public enum Blocker: Equatable, Sendable {
     case priceUnknown
     case offline, slow, localServerOff, spendingLimit(Decimal), noAccessibility, permissionLost
     case noScreenRecording, needsNamesAndText, noWindow, unreadableWindow, windowTooBig
+    /// Act needs the user's own yes before Pip first uses the pointer and keyboard.
+    case needsPointer
+    /// macOS does not let Pip notice the user's own mouse and keys, so Act may not start.
+    case noInputMonitoring
     case passwordOnScreen
     /// A code or secret was found. Nothing from that window went to the online company.
     case secretOnScreen

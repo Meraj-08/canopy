@@ -442,7 +442,7 @@ public actor BrainConnection {
     ) async throws {
         if mode == .drive {
             guard driveConsent, let authority, authority.mode == .drive, authority.isActive else {
-                throw BrainProtocolError.invalidEnvelope("Drive requires consent and an active input monitor")
+                throw BrainProtocolError.invalidEnvelope("Pip needs your OK to use your pointer and keyboard, and an active input monitor")
             }
         }
         state = .connecting
