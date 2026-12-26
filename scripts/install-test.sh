@@ -91,7 +91,7 @@ TAMPERED_DMG="$SERVER_DIR/download/v1.0.7/$TAMPERED_DMG_NAME"
 /usr/bin/hdiutil create -volname "Canopy" -srcfolder "$TAMPERED_SRC" -ov -format UDZO "$TAMPERED_DMG" >/dev/null
 echo "$(shasum -a 256 "$TAMPERED_DMG" | awk '{print $1}')  $TAMPERED_DMG_NAME" > "$SERVER_DIR/download/v1.0.7/SHA256SUMS"
 
-FALSE_RELEASE_DMG_NAME="Canopy-1.0.8-${ARCH}.dmg"
+FALSE_RELEASE_DMG_NAME="Canopy-1.0.8-localization.1-${ARCH}.dmg"
 cp "$DMG_PATH" "$SERVER_DIR/download/v1.0.8/$FALSE_RELEASE_DMG_NAME"
 echo "$GOOD_SHA  $FALSE_RELEASE_DMG_NAME" > "$SERVER_DIR/download/v1.0.8/SHA256SUMS"
 
@@ -435,6 +435,11 @@ team="TEAMAAAAAA"
 case "$1" in
     --verify) exit 0 ;;
     -dv)
+        echo "Identifier=dev.canopy.Canopy" >&2
+        if [[ ! -f "$app/Contents/Resources/test-team-id" ]]; then
+            echo "Signature=adhoc" >&2
+            exit 0
+        fi
         echo "Authority=Developer ID Application: Canopy Fixture ($team)" >&2
         echo "TeamIdentifier=$team" >&2
         ;;
@@ -471,6 +476,15 @@ if [[ "$RC18" -eq 0 && "$OUT18" == *"Upgrade identity verified (Developer ID tea
     pass "matching Developer ID team/designated requirement permits upgrade"
 else
     fail "matching Developer ID continuity test failed (rc=$RC18): $OUT18"
+fi
+
+OUT19="$(HOME="$TEAM_HOME" CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
+    CANOPY_INSTALL_TEST_CODESIGN="$FAKE_CODESIGN" bash "$INSTALL_SH" --install-dir "$TEAM_INSTALL" 2>&1)" && RC19=0 || RC19=$?
+if [[ "$RC19" -ne 0 && "$OUT19" == *"Refusing to replace a developer-id installation"* \
+    && "$(cat "$TEAM_INSTALL/Canopy.app/Contents/Resources/test-team-id")" == "TEAMAAAAAA" ]]; then
+    pass "latest ad-hoc build cannot replace a Developer ID installation"
+else
+    fail "Developer ID downgrade test failed (rc=$RC19): $OUT19"
 fi
 
 echo "Summary: ${PASS_COUNT} pass, ${FAIL_COUNT} fail"

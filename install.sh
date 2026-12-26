@@ -22,7 +22,7 @@ HDIUTIL_BIN="${CANOPY_INSTALL_TEST_HDIUTIL:-/usr/bin/hdiutil}"
 PGREP_BIN="${CANOPY_INSTALL_TEST_PGREP:-/usr/bin/pgrep}"
 CURL_BIN="${CANOPY_INSTALL_TEST_CURL:-/usr/bin/curl}"
 SYSCTL_BIN="${CANOPY_INSTALL_TEST_SYSCTL:-/usr/sbin/sysctl}"
-CODESIGN_BIN="${CANOPY_INSTALL_TEST_CODESIGN:-/usr/bin/codesign}"
+CODESIGN_BIN=/usr/bin/codesign
 PROTO_ARGS=(--proto '=https' --proto-redir '=https')
 
 usage() {
@@ -87,7 +87,6 @@ validate_tool_override "CANOPY_INSTALL_TEST_HDIUTIL" "$HDIUTIL_BIN"
 validate_tool_override "CANOPY_INSTALL_TEST_PGREP" "$PGREP_BIN"
 validate_tool_override "CANOPY_INSTALL_TEST_CURL" "$CURL_BIN"
 validate_tool_override "CANOPY_INSTALL_TEST_SYSCTL" "$SYSCTL_BIN"
-validate_tool_override "CANOPY_INSTALL_TEST_CODESIGN" "$CODESIGN_BIN"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "Canopy installer supports macOS only." >&2
@@ -98,6 +97,9 @@ fi
 if [[ -n "$TEST_BASE_URL" ]]; then
     case "$TEST_BASE_URL" in
         http://127.0.0.1:*|http://localhost:*)
+            [[ "$TEST_BASE_URL" =~ ^http://(127\.0\.0\.1|localhost):[0-9]+/?$ ]] || exit 2
+            CODESIGN_BIN="${CANOPY_INSTALL_TEST_CODESIGN:-/usr/bin/codesign}"
+            validate_tool_override "CANOPY_INSTALL_TEST_CODESIGN" "$CODESIGN_BIN"
             TEST_BASE_URL="${TEST_BASE_URL%/}"
             API_BASE="${TEST_BASE_URL}/releases"
             DOWNLOAD_PREFIX="${TEST_BASE_URL}/download/"
@@ -190,6 +192,10 @@ inspect_app_identity() {
         return 1
     fi
     info="$("$CODESIGN_BIN" -dv --verbose=4 "$app" 2>&1 || true)"
+    if ! grep -Fxq "Identifier=$EXPECTED_BUNDLE_ID" <<< "$info"; then
+        echo "Error: ${label} has an unexpected signed identifier." >&2
+        return 1
+    fi
     requirement="$("$CODESIGN_BIN" -dr - "$app" 2>&1 || true)"
     signature="$(printf '%s\n' "$info" | awk -F= '/^Signature=/{print $2; exit}')"
     authority="$(printf '%s\n' "$info" | awk -F= '/^Authority=/{print $2; exit}')"
@@ -224,7 +230,7 @@ verify_install_identity() {
     # Explicit -adhoc/local assets remain usable for development, with an honest warning below.
     local low_name
     low_name="$(printf '%s' "$DMG_NAME" | tr '[:upper:]' '[:lower:]')"
-    if [[ "$low_name" != *adhoc* && "$low_name" != *ad-hoc* && "$low_name" != *local* &&
+    if [[ "$low_name" != *-adhoc.dmg && "$low_name" != *-ad-hoc.dmg && "$low_name" != *-local.dmg &&
           "$incoming_class" != "developer-id" ]]; then
         echo "Error: Release ${DMG_NAME} is not signed with a Developer ID Application identity." >&2
         echo "Refusing an identity that cannot preserve macOS permissions across upgrades." >&2
@@ -240,7 +246,10 @@ verify_install_identity() {
         existing_team="$SIGN_TEAM"
         existing_requirement="$SIGN_REQUIREMENT"
 
-        if [[ "$existing_class" == "developer-id" && "$incoming_class" == "developer-id" ]]; then
+        if [[ "$existing_class" != "ad-hoc" && "$existing_class" != "$incoming_class" ]]; then
+            echo "Error: Refusing to replace a $existing_class installation with a $incoming_class build. The installed app is unchanged." >&2
+            return 1
+        elif [[ "$existing_class" == "developer-id" ]]; then
             if [[ "$existing_team" != "$incoming_team" || "$existing_requirement" != "$incoming_requirement" ]]; then
                 echo "Error: Downloaded Canopy.app has a different Developer ID designated requirement." >&2
                 echo "Refusing the upgrade so existing macOS permission grants are not silently orphaned." >&2
