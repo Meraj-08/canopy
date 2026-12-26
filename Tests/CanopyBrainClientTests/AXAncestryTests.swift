@@ -90,7 +90,7 @@ struct AXAncestryTests {
             let lost = window.add(role, "Next")
             window.parents[lost] = nil
             let found = scan(window)
-            #expect(found.status == .truncated && !allows(found), "\(role)")
+            #expect(found.status == .truncated && found.hasUntraced && !allows(found), "\(role)")
         }
         // A lost container hides everything in it.
         var window = Window()
@@ -170,7 +170,7 @@ struct AXAncestryTests {
         for count in [401, 2_000] {
             var window = Window()
             window.fill(to: count)
-            #expect(!allows(scan(window)), "\(count)")
+            #expect(!allows(scan(window)) && !scan(window).hasUntraced, "\(count)")
         }
     }
 

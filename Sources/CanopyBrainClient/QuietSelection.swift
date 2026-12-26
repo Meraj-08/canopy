@@ -91,6 +91,12 @@ enum QuietRowSelection {
         }
     }
 
+    /// Preview's lists are not told apart here, so a selection there asks.
+    static func container(bundle: String, label: String, identifier: String) -> Container {
+        if bundle == "com.apple.Preview" { return .other }
+        return (label + " " + identifier).lowercased().contains("sidebar") ? .sidebar : .listView
+    }
+
     /// Readback twice: exactly one element is selected, with the exact expected name.
     static func matchesTwoReads<Handle: Equatable>(
         expectedHandle: Handle, expectedName: String,

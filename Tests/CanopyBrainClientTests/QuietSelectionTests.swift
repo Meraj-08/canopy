@@ -16,6 +16,15 @@ struct QuietSelectionTests {
         )
     }
 
+    @Test func onlyAKnownListCountsAsSupported() {
+        #expect(QuietRowSelection.container(bundle: "com.apple.finder", label: "", identifier: "ListView") == .listView)
+        #expect(QuietRowSelection.container(bundle: "com.apple.finder", label: "sidebar", identifier: "") == .sidebar)
+        #expect(QuietRowSelection.container(bundle: "com.apple.Preview", label: "", identifier: "") == .other)
+        var row = finderRow
+        row.container = .sidebar
+        #expect(QuietRowSelection.risk(row).asks)
+    }
+
     @Test func supportedAppRowsRunWithoutDangerWordBlocking() {
         // "reset.txt" and "delete.txt" are only being selected, never deleted.
         for name in ["reset.txt", "delete.txt", "Trip", "Pay.pdf"] {

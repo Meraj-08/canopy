@@ -20,7 +20,7 @@ from typing import Any
 
 import websockets
 
-from . import adaptive, lesson, manual_lessons
+from . import adaptive, lesson, manual_lessons, screen_reading
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
                         current_app_notes, read_app_notes, task_app_notes, without_app_notes)
 from .audio import LocalWhisperSTT, WhisperCppServerSTT, route
@@ -226,6 +226,7 @@ class BrainSession:
         self.displays: list[DisplayInfo] = []
         self.elements: dict[int, AXElement] = {}
         self.window_text: str | None = None
+        self.screen_text: screen_reading.ScreenText | None = None
         self.observation_id = 0
         self.observation_invalidated = asyncio.Event()
         self.scope_id: str | None = None
@@ -439,6 +440,7 @@ class BrainSession:
 
     def invalidate_observation(self) -> None:
         self.window_text = None
+        self.screen_text = None
         self.scroll_memory = ScrollFollowupMemory()
         self.observation_invalidated.set()
         self.guidance_revision = None
@@ -483,6 +485,7 @@ class BrainSession:
         invalidate_review: bool = True,
     ) -> int:
         self.window_text = None
+        self.screen_text = None
         self.vision.clear()
         self.capture_held = True
         self.capture_hold_reason = reason
@@ -507,6 +510,7 @@ class BrainSession:
     def revoke_capture_scope(self, reason: str = "scope_revoked") -> int:
         self.scroll_memory = ScrollFollowupMemory()
         self.window_text = None
+        self.screen_text = None
         self.vision.clear()
         self.scope_revoked = True
         self.omission_reason = reason
@@ -603,6 +607,7 @@ class BrainSession:
         self.observation_id += 1
         self.elements = {el.ref: el for el in elements}
         self.window_text = None
+        self.screen_text = None
 
         if clear_hold and self.capture_held:
             self.capture_held = False
@@ -1707,7 +1712,7 @@ class CanopyBrainServer:
 
     @staticmethod
     def _valid_voice_controls(controls: Any) -> bool:
-        if not isinstance(controls, list) or len(controls) > 160:
+        if not isinstance(controls, list) or len(controls) > screen_reading.MAX_ELEMENTS:
             return False
         seen = set()
         for el in controls:
@@ -3067,6 +3072,8 @@ class CanopyBrainServer:
                                 value_preview=None if e.get("secure") else e.get("value"),
                                 ambiguous=e.get("ambiguous") is True,
                                 same_label=SameLabel.from_wire(e.get("same_label")) if session.general_act else None,
+                                detail=e["detail"][:400] if isinstance(e.get("detail"), str) else None,
+                                selected=e.get("selected") is True,
                             ) for e in env.data.get("elements", [])
                         ],
                         guidance_revision=env.data.get("guidance_revision"),
@@ -3084,6 +3091,8 @@ class CanopyBrainServer:
                         session.hold_capture(omission_str or "capture_held", new_generation=obs_gen)
                     if revoked_flag:
                         session.revoke_capture_scope(omission_str or "scope_revoked")
+                    # First, because a code in the rows must not cost the window its other text.
+                    screen_reading.receive(session, env.data.get("screen_text"))
                     session.receive_window_text(env.data)
                     screen_binding = None
                     if (isinstance(observed, str) and observed.strip() and observed == session.active_app

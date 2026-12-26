@@ -356,7 +356,8 @@ class SafetyGate:
             el = elements.get(cmd.element_ref)
             if el is not None:
                 pressing = cmd.kind in (CommandKind.AX_PRESS, CommandKind.CLICK)
-                if el.ambiguous and not (self.general and pressing and el.same_label):
+                row = self.general and cmd.kind == CommandKind.SELECT and el.role == "AXRow"
+                if el.ambiguous and not (self.general and (pressing or row) and el.same_label):
                     return RiskAssessment(SafetyDecision.DENY, "ambiguous_element")
                 if el.secure:
                     return RiskAssessment(
@@ -375,8 +376,10 @@ class SafetyGate:
                 if live and cmd.kind == CommandKind.DRAG:
                     if el.role != "AXSlider" or not SLIDER_PERCENT.fullmatch(cmd.args.get("value", "")):
                         return RiskAssessment(SafetyDecision.DENY, "slider_required")
-                if live and cmd.kind == CommandKind.SELECT and el.role != "AXPopUpButton":
+                if live and cmd.kind == CommandKind.SELECT and el.role != "AXPopUpButton" and not row:
                     return RiskAssessment(SafetyDecision.DENY, "dropdown_required")
+                if live and row and cmd.args.get("value") != el.label:
+                    return RiskAssessment(SafetyDecision.DENY, "row_name_required")
 
         # Hard-block dangerous typed shell/credential strings
         if cmd.kind in {CommandKind.TYPE, CommandKind.AX_SET}:
@@ -416,7 +419,9 @@ class SafetyGate:
         if cmd.element_ref is not None and elements and (el := elements.get(cmd.element_ref)):
             # Text in a field named "Send a message" stays editable until it is submitted.
             typing = self.general and cmd.kind == CommandKind.AX_SET
-            if CONFIRM_ELEMENT_LABELS.search(el.label) and not typing:
+            # A row is named by its content. The Mac decides whether selecting it must ask.
+            row = self.general and cmd.kind == CommandKind.SELECT and el.role == "AXRow"
+            if CONFIRM_ELEMENT_LABELS.search(el.label) and not typing and not row:
                 if self.confirmations_enabled and mode != ExecutionMode.DRY_RUN:
                     return RiskAssessment(
                         SafetyDecision.CONFIRM,

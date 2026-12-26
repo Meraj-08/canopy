@@ -114,6 +114,8 @@ struct AXWindowScan<Node: Hashable> {
     /// How much of the window was judged. A node that could not be traced to the
     /// root was read but not judged, and it may be a password field.
     private(set) var status: AXScanStatus
+    /// At least one node was read but could not be traced to the root.
+    private(set) var hasUntraced = false
     /// In tree order, ending at a human check.
     private(set) var findings: [Finding] = []
     private(set) var controls: [Node] = []
@@ -136,7 +138,8 @@ struct AXWindowScan<Node: Hashable> {
             chains[node] = chain
             visible.append(node)
         }
-        if status == .complete, visible.count < traversal.nodes.count { status = .truncated }
+        hasUntraced = visible.count < traversal.nodes.count
+        if status == .complete, hasUntraced { status = .truncated }
         var names: [String: [Node]] = [:]
         for node in visible {
             let role = reader.role(node)

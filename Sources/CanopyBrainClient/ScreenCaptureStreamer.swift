@@ -11,6 +11,13 @@ public struct CapturePrivacyFilter: Sendable, Equatable {
         "com.apple.keychainaccess",
         "com.apple.Passwords",
     ]
+    /// Password managers under any version or edition of their name. This list
+    /// covers pictures, control names, rows and text, and cannot be switched off.
+    private static let alwaysExcluded = [
+        "com.1password.", "com.agilebits.onepassword", "com.bitwarden.", "org.keepassx", "com.lastpass.",
+        "com.dashlane.", "in.sinew.enpass", "me.proton.pass", "com.nordpass.", "com.markmcguill.strongbox",
+        "com.apple.keychainaccess", "com.apple.passwords"
+    ]
 
     public var targetAppBundleID: String?
     public var excludedBundleIDs: Set<String>
@@ -23,7 +30,7 @@ public struct CapturePrivacyFilter: Sendable, Equatable {
     /// Returns true if a window belonging to `bundleID` is permitted to appear in captured frames.
     public func allowsWindow(bundleID: String) -> Bool {
         let normalized = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return false }
+        guard !normalized.isEmpty, !Self.alwaysExcluded.contains(where: normalized.lowercased().hasPrefix) else { return false }
         if excludedBundleIDs.contains(where: { normalized.caseInsensitiveCompare($0) == .orderedSame }) { return false }
         if let target = targetAppBundleID, !target.isEmpty {
             return normalized.caseInsensitiveCompare(target) == .orderedSame

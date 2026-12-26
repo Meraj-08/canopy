@@ -216,6 +216,8 @@ class AXElement:
     value_preview: str | None = None  # Always None when secure=True
     ambiguous: bool = False
     same_label: SameLabel | None = None
+    detail: str | None = None  # Other visible text in a row. Untrusted.
+    selected: bool = False
 
     def safe_summary(self) -> dict[str, Any]:
         """Return a privacy-safe summary that never leaks secure field values."""

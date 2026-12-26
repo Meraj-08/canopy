@@ -20,10 +20,11 @@ from canopy_brain.goal_check import _FIXED_EVIDENCE, CheckNeedsText, receipt, ve
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, SameLabel, make_owner_proof
 from canopy_brain.provider_routes import Capability, ModelOffer
 from canopy_brain.providers import ImageRouteError, ModelRouter, SharingOffError, parse_provider_spec
-from canopy_brain.recovery import SHARING_NEEDED
+from canopy_brain.recovery import SHARING_NEEDED, describe
 from canopy_brain.safety import SafetyDecision
+from canopy_brain.screen_reading import receive
 from canopy_brain.server import BrainSession, CanopyBrainServer
-from canopy_brain.sharing import COMPANIES, COMPANY_NAMES, ScreenPrompt, SharingChoices
+from canopy_brain.sharing import COMPANIES, COMPANY_NAMES, ScreenPrompt, SharingChoices, prompt_for
 from canopy_brain.streaming_risk import StreamingRiskPipeline
 from canopy_brain.subscription import SUBSCRIPTION_ROUTES
 
@@ -43,6 +44,7 @@ else:
 JPEG = b"\xff\xd8\xff\xe0 recorded window picture"
 PICTURE = base64.b64encode(JPEG)
 PRIVATE = (b"Holiday plan.txt", b"Row about Alex")
+ROW_NAME, ROW_DETAIL, PAGE_LINE = "Salary letter", "From Asha", "Dear Asha"
 HOSTS = {"openai": "api.openai.com", "anthropic": "api.anthropic.com",
          "gemini": "generativelanguage.googleapis.com", "openrouter": "openrouter.ai", "ollama": "127.0.0.1"}
 STOP = {"openai": b"data: [DONE]\n\n", "openrouter": b"data: [DONE]\n\n", "ollama": b"data: [DONE]\n\n",
@@ -228,6 +230,81 @@ class RecordedRequests(SharingFixture):
         self.assert_received(0, "openai", text=True)
         for i in range(1, len(self.requests)):
             self.assert_received(i, "openai", text=False)
+
+    def rows(self, s):
+        """A list and page text, as the Mac sends them. Neither is named in the request."""
+        s.update_elements([AXElement(1, "AXButton", "KeepName", (1, 2, 3, 4)),
+                           AXElement(2, "AXRow", ROW_NAME, (1, 2, 3, 4), detail=ROW_DETAIL)])
+        s.scan_status = "complete"
+        receive(s, {"status": "complete", "lines": [PAGE_LINE], "more_rows": 0})
+
+    def assert_no_content(self, sent, vendor):
+        for private in (ROW_NAME, ROW_DETAIL, PAGE_LINE):
+            self.assertNotIn(private, sent, vendor)
+
+    async def test_rows_and_page_text_need_each_companys_choice(self):
+        self.assertEqual(set(COMPANIES.values()), set(COMPANY_NAMES))
+        for vendor, company in COMPANIES.items():
+            others = choices(**{c: "text pictures" for c in COMPANY_NAMES if c != company})
+            with self.subTest(vendor=vendor):
+                s = self.session("openai", sharing=others)
+                self.rows(s)
+                prompt = describe(s, [], "Describe this layout")
+                self.assertIn(ROW_NAME, prompt.shared)
+                self.assertFalse(s.allowed_to_receive(vendor)[0])
+                self.assertTrue(s.hides_control_name(2, vendor + ":test"))
+                self.assert_no_content(str(prompt), vendor)
+                self.assert_no_content(prompt_for(prompt, s.allowed_to_receive(vendor)[0]), vendor)
+                if vendor in HOSTS:
+                    self.requests.clear()
+                    s = self.session(vendor, sharing=others)
+                    self.rows(s)
+                    await s.run_task("Describe this layout")
+                    self.assertEqual([v for v, _ in self.requests], [vendor])
+                    self.assert_no_content(self.requests[0][1].decode(), vendor)
+
+    async def test_a_selected_row_never_reaches_a_backup_or_the_result_check(self):
+        results = (
+            dict(ok=True, verified=True, evidence=f"Selected {ROW_NAME}, {ROW_DETAIL}",
+                 dispatch_certainty="observed_effect"),
+            dict(ok=True, verified=False, evidence=f"Selected {ROW_NAME} near {PAGE_LINE}",
+                 dispatch_certainty="dispatched", change_observed=True),
+            dict(ok=False, verified=False, retryable=True, message=f"{ROW_NAME} is not there",
+                 dispatch_certainty="not_sent"),
+        )
+        for vendor, result in itertools.product(("openai", "anthropic", "gemini", "openrouter"), results):
+            first = "anthropic" if vendor == "openai" else "openai"
+            with self.subTest(vendor=vendor, result=result["dispatch_certainty"]):
+                self.requests.clear()
+                self.failing, self.answer = set(), f'select #2 "{ROW_NAME}"\n'
+                s = self.session(first, vendor, mode=ExecutionMode.DRIVE, drive_consent=True,
+                                 sharing=choices(**{COMPANIES[first]: "text"}))
+                self.rows(s)
+
+                async def native(raw):
+                    event = Envelope.from_json(raw)
+                    self.assertEqual(event.data["kind"], "select")
+                    self.rows(s)
+                    self.failing, self.answer = {first}, 'done "Selected"\n'
+                    s.desktop.receive(Envelope("action.result", {"cmd_id": event.data["cmd_id"], **result},
+                                               session=s.session_id))
+
+                s.desktop = DesktopDispatch(s.session_id, native, 5)
+                s.enable_general_act()
+                with patch("canopy_brain.recovery.verify_goal", return_value=(True, 0.0)) as check:
+                    await s.run_task("Choose the newest item")
+                self.assertIn(ROW_NAME, self.requests[0][1].decode())
+                backup = [body.decode() for v, body in self.requests if v == vendor]
+                self.assertTrue(backup)
+                for body in backup:
+                    self.assertIn("KeepName", body)
+                    self.assertIn("feedback", body)
+                    self.assert_no_content(body, vendor)
+                self.assertEqual(check.await_count, int(result["ok"] and result["verified"]))
+                for call in check.await_args_list:
+                    receipts = call.args[2]
+                    self.assertEqual([r["action"] for r in receipts], ["select"])
+                    self.assert_no_content(json.dumps(receipts, ensure_ascii=False), vendor)
 
     async def test_completion_review_follows_the_picture_choice(self):
         s = self.session("openai", sharing=choices(openai="text"))
