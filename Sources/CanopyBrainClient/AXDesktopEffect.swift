@@ -23,11 +23,16 @@ enum AXDesktopEffect {
             return .refused("Action expired, stopped or target changed. Review the current target.")
         }
         guard write() else { return .failure("Delivery uncertain. Inspect the target before retrying.") }
-        let deadline = ContinuousClock.now + .milliseconds(600)
+        let written = ContinuousClock.now
+        let deadline = written + .milliseconds(600)
         while !Task.isCancelled, authority.activeRevision == turn, .now < deadline, current() {
             let matched = readback()
             guard current(), authority.activeRevision == turn, !Task.isCancelled, .now < deadline else { break }
-            if matched { return .success(evidence) }
+            if matched {
+                var result = DesktopResult.success(evidence)
+                result.appResponseMs = (ContinuousClock.now - written) / .milliseconds(1)
+                return result
+            }
             do { try await Task.sleep(for: .milliseconds(40)) } catch { break }
         }
         return .failure("Effect unverified. Inspect the target before retrying.")
