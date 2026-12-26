@@ -147,6 +147,14 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         BrowserControlPolicy.originString(of: url, fixtureOrigin: fixtureOrigin, allowFragment: allowFragment)
     }
 
+    // Review cards are local. Planner observations may redact even part of the site name.
+    private func approvalOrigin(for url: URL) throws -> String {
+        guard let boundOrigin, boundOrigin == normalizedOrigin(of: url, allowFragment: true) else {
+            throw BrowserControllerError.stale("The site no longer matches the browser session.")
+        }
+        return boundOrigin
+    }
+
     // MARK: - Core Guards
 
     private func validateActiveState(
@@ -369,10 +377,11 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             raw: beforeRaw
         )
 
+        let origin = try approvalOrigin(for: sourceURL)
         let review = BrowserActionReview(
             kind: .clickControl,
-            origin: before.origin,
-            summary: "Click “\(target.label)” on \(before.origin)",
+            origin: origin,
+            summary: "Click “\(target.label)” on \(origin)",
             controlLabel: target.label,
             controlGroup: target.group.isEmpty ? nil : target.group
         )
@@ -441,8 +450,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             }
             return true
         }()
-        let domChanged = reply.mutated
-            || urlChanged
+        let domChanged = urlChanged
             || controlStateChanged
             || after.liveRegions != before.liveRegions
             || after.textSummary != before.textSummary
@@ -538,10 +546,11 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             return BrowserStepResult(action: .search(query), summary: readback.summary, readback: readback, observation: obs)
 
         case .liveDOM(let token, let fieldLabel, let triggerButtonLabel):
+            let origin = try approvalOrigin(for: sourceURL)
             let review = BrowserActionReview(
                 kind: .search,
-                origin: before.origin,
-                summary: "Search “\(query)” in “\(fieldLabel)” on \(before.origin)",
+                origin: origin,
+                summary: "Search “\(query)” in “\(fieldLabel)” on \(origin)",
                 controlLabel: fieldLabel,
                 literalQuery: query
             )
@@ -570,6 +579,10 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             case "applied": break
             case "changed":
                 throw BrowserControllerError.stale("Search input changed before typing.")
+            case "triggerChanged":
+                throw BrowserControllerError.uncertain(
+                    "The query was entered, but the page changed and the search button was skipped. Check the results before retrying."
+                )
             case "rejected":
                 throw BrowserControllerError.rejected("The search input rejected that query.")
             case "challenge":
@@ -618,9 +631,13 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     /// dynamic settlement, and exact readback verification. Never submits the form.
     public func fillForm(
         entries: [DOMFormEntry],
+        expectedRevision: String? = nil,
         authorized: @MainActor () -> Bool,
         approve: @MainActor (BrowserActionReview) async -> Bool
     ) async throws -> BrowserStepResult {
+        if let expectedRevision, !isCurrentRevision(expectedRevision) {
+            throw BrowserControllerError.stale("The field observation is no longer current.")
+        }
         try beginExclusive()
         defer { running = false }
 
@@ -628,10 +645,15 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         let sourceURL = try requireCurrentURL()
         let navID = navigationID
 
-        let before = try await observeInternal(authorized: authorized, requireNoCredentials: true)
+        let before = try await observeInternal(
+            authorized: authorized, requireNoCredentials: true, priorToken: expectedRevision ?? ""
+        )
         guard !before.hasCredentials else { throw BrowserControllerError.credentials }
         guard let beforeRaw = latestRawSnapshot, let beforeToken = latestRevisionToken, !beforeRaw.overflow else {
             throw BrowserControllerError.gated("This page has too many fields to verify safely.")
+        }
+        if expectedRevision != nil && (!beforeRaw.sameFields || !before.complete) {
+            throw BrowserControllerError.stale("The form changed before review. Nothing was written.")
         }
         guard !entries.isEmpty, entries.count <= DOMFormPolicy.entryLimit else {
             throw BrowserControllerError.invalidRequest("Provide between 1 and \(DOMFormPolicy.entryLimit) form entries.")
@@ -675,10 +697,11 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         }
 
         let fieldSummary = changes.map(\.label).joined(separator: ", ")
+        let origin = try approvalOrigin(for: sourceURL)
         let review = BrowserActionReview(
             kind: .fillForm,
-            origin: before.origin,
-            summary: "Update \(fieldSummary) on \(before.origin) (without submitting)",
+            origin: origin,
+            summary: "Update \(fieldSummary) on \(origin) (without submitting)",
             formChanges: changes
         )
         guard await approve(review) else { throw BrowserControllerError.declined }
@@ -743,7 +766,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
         let after = try await observeInternal(authorized: authorized, requireNoCredentials: true)
         guard !after.hasCredentials else { throw BrowserControllerError.credentials }
-        guard after.origin == before.origin, view.url == sourceURL else {
+        guard boundOrigin == origin, view.url == sourceURL else {
             throw BrowserControllerError.uncertain("Page changed unexpectedly after filling.")
         }
 
@@ -1753,6 +1776,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             func matchesIdentity(_ other: Self) -> Bool {
                 role == other.role && label == other.label && group == other.group
                     && hints == other.hints && locked == other.locked && isSubmit == other.isSubmit
+                    && selected == other.selected && expanded == other.expanded && pressed == other.pressed
             }
         }
 
@@ -1792,7 +1816,6 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
     private struct ControlClickReply: Decodable {
         let state: String
-        let mutated: Bool
     }
 
     private struct RawSearchTarget: Decodable {
@@ -1867,13 +1890,18 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       return null;
     };
     const textWithoutInputs = e => {
-      if (!e) return '';
-      if (e.matches && e.matches('input,select,textarea,script,style,noscript,[hidden],[aria-hidden="true"]')) return '';
-      const copy = e.cloneNode(true);
-      if (copy.querySelectorAll) {
-        copy.querySelectorAll('input,select,textarea,script,style,noscript,[hidden],[aria-hidden="true"]').forEach(n => n.remove());
+      if (!e || !visible(e)) return '';
+      // Detached clones lose the computed visibility of panels and their ancestors.
+      const parts = [];
+      const walker = document.createTreeWalker(e, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const parent = node.parentElement;
+        if (!parent || parent.closest('input,select,textarea,script,style,noscript') || !visible(parent)) continue;
+        const text = clean(node.nodeValue);
+        if (text) parts.push(text);
       }
-      return clean(copy.textContent);
+      return clean(parts.join(' '));
     };
     const labelOfField = e => {
       const ids = clean(e.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
@@ -1915,13 +1943,9 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     });
 
     const waitForSettlement = async (timeoutMs, quietMs) => {
-      let mutated = false;
       let lastMutation = performance.now();
       const observer = new MutationObserver(records => {
-        if (records.length > 0) {
-          mutated = true;
-          lastMutation = performance.now();
-        }
+        if (records.length > 0) lastMutation = performance.now();
       });
       if (document.documentElement) {
         observer.observe(document.documentElement, {
@@ -1937,7 +1961,6 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         await new Promise(r => setTimeout(r, 30));
       }
       observer.disconnect();
-      return mutated;
     };
     """#
 
@@ -2028,6 +2051,9 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     const controlIdentity = e => JSON.stringify([
       e.getAttribute('role') || e.tagName.toLowerCase(),
       labelOfControl(e), groupOf(e), e.name || '', e.id || '', e.title || '',
+      e.getAttribute('aria-selected'), e.getAttribute('aria-expanded'),
+      e.getAttribute('aria-pressed'), e.getAttribute('aria-checked'),
+      e.tagName === 'SUMMARY' ? e.closest('details')?.open : null,
       locked(e),
       (e instanceof HTMLButtonElement && e.type === 'submit') || (e instanceof HTMLInputElement && e.type === 'submit')
     ]);
@@ -2120,7 +2146,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         isSubmit,
         selected: boolAttr(e, 'aria-selected'),
         expanded: details ? details.open : boolAttr(e, 'aria-expanded'),
-        pressed: boolAttr(e, 'aria-pressed') || boolAttr(e, 'aria-checked')
+        pressed: boolAttr(e, 'aria-pressed') ?? boolAttr(e, 'aria-checked')
       };
     });
 
@@ -2162,7 +2188,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
     private static let clickAndSettleScript = domSupportJS + #"""
     const ctrl = globalThis.canopyController;
-    const reply = (state, mutated = false) => JSON.stringify({ state, mutated });
+    const reply = state => JSON.stringify({ state });
     if (!ctrl || ctrl.token !== token || location.href !== address) return reply('changed');
     const e = ctrl.controls[controlId - 1];
     if (!e || !ctrl.matchesControl(e, controlId - 1) || locked(e)) return reply('changed');
@@ -2176,32 +2202,12 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
     // Consume one-shot token before triggering click.
     ctrl.token = null;
-    let mutated = false;
-    let lastMutation = performance.now();
-    const observer = new MutationObserver(records => {
-      if (records.length > 0) {
-        mutated = true;
-        lastMutation = performance.now();
-      }
-    });
-    if (document.documentElement) {
-      observer.observe(document.documentElement, {
-        subtree: true, childList: true, attributes: true, characterData: true
-      });
-    }
     e.click();
-    const start = performance.now();
-    await nextFrameOrTimeout();
-    while (performance.now() - start < settleTimeoutMs) {
-      const busy = pageBusy();
-      if (!busy && performance.now() - lastMutation >= quietMs) break;
-      await new Promise(r => setTimeout(r, 30));
-    }
-    observer.disconnect();
-    if (hasChallengeDOM()) return reply('challenge', mutated);
+    await waitForSettlement(settleTimeoutMs, quietMs);
+    if (hasChallengeDOM()) return reply('challenge');
     const afterScan = ctrl.scanAll();
-    if (hasCredentialInputs(afterScan.fields)) return reply('credentials', mutated);
-    return reply('clicked', mutated);
+    if (hasCredentialInputs(afterScan.fields)) return reply('credentials');
+    return reply('clicked');
     """#
 
     private static let inspectSearchScript = domSupportJS + #"""
@@ -2318,7 +2324,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     input.dispatchEvent(new Event('change', { bubbles: true }));
     if (s.trigger) {
       // Page handlers can replace or repurpose the approved button synchronously.
-      if (location.href !== address || input.value !== query || !s.matches()) return reply('changed');
+      if (location.href !== address || input.value !== query || !s.matches()) return reply('triggerChanged');
       if (hasChallengeDOM()) return reply('challenge');
       if (hasCredentialInputs(Array.from(document.querySelectorAll('input')).filter(visible))) return reply('credentials');
       s.trigger.click();

@@ -352,6 +352,7 @@ public final class BrowserPlanningAdapter {
         let value = try valueBuilder(field)
         return try await controller.fillForm(
             entries: [DOMFormEntry(field: field.id, value: value)],
+            expectedRevision: obs.revisionToken,
             authorized: authorized,
             approve: approve
         )

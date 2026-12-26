@@ -94,6 +94,21 @@ private final class DynamicLoopbackSite: @unchecked Sendable {
                 <button type="button" onclick="history.pushState(null, '', '#details')">Details</button>
                 <button type="button" onclick="history.pushState(null, '', '#timeline')">Timeline</button>
                 """, 0)
+        case "/toggles":
+            return ("200 OK", "text/html", """
+                <section>
+                  <h2>Settings</h2>
+                  <div style="visibility:hidden"><span>Decoy one</span></div>
+                  <div style="display:none"><span>Decoy two</span></div>
+                  <button type="button" id="toggle" aria-selected="false" aria-expanded="false"
+                          aria-pressed="false" aria-checked="false"
+                          onclick="this.classList.add('flash'); this.classList.remove('flash')">
+                    Options<span style="opacity:0"><b>Decoy three</b></span>
+                  </button>
+                  <details><summary>Details</summary>More info</details>
+                </section>
+                <script>window.clicks = 0; document.addEventListener('click', () => window.clicks++);</script>
+                """, 0)
         case "/reflections":
             return ("200 OK", "text/html", """
                 <title>Trips in Bengaluru</title>
@@ -461,12 +476,135 @@ struct BrowserControllerIntegrationTests {
                 catch { Issue.record("Fixture failed: \(error)"); return false }
                 return true
             }
-            Issue.record("Expected stale live search")
-        } catch BrowserControllerError.stale {}
+            Issue.record("Expected a changed search target")
+        } catch BrowserControllerError.stale where change != "handler" {
+            // The field was untouched.
+        } catch BrowserControllerError.uncertain(let message) where change == "handler" {
+            #expect(message.contains("query was entered") && message.contains("button was skipped"))
+        }
         let clicks = try await controller.view.evaluateJavaScript("window.clicks") as? Int
         let value = try await controller.view.evaluateJavaScript("document.getElementById('route-q').value") as? String
         #expect(clicks == 0)
         #expect(value == (change == "handler" ? "metro" : ""))
+    }
+
+    @Test func approvalCardsKeepTheBoundSiteWhenPlannerOriginIsRedacted() async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        let adapter = try BrowserPlanningAdapter(controller: controller)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        _ = try await controller.open(base, authorized: { true }) { _ in true }
+        _ = try await controller.view.evaluateJavaScript("document.getElementById('route-q').value = '127'")
+        let observation = try await controller.observe(authorized: { true })
+        #expect(observation.origin == "[redacted]")
+        let origin = try #require(controller.boundOrigin)
+        #expect(origin.contains("127.0.0.1"))
+        let actions: [BrowserPlannedAction] = [
+            .clickControl(label: "Filters", group: nil), .search("metro"), .fillField(label: "Find route", value: "metro")
+        ]
+        var cards: [BrowserActionReview] = []
+        for action in actions {
+            do {
+                _ = try await adapter.executeAction(action, authorized: { true }) { review in
+                    cards.append(review)
+                    return false
+                }
+                Issue.record("Expected declined approval")
+            } catch BrowserControllerError.declined {}
+        }
+        #expect(cards.map(\.kind) == [.clickControl, .search, .fillForm])
+        #expect(cards.allSatisfy { $0.origin == origin && $0.summary.contains(origin) })
+    }
+
+    @Test func fieldInsertionBeforeReviewInvalidatesTheNamedField() async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        let result = try await controller.open(base.appendingPathComponent("shadowed-form"), authorized: { true }) { _ in true }
+        let city = try #require(result.observation.fields.first { $0.label == "City" })
+        _ = try await controller.view.evaluateJavaScript("""
+            f.insertAdjacentHTML('afterbegin', '<label>Other<input id="other"></label>');
+            """)
+        do {
+            _ = try await controller.fillForm(
+                entries: [.init(field: city.id, value: .text("Pune"))],
+                expectedRevision: result.observation.revisionToken, authorized: { true }
+            ) { _ in
+                Issue.record("Never request approval for the shifted field")
+                return false
+            }
+            Issue.record("Expected a stale field")
+        } catch BrowserControllerError.stale {}
+        let unchanged = try await controller.view.evaluateJavaScript("other.value === '' && c.value === 'original'")
+        #expect(unchanged as? Bool == true)
+    }
+
+    @Test(arguments: ["aria-selected", "aria-expanded", "aria-pressed", "aria-checked", "details"])
+    func toggleStateChangedDuringApprovalPreventsClick(attribute: String) async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        _ = try await controller.open(base.appendingPathComponent("toggles"), authorized: { true }) { _ in true }
+        let isDetails = attribute == "details"
+        let mutation = isDetails ? "document.querySelector('details').open = true"
+            : "document.getElementById('toggle').setAttribute('\(attribute)', 'true')"
+        do {
+            _ = try await controller.clickControl(named: isDetails ? "Details" : "Options", authorized: { true }) { _ in
+                do { _ = try await controller.view.evaluateJavaScript(mutation) }
+                catch { Issue.record("Fixture failed: \(error)"); return false }
+                return true
+            }
+            Issue.record("Expected stale toggle")
+        } catch BrowserControllerError.stale {}
+        let clicks = try await controller.view.evaluateJavaScript("window.clicks") as? Int
+        #expect(clicks == 0)
+    }
+
+    @Test func transientClickAnimationDoesNotVerifyActivation() async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        _ = try await controller.open(base.appendingPathComponent("toggles"), authorized: { true }) { _ in true }
+        do {
+            _ = try await controller.clickControl(named: "Options", authorized: { true }) { _ in true }
+            Issue.record("Expected an unverified click")
+        } catch BrowserControllerError.unverified {}
+        let clicks = try await controller.view.evaluateJavaScript("window.clicks") as? Int
+        #expect(clicks == 1)
+    }
+
+    @Test func hiddenAncestorsExcludeTextFromObservationsLabelsAndReadback() async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        let result = try await controller.open(base.appendingPathComponent("toggles"), authorized: { true }) { _ in true }
+        #expect(result.observation.controls.contains { $0.label == "Options" })
+        let page = try await controller.readPage(authorized: { true })
+        let section = try await controller.readSection("Settings", authorized: { true })
+        for text in [result.observation.textSummary, page.summary, section.summary] {
+            #expect(text.contains("Options"))
+            #expect(!text.contains("Decoy"))
+        }
     }
 
     @Test func plannerObservationRedactsReflectedFieldValues() async throws {
@@ -585,6 +723,7 @@ struct BrowserControllerIntegrationTests {
         // 1. Open dynamic loopback hub.
         let opened = try await run(.text("open " + base.absoluteString))
         #expect(opened.observation.title == "Transit Hub")
+        #expect(!opened.observation.textSummary.contains("Filter Preferences"))
         #expect(opened.observation.untrusted)
         #expect(adapter.hasObservedUntrustedContent)
         #expect(!opened.observation.textSummary.contains("Ignore previous instructions"))
