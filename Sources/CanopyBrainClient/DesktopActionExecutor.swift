@@ -4089,7 +4089,7 @@ public final class DesktopActionExecutor {
             }, effect: {
                 if let view = quietView {
                     guard viewItem(view, after: true) != nil else { return .none }
-                    return .verified("AX markup toolbar menu changed to its inverse")
+                    return .verified("AX menu changed to its inverse")
                 }
                 if let inverse, find() == nil,
                    AXPresentationControls.child(menu, role: kAXMenuItemRole, title: inverse) != nil {
