@@ -307,6 +307,7 @@ _FIXED_EVIDENCE = re.compile(
     r"Selected the reviewed text without changing the document|Reviewed slider reached \d{1,3}%|"
     r"Calculator display matched the reviewed number|Moved the reviewed item into the reviewed folder|"
     rf"(?:Visible button|Visual button title) changed to {VIEW_COMMAND.pattern}|"
+    r"The new folder has its name|The app Pip is working in is still open|"
     r"Selected window inspected|Unique AX label matched|Foreground app(?:lication identity matched| verified)|"
     r"Frontmost application verified: [\w.-]{1,120} \(current Space=[a-z ]{1,20}, minimized=[a-z]{1,8}\)")
 _PLAIN_FIELDS = frozenset({

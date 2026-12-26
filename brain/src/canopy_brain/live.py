@@ -15,7 +15,10 @@ from .capture.ring import CapturedFrame, FrameRingBuffer
 from .dispatch import DispatchCertainty
 from .decider import DecisionEngine, DecisionKind
 from .instant import match_instant_command
-from .multilingual import route_multilingual_command
+from .multilingual import is_urgent_stop, route_multilingual_command
+from .preliminary import PreliminaryStatus, PreliminaryTracker, is_partial_stop
+from .protocol import ExecutionMode
+from .telemetry import now_monotonic_ns
 
 
 class LiveState(str, Enum):
@@ -33,6 +36,7 @@ class LiveConfig:
     max_fps_active: float = 1.5
     max_fps_idle: float = 0.25
     early_start_min_words: int = 3
+    preliminary_stabilize_count: int = 1
     language_hint: str = "auto"  # auto | en | hi
     settle_timeout_s: float = 1.5
     goal_timeout_s: float = 1200.0
@@ -56,6 +60,7 @@ class LiveSession:
         self.frames = FrameRingBuffer(min_interval_s=0)
         self._upload: CapturedFrame | None = None
         self.utterance = UtteranceTracker()
+        self.preliminary = PreliminaryTracker(stabilize_count=self.config.preliminary_stabilize_count)
         self.goal: LiveGoal | None = None
         self._epoch = 0
         self._transcript_revision = 0
@@ -82,6 +87,7 @@ class LiveSession:
         self.frames.clear()
         self._upload = None
         self.utterance.reset()
+        self.preliminary.reset()
         if self.goal:
             self.goal.cancel()
 
@@ -140,8 +146,17 @@ class LiveSession:
         self._emit("frame_accepted", {"seq": seq})
         return True
 
-    async def on_partial_transcript(self, text: str, *, is_final: bool = False) -> LiveEvent:
-        """Check if a partial or final utterance is directed at Canopy and eligible for early-start."""
+    async def on_partial_transcript(
+        self,
+        text: str,
+        *,
+        is_final: bool = False,
+        mode: ExecutionMode = ExecutionMode.DRIVE,
+        active_app: str | None = None,
+        elements: dict[int, Any] | None = None,
+        paused: bool = False,
+    ) -> LiveEvent:
+        """Check if a partial or final utterance is directed at Canopy and eligible for preliminary/early start."""
         if self.state in {LiveState.IDLE, LiveState.STOPPED}:
             return self._emit("state", {"state": self.state.value})
         active = self.goal and (self.goal.pending or self.goal.running or (
@@ -153,17 +168,31 @@ class LiveSession:
         self._transcript_revision += 1
         revision = self._transcript_revision
         transcript = self._last_partial = text.strip()
+        if transcript and self.preliminary.speech_start_ns is None:
+            self.preliminary.mark_speech_start(now_monotonic_ns())
         self._emit("transcript", {"text": transcript, "final": is_final})
 
         if not is_final:
             self.utterance.on_partial(text)
+            if is_partial_stop(text):
+                prior = self.preliminary.dispatched
+                self.preliminary.cancel("urgent_stop")
+                if prior is not None:
+                    self._emit("preliminary_cancelled", {
+                        "reason": "urgent_stop",
+                        "intent": prior.intent,
+                        "retract_command": prior.opposite_command,
+                    })
+                return self.stop("voice_stop")
             if active:
                 return self.events[-1]
         else:
             endpoint = self.utterance.on_final(text)
             if route_multilingual_command(text).action == "stop":
-                return self.stop()
+                self.preliminary.cancel("urgent_stop")
+                return self.stop("voice_stop")
             if endpoint.replacement_date:
+                self.preliminary.cancel("date_correction")
                 if self.goal is None:
                     return self._emit("clarify", {"reason": "no_active_goal"})
                 return self.goal.correct_date(endpoint.replacement_date)
@@ -183,26 +212,118 @@ class LiveSession:
         if not decision.answer:
             return self._emit("state", {"state": self.state.value, "ignored_reason": decision.reason})
 
+        if not is_final:
+            prior = self.preliminary.dispatched
+            assessment = self.preliminary.on_partial(
+                transcript,
+                paused=paused,
+                mode=mode,
+                active_app=active_app,
+                elements=elements,
+                require_wake=False,
+            )
+            if assessment.status == PreliminaryStatus.CORRECTION:
+                return self._emit(
+                    "preliminary_cancelled",
+                    {
+                        "reason": assessment.reason,
+                        "intent": prior.intent if prior else None,
+                        "retract_command": prior.opposite_command if prior else None,
+                        "language": assessment.language,
+                    },
+                )
+            if assessment.status == PreliminaryStatus.REFUSED:
+                return self._emit(
+                    "preliminary_refused",
+                    {
+                        "reason": assessment.reason,
+                        "language": assessment.language,
+                        "final": False,
+                    },
+                )
+            if assessment.status == PreliminaryStatus.READY and assessment.action is not None:
+                action = assessment.action
+                self.preliminary.record_receipt(
+                    action,
+                    verified=True,
+                    target_bundle=active_app,
+                    first_action_ns=now_monotonic_ns(),
+                )
+                return self._emit(
+                    "early_action",
+                    {
+                        "intent": action.intent,
+                        "preliminary": True,
+                        "preliminary_kind": action.kind.value,
+                        "language": action.language,
+                        "commands": [action.command.raw],
+                        "dedupe_key": list(action.dedupe_key),
+                        "written_reply": "",
+                        "final": False,
+                        "speech_to_first_action_ms": self.preliminary.time_to_first_reversible_action_ms(),
+                    },
+                )
+            return self.events[-1]
+
+        handoff = self.preliminary.reconcile_final(
+            transcript,
+            mode=mode,
+            active_app=active_app,
+            elements=elements,
+            require_wake=False,
+        )
+        speech_ms = self.preliminary.time_to_first_reversible_action_ms()
+        self.preliminary.reset()
+        if handoff.retract_previous and handoff.opposite_command:
+            self._emit(
+                "preliminary_cancelled",
+                {
+                    "reason": handoff.reason,
+                    "retract_command": handoff.opposite_command,
+                },
+            )
+        if handoff.already_satisfied:
+            self.state = LiveState.ACTING
+            return self._emit(
+                "early_action",
+                {
+                    "intent": handoff.deduplicated_actions[0].intent,
+                    "language": handoff.deduplicated_actions[0].language,
+                    "commands": [],
+                    "deduplicated": True,
+                    "already_satisfied": True,
+                    "written_reply": "",
+                    "final": True,
+                    "speech_to_first_action_ms": speech_ms,
+                },
+            )
+
         instant = match_instant_command(transcript)
-        if instant is not None:
-            if is_final:
-                self.state = LiveState.ACTING
+        if instant is not None and not handoff.deduplicated_actions:
+            self.state = LiveState.ACTING
             return self._emit(
                 "early_action",
                 {
                     "intent": instant.intent,
                     "language": instant.language,
-                    "commands": [c.raw for c in instant.commands] if is_final else [],
+                    "commands": [c.raw for c in instant.commands],
                     "written_reply": instant.spoken_reply,
-                    "final": is_final,
+                    "final": True,
+                    "speech_to_first_action_ms": speech_ms,
                 },
             )
 
-        if is_final:
-            self.state = LiveState.THINKING
-            return self._emit("state", {"state": self.state.value, "handoff_to_planner": transcript})
-
-        return self.events[-1]
+        self.state = LiveState.THINKING
+        payload: dict[str, Any] = {
+            "state": self.state.value,
+            "handoff_to_planner": transcript,
+        }
+        if handoff.deduplicated_actions:
+            payload["deduplicated_preliminary"] = [a.command.raw for a in handoff.deduplicated_actions]
+            payload["remaining_request"] = handoff.remaining_text
+        if speech_ms is not None:
+            payload["speech_to_first_action_ms"] = speech_ms
+        return self._emit("state", payload)
 
 
 @dataclass(frozen=True, slots=True)

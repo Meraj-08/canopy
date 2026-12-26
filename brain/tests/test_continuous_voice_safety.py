@@ -3,7 +3,7 @@
 import asyncio
 import math
 import struct
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 if __package__:
     from .test_voice_session import CLIP, VoiceSessionFixture
@@ -84,7 +84,7 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         await self.read("task.started")
         await self.read("task.updated")
         await self.read("budget.update")
-        self.session.run_task.assert_awaited_once_with("Safari kholo")
+        self.session.run_task.assert_awaited_once_with("Safari kholo", speech_start_ns=ANY)
 
     async def test_written_clarification_allows_a_fresh_addressed_retry_on_the_same_socket(self):
         self.session.run_task = AsyncMock(return_value={"task": {"status": "preview"}})
@@ -105,7 +105,7 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         await self.read("task.started")
         await self.read("task.updated")
         await self.read("budget.update")
-        self.session.run_task.assert_awaited_once_with("open Calculator")
+        self.session.run_task.assert_awaited_once_with("open Calculator", speech_start_ns=ANY)
 
     async def test_polite_dictation_of_stop_is_reviewed_as_literal_only(self):
         self.recognition("Canopy, please type the word stop")
@@ -334,7 +334,7 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         await self.read("task.started")
         await self.read("task.updated")
         await self.read("budget.update")
-        self.session.run_task.assert_awaited_once_with("open Safari")
+        self.session.run_task.assert_awaited_once_with("open Safari", speech_start_ns=ANY)
 
     async def test_missing_capture_fails_closed_and_replays_do_not_extend_the_deadline(self):
         with patch.object(VoiceInput, "INITIAL_AUDIO_TIMEOUT", 0.1):

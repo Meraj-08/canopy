@@ -118,4 +118,27 @@ struct ResponseTimingTests {
         let samples = session.responseTiming.samples()
         #expect(samples.first { $0.label == ResponseTiming.Metric.response.label }?.missingCount == 1)
     }
+
+    @Test func measuresTimeToFirstReversibleActionFromSpeechStart() throws {
+        let bench = Bench()
+        bench.now = 500
+        bench.timing.speechStarted()
+        bench.now = 650
+        bench.timing.acted(kind: "type", verified: true) // Non-reversible does not count.
+        bench.now = 740
+        bench.timing.acted(kind: "open", verified: true) // Reversible counts from speech start.
+        bench.timing.finishSpeechUtterance()
+        let sample = try #require(bench.sample(.firstReversibleFromSpeech))
+        #expect(sample.p50Ms == 240)
+        #expect(sample.sampleCount == 1)
+        #expect(sample.missingCount == 0)
+
+        // Stopped utterance with no verified reversible action stays missing, never zero.
+        bench.now = 1000
+        bench.timing.speechStarted()
+        bench.timing.finishSpeechUtterance()
+        let updated = try #require(bench.sample(.firstReversibleFromSpeech))
+        #expect(updated.sampleCount == 1)
+        #expect(updated.missingCount == 1)
+    }
 }

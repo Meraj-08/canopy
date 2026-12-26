@@ -57,6 +57,7 @@ final class LiveSessionController: ObservableObject {
     var requestedVoice: VoiceRoute?
     @Published var voiceDraftReview = VoiceDraftReview()
     @Published var livePartialTranscript = ""
+    let preliminarySpeech = PreliminarySpeechCoordinator(clock: ResponseTiming.uptimeMs)
     var voiceDraftBinding: VoiceDraftBinding?
     var removeVoiceDraftFocus: (() -> Void)?
     var voiceDraftActivationObserver: NSObjectProtocol?

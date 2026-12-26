@@ -2,6 +2,7 @@ import Foundation
 
 /// Canonical timing boundaries matching the Python `canopy_brain.telemetry` contract.
 public enum TimingBoundary: String, CaseIterable, Codable, Sendable {
+    case speechStart = "speech_start"
     case admission
     case snapshotReadiness = "snapshot_readiness"
     case firstModelOutput = "first_model_output"
@@ -9,6 +10,7 @@ public enum TimingBoundary: String, CaseIterable, Codable, Sendable {
     case localAuthorization = "local_authorization"
     case nativeCommit = "native_commit"
     case observedEffect = "observed_effect"
+    case firstReversibleAction = "first_reversible_action"
     case visibleResponse = "visible_response"
 }
 
@@ -187,6 +189,7 @@ public struct TelemetryAttemptRecord: Sendable, Equatable {
     public let spansMs: [String: Double?]
     public let anomalies: [String]
     public let endToEndMs: Double?
+    public let speechToFirstReversibleActionMs: Double?
 
     public init(
         goalID: String,
@@ -272,10 +275,13 @@ public struct TelemetryAttemptRecord: Sendable, Equatable {
         }
 
         // Sparse-boundary fallback when canonical adjacent pairs are missing (e.g. admission -> observed_effect).
-        if primaryIntervals.isEmpty && ordered.count >= 2 {
-            for idx in 1..<ordered.count {
-                let prev = ordered[idx - 1]
-                let curr = ordered[idx]
+        let admissionOrdered = ordered.filter {
+            $0.boundary != .speechStart && $0.boundary != .firstReversibleAction
+        }
+        if primaryIntervals.isEmpty && admissionOrdered.count >= 2 {
+            for idx in 1..<admissionOrdered.count {
+                let prev = admissionOrdered[idx - 1]
+                let curr = admissionOrdered[idx]
                 if curr.monotonicMs >= prev.monotonicMs {
                     primaryIntervals.append(TelemetryInterval(startMs: prev.monotonicMs, endMs: curr.monotonicMs, clockOrigin: clockOrigin))
                 }
@@ -286,6 +292,11 @@ public struct TelemetryAttemptRecord: Sendable, Equatable {
         self.spansMs = computedSpans
         self.anomalies = recordedAnomalies
         self.endToEndMs = TelemetrySpanMath.nonOverlappingTotalMs(primaryIntervals, clockOrigin: clockOrigin)
+        let reversibleSpan = TelemetrySpanMath.spanDurationMs(
+            start: byBoundary[.speechStart],
+            end: byBoundary[.firstReversibleAction] ?? byBoundary[.observedEffect]
+        )
+        self.speechToFirstReversibleActionMs = byBoundary[.firstReversibleAction] != nil ? reversibleSpan.durationMs : nil
     }
 }
 

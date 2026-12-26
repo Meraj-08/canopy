@@ -33,8 +33,9 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
                        MAX_INK_TEXT, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
-from .goal_check import APP_NAMES, normalize_app
+from .goal_check import APP_NAMES, normalize_app, receipt
 from .guardrails import PromptInjectionGuard
+from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
 from .instant import direct_request, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop, split_wake_prefix
@@ -807,6 +808,8 @@ class BrainSession:
             clock_origin=DEFAULT_CLOCK_ORIGIN,
         )
         trace.mark("admission", monotonic_ns=int(ctx.get("admission_ns", admission_ns)))
+        if (speech_ns := ctx.get("speech_start_ns")) is not None:
+            trace.mark("speech_start", monotonic_ns=int(speech_ns))
         if (snap := ctx.get("snapshot_ready_ns")) is not None:
             trace.mark("snapshot_readiness", monotonic_ns=int(snap))
         if (first := ctx.get("first_output_ns")) is not None:
@@ -1180,6 +1183,8 @@ class BrainSession:
             trace.mark("native_commit", monotonic_ns=dispatch_ns)
         if result.get("ok") and certainty not in ("not_sent", "possibly_sent", "dispatched"):
             trace.mark("observed_effect")
+            if is_reversible_command(cmd) and "speech_start" in trace.events:
+                trace.mark("first_reversible_action")
         # In tracked sessions the connection accepts exactly one AX snapshot
         # tagged with this pending action's ID. A partial change is never a
         # success, even when native readback supports an explicit Undo.
@@ -1432,15 +1437,24 @@ class BrainSession:
         return dict(task=dict(status="blocked", resumable=False, summary=PrivacyShield.REQUEST_BLOCKED),
                     results=[])
 
-    async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:
+    async def run_task(self, text: str, *, routine_param: str = "",
+                       speech_start_ns: int | None = None,
+                       preliminary_receipts: list[dict] | None = None) -> dict[str, Any]:
         """Run an end-to-end user request through instant, routine, and planner paths."""
         try:
             with self.router.task_scope():
-                return await self._run_task(text, routine_param=routine_param)
+                return await self._run_task(
+                    text,
+                    routine_param=routine_param,
+                    speech_start_ns=speech_start_ns,
+                    preliminary_receipts=preliminary_receipts,
+                )
         finally:
             self.vision.forget_earlier()
 
-    async def _run_task(self, text: str, *, routine_param: str) -> dict[str, Any]:
+    async def _run_task(self, text: str, *, routine_param: str,
+                        speech_start_ns: int | None = None,
+                        preliminary_receipts: list[dict] | None = None) -> dict[str, Any]:
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
         scrubbed_text, redactions = self.privacy.scrub_request(text)
@@ -1487,6 +1501,7 @@ class BrainSession:
                 "route": "instant",
                 "admission_ns": admission_ns,
                 "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
+                **({"speech_start_ns": speech_start_ns} if speech_start_ns is not None else {}),
             }
             async with without_app_notes():
                 results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
@@ -1515,6 +1530,7 @@ class BrainSession:
                     "route": "routine",
                     "admission_ns": admission_ns,
                     "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
+                    **({"speech_start_ns": speech_start_ns} if speech_start_ns is not None else {}),
                 }
                 async with without_app_notes():
                     results = await self._execute_plan(task, resolution.commands, "routine:local",
@@ -1570,8 +1586,11 @@ class BrainSession:
             if request is not None:
                 async with without_app_notes():
                     return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
-                                               request=request)
-            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns)
+                                               request=request, speech_start_ns=speech_start_ns)
+            return await run_live_plan(
+                self, task, scrubbed_text, redactions, admission_ns=admission_ns,
+                speech_start_ns=speech_start_ns, preliminary_receipts=preliminary_receipts,
+            )
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         full_prompt = describe(self, [], scrubbed_text)
@@ -2216,7 +2235,8 @@ class CanopyBrainServer:
             await emit("task.app_notes.bypassed", {})
 
         async def run(text: str | None, *, resuming=False, saved=None, app_notes: AppNotes | None = None,
-                      app_notes_rejected=False) -> None:
+                      app_notes_rejected=False, speech_start_ns: int | None = None,
+                      preliminary_receipts: list[dict] | None = None) -> None:
             nonlocal last_active_model
             # Each new task starts at the primary on both ends of this connection.
             last_active_model = None
@@ -2240,7 +2260,9 @@ class CanopyBrainServer:
                         outcome = await session.resume_task(saved, text)
                     else:
                         with task_app_notes(app_notes):
-                            outcome = await session.run_task(text)
+                            spoken = {k: v for k, v in (("speech_start_ns", speech_start_ns),
+                                                        ("preliminary_receipts", preliminary_receipts)) if v}
+                            outcome = await session.run_task(text, **spoken)
                     if asyncio.current_task().cancelling():
                         return
                     if task_events:
@@ -2364,7 +2386,13 @@ class CanopyBrainServer:
             await emit("task.updated", outcome)
             await emit("budget.update", session.budget.report())
 
-        async def run_speech(text: str, dictation_context: VoiceContext | None = None) -> None:
+        speech_start_ns: int | None = None
+
+        async def run_speech(text: str, dictation_context: VoiceContext | None = None,
+                             *, speech_ns: int | None = None,
+                             preliminary_receipts: list[dict] | None = None) -> None:
+            # An early scan never stands in for this one. The Mac reports window changes only
+            # while a task runs, so nothing would say that the scan had gone stale.
             valid = await observe_target(editor=dictation_context is not None)
             if valid and challenge_visible(session.elements):
                 await voice_error("Complete human verification, then repeat your request.")
@@ -2384,14 +2412,16 @@ class CanopyBrainServer:
                         "No fresh voice target. Check the intended app and repeat the request."}})
             elif voice and session.mic_authorized and not session.stopped:
                 if dictation_context is None:
-                    await run(text)
+                    await run(text, speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts)
                 else:
                     await run_dictation(text, dictation_context)
 
         async def start(text: str, *, speech: bool = False, app_notes: AppNotes | None = None,
-                        app_notes_rejected=False) -> None:
+                        app_notes_rejected=False, speech_ns: int | None = None,
+                        preliminary_receipts: list[dict] | None = None) -> None:
             nonlocal worker
-            if speech and not session.mic_authorized:
+            # A correction can arrive while a caller waits for an early step to settle.
+            if speech and (not session.mic_authorized or correction_paused):
                 return
             if session.privacy.scrub_request(text)[1]:
                 await emit("task.updated", session.private_request_stop())
@@ -2410,9 +2440,12 @@ class CanopyBrainServer:
                 if intent or current_lesson:
                     worker = asyncio.create_task(run_lesson(intent or "check", "voice" if speech else "typed", text))
                 else:
-                    worker = asyncio.create_task(run_speech(text) if speech and refresh_voice
-                                                 else run(text, app_notes=app_notes,
-                                                          app_notes_rejected=app_notes_rejected))
+                    worker = asyncio.create_task(
+                        run_speech(text, speech_ns=speech_ns, preliminary_receipts=preliminary_receipts)
+                        if speech and refresh_voice
+                        else run(text, app_notes=app_notes, app_notes_rejected=app_notes_rejected,
+                                 speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts)
+                    )
 
         def cancel_worker() -> asyncio.Task | None:
             if not worker or worker.done():
@@ -2434,10 +2467,11 @@ class CanopyBrainServer:
         pause_job: asyncio.Task | None = None
 
         def pause_for_correction() -> asyncio.Task | None:
-            nonlocal correction_paused, accept_screen, screen_binding, pause_job
+            nonlocal correction_paused, accept_screen, screen_binding, pause_job, early_step
             if correction_paused or session.stopped:
                 return pause_job
             correction_paused = True
+            early_step = None
             accept_screen = False
             screen_binding = None
             session.latest_frame_jpeg = None
@@ -2507,7 +2541,12 @@ class CanopyBrainServer:
             if not session.stopped:
                 await emit("live.transcript", {"text": "", "final": True})
 
-        early_step: tuple[asyncio.Task, set[str]] | None = None
+        early_step: tuple[asyncio.Task, set[str], PreliminaryAction | None, str | None, int | None] | None = None
+
+        def on_speech_start(started_ns: int) -> None:
+            nonlocal speech_start_ns, early_step
+            speech_start_ns = started_ns
+            early_step = None
 
         async def voice_early(text: str) -> bool:
             nonlocal early_step
@@ -2519,10 +2558,11 @@ class CanopyBrainServer:
                     or (worker and not worker.done())):
                 return False
             before = worker, set(session.tasks)
-            await start(text, speech=True)
+            before_app = session.active_app
+            await start(text, speech=True, speech_ns=speech_start_ns)
             if worker is before[0]:
                 return False
-            early_step = (worker, before[1])
+            early_step = (worker, before[1], None, before_app, speech_start_ns)
             return True
 
         async def voice_early_retract(opposite: str) -> None:
@@ -2538,6 +2578,98 @@ class CanopyBrainServer:
             await start(opposite, speech=True)
             if worker is not None and worker is not step[0]:
                 await asyncio.gather(worker, return_exceptions=True)
+
+        async def voice_preliminary(action: PreliminaryAction) -> bool:
+            nonlocal early_step
+            if (correction_paused or not session.mic_authorized or session.stopped or current_lesson
+                    or session.review is not None or session.pending_effect or pending_model is not None
+                    or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
+                    or (worker and not worker.done())):
+                return False
+            if action.kind == PreliminaryKind.PRE_SCAN:
+                if not session.active_app or session.active_app == "*":
+                    return False
+                obs_adm = now_monotonic_ns()
+                valid = await observe_target()
+                if correction_paused or not valid or session.stopped or challenge_visible(session.elements):
+                    return False
+                trace = session._make_trace(
+                    cmd_id=session.next_cmd_id(),
+                    provider_name="preliminary:prescan",
+                    task=None,
+                    admission_ns=obs_adm,
+                    revision=session.observation_id,
+                    trace_context={"speech_start_ns": speech_start_ns} if speech_start_ns is not None else None,
+                )
+                if speech_start_ns is not None:
+                    trace.mark("first_reversible_action")
+                trace.mark("observed_effect")
+                trace.mark("visible_response")
+                session.telemetry.finalize_trace(
+                    trace,
+                    cmd_id=trace.attempt_id.split(":")[-1],
+                    command="inspect",
+                    mode=session.mode.value,
+                    provider="preliminary:prescan",
+                    ok=True,
+                )
+                return True
+
+            before = worker, set(session.tasks)
+            before_app = session.active_app
+            cmd_text = action.spoken_command or action.command.raw
+            await start(cmd_text, speech=True, speech_ns=speech_start_ns)
+            if worker is before[0]:
+                return False
+            early_step = (worker, before[1], action, before_app, speech_start_ns)
+            return True
+
+        async def voice_preliminary_cancel(reason: str, opposite: str | None) -> None:
+            nonlocal early_step
+            step, early_step = early_step, None
+            if step is None or worker is not step[0]:
+                return
+            if not step[0].done():
+                cancel_worker()
+            await asyncio.gather(step[0], return_exceptions=True)
+            proven = any(task.commands_verified for key, task in session.tasks.items() if key not in step[1])
+            if not proven or not opposite or session.pending_effect or session.stopped or worker is not step[0]:
+                return
+            await start(opposite, speech=True)
+            if worker is not None and worker is not step[0]:
+                await asyncio.gather(worker, return_exceptions=True)
+
+        async def voice_preliminary_settled() -> bool:
+            step = early_step
+            if step is None or worker is not step[0]:
+                return False
+            await asyncio.gather(step[0], return_exceptions=True)
+            return any(task.commands_verified for key, task in session.tasks.items() if key not in step[1])
+
+        async def voice_command(text: str) -> None:
+            nonlocal early_step
+            step, early_step = early_step, None
+            prelim_receipts: list[dict] | None = None
+            turn_speech_ns = speech_start_ns
+            if step is not None and worker is step[0]:
+                if not step[0].done():
+                    await asyncio.gather(step[0], return_exceptions=True)
+                action = step[2]
+                before_app = step[3]
+                turn_speech_ns = step[4] if step[4] is not None else speech_start_ns
+                new_tasks = [task for key, task in session.tasks.items() if key not in step[1]]
+                if action is not None and any(t.commands_verified > 0 for t in new_tasks) and session.active_app:
+                    row = receipt(
+                        action.command,
+                        before_app or session.active_app,
+                        session.active_app,
+                        "Preliminary action verified",
+                        text,
+                    )
+                    row["fingerprint"] = action.command.fingerprint
+                    row["app_before"] = before_app
+                    prelim_receipts = [row]
+            await start(text, speech=True, speech_ns=turn_speech_ns, preliminary_receipts=prelim_receipts)
 
         async def voice_dictation(text: str, context: VoiceContext) -> None:
             nonlocal worker
@@ -2600,9 +2732,10 @@ class CanopyBrainServer:
             can_offer_draft = (selected is not None and selected["language_hint"] == "en"
                                and data.get("review_draft") is True and session.local_only
                                and session.mode != ExecutionMode.DRIVE)
+            can_preliminary = refresh_voice and isinstance(recognizer, (LocalWhisperSTT, WhisperCppServerSTT))
             voice = VoiceInput(
                 session.live,
-                on_command=lambda text: start(text, speech=True),
+                on_command=voice_command,
                 lesson_active=lambda: current_lesson is not None,
                 on_interrupt=(correction_interrupt if data.get("live_corrections") is True and selected
                               else interrupt),
@@ -2614,9 +2747,13 @@ class CanopyBrainServer:
                 on_partial_clear=voice_partial_clear,
                 on_settled=(settled_correction if data.get("live_corrections") is True and selected else None),
                 # Local recognition only, so a pause never costs money or sends more audio out.
-                on_early=voice_early if refresh_voice and isinstance(
-                    recognizer, (LocalWhisperSTT, WhisperCppServerSTT)) else None,
+                on_early=voice_early if can_preliminary else None,
                 on_early_retract=voice_early_retract,
+                on_preliminary=voice_preliminary if can_preliminary else None,
+                on_preliminary_cancel=voice_preliminary_cancel,
+                on_preliminary_settled=voice_preliminary_settled,
+                on_speech_start=on_speech_start,
+                preliminary_context=lambda: (session.mode, session.active_app, session.elements),
                 stt=recognizer,
                 local_only=session.local_only,
                 egress=session.egress,

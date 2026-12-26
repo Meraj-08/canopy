@@ -32,12 +32,17 @@ extension LiveSessionController {
         }
         switch event {
         case .taskPausing:
+            preliminarySpeech.cancel(reason: "task_pausing")
+            responseTiming.finishSpeechUtterance()
             if let conn = connection { beginLiveCorrection(on: conn) }
             return
         case .taskPaused(let resumeID, let uncertain):
+            preliminarySpeech.reset()
             completeLiveCorrectionPause(resumeID: resumeID, uncertain: uncertain)
             return
         case .liveCorrection(let text):
+            preliminarySpeech.cancel(reason: "live_correction")
+            responseTiming.finishSpeechUtterance()
             guard isLiveStreaming, correctionPhase == .parked, !correctionFromText else { return }
             if handleLiveCorrection(text, mode: activeMode, spoken: true) == .unrecognized {
                 statusLine = "Paused. Say Resume or say what to change, starting with Actually or Instead."
@@ -367,9 +372,13 @@ extension LiveSessionController {
             emergencyStop(reason: "Brain did not confirm the selected voice model.")
 
         case .voiceStopped(let message):
+            preliminarySpeech.cancel(reason: "voice_stopped")
+            responseTiming.finishSpeechUtterance()
             emergencyStop(reason: message)
 
         case .liveState("stopped"):
+            preliminarySpeech.cancel(reason: "live_stopped")
+            responseTiming.finishSpeechUtterance()
             emergencyStop(reason: "Live voice and screen stopped")
 
         case .liveState:
@@ -392,6 +401,8 @@ extension LiveSessionController {
 
         case .voiceFeedback(let message):
             livePartialTranscript = ""
+            preliminarySpeech.reset()
+            responseTiming.finishSpeechUtterance()
             updateVoiceFeedback(message)
 
         case .voiceDraftOffer(let recording, let command):
@@ -402,7 +413,15 @@ extension LiveSessionController {
         case .liveTranscript(let text, let isFinal):
             guard isLiveStreaming, !isFinal else {
                 livePartialTranscript = ""
+                if isFinal {
+                    preliminarySpeech.reset()
+                }
                 return
+            }
+            if correctionPhase == .idle {
+                responseTiming.speechStarted()
+                preliminarySpeech.markSpeechStart()
+                _ = preliminarySpeech.onPartial(text, mode: activeMode, activeApp: observedBundle)
             }
             livePartialTranscript = text
 
