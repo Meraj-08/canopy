@@ -271,8 +271,9 @@ extension LiveSessionController {
             }
         } : nil
         detector?.arm(initialCursor: CGEvent(source: nil)?.location)
-        if mode == .background { detector?.watch(.nothing) }
-        guard gate.admit(detector: detector) else {
+        if mode == .background { detector?.watch(backgroundSchedule.scope ?? .nothing) }
+        guard gate.admit(detector: detector), !backgroundSchedule.running || detector?.isMonitoring == true else {
+            gate.revoke()
             detector?.stopLiveMonitor()
             if !inputMonitoringAllowed() { taskView.blocker = .noInputMonitoring }
             throw TakeoverListenerUnavailable()
@@ -345,7 +346,9 @@ extension LiveSessionController {
                         generalAccess(localOwner: localOwner).sessionAllowed
                     let revoked = drivePause.revoked
                     try await candidate.connect(
-                        mode: mode, driveConsent: driveConsent, confirmations: confirmations,
+                        mode: mode, targetApp: backgroundSchedule.current?.target.bundle,
+                        scopedBackground: backgroundSchedule.running,
+                        driveConsent: driveConsent, confirmations: confirmations,
                         reportTaskStarts: true, refreshVoice: true,
                         productionE2EEvidence: productionE2EObserver != nil,
                         lessons: !external, visualReview: !external,

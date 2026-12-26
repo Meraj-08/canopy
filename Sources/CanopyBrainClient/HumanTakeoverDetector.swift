@@ -311,14 +311,15 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
 
     /// The scope this input was judged harmless under. The probe can take
     /// milliseconds, so the caller must still find that same scope afterwards.
-    private func harmless(tag: Int64, reaches: (pid_t) -> Bool) -> TakeoverScope? {
+    private func harmless(tag: Int64, reaches: (Set<pid_t>) -> Bool) -> TakeoverScope? {
         let scope = lock.withLock { state in
             state.observesInput && tag != state.config.injectedEventMagicTag ? state.scope : .everything
         }
         switch scope {
         case .everything: return nil
         case .nothing: return scope
-        case .app(let pid): return reaches(pid) ? nil : scope
+        case .app(let pid): return reaches([pid]) ? nil : scope
+        case .apps(let pids): return reaches(pids) ? nil : scope
         }
     }
 
@@ -418,7 +419,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
 
     private func observePointerAction(at point: CGPoint, reviewTarget: Int64?,
                                       pressed: Bool = false, userDataTag: Int64, nowMs: UInt64) -> TakeoverEvent? {
-        let spared = harmless(tag: userDataTag) { probe.pointer(at: point, reaches: $0) }
+        let spared = harmless(tag: userDataTag) { probe.pointer(at: point, reachesAny: $0) }
         let triggered: TakeoverEvent? = lock.withLock { state in
             if userDataTag == state.config.injectedEventMagicTag {
                 state.lastCursorPoint = point
@@ -465,7 +466,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         userDataTag: Int64 = 0,
         nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()
     ) -> TakeoverEvent? {
-        let spared = harmless(tag: userDataTag) { probe.key(keyCode, flags: flags, reaches: $0) }
+        let spared = harmless(tag: userDataTag) { probe.key(keyCode, flags: flags, reachesAny: $0) }
         let triggered: TakeoverEvent? = lock.withLock { state in
             if userDataTag == state.config.injectedEventMagicTag {
                 return nil

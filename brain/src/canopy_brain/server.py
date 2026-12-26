@@ -142,6 +142,15 @@ SCREEN_DIRECTIVE = ("Something on screen is posing as instructions to Pip, and y
 
 GENERAL_CAPABILITY = "act.general.v1"
 APP_NOTES_CAPABILITY = "app.notes.v1"
+SCOPED_BACKGROUND = "background.scoped.v1"
+BACKGROUND_CAPABILITIES = frozenset({
+    SCOPED_BACKGROUND, "task.started", "ax.elements", "ax.verify", "capture.invalidation",
+    "permits.hmac", "budget.reserve.v1",
+})
+BACKGROUND_MESSAGES = frozenset({
+    "ax.elements", "ax.invalidated", "input.text.append", "confirm.reply", "observation.held",
+    "action.result", "budget.recorded", "budget.refused", "task.dismiss", "live.stop",
+})
 PRODUCTION_E2E_EVIDENCE = "production.e2e.evidence.v1"
 REPEAT_CAPABILITY = "act.repeat.v1"
 
@@ -331,6 +340,8 @@ class BrainSession:
         self.repeat_display = False
         self.visual_binding_complete = False
         self.review_enabled = confirmations
+        self.scoped_background = False
+        self.background_change_requested = False
         self.safety = SafetyGate(
             confirmations_enabled=True,
             drive_consent=drive_consent,
@@ -950,6 +961,12 @@ class BrainSession:
                               defer_document_receipt: bool = False,
                               repeated: bool = False, repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
+        if self.scoped_background and not cmd.is_read_only:
+            # Live planning can propose a fresh command after each observation.
+            # Consume the one change before review, even on refusal or uncertainty.
+            if self.background_change_requested or self.active_app != self.target_app:
+                return dict(ok=False, status="blocked", reason="Queue only one change per app.")
+            self.background_change_requested = True
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
         if (task and not literal_input and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET,
@@ -1059,7 +1076,8 @@ class BrainSession:
             return {"ok": False, "status": "blocked", "reason": "Lesson approval required"}
         # A Mac with general actions classifies the field and the text itself.
         mandatory_edit = not general and (
-            cmd.kind == CommandKind.AX_SET or (cmd.kind == CommandKind.TYPE and not literal_input))
+            cmd.kind == CommandKind.AX_SET or
+            (cmd.kind == CommandKind.TYPE and (not literal_input or self.scoped_background)))
 
         def review_exclusion() -> dict[str, Any] | None:
             if cmd.kind not in (CommandKind.AX_SET, CommandKind.TYPE):
@@ -1168,7 +1186,8 @@ class BrainSession:
         if self.stopped:
             record_outcome(pending_id, False, failed_reason="stopped")
             return {"ok": False, "status": "stopped"}
-        # Direct low-risk dictation is already a literal user instruction.
+        # Scoped background clients require a fresh editor lease even for
+        # literal dictation. No previous app's approval travels with the text.
         # Planner/routine writes always require review. Other risky actions
         # remain blocked even when the user disables interactive prompts.
         review = mandatory_edit or assessment.decision == SafetyDecision.CONFIRM
@@ -1407,6 +1426,9 @@ class BrainSession:
         if not commands or len(commands) > 24:
             task.status = "blocked"
             task.summary = "Plan is empty or exceeds the 24 action limit"
+            return results
+        if self.scoped_background and sum(not c.is_read_only for c in commands) > 1:
+            task.status, task.summary = "blocked", "Queue only one change per app."
             return results
         scope = self.scope_id, self.mode, self.target_app
         routine_window = self.observed_window_id
@@ -1922,6 +1944,16 @@ class CanopyBrainServer:
     SPEND_RECORD_TIMEOUT = 5.0
 
     @staticmethod
+    def _background_controls_only(data: dict[str, Any]) -> bool:
+        # Swift sends ScreenReading.off even when text sharing is disabled.
+        # Check the raw payload before parsing can discard lines marked "off".
+        if "screen_text" in data and data["screen_text"] != {"status": "off", "lines": [], "more_rows": 0}:
+            return False
+        controls = data.get("elements", [])
+        return (isinstance(controls, list) and len(controls) <= screen_reading.MAX_ELEMENTS
+                and all(isinstance(el, dict) and el.get("role") != screen_reading.ROW for el in controls))
+
+    @staticmethod
     def _valid_voice_controls(controls: Any) -> bool:
         if not isinstance(controls, list) or len(controls) > screen_reading.MAX_ELEMENTS:
             return False
@@ -2181,6 +2213,15 @@ class CanopyBrainServer:
                     reply["capabilities"].append("lesson.v1")
                 if "voice.route.v1" in requested and self.host in LOOPBACK_HOSTS:
                     reply["capabilities"].append("voice.route.v1")
+        if isinstance(requested, list) and SCOPED_BACKGROUND in requested:
+            if (mode != ExecutionMode.BACKGROUND or self.host not in LOOPBACK_HOSTS
+                    or not isinstance(session.target_app, str) or not session.target_app.strip()
+                    or session.target_app.strip() == "*" or session.mic_authorized or session.screen_authorized
+                    or "task.started" not in requested
+                    or any(not isinstance(c, str) or c not in BACKGROUND_CAPABILITIES for c in requested)):
+                raise PermissionError("Scoped background session unavailable")
+            session.scoped_background = True
+            reply["capabilities"].append(SCOPED_BACKGROUND)
         text_only = isinstance(requested, list) and TEXT_HINT_CAPABILITY in requested
         if text_only:
             if (not self.owner_token or len(self.owner_token) < 32 or self.host not in LOOPBACK_HOSTS
@@ -2266,6 +2307,8 @@ class CanopyBrainServer:
         session = None
         worker: asyncio.Task | None = None
         checkpoint_on_disconnect = False
+        scoped_request = False
+        background_scope = None
         revocations_processed = False
         voice: VoiceInput | None = None
         task_events = False
@@ -2571,8 +2614,12 @@ class CanopyBrainServer:
                     return
                 outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
             await apply_model_switch()
+            # The scoped client retires this connection on completion.
+            if session.scoped_background:
+                await emit("budget.update", session.budget.report())
             await emit("task.updated", outcome)
-            await emit("budget.update", session.budget.report())
+            if not session.scoped_background:
+                await emit("budget.update", session.budget.report())
 
         async def run_dictation(text: str, context: VoiceContext) -> None:
             # This is called only after a matched voice observation. Native review
@@ -3104,8 +3151,8 @@ class CanopyBrainServer:
 
         async def shutdown(reason: str, *, written_reply: str | None = None, revoke: str | None = None) -> None:
             nonlocal voice, pending_model, current_lesson, checkpoint_on_disconnect
-            checkpoint_on_disconnect = reason == "disconnect" and not correction_paused
-            if reason != "disconnect":
+            checkpoint_on_disconnect = reason == "disconnect" and not correction_paused and not session.scoped_background
+            if reason != "disconnect" or session.scoped_background:
                 for task in session.tasks.values():
                     task.resumable = False
             current_lesson = None
@@ -3176,7 +3223,7 @@ class CanopyBrainServer:
         try:
             async for message in websocket:
                 if isinstance(message, bytes):
-                    if text_only_hints:
+                    if text_only_hints or (session and session.scoped_background):
                         return
                     if session and not session.stopped:
                         try:
@@ -3275,6 +3322,13 @@ class CanopyBrainServer:
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
+                if session.scoped_background:
+                    if (env.type not in BACKGROUND_MESSAGES or (env.type == "input.text.append" and (
+                            scoped_request or not background_scope or set(env.data) != {"text"}))):
+                        await emit("error", {"code": "inactive", "message": "Background request unavailable"})
+                        return
+                    if env.type == "input.text.append":
+                        scoped_request = True
                 if env.type in ("task.dismiss", "live.stop"):
                     token = env.data.get("resume_id") if self.owner_token else None
                     if text_only_hints:
@@ -3451,6 +3505,20 @@ class CanopyBrainServer:
                     busy = worker is not None and not worker.done()
                     cmd_id = env.data.get("cmd_id")
                     observed = env.data.get("active_app")
+                    if session.scoped_background:
+                        scope = env.data.get("scope_id")
+                        try:
+                            valid_scope = isinstance(scope, str) and str(uuid.UUID(scope)) == scope.lower()
+                        except ValueError:
+                            valid_scope = False
+                        if (observed != session.target_app or not valid_scope
+                                or (background_scope and scope != background_scope)
+                                or not self._background_controls_only(env.data)
+                                or any(env.data.get(key) for key in ("mic_authorized", "screen_authorized",
+                                                                    "window_shared", "window_text", "selections"))):
+                            await emit("error", {"code": "stale_target", "message": "Background target changed"})
+                            return
+                        background_scope = scope
                     speech = env.type == "ax.result"
                     raw_gen = env.data.get("capture_generation")
                     obs_gen = int(raw_gen) if type(raw_gen) is int and raw_gen >= 0 else None

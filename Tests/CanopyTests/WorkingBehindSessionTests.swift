@@ -34,7 +34,7 @@ struct WorkingBehindSessionTests {
     @Test func aBusyUserIsToldAndNeverInterrupted() async throws {
         let (session, clean) = try session(front: nil)
         defer { clean() }
-        let detector = HumanTakeoverDetector(probe: .init(isFrontmost: { _ in false }, windows: { [] })) { _ in }
+        let detector = HumanTakeoverDetector(probe: .init(frontmostPID: { 502 }, windows: { [] })) { _ in }
         detector.arm(initialCursor: .zero)
         detector.watch(.app(501))
         _ = detector.observeKeyDown(keyCode: 0)
@@ -53,7 +53,7 @@ struct WorkingBehindSessionTests {
     @Test func aPauseGivesPipItsTurn() async throws {
         let (session, clean) = try session(front: nil)
         defer { clean() }
-        let detector = HumanTakeoverDetector(probe: .init(isFrontmost: { _ in false }, windows: { [] })) { _ in }
+        let detector = HumanTakeoverDetector(probe: .init(frontmostPID: { 502 }, windows: { [] })) { _ in }
         detector.arm(initialCursor: .zero)
         detector.watch(.app(501))
         _ = detector.observeKeyDown(keyCode: 0)

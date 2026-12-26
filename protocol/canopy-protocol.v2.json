@@ -39,6 +39,7 @@
     "privacy.shield",
     "budget.guard",
     "capture.invalidation",
+    "background.scoped.v1",
     "vision.continuous.v1",
     "realtime.live.v1"
   ],

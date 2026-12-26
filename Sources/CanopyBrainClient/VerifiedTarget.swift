@@ -4,6 +4,7 @@ import CryptoKit
 
 /// The executor never needs to retain the window JPEG.
 struct VisualFrameBinding: Sendable {
+    let boundAt = ContinuousClock.now
     let seq: UInt32
     let scope: WindowCaptureScope
     let captureGeneration, layoutRevision: UInt64
@@ -192,12 +193,12 @@ private extension DesktopAction.Arguments {
     }
 }
 
-enum TargetRefusal: Error, Equatable {
+package enum TargetRefusal: Error, Equatable {
     case staleFrame, windowChanged, windowMoved, displayChanged, incompleteScan
     case missing, replaced, ambiguous, lookAlike, roleChanged, labelChanged, incompleteLabel
     case neighboursChanged, unavailable, protectedContent, outsideWindow, covered
 
-    var message: String {
+    package var message: String {
         switch self {
         case .staleFrame: "I need a new picture of this window."
         case .windowChanged: "I can’t confirm this is the same window."

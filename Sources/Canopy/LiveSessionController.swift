@@ -51,6 +51,12 @@ final class LiveSessionController: ObservableObject {
 
     var backgroundWindow: @MainActor (pid_t) -> DesktopTarget? = DesktopTarget.backgroundWindow
     @Published var appExperience = AppExperience()
+    @Published var backgroundSchedule = BackgroundSchedule()
+    lazy var submitBackgroundStep: (String, DesktopTarget) -> Bool = { [weak self] goal, target in
+        self?.submitCommand(goal, mode: .background, notes: nil, routedTarget: target) == true
+    }
+    var backgroundDocument: @MainActor (DesktopTarget) -> Data? = DesktopTarget.backgroundDocument
+    var frontmostPID: @MainActor () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     let draft = GoalDraft()
     let conversations: ConversationStore
     let appNotes: AppNotes
@@ -235,7 +241,7 @@ final class LiveSessionController: ObservableObject {
         return true
     }
 
-    private func clearSubmittedDraft() {
+    func clearSubmittedDraft() {
         draft.text = ""
         draft.notice = ""
         draft.resetVoiceReview()
@@ -243,6 +249,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
         progressID = nil
         discardPausedTask()
@@ -870,7 +877,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     /// Checked before a typed request leaves the field, so nothing starts and the text stays.
-    private func canBeginTyped() -> Bool {
+    func canBeginTyped() -> Bool {
         followPointerChoice()
         guard !isRunning, activeMode != .dryRun else { return true }
         let blocker: Blocker
