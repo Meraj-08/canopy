@@ -20,6 +20,20 @@ observer logic run `python3 -B -m unittest discover -s scripts -p test_skydive_d
 The suite covers simulated action halts, observation deltas and fake warm sessions
 across chapters. Even a green run contributes zero timed live observations.
 
+To replay all 39 observations across all seven chapters in `fixture` mode and
+inspect the protocol gap matrix (`partial_fixture` vs `live_only`, actual vs
+simulated), run:
+
+```sh
+PYTHONPATH=scripts python3 -B scripts/skydive_replay.py --replay --format text
+PYTHONPATH=scripts python3 -B scripts/skydive_replay.py --gaps --format text
+```
+
+Fixture replays exit 0 only when all 39 synthetic proof records verify with zero
+window or sequence gaps while keeping `ready_for_review` and `certified` false and
+`live_observed` at 0. Passing `--audit` on a sheet preserves the same live gate
+exit codes as `skydive_demo.py`.
+
 ## Integration status for the automated pass
 
 Live speech is deferred. Run automation without microphone capture or a desktop

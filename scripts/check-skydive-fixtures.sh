@@ -9,8 +9,8 @@ failed=0
 
 echo "Skydive fixtures only — no timed desktop qualification"
 HOME="$work" PYTHONPATH="scripts:brain/src:brain/tests${PYTHONPATH:+:$PYTHONPATH}" \
-    "$python" -B -m unittest test_skydive_demo test_skydive_p0_speed \
-    test_voice_intent_cohorts test_check_poster || failed=1
+    "$python" -B -m unittest test_skydive_demo test_skydive_observer test_skydive_replay \
+    test_skydive_p0_speed test_voice_intent_cohorts test_check_poster || failed=1
 
 filter='MultiDisplayPlacementTests|WindowCaptureScopeTests|GameTests|WebTaskTests|VideoResultTests'
 filter+='|MultiProfileBrowserVerificationTests|BrowserTests/(navigationBoundaries|initialStateAndZoomLimits|sourceBoundValues|routeCountExcludesOtherDestinations|routeTreatsInputAsData)'
