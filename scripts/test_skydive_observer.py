@@ -18,8 +18,9 @@ class ObserverTests(unittest.TestCase):
         for name, case in self.rec.data["cases"].items():
             self.ms, end = case["window_ms"]
             self.rec.record(dict(start=name))
-            for key, item in case["checks"].items():
+            for index, (key, item) in enumerate(case["checks"].items(), 1):
                 self.ms += 10
+                self.rec.record(index)
                 self.rec.record(dict(check=key, observation="Synthetic fixture"))
                 self.assertIsNone(evidence_gap(self.root, item["proof"], key, case["start_ms"], end, seen))
             self.ms = end
@@ -36,7 +37,28 @@ class ObserverTests(unittest.TestCase):
         key = "specified_window_minimized"
         with self.assertRaises(ValueError):
             self.rec.record(dict(check=key, observation="x", at_ms=38000))
-        self.rec.record(dict(check=key, result="blocked"))
+        self.rec.record(1)
+        self.rec.record(dict(check=key, result="blocked", observation="Permission unavailable"))
+        item = self.rec.data["cases"]["layout"]["checks"][key]
+        self.assertEqual(item["result"], "blocked")
+        self.assertEqual(json.loads((self.root/item["proof"]).read_text())["observation"], "Permission unavailable")
         with self.assertRaises(ValueError):
             self.rec.record(dict(check=key, observation="x"))
         self.assertFalse(audit(self.rec.data, self.root)["ready_for_review"])
+
+    def test_delayed_notes_preserve_marker_order(self):
+        self.ms = 231000
+        self.rec.record(dict(start="game"))
+        self.ms += 30
+        self.rec.record(4)
+        self.ms += 50
+        self.rec.record(3)
+        with self.assertRaises(ValueError):
+            self.rec.record(4)
+        self.ms += 100
+        self.rec.record(dict(end="game"))
+        self.ms += 100000
+        for key, expected in (("hand_committed_before_go", 231080), ("reveal_on_go", 231030)):
+            self.rec.record(dict(check=key, observation="Synthetic"))
+            item = self.rec.data["cases"]["game"]["checks"][key]
+            self.assertEqual(json.loads((self.root/item["proof"]).read_text())["at_ms"], expected)
