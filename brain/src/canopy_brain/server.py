@@ -73,6 +73,7 @@ from .routines import PLACEHOLDER, RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
 from .safety import PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
+from .usage_capture import UsageRecorder
 from .telemetry import (
     DEFAULT_CLOCK_ORIGIN,
     AttemptTrace,
@@ -875,6 +876,8 @@ class BrainSession:
         ctx = trace_context or {}
         goal_id = str(ctx.get("goal_id") or (task.task_id if task is not None else f"goal_{cmd_id}"))
         attempt_id = str(ctx.get("attempt_id") or f"{goal_id}:cmd:{cmd_id}")
+        if (plan := ctx.get("usage_plan")) is not None:
+            plan.attempts.append(attempt_id)
         route = str(ctx.get("route") or provider_name)
         trace = AttemptTrace(
             goal_id=goal_id,
@@ -1737,6 +1740,7 @@ class BrainSession:
         snapshot_ready_ns = now_monotonic_ns()
         if hasattr(self.router, "last_timing"):
             self.router.last_timing = None
+        usage_plan = self.telemetry.begin(self) if isinstance(self.telemetry, UsageRecorder) else None
         try:
             provider_used, lines, inference_ms = await self.router.stream_plan(
                 prompt=full_prompt,
@@ -1745,7 +1749,10 @@ class BrainSession:
         except AppNotesWindowChanged:
             task.status, task.summary = "stale", WINDOW_CHANGED
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            if cancelled and usage_plan is None:
+                raise
             fail_trace = AttemptTrace(
                 goal_id=task_id,
                 revision=entry_revision,
@@ -1753,6 +1760,8 @@ class BrainSession:
                 route="planner",
                 clock_origin=DEFAULT_CLOCK_ORIGIN,
             )
+            if usage_plan is not None:
+                usage_plan.attempts.append(fail_trace.attempt_id)
             fail_trace.mark("admission", monotonic_ns=admission_ns)
             fail_trace.mark("snapshot_readiness", monotonic_ns=snapshot_ready_ns)
             last_timing = getattr(self.router, "last_timing", None)
@@ -1771,8 +1780,10 @@ class BrainSession:
                 mode=self.mode.value,
                 provider=failed_provider,
                 ok=False,
-                failed_reason="planner_error",
+                failed_reason="cancelled" if cancelled else "planner_error",
             )
+            if cancelled:
+                raise
             if isinstance(exc, SubscriptionError):
                 task.status = "blocked"
                 task.summary = (exc.detail if exc.code == "host_refused" else f"Subscription planner unavailable ({exc.code}).")
@@ -1806,6 +1817,7 @@ class BrainSession:
             )
 
         plan_ctx = {
+            "usage_plan": usage_plan,
             "goal_id": task_id,
             "revision": entry_revision,
             "route": f"planner:{provider_used}",

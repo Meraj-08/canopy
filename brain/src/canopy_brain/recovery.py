@@ -35,6 +35,7 @@ from .screen_reading import ROW, Selection, select, visible_text
 from .sharing import BASIC_ROLES, ScreenPrompt
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
+from .usage_capture import UsageRecorder
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
 
 if TYPE_CHECKING:
@@ -1256,6 +1257,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     "admission_ns": turn_admission_ns,
                     **({"speech_start_ns": speech_start_ns} if speech_start_ns is not None and turns == 1 else {}),
                 }
+                if isinstance(session.telemetry, UsageRecorder):
+                    session.telemetry.begin(session, active_turn_ctx["attempt_id"])
                 if session.stopped or task.status == "stopped":
                     return finish("stopped", "Stopped")
                 if reason := user_handoff(session, goal):
@@ -1986,6 +1989,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     continuation = observation, turn.advance or remaining
                 history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status=result["status"],
                                     app_before=app, after=session.active_app, target=cmd.args.get("target") if cmd.kind == K.OPEN else None, evidence=safe))
+    except asyncio.CancelledError:
+        if isinstance(session.telemetry, UsageRecorder):
+            record_turn_failure("cancelled", "Cancelled")
+        raise
     except CommandParseError:
         return finish("parse_error", "Invalid planner output")
     except TimeoutError:

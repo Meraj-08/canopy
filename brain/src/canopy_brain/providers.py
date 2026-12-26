@@ -24,6 +24,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+from .usage_capture import PlanUsage
 from .capture.vision import captioned_images, earlier_frames
 from .compatible import CompatibleServer
 from .egress.catalog import DECISIONS_RATE, MODEL_CATALOG, UNAVAILABLE
@@ -803,6 +804,7 @@ class _SSEAdapter(BaseAdapter):
         frame_jpeg: bytes | None = None,
         on_fragment: Callable[[str], None] | None = None,
         on_usage: Callable[[int, int, int, int], None] | None = None,
+        capture: PlanUsage | None = None,
         before_send: Callable[[], None] | None = None,
         on_sent: Callable[[float, bool], None] | None = None,
         on_complete: Callable[[], None] | None = None,
@@ -831,22 +833,40 @@ class _SSEAdapter(BaseAdapter):
                 self._validate_destination(url)
                 if before_send:
                     before_send()
+                call = None
+                unsent = False
+
+                def mark_sent():
+                    nonlocal call
+                    if capture is not None and call is None:
+                        call = capture.sent(self.spec.full_name)
+
                 opened = False
                 sending_ns = time.monotonic_ns()
 
                 async def trace(event: str, _info: dict) -> None:
                     nonlocal opened
                     opened = opened or event == "connection.connect_tcp.started"
-                    if event.endswith(".send_request_body.complete") and on_sent:
-                        on_sent((time.monotonic_ns() - sending_ns) / 1e6, not opened)
+                    if event.endswith(".send_request_body.complete"):
+                        mark_sent()
+                        if on_sent:
+                            on_sent((time.monotonic_ns() - sending_ns) / 1e6, not opened)
 
                 try:
                     resp = await stack.enter_async_context(client.stream(
                         "POST", url, headers=headers, json=payload, extensions={"trace": trace}))
+                    mark_sent()  # A response proves submission even without transport tracing.
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                    unsent = True
+                    raise
                 except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
                     if not (keep and self.spec.vendor not in LOCAL_VENDORS and not opened and attempt == 0):
                         raise
                     retrying = True
+                finally:
+                    if capture is not None and call is None and not unsent:
+                        # No proof that bytes left. Never report a guessed inventory.
+                        capture.complete = False
                 if not retrying:
                     self._check_redirect(url, resp)
                     resp.raise_for_status()
@@ -898,6 +918,13 @@ class _SSEAdapter(BaseAdapter):
                             raise _EmptyReply("Planner disconnected before completion")
                         inputs, outputs = usage.get("input"), usage.get("output")
                         read, creation = usage.get("read", 0), usage.get("creation", 0)
+                        if (call is not None and usage.get("explicit_cache")
+                                and all(type(n) is int and n >= 0 for n in (inputs, outputs, read, creation))
+                                and read + creation <= inputs):
+                            call["model"] = _tier(self.spec.full_name, inputs)
+                            call["usage"] = dict(ordinary_input_tokens=inputs - read - creation,
+                                                 cache_read_input_tokens=read,
+                                                 cache_creation_input_tokens=creation, output_tokens=outputs)
                         if (on_usage and type(inputs) is int and inputs > 0
                                 and type(outputs) is int and outputs > 0
                                 and type(read) is int and type(creation) is int
@@ -992,6 +1019,9 @@ class OpenAICompatibleAdapter(_SSEAdapter):
                 details = reported.get("prompt_tokens_details") or {}
                 if isinstance(details, dict):
                     read = reported.get("prompt_cache_hit_tokens", 0) if self.spec.vendor == "deepseek" else 0
+                    usage["explicit_cache"] = ("cache_write_tokens" in details and (
+                        "cached_tokens" in details or
+                        (self.spec.vendor == "deepseek" and "prompt_cache_hit_tokens" in reported)))
                     usage.update(input=inputs, output=outputs, read=details.get("cached_tokens", read),
                                  creation=details.get("cache_write_tokens", 0))
 
@@ -1060,6 +1090,8 @@ class AnthropicAdapter(_SSEAdapter):
                     creation = reported.get("cache_creation") or {}
                     if (isinstance(creation, dict) and not creation.get("ephemeral_1h_input_tokens")
                             and creation.get("ephemeral_5m_input_tokens", counts[1]) == counts[1]):
+                        usage["explicit_cache"] = ("cache_creation_input_tokens" in reported
+                                                   and "cache_read_input_tokens" in reported)
                         usage.update(input=sum(counts), creation=counts[1], read=counts[2])
         elif chunk.get("type") == "message_delta" and isinstance(reported := chunk.get("usage"), dict):
             usage["output"] = reported.get("output_tokens")
@@ -1256,6 +1288,7 @@ class ModelRouter:
         self.subscription_provider_billing = subscription_provider_billing
         self.subscription_snapshot = subscription_snapshot
         self.subscription_audit = subscription_audit
+        self.usage_plan: ContextVar[PlanUsage | None] = ContextVar("usage_plan", default=None)
         self._task_route: ContextVar[int | None] = ContextVar("task_route", default=None)
         self.budget = budget or BudgetGuard()
         self.budget.subscription_plan = self.has_subscription
@@ -1306,6 +1339,7 @@ class ModelRouter:
     @contextmanager
     def task_scope(self, notes_company: str | None = None):
         """One task. A resumed task passes the company that already used its app notes."""
+        usage_token = self.usage_plan.set(None)
         token = self._task_route.set(0)
         tie = [notes_company]
         notes = self._notes_company.set(tie)
@@ -1313,6 +1347,7 @@ class ModelRouter:
             yield tie
         finally:
             self._notes_company.reset(notes)
+            self.usage_plan.reset(usage_token)
             self._task_route.reset(token)
 
     @property
@@ -1560,6 +1595,9 @@ class ModelRouter:
             }
             is_subscription = isinstance(adapter, SubscriptionPlannerAdapter)
             is_sse = isinstance(adapter, _SSEAdapter)
+            capture = self.usage_plan.get()
+            if capture is not None:
+                capture.pending += 1
             submitted = False
             output_chars = 0
             count = 0
@@ -1585,6 +1623,11 @@ class ModelRouter:
                     except Exception:
                         raise EgressViolation("Planner submission audit failed") from None
                 submitted = True
+                if capture is not None and not is_sse:
+                    if is_subscription:
+                        capture.sent(name)
+                    else:
+                        capture.complete = False
                 if managed_billing:
                     self.budget.provider_managed_attempts += 1
 
@@ -1646,7 +1689,7 @@ class ModelRouter:
                     source = adapter.stream_lines(
                         prompt=text, system=system, frame_jpeg=frame_jpeg,
                         before_send=before_prompt, on_fragment=fragment, on_usage=record_usage, on_sent=sent,
-                        on_complete=complete,
+                        on_complete=complete, **({"capture": capture} if capture is not None else {}),
                     )
                 else:
                     before_prompt()
@@ -1742,6 +1785,8 @@ class ModelRouter:
                 if is_sse and submitted and not rejected:
                     raise RuntimeError(f"Planner failed ({type(exc).__name__})") from None
             finally:
+                if capture is not None:
+                    capture.pending -= 1
                 timing["completed_ns"] = time.monotonic_ns()
                 self.last_timing = timing
 
