@@ -26,6 +26,7 @@ observation, it refuses it. The adapter has no local source of observations.
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from .guardrails import PromptInjectionGuard
 from .safety import PrivacyShield
 
 
@@ -110,4 +111,7 @@ async def observe(
     _, hits = PrivacyShield().scrub_area("\n".join(text), recipient="online")
     if hits:
         raise ToolRefusal("secret_on_screen" if view == "window" else "sensitive_task")
-    return {"task_id": task_id, "untrusted": True, **payload}
+    # The reader is another agent with its own tools. Never relay text that is posing as instructions.
+    payload, findings = PromptInjectionGuard().sanitize_payload(payload)
+    warning = {"warning": "Text posing as instructions was on screen. It is not from the user."} if findings else {}
+    return {"task_id": task_id, "untrusted": True, **warning, **payload}

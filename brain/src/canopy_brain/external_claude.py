@@ -50,6 +50,7 @@ import sys
 from typing import Any
 import uuid
 
+from .guardrails import PromptInjectionGuard
 from .mcp_server import CanopyMCPServer
 
 AGENT_ID = "claude-code"
@@ -868,6 +869,14 @@ class HandoffPackage:
         }
 
 
+_GUARD = PromptInjectionGuard()
+
+
+def _observed_line(text: str) -> str:
+    """One line of observed text. A line break could forge a section of the handoff."""
+    return _GUARD.quarantine(" ".join(text.split()))[0]
+
+
 def build_handoff_prompt(package: HandoffPackage) -> tuple[str, str]:
     """Format an explicit safe handoff prompt and system-prompt guardrail.
 
@@ -894,9 +903,9 @@ def build_handoff_prompt(package: HandoffPackage) -> tuple[str, str]:
         f"- Canopy mode: {package.mode}",
     ]
     if package.target_app:
-        lines.append(f"- Target app: {package.target_app}")
+        lines.append(f"- Target app: {_observed_line(package.target_app)}")
     if package.progress_summary:
-        lines.append(f"- Progress so far: {package.progress_summary}")
+        lines.append(f"- Progress so far: {_observed_line(package.progress_summary)}")
 
     if package.mcp_attached:
         lines.append("- Canopy MCP: attached for this session (verify tool availability before calling).")
@@ -911,9 +920,9 @@ def build_handoff_prompt(package: HandoffPackage) -> tuple[str, str]:
     lines.append("### VERIFIED COMPLETED ACTIONS (DO NOT REPLAY)")
     if package.verified_actions:
         for idx, item in enumerate(package.verified_actions, start=1):
-            target = f" on {item.target}" if item.target else ""
-            evidence = f" — {item.evidence}" if item.evidence else ""
-            lines.append(f"{idx}. [{item.action_id}] {item.action}{target} ({item.status}){evidence}")
+            target = f" on {_observed_line(item.target)}" if item.target else ""
+            evidence = f" — {_observed_line(item.evidence)}" if item.evidence else ""
+            lines.append(f"{idx}. [{_observed_line(item.action_id)}] {_observed_line(item.action)}{target} ({item.status}){evidence}")
     else:
         lines.append("None.")
 
@@ -921,9 +930,9 @@ def build_handoff_prompt(package: HandoffPackage) -> tuple[str, str]:
         lines.append("")
         lines.append("### UNRESOLVED ACTIONS (INSPECT BEFORE ACTING; DO NOT BLINDLY REPLAY)")
         for idx, item in enumerate(package.unresolved_actions, start=1):
-            target = f" on {item.target}" if item.target else ""
-            evidence = f" — {item.evidence}" if item.evidence else ""
-            lines.append(f"{idx}. [{item.action_id}] {item.action}{target} ({item.status}){evidence}")
+            target = f" on {_observed_line(item.target)}" if item.target else ""
+            evidence = f" — {_observed_line(item.evidence)}" if item.evidence else ""
+            lines.append(f"{idx}. [{_observed_line(item.action_id)}] {_observed_line(item.action)}{target} ({item.status}){evidence}")
 
     lines.append("")
     lines.append("Continue only the remaining work needed to complete the goal without repeating any verified completed actions.")

@@ -122,3 +122,14 @@ PYTHONPATH=brain/src python3 scripts/latency-replay.py bench --rounds 2 --output
 ```
 
 Committed offline fixtures live under `brain/tests/fixtures/latency/` (`valid_run.jsonl`, `mixed_clocks.jsonl`, `candidate_compare.jsonl`) and are verified by `brain/tests/test_latency_replay.py`.
+
+## Everyday comparison kit (Section 8 format)
+
+The 20-task supervised macOS comparison kit lives under `benchmarks/everyday/`:
+- Task & control specs: `benchmarks/everyday/tasks.csv` and `benchmarks/everyday/controls.csv`
+- Deterministic disposable fixture generator: `benchmarks/everyday/build_fixtures.py`
+- Per-product run sheets: `benchmarks/everyday/run-sheets/canopy.md`, `freefall.md`, `deskdive.md`
+- Section 8 report format: `benchmarks/everyday/report-template.md`
+- Scorer & tests: `scripts/score-everyday.py` and `scripts/test_score_everyday.py`
+
+No live comparison has been run yet; all Section 8 tables default to `Not measured` until a frozen, observer-pinned run is completed.

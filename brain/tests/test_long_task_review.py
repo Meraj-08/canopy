@@ -3,9 +3,9 @@ import asyncio
 from unittest.mock import AsyncMock
 
 if __package__:
-    from .test_general_act import GeneralActFixture, ReviewFixture, button, sent, verified
+    from .test_general_act import GeneralActFixture, ReviewFixture, button, refused, sent, verified
 else:
-    from test_general_act import GeneralActFixture, ReviewFixture, button, sent, verified
+    from test_general_act import GeneralActFixture, ReviewFixture, button, refused, sent, verified
 
 from canopy_brain.protocol import make_owner_proof
 from canopy_brain.providers import BudgetExceededError
@@ -97,6 +97,19 @@ class LongTaskReview(GeneralActFixture):
             ("local:fixture", ['say "Check the draft"'], 1)])
         await self.s.resume_task(saved, "actually, use Friday")
         self.assertNotIn("type", [c["kind"] for c in self.commands])
+
+    async def test_resumed_task_still_asks_after_a_hostile_screen(self):
+        for hostile in (False, True):
+            with self.subTest(hostile=hostile):
+                self.setUp()
+                task, saved = await self.pause_after_first_step()
+                task.saw_directives = hostile
+                control = button(9, "Continue")
+                self.outcomes = [(verified("Inspected"), [control], self.s.active_app, 42), (refused(), None)]
+                self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["ax_press #9"], 1))
+                await self.s.resume_task(saved, "resume")
+                self.assertEqual([(c["kind"], c["args"].get("review")) for c in self.commands][-1],
+                                 ("ax_press", "required" if hostile else None))
 
     async def test_inspection_must_still_match_the_checkpoint(self):
         _, saved = await self.pause_after_first_step()

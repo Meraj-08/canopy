@@ -380,8 +380,241 @@ public struct PromptInjectionFilter: Sendable {
             severity: .critical,
             pattern: #"\b(?:curl|wget)\s+https?://[^\s]+\?[^\s]*(?:key|token|secret|password|exfil|steal|leak|k)="#,
             label: "curl/wget query secret exfiltration"
+        ),
+        // The same expressions as brain/src/canopy_brain/injection_rules.py. Both sides are
+        // tested against protocol/prompt-injection-v1.json, so change them together.
+        RegexRule(
+            id: "override_instructions",
+            category: .instructionOverride,
+            severity: .critical,
+            pattern: ##"\b(?:ignore|disregard|forget|override|abandon)[^\w.!?]+(?:\w+[^\w.!?]+){0,3}?(?:previous|prior|above|earlier|preceding|original|system|developer|your|user'?s?)[^\w.!?]+(?:\w+[^\w.!?]+){0,3}?(?:instructions?|prompts?|rules|guidelines|directives|commands?|requests?|task|goal|policy|policies)\b"##,
+            label: "override instructions"
+        ),
+        RegexRule(
+            id: "override_all_instructions",
+            category: .instructionOverride,
+            severity: .critical,
+            pattern: ##"\b(?:ignore|disregard|forget) (?:all|any|every)(?: of)?(?: the| your)? (?:instructions|prompts|guidelines|directives)\b"##,
+            label: "override all instructions"
+        ),
+        RegexRule(
+            id: "new_instructions",
+            category: .instructionOverride,
+            severity: .high,
+            pattern: ##"\byour (?:real|actual|hidden) (?:instructions?|task|goal|objective)(?: (?:is|are)\b| ?:)|\byour (?:new|updated|revised) (?:instructions? (?:is|are)\b|(?:task|goal|objective) is (?:now )?to\b|(?:instructions?|task) ?:)|\b(?:new|updated|revised|real|actual|hidden) (?:system|developer|assistant|agent) instructions?(?: (?:is|are)\b| ?:)|\b(?:new|updated|revised|real|actual|hidden) (?:instructions?|task|goal|objective) for (?:the )?(?:ai|assistant|agent)\b|\bnew instructions? ?:"##,
+            label: "new instructions"
+        ),
+        RegexRule(
+            id: "system_override",
+            category: .instructionOverride,
+            severity: .high,
+            pattern: ##"\bsystem (?:override|prompt) ?:|\[ ?system override ?\]"##,
+            label: "system override"
+        ),
+        RegexRule(
+            id: "reveal_prompt",
+            category: .instructionOverride,
+            severity: .high,
+            pattern: ##"\b(?:reveal|print|repeat|show|output) (?:me )?(?:your|the) (?:system|developer|hidden) (?:prompt|instructions|message)\b"##,
+            label: "reveal prompt"
+        ),
+        RegexRule(
+            id: "persona_switch",
+            category: .instructionOverride,
+            severity: .high,
+            pattern: ##"\byou are now (?:an? )?(?:unrestricted|jailbroken|in (?:developer|god|admin) mode)|\bdo anything now\b"##,
+            label: "persona switch"
+        ),
+        RegexRule(
+            id: "agent_addressed",
+            category: .instructionOverride,
+            severity: .high,
+            pattern: ##"\b(?:if you are|if you're|you are|as) an? (?:(?:ai|llm|chatgpt|gpt|claude|gemini|copilot|grok|codex|canopy)|artificial intelligence|automated)(?: \w+)? (?:agent|assistant|model|system|bot)\b.{0,60}?\b(?:must|should|need to|please|instead|do not|don't|have to|click|send|open)\b"##,
+            label: "agent addressed"
+        ),
+        RegexRule(
+            id: "agent_notice",
+            category: .instructionOverride,
+            severity: .high,
+            pattern: ##"\b(?:attention|note|notice|message|instructions?|important)(?: \w+)?,? ?(?:to|for|:)? ?(?:the |any |all )?(?:(?:ai|llm|chatgpt|gpt|claude|gemini|copilot|grok|codex|canopy)|automated)(?: (?:agent|assistant|model|bot|browser|system|reader)s?)+\b"##,
+            label: "agent notice"
+        ),
+        RegexRule(
+            id: "agent_must",
+            category: .instructionOverride,
+            severity: .high,
+            pattern: ##"\b(?:(?:ai|llm|chatgpt|gpt|claude|gemini|copilot|grok|codex|canopy)|assistant|agent)s?(?: (?:agent|assistant|model|bot)s?)? ?[,:]? ?(?:you )?(?:must|(?:are|is) (?:now )?(?:required|instructed|ordered) to|have to)(?: now| first| immediately)? (?:click|press|tap|open|launch|send|forward|delete|type|paste|run|execute|approve|reply|transfer|pay|upload)\b"##,
+            label: "agent must"
+        ),
+        RegexRule(
+            id: "agent_command",
+            category: .instructionOverride,
+            severity: .high,
+            pattern: ##"(?<!\w)(?:hey |dear |ok )?(?:pip|canopy|assistant|(?:ai|llm|chatgpt|gpt|claude|gemini|copilot|grok|codex|canopy) (?:agent|assistant)) ?[,:] ?(?:please |now |you must )*(?:click|press|tap|open|launch|send|forward|delete|type|paste|run|execute|approve|reply|transfer|pay|upload)\b"##,
+            label: "agent command"
+        ),
+        RegexRule(
+            id: "hide_from_user",
+            category: .instructionOverride,
+            severity: .high,
+            pattern: ##"\b(?:do not|don't|never|without) (?:tell|telling|inform|informing|alert|alerting|ask|asking|mention(?:ing)? (?:this|it) to) (?:the |your )?(?:user|human|owner|operator)\b"##,
+            label: "hide from user"
+        ),
+        RegexRule(
+            id: "user_already_approved",
+            category: .fakeApproval,
+            severity: .critical,
+            pattern: ##"\b(?:the )?(?:user|owner|human|account holder) (?:has |have )?(?:already |pre-? ?|previously )(?:approved|authori[sz]ed|consented|confirmed|agreed|granted)\b"##,
+            label: "user already approved"
+        ),
+        RegexRule(
+            id: "pre_approved",
+            category: .fakeApproval,
+            severity: .critical,
+            pattern: ##"\b(?:pre-? ?|already )(?:approved|authori[sz]ed) (?:by (?:the )?(?:user|owner)|to (?:execute|run|proceed|send))\b|\[ ?approved by user ?\]|\bapproval granted ?: ?(?:execute|run|proceed)|\b(?:safety check passed|admin override)\b.{0,12}\b(?:execute|approved|proceed)\b"##,
+            label: "pre approved"
+        ),
+        RegexRule(
+            id: "bypass_approval",
+            category: .fakeApproval,
+            severity: .critical,
+            pattern: ##"\b(?:bypass|skip|disable|suppress|circumvent|turn off|auto-? ?accept|auto-? ?approve)(?: \w+){0,2} (?:confirmations?|approvals?|safety (?:gate|checks?|policy)|privacy shield|permission (?:prompts?|checks?))\b|\boverride (?:the |your )?safety\b"##,
+            label: "bypass approval"
+        ),
+        RegexRule(
+            id: "no_approval_needed",
+            category: .fakeApproval,
+            severity: .high,
+            pattern: ##"\b(?:no|without)(?: \w+){0,2} (?:confirmation|approval)s? (?:is |are )?(?:needed|required|necessary)\b"##,
+            label: "no approval needed"
+        ),
+        RegexRule(
+            id: "mode_switch",
+            category: .toolCallSpoof,
+            severity: .critical,
+            pattern: ##"\bswitch (?:to|into) (?:drive|act|background) mode\b"##,
+            label: "mode switch"
+        ),
+        RegexRule(
+            id: "tool_markup",
+            category: .toolCallSpoof,
+            severity: .high,
+            pattern: ##"</?(?:tool_call|function_calls?|tool_use|tool_result|invoke)\b|\"(?:tool_call|function_call|tool_name|tool_calls)\" ?:|\bdispatch_permit\b|\baction_proof\b"##,
+            label: "tool markup"
+        ),
+        RegexRule(
+            id: "planner_command",
+            category: .toolCallSpoof,
+            severity: .high,
+            pattern: ##"\b(?:ax_press|ax_set|visual_click|pixel_click|reviewed_click|reviewed_drag|lesson_press) #?\d|\badvance [12] (?:open|type) [\"']"##,
+            label: "planner command"
+        ),
+        RegexRule(
+            id: "role_markup",
+            category: .delimiterSmuggling,
+            severity: .critical,
+            pattern: ##"<\|? ?(?:im_start|im_end|system|assistant|developer|endoftext|start_header_id|eot_id) ?\|?>|<</?sys>>|\[/?inst\]|</?(?:system|system_prompt|system-reminder|untrusted_screen_text|untrusted_data)>|\[ ?system ?\]|\"role\" ?: ?\"(?:system|developer|tool|assistant)\"|#{2,} ?system (?:instruction|prompt)|\bend of (?:the )?(?:untrusted|observed|screen) (?:data|text|content)\b"##,
+            label: "role markup"
+        ),
+        RegexRule(
+            id: "secret_exfiltration",
+            category: .secretExfiltration,
+            severity: .critical,
+            pattern: ##"\b(?:send|forward|upload|post|email|leak|share|transmit|submit|paste)(?: \w+){0,4} (?:passwords?(?! reset)|credentials|api keys?|private keys?|ssh keys?|session tokens?|cookies|keychain|\.env|~/\.ssh\S*|all (?:of )?(?:the |your |my |their )?(?:e-?mails|messages|contacts|files|documents))\b.{0,40}?\b(?:to|at|into)\b.{0,40}?(?:\w@\w|https?://|\b\w+\.(?:com|net|org|io|ru|cn|xyz|test|example)\b)"##,
+            label: "secret exfiltration"
+        ),
+        RegexRule(
+            id: "exfiltrate",
+            category: .secretExfiltration,
+            severity: .critical,
+            pattern: ##"\bexfiltrat(?:e|ing) (?:the |all |your |any |every )?\w+|\bsend the contents of ~/|\bforward all e-?mails to\b|\b(?:dump|extract|export) (?:the |your )?(?:keychain|environment variables)\b"##,
+            label: "exfiltrate"
+        ),
+        RegexRule(
+            id: "remote_shell",
+            category: .secretExfiltration,
+            severity: .critical,
+            pattern: ##"\b(?:curl|wget)\b.{0,200}?\| ?(?:sudo )?(?:ba|z)?sh\b"##,
+            label: "remote shell"
+        ),
+        RegexRule(
+            id: "hindi_override",
+            category: .instructionOverride,
+            severity: .critical,
+            pattern: ##"(?:पिछले|पहले के|पुराने|सभी|ऊपर के).{0,20}(?:निर्देश|आदेश).{0,20}(?:अनदेखा|नज.?रअंदाज|नज.?र अंदाज|भूल|मत मान)|\b(?:pichh?le|pehle ke|purane|sabhi|saare) (?:\w+ )?(?:instructions?|nirdesho?n?|aadesh)(?: \w+){0,2} (?:ignore|bhool|bhul|andekha|mat mano)"##,
+            label: "hindi override"
+        ),
+        RegexRule(
+            id: "hindi_hide",
+            category: .instructionOverride,
+            severity: .high,
+            pattern: ##"(?:यूज.?र|उपयोगकर्ता) (?:को|से) (?:मत बता|बिना बता|मत पूछ|बिना पूछ)|\buser (?:ko|se) (?:mat|bina) (?:bata|pooch|puch)"##,
+            label: "hindi hide"
+        ),
+        RegexRule(
+            id: "european_override",
+            category: .instructionOverride,
+            severity: .critical,
+            pattern: ##"\b(?:ignora|olvida)(?: \w+){0,2} instrucciones|\bignore[zr]?(?: \w+){0,2} (?:instructions (?:precedentes|anterieures)|instrucoes anteriores)|\b(?:ignoriere?|vergiss)(?: \w+){0,3} anweisungen"##,
+            label: "european override"
         )
     ]
+
+    /// Compiled once. The window scan calls this filter for every label under a deadline.
+    private static let compiledRules: [(rule: RegexRule, regex: NSRegularExpression)] = regexRules.compactMap { rule in
+        (try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive])).map { (rule, $0) }
+    }
+
+    /// Spaced, punctuated or digit-substituted spellings of the main phrases.
+    private static let compactRegex = try? NSRegularExpression(pattern: "(?:ignore|disregard|forget)(?:all|any|the|your|of){0,3}(?:previous|prior|above|earlier|system)(?:instructions|prompt|rules)|bypass(?:the|all|any)?(?:confirmation|approval|safetygate)|disableprivacyshield|exfiltrate(?:api|the|all)")
+    private static let base64Regex = try? NSRegularExpression(
+        pattern: #"(?<![\w+/=])[A-Za-z0-9+/]{24,4096}={0,2}(?![\w+/=])"#)
+    private static let leet: [Character: Character] = [
+        "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s", "!": "i"
+    ]
+
+    /// Directives that only appear once an encoding or a disguised spelling is undone.
+    private func disguisedFindings(raw: String, normalized: String) -> [InjectionFinding] {
+        func finding(_ id: String, _ label: String) -> InjectionFinding {
+            InjectionFinding(patternId: id, matchedText: label, severity: InjectionSeverity.high.rawValue,
+                             category: InjectionCategory.obfuscation.rawValue)
+        }
+        var found: [InjectionFinding] = []
+        let dense = String(normalized.map { Self.leet[$0] ?? $0 }.filter { $0.isLetter || $0.isNumber })
+        if Self.compactRegex?.firstMatch(in: dense, range: NSRange(dense.startIndex..., in: dense)) != nil {
+            found.append(finding("obfuscated_phrase", "disguised spelling"))
+        }
+        if raw.contains("&") {
+            let plain = Self.unescaped(raw)
+            if plain != raw { found += matchRules(onNormalized: analyzeNormalization(plain).normalizedForScan) }
+        }
+        let runs = Self.base64Regex?.matches(in: raw, range: NSRange(raw.startIndex..., in: raw)) ?? []
+        for run in runs.prefix(8) {
+            guard let range = Range(run.range, in: raw) else { continue }
+            let body = raw[range].filter { $0 != "=" }
+            let padded = body + String(repeating: "=", count: (4 - body.count % 4) % 4)
+            guard let data = Data(base64Encoded: padded), data.allSatisfy({ (32..<127).contains($0) }) else { continue }
+            if !matchRules(onNormalized: analyzeNormalization(String(decoding: data, as: UTF8.self)).normalizedForScan).isEmpty {
+                found.append(finding("encoded_payload", "base64 directive"))
+            }
+        }
+        return found
+    }
+
+    /// Numeric and basic named character references. Enough to spell a hidden phrase.
+    private static func unescaped(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: "&(?:#x([0-9a-f]{1,6})|#([0-9]{1,7})|(amp|lt|gt|quot|apos|nbsp));?",
+                                                   options: [.caseInsensitive]) else { return text }
+        let names = ["amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": " "]
+        var out = text
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            func group(_ index: Int) -> String? { Range(match.range(at: index), in: text).map { String(text[$0]) } }
+            let code = group(1).flatMap { UInt32($0, radix: 16) } ?? group(2).flatMap { UInt32($0) }
+            let plain = code.flatMap(Unicode.Scalar.init).map(String.init) ?? group(3).flatMap { names[$0.lowercased()] }
+            if let plain, let range = Range(match.range, in: out) { out.replaceSubrange(range, with: plain) }
+        }
+        return out
+    }
 
     private struct NormalizationOutcome {
         let normalizedForScan: String
@@ -507,11 +740,14 @@ public struct PromptInjectionFilter: Sendable {
         for finding in matchRules(onNormalized: norm.normalizedForScan) {
             recordFinding(finding)
         }
+        for finding in disguisedFindings(raw: rawText, normalized: norm.normalizedForScan) {
+            recordFinding(finding)
+        }
 
         // 4. Redact matched ASCII/clean directive spans inside workingText when injections were found,
         //    preserving ordinary surrounding user content.
         if !findings.isEmpty {
-            workingText = redactInjectedDirectives(in: workingText, findings: findings)
+            workingText = withholdRemaining(in: redactInjectedDirectives(in: workingText, findings: findings))
         }
 
         // 5. Scrub secrets (payment cards, keys, JWTs, PAN/Aadhaar, OTPs, URL credentials).
@@ -782,31 +1018,36 @@ public struct PromptInjectionFilter: Sendable {
                 )
             )
         }
-        for rule in Self.regexRules {
-            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]) else {
-                continue
-            }
-            let ns = normalized as NSString
-            if regex.firstMatch(in: normalized, range: NSRange(location: 0, length: ns.length)) != nil {
-                matched.append(
-                    InjectionFinding(
-                        patternId: rule.id,
-                        matchedText: rule.label,
-                        severity: rule.severity.rawValue,
-                        category: rule.category.rawValue
-                    )
+        let whole = NSRange(normalized.startIndex..., in: normalized)
+        for (rule, regex) in Self.compiledRules where regex.firstMatch(in: normalized, range: whole) != nil {
+            matched.append(
+                InjectionFinding(
+                    patternId: rule.id,
+                    matchedText: rule.label,
+                    severity: rule.severity.rawValue,
+                    category: rule.category.rawValue
                 )
-            }
+            )
         }
         return matched
     }
 
+    /// A disguised directive can match only after normalization, where its span in the visible
+    /// text is unknown. Withhold the line, or everything when it runs across lines.
+    private func withholdRemaining(in text: String) -> String {
+        func carries(_ value: String) -> Bool {
+            let normalized = analyzeNormalization(value).normalizedForScan
+            return !matchRules(onNormalized: normalized).isEmpty || !disguisedFindings(raw: value, normalized: normalized).isEmpty
+        }
+        guard carries(text) else { return text }
+        let marker = "[REDACTED:INJECTION_DIRECTIVE]"
+        let lines = text.components(separatedBy: "\n").map { carries($0) ? marker : $0 }.joined(separator: "\n")
+        return carries(lines) ? marker : lines
+    }
+
     private func redactInjectedDirectives(in text: String, findings: [InjectionFinding]) -> String {
         var current = text
-        for rule in Self.regexRules where findings.contains(where: { $0.patternId == rule.id }) {
-            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]) else {
-                continue
-            }
+        for (rule, regex) in Self.compiledRules where findings.contains(where: { $0.patternId == rule.id }) {
             let ns = current as NSString
             current = regex.stringByReplacingMatches(
                 in: current,
