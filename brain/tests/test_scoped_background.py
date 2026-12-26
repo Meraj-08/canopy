@@ -70,14 +70,12 @@ class ScopedBackgroundTests(ReviewFixture):
         await self.status("stale")
         self.assertIsNone(self.session.desktop.pending)
 
-    async def test_other_app_gets_no_source_context_or_approval(self):
-        source = await self.literal()
+    async def fresh_connection(self, app):
         other = ReviewFixture()
         other.incoming, other.outgoing = asyncio.Queue(), asyncio.Queue()
         other.handle = asyncio.create_task(self.server.handle_connection(other))
         self.addAsyncCleanup(other.close)
         other.sid = None
-        app = "com.example.notes"
         options = self.options | {"target_app": app}
         other.post("session.create", owner_nonce="other", **options,
                    owner_proof=make_owner_proof(self.owner_token, "other"))
@@ -88,6 +86,12 @@ class ScopedBackgroundTests(ReviewFixture):
         other.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
         other.field = dict(self.field, label="Second field")
         other.post("ax.elements", active_app=app, elements=[other.field], scope_id=str(uuid4()))
+        return other
+
+    async def test_other_app_gets_no_source_context_or_approval(self):
+        source = await self.literal()
+        app = "com.example.notes"
+        other = await self.fresh_connection(app)
         other.post("input.text.append", text="Type Second goal")
         await other.read("task.started")
         pending = (await other.read("confirm.request")).data
@@ -118,6 +122,32 @@ class ScopedBackgroundTests(ReviewFixture):
         self.assertFalse(task.resumable)
         self.assertFalse(self.server.paused)
         self.assertIsNone(self.session.desktop.pending)
+
+    async def test_pause_during_review_cannot_leave_a_resumable_edit(self):
+        key = await self.literal()
+        task, = self.session.tasks.values()
+        self.post("task.pause")
+        self.assertEqual((await self.read("error")).data["code"], "inactive")
+        self.approve(key)
+        await self.close()
+        self.assertFalse(task.resumable)
+        self.assertFalse(self.server.paused)
+        self.assertEqual(task.commands_dispatched, 0)
+        self.assertIsNone(self.session.desktop.pending)
+
+    async def test_fresh_connection_cannot_replay_an_unresolved_dispatch(self):
+        self.approve(await self.literal())
+        await self.read("action.execute")
+        task, = self.session.tasks.values()
+        await self.close()  # The native receipt never arrived.
+        self.assertFalse(task.resumable)
+        self.assertFalse(self.server.paused)
+        fresh = await self.fresh_connection(APP)
+        fresh.post("task.resume", resume_id=task.resume_id)
+        self.assertEqual((await fresh.read("error")).data["code"], "inactive")
+        self.assertFalse(fresh.session.tasks)
+        self.assertIsNone(fresh.session.desktop.pending)
+        fresh.session.router.stream_plan.assert_not_awaited()
 
     async def test_missing_window_identity_stops_the_session(self):
         self.post("ax.elements", active_app=APP, scope_id=None, elements=[])
