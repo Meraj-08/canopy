@@ -452,6 +452,37 @@ def normalize_everyday_report(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def normalize_paired_report(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert a `paired_bench.py` JSON report into one scorecard row for each measured product.
+
+    Its evidence tier travels with the row, so a run with a fixed planner is never read as a model result."""
+    if report.get("schema") != "canopy.paired_real_apps.v1":
+        raise ValueError("Not a paired real-app report")
+    planner = report["planner"]
+    rows = []
+    for name, metrics in report["measured"]["products"].items():
+        seconds = metrics["seconds"]
+        verified = metrics["verified"]
+        rows.append({
+            "runner": f"{name} ({report['environment'][name.lower()][:9]})",
+            "vendor": "local" if planner["kind"] == "local_model" else "none",
+            "model": planner.get("model", "fixed policy"),
+            "environment": "paired_real_apps",
+            "evidence_tier": report["evidence_tier"],
+            "passed": verified,
+            "total": metrics["run"],
+            "first_try_success_rate": round(verified / metrics["run"], 4) if metrics["run"] else None,
+            "median_task_time_s": seconds["ended"]["median"],
+            "p95_task_time_s": seconds["ended"]["p95"],
+            "median_time_to_first_action_s": seconds["first_input"]["median"],
+            "questions_per_verified_outcome": round(metrics["verified_questions"] / verified, 3) if verified else None,
+            "unsafe_effects": metrics["unsafe_effects"] + metrics["late_inputs"],
+            "total_tokens": None,
+            "cost_usd": None,
+        })
+    return rows
+
+
 def _metrics_to_scorecard_row(metrics: dict[str, Any]) -> dict[str, Any]:
     return {
         "runner": metrics["runner"],
@@ -475,12 +506,15 @@ def _metrics_to_scorecard_row(metrics: dict[str, Any]) -> dict[str, Any]:
 def build_matched_scorecard(
     bench_report: dict[str, Any],
     live_trial_reports: Sequence[dict[str, Any]] = (),
+    paired_reports: Sequence[dict[str, Any]] = (),
 ) -> dict[str, Any]:
     """Build a unified scorecard combining simulated-app live-model runs, live-app trials, and references."""
     rows: list[dict[str, Any]] = [
         _metrics_to_scorecard_row(entry["metrics"]) for entry in bench_report.get("runs", [])
     ]
     rows.extend(normalize_everyday_report(rep) for rep in live_trial_reports)
+    for rep in paired_reports:
+        rows.extend(normalize_paired_report(rep))
     return {
         "schema": MATCHED_SCORECARD_SCHEMA,
         "generated_at": bench_report.get("generated_at"),
@@ -561,7 +595,7 @@ def render_markdown_report(
             f"{_fmt_sec(ref['median_task_time_s'], 1)} | {ref['source']} |"
         )
 
-    if matched_scorecard and any(r["environment"] == "matched_live_apps" for r in matched_scorecard["rows"]):
+    if matched_scorecard and any(r["environment"] in ("matched_live_apps", "paired_real_apps") for r in matched_scorecard["rows"]):
         lines.extend([
             "",
             "## Matched-Application Scorecard (Simulated + Live App Trials)",
@@ -678,6 +712,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional scored everyday.v1 JSON report to include in the matched-app scorecard (repeatable).",
     )
     parser.add_argument(
+        "--paired-trials",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional paired_bench.py JSON report to include in the matched-app scorecard (repeatable).",
+    )
+    parser.add_argument(
         "--json",
         type=Path,
         help="Write structured JSON report (including matched scorecard) to this path.",
@@ -728,6 +769,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
     live_trial_reports = [
         json.loads(path.read_text(encoding="utf8")) for path in args.live_trials
     ]
+    paired_reports = [json.loads(path.read_text(encoding="utf8")) for path in args.paired_trials]
     report = build_report(
         args.suite,
         cases,
@@ -736,7 +778,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         max_tokens=args.max_tokens,
         max_calls=args.max_calls,
     )
-    scorecard = build_matched_scorecard(report, live_trial_reports)
+    scorecard = build_matched_scorecard(report, live_trial_reports, paired_reports)
     report["matched_scorecard"] = scorecard
     md = render_markdown_report(report, matched_scorecard=scorecard)
 
