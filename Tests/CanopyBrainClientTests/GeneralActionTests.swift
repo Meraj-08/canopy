@@ -254,6 +254,37 @@ struct GeneralActionTests {
         #expect(app.writes == 0)
     }
 
+    /// The focus ring moves at once. The real result appears only after `delay`.
+    @Test(arguments: [600, 1500])
+    func aSlowAppIsReadOnlyAfterTheFullWaitAndNeverCalledVerified(delay: Int) async throws {
+        let gate = try gate()
+        let revision = try #require(gate.activeRevision)
+        try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+        var pressed: ContinuousClock.Instant?, writes = 0
+        func screen() -> Int { pressed.map { ContinuousClock.now - $0 >= .milliseconds(delay) ? 2 : 1 } ?? 0 }
+        let result = gate.endCommand(await GeneralAction.perform(try action(), authority: gate, risk: .run,
+            confirm: nil, current: { true }, recheck: { .run },
+            write: { writes += 1; pressed = .now; return .delivered },
+            effect: { screen() == 0 ? .none : .changed },
+            evidence: "Pressed."))
+        let waited = ContinuousClock.now - (try #require(pressed))
+        // The next step is planned from what is on screen at this moment.
+        if delay < 1200 { #expect(screen() == 2, "The next step would be planned from the old screen") }
+        #expect(waited >= .milliseconds(1200))
+        #expect(writes == 1)
+        #expect(result.dispatchCertainty == .dispatched && !result.verified && result.changeObserved)
+        #expect(result.message == "Sent, not verified")
+    }
+
+    @Test func appResponseIsSentOnlyWhenMeasured() async throws {
+        let app = App()
+        let silent = try await run(app)
+        #expect(silent.appResponseMs == nil && silent.wire(id: "c")["app_response_ms"] == nil)
+        app.effect = .verified("Matched")
+        let seen = try await run(app)
+        #expect(try #require(seen.wire(id: "c")["app_response_ms"] as? Double) >= 0)
+    }
+
     @Test func expiredEditLeaseCannotWriteAfterApproval() async throws {
         let app = App()
         app.risk = .ask("Replace text?")

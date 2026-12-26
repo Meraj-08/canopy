@@ -106,6 +106,8 @@ public struct DesktopResult: Sendable, Equatable {
     /// Something in the app changed after a dispatched input. Not proof of the goal.
     public let changeObserved: Bool
     var approved = false
+    /// Measured from sending the input to first seeing the app change. Nil when it was not measured.
+    var appResponseMs: Double?
 
     init(ok: Bool, verified: Bool, message: String, evidence: String, retryable: Bool,
          partialChange: Bool = false, dispatchCertainty: DispatchCertainty = .possiblySent,
@@ -163,6 +165,7 @@ public struct DesktopResult: Sendable, Equatable {
         ]
         if dispatchCertainty == .dispatched { data["change_observed"] = changeObserved }
         if approved { data["approved"] = true }
+        if let appResponseMs { data["app_response_ms"] = (appResponseMs * 10).rounded() / 10 }
         return data
     }
 }
