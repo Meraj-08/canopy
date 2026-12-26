@@ -134,6 +134,8 @@ class LoopbackSession:
                         raise RuntimeError("Local model error")
                     elif current and event.get("response_id") == current:
                         parsed = self._bridge.handle_server_event(event, event_generation=generation)
+                        if parsed["kind"] == "cancelled":
+                            raise InterruptedError("Local response cancelled")
                         if parsed["kind"] == "text" and parsed["source"] == "text":
                             size += len(parsed["text"])
                             if size > 32768:

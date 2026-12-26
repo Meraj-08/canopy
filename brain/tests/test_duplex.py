@@ -28,6 +28,11 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
                         continue
                     response = dict(event["response"], id=str(len(self.events)))
                     await ws.send(json.dumps(dict(type="response.created", response=response)))
+                    if self.cancel:
+                        key = "stale" if self.cancel == "stale" else response["id"]
+                        await ws.send(json.dumps(dict(type="response.cancelled", response_id=key)))
+                        if self.cancel == "silent":
+                            continue
                     if self.interrupt:
                         await ws.send(json.dumps(dict(type="input_audio_buffer.speech_started")))
                     for kind, key in [("text", "stale"), ("audio", response["id"]), ("text", response["id"])]:
@@ -35,6 +40,7 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
                     response["status"] = "completed"
                     await ws.send(json.dumps(dict(type="response.done", response=response)))
 
+        self.cancel = None
         self.interrupt = False
         self.block = False
         server = await self.enterAsyncContext(websockets.serve(handle, "127.0.0.1", 0))
@@ -86,6 +92,23 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await session.turn("two", emit)
         emit.assert_not_awaited()
+
+    async def test_cancelled_response_closes_even_without_done_and_blocks_late_text(self):
+        for self.cancel in ("silent", "late"):
+            emit = AsyncMock()
+            async with LoopbackSession(self.port, "fixture") as session:
+                with self.assertRaises(InterruptedError):
+                    await asyncio.wait_for(session.turn("one", emit), 2)
+                with self.assertRaises(RuntimeError):
+                    await session.turn("two", emit)
+            emit.assert_not_awaited()
+
+    async def test_stale_cancellation_does_not_stop_current_response(self):
+        self.cancel = "stale"
+        emit = AsyncMock()
+        async with LoopbackSession(self.port, "fixture") as session:
+            await session.turn("one", emit)
+        emit.assert_awaited_once_with("ok")
 
     async def test_two_cli_turns_share_one_socket(self):
         import sys
