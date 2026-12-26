@@ -1,7 +1,7 @@
 """The small contract between the hosted live session and its neighbours.
 
-`LiveBridge` (live.py) is the only implementation. Everything here is display or advice:
-no value that crosses this boundary can execute, approve or widen a desktop action.
+Verdicts and conversation are display or advice only. The separate scoped planner
+contract in planning.py shares the same window identity and cannot authorize input.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ LIVE_PROVIDER = "openai-realtime:gpt-realtime-2.1"
 
 @dataclass(frozen=True, slots=True)
 class LiveScope:
-    """What one hosted conversation may know about. Any difference starts an empty one."""
+    """What one scoped connection may know about. Any difference starts an empty one."""
 
     app_id: str
     window_id: int | None

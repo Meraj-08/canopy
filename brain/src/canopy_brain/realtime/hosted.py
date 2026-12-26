@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..egress.policy import EgressPolicy
-from ..providers import BudgetGuard, BudgetReservation
+from ..providers import BudgetGuard, BudgetReservation, InterruptedPlannerReply
 from .base import RealtimeSessionPolicy, RealtimeStreamBridge
 from .live_contract import LivePicture
 from .openai_realtime import OpenAIRealtimeClient
@@ -77,6 +77,7 @@ class _Turn:
     # Pictures this turn refers to. They stay on the server until it ends.
     items: list[str] = field(default_factory=list)
     events: set[str] = field(default_factory=set)
+    planning: bool = False
     sent: bool = False
     abandoned: bool = False
     response_id: str | None = None
@@ -253,7 +254,7 @@ class HostedSession:
 
     async def turn(self, text: str, *, pictures: Sequence[LivePicture] = (), instructions: str | None = None,
                    remember: bool = False, max_output: int = MAX_OUTPUT_TOKENS,
-                   on_text: Callable[[str], None] | None = None,
+                   on_text: Callable[[str], None] | None = None, proposal_timeout_s: float | None = None,
                    still_current: Callable[[], bool] = lambda: True) -> str:
         """One written reply. Cancelling the caller cancels the reply at the provider.
 
@@ -263,11 +264,24 @@ class HostedSession:
         if not self.usable:
             raise HostedSessionError("Live session unavailable")
         # The owner records the upper bound before anything billable is sent.
+        # Isolated planner instructions and AX snapshots can be longer than
+        # the bounded conversation. Reserve for their full text before writing.
+        allowance = MAX_INPUT_TOKENS
+        planning = proposal_timeout_s is not None
+        limit = self._limit_usd()
+        if planning:
+            if remember or not instructions or on_text:
+                raise ValueError("Planner turns must be isolated and complete")
+            allowance = max(allowance, len(instructions.encode()) + len(text.encode()) + 1024 * len(pictures))
+            # Only exhaustion of the live share permits ordinary planner fallback.
+            # A declined spend record or exhausted task budget must propagate.
+            cost = self.budget.estimate_usd(f"live:{VENDOR}:{self.model}", allowance, max_output)
+            if limit is not None and self.budget.committed_to(VENDOR) + cost > limit + 1e-12:
+                raise HostedSessionError("Live allowance used up")
         reservation = await self.budget.reserve_recorded(
-            VENDOR, MAX_INPUT_TOKENS, max_output, model=self.model, role="live",
-            vendor_limit_usd=self._limit_usd())
+            VENDOR, allowance, max_output, model=self.model, role="live", vendor_limit_usd=limit)
         self.reservations.append(reservation)
-        turn = _Turn(reservation, still_current, asyncio.get_running_loop().create_future(), on_text)
+        turn = _Turn(reservation, still_current, asyncio.get_running_loop().create_future(), on_text, planning=planning)
         try:
             if not self.usable or not still_current():
                 raise HostedSessionError("The window changed before sending")
@@ -287,9 +301,14 @@ class HostedSession:
             events.append({"type": "response.create", "event_id": _event_id(), "response": response})
             turn.events.update(event["event_id"] for event in events)
             self._queue(*events, turn=turn)
-            reply = await turn.done
-        except BaseException:
+            async with asyncio.timeout(proposal_timeout_s):
+                reply = await turn.done
+        except BaseException as exc:
             self._abandon(turn)
+            if planning and isinstance(exc, (TimeoutError, HostedSessionError)):
+                if turn.text:
+                    raise InterruptedPlannerReply("Incomplete live proposal") from None
+                raise HostedSessionError("Live proposal unavailable") from None
             raise
         self.answers += remember
         self.reply_ms.append((time.monotonic() - turn.started) * 1000)
@@ -332,6 +351,9 @@ class HostedSession:
             response = event.get("response") or {}
             turn = self._turns.get((response.get("metadata") or {}).get("turn"))
             if turn and turn.response_id is None and isinstance(response.get("id"), str):
+                if any(other.response_id == response["id"] for other in self._turns.values()):
+                    self.revoke("duplicate_response")
+                    return
                 turn.response_id = response["id"]
                 if turn.abandoned:
                     self._queue(self._cancel(turn.response_id))
@@ -343,6 +365,10 @@ class HostedSession:
         turn = next((t for t in self._turns.values()
                      if t.response_id and t.response_id == event.get("response_id")), None)
         if turn is None or turn.abandoned:
+            return
+        if turn.planning and ("function_call" in kind or "audio" in kind
+                              or (event.get("item") or {}).get("type") == "function_call"):
+            self._fail(turn, "Unexpected live output")
             return
         parsed = self.bridge.handle_server_event(event)
         if parsed["kind"] == "text" and parsed.get("source") == "text":
@@ -370,6 +396,10 @@ class HostedSession:
                          if t.response_id and t.response_id == response.get("id")), None)
         if turn is None:
             return
+        if turn.planning and (not turn.response_id or response.get("id") != turn.response_id
+                              or (response.get("metadata") or {}).get("turn") != turn.tag):
+            self._fail(turn, "Mismatched live response")
+            return
         self._turns.pop(turn.tag, None)
         usage = response.get("usage") or {}
         inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
@@ -380,6 +410,21 @@ class HostedSession:
             self.budget.mark_usage_unknown(turn.reservation)
         if turn.done.done():
             return
+        if turn.planning and "output" in response:
+            # The completed output must agree with the text deltas. Reject
+            # extra messages, tool calls or other modalities in the envelope.
+            output = response["output"]
+            if not isinstance(output, list) or not all(isinstance(item, dict) for item in output):
+                self._fail(turn, "Invalid live output")
+                return
+            messages = [item for item in output if item.get("type") != "reasoning"]
+            if (len(messages) != 1 or messages[0].get("type") != "message"
+                    or messages[0].get("role") != "assistant"
+                    or not isinstance(parts := messages[0].get("content"), list) or len(parts) != 1
+                    or not isinstance(parts[0], dict) or parts[0].get("type") != "output_text"
+                    or parts[0].get("text") != turn.text):
+                self._fail(turn, "Unexpected live output")
+                return
         if response.get("status") == "completed" and turn.text.strip():
             turn.done.set_result(turn.text)
         else:
