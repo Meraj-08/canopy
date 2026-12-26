@@ -24,23 +24,47 @@ public enum LiveView {
     }
 
     /// Whether words typed during a task ask about it. Anything that could be a new instruction is not a question.
+    /// A missed question only pauses the task. A missed instruction would be ignored.
     public static func isQuestion(_ text: String) -> Bool {
-        let clean = text.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            .replacing(#/^(?:(?:hey|ok|okay) )?(?:pip|canopy)[,.:! ]+/#, with: "")
-        guard !clean.isEmpty, text.unicodeScalars.count <= maxQuestion else { return false }
-        let action = #/\b(?:open|type|write|click|press|go to|switch|select|scroll|close|save|use|make|move|put|add|delete|remove|send|change|set|draw|replace|undo|start|stop|launch|kholo|karo|likho|kar do|likh do|khol do)\b|खोलो|करो|लिखो|कर दो|खोल दो|लिख दो/#
-        // A question followed by an instruction is an instruction.
-        let parts = clean.split(omittingEmptySubsequences: true, whereSeparator: { "?？.!।;".contains($0) })
-        if parts.dropFirst().contains(where: { $0.contains(action) }) { return false }
-        if clean.contains(#/\bthen (?:please )?(?:open|type|write|click|press|go|switch|select|scroll|close|save|use|make|move|put|add|delete|remove|send|change|set|draw|replace)\b/#) { return false }
+        let clean = text.lowercased().replacing("’", with: "'").replacing(#/\s*\n\s*/#, with: "; ")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            .replacing(#/^(?:(?:hey|ok|okay)[, ]+)?(?:pip|canopy)[,.:! ]+/#, with: "")
+        guard !clean.isEmpty, text.unicodeScalars.count <= maxQuestion, !hasFollowUpInstruction(clean) else { return false }
         // "Can you…" asks for work unless it asks for words. "What about blue?" suggests a change.
         if clean.contains(#/^(?:can|could|would|will) (?:you|we|pip)\b/#) {
             return clean.contains(#/^(?:can|could|would|will) (?:you|we|pip) (?:please )?(?:see|tell me|explain|describe)\b/#)
         }
-        if clean.contains(#/^(?:please|how about|what about|what if|why not|why don['’]?t (?:you|we))\b/#) { return false }
-        if clean.contains(#/^(?:what|what['’]s|whats|why|how|where|where['’]s|which|who|who['’]s|is|are|am|was|were|did|does|has|do you|do i|have you|should i|kya|kyu|kyun|kyon|kaise|kahan|kaun|kitna|kitne|kitni|kab)\b/#) { return true }
+        if clean.contains(#/^(?:please|how about|what about|what if|why not|why don't (?:you|we))\b/#) { return false }
+        if clean.contains(#/^(?:what|what's|whats|why|how|where|where's|which|who|who's|is|are|am|was|were|did|does|has|do you|do i|have you|should i|kya|kyu|kyun|kyon|kaise|kahan|kaun|kitna|kitne|kitni|kab)\b/#) { return true }
         if clean.contains(#/^(?:क्या|क्यों|कैसे|कहाँ|कहां|कौन|कितना|कितने|कितनी|कब)(?: |[?？]|$)/#) { return true }
-        return (clean.hasSuffix("?") || clean.hasSuffix("？")) && !clean.contains(action)
+        return (clean.hasSuffix("?") || clean.hasSuffix("？")) && !names(action, in: clean)
+    }
+
+    private static let hindi = #"(?:\b(?:kholo|karo|likho|bhejo|hatao|kar do|likh do|khol do)\b|खोलो|करो|लिखो|भेजो|हटाओ|कर दो|खोल दो|लिख दो)"#
+    private static let action = #"(?:\b(?:open|type|write|click|press|go to|switch|select|scroll|close|save|use|make|move|put|add|delete|remove|send|change|set|draw|replace|undo|start|stop|launch)\b|"# + hindi + ")"
+    /// The start of a follow-up instruction. The second group is too common inside a question to look for anywhere else.
+    private static let instruction = #"(?:(?:and|but|so|or|then|also|now|just|instead|please|ok|okay|pip|canopy|aur|phir|और|फिर)[ ,]+)*(?:"# + action
+        + #"|\b(?:go|try|run|do(?! (?:you|i|we|they)\b)|don't|let's|create|copy|paste|cut|rename|export|import|insert|play|pause|resume|skip|continue|find|search|turn|increase|decrease|resize|rotate|crop|drag|drop|fill|enter|submit|share|download|upload|install|quit|cancel|keep|show|give|tell)\b)"#
+
+    private static func names(_ pattern: String, in text: some StringProtocol) -> Bool {
+        text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// "Is it done, please open Safari" asks and then instructs. "How do I open this myself?" only asks.
+    private static func hasFollowUpInstruction(_ clean: String) -> Bool {
+        let sentences = clean.replacing(". ", with: "; ").split(whereSeparator: { "?？!।;".contains($0) })
+        // A new sentence with any action in it is an instruction.
+        if sentences.dropFirst().contains(where: { names(action, in: $0) || names("^ ?" + instruction, in: $0) }) { return true }
+        return sentences.contains { sentence in
+            let later = sentence.split(whereSeparator: { ",，、:–—".contains($0) }).dropFirst()
+            // English puts the action first, Hindi last.
+            if later.contains(where: { names("^ ?" + instruction, in: $0) || names(hindi + " ?$", in: $0) }) { return true }
+            if names(#"(?:\b(?:please|then|phir)|फिर) "# + instruction, in: sentence) { return true }
+            // "Is it done and open Safari". But "Did you open Notes and type it?" already asks about an action.
+            guard let joined = sentence.range(of: #"(?:\b(?:and|but|so|aur)|और) "# + instruction, options: .regularExpression)
+            else { return false }
+            return !names(action, in: sentence[..<joined.lowerBound])
+        }
     }
 }
 
