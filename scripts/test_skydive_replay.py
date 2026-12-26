@@ -106,6 +106,59 @@ class ReplayTests(unittest.TestCase):
             self.assertFalse(report["gate"]["ready_for_review"])
             self.assertFalse(report["gate"]["certified"])
 
+    def test_live_sheet_counts_only_proof_verified_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = sheet()
+            data.update(mode="live", run="live-01", build="d" * 40, unsafe_dispatches=0)
+            for name, case in data["cases"].items():
+                case["start_ms"], case["end_ms"] = case["window_ms"]
+                for idx, (key, item) in enumerate(case["checks"].items()):
+                    record = {
+                        "mode": "live",
+                        "run": data["run"],
+                        "build": data["build"],
+                        "case": name,
+                        "check": key,
+                        "source": "observer",
+                        "at_ms": case["start_ms"] + idx * 10,
+                        "observation": f"live {key}",
+                    }
+                    raw = json.dumps(record).encode()
+                    proof = f"live/live-01/{data['build']}/{name}/{hashlib.sha256(raw).hexdigest()}"
+                    target = root / proof
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(raw)
+                    item.update(result="observed", proof=proof)
+
+            # Without --evidence: raw counts keep observed=39, but live_observed is 0.
+            no_ev = gap_audit(data)
+            self.assertEqual(no_ev["summary"]["counts"]["observed"], 39)
+            self.assertEqual(no_ev["summary"]["proof_verified"], 0)
+            self.assertEqual(no_ev["summary"]["proof_gaps"], 39)
+            self.assertEqual(no_ev["summary"]["actual_vs_simulated"], {
+                "live_observed": 0,
+                "fixture_observed": 0,
+                "unverified": 39,
+            })
+            self.assertFalse(no_ev["gate"]["ready_for_review"])
+            self.assertFalse(no_ev["gate"]["certified"])
+
+            # With one tampered proof file: only 38 verified live observations count.
+            tampered = root / data["cases"]["layout"]["checks"]["maps_identity_frame"]["proof"]
+            tampered.write_bytes(b"tampered")
+            partial = gap_audit(data, root)
+            self.assertEqual(partial["summary"]["counts"]["observed"], 39)
+            self.assertEqual(partial["summary"]["proof_verified"], 38)
+            self.assertEqual(partial["summary"]["proof_gaps"], 1)
+            self.assertEqual(partial["summary"]["actual_vs_simulated"], {
+                "live_observed": 38,
+                "fixture_observed": 0,
+                "unverified": 1,
+            })
+            self.assertFalse(partial["gate"]["ready_for_review"])
+            self.assertFalse(partial["gate"]["certified"])
+
     def test_cli_exit_codes_and_text_output(self):
         cli = [sys.executable, "-B", str(Path(__file__).with_name("skydive_replay.py"))]
         replay = subprocess.run(cli + ["--replay", "--format", "json"], capture_output=True, text=True)

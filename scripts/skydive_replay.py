@@ -220,6 +220,7 @@ def gap_audit(data, evidence=None):
     coverage_counts = {"partial_fixture": 0, "live_only": 0}
     proof_verified = 0
     proof_gaps = 0
+    live_observed = 0
     sequence_violations = 0
     chapters = {}
 
@@ -264,10 +265,14 @@ def gap_audit(data, evidence=None):
                 proof_gap = "missing proof"
                 chapter_proof_gaps.append(f"{key} missing proof")
 
+            is_proof_verified = bool(proof and verify_proofs and proof_gap is None)
+            if mode == "live" and status == "observed" and is_proof_verified:
+                live_observed += 1
+
             check_reports[key] = {
                 "result": status,
                 "has_proof": bool(proof),
-                "proof_verified": bool(proof and verify_proofs and proof_gap is None),
+                "proof_verified": is_proof_verified,
                 "proof_gap": proof_gap,
                 "coverage": cov_kind,
                 "remaining_live_gap": remaining_gap,
@@ -299,7 +304,6 @@ def gap_audit(data, evidence=None):
         }
 
     expected_checks = sum(len(keys) for _, _, keys in CASES.values())
-    live_observed = counts["observed"] if mode == "live" else 0
     fixture_observed = counts["observed"] if mode == "fixture" else 0
 
     return {
