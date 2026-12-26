@@ -85,3 +85,29 @@ class LocalTests(unittest.IsolatedAsyncioTestCase):
         read = AsyncMock(side_effect=[b'{"ask":"one"}', b'{"ask":"two"}', b''])
         await serve(session, read, AsyncMock())
         self.assertEqual([call.args[0] for call in session.ask.await_args_list], ["one", "two"])
+
+    async def test_interleaved_input_error_identifies_its_own_line(self):
+        from canopy_brain.realtime.local import serve
+        session = AsyncMock()
+        incoming = asyncio.Queue()
+        error = asyncio.Event()
+        records = []
+
+        async def ask(question, emit):
+            await emit({"text": "first"})
+            incoming.put_nowait(b"{")
+            await error.wait()
+            await emit({"text": "last"})
+            incoming.put_nowait(b"")
+
+        async def output(record):
+            records.append(record)
+            if "error" in record:
+                error.set()
+
+        session.ask.side_effect = ask
+        incoming.put_nowait(b'{"ask":"slow"}')
+        await asyncio.wait_for(serve(session, incoming.get, output), 2)
+        self.assertEqual([item["seq"] for item in records], [1, 2, 1, 1])
+        self.assertIn("error", records[1])
+        self.assertTrue(records[-1]["done"])

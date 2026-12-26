@@ -1,7 +1,7 @@
 """Run with python -m canopy_brain.realtime.local ollama:model [lmstudio:backup].
 
 stdin JSON lines: {"ask":"..."}, {"select":["vllm:model"]}, {"stop":true}.
-Each reply ends in a done or error record. Output is untrusted display text.
+Each record includes seq (one-based input line number). Each reply ends in a done or error record. Output is untrusted display text.
 """
 import asyncio
 import json
@@ -109,23 +109,29 @@ async def serve(session, read, emit):
 
     async def process():
         while True:
-            request = await pending.get()
+            seq, request = await pending.get()
+
+            async def reply(record, number=seq):
+                await emit(dict(record, seq=number))
+
             try:
                 if "select" in request:
                     await session.select(request["select"])
                 else:
-                    await session.ask(request["ask"], emit)
-                await emit({"done": True})
+                    await session.ask(request["ask"], reply)
+                await reply({"done": True})
             except Exception as exc:
-                await emit({"error": type(exc).__name__})
+                await reply({"error": type(exc).__name__})
             finally:
                 pending.task_done()
 
+    number = 0
     worker = asyncio.create_task(process())
     try:
         while raw := await read():
+            number += 1
             if len(raw) > 16384:
-                await emit({"error": "oversize"})
+                await emit({"seq": number, "error": "oversize"})
                 break
             try:
                 request = json.loads(raw)
@@ -133,9 +139,9 @@ async def serve(session, read, emit):
                     raise ValueError
                 if request.get("stop") is True:
                     break
-                pending.put_nowait(request)
+                pending.put_nowait((number, request))
             except (ValueError, RecursionError, asyncio.QueueFull) as exc:
-                await emit({"error": type(exc).__name__})
+                await emit({"seq": number, "error": type(exc).__name__})
         else:
             # EOF finishes a finite batch. Explicit Stop discards it.
             await pending.join()
