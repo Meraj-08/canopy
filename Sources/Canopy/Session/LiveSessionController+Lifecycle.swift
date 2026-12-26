@@ -132,6 +132,8 @@ extension LiveSessionController {
         connection = nil
         plannerSwitch.disconnect()
         plannerSwitchSupported = false
+        liveViewUse.launched = false
+        liveViewUse.connected = false
         let preservingTask = pausedTask != nil
         Task.detached { await activeConn?.stopAndDisconnect(preservingTask: preservingTask) }
         inputDriver.releaseAllHeldInputs()

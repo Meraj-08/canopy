@@ -17,6 +17,7 @@ import Testing
 struct ContinuousVisionSessionTests {
     nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
     nonisolated private static let provider = "anthropic:claude-sonnet-5-6"
+    nonisolated private static let livePlanner = "openai:gpt-6.1-terra"
     private static let display = DisplayGeometry(id: 3, widthPt: 1440, heightPt: 900, scale: 2)
     private static let bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
 
@@ -47,7 +48,7 @@ struct ContinuousVisionSessionTests {
         /// Digests of the pictures the stream published, in order.
         private(set) var shown: [String] = []
 
-        init(url: URL, token: String, received: URL, reservations: Bool) async throws {
+        init(url: URL, token: String, received: URL, reservations: Bool, live: Bool) async throws {
             self.received = received
             folder = received.deletingLastPathComponent()
             defaults = try #require(UserDefaults(suiteName: domain))
@@ -65,15 +66,16 @@ struct ContinuousVisionSessionTests {
             // Limited Drive. General Drive needs the real input monitor.
             try await connection.connect(mode: .drive, driveConsent: true, reportTaskStarts: true,
                                          screenAuthorized: true, localOnly: false, integrationMode: .canopyUsesPlanner,
-                                         trackReservations: reservations)
+                                         trackReservations: reservations || live, liveView: live)
             executor = DesktopActionExecutor(ownerToken: token, authority: gate)
             executor.syntheticWindow = .init(target: target, scope: scope, observation: DesktopObservation(
                 bundleID: target.bundle, elements: [
                     AXElementSnapshot(ref: 1, role: "AXButton", label: "Show Sidebar", frame: [1, 2, 30, 40])],
                 scopeID: UUID(), scanStatus: AXScanStatus.complete.rawValue))
 
-            session.recordConnectedProviders([provider])
-            for kind in SharingKind.allCases { session.setSharing(kind, company: "Anthropic", enabled: true) }
+            session.recordConnectedProviders([live ? livePlanner : provider])
+            let company = live ? "OpenAI" : "Anthropic"
+            for kind in SharingKind.allCases { session.setSharing(kind, company: company, enabled: true) }
             session.activeMode = .drive
             let consented = session.preferences.update { $0.driveConsent = true }
             try #require(consented)
@@ -88,6 +90,9 @@ struct ContinuousVisionSessionTests {
             session.executor = executor
             session.continuousVision = await connection.supportsContinuousVision
             try #require(session.continuousVision)
+            let watching = await connection.supportsLiveView
+            try #require(watching == live)
+            session.liveViewUse = LiveViewUse(launched: live, connected: watching)
             session.beginSharingForTask()
             try #require(session.picturesAllowed)
 
@@ -121,7 +126,9 @@ struct ContinuousVisionSessionTests {
             try await session.observeTarget(on: connection, target: target)
             #expect(session.visionPump == nil)
             try await connection.sendTextRequest("Press Show Sidebar when the export has finished")
-            let events = await connection.eventStream()
+            let events = await connection.eventStream(immediate: { [weak session] event in
+                await session?.receiveDuringAction(event, on: connection)
+            })
             session.eventLoopTask = Task { [weak self, weak session] in
                 for await event in events {
                     if case .execute(let action) = event {
@@ -175,6 +182,8 @@ struct ContinuousVisionSessionTests {
             var type: String?, base: UInt32?, picture: String?, model: [String]?
             var seq: UInt32?
             var ok: Bool?, command: String?
+            /// What the hosted conversation was asked, and how many pictures it could see.
+            var said: String?, saw: Int?
         }
 
         /// What the Brain's socket and model were given, in order.
@@ -513,7 +522,70 @@ struct ContinuousVisionSessionTests {
         }
     }
 
-    private func withFixture(replies: [String] = [], reservations: Bool = false,
+    /// The press is held open at the native boundary for the whole conversation.
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func aLiveQuestionIsAnsweredWhileAPressIsStillExecuting() async throws {
+        try await withFixture(replies: ["ax_press #1"], live: true) { fixture in
+            var release: CheckedContinuation<Void, Never>?
+            defer { release?.resume() }
+            fixture.duringPress = { await withCheckedContinuation { release = $0 } }
+            try await fixture.start()
+            let session = fixture.session
+            try await fixture.until("the press is in progress") { release != nil }
+            let gate = try #require(session.authority)
+            try await Task.sleep(for: VisionFramePump.interval)
+            try await fixture.show(120)
+            try await fixture.until("the changed window is sent") { try fixture.pictures().count == 2 }
+
+            #expect(session.submitCommand("What is happening?", mode: .drive, notes: nil))
+            try await fixture.until("the answer is shown") { session.taskView.liveAnswer?.finished == true }
+            #expect(session.taskView.liveAnswer?.text == "It is exporting your file.")
+            let asked = try #require(try fixture.log().first { $0.said != nil })
+            #expect(asked.said == "What is happening?" && asked.saw == 2)
+            // The answer neither finished, repeated nor stopped the action. Its cost was recorded meanwhile.
+            #expect(!fixture.pressReturned && fixture.pressed.count == 1 && session.nativeActionPending)
+            #expect(gate.isActive && session.isRunning && session.correctionPhase == .idle)
+            #expect(try fixture.log().contains { $0.type == "budget.recorded" })
+            #expect(try !fixture.log().contains { $0.type == "action.result" })
+
+            // A correction is never answered. It pauses the task, as without a live view.
+            session.grant = nil
+            #expect(session.submitCommand("Actually, use the second one", mode: .drive, notes: nil))
+            #expect(session.correctionPhase == .draining && session.pendingCorrection == "Actually, use the second one")
+            release?.resume()
+            release = nil
+            try await fixture.until("the press unwinds") { fixture.pressReturned }
+            #expect(try fixture.log().compactMap(\.said) == ["What is happening?"])
+        }
+    }
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)), arguments: [true, false])
+    func stoppingDropsAnAnswerThatHasNotArrived(_ byTurningItOff: Bool) async throws {
+        try await withFixture(replies: ["ax_press #1"], live: true) { fixture in
+            var release: CheckedContinuation<Void, Never>?
+            defer { release?.resume() }
+            fixture.duringPress = { await withCheckedContinuation { release = $0 } }
+            try await fixture.start()
+            let session = fixture.session
+            try await fixture.until("the press is in progress") { release != nil }
+            #expect(session.submitCommand("What happens next?", mode: .drive, notes: nil))
+            try await fixture.until("the question arrives") { try fixture.log().contains { $0.said != nil } }
+            let question = try #require(session.taskView.liveAnswer)
+            #expect(!question.finished)
+            session.grant = nil
+            if byTurningItOff { session.setLiveView(false) } else { session.emergencyStop() }
+            #expect(!session.isRunning && session.connection == nil && session.taskView.liveAnswer == nil)
+            session.receiveLiveReply(LiveReply(id: question.id, text: "Late", status: .answered))
+            #expect(session.taskView.liveAnswer == nil && fixture.pressed.count == 1)
+            release?.resume()
+            release = nil
+            try await fixture.until("the press unwinds") { fixture.pressReturned }
+        }
+    }
+
+    private func withFixture(replies: [String] = [], reservations: Bool = false, live: Bool = false,
                              _ body: (Fixture) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -528,7 +600,9 @@ struct ContinuousVisionSessionTests {
         server.currentDirectoryURL = folder
         server.environment = ["HOME": folder.path, "CANOPY_OWNER_TOKEN": token, "ANTHROPIC_API_KEY": "fixture",
                               "REPLIES": replies.joined(separator: "|"),
-                              "PYTHONPATH": root.appending(path: "brain/src").path]
+                              "PYTHONPATH": [root.appending(path: "brain/src"), root.appending(path: "brain/tests")]
+                                  .map(\.path).joined(separator: ":")]
+        if live { server.environment?.merge(["LIVE": "1", "OPENAI_API_KEY": "fixture"]) { $1 } }
         server.arguments = ["-B", "-s", "-c", """
         import asyncio, base64, hashlib, json, os, signal, httpx, websockets
         signal.alarm(100)
@@ -543,6 +617,25 @@ struct ContinuousVisionSessionTests {
                 output.write(json.dumps(entry) + "\\n")
         def digest(data):
             return hashlib.sha256(data).hexdigest()
+
+        class Far:
+            "The provider's end of the hosted conversation, from the Brain's own tests."
+            accept, hosted_turns, verdict = True, [], staticmethod(lambda turn: "wait")
+            @staticmethod
+            def reply(turn):
+                said = live_tests.asked(turn)["user_message"]
+                record(said=said, saw=len(live_tests.shown(turn)))
+                return None if "next" in said else "It is exporting your file."
+            async def dial(self, url, headers, max_size):
+                return live_tests.Hosted(self, url, headers)
+
+        async def openai_model(request):
+            line = "wait"
+            if "action_in_progress" not in request.content.decode():
+                line = replies.pop(0) if replies else "wait 1500"
+            events = [{"choices": [{"delta": {"content": line + "\n"}}]}, {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                      {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 1}}]
+            return httpx.Response(200, content="".join("data: " + json.dumps(e) + "\n\n" for e in events).encode() + b"data: [DONE]\n\n")
 
         async def model(request):
             parts = json.loads(request.content)["messages"][0]["content"]
@@ -583,8 +676,14 @@ struct ContinuousVisionSessionTests {
                     yield self.note(message)
 
         async def serve():
-            brain = CanopyBrainServer(providers=[parse_provider_spec("\(Self.provider)")],
-                                      owner_token=os.environ["CANOPY_OWNER_TOKEN"], transport=httpx.MockTransport(model))
+            global live_tests
+            options = {}
+            if os.environ.get("LIVE"):
+                import test_live_view as live_tests
+                options = {"live_provider": live_tests.LIVE_PROVIDER, "live_connector": Far().dial}
+            brain = CanopyBrainServer(providers=[parse_provider_spec("\(live ? Self.livePlanner : Self.provider)")],
+                                      owner_token=os.environ["CANOPY_OWNER_TOKEN"],
+                                      transport=httpx.MockTransport(openai_model if options else model), **options)
             async with websockets.serve(lambda s: brain.handle_connection(Recorded(s)), "127.0.0.1", 0) as listener:
                 with open("bound", "w") as output:
                     output.write(str(listener.sockets[0].getsockname()[1]))
@@ -603,7 +702,7 @@ struct ContinuousVisionSessionTests {
             try await Task.sleep(for: .milliseconds(25))
         }
         let url = try #require(URL(string: "ws://127.0.0.1:\(String(contentsOf: port, encoding: .utf8))/v1/session"))
-        let fixture = try await Fixture(url: url, token: token, received: received, reservations: reservations)
+        let fixture = try await Fixture(url: url, token: token, received: received, reservations: reservations, live: live)
         do { try await body(fixture) } catch {
             await fixture.end()
             throw error

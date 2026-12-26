@@ -33,6 +33,9 @@
   - Isolated offline clean-install and upgrade verification (`scripts/bundle-install-upgrade-test.sh`), unconditional fixture/sample rejection, and `--check-no-mocks` release gate (#133).
   - Scoped CI checks on pull requests and `main` (#146, #147).
 
+### Pending on open pull requests
+- Opt-in live view for OpenAI API models: a warm hosted view of the shared window while Pip acts, and typed questions answered during an action. Tested against a scripted server only.
+
 ### Unverified release checks
 - First published GitHub release, clean-Mac installation from a Developer ID signed and notarized DMG, and Gatekeeper checks.
 - macOS TCC permission persistence across an app upgrade on a clean Mac account.

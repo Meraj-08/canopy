@@ -43,7 +43,8 @@ extension LiveSessionController {
         watch.task = Task { [weak self, weak watch, conn] in
             guard await conn.supportsActionVision else { return }
             var probe = actionProbe
-            var remaining = 4
+            // A warm view takes more pictures at the same pace. Without one, each is a separate paid check.
+            var remaining = await conn.supportsLiveView ? 12 : 4
             for await update in updates {
                 guard !Task.isCancelled else { return }
                 switch update {

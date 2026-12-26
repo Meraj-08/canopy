@@ -289,7 +289,7 @@ enum PanelCopy {
 
     static func placeholder(_ state: PanelState, mode: PipMode) -> String {
         if state.isListening { return "Listening…" }
-        if state.task.isRunning { return "Actually, …" }
+        if state.task.isRunning { return state.canAsk ? "Actually, … or ask a question" : "Actually, …" }
         switch state.task.end {
         case .question: return "Type your answer"
         case .paused: return "Actually, …"

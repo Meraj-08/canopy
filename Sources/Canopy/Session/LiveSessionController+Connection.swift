@@ -133,6 +133,8 @@ extension LiveSessionController {
         connection = nil
         plannerSwitch.disconnect()
         plannerSwitchSupported = false
+        liveViewUse.launched = false
+        liveViewUse.connected = false
         connectedMode = nil
         recordConnectedProviders([])
         executor = nil
@@ -239,7 +241,12 @@ extension LiveSessionController {
         let fallback = preferred.flatMap(effectiveFallback(for:))
         let requested = routes.route(pairedRequest: external, useFallback: fallback != nil).joined(separator: ",")
         let providerChain = permittedChain(requested)
-        let expectedDigest = savedCap == maxSpendUSD && !providerChain.isEmpty && providerChain == requested && savedRouteDigest?.isEmpty == false
+        // The running helper holds a paused task's checkpoint. Turning live view on must not replace it.
+        var resumingWithout = false
+        if drivePause.isResuming, let held = await processManager.requestedPlan { resumingWithout = !held.usesLiveView }
+        let live = wantsLiveView && !resumingWithout
+        // The digest covers a live view too, and the saved one is for a session without it.
+        let expectedDigest = !live && savedCap == maxSpendUSD && !providerChain.isEmpty && providerChain == requested && savedRouteDigest?.isEmpty == false
             ? savedRouteDigest : nil
         let driveConsent = preferences.effective.driveConsent
         let confirmations = preferences.effective.confirmations
@@ -299,7 +306,8 @@ extension LiveSessionController {
                 subscriptionAllowFallback: subscription && fallback != nil,
                 subscriptionProviderBilling: subscription && preferred?.providerSpec ==
                     preferences.effective.providerManagedPlannerModel
-                    ? preferred?.routeID : nil
+                    ? preferred?.routeID : nil,
+                liveView: live
             )
             let brainAlreadyRunning = await processManager.isRunning
             // Compare what was asked for: the brain may be on another port because this one was busy.
@@ -346,7 +354,7 @@ extension LiveSessionController {
                         screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                         localOnly: localOnly, integrationMode: integrationMode,
                         expectedRouteDigest: expectedDigest, expectedProviders: providerChain.split(separator: ",").map(String.init),
-                        trackReservations: !localOnly, revokedTasks: revoked
+                        trackReservations: !localOnly, liveView: live, revokedTasks: revoked
                     )
                     drivePause.acknowledge(revoked)
                     guard drivePause.revoked.isEmpty else {
@@ -368,11 +376,12 @@ extension LiveSessionController {
             let supportsSwitch = await candidate.supportsPlannerSwitch
             let granted = await candidate.supportsGeneralActions
             let vision = await candidate.supportsContinuousVision
+            let liveGranted = await candidate.supportsLiveView
             guard gate.isActive, !Task.isCancelled else {
                 await candidate.stopAndDisconnect()
                 throw CancellationError()
             }
-            if maxSpendUSD == savedCap, expectedDigest == nil, !providerChain.isEmpty, providerChain == requested,
+            if !live, maxSpendUSD == savedCap, expectedDigest == nil, !providerChain.isEmpty, providerChain == requested,
                let digest = handshake?.routeDigest, !digest.isEmpty {
                 preferences.update {
                     if separatePair { $0.pairedRouteDigest = digest }
@@ -381,7 +390,7 @@ extension LiveSessionController {
             }
             // A synchronous preferences observer can stop this connection during digest persistence.
             guard canInstallConnection(gate), routeRefusal == nil, plannerRoutes.providers == routes.providers,
-                  preferences.effective.maxSpendUSD >= savedCap else {
+                  preferences.effective.maxSpendUSD >= savedCap, !live || wantsLiveView else {
                 await candidate.stopAndDisconnect()
                 throw CancellationError()
             }
@@ -413,6 +422,8 @@ extension LiveSessionController {
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
             executor = native
             continuousVision = vision && !external
+            liveViewUse.launched = live
+            liveViewUse.connected = liveGranted && continuousVision
             refreshNeedsPicture = false
             native.connect(to: readGate)
             connectedMode = mode
@@ -432,6 +443,9 @@ extension LiveSessionController {
         let stream = await conn.eventStream(onPause: { [weak self, weak conn] in
             guard let conn else { return }
             await self?.beginLiveCorrection(on: conn)
+        }, immediate: { [weak self, weak conn] event in
+            guard let conn else { return }
+            await self?.receiveDuringAction(event, on: conn)
         })
         guard connection === conn, !Task.isCancelled else { return }
         eventLoopTask?.cancel()

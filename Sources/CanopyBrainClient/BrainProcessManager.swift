@@ -83,6 +83,8 @@ public struct BrainLaunchPlan: Sendable, Equatable {
         BrainProcessManager.isLoopbackHost(host)
     }
 
+    public var usesLiveView: Bool { arguments.contains("--live") }
+
     public var websocketURL: URL {
         let formattedHost = host.contains(":") ? "[\(host)]" : host
         return URL(string: "ws://\(formattedHost):\(port)/v1/session")!
@@ -282,7 +284,8 @@ public actor BrainProcessManager {
         pythonExecutable: String? = nil,
         subscriptionAllowCloud: Bool = false,
         subscriptionAllowFallback: Bool = false,
-        subscriptionProviderBilling: String? = nil
+        subscriptionProviderBilling: String? = nil,
+        liveView: Bool = false
     ) throws -> BrainLaunchPlan {
         guard isLoopbackHost(host) else {
             throw BrainProcessError.nonLoopbackHost(host)
@@ -327,6 +330,9 @@ public actor BrainProcessManager {
         if subscriptionAllowCloud { args.append("--subscription-allow-cloud") }
         if subscriptionAllowFallback { args.append("--subscription-allow-fallback") }
         if let subscriptionProviderBilling { args += ["--subscription-provider-billing", subscriptionProviderBilling] }
+        if liveView, !localOnly, LiveView.supports(providers: providerChain.components(separatedBy: ",")) {
+            args += ["--live", LiveView.provider]
+        }
 
         let logsDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/Canopy", isDirectory: true)
