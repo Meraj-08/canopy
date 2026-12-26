@@ -204,6 +204,17 @@ enum GeneralAction {
             if let refusal = identity?.before() {
                 return .refused(refusal.message + " Nothing was sent.", refresh: true)
             }
+            // The identity scan can outlast the original AX handle and frame check.
+            // Reject a stale press before asking. A refreshed press still needs consent.
+            if action.kind == "ax_press", identity != nil {
+                let stillCurrent = current()
+                guard !Task.isCancelled, authority.activeRevision == turn, !authority.hasUnresolvedWrite else {
+                    return .refused("Stopped before the action. Nothing was sent.")
+                }
+                guard stillCurrent else {
+                    return .refused("Control changed before the action", refresh: true)
+                }
+            }
             asked = true
             guard await confirm(reason) else { return .refused("You did not approve this step.") }
             if let refusal = await identity?.after() {
