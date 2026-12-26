@@ -369,6 +369,50 @@ struct StartupTests {
         }
     }
 
+    @Test func firstTaskWaitsForAccessibilityAndExplicitRetryAcrossUpgrade() async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let host = try #require(run.introduction)
+            for _ in 0..<3 { host.send(.next) }
+            #expect(host.screen.step == .firstTask)
+            #expect(LiveSessionController.isNewTextEditSubmission(OnboardingRequest.act.text))
+            host.send(.start(.act))
+            #expect(!host.screen.task.hasAccessibility && host.screen.task.phase == .choosing)
+            host.send(.fixAccessibility)
+            #expect(host.screen.step == .permissions)
+            await run.permissions.ask(.accessibility)
+            host.send(.next)
+            #expect(host.screen.permissions.accessibility == .waiting)
+            mac.granted = [.accessibility, .inputMonitoring]
+            run.permissions.refresh()
+            host.refresh()
+            #expect(host.screen.task.hasAccessibility && run.runner.started.isEmpty)
+            host.send(.start(.act))
+            #expect(host.screen.task.phase == .askingPointer)
+            mac.granted.remove(.accessibility) // revoked before the next watcher tick
+            host.send(.allowPointer)
+            #expect(!run.session.preferences.value.driveConsent && run.runner.started.isEmpty)
+            #expect(host.screen.task.phase == .choosing)
+            let upgraded = mac.launch(signature: "two")
+            let resumed = try #require(upgraded.introduction)
+            #expect(resumed.screen.step == .firstTask && resumed.screen.permissions.accessibility == .olderCopy)
+            mac.granted.insert(.accessibility)
+            upgraded.permissions.refresh()
+            #expect(await until { resumed.screen.task.hasAccessibility })
+            resumed.send(.allowPointer)
+            #expect(!upgraded.session.preferences.value.driveConsent && upgraded.runner.started.isEmpty)
+            resumed.send(.start(.act))
+            resumed.send(.allowPointer)
+            #expect(await until { upgraded.runner.started == [.act] })
+            let result = TaskView(request: OnboardingRequest.act.text, started: Date(), state: .ended(.checked("Hello from Pip")))
+            upgraded.session.taskView = result
+            #expect(await until { resumed.screen.task.phase == .task(result) })
+            resumed.send(.finish)
+            #expect(mac.launch(signature: "three").introduction == nil)
+            #expect(mac.asked == [.accessibility])
+        }
+    }
+
     @Test func allowingThePointerStillNeedsInputMonitoring() async throws {
         try await mac { mac in
             mac.granted = [.accessibility]

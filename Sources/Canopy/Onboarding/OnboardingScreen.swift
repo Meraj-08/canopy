@@ -173,10 +173,10 @@ struct OnboardingRequest: Equatable {
     var mode: PipMode
 
     /// Needs no internet, no model, and touches nothing the user already has.
-    static let act = Self(text: "Open a new TextEdit document and type \"Hello from Pip\"", mode: .act)
+    static let act = Self(text: "Open TextEdit, create a new blank document, and type Hello from Pip", mode: .act)
     /// A new TextEdit document is made with the pointer and keyboard.
     @MainActor var needsPointer: Bool {
-        text == Self.act.text || LiveSessionController.isNewTextEditSubmission(text)
+        LiveSessionController.isNewTextEditSubmission(text)
     }
     static let guide = Self(text: "Show me how to make a new folder in Finder", mode: .guide)
 }
