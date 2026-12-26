@@ -69,7 +69,7 @@ package final class VisionFramePump {
         }
     }
 
-    private enum Outcome { case bound, retry, failed }
+    private enum Outcome { case bound, unchanged, retry, failed }
 
     /// The Brain refuses pictures less than half a second apart.
     package static let interval = Duration.seconds(1)
@@ -177,6 +177,10 @@ package final class VisionFramePump {
             let bound = source.bind(frame)
             if bound { acceptedCount += 1 }
             settle(bound ? .bound : .failed)
+        } else if reason == "unchanged_frame" {
+            unchangedCount += 1
+            droppedCount += 1
+            settle(.unchanged)
         } else {
             droppedCount += 1
             let isRetry = reason.map(Self.retryable.contains) == true
@@ -224,6 +228,10 @@ package final class VisionFramePump {
                     currentInterval = isActionBoosted()
                         ? cadence.minInterval
                         : max(cadence.minInterval, min(cadence.baseInterval, scaled(currentInterval, by: 1.0 / cadence.idleFactor)))
+                    nextSend = .now + currentInterval
+                    return true
+                case .unchanged:
+                    currentInterval = scaled(currentInterval, by: cadence.idleFactor)
                     nextSend = .now + currentInterval
                     return true
                 case .retry:

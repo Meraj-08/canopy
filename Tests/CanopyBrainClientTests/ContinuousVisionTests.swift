@@ -226,6 +226,83 @@ struct ContinuousVisionTests {
         #expect(pump.currentInterval == cadence.baseInterval)
     }
 
+    @Test func unchangedFramesBeyondMaxAttemptsKeepObservationAliveAndSupportActionBoost() async throws {
+        let updates = AsyncStream.makeStream(of: ObservationWakeup.self, bufferingPolicy: .bufferingNewest(8))
+        var latest: CapturedObservationFrame?
+        var bound: UInt32 = 1
+        var sent: [UInt32] = []
+        var bindings: [UInt32] = []
+        var reobserved = 0
+        var acceptNext = false
+        let cadence = VisionFramePump.Cadence(
+            minInterval: .milliseconds(10),
+            baseInterval: .milliseconds(20),
+            maxInterval: .milliseconds(60),
+            actionBoostWindow: .milliseconds(250),
+            backoffFactor: 2.0,
+            idleFactor: 2.0
+        )
+        var pump: VisionFramePump!
+        pump = VisionFramePump(source: .init(candidate: {
+            guard let frame = latest, frame.seq > bound else { return .unchanged }
+            return .frame(frame)
+        }, send: { frame in
+            sent.append(frame.seq)
+            if acceptNext {
+                pump.receive(seq: frame.seq, accepted: true, reason: nil)
+            } else {
+                pump.receive(seq: frame.seq, accepted: false, reason: "unchanged_frame")
+            }
+        }, bind: { frame in
+            bound = frame.seq
+            bindings.append(frame.seq)
+            return true
+        }, observeAgain: {
+            reobserved += 1
+        }), cadence: cadence)
+
+        pump.start(updates.stream)
+        let unchangedTotal = VisionFramePump.maxAttempts + 2
+        for i in 0..<unchangedTotal {
+            let seq = UInt32(2 + i)
+            let sampleFrame = frame(seq, "still")
+            latest = sampleFrame
+            updates.continuation.yield(.freshSnapshot(sampleFrame, layoutChanged: false))
+            for _ in 0..<200 where pump.droppedCount < i + 1 { try await Task.sleep(for: .milliseconds(5)) }
+        }
+
+        // Observation stays alive across repeated unchanged_frame replies beyond maxAttempts.
+        #expect(pump.isActive)
+        #expect(reobserved == 0)
+        #expect(bindings.isEmpty)
+        #expect(pump.backpressureCount == 0)
+        #expect(pump.droppedCount == unchangedTotal)
+        #expect(pump.currentInterval == cadence.maxInterval)
+
+        // Action boost restores fast cadence and resets idle/backpressure counters.
+        pump.noteActionCompleted()
+        #expect(pump.actionBoostCount == 1)
+        #expect(pump.unchangedCount == 0)
+        #expect(pump.backpressureCount == 0)
+        #expect(pump.currentInterval == cadence.minInterval)
+
+        // A changed frame after the unchanged streak binds cleanly at the boosted cadence.
+        acceptNext = true
+        let changedSeq = UInt32(2 + unchangedTotal)
+        let changedFrame = frame(changedSeq, "changed")
+        latest = changedFrame
+        updates.continuation.yield(.freshSnapshot(changedFrame, layoutChanged: false))
+        for _ in 0..<200 where pump.acceptedCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(pump.isActive)
+        #expect(reobserved == 0)
+        #expect(bindings == [changedSeq])
+        #expect(pump.acceptedCount == 1)
+        #expect(pump.currentInterval == cadence.minInterval)
+        #expect(sent.last == changedSeq)
+
+        pump.stop()
+    }
+
     @Test func withdrawnPermissionSendsNothingAndEndsQuietly() async throws {
         let window = Window()
         window.sendFails = true
