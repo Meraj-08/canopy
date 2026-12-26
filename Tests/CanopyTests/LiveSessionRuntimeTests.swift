@@ -446,6 +446,7 @@ struct LiveSessionRuntimeTests {
             port: Int.random(in: 49152...65535))
         session.setHUDVisible(true)
         func submit(_ text: String) async throws {
+            session.enterPlanOnly()
             session.draft.load(text)
             try #require(session.submitDraft())
             #expect(!session.submitDraft())

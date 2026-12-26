@@ -118,12 +118,14 @@ struct LiveWorkflowTests {
         }
         let all = sources.values.joined(separator: "\n")
         for forbidden in ["WorkflowEditor", "Compose…", "runSteps", "Run workflow", "PlannerSheet",
-                          "ExecutionEngine(", "Coordinator(", "runFixture(", "WorkflowPlan.parse",
+                          "ExecutionEngine(", "runFixture(", "WorkflowPlan.parse",
                           "ControlRoom(", "onLaunchRoutine", "ExecutionBroker.local(instructions)",
                           "GuidanceSpeech", "AVSpeechSynthesizer", "playVoiceOut", "--workflow-test",
                           "handlesExternalEvents", "kAEGetURL"] {
             #expect(!all.contains(forbidden), "Retired entry point: \(forbidden)")
         }
+        // Whole word: PreliminarySpeechCoordinator only times speech and never acts.
+        #expect(all.range(of: #"\bCoordinator\("#, options: .regularExpression) == nil, "Retired entry point: Coordinator(")
         #expect(all.components(separatedBy: "LiveSessionController(").count == 2)
         #expect(all.contains("LiveSessionController(preferences: preferences, modelExists: RetiredModels.exists)"))
         #expect(!all.contains(".sendCommand("))

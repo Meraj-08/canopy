@@ -130,16 +130,58 @@ struct SelectionBinding<Handle: Hashable>: Equatable {
     var summary: String? {
         guard !items.isEmpty else { return nil }
         if items.count == 1 {
-            return "Selected: " + ActionConfirmation.quoted(items[0].name, limit: 80)
+            return "Selected: " + shown(items[0].name, limit: 80)
         }
-        let first = ActionConfirmation.quoted(items[0].name, limit: 40)
+        let first = shown(items[0].name, limit: 40)
         return "Selected: \(first) and \(items.count - 1) more"
+    }
+
+    private func shown(_ name: String, limit: Int) -> String {
+        name.isEmpty ? "an item Pip can’t name" : ActionConfirmation.quoted(name, limit: limit)
     }
 
     /// Included in the broker's repeat identity so acting on a different selected row is distinct.
     var repeatKey: [String] {
         items.map(\.name)
     }
+}
+
+/// Everything selected in a window. Items that could not be named still count:
+/// the step asks first, and the same items must be selected when it runs.
+struct SelectionReading<Handle: Hashable>: Equatable {
+    static var limit: Int { 16 }
+    private(set) var bindings: [SelectionBinding<Handle>] = []
+    /// False when a selected item is private, unnamed, unreadable or past the limit.
+    private(set) var judged = true
+
+    /// `selected` is nil when the list did not answer.
+    mutating func add(_ container: Handle, selected: [Handle]?, name: (Handle) -> String?) {
+        guard let selected else {
+            judged = false
+            bindings.append(.init(container: container, items: []))
+            return
+        }
+        guard !selected.isEmpty else { return }
+        let items = selected.enumerated().map { index, item in
+            let name = index < Self.limit ? name(item) ?? "" : ""
+            let blank = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return SelectionBinding<Handle>.Item(handle: item, name: blank ? "" : name)
+        }
+        if items.contains(where: \.name.isEmpty) { judged = false }
+        bindings.append(.init(container: container, items: items))
+    }
+
+    func review(_ risk: ActionRisk) -> ActionRisk {
+        judged ? risk : risk.raised(to: .ask("Pip can’t tell exactly what is selected. Check the selection first."))
+    }
+
+    var summary: String? {
+        let parts = bindings.compactMap(\.summary)
+        return parts.isEmpty ? nil : parts.joined(separator: "; ")
+    }
+
+    /// Nil when unsure, so a repeat is never mistaken for a new step.
+    var repeatKey: [String]? { judged ? bindings.flatMap(\.repeatKey) : nil }
 }
 
 /// Section 3: focusing an editable native text field without a name may also run

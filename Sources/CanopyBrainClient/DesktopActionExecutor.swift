@@ -1814,7 +1814,7 @@ public final class DesktopActionExecutor {
             let name = ref.flatMap { snapshots[$0] }.map {
                 ExecutionBroker.ControlName(role: $0.role, label: $0.label)
             }
-            let selection = window.flatMap { currentSelection(in: $0)?.repeatKey }
+            let selection = window.flatMap { currentSelection(in: $0).repeatKey }
             repeated = broker.mayHaveRun(action, sourceBundle: sourceBundle, target: input, name: name, selection: selection)
             askAboutTwin = try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle,
                                             target: input, name: name, selection: selection, asking: repeated, general: generalActions) { old in
@@ -3003,16 +3003,18 @@ public final class DesktopActionExecutor {
         }
         let boundSelection = currentSelection(in: window)
         func selectionMatches() -> Bool {
-            boundSelection == nil || boundSelection?.matches(currentSelection(in: window)) == true
+            boundSelection == currentSelection(in: window)
         }
-        let stepRisk = risk()
+        // A lease is the user's own answer to these exact words, so it needs no second question.
+        func reviewed() -> ActionRisk { lease == nil ? boundSelection.review(risk()) : risk() }
+        let stepRisk = reviewed()
         let listCovered = !context.repeated && lease == nil &&
             consumeListGrant(action: action, target: context.target, bundle: context.bundle,
                              window: window, control: field, currentText: prior, risk: stepRisk)
         var didAsk = false
         let baseConfirm = confirmation(action, title: (replaces ? "Replace text in " : "Type in ") +
                                        ActionConfirmation.quoted(label, limit: .max) + "?",
-                                       detail: ActionConfirmation.detail(window: title), place: boundSelection?.summary,
+                                       detail: ActionConfirmation.detail(window: title), place: boundSelection.summary,
                                        text: text, controlName: label, before: before, in: context)
         let confirm: ((String) async -> Bool)? = baseConfirm.map { ask in { reason in
             didAsk = true
@@ -3030,7 +3032,7 @@ public final class DesktopActionExecutor {
                     field.accepts(attribute) && field.selectedRange == selection &&
                     field.editorText?.utf8.elementsEqual(prior.utf8) == true && editDestination == destination
             }, recheck: {
-                let fresh = risk()
+                let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, ready: { ready() && selectionMatches() }, requireVerification: true, write: {
                 guard AXUIElementSetAttributeValue(field, attribute as CFString, text as CFString) == .success
@@ -3088,10 +3090,9 @@ public final class DesktopActionExecutor {
                 facts.place = .madeByTask
                 facts.isPlainText = isPlainTextEditWindow(window)
             }
-        } else if status == .success, let ext = PrivatePlace.privateDocumentExtension(document as? String) {
-            facts.place = ext == "txt" ? .privatePlainText : .privateFile
-            facts.isPlainText = ext == "txt"
         }
+        // An existing file stays unknown, so typing in it asks. TextEdit saves
+        // as it goes, and quiet edits of existing files are not approved.
         return facts
     }
 
@@ -3228,38 +3229,50 @@ public final class DesktopActionExecutor {
         return (recipients, subject)
     }
 
-    /// Reads the currently selected rows in an observed list/outline/table so
-    /// subsequent menu, shortcut, Return or text steps stay bound to them.
-    private func currentSelection(in window: AXUIElement) -> SelectionBinding<AXUIElement>? {
-        let containers = handles.values.filter { el in
-            let role = el.string(kAXRoleAttribute)
-            return [kAXOutlineRole, kAXTableRole, kAXListRole].contains(role) &&
-                el.element(kAXWindowAttribute) == window && !el.sensitive
-        }
-        for container in containers {
-            let selected = (container.read(kAXSelectedRowsAttribute) as? [AXUIElement])
-                ?? (container.read(kAXSelectedChildrenAttribute) as? [AXUIElement])
-                ?? []
-            guard !selected.isEmpty else { continue }
-            var items: [SelectionBinding<AXUIElement>.Item] = []
-            for row in selected.prefix(16) {
-                guard !row.sensitive else { return nil }
-                items.append(.init(handle: row, name: row.rawLabel))
+    /// Reads what is selected in every observed list, outline and table so later
+    /// menu, shortcut, Return or text steps stay bound to it.
+    private func currentSelection(in window: AXUIElement) -> SelectionReading<AXUIElement> {
+        var reading = SelectionReading<AXUIElement>()
+        for (_, container) in handles.sorted(by: { $0.key < $1.key }) {
+            guard [kAXOutlineRole, kAXTableRole, kAXListRole].contains(container.string(kAXRoleAttribute)),
+                  container.element(kAXWindowAttribute) == window else { continue }
+            let hidden = container.sensitive
+            reading.add(container, selected: Self.selectedItems(container)) { item in
+                guard !hidden, !item.sensitive else { return nil }
+                let name = currentName(item, role: item.string(kAXRoleAttribute))
+                guard name.isEmpty, path(focused, through: window)?.contains(item) == true else { return name }
+                return "item being edited" // The focused field already identifies it.
             }
-            return SelectionBinding(container: container, items: items)
         }
-        return nil
+        return reading
+    }
+
+    /// Nil when the list did not answer. A list without selection has nothing selected.
+    private static func selectedItems(_ container: AXUIElement) -> [AXUIElement]? {
+        for key in [kAXSelectedRowsAttribute, kAXSelectedChildrenAttribute] {
+            var value: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(container, key as CFString, &value) {
+            case .success: return value as? [AXUIElement]
+            case .noValue, .attributeUnsupported: continue
+            default: return nil
+            }
+        }
+        return []
     }
 
     private func consumeListGrant(action: DesktopAction, target: NSRunningApplication, bundle: String,
                                   window: AXUIElement, control: AXUIElement?, currentText: String?,
                                   risk: ActionRisk) -> Bool {
         guard let grant = activeListGrant, !grant.isFinished else { return false }
+        guard let selection = currentSelection(in: window).repeatKey else {
+            activeListGrant = nil // The list was approved for a selection that can no longer be read.
+            return false
+        }
         let state = StepListApproval.StateSnapshot(
             pid: target.processIdentifier, bundle: bundle,
             windowID: boundScope.map { Int($0.windowID) },
             document: window.documentReference,
-            selection: currentSelection(in: window)?.repeatKey ?? [],
+            selection: selection,
             controlRole: control?.string(kAXRoleAttribute),
             controlName: control?.rawLabel,
             currentText: currentText
@@ -3507,9 +3520,10 @@ public final class DesktopActionExecutor {
             ? Self.previewPageNumber(in: window) : nil
         let boundSelection = currentSelection(in: window)
         func selectionMatches() -> Bool {
-            boundSelection == nil || boundSelection?.matches(currentSelection(in: window)) == true
+            boundSelection == currentSelection(in: window)
         }
-        let stepRisk = risk()
+        func reviewed() -> ActionRisk { boundSelection.review(risk()) }
+        let stepRisk = reviewed()
         let listCovered = !context.repeated && consumeListGrant(action: action, target: context.target,
                                                                 bundle: context.bundle, window: window,
                                                                 control: field, currentText: field?.editorText, risk: stepRisk)
@@ -3521,7 +3535,7 @@ public final class DesktopActionExecutor {
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys, limit: .max) + "?",
                                   detail: windowDetail(window) + (menuItem.map { ($0.menuParents + [$0.label]).map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined() } ?? ""),
-                                  place: boundSelection?.summary, in: context),
+                                  place: boundSelection.summary, in: context),
             current: {
                 selectionMatches() &&
                 context.sameFocus() && observationCurrent(identity) && (context.behind || context.target.isActive) &&
@@ -3532,7 +3546,7 @@ public final class DesktopActionExecutor {
                 let now = find()
                 guard now?.facts == menuItem || (now == nil && shortcutItem(keys, in: context) == menuItem),
                       now?.command == match?.command else { return .refuse("The shortcut changed.") }
-                let fresh = risk()
+                let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
             ready: { context.stillCurrent() && selectionMatches() }, write: {
@@ -3748,8 +3762,9 @@ public final class DesktopActionExecutor {
             recipients: mailRecipients(in: context.window))
         let boundSelection = currentSelection(in: context.window)
         func selectionMatches() -> Bool {
-            boundSelection == nil || boundSelection?.matches(currentSelection(in: context.window)) == true
+            boundSelection == currentSelection(in: context.window)
         }
+        func reviewed() -> ActionRisk { boundSelection.review(risk()) }
         let parent = parentTitles.isEmpty && QuietMenu.isNewFolder(seen) ? folder(shownIn: context.window) : nil
         let beforeWindows = parentTitles.isEmpty && QuietMenu.isNewTextEditDocument(seen)
             ? (context.root.read(kAXWindowsAttribute) as? [AXUIElement]) : nil
@@ -3759,18 +3774,18 @@ public final class DesktopActionExecutor {
         let initialMark = command.string(kAXMenuItemMarkCharAttribute)
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
         var before: AXChangeProbe?, pressed = Date()
-        let result = await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+        let result = await GeneralAction.perform(action, authority: context.authority, risk: reviewed(), repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Choose " + ActionConfirmation.quoted(label, limit: .max) + " in the " +
                                   ActionConfirmation.quoted(section, limit: .max) + " menu?",
                                   detail: windowDetail(context.window) + parentTitles
                                       .map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined(),
-                                  place: boundSelection?.summary, in: context),
+                                  place: boundSelection.summary, in: context),
             current: {
                 guard selectionMatches(), context.sameFocus(), observationCurrent(identity), let now = find() else { return false }
                 return now.command == command && now.parents == parents && command.rawLabel == label
             },
-            recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
+            recheck: reviewed, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
             ready: { context.stillCurrent() && selectionMatches() }, requireVerification: !generalActions, write: {
                 pressed = Date()
                 return command.pressOnce()

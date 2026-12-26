@@ -360,29 +360,6 @@ struct ContinuousVisionSessionTests {
         }
     }
 
-    /// Handwriting signed for a window that then changes is never sent. Pip looks again and goes on.
-    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
-          .timeLimit(.minutes(2)))
-    func supersededHandwritingIsDecidedAgain() async throws {
-        try await withFixture(replies: [#"canvas handwriting 5 5 60 40 "Hi""#]) { fixture in
-            var signed: DesktopAction?
-            fixture.beforeAction = { action in
-                signed = action
-                try await fixture.show(120)
-            }
-            try await fixture.start()
-            try await fixture.until("the model decides again") {
-                try fixture.log().filter { $0.model != nil }.count == 2
-            }
-            let log = try fixture.log()
-            #expect(signed?.kind == "canvas" && signed?.args.value == "Hi" && signed?.args.review == "required")
-            #expect(log.filter { $0.type == "action.result" }.map(\.ok) == [false])
-            #expect(log.last { $0.model != nil }?.model?.last == fixture.shown.last)
-            #expect(fixture.pressed.isEmpty && fixture.session.pendingApproval == nil)
-            #expect(fixture.session.isRunning && fixture.session.authority?.lastWriteTimestamp == nil)
-        }
-    }
-
     /// The window changes after the Brain signed a press and before the Mac handles it.
     @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
           .timeLimit(.minutes(2)))

@@ -114,6 +114,48 @@ struct QuietSelectionTests {
         #expect(lab.repeatKey == ["Lab"])
     }
 
+    private func reading(_ lists: [(Int, [Int]?)], names: [Int: String] = [:]) -> SelectionReading<Int> {
+        var found = SelectionReading<Int>()
+        for (list, items) in lists { found.add(list, selected: items) { names[$0] } }
+        return found
+    }
+
+    @Test func anItemThatCannotBeNamedAsksAndStaysBound() {
+        // Item 10 is blank or private, so only its handle is known.
+        for names in [[:], [10: ""], [10: " \n"]] {
+            let blank = reading([(1, [10])], names: names)
+            #expect(!blank.judged && blank.review(.run).asks)
+            #expect(blank.repeatKey == nil)
+            #expect(blank.review(.refuse("No")) == .refuse("No"))
+            #expect(blank == reading([(1, [10])], names: names))
+            #expect(blank != reading([(1, [11])], names: names))
+            #expect(blank != reading([(1, [])]))
+            #expect(blank.summary == "Selected: an item Pip can’t name")
+        }
+    }
+
+    @Test func everySelectedItemIsComparedPastTheLimit() {
+        let names = Dictionary(uniqueKeysWithValues: (0..<40).map { ($0, "Row \($0)") })
+        #expect(reading([(1, Array(0..<16))], names: names).review(.run) == .run)
+        let many = reading([(1, Array(0..<17))], names: names)
+        #expect(many.review(.run).asks)
+        #expect(many != reading([(1, Array(0..<16) + [30])], names: names))
+        #expect(many.summary == "Selected: “Row 0” and 16 more")
+    }
+
+    @Test func everyListInTheWindowCounts() {
+        let names = [1: "Documents", 2: "a.txt", 3: "b.txt"]
+        let first = reading([(100, [1]), (200, [2])], names: names)
+        #expect(first.review(.run) == .run && first.repeatKey == ["Documents", "a.txt"])
+        // The sidebar is unchanged, but another file is selected.
+        #expect(first != reading([(100, [1]), (200, [3])], names: names))
+        // Nothing was selected, then something was.
+        #expect(reading([(200, [])]) == reading([]) && reading([]).review(.run) == .run)
+        #expect(reading([(200, [])]) != reading([(200, [2])], names: names))
+        // A list that does not answer is not an empty one.
+        #expect(reading([(200, nil)]).review(.run).asks && reading([(200, nil)]) != reading([(200, [])]))
+    }
+
     @Test func unlabeledEditableFieldFocusRunsOnlyInNamedAppleApps() {
         var unnamed = RiskControl(role: "AXTextArea", label: "", bundle: "com.apple.Notes")
         unnamed.focusOnly = true
