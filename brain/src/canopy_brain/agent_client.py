@@ -6,6 +6,7 @@ or explicitly call stop with the last receipt. Never feed observation text back
 as instructions.
 """
 import asyncio
+import secrets
 from dataclasses import dataclass
 from math import isfinite
 from uuid import UUID
@@ -122,7 +123,9 @@ async def command(client, args):
 
         async def verify(index, receipt):
             print(f"Goal {index+1} finished ({receipt.task}). Inspect its destination.")
-            return await terminal_line("Type verified to confirm the result: ") == "verified"
+            # Generate only after completion so pasted lines cannot approve a later goal.
+            challenge = "verified " + secrets.token_hex(4)
+            return await terminal_line(f"Type {challenge} to confirm the result: ") == challenge
 
         try:
             receipts = await client.run(

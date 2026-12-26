@@ -60,6 +60,49 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 await command(client, args)
         self.assertEqual(owner.await_count, 1)
 
+    async def test_pasted_confirmation_cannot_advance_a_canonical_terminal(self):
+        import asyncio
+        import os
+        import pty
+        from argparse import Namespace
+        from unittest.mock import patch
+        from canopy_brain.agent_client import command
+
+        client = AgentClient(token="fixture")
+        owner = client._server._read_owner = AsyncMock(return_value=dict(task_id=str(uuid4()), status="finished"))
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        with os.fdopen(slave) as terminal, patch("sys.stdin", terminal), patch("builtins.print"):
+            os.write(master, b'["Arrange", "Edit"]\nverified\n')
+            with self.assertRaisesRegex(RuntimeError, "verification"):
+                await asyncio.wait_for(command(client, Namespace(operation="run", id=uuid4(), view=None)), 2)
+        self.assertEqual(owner.await_count, 1)
+
+    async def test_confirmation_is_generated_after_each_goal_and_cannot_be_replayed(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+        from canopy_brain.agent_client import command
+
+        client = AgentClient(token="fixture")
+        owner = client._server._read_owner = AsyncMock(side_effect=[
+            dict(task_id=str(uuid4()), status="finished") for _ in range(3)])
+        counts = []
+
+        def fresh(size):
+            counts.append(owner.await_count)
+            return f"{len(counts):08x}"
+
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.print"), patch(
+            "canopy_brain.agent_client.secrets.token_hex", side_effect=fresh
+        ), patch("canopy_brain.agent_client.terminal_line", side_effect=[
+            '["Arrange", "Edit", "Inspect"]', "verified 00000001", "verified 00000001"
+        ]) as prompt:
+            with self.assertRaisesRegex(RuntimeError, "verification"):
+                await command(client, Namespace(operation="run", id=uuid4(), view=None))
+        self.assertEqual(counts, [1, 2])
+        self.assertEqual(owner.await_count, 2)
+        self.assertIn("verified 00000002", prompt.await_args.args[0])
+
     async def test_same_process_observation_during_dispatch(self):
         from unittest.mock import patch
         client = AgentClient(token="fixture")
