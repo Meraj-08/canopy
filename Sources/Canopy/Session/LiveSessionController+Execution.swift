@@ -12,7 +12,7 @@ extension LiveSessionController {
     func checkEditDestination(_ executor: DesktopActionExecutor) -> Bool {
         guard activeMode == .drive, !external else { return true }
         guard editReviews.document.matches(entry: currentTurn?.entryID, current: executor.editDestination),
-              let target = executor.observedTarget, foreground() == target else {
+              let target = executor.observedTarget, worksBehind || foreground() == target else {
             emergencyStop(reason: "Pip stopped because the original document changed or closed. Focus the document you want and start a new request.")
             return false
         }
@@ -63,6 +63,7 @@ extension LiveSessionController {
         defer {
             executor.generalConsent = nil
             executor.confirmAction = nil
+            executor.takeTurn = nil
             executor.reviewGesture = nil
             executor.passiveOverlayID = nil
             executor.gestureConsent = nil
@@ -122,6 +123,9 @@ extension LiveSessionController {
                     self.taskStarted && gate.activeRevision == revision && revision != nil &&
                     self.windowStream?.consentIsCurrent != false &&
                     self.generalAccess(reviewing: true).allowed
+            }
+            executor.takeTurn = { [weak self, weak executor] step in
+                await self?.takeTurn(step, detector: detector) { executor?.generalConsent?() == true } ?? false
             }
             executor.confirmAction = { [weak self, weak executor] request, valid in
                 guard let self, let executor, executor.generalConsent?() == true, valid() else { return false }
@@ -245,6 +249,43 @@ extension LiveSessionController {
                 emergencyStop(reason: "Could not deliver verification")
             }
         }
+    }
+
+    /// Pip needs the keyboard for one step. Tell the user, then wait for them to
+    /// pause. It never brings an app forward while they are typing or clicking.
+    func takeTurn(_ step: FrontStep, detector: HumanTakeoverDetector, within limit: Duration = .seconds(10),
+                  allowed: @MainActor () -> Bool) async -> Bool {
+        defer { taskView.notice = nil }
+        let deadline = ContinuousClock.now + limit
+        while !Task.isCancelled, .now < deadline, allowed() {
+            if detector.claimInput(quietMs: step.quietMs) { return allowed() }
+            if (step.opening || !step.inFront()), taskView.notice == nil {
+                taskView.notice = step.notice
+                statusLine = step.notice
+                companion.transition(to: .acting, text: step.notice)
+            }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return false
+    }
+
+    /// Restores the last silent plain-text replacement in TextEdit if the
+    /// document still matches what Pip wrote; otherwise copies the old text.
+    func restoreLastTextEdit() -> TextEditRestoreStore.Outcome {
+        guard let outcome = executor?.textEditRestore.restore() else {
+            return .unavailable("There is nothing to restore.")
+        }
+        switch outcome {
+        case .restored(let message):
+            statusLine = message
+        case .changedCopyOffered(let oldText):
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(oldText, forType: .string)
+            statusLine = "The document changed since Pip edited it. The previous text was copied to your clipboard."
+        case .unavailable(let message):
+            statusLine = message
+        }
+        return outcome
     }
 
     private static func editStage(_ kind: String) -> String {

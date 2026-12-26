@@ -588,7 +588,11 @@ final class LiveSessionController: ObservableObject {
     var targetIsCurrent: Bool {
         guard let boundTarget else { return activeMode == .dryRun }
         return executor?.observedTarget == boundTarget &&
-            (activeMode == .background || foreground() == boundTarget)
+            (worksBehind || foreground() == boundTarget)
+    }
+    /// The bound window need not be in front. Teaching always needs it there.
+    var worksBehind: Bool {
+        activeMode == .background || (activeMode == .drive && executor?.worksBehind == true && lesson == nil)
     }
     var connectedMode: BrainExecutionMode?
     var connectionAttempt: Task<Void, Error>?

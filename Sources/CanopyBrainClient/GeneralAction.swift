@@ -27,6 +27,11 @@ package struct ActionConfirmation: Equatable, Sendable {
     package var counted = false
     package var index: Int?
     package var total: Int?
+    /// Optional list of 2..5 steps shown on one approval card (Section 7).
+    package var steps: [StepListApproval.StepSummary]?
+    /// Optional Finder rename (Section 2): shown once before typing.
+    package var renameFrom: String?
+    package var renameTo: String?
 
     package struct Picture: Equatable, Sendable {
         package let jpeg: Data
@@ -129,8 +134,10 @@ enum GeneralAction {
 
     static func reviewedText(_ text: String, into field: RiskControl, replaces: Bool,
                              approvedDestination: Bool = false,
-                             createdBlankDocument: Bool = false) -> ActionRisk {
+                             createdBlankDocument: Bool = false,
+                             quiet: QuietEdit = QuietEdit()) -> ActionRisk {
         guard RequestGuard.allows(text) else { return .refuse(RequestGuard.refusal) }
+        if quiet.allows(text, into: field, replaces: replaces) { return .run }
         let base = ActionRisk.text(text, into: field, replaces: replaces)
         let id = field.bundle.lowercased()
         if id == "com.apple.finder", field.role == "AXTextField", !field.web,

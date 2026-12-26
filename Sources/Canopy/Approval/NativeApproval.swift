@@ -4,7 +4,22 @@ import Foundation
 extension ApprovalCard {
     static func native(_ request: ActionConfirmation) -> Self? {
         let situation: Situation
-        if let image = request.picture {
+        if let from = request.renameFrom, let to = request.renameTo {
+            situation = .rename(from: from, to: to)
+        } else if let summaries = request.steps {
+            let mapped = summaries.map { summary -> ApprovalCard.Step in
+                let action: ApprovalCard.Step.Action = switch summary.action {
+                case .open: .open
+                case .press(let name): .press(name)
+                case .select(let name): .select(name)
+                case .type(let text, let into, let fromRequest, let isPrivate):
+                    .type(text, into: into, isFromRequest: fromRequest, isPrivate: isPrivate)
+                }
+                return ApprovalCard.Step(action: action, app: summary.app, window: summary.window)
+            }
+            guard let list = ApprovalCard.StepList(mapped) else { return nil }
+            situation = .steps(list)
+        } else if let image = request.picture {
             guard let picture = Picture(data: image.jpeg, point: image.point,
                                         size: CGSize(width: image.size.x, height: image.size.y)) else { return nil }
             situation = .position(picture)

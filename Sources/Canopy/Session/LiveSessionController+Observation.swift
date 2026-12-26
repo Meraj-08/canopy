@@ -35,7 +35,7 @@ extension LiveSessionController {
         let observationID = observationGeneration
         let mediaID = mediaGeneration
         overlayController.clearGuidance()
-        let pinnedBackground = activeMode == .background && actionID != nil
+        let pinnedBackground = worksBehind && actionID != nil
         // The window can be shared without pictures, when the company may only get text.
         let sharesWindow = screenCaptureEnabled && capture
         let mediaRequirement: MediaRequirement = sharesWindow && picturesAllowed ? .imageRequired : .axSufficient
@@ -86,6 +86,8 @@ extension LiveSessionController {
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
         boundTarget = observed
+        // From here the user can work in other apps. Reaching into this one takes over.
+        if worksBehind { takeoverDetector?.watch(.app(observed.pid)) }
         let observation = executor.lessonObservation(rawObservation, workflow: lesson?.workflow)
         // A voice query can be the initial observation for dictation. Its
         // entry is created before the helper announces that the task started.

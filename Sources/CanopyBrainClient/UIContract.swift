@@ -70,6 +70,8 @@ public struct TaskView: Equatable, Sendable {
     public var blocker: Blocker?
     public var canUndo: Bool
     public var usedModel: Bool
+    /// One line about what Pip is waiting for while a task runs.
+    public var notice: String?
 
     public init(request: String = "", app: String? = nil, started: Date? = nil, steps: [TaskStepItem] = [],
                 state: TaskState = .idle, blocker: Blocker? = nil, canUndo: Bool = false, usedModel: Bool = false) {

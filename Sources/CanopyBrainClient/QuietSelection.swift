@@ -1,0 +1,164 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+/// Selecting one row without asking, and binding the current selection to every
+/// menu item, shortcut, Return or text step that follows it.
+enum QuietRowSelection {
+    enum Container: Equatable, Sendable {
+        case listView
+        case sidebar
+        case thumbnails
+        case other
+    }
+
+    struct Facts: Equatable, Sendable {
+        var bundle: String
+        var appleSigned = false
+        var windowClear = false
+        var container = Container.other
+        var rowRole = "AXRow"
+        var rowName = ""
+        var rowEnabled = true
+        var rowSecure = false
+        var inWebArea = false
+        /// Settable through Accessibility without a click or key.
+        var canSetSelection = false
+        /// How many rows in this list share the same name.
+        var sameNameCount = 1
+        var previouslySelectedCount = 0
+        var isLockedNote = false
+        var hasOpenNameEditor = false
+    }
+
+    /// Apps where selecting one row only shows it (never marks as read or opens).
+    static let quietApps: Set<String> = [
+        "com.apple.finder", "com.apple.Notes", "com.apple.reminders",
+        "com.apple.Preview", "com.apple.systempreferences", "com.apple.systemsettings"
+    ]
+
+    /// Mail and Messages may mark a message as read when selected.
+    static let readMarkingApps: Set<String> = ["com.apple.mail", "com.apple.MobileSMS"]
+
+    static func risk(_ facts: Facts) -> ActionRisk {
+        guard !ActionRisk.protected(facts.bundle), !facts.rowSecure, facts.rowEnabled else {
+            return .refuse("Canopy cannot select this row.")
+        }
+        guard !facts.hasOpenNameEditor else {
+            return .refuse("Finish editing the current name first.")
+        }
+        guard !facts.inWebArea else {
+            return .ask("Check this selection inside a web page.")
+        }
+        if readMarkingApps.contains(facts.bundle) {
+            return .ask("Selecting a row here may mark it as read.")
+        }
+        guard facts.appleSigned, facts.windowClear, quietApps.contains(facts.bundle) else {
+            return .ask("Selecting a row can open or change it in this app.")
+        }
+        guard supportsContainer(bundle: facts.bundle, container: facts.container) else {
+            return .ask("Canopy only selects rows in a supported list or sidebar.")
+        }
+        guard ["AXRow", "AXCell", "AXOutlineRow"].contains(facts.rowRole) else {
+            return .ask("This control is not an ordinary list row.")
+        }
+        guard facts.canSetSelection else {
+            return .ask("Canopy cannot select this row without clicking.")
+        }
+        guard !facts.rowName.isEmpty else {
+            return .ask("This row has no readable name.")
+        }
+        guard facts.sameNameCount == 1 else {
+            return .ask("More than one row has this name.")
+        }
+        guard facts.previouslySelectedCount <= 1 else {
+            return .ask("This replaces the rows you have selected.")
+        }
+        guard !facts.isLockedNote else {
+            return .ask("This note is locked.")
+        }
+        // Danger words are intentionally not run on row names: selecting "reset.txt" only highlights it.
+        return .run
+    }
+
+    private static func supportsContainer(bundle: String, container: Container) -> Bool {
+        switch bundle {
+        case "com.apple.finder": container == .listView
+        case "com.apple.Notes", "com.apple.reminders": container == .listView || container == .sidebar
+        case "com.apple.Preview": container == .thumbnails
+        case "com.apple.systempreferences", "com.apple.systemsettings": container == .sidebar
+        default: false
+        }
+    }
+
+    /// Readback twice: exactly one element is selected, with the exact expected name.
+    static func matchesTwoReads<Handle: Equatable>(
+        expectedHandle: Handle, expectedName: String,
+        first: [(Handle, String)]?, second: [(Handle, String)]?
+    ) -> Bool {
+        func ok(_ read: [(Handle, String)]?) -> Bool {
+            guard let read, read.count == 1 else { return false }
+            return read[0].0 == expectedHandle && read[0].1 == expectedName
+        }
+        return ok(first) && ok(second)
+    }
+}
+
+/// The selected rows bound to a subsequent menu, shortcut, Return or text step.
+/// If the selection changes before input, the step is voided.
+struct SelectionBinding<Handle: Hashable>: Equatable {
+    struct Item: Equatable {
+        let handle: Handle
+        let name: String
+    }
+
+    let container: Handle
+    let items: [Item]
+
+    func matches(_ current: SelectionBinding<Handle>?) -> Bool {
+        guard let current else { return false }
+        return container == current.container && items == current.items
+    }
+
+    /// Shown in the approval question so the user knows which row is affected.
+    var summary: String? {
+        guard !items.isEmpty else { return nil }
+        if items.count == 1 {
+            return "Selected: " + ActionConfirmation.quoted(items[0].name, limit: 80)
+        }
+        let first = ActionConfirmation.quoted(items[0].name, limit: 40)
+        return "Selected: \(first) and \(items.count - 1) more"
+    }
+
+    /// Included in the broker's repeat identity so acting on a different selected row is distinct.
+    var repeatKey: [String] {
+        items.map(\.name)
+    }
+}
+
+/// Section 3: focusing an editable native text field without a name may also run
+/// in the named Apple apps. Typing there is judged separately.
+enum QuietFocus {
+    static let namedApps: Set<String> = [
+        "com.apple.finder", "com.apple.TextEdit", "com.apple.Notes", "com.apple.reminders",
+        "com.apple.mail", "com.apple.Preview", "com.apple.Safari", "com.apple.iCal",
+        "com.apple.systempreferences", "com.apple.systemsettings"
+    ]
+
+    static func risk(_ control: RiskControl, appleSigned: Bool, windowClear: Bool) -> ActionRisk {
+        if ActionRisk.focus(control) == .run { return .run }
+        guard appleSigned, windowClear, namedApps.contains(control.bundle),
+              control.focusOnly, ["AXTextField", "AXTextArea", "AXComboBox"].contains(control.role),
+              control.surface == .window, !control.web, control.page == nil,
+              !control.secure, !control.sensitiveWord, !ActionRisk.protected(control.bundle),
+              control.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return ActionRisk.focus(control)
+        }
+        let names = [control.label] + control.hints
+        guard !names.contains(where: AXControlPolicy.humanCheck),
+              names.allSatisfy({ ActionRisk.danger(in: $0) == nil && !ActionRisk.disguised($0) }) else {
+            return ActionRisk.focus(control)
+        }
+        return .run
+    }
+}

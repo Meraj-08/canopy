@@ -275,7 +275,7 @@ struct AboutAndHelpContentTests {
         #expect(!content.helpTopics.isEmpty)
         #expect(!content.helpLinks.isEmpty)
         #expect(content.helpTopics.first { $0.id == "stop" }?.details.contains {
-            $0.contains("slow pointer movement does not")
+            $0.contains("You can keep working in other apps")
         } == true)
     }
 

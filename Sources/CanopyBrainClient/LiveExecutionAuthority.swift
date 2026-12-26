@@ -68,7 +68,7 @@ public final class LiveExecutionAuthority: Sendable {
     }
 
     func admit(startMonitor: () -> (@Sendable () -> Bool)?) -> Bool {
-        let health = mode == .drive ? startMonitor() : nil
+        let health = mode == .drive || mode == .background ? startMonitor() : nil
         guard mode != .drive || health?() == true else { return false }
         return state.withLock {
             guard !$0.admitted, !$0.revoked else { return false }
