@@ -134,6 +134,10 @@ class BudgetExceededError(RuntimeError):
     pass
 
 
+class _EmptyReply(RuntimeError):
+    """The provider closed the stream without a usable reply."""
+
+
 class InterruptedPlannerReply(RuntimeError):
     """Partial provider output cannot be retried on another route."""
 
@@ -840,7 +844,7 @@ class _SSEAdapter(BaseAdapter):
                     resp = await stack.enter_async_context(client.stream(
                         "POST", url, headers=headers, json=payload, extensions={"trace": trace}))
                 except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
-                    if not (keep and not opened and attempt == 0):
+                    if not (keep and self.spec.vendor not in LOCAL_VENDORS and not opened and attempt == 0):
                         raise
                     retrying = True
                 if not retrying:
@@ -891,7 +895,7 @@ class _SSEAdapter(BaseAdapter):
                                 else:
                                     break
                         else:
-                            raise ValueError("Planner disconnected before completion")
+                            raise _EmptyReply("Planner disconnected before completion")
                         inputs, outputs = usage.get("input"), usage.get("output")
                         read, creation = usage.get("read", 0), usage.get("creation", 0)
                         if (on_usage and type(inputs) is int and inputs > 0
@@ -1203,6 +1207,7 @@ def build_adapter(
 class _CircuitState:
     failures: int = 0
     open_until: float = 0.0
+    succeeded: bool = False
 
 
 async def _batch_lines(lines: list[str]) -> AsyncGenerator[str, None]:
@@ -1230,6 +1235,8 @@ class ModelRouter:
         subscription_audit: Callable[[str, str, bool], None] | None = None,
         sharing: Callable[[str], tuple[bool, bool]] | None = None,
     ) -> None:
+        if any(s.vendor in LOCAL_VENDORS and "cloud" in s.model.lower() for s in specs):
+            raise ValueError("Choose a downloaded local model")
         self.specs = specs
         # Returns (names and text, pictures) for a vendor. A session always sets it.
         self.sharing = sharing
@@ -1329,6 +1336,25 @@ class ModelRouter:
     def _is_open(self, name: str, now: float) -> bool:
         st = self._circuits[name]
         return st.open_until > now
+
+    def local_health(self) -> dict[str, str]:
+        """Passive observations only. Never probe, discover or select another endpoint."""
+        now = time.monotonic()
+        result = {}
+        for spec in self.specs:
+            if spec.vendor in LOCAL_VENDORS:
+                state = self._circuits[spec.full_name]
+                result[spec.full_name] = (
+                    "cooldown" if state.open_until > now else
+                    "retry" if state.failures else "healthy" if state.succeeded else "unknown"
+                )
+        return result
+
+    def _record_failure(self, name: str) -> None:
+        state = self._circuits[name]
+        state.failures += 1
+        if state.failures >= self.failure_threshold:
+            state.open_until = time.monotonic() + self.cooldown_s
 
     def _validate_adapter(self, adapter: BaseAdapter) -> None:
         vendor = adapter.spec.vendor
@@ -1473,6 +1499,8 @@ class ModelRouter:
             if (task := asyncio.current_task()) and task.cancelling():
                 raise asyncio.CancelledError
 
+        # Never turn a local stall or ambiguous disconnect into cloud consent.
+        local_chain = all(a.spec.vendor in LOCAL_VENDORS for a in adapters[:end])
         skipped_company = False
         for index in range(start, end):
             check_turn()
@@ -1567,12 +1595,17 @@ class ModelRouter:
                 else:
                     self.budget.release(res, reason=reason)
 
+            first_read: asyncio.Timeout | None = None
+
             def fragment(text: str) -> None:
                 nonlocal output_chars
                 if text and has_notes and self.notes_company is None:
                     self.notes_company = COMPANIES.get(adapter.spec.vendor, THIS_MAC)
                 if text and timing["first_output_ns"] is None:
                     timing["first_output_ns"] = time.monotonic_ns()
+                    # A prefix (even without a newline) commits this turn to one provider.
+                    if first_read is not None and not first_read.expired():
+                        first_read.reschedule(deadline)
                 output_chars += len(text)
                 if output_chars > _MAX_OUTPUT_CHARS:
                     raise ValueError("Planner output too large")
@@ -1623,8 +1656,18 @@ class ModelRouter:
                     while True:
                         # Never leave a timeout armed on the caller during a yield.
                         check_turn()
-                        async with asyncio.timeout_at(deadline):
+                        read_deadline = deadline
+                        if local_chain and not count and index + 1 < end:
+                            # Split remaining time among explicitly selected, eligible locals.
+                            now_read = loop.time()
+                            backups = sum(not self._is_open(a.spec.full_name, now)
+                                          for a in adapters[index + 1:end])
+                            if backups:
+                                read_deadline = now_read + (deadline - now_read) / (1 + backups)
+                        async with asyncio.timeout_at(read_deadline) as timer:
+                            first_read = timer if read_deadline < deadline else None
                             line = await anext(source, None)
+                        first_read = None
                         check_turn()
                         if line is None:
                             break
@@ -1644,10 +1687,10 @@ class ModelRouter:
                         self.last_timing = timing
                         yield name, line, (ready_ns - started_ns) / 1e6
                 if not count:
-                    raise RuntimeError("Provider returned no command")
+                    raise _EmptyReply("Provider returned no command")
                 account()
                 timing["ok"] = True
-                self._circuits[name] = _CircuitState()
+                self._circuits[name] = _CircuitState(succeeded=True)
                 return
             except GeneratorExit:
                 # The provider may have generated an unread suffix.
@@ -1658,6 +1701,12 @@ class ModelRouter:
             except (asyncio.CancelledError, TimeoutError) as exc:
                 reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else "timeout"
                 fail(exc, reason if submitted else reason + "_before_prompt")
+                if reason == "timeout" and submitted and local_chain and self.adapters is adapters:
+                    self._record_failure(name)
+                    if not count and not output_chars and index + 1 < end:
+                        check_turn()
+                        last_err = exc
+                        continue
                 raise
             except subscription.SubscriptionError as exc:
                 fail(exc, exc.code)
@@ -1682,15 +1731,14 @@ class ModelRouter:
                     ) from None
                 last_err = exc
                 check_turn()
-                st = self._circuits[name]
-                st.failures += 1
-                if st.failures >= self.failure_threshold:
-                    st.open_until = time.monotonic() + self.cooldown_s
+                self._record_failure(name)
                 # A rejected request can fail over. Never replay a text prefix
                 # or an ambiguous failure while reading a successful response.
                 rejected = isinstance(exc, (httpx.HTTPStatusError, httpx.ConnectError))
                 if count or output_chars:
                     raise InterruptedPlannerReply("Planner failed after partial output") from None
+                if local_chain and isinstance(exc, (httpx.TransportError, _EmptyReply)):
+                    continue
                 if is_sse and submitted and not rejected:
                     raise RuntimeError(f"Planner failed ({type(exc).__name__})") from None
             finally:
