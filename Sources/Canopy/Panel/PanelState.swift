@@ -251,7 +251,7 @@ enum RequestDelivery: Equatable {
 /// `plannerPrivacyChanged()`. A request uses `submitDraft()`. A stop sets
 /// `stopPending` and stays on the running screen until `taskView` reports it.
 enum PanelAction: Equatable {
-    case submit(String), speak, stopSpeaking
+    case fillCommand(String), submit(String), speak, stopSpeaking
     /// Pause the running task, then apply this correction. Not `submitDraft`.
     case correct(String)
     case stop, continueTask, endTask, undo, tryAgain, keepWaiting, editRequest, guideInWriting

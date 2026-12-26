@@ -76,6 +76,75 @@ struct MadeFolder: Equatable, Sendable {
 /// Menu items and exact controls that may run without a question, by app, menu and full title.
 /// Similar titles are different commands: "New Folder with Selection" moves files.
 enum QuietMenu {
+    /// A reused connection must not carry intent into another broker grant.
+    struct PendingView {
+        private var pending: (grantID: UUID, view: RequestedView)?
+
+        mutating func bind(_ view: RequestedView?, grantID: UUID) {
+            pending = view.map { (grantID, $0) }
+        }
+
+        mutating func clear() { pending = nil }
+
+        mutating func take(grantID: UUID?) -> RequestedView? {
+            defer { clear() }
+            guard let pending, pending.grantID == grantID else { return nil }
+            return pending.view
+        }
+    }
+
+    /// Only a local typed submission can create this. Retain no request text.
+    /// The observation identifies the app instance, window and document.
+    struct RequestedView {
+        let label: String
+        let inverse: String
+        private let observation: UUID
+        private let revision: UInt64
+        let deadline: ContinuousClock.Instant
+
+        init?(_ request: String, observation: UUID, revision: UInt64, now: ContinuousClock.Instant = .now) {
+            guard request.utf8.allSatisfy({ $0 < 128 }) else { return nil }
+            switch request.lowercased() {
+            case "show markup toolbar", "show markup toolbar in preview":
+                label = "Show Markup Toolbar"
+                inverse = "Hide Markup Toolbar"
+            case "hide markup toolbar", "hide markup toolbar in preview":
+                label = "Hide Markup Toolbar"
+                inverse = "Show Markup Toolbar"
+            default: return nil
+            }
+            self.observation = observation
+            self.revision = revision
+            deadline = now + .seconds(30)
+        }
+
+        func matches(_ action: DesktopAction) -> Bool {
+            let args = action.args
+            return action.kind == "menu" && action.element == nil && args.target == "View" && args.value == label &&
+                args.review == nil && !args.hasRepeat && !args.hasExtendedManipulation &&
+                args.text == nil && args.keys == nil && args.app == nil && args.position == nil &&
+                args.button == nil && args.expect == nil && args.x == nil && args.y == nil &&
+                args.dx == nil && args.dy == nil && args.count == nil && args.ms == nil
+        }
+
+        /// A near match (including an ellipsis) is a different command.
+        func uniqueIndex(in titles: [String], after: Bool) -> Int? {
+            let names = [label.lowercased(), inverse.lowercased()]
+            let candidates = titles.indices.filter {
+                names.contains(ActionRisk.normalized(titles[$0]).trimmingCharacters(in: CharacterSet(charactersIn: ".… ")))
+            }
+            guard candidates.count == 1, let index = candidates.first,
+                  titles[index] == (after ? inverse : label) else { return nil }
+            return index
+        }
+
+        var expired: Bool { ContinuousClock.now >= deadline }
+
+        func current(observation: UUID, revision: UInt64?, now: ContinuousClock.Instant = .now) -> Bool {
+            observation == self.observation && revision == self.revision && now < deadline
+        }
+    }
+
     private static let items: [String: [String: Set<String>]] = [
         "com.apple.finder": ["File": ["New Finder Window", "New Tab"], "View": ["as Icons", "as List", "as Columns", "as Gallery"],
                              "Window": ["Show Next Tab", "Show Previous Tab"]],
@@ -131,7 +200,8 @@ enum QuietMenu {
     /// `privateFolder` is whether nobody else can see the folder in the window.
     /// Reuses `MenuPath.risk` so submenu restrictions stay enforced.
     static func risk(_ item: RiskControl, submenu: String? = nil, parents: [String] = [], appleSigned: Bool,
-                     windowClear: Bool, privateFolder: Bool) -> ActionRisk {
+                     windowClear: Bool, privateFolder: Bool,
+                     requestedView: RequestedView? = nil) -> ActionRisk {
         let effectiveParents = parents.isEmpty ? (submenu.map { [$0] } ?? []) : parents
         let usual = MenuPath.risk(item, parents: effectiveParents)
         if case .refuse = usual { return usual }
@@ -163,6 +233,8 @@ enum QuietMenu {
         }
         guard appleSigned, windowClear, item.role == "AXMenuItem", item.surface == .menu,
               let menu = item.menuBar else { return usual }
+        if let requestedView, !requestedView.expired, effectiveParents.isEmpty, item.bundle == "com.apple.Preview",
+           menu == "View", item.label == requestedView.label, !item.focusOnly { return .run }
         if !effectiveParents.isEmpty {
             guard effectiveParents.count == 1 else { return usual }
             return submenus[item.bundle]?[menu]?[effectiveParents[0]]?.contains(item.label) == true ? .run : usual

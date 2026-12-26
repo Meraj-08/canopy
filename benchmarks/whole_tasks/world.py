@@ -8,7 +8,10 @@ only gets names of controls.
 from __future__ import annotations
 
 import json
+import re
+import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -80,6 +83,72 @@ class Control:
 def sent(changed=True) -> Effect:
     return Effect("Pressed the control once. " + (
         "The app changed. The result is not verified." if changed else "No visible change."), changed=changed)
+
+
+class LocalPalette:
+    """The in-memory drawing host owns these slots and their only effect.
+
+    A page, including a fixture in a real browser, has no such binding. As
+    with QuietMenu.RequestedView, only the first explicit choice qualifies.
+    No remainder of the request, later step or new connection inherits it.
+    """
+
+    slots = {"ink-1": "Red", "ink-2": "Green", "ink-3": "Blue"}
+
+    def __init__(self):
+        self.ink = "black"
+        self._bound = None
+
+    def bind(self, request, session, app):
+        self._bound = None
+        # Parse the full local instruction. An arbitrary suffix could negate
+        # the first clause. The rest of the sequence always goes through review.
+        match = re.fullmatch(
+            r"press (red|green|blue)(?:, then press (?:red|green|blue|circle|square)){0,4}"
+            r"(?:, then draw a (?:triangle|zigzag) on the canvas)?[.]?", request, re.ASCII | re.I)
+        if match and session and not app.ledger and app.front == CHROME:
+            name = match[1].title()
+            snapshot = self._snapshot(app, name)
+            if snapshot is not None:
+                self._bound = session, name, snapshot, time.monotonic() + 30
+
+    def _snapshot(self, app, name):
+        rows = app.scan()
+        hits = [(c, frame) for c, frame in rows if c.label.casefold() == name.casefold()]
+        if len(hits) != 1 or app.covered or self.ink == name.lower():
+            return None
+        control, frame = hits[0]
+        if (self.slots.get(control.key) != name or sum(c.key == control.key for c, _ in rows) != 1
+                or control != Control(control.key, "AXButton", name, facts={"value": ""})):
+            return None
+        refs = [ref for ref, c in app.listed.items()
+                if c == control and app.frames.get(ref) == frame]
+        if len(refs) != 1:
+            return None
+        return (refs[0], app.front, app.window, app.generation, tuple(frame), self.ink, app.last)
+
+    def take(self, app, command):
+        bound, self._bound = self._bound, None
+        if bound is None:
+            return None
+        owner, name, snapshot, deadline = bound
+        permit = command["permit"]
+        if (app.ledger or set(command) != {"cmd_id", "kind", "line", "args", "element", "action_proof", "permit"}
+                or command["kind"] != "ax_press" or command["args"] != {} or type(command["element"]) is not int
+                or command["element"] != snapshot[0] or command["line"] != f"ax_press #{snapshot[0]}"
+                or permit["session_id"] != owner or permit["window_id"] != app.window
+                or permit["target_app"] != app.front or time.monotonic() >= deadline):
+            return None
+
+        original = deepcopy(command)
+
+        def recheck(current):
+            if (current != original or app.local_palette is not self or self._snapshot(app, name) != snapshot
+                    or app.digest() != app.last or time.monotonic() >= deadline or time.time() >= permit["expires_at"]):
+                raise Refused("Palette binding changed", retryable=False)
+
+        recheck(command)
+        return name, recheck
 
 
 class App:

@@ -10,6 +10,13 @@ enum LiveCorrectionHandling: Equatable {
     case unrecognized, handled, reviewDraft
 }
 
+/// The replacement can arrive on either side of the pause acknowledgement.
+/// Its source can differ from the input that initiated the pause.
+struct LiveCorrectionDraft {
+    let text: String
+    let voiceDerived: Bool
+}
+
 enum LiveCorrectionCommand: Equatable {
     case stop, pause, resume, revise(String)
 
@@ -62,15 +69,17 @@ extension LiveSessionController {
         case .pause, .revise:
             if case .revise(let correction) = command {
                 guard admitRequest(correction) else { return .handled }
+                let replacement = LiveCorrectionDraft(text: correction,
+                    voiceDerived: spoken || draft.reviewingVoice || draft.pendingTranscript != nil)
                 if correctionPhase == .parked, pausedTask == nil {
                     let replaceDraft = draft.text.isEmpty || !spoken
                     emergencyStop(reason: "Paused. Check the target before continuing.")
-                    stageLiveCorrectionDraft(correction, replace: replaceDraft)
+                    stageLiveCorrectionDraft(replacement, replace: replaceDraft)
                     return .reviewDraft
                 }
                 // Queued progress can only acknowledge the previously submitted revision.
                 awaitingCorrection = false
-                pendingCorrection = correction
+                pendingCorrectionDraft = replacement
             }
             if !spoken {
                 if correctionPhase == .parked {
@@ -118,11 +127,11 @@ extension LiveSessionController {
         return .handled
     }
 
-    private func stageLiveCorrectionDraft(_ correction: String, replace: Bool) {
-        let revised = correction.replacingOccurrences(
+    private func stageLiveCorrectionDraft(_ correction: LiveCorrectionDraft, replace: Bool) {
+        let revised = correction.text.replacingOccurrences(
             of: #"^(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)[,\s]+"#,
             with: "", options: [.regularExpression, .caseInsensitive])
-        if replace { draft.load(revised) }
+        if replace { draft.load(revised, voiceDerived: correction.voiceDerived) }
         draft.notice = replace ? "Check the unfinished action and review the full revised request."
             : "Check the unfinished action before submitting the revised request."
     }
@@ -164,7 +173,7 @@ extension LiveSessionController {
             let receivedReplacement = pendingCorrection != nil && !awaitingCorrection
             guard isLiveStreaming, !correctionFromText, !receivedReplacement else {
                 let message = unresolved ? "Paused." : "Paused. No safe checkpoint is available. Start a new request."
-                let staged = pendingCorrection
+                let staged = pendingCorrectionDraft
                 emergencyStop(reason: message, interrupted: true, unresolvedEffect: unresolved)
                 if let staged { stageLiveCorrectionDraft(staged, replace: draft.text.isEmpty) }
                 return

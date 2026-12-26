@@ -53,7 +53,7 @@ struct PanelConnection {
     }
 
     var draftText: Binding<String> {
-        Binding(get: { session.draft.text }, set: { session.draft.text = $0 })
+        session.draft.editorText
     }
 
     /// Returns the stop flag after the click. A failed submit puts the typed text back.
@@ -61,6 +61,8 @@ struct PanelConnection {
         var pending = stopPending
         var mode = mode
         switch action {
+        case .fillCommand(let text):
+            session.draft.text = text
         case .submit(let text):
             if mode != .watch { submitReviewed(text) }
         case .correct(let text):

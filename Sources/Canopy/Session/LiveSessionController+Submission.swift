@@ -16,13 +16,13 @@ extension LiveSessionController {
             requestLessonHandoff()
             return lessonHandoffRequested
         }
-        return submitCommand(text, mode: mode, notes: nil)
+        return submitCommand(text, mode: mode, notes: nil, typed: draft.isTypedSubmission(text))
     }
 
     func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false,
-                             routedTarget: DesktopTarget? = nil) -> Bool {
+                             routedTarget: DesktopTarget? = nil, typed: Bool = false) -> Bool {
         if let routedTarget {
             guard mode == .background, notes == nil, requiredReviewTarget == nil, resuming == nil,
                   backgroundDestinations.contains(where: { $0.target == routedTarget }) else { return false }
@@ -94,7 +94,7 @@ extension LiveSessionController {
                 return false
             }
             if correcting {
-                pendingCorrection = trimmed
+                pendingCorrectionDraft = LiveCorrectionDraft(text: trimmed, voiceDerived: !typed)
                 statusLine = "Change staged. Type Resume to continue."
                 return true
             }
@@ -184,7 +184,7 @@ extension LiveSessionController {
         progressPrivate = conversations.isPrivate
         start(trimmed, mode: mode, target: target, notes: notes, localReview: requiredReviewTarget != nil,
               resumeID: continuation ? resumeID : nil, correction: correction, confirmedResume: confirmedResume,
-              routed: routedTarget != nil)
+              routed: routedTarget != nil, typed: typed)
         return true
     }
 
@@ -218,7 +218,8 @@ extension LiveSessionController {
 
     func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?,
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
-                       correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false) {
+                       correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false,
+                       typed: Bool = false) {
         isRunning = true
         taskView.state = .looking
         statusLine = "Looking at your request…"
@@ -288,6 +289,11 @@ extension LiveSessionController {
                 if let resumeID {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else {
+                    if typed, mode == .drive, !external, !liveEnabled, !micEnabled, !localReview,
+                       !conversations.isPrivate, notes == nil, correction == nil, let target, let grant {
+                        try Task.checkCancellation()
+                        executor?.bindRequestedView(trimmed, target: target, grantID: grant.id)
+                    }
                     try await appNotes.sendTask(
                         trimmed, on: conn,
                         target: !routed && !localReview && !external && executor?.hasSensitiveContent == false
@@ -308,6 +314,7 @@ extension LiveSessionController {
                         },
                         isPrivate: { [weak self] in self?.conversations.isPrivate != false || self?.external == true },
                         willAttach: { [weak self] name in
+                            self?.executor?.clearRequestedView()
                             self?.markAppNotesAttached(to: requestedTurn, appName: name)
                         },
                         revoke: { [weak self] in
@@ -316,9 +323,14 @@ extension LiveSessionController {
                                                interrupted: true)
                         }
                     )
+                    if Task.isCancelled, requestedGeneration == generation, currentTurn === requestedTurn {
+                        executor?.clearRequestedView()
+                    }
                 }
             } catch {
-                guard requestedGeneration == generation, currentTurn === requestedTurn, correctionPhase == .idle else { return }
+                guard requestedGeneration == generation, currentTurn === requestedTurn else { return }
+                executor?.clearRequestedView()
+                guard correctionPhase == .idle else { return }
                 if backgroundSchedule.running {
                     return emergencyStop(reason: "Queue stopped before submission. Check the window and connection.")
                 }

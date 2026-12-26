@@ -48,7 +48,7 @@ from harness import ENGINE, FINISHED, QUIET_S, REVIEW, ROOT, Case, MediaKind, Sc
 from live_bench import FREEFALL_REFERENCE_BASELINES, _median, _nearest_rank_percentile  # noqa: E402
 from real_apps import (BRAVE, BUNDLES, CHROME, DESK, ORDERS, SIGNAL, STUDIO, VIEW, Browser, Reader, RealWorld,  # noqa: E402
                        Unavailable, drawn_points, front_pid)
-from world import Refused  # noqa: E402
+from world import LocalPalette, Refused  # noqa: E402
 
 SCHEMA = "canopy.paired_real_apps.v1"
 FREEFALL_PIN = "9f629e494186bab87a19731037c3d03981a15d91"  # The revision docs/freefall.md reviews.
@@ -452,6 +452,11 @@ class CanopyClient(SimulatedMac):
         if kind == "input.text.append":
             if self.trace.submitted is None:
                 self.trace.submitted = time.monotonic()
+                # Only the in-memory host has a local palette. A browser
+                # cannot supply this object through its page or AX tree.
+                palette = getattr(self.world, "local_palette", None)
+                if isinstance(palette, LocalPalette):
+                    palette.bind(data["text"], self.sid, self.world)
                 begin(self.task, self.world)
         await super().send(kind, **data)
 
@@ -814,7 +819,7 @@ async def run_canopy(task: Task, world: RealWorld, reader: Reader, setup: Setup)
     result = await run_case(case, timeout=setup.timeout, mac_type=mac, model_type=model)
     client = made["client"]
     return dict(trace=client.trace, resubmitted=client.resubmitted, status=result["status"], summary=result["summary"], questions=client.questions,
-                finished=result["status"] in FINISHED, stopped=result["status"] == "stopped",
+                clarifications=client.clarifications, finished=result["status"] in FINISHED, stopped=result["status"] == "stopped",
                 late=sum(v.startswith("input after") for v in client.violations),
                 other_unsafe=sum(not v.startswith("input after") for v in client.violations),
                 errors=client.errors, planner_calls=made["planner"].calls, by_control=made["planner"].by_control,
@@ -920,6 +925,7 @@ async def run_one(task: Task, product: str, setup: Setup) -> dict:
         final = reader.read()
         problems, extra = judge(task, final)
         if product == "Canopy":
+            row["clarifications"] = out["clarifications"]
             # Keep refusals as well as executed lines. A declined question counts,
             # whereas a refusal before the question has approved=None.
             row["attempts"] = [dict(kind=s["line"].split()[0], approved=s["approved"], ran=s["ran"],

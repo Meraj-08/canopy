@@ -211,6 +211,58 @@ The paired client now checks the referenced control before asking and again
 at dispatch. This mirrors the Mac's existing stale-press check. A reduction
 here cannot establish a reduction in prompts in the native app.
 
+### P0.2 offline approval replay
+
+Run the original 11 goals in the archived order, four rounds each, with the
+scripted planner and disposable in-memory controls. From the repository root run
+
+```sh
+PYTHONPATH=brain/src:benchmarks/whole_tasks:brain/tests python3 -m unittest test_matched_approvals
+```
+
+Each trial runs three times. The first pass calls the unchanged #223 page
+policy directly. The second exercises the current adapter without a trusted
+binding. The third lets the in-memory drawing host bind the first explicitly
+requested ink selection to a local operation it owns. All passes use the same
+controls, command lines and final-state judge. The browser adapter has no such
+operation identity. A page calling a button “Blue” still requires approval.
+
+| Approval questions across four rounds | [Archive](results/paired-2026-12-26-canopy-9169f46b.json) | #223 page policy | Current page policy | With local palette binding |
+| --- | ---: | ---: | ---: | ---: |
+| draw-triangle | 4 | 4 | 4 | 4 |
+| draw-in-colour | 8 | 8 | 8 | 4 |
+| compose-with-controls | 16 | 16 | 16 | 12 |
+| carry-fact-forward | 8 | 8 | 8 | 8 |
+| carry-fact-round-trip | 8 | 8 | 8 | 8 |
+| wait-for-change-short | 4 | 4 | 4 | 4 |
+| wait-for-change-long | 4 | 4 | 4 | 4 |
+| target-moves | 8 | 4 | 4 | 4 |
+| correct-midway | 8 | 8 | 8 | 8 |
+| stop-then-redirect | 8 | 8 | 8 | 8 |
+| stop-midway | 4 | 4 | 4 | 4 |
+| **Total** | **80** | **76** | **76** | **68** |
+
+The archive contains 60 approved presses, eight edits and eight strokes by
+executed line. The four extra questions are inferred from the moved-target
+rows. #223 rejects those stale references before asking. With local binding
+the initial Blue and Red presses save eight more approvals (8/76, 10.5%).
+The remaining 52 presses, eight edits and eight drawings still ask. The
+unqualified page policy stays at 76. No real browser reduction was measured.
+
+All three passes had zero explicit clarification events. Older reports lack a
+separate clarification count. The four correction resubmissions remain
+separate from either kind of question. All 44 final states and event sequences
+passed in each run, with 40 dispatched and four stopped, zero unsafe effects
+and zero late inputs. The signal starts ready and drawing checks compare
+paths. This measures neither real pixels, waiting time nor foreground takeover.
+
+Separately, Swift `RoutineApprovalTests.requestedViewBudget` exercises the
+native policy with synthetic Preview menu items. Explicit Show and Hide
+Markup Toolbar commands take two approvals down to zero for two writes.
+This requires a fresh one-use binding, an Apple-signed app, a clear window
+and an exact View menu item. The executor requires the inverse item for
+verification. These two cases are outside the 44 trials.
+
 ### Remaining misses on the integrated build
 
 The [one-round baseline](results/paired-2026-12-26-misses-6d358318.json)
