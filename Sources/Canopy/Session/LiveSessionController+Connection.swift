@@ -144,6 +144,14 @@ extension LiveSessionController {
         GeneralActionNegotiation(external: external, liveEnabled: liveEnabled, hasTurn: currentTurn != nil)
     }
 
+    /// A local planner can never work behind another app or downgrade to a limited handshake.
+    func admitPlannerHandshake(_ native: DesktopActionExecutor, localPlanner: Bool, mode: BrainExecutionMode) -> Bool {
+        guard localPlanner else { return true }
+        native.worksBehind = false
+        return native.generalActions && mode == .drive && !external &&
+            localPlannerChosen && localPlannerRefusal(for: mode) == nil
+    }
+
     func ensureConnected(mode: BrainExecutionMode) async throws {
         if let refusal = localPlannerRefusal(for: mode) {
             if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
@@ -404,12 +412,10 @@ extension LiveSessionController {
             negotiation.configure(native,
                 requested: general && generalAccess(localOwner: localOwner).sessionAllowed, granted: granted,
                 paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
-            // Never downgrade a local handshake or let its executor work behind another app.
-            if localPlanner && (!native.generalActions || !localPlannerChosen || localPlannerRefusal(for: mode) != nil) {
+            guard admitPlannerHandshake(native, localPlanner: localPlanner, mode: mode) else {
                 await candidate.stopAndDisconnect()
                 throw CancellationError()
             }
-            if localPlanner { native.worksBehind = false }
             // A partial echo may already have enabled the general planner.
             // Never install a narrow executor on that session.
             if negotiation.retryLimited(requested: general, admitted: native.generalActions) {
