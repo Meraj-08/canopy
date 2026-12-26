@@ -77,6 +77,39 @@ enum GeneralAction {
         return behind && windows.count == 1 && main == expected
     }
 
+    enum WindowCommand {
+        case textEdit, mail, finder
+
+        init?(_ item: RiskControl?) {
+            guard let item, item.surface == .menu, item.role == "AXMenuItem",
+                  item.menuParents.isEmpty, item.menuBar == "File" else { return nil }
+            if QuietMenu.isNewTextEditDocument(item) { self = .textEdit }
+            else if QuietMenu.isNewMailMessage(item) { self = .mail }
+            else if item.bundle == "com.apple.finder", item.label == "New Finder Window" { self = .finder }
+            else { return nil }
+        }
+    }
+
+    struct WindowOpening<Window: Equatable> {
+        let command: WindowCommand?
+        private(set) var before: [Window]?
+
+        init(_ item: RiskControl?) { command = WindowCommand(item) }
+
+        /// perform first calls grounded at the final pre-write check. Freeze
+        /// that membership snapshot across every subsequent readback.
+        mutating func grounded(_ windows: [Window]?) -> Bool {
+            guard let windows else { return false }
+            if command != nil, before == nil { before = windows }
+            return true
+        }
+
+        func opened(_ focused: Window, in windows: [Window]) -> Bool {
+            guard let before else { return false }
+            return windows.filter { !before.contains($0) } == [focused]
+        }
+    }
+
     enum Delivery: Equatable {
         case delivered
         /// The app may or may not have received the input.

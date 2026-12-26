@@ -2182,17 +2182,19 @@ public final class DesktopActionExecutor {
             }
         }
         let observedDocument = surface?.document
-        let grounded = { [self] in
+        let groundedWindows = { [self] () -> [AXUIElement]? in
             guard let observedDocument, app == target, self.window == window,
-                  !target.isTerminated, fromBehind || target.isActive else { return false }
+                  !target.isTerminated, fromBehind || target.isActive else { return nil }
             var owner: pid_t = 0
-            guard AXUIElementGetPid(window, &owner) == .success else { return false }
-            return GeneralAction.matchesWindow(window,
-                windows: root.read(kAXWindowsAttribute) as? [AXUIElement],
+            guard AXUIElementGetPid(window, &owner) == .success else { return nil }
+            let windows = root.read(kAXWindowsAttribute) as? [AXUIElement]
+            guard GeneralAction.matchesWindow(window, windows: windows,
                 focused: root.element(kAXFocusedWindowAttribute), main: root.element(kAXMainWindowAttribute),
                 behind: fromBehind && !target.isActive, owner: owner, pid: target.processIdentifier,
-                document: window.documentReference, observedDocument: observedDocument)
+                document: window.documentReference, observedDocument: observedDocument) else { return nil }
+            return windows
         }
+        let grounded = { groundedWindows() != nil }
         let sameWindow = { [self] in
             (!generalActions || generalConsent?() == true) &&
                 authority.isActive && !Task.isCancelled && !target.isTerminated && (fromBehind || target.isActive)
@@ -2216,7 +2218,7 @@ public final class DesktopActionExecutor {
         }
         let context = GeneralContext(target: target, bundle: bundle, root: root, window: window, mode: mode, behind: fromBehind,
                                      authority: authority, repeated: repeated, stillCurrent: stillCurrent, sameWindow: sameWindow,
-                                     grounded: grounded,
+                                     groundedWindows: groundedWindows,
                                      sameFocus: { [self] in
                                          sameWindow() && scopeMatches(root: root, window: window) &&
                                              root.element(kAXFocusedUIElementAttribute) == focused
@@ -2506,7 +2508,8 @@ public final class DesktopActionExecutor {
         let repeated: Bool
         let stillCurrent: () -> Bool
         let sameWindow: () -> Bool
-        let grounded: () -> Bool
+        let groundedWindows: () -> [AXUIElement]?
+        func grounded() -> Bool { groundedWindows() != nil }
 
         @MainActor func owns(_ control: AXUIElement) -> Bool {
             var owner: pid_t = 0
@@ -2516,10 +2519,10 @@ public final class DesktopActionExecutor {
 
         /// Known document-creation commands may move focus. A missing AX
         /// attribute alone is never evidence that a new window appeared.
-        @MainActor func openedWindow(since before: [AXUIElement]?) -> Bool {
-            guard let before, before.contains(window), !target.isTerminated, target.isActive,
-                  let next = root.element(kAXFocusedWindowAttribute), !before.contains(next),
-                  let now = root.read(kAXWindowsAttribute) as? [AXUIElement], now.contains(next)
+        @MainActor func openedWindow(_ opening: GeneralAction.WindowOpening<AXUIElement>) -> Bool {
+            guard opening.before != nil, !target.isTerminated, target.isActive,
+                  let next = root.element(kAXFocusedWindowAttribute),
+                  let now = root.read(kAXWindowsAttribute) as? [AXUIElement], opening.opened(next, in: now)
             else { return false }
             var owner: pid_t = 0
             return AXUIElementGetPid(next, &owner) == .success && owner == target.processIdentifier
@@ -3272,6 +3275,16 @@ public final class DesktopActionExecutor {
         return made.folder.canCommit(made.field.editorText)
     }
 
+    private func trackWindow(_ opening: GeneralAction.WindowOpening<AXUIElement>, result: DesktopResult,
+                             context: GeneralContext) async {
+        guard generalActions, result.dispatchCertainty == .dispatched, let before = opening.before else { return }
+        switch opening.command {
+        case .textEdit: await recordNewTextEditDocument(before: before, context: context)
+        case .mail: await recordNewMailDraft(before: before, context: context)
+        case .finder, nil: break
+        }
+    }
+
     private func recordNewTextEditDocument(before: [AXUIElement], context: GeneralContext) async {
         let deadline = ContinuousClock.now + .seconds(1)
         while context.authority.isActive, !Task.isCancelled, .now < deadline {
@@ -3647,8 +3660,7 @@ public final class DesktopActionExecutor {
         let listCovered = !context.repeated && consumeListGrant(action: action, target: context.target,
                                                                 bundle: context.bundle, window: window,
                                                                 control: field, currentText: field?.editorText, risk: stepRisk)
-        let beforeMailWindows = menuItem.map { $0.menuParents.isEmpty && QuietMenu.isNewMailMessage($0) } == true
-            ? (context.root.read(kAXWindowsAttribute) as? [AXUIElement]) : nil
+        var opening = GeneralAction.WindowOpening<AXUIElement>(menuItem)
         var before: AXChangeProbe?
         let result = await GeneralAction.perform(action, authority: context.authority,
             risk: listCovered ? .run : stepRisk, repeated: context.repeated,
@@ -3671,8 +3683,8 @@ public final class DesktopActionExecutor {
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
             ready: { context.stillCurrent() && selectionMatches() },
-            grounded: context.grounded,
-            openedWindow: { context.openedWindow(since: beforeMailWindows) }, write: {
+            grounded: { opening.grounded(context.groundedWindows()) },
+            openedWindow: { context.openedWindow(opening) }, write: {
                 if let command { return command.pressOnce() }
                 // Always release the key, even if Stop arrives in between.
                 for event in events { event.postToPid(context.target.processIdentifier) }
@@ -3728,9 +3740,7 @@ public final class DesktopActionExecutor {
             approvedActionID = action.id
             settleListGrant(result)
         }
-        if generalActions, result.dispatchCertainty == .dispatched, let beforeMailWindows {
-            await recordNewMailDraft(before: beforeMailWindows, context: context)
-        }
+        await trackWindow(opening, result: result, context: context)
         return result
     }
 
@@ -3890,10 +3900,7 @@ public final class DesktopActionExecutor {
         }
         func reviewed() -> ActionRisk { boundSelection.review(risk()) }
         let parent = parentTitles.isEmpty && QuietMenu.isNewFolder(seen) ? folder(shownIn: context.window) : nil
-        let beforeWindows = parentTitles.isEmpty && QuietMenu.isNewTextEditDocument(seen)
-            ? (context.root.read(kAXWindowsAttribute) as? [AXUIElement]) : nil
-        let beforeMailWindows = parentTitles.isEmpty && QuietMenu.isNewMailMessage(seen)
-            ? (context.root.read(kAXWindowsAttribute) as? [AXUIElement]) : nil
+        var opening = GeneralAction.WindowOpening<AXUIElement>(parents.isEmpty ? seen : nil)
         let known = Array(handles.values)
         let initialMark = command.read(kAXMenuItemMarkCharAttribute) as? String
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
@@ -3911,8 +3918,8 @@ public final class DesktopActionExecutor {
             },
             recheck: reviewed, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
             ready: { context.stillCurrent() && selectionMatches() }, requireVerification: !generalActions,
-            grounded: context.grounded,
-            openedWindow: { context.openedWindow(since: beforeWindows ?? beforeMailWindows) }, write: {
+            grounded: { opening.grounded(context.groundedWindows()) },
+            openedWindow: { context.openedWindow(opening) }, write: {
                 pressed = Date()
                 return command.pressOnce()
             }, effect: {
@@ -3941,12 +3948,7 @@ public final class DesktopActionExecutor {
         if generalActions, result.dispatchCertainty == .dispatched || result.verified, let parent {
             await recordNewFolder(in: parent, since: pressed, known: known, context: context)
         }
-        if generalActions, result.dispatchCertainty == .dispatched, let beforeWindows {
-            await recordNewTextEditDocument(before: beforeWindows, context: context)
-        }
-        if generalActions, result.dispatchCertainty == .dispatched, let beforeMailWindows {
-            await recordNewMailDraft(before: beforeMailWindows, context: context)
-        }
+        await trackWindow(opening, result: result, context: context)
         return result
     }
 
