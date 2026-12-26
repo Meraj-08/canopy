@@ -75,6 +75,8 @@ struct LiveViewTests {
         "Why did it stop, did you save the file?", "Did you open Notes and type it?", "What is this, the export?",
         "Which file did you use, the first one?", "What does Save do, and why is it grey?", "Is the 1.5 version open?",
         "Is this the right chart, or do you need another one?", "What’s happening and why is it slow?",
+        "Did you save the draft and send it?", "Why did you stop but not say anything?", "Is it saved, and don't you need my name?",
+        "Is the yoga mat visible?",
     ]) func aQuestionAsksAboutTheTask(_ text: String) {
         #expect(LiveView.isQuestion(text))
     }
@@ -86,7 +88,11 @@ struct LiveViewTests {
         "Is it done, please open Safari", "Is it done, open Safari", "is it done please open Safari", "Is it done and open Safari",
         "What is this, and then make it blue", "Can you see the chart, make it blue", "Is it done? Pip, go back", "Is it done\nopen Safari",
         "What's that — rename it to Final", "is it done, also export it", "Ho gaya kya, Safari kholo", "क्या हो गया, सफारी खोलो",
-        "Is it saved, don’t send it", "Notes kholo?", "नोट्स खोलो?", "blue", "Export finished.",
+        "Is it saved, don’t send it",
+        "Did you save the draft but don’t send it yet", "Did you save the draft but do not send it", "Did you save the draft and dont send it yet",
+        "Did you save the draft don't send it yet", "Did you save the draft but never send it", "Did you save the draft but don't email it",
+        "Did you save the draft but send it to Sam", "Did you save the draft and now send it", "Did you open Notes but wait",
+        "Kya draft save kiya lekin mat bhejo", "Kya draft save kiya aur Safari kholo", "क्या ड्राफ्ट सेव किया लेकिन मत भेजो", "क्या नोट्स खोलो और भेजना मत", "Notes kholo?", "नोट्स खोलो?", "blue", "Export finished.",
     ]) func anythingThatCouldBeAnInstructionIsNotAQuestion(_ text: String) {
         #expect(!LiveView.isQuestion(text))
     }

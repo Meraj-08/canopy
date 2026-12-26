@@ -28,6 +28,7 @@ public enum LiveView {
     public static func isQuestion(_ text: String) -> Bool {
         let clean = text.lowercased().replacing("’", with: "'").replacing(#/\s*\n\s*/#, with: "; ")
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            .replacing(#/\b(?:do not|dont)\b/#, with: "don't")
             .replacing(#/^(?:(?:hey|ok|okay)[, ]+)?(?:pip|canopy)[,.:! ]+/#, with: "")
         guard !clean.isEmpty, text.unicodeScalars.count <= maxQuestion, !hasFollowUpInstruction(clean) else { return false }
         // "Can you…" asks for work unless it asks for words. "What about blue?" suggests a change.
@@ -42,9 +43,10 @@ public enum LiveView {
 
     private static let hindi = #"(?:\b(?:kholo|karo|likho|bhejo|hatao|kar do|likh do|khol do)\b|खोलो|करो|लिखो|भेजो|हटाओ|कर दो|खोल दो|लिख दो)"#
     private static let action = #"(?:\b(?:open|type|write|click|press|go to|switch|select|scroll|close|save|use|make|move|put|add|delete|remove|send|change|set|draw|replace|undo|start|stop|launch)\b|"# + hindi + ")"
+    private static let hindiProhibition = #"(?:\bmat (?:kholo|karo|likho|bhejo|hatao|kholna|karna|likhna|bhejna|hatana)\b|\b(?:kholna|karna|likhna|bhejna|hatana) mat\b|मत (?:खोल|कर|लिख|भेज|हटा)|(?:खोलना|करना|लिखना|भेजना|हटाना) मत)"#
     /// The start of a follow-up instruction. The second group is too common inside a question to look for anywhere else.
     private static let instruction = #"(?:(?:and|but|so|or|then|also|now|just|instead|please|ok|okay|pip|canopy|aur|phir|और|फिर)[ ,]+)*(?:"# + action
-        + #"|\b(?:go|try|run|do(?! (?:you|i|we|they)\b)|don't|let's|create|copy|paste|cut|rename|export|import|insert|play|pause|resume|skip|continue|find|search|turn|increase|decrease|resize|rotate|crop|drag|drop|fill|enter|submit|share|download|upload|install|quit|cancel|keep|show|give|tell)\b)"#
+        + #"|\b(?:go|try|run|do(?! (?:you|i|we|they)\b)|don't(?! (?:you|i|we|they)\b)|never|wait|hold|leave|avoid|let's|create|copy|paste|cut|rename|export|import|insert|play|pause|resume|skip|continue|find|search|turn|increase|decrease|resize|rotate|crop|drag|drop|fill|enter|submit|share|download|upload|install|quit|cancel|keep|show|give|tell)\b)"#
 
     private static func names(_ pattern: String, in text: some StringProtocol) -> Bool {
         text.range(of: pattern, options: .regularExpression) != nil
@@ -60,8 +62,13 @@ public enum LiveView {
             // English puts the action first, Hindi last.
             if later.contains(where: { names("^ ?" + instruction, in: $0) || names(hindi + " ?$", in: $0) }) { return true }
             if names(#"(?:\b(?:please|then|phir)|फिर) "# + instruction, in: sentence) { return true }
+            // An earlier action never excuses "but don't send it", "and now close it" or a Hindi imperative.
+            if names(#"\bdon't (?:yet |ever )?"# + instruction, in: sentence) || names(hindiProhibition, in: sentence) { return true }
+            if names(#"(?:\b(?:but|so|lekin|magar)|लेकिन|मगर|\b(?:and|aur) (?:now|just|instead)) "# + instruction, in: sentence)
+                || names(#"\b(?:and|but|so) (?:don't|never)\b(?! (?:you|i|we|they)\b)"#, in: sentence)
+                || names(#"(?:\b(?:aur|lekin|magar)|और|लेकिन|मगर) (?:.* )?"# + hindi + " ?$", in: sentence) { return true }
             // "Is it done and open Safari". But "Did you open Notes and type it?" already asks about an action.
-            guard let joined = sentence.range(of: #"(?:\b(?:and|but|so|aur)|और) "# + instruction, options: .regularExpression)
+            guard let joined = sentence.range(of: #"(?:\b(?:and|aur)|और) "# + instruction, options: .regularExpression)
             else { return false }
             return !names(action, in: sentence[..<joined.lowerBound])
         }
