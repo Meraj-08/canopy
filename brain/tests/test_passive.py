@@ -61,3 +61,46 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(alerts, [4])
         self.assertFalse(monitor.history)
         self.assertIsNone(monitor.scope)
+
+    def test_sparse_silence_does_not_extend_speech(self):
+        voiced = struct.pack("<960h", *(int(9000*math.sin(i/10)) for i in range(960)))
+        monitor = Monitor("tile", "speaking_motion")
+        events = [monitor.feed("tile", t, Plane(3, 3, bytes([255*(t%2)])*9),
+                               pcm=bytes(1920) if t else voiced) for t in range(5)]
+        self.assertTrue(events[0].speech)
+        self.assertFalse(any(event.speech or event.fired for event in events[1:]))
+
+    async def test_revocation_releases_sample_while_waiting(self):
+        import asyncio
+        import weakref
+        from canopy_brain.capture.passive import observe
+
+        for during_notify in (False, True):
+            monitor = Monitor("tile", "label", dwell=1)
+            waiting = asyncio.Event()
+            refs = []
+
+            async def suspend(*args):
+                waiting.set()
+                await asyncio.Event().wait()
+
+            # Keep the producer from retaining its own frame while suspended.
+            class Source:
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    if len(refs) == 2:
+                        await suspend()
+                    frame = Plane(3, 3, bytes(9))
+                    refs.append(weakref.ref(frame))
+                    return dict(scope="tile", at=len(refs), frame=frame, label_present=during_notify)
+
+            task = asyncio.create_task(observe(Source(), monitor, suspend))
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                monitor.stop()
+                self.assertIsNone(refs[-1]())
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)

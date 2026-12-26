@@ -117,7 +117,9 @@ class Monitor:
         if self._last:
             changed = sum(abs(a-b) >= 24 for a, b in zip(self._last.pixels, frame.pixels))
             motion = changed >= 0.05 * len(frame.pixels)
-        if not pcm:
+        # Each block ends at the sample timestamp. Do not carry hangover
+        # across missing PCM, even if visual sampling remains regular.
+        if not pcm or (self.history and at - self.history[-1].at > len(pcm) / 48000 + 1e-6):
             self._vad = AdaptiveVAD()
         speech = False
         for i in range(0, len(pcm), 960):
@@ -145,6 +147,7 @@ async def observe(samples, monitor: Monitor, notify):
     try:
         async for sample in samples:
             event = monitor.feed(**sample)
+            del sample
             if event.fired:
                 await notify(event)
     finally:
