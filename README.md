@@ -104,6 +104,14 @@ Direct commands (`open Safari`, window placement, scrolling, exact typing) run l
 </p>
 <p align="center"><em>Use the workspace to draft requests and return to earlier conversations.</em></p>
 
+### Act flows
+
+Supported Act paths include verified scrolling and conditional edit review in Canopy's own panel. After you choose **Allow**, Canopy rechecks the target before editing.
+
+![Canopy confirming a verified scroll](docs/images/canopy-scroll.png)
+
+![Canopy reviewing an edit before Allow](docs/images/canopy-edit.png)
+
 ## Privacy and storage
 
 Run `python3 scripts/canopy-doctor.py` or inspect **Settings > Privacy** for active recipients and permissions.
