@@ -89,6 +89,9 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     private(set) var navigationID: UUID?
     private var requested: WKNavigation?
+    // Stop can race a queued provisional start. Keep only identities that
+    // WebKit still holds, including when several loads are stopped in a row.
+    private let stoppedNavigations = NSHashTable<WKNavigation>(options: [.weakMemory, .objectPointerPersonality])
     private(set) var verifiedEvidence: (url: URL, summary: String)?
     private(set) var reading = false
 
@@ -828,6 +831,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func cancel() {
+        if let requested { stoppedNavigations.add(requested) }
         relinquish()
         page?.stopLoading()
         page?.pauseAllMediaPlayback(completionHandler: nil)
@@ -882,6 +886,8 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard webView === page else { return }
+        if let navigation, stoppedNavigations.contains(navigation) { return }
         if navigation !== requested {
             relinquish()
             if scopedNavigation {

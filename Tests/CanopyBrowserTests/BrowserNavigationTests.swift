@@ -359,6 +359,33 @@ struct BrowserNavigationTests {
         #expect(page.error == offline.localizedDescription)
     }
 
+    @Test func delayedStartCannotReviveStoppedNavigation() async throws {
+        var lastNavigation: WKNavigation?
+        let page = BrowserPage(.weather) { view, request in
+            let nav = view.loadHTMLString("<title>Local</title><p>Local fixture</p>", baseURL: request.url)
+            lastNavigation = nav
+            return nav
+        }
+        defer { page.reset() }
+
+        page.open(baseURL)
+        let view = try #require(page.page)
+        let stopped = try #require(lastNavigation)
+        page.cancel()
+
+        // WebKit may already have enqueued the provisional start before Stop.
+        page.webView(view, didStartProvisionalNavigation: stopped)
+        #expect(!page.loading)
+        #expect(page.navigationID == nil)
+
+        page.open(destinationURL)
+        let replacement = try #require(page.navigationID)
+        page.webView(view, didStartProvisionalNavigation: stopped)
+        #expect(page.navigationID == replacement)
+        #expect(await page.waitForReady(expecting: destinationURL, timeout: .seconds(5)) == .ready(destinationURL))
+        #expect(!page.loading)
+    }
+
     @Test func navigationStateMatrixSettlesLoadingAndWaiters() async throws {
         enum Starter: CaseIterable {
             case open, back, reload, linkClick, backSwipe
