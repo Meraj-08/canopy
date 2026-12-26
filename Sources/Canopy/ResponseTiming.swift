@@ -8,12 +8,13 @@ import Foundation
 @MainActor
 final class ResponseTiming {
     enum Metric: CaseIterable {
-        case firstFeedback, firstAction, response, takeover
+        case firstFeedback, firstAction, firstReversibleFromSpeech, response, takeover
 
         var label: String {
             switch self {
             case .firstFeedback: "First visible feedback"
             case .firstAction: "First reversible step"
+            case .firstReversibleFromSpeech: "Speech start → First reversible step"
             case .response: "Whole response"
             case .takeover: "You take over → Pip has stopped"
             }
@@ -24,14 +25,14 @@ final class ResponseTiming {
             switch self {
             case .firstFeedback: 200
             case .firstAction: 1500
-            case .response, .takeover: nil
+            case .firstReversibleFromSpeech, .response, .takeover: nil
             }
         }
     }
 
     /// Steps that lose nothing and that the user can put back. Opening an app counts.
     /// A press or a menu item is left out: its kind does not say what it did.
-    static let reversible: Set<String> = ["scroll", "focus", "open", "move_window", "maximize", "minimize", "drag"]
+    static let reversible: Set<String> = ["scroll", "focus", "open", "move_window", "maximize", "minimize", "drag", "inspect"]
     static let limit = 200
 
     private struct Turn {
@@ -43,6 +44,8 @@ final class ResponseTiming {
     private let clock: () -> Double
     private let afterCommit: @MainActor (@escaping @MainActor () -> Void) -> Void
     private var turn: Turn?
+    private var speechStartMs: Double?
+    private var speechActionMs: Double?
     private var values: [Metric: [Double?]] = [:]
     /// Ends with this object.
     private var clearObserver: AnyCancellable?
@@ -59,6 +62,13 @@ final class ResponseTiming {
         }
     }
 
+    /// Marks the onset of a spoken utterance on the Mac's uptime clock.
+    func speechStarted(at start: Double? = nil) {
+        guard speechStartMs == nil else { return }
+        speechStartMs = start ?? clock()
+        speechActionMs = nil
+    }
+
     /// `start` is when the request reached the app. Call this once its new state is
     /// published: the next screen commit is then the first thing the user can see.
     func begin(at start: Double? = nil) {
@@ -72,18 +82,38 @@ final class ResponseTiming {
 
     /// Only a step whose effect was read back counts.
     func acted(kind: String, verified: Bool) {
-        guard verified, Self.reversible.contains(kind), turn != nil, turn?.action == nil else { return }
-        turn?.action = clock()
+        guard verified, Self.reversible.contains(kind) else { return }
+        let now = clock()
+        if speechStartMs != nil, speechActionMs == nil {
+            speechActionMs = now
+        }
+        guard turn != nil, turn?.action == nil else { return }
+        turn?.action = now
     }
 
     /// A stopped task gave no response, so its total is missing.
     func finish(answered: Bool) {
-        guard let turn else { return }
-        self.turn = nil
-        func since(_ end: Double?) -> Double? { end.flatMap { $0 >= turn.start ? $0 - turn.start : nil } }
-        add(since(turn.feedback), to: .firstFeedback)
-        add(since(turn.action), to: .firstAction)
-        add(answered ? since(clock()) : nil, to: .response)
+        if let turn {
+            self.turn = nil
+            func since(_ end: Double?) -> Double? { end.flatMap { $0 >= turn.start ? $0 - turn.start : nil } }
+            add(since(turn.feedback), to: .firstFeedback)
+            add(since(turn.action), to: .firstAction)
+            add(answered ? since(clock()) : nil, to: .response)
+        }
+        if let start = speechStartMs {
+            let measured = speechActionMs.flatMap { $0 >= start ? $0 - start : nil }
+            speechStartMs = nil
+            speechActionMs = nil
+            add(measured, to: .firstReversibleFromSpeech)
+        }
+    }
+
+    func finishSpeechUtterance() {
+        guard turn == nil, let start = speechStartMs else { return }
+        let measured = speechActionMs.flatMap { $0 >= start ? $0 - start : nil }
+        speechStartMs = nil
+        speechActionMs = nil
+        add(measured, to: .firstReversibleFromSpeech)
     }
 
     /// `input` is the time of the user's own input event. Native writes were already

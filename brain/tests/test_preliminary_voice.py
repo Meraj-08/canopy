@@ -1,0 +1,609 @@
+"""Deterministic offline tests for P0.3: preliminary reversible actions while speaking."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import struct
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from canopy_brain.audio import LocalWhisperSTT, STTResult
+from canopy_brain.audio.stream import VoiceInput
+from canopy_brain.commands import Command, CommandKind, MANIPULATION_STEPS, parse_command
+from canopy_brain.live import LiveConfig, LiveSession, LiveState
+from canopy_brain.preliminary import (
+    PreliminaryKind,
+    PreliminaryStatus,
+    PreliminaryTracker,
+    extract_preliminary_action,
+    is_reversible_command,
+)
+from canopy_brain.protocol import AXElement, ExecutionMode
+from canopy_brain.providers import ProviderSpec
+from canopy_brain.recovery import run_live_plan
+from canopy_brain.server import BrainSession, TaskRecord
+from canopy_brain.telemetry import TelemetryRecorder, compute_milestone_ms
+from test_voice_session import VoiceSessionFixture
+
+NOTE = struct.pack("<480h", *(int(14000 * math.sin(i * math.pi / 40)) for i in range(480)))
+SPEECH, QUIET = NOTE * 10, bytes(960)
+PAUSE, END = QUIET * 14, QUIET * 20
+
+
+class Script:
+    def __init__(self, *items):
+        self.items = list(items)
+        self.calls = 0
+
+    async def transcribe(self, pcm16, *, sample_rate, language_hint):
+        self.calls += 1
+        item = self.items.pop(0) if len(self.items) > 1 else self.items[0]
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, STTResult):
+            return item
+        return STTResult(item, "en", 1.0, "fake", confidence=0.99)
+
+
+class LocalScript(Script, LocalWhisperSTT):
+    def __init__(self, *items):
+        Script.__init__(self, *items)
+
+    transcribe = Script.transcribe
+
+
+class TestPreliminaryExtractionAndSafety(unittest.TestCase):
+    def test_extracts_safe_reversible_preliminary_actions_multilingual(self) -> None:
+        cases = [
+            ("Canopy, open Safari and search for flights", PreliminaryKind.OPEN_APP, "open_app", 'open "Safari"'),
+            ("Canopy, सफारी खोलो और मौसम देखो", PreliminaryKind.OPEN_APP, "open_app", 'open "Safari"'),
+            ("Canopy, Safari kholo aur flights dekho", PreliminaryKind.OPEN_APP, "open_app", 'open "Safari"'),
+            ("Canopy, scroll down and check the third row", PreliminaryKind.SCROLL, "scroll_down", "scroll 640 400 0 -420"),
+            ("Canopy, नीचे स्क्रॉल करो और पढ़ो", PreliminaryKind.SCROLL, "scroll_down", "scroll 640 400 0 -420"),
+            ("Canopy, show sidebar and find notes", PreliminaryKind.VIEW_NAV, "view_chrome", "menu View 'Show Sidebar'"),
+        ]
+        for text, kind, intent, raw in cases:
+            with self.subTest(text=text):
+                res = extract_preliminary_action(text, mode=ExecutionMode.DRIVE, active_app="com.apple.TextEdit")
+                self.assertEqual(res.status, PreliminaryStatus.READY)
+                assert res.action is not None
+                self.assertEqual(res.action.kind, kind)
+                self.assertEqual(res.action.intent, intent)
+                self.assertEqual(res.action.command.raw, raw)
+
+    def test_focus_and_prescan_preliminary_actions(self) -> None:
+        elements = {
+            1: AXElement(1, "AXTextField", "Search", (10, 10, 200, 30), enabled=True, focused=False, secure=False),
+            2: AXElement(2, "AXTextField", "Password", (10, 50, 200, 30), enabled=True, focused=False, secure=True),
+        }
+        focus = extract_preliminary_action(
+            "Canopy, focus Search and type mysuru",
+            mode=ExecutionMode.DRIVE,
+            active_app="com.apple.Safari",
+            elements=elements,
+        )
+        self.assertEqual(focus.status, PreliminaryStatus.READY)
+        assert focus.action is not None
+        self.assertEqual(focus.action.kind, PreliminaryKind.FOCUS)
+        self.assertEqual(focus.action.command.raw, "focus #1")
+
+        # Focusing a secure field or password label is strictly refused.
+        refused_focus = extract_preliminary_action(
+            "Canopy, focus Password and",
+            mode=ExecutionMode.DRIVE,
+            active_app="com.apple.Safari",
+            elements=elements,
+        )
+        self.assertNotEqual(refused_focus.status, PreliminaryStatus.READY)
+
+        # Read-only lookup on an active app triggers read-only pre-scan.
+        prescan = extract_preliminary_action(
+            "Canopy, find the total in this window and",
+            mode=ExecutionMode.DRIVE,
+            active_app="com.apple.Notes",
+        )
+        self.assertEqual(prescan.status, PreliminaryStatus.READY)
+        assert prescan.action is not None
+        self.assertEqual(prescan.action.kind, PreliminaryKind.PRE_SCAN)
+        self.assertTrue(prescan.action.read_only)
+        self.assertEqual(prescan.action.command.kind.value, "inspect")
+
+    def test_refuses_irreversible_destructive_text_modifying_and_approval_intents(self) -> None:
+        blocked = [
+            "Canopy, delete all my notes",
+            "Canopy, remove the selected file",
+            "Canopy, send an email to Bob",
+            "Canopy, pay 500 rupees on UPI",
+            "Canopy, type hello world",
+            "Canopy, dictate my address",
+            "Canopy, लिखो मेरा नाम",
+            "Canopy, create a new blank document",
+            "Canopy, save this file",
+            "Canopy, click Send",
+            "Canopy, press cmd+q",
+            "Canopy, open 1Password and",
+            "Canopy, open Keychain Access and",
+            "Canopy, open Terminal and",
+            "Canopy, open it and",
+            "Canopy, rm -rf /tmp/test",
+        ]
+        for text in blocked:
+            with self.subTest(text=text):
+                res = extract_preliminary_action(text, mode=ExecutionMode.DRIVE, active_app="com.apple.TextEdit")
+                self.assertIn(res.status, (PreliminaryStatus.REFUSED, PreliminaryStatus.INCOMPLETE), text)
+                self.assertIsNone(res.action, text)
+
+        # Read-only modes and background foreground-activation are also refused.
+        for mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE):
+            res = extract_preliminary_action("Canopy, open Safari and", mode=mode)
+            self.assertEqual(res.status, PreliminaryStatus.REFUSED)
+        bg = extract_preliminary_action("Canopy, open Safari and", mode=ExecutionMode.BACKGROUND, active_app="com.apple.TextEdit")
+        self.assertEqual(bg.status, PreliminaryStatus.REFUSED)
+
+    def test_stabilization_deduplication_correction_and_speech_timing(self) -> None:
+        tracker = PreliminaryTracker(stabilize_count=2, stabilize_ms=200.0)
+        tracker.mark_speech_start(1_000_000_000)
+
+        # First un-delimited partial waits to stabilize.
+        r1 = tracker.on_partial("Canopy, open Safari", now=1.0)
+        self.assertEqual(r1.status, PreliminaryStatus.INCOMPLETE)
+        # Second identical prefix stabilizes and dispatches once.
+        r2 = tracker.on_partial("Canopy, open Safari", now=1.05)
+        self.assertEqual(r2.status, PreliminaryStatus.READY)
+        assert r2.action is not None
+        tracker.record_receipt(r2.action, verified=True, target_bundle="com.apple.Safari", first_action_ns=1_220_000_000)
+        self.assertEqual(tracker.time_to_first_reversible_action_ms(), 220.0)
+
+        # Exact final transcript deduplicates completely.
+        exact = tracker.reconcile_final("Canopy, open Safari")
+        self.assertTrue(exact.already_satisfied)
+        self.assertEqual(exact.remaining_text, "")
+
+        # Multi-step final transcript deduplicates the opening step and preserves remainder.
+        multi = tracker.reconcile_final("Canopy, open Safari and search for Mysuru weather")
+        self.assertFalse(multi.already_satisfied)
+        self.assertEqual(len(multi.deduplicated_actions), 1)
+        self.assertEqual(multi.remaining_text, "search for Mysuru weather")
+
+        # Mid-utterance multilingual / English correction cancels & prevents new dispatch.
+        for correction in ("Canopy, open Safari, actually open Notes", "Canopy, open Safari, दरअसल Notes खोलो", "Canopy, Safari nahi Chrome kholo"):
+            with self.subTest(correction=correction):
+                t = PreliminaryTracker(stabilize_count=1)
+                first = t.on_partial("Canopy, scroll down and", now=1.0)
+                self.assertEqual(first.status, PreliminaryStatus.READY)
+                assert first.action is not None
+                t.record_receipt(first.action, verified=True, first_action_ns=1_100_000_000)
+                corr = t.on_partial(correction, now=1.2)
+                self.assertEqual(corr.status, PreliminaryStatus.CORRECTION)
+                self.assertTrue(t.cancelled)
+                handoff = t.reconcile_final(correction)
+                self.assertTrue(handoff.retract_previous)
+                self.assertEqual(handoff.opposite_command, "scroll up")
+
+
+class TestLiveSessionPreliminary(unittest.IsolatedAsyncioTestCase):
+    async def test_live_session_partial_dispatch_dedupe_correction_and_stop(self) -> None:
+        live = LiveSession(LiveConfig(early_start_min_words=3, preliminary_stabilize_count=2))
+        live.start()
+
+        # Unsafe partial refused.
+        refused = await live.on_partial_transcript("Canopy, delete all my notes", is_final=False)
+        self.assertEqual(refused.kind, "preliminary_refused")
+
+        # Stabilized safe partial dispatches open_app once and records speech-start timing.
+        live.preliminary.reset()
+        ev1 = await live.on_partial_transcript("Canopy, open Safari", is_final=False)
+        self.assertEqual(ev1.kind, "transcript")
+        ev2 = await live.on_partial_transcript("Canopy, open Safari and search", is_final=False)
+        self.assertEqual(ev2.kind, "early_action")
+        self.assertTrue(ev2.data["preliminary"])
+        self.assertEqual(ev2.data["commands"], ['open "Safari"'])
+        self.assertIsNotNone(ev2.data["speech_to_first_action_ms"])
+
+        # Final transcript hands off remainder with preliminary step deduplicated.
+        final_ev = await live.on_partial_transcript("Canopy, open Safari and search for Mysuru", is_final=True)
+        self.assertEqual(final_ev.kind, "state")
+        self.assertEqual(final_ev.data["deduplicated_preliminary"], ['open "Safari"'])
+        self.assertEqual(final_ev.data["remaining_request"], "search for Mysuru")
+
+        # Mid-utterance correction emits preliminary_cancelled and suppresses further partials.
+        await live.on_partial_transcript("Canopy, scroll down and", is_final=False)
+        corr_ev = await live.on_partial_transcript("Canopy, scroll down, actually scroll up", is_final=False)
+        self.assertEqual(corr_ev.kind, "preliminary_cancelled")
+        self.assertEqual(corr_ev.data["retract_command"], "scroll up")
+
+        # Mid-utterance Stop cancels preliminary work and halts.
+        live.preliminary.reset()
+        await live.on_partial_transcript("Canopy, scroll down and", is_final=False)
+        stop_ev = await live.on_partial_transcript("Canopy, scroll down, रुक जाओ", is_final=False)
+        self.assertEqual(stop_ev.kind, "state")
+        self.assertEqual(stop_ev.data["state"], "stopped")
+        self.assertEqual(live.state, LiveState.STOPPED)
+        self.assertIsNone(live.preliminary.dispatched)
+
+
+class TestVoiceInputPreliminary(unittest.IsolatedAsyncioTestCase):
+    async def test_voice_input_streaming_partial_dispatch_and_final_dedupe(self) -> None:
+        live = LiveSession()
+        live.start()
+        log: list[tuple[str, object]] = []
+        speech_starts: list[int] = []
+
+        async def on_prelim(action):
+            log.append(("prelim", action.command.raw))
+            return True
+
+        async def on_cancel(reason, opposite):
+            log.append(("cancel", (reason, opposite)))
+
+        async def on_cmd(text):
+            log.append(("command", text))
+
+        async def on_err(msg):
+            log.append(("error", msg))
+
+        async def on_stop(msg):
+            log.append(("stop", msg))
+
+        voice = VoiceInput(
+            live,
+            on_command=on_cmd,
+            on_interrupt=AsyncMock(),
+            on_error=on_err,
+            on_stop=on_stop,
+            on_early_retract=lambda opp: asyncio.sleep(0),
+            on_preliminary=on_prelim,
+            on_preliminary_cancel=on_cancel,
+            on_speech_start=speech_starts.append,
+            preliminary_context=lambda: (ExecutionMode.DRIVE, "com.apple.TextEdit", {}),
+            stt=Script("Canopy, open Safari"),
+        )
+        self.addAsyncCleanup(voice.stop)
+        self.assertTrue(voice.start("en"))
+
+        await voice.handle_partial_text("Canopy, delete all files", is_final=False)
+        self.assertEqual(log, [])  # Irreversible partial never dispatches.
+
+        await voice.handle_partial_text("Canopy, open Safari and find weather", is_final=False)
+        self.assertEqual(log, [("prelim", 'open "Safari"')])
+        self.assertEqual(len(speech_starts), 1)
+
+        # Mid-utterance correction cancels preliminary state cleanly.
+        await voice.handle_partial_text("Canopy, open Safari, actually open Notes", is_final=False)
+        self.assertEqual(log[-1][0], "cancel")
+
+        # Urgent stop during partials halts immediately.
+        await voice.handle_partial_text("Canopy, stop", is_final=False)
+        self.assertEqual(log[-1][0], "stop")
+
+    async def test_whisper_transcribe_partial_audio_stream_dispatches_and_dedupes(self) -> None:
+        class _StreamingSTT:
+            def __init__(self) -> None:
+                self._partials = [
+                    STTResult("Canopy, open", "en", 1.0, "whisper.cpp", partial=True, confidence=0.95),
+                    STTResult("Canopy, open Safari", "en", 1.0, "whisper.cpp", partial=True, confidence=0.95),
+                    STTResult("Canopy, open Safari and", "en", 1.0, "whisper.cpp", partial=True, confidence=0.95),
+                ]
+
+            async def transcribe_partial(self, pcm16, *, sample_rate, language_hint):
+                return self._partials.pop(0) if self._partials else None
+
+            async def transcribe(self, pcm16, *, sample_rate, language_hint):
+                return STTResult("Canopy, open Safari", "en", 1.0, "whisper.cpp", partial=False, confidence=0.98)
+
+        live = LiveSession()
+        live.start()
+        prelim_log: list[str] = []
+        commands: list[str] = []
+        partials: list[str] = []
+
+        async def on_prelim(action):
+            prelim_log.append(action.command.raw)
+            return True
+
+        voice = VoiceInput(
+            live,
+            on_command=lambda text: asyncio.sleep(0, result=commands.append(text)),
+            on_interrupt=AsyncMock(),
+            on_error=lambda _m: asyncio.sleep(0),
+            on_partial=lambda t: asyncio.sleep(0, result=partials.append(t)),
+            on_early_retract=lambda _o: asyncio.sleep(0),
+            on_preliminary=on_prelim,
+            on_preliminary_cancel=lambda _r, _o: asyncio.sleep(0),
+            preliminary_context=lambda: (ExecutionMode.DRIVE, "com.apple.TextEdit", {}),
+            stt=_StreamingSTT(),
+            partial_min_ms=60.0,
+            partial_interval_ms=80.0,
+        )
+        self.addAsyncCleanup(voice.stop)
+        self.assertTrue(voice.start("en"))
+
+        for seq in range(1, 4):
+            voice.feed(seq, NOTE * 4)
+            await asyncio.sleep(0.01)
+
+        self.assertEqual(prelim_log, ['open "Safari"'])
+        self.assertGreaterEqual(len(partials), 2)
+
+        # Final transcript matches preliminary open Safari -> zero duplicate commands.
+        voice.feed(4, QUIET * 26)
+        await asyncio.sleep(0.03)
+        self.assertEqual(commands, [])
+
+
+class TestPreliminaryServerAndPlannerDedupe(VoiceSessionFixture):
+    options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started", "voice.observe"]}
+
+    async def ready(self, *items):
+        self.stt = LocalScript(*items)
+        self.enterContext(patch("canopy_brain.server.route.prepare", return_value=self.stt))
+        await self.listen()
+
+    async def settle(self):
+        for _ in range(25):
+            await asyncio.sleep(0)
+
+    async def test_preliminary_open_app_executes_before_end_and_deduplicates_on_final(self):
+        await self.ready("Canopy, open Safari")
+        self.feed(1, SPEECH + PAUSE)
+        query = await self.read("ax.query")
+        self.submit("ax.result", request_id=query.data["request_id"], active_app="com.apple.TextEdit", elements=[])
+        await self.read("task.started")
+        action = (await self.read("action.execute")).data
+        self.assertEqual((action["kind"], action["args"]["target"]), ("open", "Safari"))
+        self.submit("ax.elements", active_app="com.apple.Safari", elements=[], cmd_id=action["cmd_id"])
+        self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="Safari frontmost")
+        updated = (await self.read("task.updated")).data
+        self.assertEqual(updated["task"]["status"], "completed")
+        await self.read("budget.update")
+
+        # End of speech matches preliminary open Safari -> zero duplicate actions.
+        self.feed(2, END)
+        await self.settle()
+        self.assertTrue(self.socket.sent.empty())
+
+        # Verify speech_start -> first_reversible_action milestone was recorded on brain.monotonic.
+        samples = self.session.telemetry.samples
+        self.assertEqual([s.command for s in samples], ["open", "done"])
+        ms = compute_milestone_ms(samples[0], "time_to_first_reversible_action_ms")
+        self.assertIsNotNone(ms)
+        self.assertGreaterEqual(ms, 0.0)
+
+    async def test_refuses_manipulation_and_drawing_partials_and_commands(self):
+        for phrase in (
+            "Canopy, draw a circle on the canvas",
+            "Canopy, handwrite hello world",
+            "Canopy, sketch a diagram",
+            "Canopy, cross_drag the note to Finder",
+            "Canopy, visual_act click Save",
+            "Canopy, right click the file",
+            "Canopy, double click the attachment",
+            "Canopy, triple click the paragraph",
+        ):
+            res = extract_preliminary_action(phrase, mode=ExecutionMode.DRIVE, active_app="com.apple.Notes")
+            self.assertEqual(res.status, PreliminaryStatus.REFUSED, msg=phrase)
+            self.assertIsNone(res.action, msg=phrase)
+
+        for kind in MANIPULATION_STEPS | {CommandKind.TYPE, CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.DRAG}:
+            self.assertFalse(is_reversible_command(Command(kind, kind.value, {})))
+        self.assertTrue(is_reversible_command(parse_command('open "Safari"')))
+        self.assertTrue(is_reversible_command(parse_command("scroll 640 400 0 -420")))
+
+    async def test_vision_revision_advance_invalidates_prescan_reuse(self):
+        self.session.active_app = "com.apple.Notes"
+        await self.ready("Canopy, find the total in this window", "Canopy, find the total in this window")
+        self.feed(1, SPEECH + PAUSE)
+        first_query = await self.read("ax.query")
+        self.submit(
+            "ax.result",
+            request_id=first_query.data["request_id"],
+            active_app="com.apple.Notes",
+            scope_id="11111111-1111-1111-1111-111111111111",
+            scan_status="complete",
+            elements=[],
+        )
+        await self.settle()
+
+        # Simulate continuous vision advancing the picture revision before speech completes.
+        # Continue the same utterance (SPEECH + QUIET*26 clears _early_task and exceeds hangover=25).
+        async def fake_stream_plan(**kwargs):
+            return "ollama:fixture", ['say "42"'], 2.0
+
+        self.session.router.stream_plan = fake_stream_plan  # type: ignore[method-assign]
+        self.session.vision.revision += 1
+        self.feed(2, SPEECH + QUIET * 26)
+        second_query = await self.read("ax.query")
+        self.assertNotEqual(second_query.data["request_id"], first_query.data["request_id"])
+        self.submit("ax.result", request_id=second_query.data["request_id"], active_app="com.apple.Notes", elements=[])
+        await self.read("task.started")
+        updated = (await self.read("task.updated")).data
+        self.assertEqual(updated["task"]["status"], "handoff")
+        await self.read("budget.update")
+
+    async def test_correction_pause_suppresses_preliminary_and_preserves_settled_correction(self):
+        live = LiveSession(LiveConfig())
+        live.start()
+        prelim_calls: list[str] = []
+        settled_calls: list[str] = []
+
+        async def fake_on_prelim(_action):
+            prelim_calls.append(_action.command.raw)
+            return True
+
+        async def fake_on_settled(text, _ctx):
+            settled_calls.append(text)
+            return True
+
+        voice = VoiceInput(
+            live,
+            on_command=lambda _t: asyncio.sleep(0),
+            on_interrupt=AsyncMock(),
+            on_error=lambda _m: asyncio.sleep(0),
+            on_settled=fake_on_settled,
+            on_early_retract=lambda _o: asyncio.sleep(0),
+            on_preliminary=fake_on_prelim,
+            on_preliminary_cancel=lambda _r, _o: asyncio.sleep(0),
+            preliminary_context=lambda: (ExecutionMode.DRIVE, "com.apple.TextEdit", {}),
+            stt=LocalScript("Canopy, instead open Notes"),
+        )
+        self.addAsyncCleanup(voice.stop)
+        self.assertTrue(voice.start("en"))
+
+        # Even if a preliminary open started from a partial, when on_settled handles a paused correction
+        # the preliminary tracker resets and never invokes on_command or duplicates after settled correction.
+        assessment = await voice.handle_partial_text("Canopy, open Safari and")
+        self.assertEqual(assessment.status, PreliminaryStatus.READY)
+        self.assertEqual(prelim_calls, ['open "Safari"'])
+
+        voice._utterance.extend(SPEECH)
+        await voice._recognize(bytes(SPEECH), voice._epoch, 0.2, 0.01)
+        self.assertEqual(settled_calls, ["Canopy, instead open Notes"])
+        self.assertIsNone(voice._preliminary_action)
+
+    async def test_preliminary_prescan_reuses_fresh_window_scan(self):
+        self.session.active_app = "com.apple.Notes"
+        await self.ready("Canopy, find the total in this window")
+        self.feed(1, SPEECH + PAUSE)
+        query = await self.read("ax.query")
+        self.submit(
+            "ax.result",
+            request_id=query.data["request_id"],
+            active_app="com.apple.Notes",
+            scope_id="11111111-1111-1111-1111-111111111111",
+            scan_status="complete",
+            elements=[],
+        )
+        await self.settle()
+        # Telemetry recorded the read-only pre-scan from speech start.
+        self.assertEqual(len(self.session.telemetry.samples), 1)
+        self.assertIsNotNone(
+            compute_milestone_ms(self.session.telemetry.samples[0], "time_to_first_reversible_action_ms")
+        )
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_stop_during_preliminary_open_cancels_cleanly(self):
+        await self.ready("Canopy, open Safari")
+        self.feed(1, SPEECH + PAUSE)
+        await self.read("ax.query")
+        self.submit("live.stop")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+        self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        self.feed(2, END)
+        await self.settle()
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_run_live_plan_deduplicates_verified_preliminary_step(self):
+        session = BrainSession(
+            providers=[ProviderSpec("ollama", "fixture")],
+            mode=ExecutionMode.DRIVE,
+            drive_consent=True,
+        )
+        session.active_app = "com.apple.Safari"
+        session.scope_id = "11111111-1111-1111-1111-111111111111"
+        session.scan_status = "complete"
+        session.elements = {
+            1: AXElement(1, "AXTextField", "Search", (0, 0, 200, 30), enabled=True, focused=True, secure=False),
+        }
+
+        dispatched: list[str] = []
+
+        class FakeDesktop:
+            async def execute(self, command, permit):
+                dispatched.append(command["line"])
+                if command["kind"] == "type":
+                    session.observation_id += 1
+                    return {
+                        "ok": True,
+                        "status": "verified",
+                        "evidence": "AX selection replacement matched",
+                        "dispatch_certainty": "observed_effect",
+                    }
+                session.observation_id += 1
+                return {
+                    "ok": True,
+                    "status": "verified",
+                    "evidence": "Verified",
+                    "dispatch_certainty": "observed_effect",
+                }
+
+        session.desktop = FakeDesktop()  # type: ignore[assignment]
+        # Planner proposes duplicate `open "Safari"` first; run_live_plan blocks it and moves to done/next.
+        proposals = iter([
+            ('open "Safari"', 5.0),
+            ('done "Opened Safari"', 5.0),
+        ])
+
+        async def fake_stream_plan(**kwargs):
+            line, lat = next(proposals)
+            return "ollama:fixture", [line], lat
+
+        from canopy_brain.commands import parse_command
+
+        session.router.stream_plan = fake_stream_plan  # type: ignore[method-assign]
+        with patch("canopy_brain.recovery.verify_goal", new=AsyncMock(return_value=(True, 2.0))):
+            task = TaskRecord("t1", "open Safari")
+            open_cmd = parse_command('open "Safari"')
+            assert open_cmd is not None
+            prelim_receipt = {
+                "action": "open",
+                "before": "com.apple.TextEdit",
+                "after": "com.apple.Safari",
+                "app_before": "com.apple.TextEdit",
+                "target": "Safari",
+                "fingerprint": open_cmd.fingerprint,
+                "evidence": "Safari frontmost",
+                "evidence_source": "ax_readback",
+            }
+            outcome = await run_live_plan(
+                session,
+                task,
+                "open Safari",
+                {},
+                speech_start_ns=1_000_000,
+                preliminary_receipts=[prelim_receipt],
+            )
+        self.assertEqual(outcome["task"]["status"], "completed")
+        self.assertEqual(dispatched, [])  # Never duplicated `open "Safari"`.
+
+
+class TestPreliminaryTelemetryMilestone(unittest.TestCase):
+    def test_speech_start_to_first_reversible_action_groups_by_utterance(self) -> None:
+        rec = TelemetryRecorder()
+        t1 = rec.samples
+        from canopy_brain.telemetry import AttemptTrace
+
+        prelim = AttemptTrace(goal_id="prelim_1", revision=1, attempt_id="a1", route="instant")
+        prelim.mark("speech_start", monotonic_ns=1_000_000_000)
+        prelim.mark("admission", monotonic_ns=1_100_000_000)
+        prelim.mark("snapshot_readiness", monotonic_ns=1_100_000_000)
+        prelim.mark("local_authorization", monotonic_ns=1_100_000_000)
+        prelim.mark("native_commit", monotonic_ns=1_100_000_000)
+        prelim.mark("observed_effect", monotonic_ns=1_250_000_000)
+        prelim.mark("first_reversible_action", monotonic_ns=1_250_000_000)
+        prelim.mark("visible_response", monotonic_ns=1_260_000_000)
+        rec.finalize_trace(prelim, cmd_id="0001", command="open", mode="drive", provider="instant:local", ok=True)
+
+        later = AttemptTrace(goal_id="task_2", revision=2, attempt_id="a2", route="planner:ollama")
+        later.mark("speech_start", monotonic_ns=1_000_000_000)
+        later.mark("admission", monotonic_ns=1_800_000_000)
+        later.mark("observed_effect", monotonic_ns=2_200_000_000)
+        later.mark("first_reversible_action", monotonic_ns=2_200_000_000)
+        later.mark("visible_response", monotonic_ns=2_220_000_000)
+        rec.finalize_trace(later, cmd_id="0002", command="scroll", mode="drive", provider="ollama", ok=True)
+
+        report = rec.replay_report()
+        stat = report["milestones"]["time_to_first_reversible_action_ms"]
+        self.assertEqual(stat["sample_count"], 1)
+        self.assertEqual(stat["p50_ms"], 250.0)
+        # end_to_end_ms continues to measure from admission (160ms for prelim, not 260ms).
+        self.assertEqual(t1[0].total_ms, 160.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

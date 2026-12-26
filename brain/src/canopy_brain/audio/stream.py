@@ -16,7 +16,7 @@ import math
 import os
 import shutil
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -24,8 +24,17 @@ from ..egress.policy import EgressPolicy
 from ..guardrails import VoiceEvidence
 from ..instant import match_instant_command
 from ..live import LiveSession, LiveState
-from ..multilingual import written_reply
+from ..multilingual import is_urgent_stop, written_reply
+from ..preliminary import (
+    PreliminaryAction,
+    PreliminaryAssessment,
+    PreliminaryStatus,
+    PreliminaryTracker,
+    is_partial_stop,
+)
+from ..protocol import AXElement, ExecutionMode
 from ..providers import BudgetGuard
+from ..telemetry import now_monotonic_ns
 from .reviewed_draft import reviewable_command
 from .stt import (
     MAX_CLIP_SECONDS,
@@ -114,8 +123,12 @@ class VoiceInput:
         on_partial: Callable[[str], Awaitable[None]] | None = None,
         on_partial_clear: Callable[[], Awaitable[None]] | None = None,
         on_settled: Callable[[str, VoiceContext], Awaitable[bool]] | None = None,
-        on_early: Callable[[str, VoiceContext], Awaitable[bool]] | None = None,
+        on_early: Callable[[str], Awaitable[bool]] | None = None,
         on_early_retract: Callable[[str], Awaitable[None]] | None = None,
+        on_preliminary: Callable[[PreliminaryAction], Awaitable[bool]] | None = None,
+        on_preliminary_cancel: Callable[[str, str | None], Awaitable[None]] | None = None,
+        on_speech_start: Callable[[int], None] | None = None,
+        preliminary_context: Callable[[], tuple[ExecutionMode, str | None, Mapping[int, AXElement] | None]] | None = None,
         lesson_active: Callable[[], bool] | None = None,
         on_draft_offer: Callable[[str], Awaitable[bool]] | None = None,
         stt: Transcriber | None = None,
@@ -139,10 +152,17 @@ class VoiceInput:
         # ended. Whoever accepts one must also be able to take it back.
         self.on_early = on_early if on_early_retract is not None else None
         self.on_early_retract = on_early_retract
+        self.on_preliminary = on_preliminary if (on_early_retract is not None or on_preliminary_cancel is not None) else None
+        self.on_preliminary_cancel = on_preliminary_cancel
+        self.on_speech_start = on_speech_start
+        self.preliminary_context = preliminary_context
         self._pause_frames = 0
         self._early_task: asyncio.Task[STTResult | None] | None = None
         self._early_sending = False
         self._early_intent: str | None = None
+        self._preliminary_tracker = PreliminaryTracker(stabilize_count=2)
+        self._preliminary_action: PreliminaryAction | None = None
+        self._speech_start_ns: int | None = None
         self.lesson_active = lesson_active
         self.on_draft_offer = on_draft_offer
         self.stt = (
@@ -252,6 +272,8 @@ class VoiceInput:
             self._early_task.cancel()
         self._early_task = None
         self._early_intent = None
+        self._preliminary_action = None
+        self._preliminary_tracker.reset()
         self._pause_frames = 0
 
     def supersede(self) -> None:
@@ -341,6 +363,10 @@ class VoiceInput:
             if self._recognition is not None and not self._recognition.cancelling():
                 self._recognition.cancel()
             self._drop_early()
+            self._speech_start_ns = now_monotonic_ns()
+            self._preliminary_tracker.mark_speech_start(self._speech_start_ns)
+            if self.on_speech_start is not None:
+                self.on_speech_start(self._speech_start_ns)
             self.live.on_user_barge_in()
             if self._interrupt is None or self._interrupt.done():
                 self._interrupt = self._schedule(self._interrupt_previous())
@@ -367,8 +393,9 @@ class VoiceInput:
                         self._early_task = None
                 else:
                     self._pause_frames += 1
-                    if (self._pause_frames == _EARLY_PAUSE_FRAMES and self.on_early is not None
-                            and self._early_intent is None and not self._early_sending and not self._dictating):
+                    if (self._pause_frames == _EARLY_PAUSE_FRAMES and (self.on_early is not None or self.on_preliminary is not None)
+                            and self._early_intent is None and self._preliminary_action is None
+                            and not self._early_sending and not self._dictating):
                         self._early_task = self._schedule_early(bytes(self._utterance), self._epoch)
                 self._maybe_schedule_partial()
         elif result.speech_ended:
@@ -383,6 +410,92 @@ class VoiceInput:
 
     def _speech_rms(self) -> float:
         return math.sqrt(self._voiced_energy / self._voiced_frames) if self._voiced_frames else 0.0
+
+    def _preliminary_ctx(self) -> tuple[ExecutionMode, str | None, Mapping[int, AXElement] | None]:
+        if self.preliminary_context is not None:
+            return self.preliminary_context()
+        return ExecutionMode.DRIVE, None, None
+
+    async def handle_partial_text(
+        self,
+        text: str,
+        *,
+        is_final: bool = False,
+        paused: bool = False,
+        confidence: float | None = 0.99,
+        speech_rms: float | None = None,
+        noise_floor: float | None = None,
+        emit_preview: bool = True,
+    ) -> PreliminaryAssessment:
+        """Evaluate an incremental partial transcript for safe preliminary action or cancellation."""
+        mode, active_app, elements = self._preliminary_ctx()
+        epoch = self._epoch
+        if self._speech_start_ns is None and text.strip():
+            self._speech_start_ns = now_monotonic_ns()
+            self._preliminary_tracker.mark_speech_start(self._speech_start_ns)
+            if self.on_speech_start is not None:
+                self.on_speech_start(self._speech_start_ns)
+
+        if is_partial_stop(text) if not is_final else is_urgent_stop(text, is_final=True):
+            prior = self._preliminary_action
+            self._preliminary_tracker.cancel("urgent_stop")
+            self._preliminary_action = None
+            if self.on_preliminary_cancel is not None:
+                await self.on_preliminary_cancel("urgent_stop", prior.opposite_command if prior else None)
+            await self._clear_partial()
+            await self._halt(written_reply(self._language, "Stopped.", "रोक दिया गया है।", "Rok diya gaya hai."),
+                             reason="voice_stop")
+            return PreliminaryAssessment(PreliminaryStatus.STOP, reason="urgent_stop")
+
+        if not is_final and emit_preview:
+            preview = " ".join(text.strip().split())
+            if preview and self.on_partial is not None and self._current(epoch):
+                self._has_partial = True
+                await self.on_partial(preview)
+
+        rms = self._speech_rms() if speech_rms is None else speech_rms
+        floor = self._noise_floor if noise_floor is None else noise_floor
+        if confidence is not None and VoiceEvidence(confidence, rms if rms > 0 else 0.05, floor).rejection_reason() is not None:
+            return PreliminaryAssessment(PreliminaryStatus.REFUSED, reason="insufficient_voice_evidence")
+
+        assessment = self._preliminary_tracker.on_partial(
+            text,
+            paused=paused,
+            mode=mode,
+            active_app=active_app,
+            elements=elements,
+            dictating=self._dictating,
+            lesson_active=bool(self.lesson_active and self.lesson_active()),
+        )
+        if assessment.status == PreliminaryStatus.CORRECTION:
+            prior = self._preliminary_action
+            self._preliminary_action = None
+            if prior is not None and self.on_preliminary_cancel is not None:
+                await self.on_preliminary_cancel(assessment.reason, prior.opposite_command)
+            elif prior is not None and prior.opposite_command and self.on_early_retract is not None:
+                await self.on_early_retract(prior.opposite_command)
+            return assessment
+
+        if assessment.status == PreliminaryStatus.READY and assessment.action is not None:
+            if self.on_preliminary is not None and self._current(epoch):
+                if self._interrupt:
+                    await asyncio.shield(self._interrupt)
+                if not self._current(epoch):
+                    return PreliminaryAssessment(PreliminaryStatus.REFUSED, reason="superseded")
+                self._early_sending = True
+                try:
+                    accepted = await self.on_preliminary(assessment.action)
+                finally:
+                    self._early_sending = False
+                if accepted and self._current(epoch):
+                    self._preliminary_action = assessment.action
+                    self._preliminary_tracker.record_receipt(
+                        assessment.action,
+                        verified=True,
+                        target_bundle=active_app,
+                        first_action_ns=now_monotonic_ns(),
+                    )
+        return assessment
 
     def _schedule_early(self, clip: bytes, epoch: int) -> asyncio.Task[STTResult | None]:
         job = asyncio.create_task(self._recognize_early(clip, epoch))
@@ -399,8 +512,51 @@ class VoiceInput:
                 self.stt.transcribe(clip, sample_rate=_RATE, language_hint=self._language), timeout=32,
             )
             # Once speech has ended the ordinary path owns the words.
-            if not self._current(epoch) or self._early_task is not job or result.partial:
+            if not self._current(epoch) or self._early_task is not job:
                 return result
+            if result.partial:
+                if self.on_preliminary is not None:
+                    await self.handle_partial_text(
+                        result.text, is_final=False, paused=True,
+                        confidence=result.confidence, speech_rms=self._speech_rms(), noise_floor=self._noise_floor,
+                    )
+                return result
+            if self.on_preliminary is not None:
+                mode, active_app, elements = self._preliminary_ctx()
+                evidence_err = VoiceEvidence(result.confidence, self._speech_rms(), self._noise_floor).rejection_reason()
+                if is_urgent_stop(result.text, is_final=False):
+                    await self._clear_partial()
+                    await self._halt(written_reply(self._language, "Stopped.", "रोक दिया गया है।", "Rok diya gaya hai."),
+                                     reason="voice_stop")
+                    return result
+                if evidence_err is None:
+                    assessment = self._preliminary_tracker.on_partial(
+                        result.text,
+                        paused=True,
+                        mode=mode,
+                        active_app=active_app,
+                        elements=elements,
+                        dictating=self._dictating,
+                        lesson_active=bool(self.lesson_active and self.lesson_active()),
+                    )
+                    if assessment.status == PreliminaryStatus.READY and assessment.action is not None:
+                        if self._interrupt:
+                            await asyncio.shield(self._interrupt)
+                        if not self._current(epoch) or self._early_task is not job:
+                            return result
+                        self._early_sending = True
+                        try:
+                            if await self.on_preliminary(assessment.action) and self._current(epoch):
+                                self._preliminary_action = assessment.action
+                                self._preliminary_tracker.record_receipt(
+                                    assessment.action,
+                                    verified=True,
+                                    target_bundle=active_app,
+                                    first_action_ns=now_monotonic_ns(),
+                                )
+                        finally:
+                            self._early_sending = False
+                        return result
             intent = classify_utterance(result.text, self._context(result, self._speech_rms(), self._noise_floor))
             name = early_command(intent.payload or "") if intent.kind == VoiceIntentKind.DESKTOP_COMMAND else None
             if name is None or self.on_early is None:
@@ -461,7 +617,12 @@ class VoiceInput:
             lesson_active=bool(self.lesson_active and self.lesson_active()),
         )
         intent = classify_utterance(result.text, context, is_final=False)
-        if intent.kind == VoiceIntentKind.URGENT_STOP:
+        if intent.kind == VoiceIntentKind.URGENT_STOP or is_partial_stop(result.text):
+            prior = self._preliminary_action
+            self._preliminary_tracker.cancel("urgent_stop")
+            self._preliminary_action = None
+            if self.on_preliminary_cancel is not None:
+                await self.on_preliminary_cancel("urgent_stop", prior.opposite_command if prior else None)
             await self._clear_partial()
             await self._halt(intent.written_reply, reason="voice_stop")
             return
@@ -471,6 +632,16 @@ class VoiceInput:
             self._has_partial = True
             if self.on_partial is not None:
                 await self.on_partial(stabilized)
+            if self.on_preliminary is not None and not self._dictating:
+                await self.handle_partial_text(
+                    stabilized,
+                    is_final=False,
+                    paused=False,
+                    confidence=result.confidence,
+                    speech_rms=speech_rms,
+                    noise_floor=noise_floor,
+                    emit_preview=False,
+                )
 
     async def _interrupt_previous(self) -> None:
         try:
@@ -526,11 +697,17 @@ class VoiceInput:
             await self._halt(intent.written_reply, reason="voice_stop")
             return
         if result.partial:
-            # Surface partial words for display only; never dispatch an action from a partial.
-            preview = " ".join(result.text.strip().split())
-            if preview and self.on_partial is not None and self._current(epoch):
-                self._has_partial = True
-                await self.on_partial(preview)
+            # Surface partial words for display, and evaluate strictly safe preliminary actions if enabled.
+            if self.on_preliminary is not None:
+                await self.handle_partial_text(
+                    result.text, is_final=False, paused=False,
+                    confidence=result.confidence, speech_rms=speech_rms, noise_floor=noise_floor,
+                )
+            else:
+                preview = " ".join(result.text.strip().split())
+                if preview and self.on_partial is not None and self._current(epoch):
+                    self._has_partial = True
+                    await self.on_partial(preview)
             return
         await self._clear_partial()
         if self._interrupt:
@@ -539,7 +716,29 @@ class VoiceInput:
             return
         try:
             if self.on_settled and await self.on_settled(result.text, context):
+                self._preliminary_action = None
+                self._preliminary_tracker.reset()
                 return
+            if prelim := self._preliminary_action:
+                self._preliminary_action = None
+                mode, active_app, elements = self._preliminary_ctx()
+                handoff = self._preliminary_tracker.reconcile_final(
+                    result.text,
+                    mode=mode,
+                    active_app=active_app,
+                    elements=elements,
+                    require_wake=not self._dictating,
+                )
+                self._preliminary_tracker.reset()
+                if handoff.retract_previous:
+                    if self.on_preliminary_cancel is not None:
+                        await self.on_preliminary_cancel(handoff.reason, handoff.opposite_command)
+                    elif handoff.opposite_command and self.on_early_retract is not None:
+                        await self.on_early_retract(handoff.opposite_command)
+                    if not self._current(epoch):
+                        return
+                elif handoff.already_satisfied:
+                    return  # Already executed and verified preliminarily; never duplicate.
             if sent := self._early_intent:
                 self._early_intent = None
                 if (intent.kind == VoiceIntentKind.DESKTOP_COMMAND

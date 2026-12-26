@@ -742,7 +742,9 @@ def decision_name(cmd: Command) -> str:
 async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
                         *, max_turns: int = 128, deadline: float = 1200,
                         admission_ns: int | None = None, resuming: bool = False,
-                        request: DirectRequest | None = None) -> dict:
+                        request: DirectRequest | None = None,
+                        speech_start_ns: int | None = None,
+                        preliminary_receipts: list[dict] | None = None) -> dict:
     # Cleanup may settle a completed stream or leave an interrupted call reserved.
     # Require command-tagged observations throughout the task, including batch
     # planners and inspections that outlive the producer.
@@ -757,7 +759,10 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
             finally:
                 direct_only.reset(token)
         else:
-            outcome = await _run_live_plan(session, task, goal, redactions, max_turns, deadline, admission_ns, resuming)
+            outcome = await _run_live_plan(
+                session, task, goal, redactions, max_turns, deadline, admission_ns, resuming,
+                speech_start_ns=speech_start_ns, preliminary_receipts=preliminary_receipts,
+            )
     finally:
         task.active_seconds += asyncio.get_running_loop().time() - started
         session.tracked_observations = tracked
@@ -766,7 +771,9 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
 
 
 async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
-                         max_turns: int, deadline: float, admission_ns: int | None, resuming: bool) -> dict:
+                         max_turns: int, deadline: float, admission_ns: int | None, resuming: bool,
+                         *, speech_start_ns: int | None = None,
+                         preliminary_receipts: list[dict] | None = None) -> dict:
     history, results, receipts = [], [], []
     task.steps = task_steps(goal)
     cursor = stalled = 0
@@ -799,7 +806,31 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     unproven = set()
     ambiguous_changes = set()
     prior_inputs = tuple(task.verified_inputs) if resuming else ()
+    preliminary_fingerprints: set[tuple[str, str]] = set()
     activation_revision = 0
+    if not resuming and preliminary_receipts:
+        extra_prior: list[tuple] = list(prior_inputs)
+        for row in preliminary_receipts:
+            receipts.append(row)
+            task.verified_prefix.append(row)
+            cursor = account(task.steps, cursor, row)
+            if fp := row.get("fingerprint"):
+                preliminary_fingerprints.add((row["action"], fp))
+                completed.add((row.get("app_before"), fp, ()))
+                completed.add((row.get("after"), fp, ()))
+            if eff := row.get("effect_identity"):
+                extra_prior.append(eff)
+            if row.get("action") == "open" and row.get("app_before") != row.get("after"):
+                activation_revision += 1
+            history.append(dict(
+                action=row["action"],
+                status="verified",
+                app_before=row.get("app_before"),
+                after=row.get("after"),
+                target=row.get("target"),
+                evidence=row.get("evidence", "Preliminary action verified"),
+            ))
+        prior_inputs = tuple(extra_prior)
     # Mirrors the native broker. The same press is new intent only after an
     # observed change, or when the Mac refused it before sending anything.
     sent = 0
@@ -960,6 +991,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     "attempt_id": f"{task.task_id}:turn:{task.attempts}",
                     "route": "planner",
                     "admission_ns": turn_admission_ns,
+                    **({"speech_start_ns": speech_start_ns} if speech_start_ns is not None and turns == 1 else {}),
                 }
                 if session.stopped:
                     return finish("stopped", "Stopped")
@@ -1131,6 +1163,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 destination = normalize_app(cmd)
                 if cmd.kind == K.OPEN and open_conflicts_with_request(goal, cmd.args["target"]):
                     return finish("blocked", "Which app should I open? Please name only that app.")
+                # Deduplicate any step already verified during preliminary execution before activation/replay checks.
+                if (cmd.kind.value, cmd.fingerprint) in preliminary_fingerprints and rejected < 2:
+                    rejected += 1
+                    record_turn_failure("blocked", "Preliminary step already verified")
+                    history.append(dict(
+                        action=cmd.kind.value,
+                        status="blocked",
+                        app=app,
+                        evidence="No input sent. That preliminary step was already verified while speaking. Do only the remaining steps.",
+                    ))
+                    continue
                 # Mixed tasks may return to another app. A once-only activation
                 # request must verify its existing receipts before any repeat.
                 repeated_open = cmd.kind == K.OPEN and (destination == app or activate_each_once) and any(

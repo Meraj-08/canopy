@@ -78,8 +78,8 @@ struct MicrophoneContinuity {
 }
 
 /// The same scaled RMS thresholds as live input, with hysteresis around silence.
-enum VoiceMeter {
-    static func detectsSound(rms: Float, previouslyActive: Bool) -> Bool {
+package enum VoiceMeter {
+    package static func detectsSound(rms: Float, previouslyActive: Bool) -> Bool {
         rms.isFinite && rms * 3 >= (previouslyActive ? 0.05 : 0.10)
     }
 }

@@ -240,6 +240,11 @@ extension LiveSessionController {
                             return
                         }
                         self.lastAudio = .now
+                        if self.correctionPhase == .idle,
+                           VoiceMeter.detectsSound(rms: Float(rms), previouslyActive: false) {
+                            self.responseTiming.speechStarted()
+                            self.preliminarySpeech.markSpeechStart()
+                        }
                         self.companion.updateAudioLevel(rms)
                         self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
                         await Self.sendCapturedAudio(generation: current, activeGeneration: {
