@@ -29,8 +29,8 @@ _PRIVACY = PrivacyShield()
 _SCRUBBER = PrivacyShieldScrubber()
 
 
-def _binding(scope, *, visual: bool) -> tuple | None:
-    """Snapshot LiveScope fields. Text-only sessions cannot inherit a window."""
+def _binding(scope) -> tuple | None:
+    """Adapt a complete LiveScope to an immutable key. Unbound turns are one-shot."""
     try:
         app, task, provider = scope.app_id, scope.task_id, scope.provider
         window, display, consent = scope.window_id, scope.display_id, scope.scope_id
@@ -40,13 +40,11 @@ def _binding(scope, *, visual: bool) -> tuple | None:
     def identifier(s):
         return type(s) is str and 0 < len(s) <= 256 and s.strip() == s and s.isprintable()
 
-    if not all(map(identifier, (app, task, provider))):
+    if not all(map(identifier, (app, task, provider, consent))):
         return None
-    if not visual and window is None and display is None and consent is None:
-        return app, task, provider
-    if identifier(consent) and all(type(n) is int and 0 < n < 2**64 for n in (window, display)):
-        return app, task, provider, window, display, consent
-    return None
+    if not all(type(n) is int and 0 < n < 2**64 for n in (window, display)):
+        return None
+    return app, window, task, consent, display, provider
 
 
 @dataclass(slots=True, eq=False, repr=False)
@@ -134,7 +132,7 @@ class ScopedContextMemory:
     def begin(self, scope, question: str, *, labels: Sequence[str] = ()) -> _Turn:
         """Return an opaque completion handle and optional untrusted JSON for this turn."""
         self._discard_pending()
-        binding = _binding(scope, visual=bool(labels))
+        binding = _binding(scope)
         if (binding is None or type(labels) not in (list, tuple)
                 or len(labels) > _MAX_LABELS
                 or any(type(s) is not str or len(s) > 64 or not s.isprintable() for s in labels)

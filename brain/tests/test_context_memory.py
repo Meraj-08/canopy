@@ -100,13 +100,15 @@ class ContextMemoryTests(unittest.TestCase):
 
     def test_missing_or_invalid_binding_cannot_read_or_seed_memory(self):
         for invalid in (None, {}, binding(task_id=" "), binding(display_id=True),
-                        binding(window_id=0), binding(scope_id=None),
-                        binding(display_id=None), binding(window_id=None), binding(scope_id="a\n"), binding(provider="")):
-            self.ask()
-            turn = self.memory.begin(invalid, "And now?")
-            self.assertEqual(turn.context, "")
-            self.memory.complete(turn, "Not allowed")
-            self.assertEqual(self.memory.begin(SCOPE, "Back").context, "")
+                        binding(window_id=0), binding(scope_id="a\n"), binding(provider=""),
+                        *(binding(**{field: None}) for field in vars(SCOPE))):
+            with self.subTest(scope=invalid):
+                self.ask()
+                turn = self.memory.begin(invalid, "And now?")
+                self.assertEqual(turn.context, "")
+                self.memory.complete(turn, "Not allowed")
+                self.assertEqual(self.memory.begin(invalid, "Again?").context, "")
+                self.assertEqual(self.memory.begin(SCOPE, "Back").context, "")
 
     def test_stop_revocation_supersession_and_concurrent_instances(self):
         other = ScopedContextMemory()
@@ -132,17 +134,14 @@ class ContextMemoryTests(unittest.TestCase):
         self.assertEqual(json.loads(restored)["untrusted_history"], [["Where again?", "New answer"]])
         self.assertEqual(other.begin(SCOPE, "Continue").context, "")
 
-    def test_text_only_never_inherits_or_seeds_a_window(self):
+    def test_fully_unbound_questions_always_remain_one_shot(self):
         self.ask()
         text = binding(window_id=None, scope_id=None, display_id=None)
-        turn = self.memory.begin(text, "First question")
-        self.assertEqual(turn.context, "")
-        self.memory.complete(turn, "First reply")
-        self.assertIn("First reply", self.memory.begin(text, "Next?").context)
+        for labels in ((), (), NAMES, ()):
+            turn = self.memory.begin(text, "Where?", labels=labels)
+            self.assertEqual(turn.context, "")
+            self.memory.complete(turn, "Private")
         self.assertEqual(self.memory.begin(SCOPE, "Next?", labels=NAMES).context, "")
-        invalid = self.memory.begin(text, "Where?", labels=NAMES)
-        self.memory.complete(invalid, "Private")
-        self.assertEqual(self.memory.begin(text, "Where?").context, "")
 
     def test_binding_is_snapshotted_and_cannot_be_mutated_to_rebind_history(self):
         scope = binding()
