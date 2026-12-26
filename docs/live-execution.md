@@ -132,6 +132,45 @@ Use Canopy.app for live desktop checks and grant desktop permissions only to
 Canopy.app. The separate `--delivery-only` option opens a disposable TextEdit
 draft to check file delivery. It does not verify Accessibility input.
 
+### Real microphone, window and configured-model check
+
+The production E2E harness is fail-closed and uses the bundled `Canopy.app` with
+its ordinary `LiveSessionController`. It never grants permissions or changes
+settings, and it accepts only a configured local planner because that is the
+only route whose no-cost status can be established without a billing request.
+It creates a new TextEdit process containing only a random disposable token,
+and refuses to start if Canopy, TextEdit, or a non-empty workspace already
+exists.
+
+First build locally and run the non-capturing preflight:
+
+```sh
+CANOPY_SWIFT_JOBS=1 ./scripts/bundle.sh
+python3 scripts/production-e2e.py preflight \
+  --workspace /tmp/canopy-production-e2e-preflight
+```
+
+Preflight requires existing Canopy microphone, Screen Recording,
+Accessibility, and Input Monitoring grants, a verified local Whisper route, a
+configured local-only planner, and the isolated TextEdit window. It does not
+start microphone or screen capture. A full run requires one operator with no
+bystanders to speak the printed one-time phrase after Canopy says it is
+listening:
+
+```sh
+python3 scripts/production-e2e.py run \
+  --workspace /tmp/canopy-production-e2e-live
+python3 scripts/production-e2e.py check \
+  /tmp/canopy-production-e2e-live/evidence.json
+```
+
+The evidence contains no audio, pixels, transcript, prompt, or secret. It
+records allowlisted permission/provenance booleans, bundle and local route IDs,
+timestamps, and whether independent production microphone, ScreenCaptureKit,
+disposable-token, configured-planner, and model-turn signals were observed.
+The checker rejects fixture labels, simulated-input signals, missing signals,
+and blocked or incomplete outcomes.
+
 The earlier live helper, planner, voice and visual scenarios have been retired.
 The results below describe historical runs.
 

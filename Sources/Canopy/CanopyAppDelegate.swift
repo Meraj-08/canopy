@@ -34,6 +34,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     /// The app the user had open before Canopy came forward. Only to go back to it for the first task.
     private var lastApp: NSRunningApplication?
     private var appChanges: NSObjectProtocol?
+    private var productionE2ERunner: ProductionE2ERunner?
 
     private(set) lazy var assistant = AssistantPanelController(
         liveSession: liveSession,
@@ -52,6 +53,16 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return
         }
         start()
+        do {
+            if let configuration = try ProductionE2ERunner.configuration() {
+                let runner = ProductionE2ERunner(configuration: configuration, session: liveSession)
+                productionE2ERunner = runner
+                Task { await runner.run() }
+            }
+        } catch {
+            fputs("\(error.localizedDescription)\n", stderr)
+            NSApp.terminate(nil)
+        }
     }
 
     private func start() {
