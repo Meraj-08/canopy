@@ -35,6 +35,13 @@ class AppHintsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("app_history", self.prompt("Open the menu"))
         self.assertNotIn("app_history", self.prompt(feedback=[{"status": "failed"}]))
 
+    def test_sessions_without_hint_support_omit_history(self):
+        del self.session.app_hints
+        delta = describe_with_delta(self.session, AXDeltaEncoder(), None, [], "Scroll down")
+        for body in (self.prompt(), json.loads(delta)):
+            self.assertNotIn("app_history", body)
+            self.assertNotIn("app_history", body["untrusted_fields"])
+
     def test_delta_and_both_online_views(self):
         s = self.session
         def prompt():

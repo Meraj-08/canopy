@@ -588,8 +588,9 @@ def _prompt_parts(session: BrainSession, feedback, goal: str, steps, unproven, r
         "ax_scan": session.scan_status, "transient_layer": clean(session.transient_layer or ""),
     }
 
-    if session.app_hints and not (suspicious or feedback or unproven or receipts or review_gap):
-        operations = session.app_hints.relevant(session, goal)
+    hints = getattr(session, "app_hints", None)
+    if hints and not (suspicious or feedback or unproven or receipts or review_gap):
+        operations = hints.relevant(session, goal)
         if operations:
             facts["untrusted_fields"].append("app_history")
             facts["app_history"] = {
