@@ -240,6 +240,12 @@ extension LiveSessionController {
                 emergencyStop(reason: "Review target unavailable or changed")
                 return
             }
+            if backgroundSchedule.running {
+                guard let target = boundTarget, backgroundStepIsCurrent(target),
+                      backgroundSchedule.allows(review.command, in: target) else {
+                    return emergencyStop(reason: "The proposed edit did not match the queued step.")
+                }
+            }
             presentReview(review)
 
         case .execute(let action):
@@ -300,6 +306,10 @@ extension LiveSessionController {
                 }
                 return
             }
+            let queuedStep = backgroundSchedule.current
+            let verifiedQueueTurn = queuedStep != nil && taskStarted && ["completed", "verified"].contains(status) &&
+                currentTurn?.hasVerifiedAction == true && currentTurn?.usedAppNotes == false &&
+                !unreportedReservation && !nativeActionPending && pendingApproval == nil && backgroundStepIsCurrent(boundTarget)
             let retainsGuide = activeMode == .guide && status == "preview" &&
                 !annotationStore.items.isEmpty && guidanceObservationIsCurrent()
             taskStarted = false
@@ -360,6 +370,10 @@ extension LiveSessionController {
                 companion.finishTask(status: status, text: statusLine, listening: isLiveStreaming)
             }
             overlayController.update(annotations: annotationStore.items, companion: companion)
+
+            if let queuedStep {
+                finishBackgroundStep(queuedStep.id, completed: verifiedQueueTurn && !unresolved && authority?.isActive == true)
+            }
 
         case .taskPausing, .taskPaused, .liveCorrection: return
         case .budgetReservation: return // Handled before task-specific filtering.
@@ -446,6 +460,7 @@ extension LiveSessionController {
             livePartialTranscript = text
 
         case .error:
+            if backgroundSchedule.running { return emergencyStop(reason: "Background request failed. Queue stopped.") }
             livePartialTranscript = ""
             if awaitingCorrection {
                 emergencyStop(reason: "Pip couldn’t resume this task.", interrupted: true)

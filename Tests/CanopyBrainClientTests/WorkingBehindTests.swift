@@ -63,6 +63,43 @@ struct WorkingBehindTests {
         #expect(gate.isActive && gate.commitWrite() && detector.takeoverCount == 0)
     }
 
+    @Test func scopedConnectionFailsClosedWithoutHelperAndTargetSupport() async {
+        let legacy = ["task.started", "capture.invalidation"]
+        let scoped = legacy + ["background.scoped.v1"]
+        #expect(!BrainConnection.supportsScopedBackground(legacy))
+        #expect(BrainConnection.supportsScopedBackground(scoped))
+        #expect(!BrainConnection.supportsScopedBackground(scoped + ["app.notes.v1"]))
+        #expect(!BrainConnection.supportsScopedBackground(scoped + ["voice.observe"]))
+        let client = BrainConnection()
+        do {
+            try await client.connect(mode: .background, targetApp: "*", scopedBackground: true, reportTaskStarts: true)
+            Issue.record("A wildcard cannot authorize a background destination.")
+        } catch BrainProtocolError.invalidEnvelope {
+            // Rejected before attempting a connection.
+        } catch { Issue.record("Unexpected connection attempt") }
+    }
+
+    @Test func queuedAppsShareOneProbeAndStopBeforeAnotherWrite() throws {
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let probe = TouchProbe(isFrontmost: { _ in false }, windows: {
+            reads.withLock { $0 += 1 }
+            return Self.desk()
+        })
+        let (gate, detector) = try session(probe, scope: .apps([Self.dock, Self.target]))
+        #expect(detector.observeMouseClick(at: Self.onOther) == nil)
+        #expect(reads.withLock { $0 } == 1)
+        #expect(gate.isActive)
+        #expect(detector.observeMouseClick(at: Self.onTarget)?.inTargetApp == true)
+        #expect(!gate.isActive && !gate.commitWrite())
+    }
+
+    @Test func typingInAWaitingAppRevokesTheActiveApp() throws {
+        let probe = TouchProbe(isFrontmost: { $0 == Self.other }, windows: Self.desk)
+        let (gate, detector) = try session(probe, scope: .apps([Self.target, Self.other]))
+        #expect(detector.observeKeyDown(keyCode: 0)?.inTargetApp == true)
+        #expect(!gate.isActive && !gate.commitWrite())
+    }
+
     @Test func leavingTheTargetWithTheAppSwitcherIsNotATakeover() throws {
         let (gate, detector) = try session(Self.probe(front: true))
         #expect(detector.observeKeyDown(keyCode: 48, flags: .maskCommand, nowMs: 1000) == nil)

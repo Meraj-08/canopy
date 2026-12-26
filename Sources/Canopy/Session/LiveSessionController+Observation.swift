@@ -35,6 +35,8 @@ extension LiveSessionController {
         let observationID = observationGeneration
         let mediaID = mediaGeneration
         overlayController.clearGuidance()
+        guard backgroundStepIsCurrent(target) else { throw CancellationError() }
+        let scoped = routed || backgroundSchedule.running
         if routed {
             guard activeMode == .background, !external, !liveEnabled, !conversations.isPrivate,
                   actionID == nil, voiceQuery == nil, !allowWindowChange, let target, target.window != nil,
@@ -67,7 +69,7 @@ extension LiveSessionController {
                   mediaID == mediaGeneration else { throw CancellationError() }
         }
         // A lesson points at known controls and has no use for the rest of the window.
-        executor.readsText = !routed && lesson == nil && readsScreenText(sharesWindow: sharesWindow)
+        executor.readsText = !scoped && lesson == nil && readsScreenText(sharesWindow: sharesWindow)
         // Taken before the read, as the gate requires.
         let readTask = readGate.task
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
@@ -94,14 +96,14 @@ extension LiveSessionController {
             return
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
-        if routed {
-            guard observed == target, !executor.hasSensitiveContent else {
+        if scoped {
+            guard observed == target, backgroundStepIsCurrent(observed), !executor.hasSensitiveContent else {
                 throw BrainProtocolError.invalidEnvelope("Background window unavailable")
             }
         }
         boundTarget = observed
         // From here the user can work in other apps. Reaching into this one takes over.
-        if worksBehind { takeoverDetector?.watch(.app(observed.pid)) }
+        if worksBehind { takeoverDetector?.watch(backgroundSchedule.scope ?? .app(observed.pid)) }
         let observation = executor.lessonObservation(rawObservation, workflow: lesson?.workflow).selecting([])
         // Selected rows are read content. They leave only with a shared window,
         // and later steps on a page then ask first.

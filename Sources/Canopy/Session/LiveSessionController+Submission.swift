@@ -228,7 +228,9 @@ extension LiveSessionController {
                 guard requestedGeneration == generation, currentTurn === requestedTurn, let conn = connection,
                       let turn = authority?.activeRevision else { return }
                 // A reused session still watches the last task's app.
-                if worksBehind { takeoverDetector?.watch(target.map { .app($0.pid) } ?? .nothing) }
+                if worksBehind {
+                    takeoverDetector?.watch(backgroundSchedule.scope ?? target.map { .app($0.pid) } ?? .nothing)
+                }
                 if localReview {
                     let verifiedLocal = await conn.routeHandshake?.localOnly == true
                     guard verifiedLocal, voiceDraftPrivacyAllowed, connection === conn,
@@ -255,7 +257,7 @@ extension LiveSessionController {
                     ? target.flatMap { backgroundWindow($0.pid) } == target &&
                         executor?.diagnosticObservation(background: true) == target && !liveEnabled && !external
                     : target == nil || foreground() == target
-                guard hudVisible != false, boundTarget == target, current else {
+                guard hudVisible != false, boundTarget == target, current, backgroundStepIsCurrent(target) else {
                     throw BrainProtocolError.invalidEnvelope("Target changed before submission")
                 }
                 if localReview && (!voiceDraftPrivacyAllowed || executor?.hasSensitiveContent != false) {
@@ -311,6 +313,9 @@ extension LiveSessionController {
                 }
             } catch {
                 guard requestedGeneration == generation, currentTurn === requestedTurn, correctionPhase == .idle else { return }
+                if backgroundSchedule.running {
+                    return emergencyStop(reason: "Queue stopped before submission. Check the window and connection.")
+                }
                 noteTextEditFailure(predicate)
                 if lessonResume != nil { return emergencyStop(reason: "Pip couldn’t take over this lesson.") }
                 overlayController.clearGuidance()

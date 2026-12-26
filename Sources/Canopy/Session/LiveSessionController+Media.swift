@@ -11,6 +11,7 @@ import SwiftUI
 
 extension LiveSessionController {
     func setMicrophoneEnabled(_ enabled: Bool) {
+        guard !backgroundSchedule.running else { return }
         guard enabled != micEnabled else { return }
         guard enabled else { return emergencyStop(reason: "Microphone stopped") }
         guard hudVisible != false, !reviewedVoice.isActive, correctionPhase == .idle else { return }
@@ -87,6 +88,7 @@ extension LiveSessionController {
     }
 
     func setScreenCaptureEnabled(_ enabled: Bool) {
+        guard !backgroundSchedule.running else { return }
         guard enabled != screenCaptureEnabled else { return }
         guard enabled else {
             if isRunning || nativeActionPending {

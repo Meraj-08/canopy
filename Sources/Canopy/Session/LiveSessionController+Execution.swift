@@ -114,6 +114,13 @@ extension LiveSessionController {
         if executor.requiresEditDestination(action) {
             guard checkEditDestination(executor) else { return }
         }
+        if backgroundSchedule.running {
+            guard let target = executor.observedTarget, target == boundTarget,
+                  backgroundStepIsCurrent(target), !executor.hasSensitiveContent,
+                  backgroundSchedule.dispatch(action, in: target) else {
+                return emergencyStop(reason: "Queue stopped. The target changed or another action was requested.")
+            }
+        }
         let runID = handoffRunID
         let conversation = currentTurn
         let actionGeneration = generation
@@ -284,9 +291,13 @@ extension LiveSessionController {
               authority === gate, revision != nil, gate?.activeRevision == revision,
               !Task.isCancelled else { return await reconcile() }
         if localGoal, !external, !conversations.isPrivate, !executor.hasSensitiveContent,
-           let actionTarget, actionTarget == boundTarget, executor.observedTarget == actionTarget,
-           result.ok, result.verified, !result.partialChange, result.dispatchCertainty == .observedEffect {
-            appExperience.verified(action.kind, in: actionTarget)
+           let actionTarget, actionTarget == boundTarget, executor.observedTarget == actionTarget {
+            if backgroundSchedule.running {
+                backgroundSchedule.record(result, for: action.id, in: actionTarget)
+            }
+            if result.ok, result.verified, !result.partialChange, result.dispatchCertainty == .observedEffect {
+                appExperience.verified(action.kind, in: actionTarget)
+            }
         }
         responseTiming.acted(kind: action.kind, verified: result.verified)
         recordPairedObservationStep(kind: action.kind, verified: result.verified,

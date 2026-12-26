@@ -92,6 +92,16 @@ lost track or ran out of time are listed instead.
 The injected reader excludes AX and WindowServer costs. Process wakeups include test
 runner activity. This fixture does not qualify any live application.
 
+## Background queue in Workspace
+
+With Input Monitoring enabled and pointer use off, choose Act and use **+ → Queue draft in background** for each app. The picker lists windows with a verified action in this conversation. Queue one change per app, up to eight apps, then choose **Run in order** with an empty composer. A queued `Type Blue sky` also offers **Repeat verified text in…** for another app. This works with single-line `Type` requests of up to 200 Unicode scalars. Review the exact edit separately in each destination.
+
+Each step uses a fresh authenticated `background.scoped.v1` connection, a separate writer grant, and the existing native permit checks. Only the selected draft reaches its app. Repeating an edit passes the original literal after native verification. It never copies selections, screen text, replies, approvals, or app notes between steps. The queue accepts window placement, control presses, scrolling and reviewed edits. It does not activate apps or use the clipboard.
+
+Using an active or waiting app, changing its target, declining an edit, losing the writer, or an uncertain result stops the queue. **Stop queue** and double Escape discard the remaining requests. A completed effect stays in place. Pending steps are memory-only and cannot be resumed or replayed after an interruption. The normal writer journal still fences unresolved changes.
+
+Offline coverage uses isolated app adapters in `BackgroundScheduleTests`, synthetic input in `WorkingBehindTests`, and authenticated in-memory sockets in `test_scoped_background`.
+
 ## Cross-app workflows and manual Guide packs
 
 The declarative workflow catalog includes Mail and Gmail quote-table previews for Excel, Numbers, and Sheets. It also covers reading a date reference from Mail, Gmail, or Notes, checking the calendar in the source time zone, and previewing the event. Spreadsheet and event saves require explicit approval even with automatic continuation enabled. Mail workflows preview the invitation from the saved event and pause again before sending it. The runner takes its app operations from an injected executor. The offline fixtures supply synthetic inboxes, quotes, and event readbacks.
