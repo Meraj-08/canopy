@@ -1,0 +1,63 @@
+import math
+import struct
+import unittest
+
+from canopy_brain.capture.passive import Crop, Monitor, Plane, locate
+from canopy_brain.capture.displays import DisplayLayout
+from canopy_brain.protocol import DisplayInfo
+
+
+class PassiveTests(unittest.TestCase):
+    def test_long_run_and_scope_loss(self):
+        watch = Monitor("window", "label", dwell=60)
+        frame = Plane(2, 2, bytes(4))
+        hits = [t for t in range(3600) if watch.feed("window", t, frame, label_present=t != 900).fired]
+        self.assertEqual(hits, [60, 961])
+        self.assertEqual(len(watch.history), 720)
+        with self.assertRaises(PermissionError):
+            watch.feed("other", 3601, frame)
+        self.assertFalse(watch.history)
+        with self.assertRaises(PermissionError):
+            watch.feed("window", 3602, frame)
+
+    def test_audio_motion_and_gap(self):
+        pcm = struct.pack("<960h", *(int(9000*math.sin(i/10)) for i in range(960)))
+        watch = Monitor("tile", "speaking_motion", dwell=1)
+        events = [watch.feed("tile", t, Plane(4, 4, bytes([t%2*255])*16), pcm=pcm)
+                  for t in (0, 1, 2, 5, 6)]
+        self.assertEqual([e.at for e in events if e.fired], [2])
+        self.assertFalse(events[3].motion)
+        with self.assertRaises(ValueError):
+            watch.feed("tile", 6, Plane(1, 1, b"a"))
+
+    def test_unique_rotated_secondary_and_ambiguity(self):
+        layout = DisplayLayout([DisplayInfo(1, 200, 200, 1, (0, 0)),
+                                DisplayInfo(2, 200, 200, 2, (-200, 0))])
+        template = Plane(3, 3, b"abcDEF123")
+        plane = Plane(4, 3, b".abc.DEF.123")
+        crop = Crop(2, plane, (10, 20), 90)
+        self.assertEqual(locate(layout, [crop], template), (2, (-194.5, 11)))
+        self.assertIsNone(locate(layout, [crop, Crop(1, plane)], template))
+        self.assertIsNone(locate(layout, [Crop(1, Plane(4, 3, bytes(12)))], template))
+        with self.assertRaises(ValueError):
+            locate(layout, [Crop(2, plane, (399, 0))], template)
+
+
+class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect(self):
+        from canopy_brain.capture.passive import observe
+
+        async def samples():
+            for t in range(10):
+                yield dict(scope="tile", at=t, frame=Plane(3, 3, bytes(9)))
+
+        alerts = []
+
+        async def notify(event):
+            alerts.append(event.at)
+
+        monitor = Monitor("tile", "still")
+        await observe(samples(), monitor, notify)
+        self.assertEqual(alerts, [4])
+        self.assertFalse(monitor.history)
+        self.assertIsNone(monitor.scope)
