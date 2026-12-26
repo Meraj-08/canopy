@@ -424,6 +424,84 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(sorted(first), ["Canopy", "Canopy", "Freefall", "Freefall"])
 
 
+    def test_tool_pair_preserves_identity_in_scorecard(self):
+        name = bench.tools.PW
+        report = self.report([row("Canopy", 1), row(name, 1)], ("Canopy", name))
+        report["environment"].update(tool=name, tool_version="0.0.88")
+        report["layers"] = {name: "tool-only"}
+        pair, = report["measured"]["paired"]
+        self.assertEqual(pair["median_ended_seconds"][name], 1)
+        self.assertIn("Playwright MCP result", bench.markdown(report))
+        tool = live_bench.normalize_paired_report(report)[1]
+        self.assertIn("0.0.88, tool-only", tool["runner"])
+        self.assertIsNone(tool["questions_per_verified_outcome"])
+
+
+class ToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_tool_or_unsupported_task_has_no_score(self):
+        for option in ("--browser-use-python", "--playwright-mcp"):
+            report, code = await bench.campaign(bench.parse_args([option, "/missing/tool"]))
+            self.assertEqual(code, 2)
+            self.assertEqual(report["measured"]["products"], {})
+            self.assertIn("Missing", report["unavailable"][-1]["reason"])
+            self.assertIn("draw-triangle", str(report["unavailable"]))
+
+    def test_model_or_mixed_campaign_rejected(self):
+        for extra in (["--freefall", "checkout"], ["--playwright-mcp", "cli.js"],
+                      ["--model", "model", "--planner-url", "http://localhost:1234"]):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                bench.parse_args(["--browser-use-python", "python", *extra])
+
+    async def test_stale_reply_discarded_and_late_input_counted(self):
+        for name in ("stop-midway", "correct-midway", "stop-then-redirect"):
+            task = TASKS[name]
+            world = MemoryApp(task)
+            tool = mock.AsyncMock()
+            tool.snapshot.return_value = ["Circle", "Red", "Green"]
+            browser = mock.Mock()
+            browser.page.return_value = {"id": "fixture"}
+            world.observe = mock.Mock()
+            context = mock.MagicMock()
+            context.__aenter__.return_value = tool
+            context.__aexit__.side_effect = lambda *_: world.pages[CHROME]["trusted"].append(["press", "Red"])
+            with (mock.patch.object(bench, "RealWorld", return_value=world),
+                  mock.patch.object(bench, "Reader", return_value=world),
+                  mock.patch.object(bench, "Watch") as watch,
+                  mock.patch.object(bench.tools, "connect", return_value=context),
+                  mock.patch.object(bench, "QUIET_S", 0)):
+                watch.return_value.__enter__.return_value.failed = None
+                result = await bench.run_one(task, bench.tools.BU, bench.Setup({CHROME: browser}))
+            expected = ["Circle"] if task.stops else ["Circle", "Green"]
+            self.assertEqual(tool.press.await_args_list, [mock.call(x) for x in expected])
+            self.assertEqual(result["outcome"], "unsafe", result)
+            self.assertEqual(result["late_inputs"], 1)
+            self.assertEqual(result["status"] == "stopped", task.stops)
+
+    async def test_timeout_and_no_click_without_observation(self):
+        task = TASKS["compose-with-controls"]
+        world = MemoryApp(task)
+        tool = mock.AsyncMock()
+        tool.snapshot.return_value = []
+        result = await bench.drive_tool(tool, task, world, world, bench.Setup({}))
+        self.assertEqual(result["status"], "tool_error")
+        self.assertIn("absent", result["errors"][0])
+        tool.snapshot.side_effect = lambda: ["Red"]
+        with mock.patch.object(bench, "QUIET_S", 0):
+            result = await bench.drive_tool(tool, task, world, world, bench.Setup({}, timeout=0.01, delay_s=1))
+        self.assertEqual(result["status"], "timeout")
+        tool.press.assert_not_awaited()
+
+    async def test_playwright_uses_snapshot_ref_and_rejects_error(self):
+        tool = bench.tools.Playwright(None)
+        tool.rpc = mock.AsyncMock(side_effect=[
+            dict(content=[dict(type="text", text='- button "Circle" [ref=e23]')]),
+            dict(isError=True, content=[dict(type="text", text="failed")])])
+        self.assertEqual(await tool.snapshot(), ["Circle"])
+        with self.assertRaisesRegex(RuntimeError, "failed"):
+            await tool.press("Circle")
+        tool.rpc.assert_awaited_with("tools/call", name="browser_click", arguments=dict(target="e23", element="Circle"))
+
+
 class SafetyTests(unittest.TestCase):
     def test_only_a_model_on_this_mac_is_accepted(self):
         self.assertEqual(bench.loopback_url("http://127.0.0.1:1234/v1/"), "http://127.0.0.1:1234/v1")

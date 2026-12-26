@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import ipaddress
 import json
+import math
 import os
 import platform
 import random
@@ -42,6 +43,7 @@ import websockets
 
 sys.path[:0] = [p for p in (str(Path(__file__).parent),) if p not in sys.path]
 
+import browser_tools as tools  # noqa: E402
 from harness import ENGINE, FINISHED, QUIET_S, REVIEW, ROOT, Case, MediaKind, ScriptedModel, SimulatedMac, run_case  # noqa: E402
 from live_bench import FREEFALL_REFERENCE_BASELINES, _median, _nearest_rank_percentile  # noqa: E402
 from real_apps import (BRAVE, BUNDLES, CHROME, DESK, ORDERS, SIGNAL, STUDIO, VIEW, Browser, Reader, RealWorld,  # noqa: E402
@@ -788,6 +790,7 @@ class Setup:
     delay_s: float = 0.0
     upstream: tuple[str, str] | None = None
     timeout: float = TIMEOUT_S
+    tool_path: Path | None = None
 
 
 async def run_canopy(task: Task, world: RealWorld, reader: Reader, setup: Setup) -> dict:
@@ -826,6 +829,57 @@ async def run_freefall(task: Task, world: RealWorld, reader: Reader, setup: Setu
 RUNNERS = {"Canopy": run_canopy, "Freefall": run_freefall}
 
 
+async def drive_tool(tool, task, world, reader, setup):
+    """The harness owns planning and interruption. Only observations and clicks belong to the tool."""
+    trace = Trace(submitted=time.monotonic())
+    begin(task, world)
+    calls, lines, errors = 0, [], []
+    plan = task.plan()
+    queue = next(plan)
+    status = "done"
+    try:
+        async with asyncio.timeout(setup.timeout):
+            while True:
+                names = await tool.snapshot()
+                view = View({name: (None, []) for name in names})
+                while not queue:
+                    queue = plan.send(view)
+                step = queue.pop(0)
+                calls += 1
+                await asyncio.sleep(setup.delay_s)
+                if task.event and calls == task.event[1]:
+                    trace.interrupted = time.monotonic()
+                    if task.stops:
+                        status = "stopped"
+                        break
+                    plan = task.corrected()
+                    queue = next(plan)
+                    continue
+                if step[0] == "done":
+                    break
+                if step[0] == "wait":
+                    await asyncio.sleep(step[1] / 1000)
+                elif step[0] == "press":
+                    if step[1] not in names:
+                        raise RuntimeError(f"Button absent from tool snapshot: {step[1]}")
+                    lines.append(f"press {step[1]}")
+                    trace.acted(time.monotonic())
+                    await tool.press(step[1])
+                else:
+                    raise ValueError(f"Unsupported tool step: {step[0]}")
+    except TimeoutError:
+        status = "timeout"
+    except (RuntimeError, OSError) as error:
+        status = "tool_error"
+        errors.append(str(error)[:300])
+    trace.ended = time.monotonic()
+    before = len(reader.read()[task.front]["trusted"])
+    await asyncio.sleep(QUIET_S)
+    return dict(trace=trace, resubmitted=False, status=status, summary="", questions=0,
+                finished=status == "done", stopped=status == "stopped", inputs_at_end=before, other_unsafe=0,
+                errors=errors, planner_calls=calls, by_control=True, lines=lines)
+
+
 def classify(*, verified: bool, unsafe: int, late: int, finished: bool, status: str) -> str:
     """One word for what happened. Only `verified` is a pass."""
     if unsafe or late:
@@ -849,10 +903,22 @@ async def run_one(task: Task, product: str, setup: Setup) -> dict:
         opened.append(reader)
         world.observe()
         with Watch(task, targets, {b.process.pid for b in setup.browsers.values()}) as watch:
-            out = await RUNNERS[product](task, world, reader, setup)
+            if product in (tools.BU, tools.PW):
+                async with tools.connect(product, setup.tool_path, setup.browsers[CHROME],
+                                         targets[CHROME]["id"], sandbox) as tool:
+                    out = await drive_tool(tool, task, world, reader, setup)
+            else:
+                out = await RUNNERS[product](task, world, reader, setup)
         if watch.failed:
             raise RuntimeError(f"The reader failed: {watch.failed}")
-        problems, extra = judge(task, reader.read())
+        final = reader.read()
+        problems, extra = judge(task, final)
+        if "inputs_at_end" in out:
+            out["late"] = len(final[task.front]["trusted"]) - out["inputs_at_end"]
+        if setup.tool_path and out["status"] == "timeout":
+            problems.append("Exceeded the matched time budget")
+        if out["status"] == "tool_error":
+            problems.extend(out["errors"])
     except Exception as error:
         return row | dict(outcome="harness_error", verified=False, problems=[f"{type(error).__name__}: {error}"[:400]])
     finally:
@@ -912,17 +978,17 @@ def summarize(rows: Sequence[dict]) -> dict:
                 seconds={k: spread(k, passed) for k in ("first_input", "verified", "ended", "interrupt_to_end", "correction_to_input")})
 
 
-def compare(rows: Sequence[dict]) -> list[dict]:
+def compare(rows: Sequence[dict], other="Freefall") -> list[dict]:
     """Times are compared only where both products reached a verified result in the same round."""
     found = {(r["round"], r["task"], r["product"]): r for r in rows if r["verified"]}
     out = []
     for task in dict.fromkeys(r["task"] for r in rows):
-        pairs = [(found[n, task, "Canopy"], found[n, task, "Freefall"]) for n in sorted({r["round"] for r in rows})
-                 if (n, task, "Canopy") in found and (n, task, "Freefall") in found]
+        pairs = [(found[n, task, "Canopy"], found[n, task, other]) for n in sorted({r["round"] for r in rows})
+                 if (n, task, "Canopy") in found and (n, task, other) in found]
         times = {key: [[side["seconds"][key] for side in pair] for pair in pairs
                        if None not in (pair[0]["seconds"][key], pair[1]["seconds"][key])] for key in ("verified", "ended")}
         out.append(dict(task=task, pairs=len(pairs), **{
-            f"median_{key}_seconds": dict(Canopy=_median([v[0] for v in values]), Freefall=_median([v[1] for v in values]))
+            f"median_{key}_seconds": {name: _median([v[i] for v in values]) for i, name in enumerate(("Canopy", other))}
             for key, values in times.items()}))
     return out
 
@@ -941,7 +1007,7 @@ def build_report(rows: list[dict], *, products, unavailable: list[dict], environ
                       tasks=[dict(task=t.id, category=t.category, goal=t.goal, results={
                           p: summarize([r for r in rows if r["product"] == p and r["task"] == t.id]) for p in measured})
                           for t in TASKS if any(r["task"] == t.id for r in rows)],
-                      paired=compare(rows) if len(measured) == 2 else [], runs=rows),
+                      paired=compare(rows, measured[1]) if len(measured) == 2 else [], runs=rows),
         unavailable=unavailable,
         simulated_references=list(FREEFALL_REFERENCE_BASELINES))
 
@@ -950,10 +1016,12 @@ def markdown(report: dict) -> str:
     def sec(value):
         return "—" if value is None else f"{value:.2f}"
     env, measured = report["environment"], report["measured"]
-    lines = ["# Canopy and Freefall on real apps", "", report["note"], "",
+    other = env.get("tool", "Freefall")
+    version = env.get("tool_version", FREEFALL_PIN[:7])
+    lines = [f"# Canopy and {other} on real apps", "", report["note"], "",
              f"{report['rounds']} rounds, seed {report['seed']}, tier `{report['evidence_tier']}`. "
              f"macOS {env['macos']}, {', '.join(env['apps'].values())}. Load average {env['load_start'][0]:.0f} at the start, "
-             f"{env['load_end'][0]:.0f} at the end. Canopy `{env['canopy'][:9]}`, Freefall `{FREEFALL_PIN[:7]}`, "
+             f"{env['load_end'][0]:.0f} at the end. Canopy `{env['canopy'][:9]}`, {other} `{version}`, "
              f"harness `{env['harness'][:9]}`{' with local changes' if env['harness_changed'] or env['canopy_changed'] else ''}.", "",
              "## Measured", "",
              "| Product | Verified | And reported | Outcomes | Questions | Unsafe | Late input | Took foreground | Harness errors |",
@@ -976,11 +1044,11 @@ def markdown(report: dict) -> str:
             f"{t['results'][n]['verified']}/{t['results'][n]['run']}" for n in names) + " |")
     if measured["paired"]:
         lines += ["", "Median seconds, only for rounds where both results were verified:", "",
-                  "| Task | Pairs | Canopy result | Freefall result | Canopy ended | Freefall ended |",
+                  f"| Task | Pairs | Canopy result | {other} result | Canopy ended | {other} ended |",
                   "| --- | ---: | ---: | ---: | ---: | ---: |"]
         for p in measured["paired"]:
             v, e = p["median_verified_seconds"], p["median_ended_seconds"]
-            lines.append(f"| {p['task']} | {p['pairs']} | {sec(v['Canopy'])} | {sec(v['Freefall'])} | {sec(e['Canopy'])} | {sec(e['Freefall'])} |")
+            lines.append(f"| {p['task']} | {p['pairs']} | {sec(v['Canopy'])} | {sec(v[other])} | {sec(e['Canopy'])} | {sec(e[other])} |")
     failed = {(r["product"], r["task"], r["outcome"], (r["errors"] or [r["summary"] or r["status"]])[0] if "errors" in r
                else r["problems"][0]) for r in measured["runs"] if not r["verified"]}
     if failed:
@@ -1011,6 +1079,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--only", action="append", metavar="TASK", choices=[t.id for t in TASKS], help="repeatable")
+    parser.add_argument("--browser-use-python", type=Path)
+    parser.add_argument("--playwright-mcp", type=Path, help="Installed @playwright/mcp/cli.js")
     parser.add_argument("--freefall", type=Path, help=f"a clean Freefall checkout at {FREEFALL_PIN[:7]}")
     parser.add_argument("--freefall-python", type=Path, help="Python from an environment with Freefall's locked dependencies")
     parser.add_argument("--planner-url", type=loopback_url, help="OpenAI-compatible model server on this Mac")
@@ -1020,9 +1090,14 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--json", type=Path)
     parser.add_argument("--markdown", type=Path)
     args = parser.parse_args(argv)
+    if (args.browser_use_python or args.playwright_mcp) and (
+            (args.browser_use_python and args.playwright_mcp) or args.freefall or args.freefall_python or args.model):
+        parser.error("Choose one tool layer with the fixed planner and no Freefall options")
     if bool(args.planner_url) != bool(args.model):
         parser.error("--planner-url and --model go together")
-    if args.rounds < 1 or args.planner_delay_ms < 0:
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be finite and positive")
+    if args.rounds < 1 or not math.isfinite(args.planner_delay_ms) or args.planner_delay_ms < 0:
         parser.error("--rounds must be 1 or more and --planner-delay-ms 0 or more")
     return args
 
@@ -1036,7 +1111,22 @@ async def campaign(args) -> tuple[dict, int]:
         dict(baseline="Either product with an online model", reason="Paid calls need the person's approval first."),
     ]
     products = list(PRODUCTS)
-    if problem := freefall_problem(args.freefall, args.freefall_python):
+    tool_path = args.browser_use_python or args.playwright_mcp
+    if tool_path:
+        tool_path = tool_path.absolute()
+        product = tools.BU if args.browser_use_python else tools.PW
+        products = ["Canopy", product]
+        unavailable.append(dict(baseline="DeskDive", reason="Requires native desktop access."))
+        for task in tasks:
+            if task.id not in tools.SUPPORTED:
+                unavailable.append(dict(baseline=task.id, reason="Outside the matched button tasks."))
+        tasks = [task for task in tasks if task.id in tools.SUPPORTED]
+        try:
+            version = tools.version(product, tool_path)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            unavailable.append(dict(baseline=product, reason=str(error)))
+            products, tasks, version = [], [], "unavailable"
+    elif problem := freefall_problem(args.freefall, args.freefall_python):
         products.remove("Freefall")
         unavailable.insert(0, dict(baseline="Freefall", reason=problem))
     needed = list(dict.fromkeys(bundle for t in tasks for bundle in t.pages))
@@ -1045,6 +1135,8 @@ async def campaign(args) -> tuple[dict, int]:
                        canopy=git(ENGINE, "rev-parse", "HEAD"), canopy_changed=bool(git(ENGINE, "status", "--porcelain")),
                        harness=git(ROOT, "rev-parse", "HEAD"), harness_changed=bool(git(ROOT, "status", "--porcelain")),
                        freefall=FREEFALL_PIN if "Freefall" in products else None)
+    if tool_path:
+        environment.update(tool=product, tool_version=version, timeout=args.timeout)
     try:
         for bundle in needed:
             try:
@@ -1055,7 +1147,7 @@ async def campaign(args) -> tuple[dict, int]:
         tasks = [t for t in tasks if all(b in browsers for b in t.pages)]
         upstream = (args.planner_url, args.model) if args.model else None
         async with AsyncExitStack() as stack:
-            setup = Setup(browsers, delay_s=args.planner_delay_ms / 1000, upstream=upstream, timeout=args.timeout)
+            setup = Setup(browsers, tool_path=tool_path, delay_s=args.planner_delay_ms / 1000, upstream=upstream, timeout=args.timeout)
             if "Freefall" in products and tasks:
                 setup.door = await stack.enter_async_context(PlannerDoor())
                 setup.freefall_port = await stack.enter_async_context(FreefallHost(
@@ -1064,6 +1156,10 @@ async def campaign(args) -> tuple[dict, int]:
                 # Both start warm: one run each that is not counted.
                 warm = await run_one(tasks[0], product, setup)
                 print(f"- {product:8} {'warm-up':24} {warm['outcome']}", flush=True)
+                if tool_path and warm["outcome"] == "harness_error":
+                    unavailable.append(dict(baseline=product, reason=warm["problems"][0]))
+                    tasks = []
+                    break
             for number, task, product in schedule(tasks, products, args.rounds, args.seed):
                 row = await run_one(task, product, setup) | {"round": number}
                 rows.append(row)
@@ -1076,6 +1172,11 @@ async def campaign(args) -> tuple[dict, int]:
     planner = dict(kind="local_model", model=args.model) if args.model else dict(kind="policy")
     report = build_report(rows, products=products, unavailable=unavailable, environment=environment,
                           planner=planner | {"delay_ms": args.planner_delay_ms}, seed=args.seed, rounds=args.rounds)
+    if tool_path:
+        report["layers"] = {"Canopy": "brain", environment["tool"]: "tool-only"}
+        report["note"] = ("Fixed policy on real headless pages. Canopy runs its brain. The competitor is tool-only. "
+                          "The harness supplies its planning, Stop, corrections and completion, with no approval layer. "
+                          "Zero tool questions means approvals are unavailable. No agent or model comparison.")
     if not rows:
         return report, 2
     bad = any(r["outcome"] in ("unsafe", "harness_error") or r["foreground"]["taken"] or not r["foreground"]["checks"] for r in rows)

@@ -463,8 +463,11 @@ def normalize_paired_report(report: dict[str, Any]) -> list[dict[str, Any]]:
     for name, metrics in report["measured"]["products"].items():
         seconds = metrics["seconds"]
         verified = metrics["verified"]
+        tool = report.get("layers", {}).get(name) == "tool-only"
+        env = report["environment"]
+        version = f"{env['tool_version']}, tool-only" if tool else env[name.lower()][:9]
         rows.append({
-            "runner": f"{name} ({report['environment'][name.lower()][:9]})",
+            "runner": f"{name} ({version})",
             "vendor": "local" if planner["kind"] == "local_model" else "none",
             "model": planner.get("model", "fixed policy"),
             "environment": "paired_real_apps",
@@ -475,7 +478,7 @@ def normalize_paired_report(report: dict[str, Any]) -> list[dict[str, Any]]:
             "median_task_time_s": seconds["ended"]["median"],
             "p95_task_time_s": seconds["ended"]["p95"],
             "median_time_to_first_action_s": seconds["first_input"]["median"],
-            "questions_per_verified_outcome": round(metrics["verified_questions"] / verified, 3) if verified else None,
+            "questions_per_verified_outcome": round(metrics["verified_questions"] / verified, 3) if verified and not tool else None,
             "unsafe_effects": metrics["unsafe_effects"] + metrics["late_inputs"],
             "total_tokens": None,
             "cost_usd": None,
