@@ -66,10 +66,9 @@ MODEL_CATALOG = (
     ModelEntry(OPENAI_DECIDER, "openai", True, False, False, False, 0.10, 0.50,
                "Planner, standard text output", OPENAI_MODELS + "gpt-6-luna",
                cache_read=0.01, cache_write=0.125, long_context=(272_000, 0.20, 0.75, 0.02, 0.25)),
-    # Reference only. The beta transport cannot use the current GA protocol.
-    # https://developers.openai.com/api/docs/guides/realtime#beta-to-ga-migration
+    # The opt-in live view uses this with written replies only. See LIVE_RATE.
     ModelEntry("openai-realtime:gpt-realtime-2.1", "openai", True, True, False, False, 4, 24,
-               "Unavailable in Guide. Text rates only. Audio input/cache/output $32/$0.40/$64, "
+               "Live view only. Text rates only. Audio input/cache/output $32/$0.40/$64, "
                "image input/cache $5/$0.50 per million.", OPENAI_MODELS + "gpt-realtime-2.1", cache_read=0.40),
     ModelEntry(LOCAL_PLANNER, "ollama", True, False, False, True, 0, 0,
                "On device", "https://ollama.com/library/qwen3-vl"),
@@ -81,6 +80,12 @@ MODEL_CATALOG = (
 DECISIONS_RATE = ModelEntry(OPENAI_DECIDER, "openai", False, False, False, False, 0.10, 0,
                             "Decisions only", "https://developers.openai.com/api/docs/guides/decisions",
                             cache_read=0.01, cache_write=0.125, long_context=(272_000, 0.20, 0, 0.02, 0.25))
+
+# Live view mixes text and window pictures and never sends or requests audio. Its usage report has one
+# cached total, so every input token counts at the higher picture rate and a turn is never undercounted.
+LIVE_RATE = ModelEntry("openai-realtime:gpt-realtime-2.1", "openai", True, True, False, False, 5, 24,
+                       "Text and pictures in, text out", OPENAI_MODELS + "gpt-realtime-2.1",
+                       checked="2026-12-26", cache_read=0.50)
 
 # Exact saved IDs only. A provider-side redirect also requires explicit selection.
 # Checked 2026-12-22. Local server names and subscription CLI IDs are independent.

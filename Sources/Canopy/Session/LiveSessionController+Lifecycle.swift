@@ -33,6 +33,7 @@ extension LiveSessionController {
 
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false,
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false) {
+        backgroundSchedule = BackgroundSchedule()
         correctionTimeout?.cancel()
         correctionTimeout = nil
         correctionPhase = .idle
@@ -132,6 +133,8 @@ extension LiveSessionController {
         connection = nil
         plannerSwitch.disconnect()
         plannerSwitchSupported = false
+        liveViewUse.launched = false
+        liveViewUse.connected = false
         let preservingTask = pausedTask != nil
         Task.detached { await activeConn?.stopAndDisconnect(preservingTask: preservingTask) }
         inputDriver.releaseAllHeldInputs()

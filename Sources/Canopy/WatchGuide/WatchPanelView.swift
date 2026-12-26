@@ -114,9 +114,9 @@ struct WatchPanelCard: View {
     private var headerTrailing: String? {
         switch state.phase {
         case .choosingWindow(let window):
-            window == nil ? "No window" : "Up to 10 min"
+            window == nil ? "No window" : "Up to \(state.limit.title)"
         case .checking:
-            "00:00 / 10:00"
+            "00:00 / \(WatchGuideFormatting.clock(state.limit.seconds))"
         case .watching(let progress):
             "\(WatchGuideFormatting.clock(progress.elapsedSeconds)) / \(WatchGuideFormatting.clock(progress.limitSeconds))"
         case .finished(let outcome), .failed(let outcome):
@@ -124,7 +124,7 @@ struct WatchPanelCard: View {
         case .lost:
             nil
         case .timedOut(_, _, let elapsed):
-            "\(WatchGuideFormatting.clock(elapsed)) / 10:00"
+            "\(WatchGuideFormatting.clock(elapsed)) / \(WatchGuideFormatting.clock(state.limit.seconds))"
         case .nothingRunning:
             nil
         }
@@ -154,7 +154,7 @@ struct WatchPanelCard: View {
                 statusText: "Checking for a running \(kind.noun)…",
                 percent: nil,
                 elapsedSeconds: 0,
-                limitSeconds: 600,
+                limitSeconds: state.limit.seconds,
                 failureOnly: failureOnly
             ), isChecking: true)
         case .watching(let progress):
@@ -181,8 +181,8 @@ struct WatchPanelCard: View {
             )
         case .timedOut:
             MessageCard(
-                "10 minutes are up. Still running when Pip last looked.",
-                message: "Start Watch again if you want Pip to keep checking for another 10 minutes.",
+                "Watch ended after \(state.limit.title).",
+                message: "Check the window or start Watch again.",
                 tone: .caution,
                 symbol: "clock.badge.exclamationmark"
             )
@@ -231,6 +231,18 @@ struct WatchPanelCard: View {
             )
             .frame(maxWidth: .infinity, alignment: .leading)
 
+            if window != nil {
+                Picker("Time limit", selection: Binding(
+                    get: { state.limit },
+                    set: { send(.selectLimit($0)) }
+                )) {
+                    ForEach(WatchLimit.allCases, id: \.self) { limit in
+                        Text(limit.title).tag(limit)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+
             CardSection {
                 ToggleRow(
                     "Tell me only if it fails",
@@ -246,7 +258,7 @@ struct WatchPanelCard: View {
                 }
             }
 
-            Text("Pip reads the status text in this window, on this Mac, for up to 10 minutes. You can use other apps. \(WatchWords.keepOpen)")
+            Text("Pip reads the status text in this window, on this Mac, for up to \(state.limit.title). You can use other apps. Locking or sleeping stops Watch. \(WatchWords.keepOpen)")
                 .font(.canopyCallout)
                 .foregroundStyle(.canopyTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)

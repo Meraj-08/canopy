@@ -81,7 +81,10 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         appChanges = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, !Self.isCanopy(app) else { return }
-            MainActor.assumeIsolated { self?.lastApp = app }
+            MainActor.assumeIsolated {
+                self?.lastApp = app
+                self?.liveSession.backgroundAppActivated(app.processIdentifier)
+            }
         }
         assistant.start()
         if !choices.showPip { assistant.hide(animated: false) }

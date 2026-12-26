@@ -22,7 +22,7 @@ class LoopbackSession:
         self._url = f"ws://127.0.0.1:{port}/v1/realtime?model={model}"
         self._frames = allow_frames is True
         self._pcm = allow_pcm is True
-        self._bridge = RealtimeStreamBridge(OpenAIRealtimeClient(model), RealtimeSessionPolicy(
+        self._bridge = RealtimeStreamBridge(OpenAIRealtimeClient(model, dialect="v1"), RealtimeSessionPolicy(
             vendor="vllm", egress_policy=EgressPolicy(local_only_mode=True)))
         self._socket = None
         self._busy = False

@@ -127,6 +127,7 @@ final class PipWatchController: ObservableObject {
     @Published private(set) var phase: Phase = .closed
     @Published private(set) var selectedKind = PipWatchKind.export
     @Published private(set) var notification = PipWatchNotification.completionOrFailure
+    @Published private(set) var limit = WatchLimit.tenMinutes
     private var language = PipWatchLanguage.english
     private var candidate: WatchWindowCandidate?
     private var startedAt: ContinuousClock.Instant?
@@ -152,7 +153,7 @@ final class PipWatchController: ObservableObject {
     private let now: () -> ContinuousClock.Instant
     private let wait: (@MainActor () async throws -> Void)?
     typealias Read = @MainActor (DesktopTarget, PipWatchKind) async -> PipWatchReading?
-    private let read: Read
+    private let read: Read?
     private let observeFocus: PipWatchFocus.Install
     private let bind: PipWatchSession.Bind
 
@@ -163,10 +164,7 @@ final class PipWatchController: ObservableObject {
          verifyVerb: @escaping (PipWatchKind.Verb) -> Bool = { $0.check() },
          bind: @escaping PipWatchSession.Bind = PipWatchSession.bind,
          tally: WatchTally? = nil,
-         read: @escaping Read = { target, kind in
-             guard let window = target.window else { return nil }
-             return await PipWatchSampling.shared.sample(pid: target.pid, window: .init(window), kind: kind)
-         }) {
+         read: Read? = nil) {
         self.verifyVerb = verifyVerb
         self.tally = tally ?? WatchTally()
         self.now = now
@@ -240,6 +238,7 @@ final class PipWatchController: ObservableObject {
                  notification: PipWatchNotification = .completionOrFailure,
                  language: PipWatchLanguage = .english) {
         dismiss()
+        limit = .tenMinutes
         selectedKind = kind
         self.notification = notification
         self.language = language
@@ -280,9 +279,14 @@ final class PipWatchController: ObservableObject {
         let start = now()
         startedAt = start
         progress = nil
-        let end = start + .seconds(600)
+        let limit = self.limit
+        let end = start + .seconds(limit.seconds)
         phase = .establishing(kind)
         guard generation == token else { return nil }
+        let read: Read = self.read ?? { target, kind in
+            guard let window = target.window else { return nil }
+            return await PipWatchSampling.shared.sample(pid: target.pid, window: .init(window), kind: kind, until: end)
+        }
         task = Task { [weak self, wait, read, now, tally] in
             @MainActor func check() async -> PipWatchReading? {
                 let began = now()
@@ -315,7 +319,7 @@ final class PipWatchController: ObservableObject {
                     let confirmation = await check()
                     guard let latest = validated(confirmation) else { return }
                     guard self?.pendingChange == false,
-                          latest.signal == .failed || (reading.signal == .completed && latest.signal == .completed)
+                          latest.signal == reading.signal || (limit == .tenMinutes && latest.signal == .failed)
                     else {
                         self?.unavailable()
                         return
@@ -344,7 +348,14 @@ final class PipWatchController: ObservableObject {
                         self?.sleeper = nil
                         if self?.pendingChange == true {
                             self?.pendingChange = false
-                            try await Task.sleep(for: .milliseconds(250))
+                            // Coalesce noisy AX changes without spawning work per event.
+                            // Extended sessions permit at most one poll per two seconds,
+                            // plus one immediate terminal confirmation.
+                            let debounce = ContinuousClock.now + .milliseconds(250)
+                            let earliest = limit == .tenMinutes ? debounce : max(debounce, started + .seconds(2))
+                            try await Task.sleep(until: min(end, earliest), clock: .continuous)
+                            guard self?.generation == token else { return }
+                            self?.pendingChange = false
                         }
                     }
                 } catch {
@@ -400,8 +411,9 @@ final class PipWatchController: ObservableObject {
     private func checkDeadline(_ instant: ContinuousClock.Instant, end: ContinuousClock.Instant) -> Bool {
         guard instant < end else {
             close(as: .notice(language.choose(
-                "Watch ended after 10 minutes.", "निगरानी 10 मिनट बाद समाप्त हुई।", "Watch 10 minute baad khatam ho gaya."
-            )), result: candidate.map { .timedOut(kind: selectedKind, window: $0, elapsedSeconds: 600) })
+                "Watch ended after \(limit.title).", "निगरानी \(limit.rawValue) मिनट बाद समाप्त हुई।",
+                "Watch \(limit.rawValue) minute baad khatam ho gaya."
+            )), result: candidate.map { .timedOut(kind: selectedKind, window: $0, elapsedSeconds: limit.seconds) })
             return false
         }
         return true
@@ -468,7 +480,7 @@ final class PipWatchController: ObservableObject {
 extension PipWatchController {
     private var elapsed: Int {
         guard let startedAt else { return 0 }
-        return min(600, max(0, Int((now() - startedAt).components.seconds)))
+        return min(limit.seconds, max(0, Int((now() - startedAt).components.seconds)))
     }
 
     var screen: WatchScreenState? {
@@ -484,14 +496,15 @@ extension PipWatchController {
         case .watching:
             guard let candidate else { return nil }
             display = .watching(.init(kind: selectedKind, window: candidate, percent: progress,
-                                      elapsedSeconds: elapsed, failureOnly: failureOnly))
+                                      elapsedSeconds: elapsed, limitSeconds: limit.seconds, failureOnly: failureOnly))
         case .notice(let message):
             if language != .english { localizedNotice = message }
             if let outcome { display = outcome }
             else if let candidate { display = .lost(kind: selectedKind, window: candidate) }
             else { display = .choosingWindow(nil) }
         }
-        return .init(phase: display, selectedKind: selectedKind, failureOnly: failureOnly, localizedNotice: localizedNotice)
+        return .init(phase: display, selectedKind: selectedKind, limit: limit,
+                     failureOnly: failureOnly, localizedNotice: localizedNotice)
     }
 
     func receive(_ action: WatchAction, hints: Bool, current: @MainActor () -> DesktopTarget?,
@@ -499,6 +512,9 @@ extension PipWatchController {
         switch action {
         case .selectKind(let kind):
             select(kind)
+        case .selectLimit(let choice):
+            guard case .choosing = phase else { return }
+            limit = choice
         case .setFailureOnly(let enabled):
             guard case .choosingWindow = screen?.phase else { return }
             notification = enabled ? .failureOnly : .completionOrFailure

@@ -65,6 +65,8 @@ public final class Preferences: ObservableObject {
         public var pairedRouteDigest: String?
         /// What each company may receive. Missing, damaged or older values mean nothing.
         public var sharing: SharingChoices?
+        /// The user lets one hosted live view watch while Pip acts. Missing means off.
+        public var liveView: Bool?
         public init() {}
     }
 

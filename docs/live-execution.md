@@ -48,6 +48,21 @@ python brain/tests/checkpoint_scenario.py --seed 20674 --seconds 150 --ending re
 python brain/tests/checkpoint_scenario.py --seed 20673 --seconds 150 --ending duplicate
 ```
 
+## Live view
+
+Live view is off by default. **Settings → Privacy** offers it only when your main model is an OpenAI API model and you allow window pictures for OpenAI. During an Act task, the helper then keeps one text and picture conversation open with `gpt-realtime-2.1`. It receives the pictures the task already shares, and it does two things:
+
+- It judges changes in the window while an action runs. A verdict can only pause the action. If it is late, refused or about a replaced picture, your own model judges instead, as without live view.
+- It answers questions you type while Pip works, such as “What is happening?”. The answer appears in the panel, even while an action is running.
+
+Nothing it says can propose, approve or start an action. Stop comes first, then corrections such as “Actually, …”. Words that could be a new instruction, including any that name an app to open, are never treated as a question.
+
+The conversation belongs to one task and one fully identified window. Stop, a pause, a private field, withdrawn sharing or a different window ends it, and the next one starts empty. If it cannot connect, your main model answers questions.
+
+Every live request is reserved against your spending limit before it is sent. Live view can use at most half of that limit, so the task keeps the rest. It needs a new connection, so a change to this setting while Pip works applies to the next task, except that turning it off stops Pip at once.
+
+Limits: questions must be typed, because speaking during a task still pauses it. The hosted route has been tested against a scripted server only. No paid run against OpenAI has measured its speed, cost or answers.
+
 ## Acting while you speak
 
 A spoken request normally waits for 500 ms of silence. During continuous listening in Drive or Background, a request that is exactly “scroll down” or “scroll up”, in English, Hindi or Hinglish, can start 200 ms into that pause. It takes the same path as any spoken command: a fresh observation, a single-use permit, the native checks and a readback. If you keep talking and ask for something else, Canopy first scrolls back, but only when the early scroll was verified. At the very end of a page that can go slightly past where you started. Stop still ends everything at once. Only one early step is possible per utterance. It is off for dictation, lessons, remote speech recognition, and while a review or another task is open. Transcribing in the pause also lets every other request reuse the words, so it is not transcribed twice.

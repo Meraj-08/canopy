@@ -7,6 +7,20 @@ import Foundation
 /// What kind of long-running job Pip can watch locally in a window (SPEC 3.6).
 typealias WatchKind = PipWatchKind
 
+/// A new picker always starts at ten minutes. No indefinite or persisted grants.
+enum WatchLimit: Int, CaseIterable, Sendable {
+    case tenMinutes = 10, oneHour = 60, fourHours = 240, eightHours = 480
+
+    var seconds: Int { rawValue * 60 }
+    var title: String {
+        switch self {
+        case .tenMinutes: "10 minutes"
+        case .oneHour: "1 hour"
+        case .fourHours, .eightHours: "\(rawValue / 60) hours"
+        }
+    }
+}
+
 enum WatchWords {
     static let keepOpen = "Keep the window open and don’t minimize it. If another job starts in the same window, Pip may not notice."
     static let closerLook = "Look closer once if the status is unclear"
@@ -81,7 +95,7 @@ struct WatchProgress: Equatable, Sendable {
     var failureOnly: Bool
 
     init(kind: WatchKind, window: WatchWindowCandidate, statusText: String? = nil,
-         percent: Int? = nil, elapsedSeconds: Int = 0, limitSeconds: Int = 600,
+         percent: Int? = nil, elapsedSeconds: Int = 0, limitSeconds: Int = WatchLimit.tenMinutes.seconds,
          failureOnly: Bool = false) {
         self.kind = kind
         self.window = window
@@ -126,7 +140,7 @@ enum WatchPhase: Equatable, Sendable {
     case failed(WatchOutcome)
     /// Pip lost track of the window and stopped watching.
     case lost(kind: WatchKind, window: WatchWindowCandidate)
-    /// 10-minute watch limit elapsed while still running.
+    /// The selected time limit elapsed.
     case timedOut(kind: WatchKind, window: WatchWindowCandidate, elapsedSeconds: Int)
     /// No matching job is running in the window.
     case nothingRunning(kind: WatchKind, window: WatchWindowCandidate)
@@ -136,6 +150,7 @@ enum WatchPhase: Equatable, Sendable {
 struct WatchScreenState: Equatable, Sendable {
     var phase: WatchPhase
     var selectedKind: WatchKind
+    var limit: WatchLimit
     var failureOnly: Bool
     /// Shown once on the first Watch if macOS notifications have not been decided yet.
     var notificationNote: String?
@@ -146,10 +161,11 @@ struct WatchScreenState: Equatable, Sendable {
         return false
     }
 
-    init(phase: WatchPhase, selectedKind: WatchKind = .export,
+    init(phase: WatchPhase, selectedKind: WatchKind = .export, limit: WatchLimit = .tenMinutes,
          failureOnly: Bool = false, notificationNote: String? = nil, localizedNotice: String? = nil) {
         self.phase = phase
         self.selectedKind = selectedKind
+        self.limit = limit
         self.failureOnly = failureOnly
         self.notificationNote = notificationNote
         self.localizedNotice = localizedNotice
@@ -181,6 +197,7 @@ struct WatchScreenState: Equatable, Sendable {
 /// Rule S17: Watch never clicks, types, or opens any file or app.
 enum WatchAction: Equatable, Sendable {
     case selectKind(WatchKind)
+    case selectLimit(WatchLimit)
     case setFailureOnly(Bool)
     case startWatching
     case refreshWindow
@@ -332,6 +349,7 @@ enum WatchGuideFormatting {
         let clamped = max(0, totalSeconds)
         let minutes = clamped / 60
         let seconds = clamped % 60
+        if minutes >= 60 { return String(format: "%d:%02d:%02d", minutes / 60, minutes % 60, seconds) }
         return String(format: "%02d:%02d", minutes, seconds)
     }
 
@@ -339,6 +357,10 @@ enum WatchGuideFormatting {
         let clamped = max(0, totalSeconds)
         let minutes = clamped / 60
         let seconds = clamped % 60
+        if minutes >= 60 {
+            let remainder = clamped % 3600
+            return "\(minutes / 60)h" + (remainder == 0 ? "" : " " + duration(remainder))
+        }
         if minutes == 0 { return "\(seconds)s" }
         if seconds == 0 { return "\(minutes)m" }
         return "\(minutes)m \(seconds)s"

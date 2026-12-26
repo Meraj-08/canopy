@@ -51,6 +51,12 @@ final class LiveSessionController: ObservableObject {
 
     var backgroundWindow: @MainActor (pid_t) -> DesktopTarget? = DesktopTarget.backgroundWindow
     @Published var appExperience = AppExperience()
+    @Published var backgroundSchedule = BackgroundSchedule()
+    lazy var submitBackgroundStep: (String, DesktopTarget) -> Bool = { [weak self] goal, target in
+        self?.submitCommand(goal, mode: .background, notes: nil, routedTarget: target) == true
+    }
+    var backgroundDocument: @MainActor (DesktopTarget) -> Data? = DesktopTarget.backgroundDocument
+    var frontmostPID: @MainActor () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     let draft = GoalDraft()
     let conversations: ConversationStore
     let appNotes: AppNotes
@@ -102,7 +108,7 @@ final class LiveSessionController: ObservableObject {
     var canSubmitDraft: Bool {
         guard hudVisible != false, draft.pendingTranscript == nil, !reviewedVoice.isActive else { return false }
         if reviewedWatchSubmission?.isStop == true { return true }
-        if correctionControlAvailable(draft.text) { return true }
+        if correctionControlAvailable(draft.text) || asksLiveView(draft.text) { return true }
         return !nativeActionPending &&
             !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             (voiceDraftReview.stage != .editing || VoiceDraftCommand(draft: draft.text) != nil) &&
@@ -160,7 +166,7 @@ final class LiveSessionController: ObservableObject {
                 return false
             }
         }
-        if reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text) {
+        if reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text), !asksLiveView(draft.text) {
             guard canBeginTyped() else { return false }
             if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         }
@@ -235,7 +241,7 @@ final class LiveSessionController: ObservableObject {
         return true
     }
 
-    private func clearSubmittedDraft() {
+    func clearSubmittedDraft() {
         draft.text = ""
         draft.notice = ""
         draft.resetVoiceReview()
@@ -243,6 +249,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
         progressID = nil
         discardPausedTask()
@@ -304,6 +311,7 @@ final class LiveSessionController: ObservableObject {
         if currentTurn != nil || active || isRunning || unresolved {
             endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
         }
+        settleLiveAnswer()
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
         tracingTextEdit = false
         currentTurn = nil
@@ -440,6 +448,7 @@ final class LiveSessionController: ObservableObject {
 
     let preferences: Preferences
     var sharingGate = SharingGate()
+    var liveViewUse = LiveViewUse()
     var hasPlannerModel: Bool {
         preferredPlannerModel != nil || !preferences.effective.providerChain.isEmpty
     }
@@ -868,7 +877,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     /// Checked before a typed request leaves the field, so nothing starts and the text stays.
-    private func canBeginTyped() -> Bool {
+    func canBeginTyped() -> Bool {
         followPointerChoice()
         guard !isRunning, activeMode != .dryRun else { return true }
         let blocker: Blocker

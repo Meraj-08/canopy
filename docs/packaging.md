@@ -28,7 +28,7 @@ When staging into `Canopy.app/Contents/Resources/`:
    copies it into `Contents/Resources/python/`, and optionally overlays a
    pre-populated offline `--site-packages` directory (must provide the runtime
    dependencies declared in `brain/pyproject.toml`: `httpx>=0.27.0`,
-   `websockets>=12.0`).
+   `websockets>=15.0`).
 3. **Hygiene audit** (fails closed unless `--allow-dev-paths` is explicitly set
    for local diagnostics):
    - Rejects forbidden files (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`,

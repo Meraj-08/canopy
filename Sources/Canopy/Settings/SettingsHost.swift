@@ -179,6 +179,8 @@ final class SettingsHost: ObservableObject {
         }
         readModels(into: &next, saved: saved)
         next.readSharing(session.sharingChoices, planners: session.sharingPlannerCompanies, checker: session.checkerCompany)
+        next.liveViewOffered = session.liveViewOffered
+        next.liveView = session.liveViewChosen
         content = next
     }
 
@@ -263,6 +265,10 @@ final class SettingsHost: ObservableObject {
         let old = content
         notice = nil
         if let failure = next.saveSharing(changedFrom: old, session: session) { notice = failure }
+        if next.liveView != old.liveView, !next.liveView || old.liveViewOffered, !session.setLiveView(next.liveView) {
+            notice = next.liveView ? "Canopy couldn’t save this. Live view stays off."
+                : "Canopy couldn’t save this. Live view is off until you quit. Try again before restarting."
+        }
         if next.automaticUpdates != old.automaticUpdates {
             updates.setAutomaticUpdates(next.automaticUpdates)
             if next.automaticUpdates { Task { await updates.checkAutomaticallyIfDue() } }

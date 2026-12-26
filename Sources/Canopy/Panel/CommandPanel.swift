@@ -190,6 +190,7 @@ struct PanelContent<Approval: View>: View {
             Text(notice).font(.canopyBody).foregroundStyle(.canopyText)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        if let answer = task.liveAnswer { LiveAnswerRow(answer: answer) }
         if task.state == .asking {
             StepRow("Waiting for your answer", mark: .working)
             if isCompact {
@@ -286,6 +287,30 @@ struct PanelContent<Approval: View>: View {
         .fixedSize()
         .accessibilityLabel("More")
         .help("More")
+    }
+}
+
+/// A question asked while Pip works, and the answer as it arrives.
+private struct LiveAnswerRow: View {
+    let answer: LiveAnswer
+
+    var body: some View {
+        AtMost(height: 150) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: answer.question).font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
+                        .lineLimit(2).help(answer.question)
+                    Text(verbatim: answer.text.isEmpty ? "Looking…" : answer.text)
+                        .font(.canopyBody).foregroundStyle(.canopyText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("You asked: \(answer.question)")
+        .accessibilityValue(answer.text.isEmpty ? "Looking" : answer.text)
     }
 }
 
