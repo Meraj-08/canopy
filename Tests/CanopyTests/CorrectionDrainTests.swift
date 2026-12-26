@@ -1,5 +1,6 @@
 import CanopyBrainClient
 import Foundation
+import SwiftUI
 import Testing
 @testable import Canopy
 
@@ -32,7 +33,7 @@ struct CorrectionDrainTests {
         try #require(session.submitDraft())
         #expect(session.activeRequest == text && session.connection == nil)
         session.emergencyStop()
-        session.draft.text = text
+        session.draft.editorText.wrappedValue = text
         #expect(session.draft.isTypedSubmission(text))
     }
 
@@ -50,7 +51,8 @@ struct CorrectionDrainTests {
         _ = session.handleLiveCorrection(spoken, mode: .drive, spoken: true)
         session.completeLiveCorrectionPause(resumeID: nil, uncertain: true)
         #expect(session.draft.reviewingVoice && session.draft.text == "show markup toolbar")
-        session.draft.load(typed)
+        session.draft.editorText.wrappedValue = ""
+        session.draft.editorText.wrappedValue = typed
         session.correctionPhase = .parked
         _ = session.handleLiveCorrection(spoken, mode: .drive, spoken: true)
         #expect(session.draft.isTypedSubmission(typed))
@@ -71,7 +73,8 @@ struct CorrectionDrainTests {
         session.settleCorrection(accepted: false)
         #expect(session.pendingCorrection == nil && session.draft.text == correction)
         #expect(session.draft.reviewingVoice == spoken)
-        #expect(session.draft.isTypedSubmission(correction) == !spoken)
+        // Even a previously typed correction is now a restored request.
+        #expect(!session.draft.isTypedSubmission(correction))
     }
 
     @Test func queuedProgressSurvivesPauseButStaleCompletionCannotFinishIt() async throws {

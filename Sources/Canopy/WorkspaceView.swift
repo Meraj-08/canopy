@@ -11,6 +11,7 @@ final class GoalDraft: ObservableObject {
     @Published var claudeExternalAgent = false
     @Published var voice = MascotExpression.VoiceActivity.idle
     private(set) var revision = UUID()
+    private var typedRevision: UUID?
     @Published var text = "" {
         didSet {
             revision = UUID()
@@ -59,8 +60,23 @@ final class GoalDraft: ObservableObject {
         reviewingVoice = false
     }
 
+    /// Only an editor can start a typed draft. Every other assignment advances
+    /// revision without carrying eligibility, even if a retry restores the same text.
+    var editorText: Binding<String> {
+        Binding(get: { self.text }, set: { value in
+            guard value != self.text else { return }
+            let typed = self.text.isEmpty || self.isTypedSubmission(self.text)
+            self.text = value
+            if value.isEmpty {
+                self.reviewingVoice = false
+            } else if typed && !self.reviewingVoice && self.pendingTranscript == nil {
+                self.typedRevision = self.revision
+            }
+        })
+    }
+
     func isTypedSubmission(_ request: String) -> Bool {
-        !reviewingVoice && pendingTranscript == nil && text == request
+        typedRevision == revision && !reviewingVoice && pendingTranscript == nil && text == request
     }
 
     func load(_ source: String, voiceDerived: Bool = false) {
@@ -553,7 +569,7 @@ private struct WorkspaceComposer: View {
             HStack(alignment: .bottom, spacing: 8) {
                 addMenu
                 TextField(session.isRunning ? "Pause, resume, or correct the task" : "Send a message",
-                          text: $draft.text, axis: .vertical)
+                          text: draft.editorText, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .lineLimit(1...5)

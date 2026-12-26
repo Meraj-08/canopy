@@ -114,7 +114,8 @@ struct PanelContent<Approval: View>: View {
             }
             VStack(alignment: .leading, spacing: Theme.Space.m) {
                 if showsDirectCommands {
-                    DirectCommandList(fill: { text = $0; showsDirectCommands = false }, close: { showsDirectCommands = false })
+                    DirectCommandList(fill: { perform(.fillCommand($0)); showsDirectCommands = false },
+                                      close: { showsDirectCommands = false })
                 } else {
                     middle
                 }
