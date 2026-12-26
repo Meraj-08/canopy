@@ -340,6 +340,62 @@ public final class DesktopActionExecutor {
         gestureAppearance = GestureAppearance(frame, revision: stream.currentLayoutRevision)
     }
 
+    /// Identifies the observation that a later picture belongs to.
+    package var visualScopeID: UUID? { visualFrame?.1 == captureGeneration ? lastObservation?.scopeID : nil }
+
+    /// A later picture may stand in for the bound one only while the window still has the same
+    /// controls and nothing private. Looks at Accessibility again without changing any reference.
+    package func canReplaceVisualFrame(with frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
+        func scopeIsCurrent() -> Bool {
+            captureScope()?.invalidationReason(comparedTo: frame.scope) == nil && captureScope() != nil
+        }
+        guard canAdvance(to: frame, stream: stream), scopeIsCurrent(), let before = lastObservation,
+              let fresh = currentControls(), !fresh.sensitive else { return false }
+        return Self.describesSameControls(before, fresh.observation) && scopeIsCurrent()
+            && canAdvance(to: frame, stream: stream)
+    }
+
+    private func currentControls() -> (observation: DesktopObservation, sensitive: Bool)? {
+        #if DEBUG
+        if let syntheticWindow { return (syntheticWindow.observation, syntheticWindow.sensitive) }
+        #endif
+        guard let app, let window, let bundle = app.bundleIdentifier,
+              let fresh = rescanForReidentification(target: app, window: window, bundle: bundle) else { return nil }
+        return (fresh.observation, fresh.sensitive)
+    }
+
+    #if DEBUG
+    /// Stands in for Accessibility in controller tests. Release builds always read the real window.
+    struct SyntheticWindow {
+        let target: DesktopTarget
+        let scope: WindowCaptureScope
+        var observation: DesktopObservation
+        var sensitive = false
+    }
+    var syntheticWindow: SyntheticWindow?
+    #endif
+
+    static func describesSameControls(_ before: DesktopObservation, _ after: DesktopObservation) -> Bool {
+        before.bundleID == after.bundleID && before.scopeID == after.scopeID
+            && before.scanStatus == AXScanStatus.complete.rawValue && after.scanStatus == before.scanStatus
+            && before.layer == after.layer && before.elements == after.elements
+    }
+
+    /// Keep the capture generation: the Brain accepted this picture for the same binding.
+    package func replaceVisualFrame(with frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
+        guard canAdvance(to: frame, stream: stream) else { return false }
+        visualFrame = (VisualFrameBinding(frame, layoutRevision: stream.currentLayoutRevision), captureGeneration)
+        gestureAppearance = GestureAppearance(frame, revision: stream.currentLayoutRevision)
+        return true
+    }
+
+    private func canAdvance(to frame: CapturedObservationFrame, stream: WindowFrameStream) -> Bool {
+        guard let (bound, generation) = visualFrame, generation == captureGeneration, visualStream === stream,
+              !captureHeld, !scopeRevoked, !invalidated, !visualHold, !requiresHuman, !hasSensitiveContent,
+              mediaRequirement == .imageRequired, frame.scope == boundScope else { return false }
+        return bound.canAdvance(to: frame, layoutRevision: stream.currentLayoutRevision)
+    }
+
     /// Poll for an effect, never repeat the input. A missing or changed
     /// document, transient layer or unsafe scan ends the wait immediately.
     package func waitForLessonEffect(_ expected: String, replacing prior: String? = nil) async -> DesktopObservation? {
@@ -542,6 +598,9 @@ public final class DesktopActionExecutor {
     }
 
     public func captureScope() -> WindowCaptureScope? {
+        #if DEBUG
+        if let syntheticWindow { return captureHeld || scopeRevoked || invalidated ? nil : syntheticWindow.scope }
+        #endif
         guard !requiresHuman, !captureHeld, !scopeRevoked, !hasSensitiveContent, !invalidated, !visualHold, let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
               documentMatches(window), bindingMatches(root: AXUIElementCreateApplication(app.processIdentifier), window: window)
         else { return nil }
@@ -628,6 +687,9 @@ public final class DesktopActionExecutor {
     }
 
     public var observedTarget: DesktopTarget? {
+        #if DEBUG
+        if let syntheticWindow { return syntheticWindow.target }
+        #endif
         guard let app, !app.isTerminated, let bundle = app.bundleIdentifier else { return nil }
         return DesktopTarget(pid: app.processIdentifier, bundle: bundle, window: window)
     }
@@ -693,6 +755,14 @@ public final class DesktopActionExecutor {
         app = nil
         window = nil
         focused = nil
+        #if DEBUG
+        if let syntheticWindow {
+            guard expected == nil || expected == syntheticWindow.target else { return nil }
+            lastObservation = syntheticWindow.observation
+            lastObservationScope = syntheticWindow.scope
+            return syntheticWindow.observation
+        }
+        #endif
         let target: NSRunningApplication?
         if let expected {
             target = NSRunningApplication(processIdentifier: expected.pid)
@@ -1013,7 +1083,7 @@ public final class DesktopActionExecutor {
         window win: AXUIElement,
         bundle: String
     ) -> (observation: DesktopObservation, scope: WindowCaptureScope,
-          unshaped: [Int: AXElementSnapshot], ancestries: [Int: [AXUIElement]])? {
+          unshaped: [Int: AXElementSnapshot], ancestries: [Int: [AXUIElement]], sensitive: Bool)? {
         guard !requiresHuman, !visualHold, layerStatus == .complete,
               let currentBounds = AXTreeCrawler.frameAttribute(win) else { return nil }
         let currentDisplay = DisplayGeometry.containing(windowBounds: currentBounds,
@@ -1076,7 +1146,7 @@ public final class DesktopActionExecutor {
                 unshaped[snapshot.ref] = snapshot
             }
         ) else { return nil }
-        return (observation, currentScope, unshaped, ancestries)
+        return (observation, currentScope, unshaped, ancestries, !found.worded.isEmpty)
     }
 
     private func children(_ element: AXUIElement, limit: Int) -> (nodes: [AXUIElement], status: AXScanStatus) {

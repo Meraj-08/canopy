@@ -135,6 +135,12 @@ public struct DesktopResult: Sendable, Equatable {
               dispatchCertainty: .notSent)
     }
 
+    /// The picture this step was decided from has been replaced. Nothing was sent.
+    package static let pictureChanged = refused("The shared window changed before this step. Look again.", refresh: true)
+
+    /// Refused before any input, and only because the observation was out of date.
+    package var canLookAgain: Bool { !ok && retryable && dispatchCertainty == .notSent }
+
     static func inspection(_ evidence: String) -> Self {
         .init(ok: true, verified: true, message: "Verified", evidence: evidence, retryable: false,
               dispatchCertainty: .notSent)

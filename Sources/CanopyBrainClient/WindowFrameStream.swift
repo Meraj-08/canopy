@@ -825,7 +825,8 @@ package final class WindowFrameStream {
         }
     }
 
-    private func start(window: SCWindow, scope: WindowCaptureScope) throws {
+    /// Receives samples for the current generation, whatever produces them.
+    func makeOutput(for scope: WindowCaptureScope) -> WindowStreamOutput {
         let cache = WindowFrameCache(
             scope: scope,
             generation: generation,
@@ -836,11 +837,15 @@ package final class WindowFrameStream {
         )
         let sourceGeneration = generation
         let sourceConsent = consentRevision
-        let sink = WindowStreamOutput(cache: cache) { [weak self] in
+        return WindowStreamOutput(cache: cache) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.handleStreamInterruption(generation: sourceGeneration, consent: sourceConsent)
             }
         }
+    }
+
+    private func start(window: SCWindow, scope: WindowCaptureScope) throws {
+        let sink = makeOutput(for: scope)
         let settings = LiveScreenCapturer.configuration(scope: scope, maxDimension: config.maxDimensionPx)
         settings.pixelFormat = kCVPixelFormatType_32BGRA
         settings.queueDepth = 3
@@ -850,6 +855,19 @@ package final class WindowFrameStream {
         try source.addStreamOutput(sink, type: .screen,
                                    sampleHandlerQueue: DispatchQueue(label: "canopy.window.frames", qos: .utility))
         stream = source
+        deliver(from: sink, scope: scope)
+        source.startCapture { error in
+            if error != nil {
+                sink.interrupt()
+            } else if sink.cache.stopped {
+                source.stopCapture(completionHandler: { _ in })
+            }
+        }
+    }
+
+    /// Encode and publish what the output receives, and keep checking consent and the window.
+    func deliver(from sink: WindowStreamOutput, scope: WindowCaptureScope) {
+        let cache = sink.cache
         output = sink
         let expectedLayoutRevision = layoutRevision
         consumer = Task { [weak self] in
@@ -906,13 +924,6 @@ package final class WindowFrameStream {
                     self.reject(reason: .windowMoved)
                     return
                 }
-            }
-        }
-        source.startCapture { error in
-            if error != nil {
-                sink.interrupt()
-            } else if cache.stopped {
-                source.stopCapture(completionHandler: { _ in })
             }
         }
     }

@@ -83,6 +83,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case liveCorrection(String)
     case voiceOut(pcm16: Data, seq: UInt32)
     case observationHeld(generation: UInt64, reason: String)
+    case visionFrame(seq: UInt32, accepted: Bool, reason: String?)
     case plannerModelSwitch(id: UUID, status: String, model: PlannerModelSelection?, code: String?)
     case plannerModelActive(PlannerModelSelection)
     case error(String)
@@ -304,6 +305,10 @@ public enum BrainServerEvent: Sendable, Equatable {
             let gen = (data["capture_generation"] as? NSNumber)?.uint64Value ?? 0
             let reason = (data["reason"] as? String) ?? CaptureInvalidationReason.captureHeld.rawValue
             return .observationHeld(generation: gen, reason: reason)
+        case "media.frame.ack":
+            guard let seq = (data["seq"] as? NSNumber).flatMap({ UInt32(exactly: $0) }), seq > 0,
+                  let accepted = data["accepted"] as? Bool else { return nil }
+            return .visionFrame(seq: seq, accepted: accepted, reason: data["reason"] as? String)
         case "planner.model.switch.result":
             guard let id = (data["request_id"] as? String).flatMap(UUID.init(uuidString:)),
                   let status = data["status"] as? String, ["pending", "applied", "failed"].contains(status) else { return nil }
@@ -350,6 +355,7 @@ public actor BrainConnection {
     public private(set) var supportsPlannerSwitch = false
     package private(set) var supportsAppNotes = false
     package private(set) var supportsGeneralActions = false
+    package private(set) var supportsContinuousVision = false
     private var receiveLoopTask: Task<Void, Never>?
     private var voiceRefreshUnavailable = true
     private var voiceGate = VoiceGate.idle
@@ -405,6 +411,7 @@ public actor BrainConnection {
         )
     }
 
+    static let continuousVision = "vision.continuous.v1"
     static let generalFeatures = ["act.general.v1", "act.repeat.v1", "task.progress"]
 
     static func negotiatedGeneralActions(requested: Bool, capabilities: [String], synchronized: Bool) -> Bool {
@@ -488,6 +495,14 @@ public actor BrainConnection {
             features.append(contentsOf: Self.generalFeatures)
             payload["capabilities"] = features
         }
+        // Later pictures replace the one under an observation, so only a verified helper on this
+        // Mac that reports task starts and invalidations may receive them.
+        let requestVision = reportTaskStarts && !writtenHintOnly && integrationMode == .canopyUsesPlanner &&
+            BrainProcessManager.isValidOwnerToken(ownerToken) && BrainProcessManager.isLoopbackHost(url.host ?? "")
+        if requestVision, var features = payload["capabilities"] as? [String] {
+            features.append(Self.continuousVision)
+            payload["capabilities"] = features
+        }
         let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
         if writtenHintOnly { payload["capabilities"] = hintCapabilities }
         if let targetApp { payload["target_app"] = targetApp }
@@ -554,7 +569,11 @@ public actor BrainConnection {
             guard requestGeneral || !capabilities.contains("act.general.v1") else {
                 throw BrainProtocolError.invalidEnvelope("The helper enabled unrequested general actions.")
             }
+            guard requestVision || !capabilities.contains(Self.continuousVision) else {
+                throw BrainProtocolError.invalidEnvelope("The helper enabled unrequested continuous pictures.")
+            }
             self.routeHandshake = handshake
+            supportsContinuousVision = requestVision && capabilities.contains(Self.continuousVision)
             supportsPlannerSwitch = capabilities.contains("planner.model.switch")
             supportsAppNotes = ownerToken?.isEmpty == false && capabilities.contains("app.notes.v1")
             supportsGeneralActions = Self.negotiatedGeneralActions(
@@ -799,6 +818,24 @@ public actor BrainConnection {
         guard !Task.isCancelled, authority?.isActive != false else { throw CancellationError() }
         let frame = BinaryMediaFrame(kind: .screenFrame, timestamp: timestamp, seq: seq, payload: jpeg)
         try await task.send(.data(frame.encode()))
+    }
+
+    /// Replace the picture of the observation already sent. The description and the
+    /// picture are one unit: the Brain drops either without the other.
+    package func sendLaterFrame(_ frame: CapturedObservationFrame, replacing base: UInt32, scopeID: UUID,
+                                binding: CaptureGrantBinding,
+                                authorized: @MainActor @Sendable () -> Bool) async throws {
+        guard supportsContinuousVision, state == .connected, authority?.isActive != false,
+              binding.isActionable, binding.mediaRequirement == .imageRequired,
+              let windowID = binding.windowID, let displayID = binding.displayID,
+              await authorized() else { throw CancellationError() }
+        try await sendEnvelope(type: "media.frame.meta", data: [
+            "seq": frame.seq, "base_seq": base, "scope_id": scopeID.uuidString,
+            "capture_generation": binding.captureGeneration, "window_id": windowID, "display_id": displayID,
+        ])
+        // Permission can be withdrawn while the description is on its way.
+        guard await authorized() else { throw CancellationError() }
+        try await sendScreenFrame(jpeg: frame.jpeg, seq: frame.seq, timestamp: frame.timestamp)
     }
 
     public func sendAudioPCM16(_ pcm: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {

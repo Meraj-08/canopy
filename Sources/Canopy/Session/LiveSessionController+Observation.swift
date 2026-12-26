@@ -287,6 +287,83 @@ extension LiveSessionController {
         return true
     }
 
+    /// The window changed after the Brain decided, before its next picture arrived. With continuous
+    /// vision this is expected: send nothing and answer with a new observation. Consent, the
+    /// window and the exact frame still have to match, or the caller stops the task.
+    func visualPlanSuperseded(_ action: DesktopAction) -> Bool {
+        guard continuousVision, visionPump?.isActive == true, lesson == nil, action.kind != "inspect",
+              !action.id.hasPrefix("review-"), let probe = frameProbe, let stream = windowStream,
+              stream.consentIsCurrent, stream.owns(probe),
+              action.permit?.frameSeq == Int(probe.sequence) else { return false }
+        return stream.hasPixelConflict(with: probe)
+    }
+
+    func startContinuousVision(on conn: BrainConnection) {
+        guard continuousVision, connection === conn, taskStarted, isRunning, !external, lesson == nil,
+              visionPump == nil, frameProbe != nil, picturesAllowed, screenCaptureEnabled,
+              let stream = windowStream, let executor, let scopeID = executor.visualScopeID else { return }
+        let observation = observationGeneration
+        let media = mediaGeneration
+        let turn = conn.authority?.activeRevision
+        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self, let probe = self.frameProbe else { return false }
+            return self.connection === conn && self.taskStarted && !self.nativeActionPending &&
+                self.windowStream === stream && observation == self.observationGeneration &&
+                media == self.mediaGeneration && self.screenCaptureEnabled && self.picturesAllowed &&
+                turn != nil && conn.authority?.activeRevision == turn && !executor.captureHeld && stream.owns(probe)
+        }
+        let pump = VisionFramePump(source: .init(candidate: { [weak self] in
+            guard let self, !self.stopIfSharingWithdrawn(), isCurrent(), let probe = self.frameProbe,
+                  stream.consentIsCurrent, stream.hasPixelConflict(with: probe) else { return .unchanged }
+            var frame = stream.latest()
+            // A window that changed once and went still has no fresh frame left to send.
+            if frame == nil { frame = try? await stream.frame(since: 0) }
+            guard isCurrent() else { return .unchanged }
+            guard let frame else { return .needsObservation }
+            guard probe.isReplaced(by: frame) else { return .unchanged }
+            guard executor.canReplaceVisualFrame(with: frame, stream: stream) else { return .needsObservation }
+            // The scan can outlast the picture.
+            return stream.isCurrent(frame) ? .frame(frame) : .expired
+        }, send: { [weak self] frame in
+            guard let self, let probe = self.frameProbe else { throw CancellationError() }
+            self.readGate.pictureSent()
+            try await conn.sendLaterFrame(frame, replacing: probe.sequence, scopeID: scopeID,
+                                          binding: executor.currentCaptureBinding) {
+                !self.stopIfSharingWithdrawn() && isCurrent() && stream.consentIsCurrent && stream.owns(probe)
+            }
+        }, bind: { [weak self] frame in
+            guard let self, isCurrent(), executor.replaceVisualFrame(with: frame, stream: stream) else { return false }
+            self.frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
+            // Marks placed on the old picture may no longer point at anything.
+            self.annotationStore.clearAll()
+            self.overlayController.update(annotations: [], companion: self.companion)
+            return true
+        }, observeAgain: { [weak self] in
+            guard let self, isCurrent() else { return }
+            self.refreshNeedsPicture = true
+            _ = await self.retireObservation(on: conn)
+        }))
+        visionPump = pump
+        pump.start(stream.observationUpdates())
+    }
+
+    /// Returns false when the Brain could not be told, which ends the session.
+    func retireObservation(on conn: BrainConnection) async -> Bool {
+        frameProbe = nil
+        overlayController.clearGuidance()
+        pendingApproval = nil
+        editReviews.invalidate()
+        reviewPanel.dismiss()
+        noteTextEditFailure("observation.invalidated")
+        do { try await conn.invalidateAXObservation() }
+        catch {
+            guard !Task.isCancelled, connection === conn else { return false }
+            emergencyStop(reason: "Could not invalidate the observation")
+            return false
+        }
+        return true
+    }
+
     func notesSurfaceIsCurrent(_ target: DesktopTarget) -> Bool {
         guard foreground() == target, let executor, boundTarget == target,
               executor.diagnosticObservation(background: false) == target else { return false }
@@ -304,6 +381,7 @@ extension LiveSessionController {
         observationWatch?.cancel()
         guard let conn = connection,
               activeMode != .dryRun || screenCaptureEnabled || currentTurn?.usedAppNotes == true else { return }
+        startContinuousVision(on: conn)
         observationWatch = Task { [weak self] in
             var nextSample = ContinuousClock.now
             while !Task.isCancelled {
@@ -315,9 +393,13 @@ extension LiveSessionController {
                 if checksNotesPreview && self.stopIfNotesPreviewChanged() { return }
                 if self.activeMode == .dryRun && !self.screenCaptureEnabled { continue }
                 var invalid = !checksNotesPreview && executor.pollInvalidation(mode: self.activeMode)
+                // Changed controls need a new observation. With continuous vision it keeps its picture.
+                var replacesPicture = invalid && self.continuousVision && self.frameProbe != nil
                 if !invalid, .now >= nextSample, var probe = self.frameProbe, let stream = self.windowStream {
                     nextSample = .now + .milliseconds(500)
                     invalid = !stream.owns(probe)
+                    // The pump delivers changed pixels. A review pauses it, so this check takes over.
+                    if !invalid, self.visionPump?.isActive == true, stream.isStreaming, !executor.captureHeld { continue }
                     var candidate = stream.latest()
                     if !invalid, !stream.isStreaming {
                         let revision = self.observationGeneration
@@ -329,23 +411,14 @@ extension LiveSessionController {
                     if invalid || stream.inspectObservedPixels(&probe, fallback: candidate) {
                         executor.holdForVisualInspection()
                         invalid = true
+                        replacesPicture = false
                     } else {
                         self.frameProbe = probe
                     }
                 }
                 guard invalid else { continue }
-                self.frameProbe = nil
-                self.overlayController.clearGuidance()
-                self.pendingApproval = nil
-                self.editReviews.invalidate()
-                self.reviewPanel.dismiss()
-                self.noteTextEditFailure("observation.invalidated")
-                do { try await conn.invalidateAXObservation() }
-                catch {
-                    guard !Task.isCancelled, self.connection === conn else { return }
-                    self.emergencyStop(reason: "Could not invalidate the observation")
-                    return
-                }
+                self.refreshNeedsPicture = replacesPicture
+                guard await self.retireObservation(on: conn) else { return }
             }
         }
     }

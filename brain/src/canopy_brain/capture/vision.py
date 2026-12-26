@@ -1,0 +1,162 @@
+"""Bounded visual memory for continuous vision.
+
+The Mac may replace the picture of an unchanged Accessibility observation. The
+newest picture is the only one a decision may act on. A few earlier ones stay in
+memory, never on disk, so a model that accepts several images can reason about
+what changed and what it already decided.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+from collections import deque
+from dataclasses import dataclass, field, replace
+
+VISION_CAPABILITY = "vision.continuous.v1"
+
+MAX_FRAMES = 3
+MAX_FRAME_BYTES = 1024 * 1024
+MAX_HISTORY_BYTES = 2 * 1024 * 1024
+MIN_INTERVAL_S = 0.5
+# The Mac refuses pictures older than 1.5 s. Allow for the send itself.
+MAX_AGE_S = 2.5
+MAX_CLOCK_LEAD_S = 0.25
+# Decisions in a row that a newer picture may retire before the task stops.
+MAX_REPLANS = 4
+
+
+@dataclass(slots=True, frozen=True)
+class VisualFrame:
+    seq: int
+    ts: float
+    jpeg: bytes = field(repr=False)
+    decision: str = ""
+
+
+class FrameSequence(bytes):
+    """The current JPEG, with earlier ones attached.
+
+    Like ScreenPrompt, code that does not know about history can only send the
+    plain value, which is always the current picture.
+    """
+
+    ts: float
+    earlier: tuple[VisualFrame, ...]
+
+    def __new__(cls, current: VisualFrame, earlier: tuple[VisualFrame, ...]) -> FrameSequence:
+        value = super().__new__(cls, current.jpeg)
+        value.ts = current.ts
+        value.earlier = earlier
+        return value
+
+
+def earlier_frames(frame: bytes | None) -> tuple[VisualFrame, ...]:
+    return frame.earlier if isinstance(frame, FrameSequence) else ()
+
+
+def captioned_images(frame: bytes) -> list[tuple[str, bytes]]:
+    """Oldest first. A lone picture has no caption, so its request stays as it was."""
+    earlier = earlier_frames(frame)
+    if not earlier:
+        return [("", bytes(frame))]
+    result = []
+    for index, old in enumerate(earlier, 1):
+        decided = f" Your decision then: {old.decision}." if old.decision else ""
+        result.append((f"Earlier window image {index} of {len(earlier)}, {max(0.0, frame.ts - old.ts):.1f} s "
+                       f"before the current one. Context only, never a target.{decided}", old.jpeg))
+    result.append(("Current window image. Decide and take pixel positions only from this one.", bytes(frame)))
+    return result
+
+
+class VisualMemory:
+    """Pictures of one shared window during one task. Anything unsafe clears it."""
+
+    def __init__(self) -> None:
+        self.enabled = False
+        # Advances only when a later picture replaces the one a decision may be using.
+        self.revision = 0
+        self.dropped: dict[str, int] = {}
+        self.changed = asyncio.Event()
+        self._frames: deque[VisualFrame] = deque()
+        self._scope: tuple | None = None
+        self._accepted_at = -math.inf
+
+    def __len__(self) -> int:
+        return len(self._frames)
+
+    @property
+    def retained_bytes(self) -> int:
+        return sum(len(f.jpeg) for f in self._frames)
+
+    def clear(self) -> None:
+        self._frames.clear()
+        self._scope = None
+
+    def forget_earlier(self) -> None:
+        """A task starts with one picture and leaves at most one behind."""
+        while len(self._frames) > 1:
+            self._frames.popleft()
+        if self._frames:
+            self._frames[0] = replace(self._frames[0], decision="")
+
+    def refusal(self, *, seq: int, ts: float, jpeg: bytes, latest_seq: int,
+                wall: float, now: float) -> str | None:
+        """Why a later picture cannot replace the current one."""
+        if not jpeg.startswith(b"\xff\xd8") or len(jpeg) > MAX_FRAME_BYTES:
+            return "bad_frame"
+        newest = self._frames[-1].ts if self._frames else -math.inf
+        if (seq <= latest_seq or not math.isfinite(ts) or ts <= newest
+                or not -MAX_CLOCK_LEAD_S <= wall - ts <= MAX_AGE_S):
+            return "stale_frame"
+        if now - self._accepted_at < MIN_INTERVAL_S:
+            return "rate_limited"
+        return None
+
+    def drop(self, reason: str) -> str:
+        self.dropped[reason] = self.dropped.get(reason, 0) + 1
+        return reason
+
+    def remember(self, *, seq: int, ts: float, jpeg: bytes, scope: tuple, now: float, later: bool) -> None:
+        if not self.enabled:
+            return
+        if scope != self._scope:
+            self.clear()
+            self._scope = scope
+        if self._frames and self._frames[-1].jpeg == jpeg:
+            # A new observation of an unchanged window is not another moment.
+            self._frames[-1] = replace(self._frames[-1], seq=seq, ts=ts)
+        else:
+            self._frames.append(VisualFrame(seq, ts, jpeg))
+        while len(self._frames) > 1 and (len(self._frames) > MAX_FRAMES or self.retained_bytes > MAX_HISTORY_BYTES):
+            self._frames.popleft()
+        self._accepted_at = now
+        if later:
+            self.revision += 1
+            self.changed.set()
+
+    def decided(self, seq: int, decision: str) -> None:
+        """Keep the kind of step and its control number. Never words from the screen."""
+        for index, frame in enumerate(self._frames):
+            if frame.seq == seq:
+                self._frames[index] = replace(frame, decision=decision)
+
+    def sequence(self, current: bytes | None) -> bytes | None:
+        """The current picture with its history, if this memory belongs to it."""
+        if not self.enabled or not current or len(self._frames) < 2 or self._frames[-1].jpeg != current:
+            return current
+        *earlier, newest = self._frames
+        return FrameSequence(newest, tuple(earlier))
+
+    async def wait_newer(self, revision: int, delay_s: float, interrupted: asyncio.Event) -> bool:
+        """Sleep up to delay_s. A later picture or an invalidation ends the wait early."""
+        self.changed.clear()
+        if self.revision == revision and not interrupted.is_set():
+            waits = [asyncio.ensure_future(e.wait()) for e in (self.changed, interrupted)]
+            try:
+                await asyncio.wait(waits, timeout=delay_s, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for wait in waits:
+                    wait.cancel()
+                await asyncio.gather(*waits, return_exceptions=True)
+        return self.revision != revision

@@ -268,6 +268,12 @@ package struct WindowPlanProbe {
         probe = FrameChangeProbe(baseline: frame.sample, sensitivity: sensitivity)
     }
 
+    /// A later picture of the same source that shows something new.
+    package func isReplaced(by frame: CapturedObservationFrame) -> Bool {
+        frame.captureGeneration == generation && frame.scope == scope && frame.seq > sequence
+            && differs(sample: frame.sample, at: frame.timestamp)
+    }
+
     /// Dispatch cannot wait for JPEG compression or the second watchdog poll.
     func differs(sample: [UInt8], at time: Double) -> Bool {
         time > timestamp && probe.differs(sample: sample, matching: sample)

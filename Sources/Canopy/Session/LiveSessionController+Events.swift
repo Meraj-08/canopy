@@ -52,6 +52,12 @@ extension LiveSessionController {
             default: return
             }
         }
+        // Bind an accepted picture before the next event, which may be an action based on it.
+        // The correction filter runs first, so a paused task never binds one.
+        if case .visionFrame(let seq, let accepted, let reason) = event {
+            visionPump?.receive(seq: seq, accepted: accepted, reason: reason)
+            return
+        }
         // Only a fresh, scoped read may follow an interrupted edit. The writer
         // remains permanently revoked, even after a matching receipt.
         if let edit = interruptedEdit {
@@ -123,6 +129,7 @@ extension LiveSessionController {
             plannerSwitch.confirmActive(model)
             recordActiveProvider(model.providerSpec)
 
+        case .visionFrame: return // Handled first, above.
         case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
         case .appNotesBypassed:
             guard isRunning, taskStarted else { return }

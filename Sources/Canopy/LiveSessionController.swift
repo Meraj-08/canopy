@@ -637,7 +637,19 @@ final class LiveSessionController: ObservableObject {
         let filtered = PromptInjectionFilter().sanitizeUntrusted(raw)
         return filtered.detectedInjection ? "[untrusted content omitted]" : String(filtered.sanitizedText.prefix(320))
     }
-    var frameProbe: WindowPlanProbe?
+    /// The picture the current plan is based on. Every path that ends a plan clears it,
+    /// which also ends the delivery of later pictures.
+    var frameProbe: WindowPlanProbe? {
+        didSet {
+            guard frameProbe == nil else { return }
+            visionPump?.stop()
+            visionPump = nil
+        }
+    }
+    var visionPump: VisionFramePump?
+    var continuousVision = false
+    /// The next Accessibility refresh replaces a picture, so it needs a new one.
+    var refreshNeedsPicture = false
     var eventLoopTask: Task<Void, Never>?
     var goalPort: LocalGoalPort?
     let pairedObservationConsent = PairedObservationConsent()

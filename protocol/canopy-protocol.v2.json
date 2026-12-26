@@ -38,7 +38,8 @@
     "task.started",
     "privacy.shield",
     "budget.guard",
-    "capture.invalidation"
+    "capture.invalidation",
+    "vision.continuous.v1"
   ],
   "x-client-errors": [
     "stale_target",
@@ -88,6 +89,7 @@
         "input.text.append",
         "input.audio.end",
         "media.frame.meta",
+        "media.frame.ack",
         "ax.elements",
         "ax.invalidated",
         "ax.query",

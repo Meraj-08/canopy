@@ -46,7 +46,8 @@ extension LiveSessionController {
         pendingApproval = nil
         conversation?.pending(id: action.id, review: false)
         let localGoal = !external && !lastGoalText.isEmpty
-        guard validateVisualPlan() else { return }
+        let superseded = visualPlanSuperseded(action)
+        guard superseded || validateVisualPlan() else { return }
         if let frameProbe, action.permit?.frameSeq != Int(frameProbe.sequence) {
             emergencyStop(reason: "Action does not match the shared frame", interrupted: true)
             return
@@ -70,8 +71,11 @@ extension LiveSessionController {
             nativeActionPending = false
             executor.interruptedEdit = nil
         }
+        let hadPicture = continuousVision && frameProbe != nil
         frameProbe = nil
-        if ["move_window", "maximize"].contains(action.kind) { windowStream?.prepareForPlacement() }
+        let refreshPicture = superseded || (action.kind == "inspect" && refreshNeedsPicture)
+        refreshNeedsPicture = false
+        if !superseded, ["move_window", "maximize"].contains(action.kind) { windowStream?.prepareForPlacement() }
         if ["reviewed_click", "reviewed_drag"].contains(action.kind) {
             guard let detector = takeoverDetector, let gate = authority, activeMode == .drive,
                   !external, screenCaptureEnabled, detector.isMonitoring else {
@@ -139,10 +143,15 @@ extension LiveSessionController {
         }
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
-        if !manipulationPointer {
-            showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
+        let result: DesktopResult
+        if superseded {
+            result = .pictureChanged
+        } else {
+            if !manipulationPointer {
+                showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
+            }
+            result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         }
-        let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         guard correctionPhase == .idle else {
             conversation?.record(id: action.id, kind: action.kind, verified: result.verified,
                                  certainty: result.dispatchCertainty)
@@ -207,9 +216,10 @@ extension LiveSessionController {
             }
             let displayFocus = result.verified && action.kind == "display_focus"
             let canCapture = action.kind != "inspect" && result.ok && (!displayFocus || target == windowStream?.target)
+            let lookAgain = refreshPicture || (hadPicture && result.canLookAgain && !executor.captureHeld)
             try await observeTarget(on: conn, target: target,
                                     allowWindowChange: result.verified && (action.kind == "minimize" || displayFocus),
-                                    after: action.id, capture: canCapture, frameSince: cutoff)
+                                    after: action.id, capture: canCapture || lookAgain, frameSince: cutoff)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
                   !Task.isCancelled else { return await reconcile() }
@@ -221,6 +231,7 @@ extension LiveSessionController {
                 editReviews.document.created(entry: entry, verified: executor.editDestination)
             }
             try await conn.sendActionResult(id: action.id, result: result)
+            startContinuousVision(on: conn)
             if ["reviewed_click", "reviewed_drag", "cross_drag", "visual_act", "canvas"].contains(action.kind),
                result.dispatchCertainty == .possiblySent, connection === conn {
                 emergencyStop(reason: "Visual effect uncertain. Check the window before continuing.", interrupted: true)
