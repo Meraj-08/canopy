@@ -76,8 +76,15 @@ def _excerpt(text: str) -> str:
     return " ".join(text.split()).encode()[:160].decode(errors="ignore")
 
 
+def _mentions(text: str, names: tuple[str, ...]) -> list[str]:
+    return [s for s in names if re.search(rf"(?<!\w){re.escape(s)}(?!\w)", text, re.I)]
+
+
 def _reference(history: deque[_Exchange], question: str, current: tuple[str, ...]) -> str | None:
     """Follow pronouns back through consecutive turns while the label stays unique."""
+    if not current or _mentions(question, current):
+        # An explicit target in the current question takes precedence over an inference.
+        return None
     surfaces = [current]
     for row in reversed(history):
         surfaces.append(row.labels)
@@ -89,10 +96,7 @@ def _reference(history: deque[_Exchange], question: str, current: tuple[str, ...
             break
         if not row.labels or not _REFERENCE.search(question):
             return None
-        for text in (row.question, row.answer):
-            mentions = [s for s in row.labels if re.search(rf"(?<!\w){re.escape(s)}(?!\w)", text, re.I)]
-            if mentions:
-                break
+        mentions = _mentions(row.question, row.labels) or _mentions(row.answer, row.labels)
         if len(mentions) > 1:
             return None
         if mentions or len(row.labels) == 1:
@@ -183,5 +187,6 @@ class ScopedContextMemory:
         _, started, question, names = self._pending
         self._discard_pending()
         if self._clock() - started >= _TTL or not _safe((question, answer, *names)):
+            self.purge()
             return
         self._history.append(_Exchange(started, question, names, _excerpt(answer)))

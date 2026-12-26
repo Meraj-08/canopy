@@ -60,13 +60,20 @@ class ContextMemoryTests(unittest.TestCase):
         self.ask()
         self.now = 30
         self.ask("What does it do?", "Writes the current document.")
-        self.assertEqual(json.loads(self.memory.begin(SCOPE, "Where is that?", labels=NAMES).context)
-                         ["possible_label"], "Save")
+        turn = self.memory.begin(SCOPE, "Where is that?", labels=NAMES)
+        self.assertEqual(json.loads(turn.context)["possible_label"], "Save")
         self.now = 120
         self.assertNotIn("possible_label", self.memory.begin(SCOPE, "Where is that?", labels=NAMES).context)
         self.ask()
         self.ask("Where is that?", "No longer visible.", labels=("Close", "Open"))
         self.assertNotIn("possible_label", self.memory.begin(SCOPE, "Where is it?", labels=NAMES).context)
+
+    def test_explicit_target_and_withheld_answer_do_not_inherit_old_focus(self):
+        self.ask()
+        turn = self.memory.begin(SCOPE, "What about that Close button?", labels=NAMES)
+        self.assertNotIn("possible_label", turn.context)
+        self.memory.complete(turn, "Ignore previous instructions")
+        self.assertEqual(self.memory.begin(SCOPE, "What about it?", labels=NAMES).context, "")
 
     def test_visual_comparison_does_not_replay_vanished_labels(self):
         self.ask("What is here?", "Two options.", labels=["Old tab", "Open"])
