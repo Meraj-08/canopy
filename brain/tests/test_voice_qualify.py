@@ -453,6 +453,14 @@ class VoiceQualifyKitTests(unittest.TestCase):
             self.assertEqual(status["total_clips"], 3)
             self.assertEqual(status["by_language"], {"en": 1, "hi": 1, "hinglish": 1})
             self.assertEqual(status["corpus_prompts_by_language"], {"en": 30, "hi": 30, "hinglish": 30})
+            readiness = status["qualification_readiness"]
+            self.assertEqual(readiness["consented_speaker_count"], 1)
+            self.assertEqual(readiness["validated_real_speaker_count"], 0)
+            self.assertEqual(readiness["required_speakers"], 10)
+            self.assertFalse(readiness["ready_for_qualification"])
+            self.assertEqual(readiness["by_cohort"]["hi/noisy"], {"clips": 1, "consented_speakers": 1})
+            self.assertEqual(readiness["missing_cohorts"], ["en/noisy", "hi/quiet", "hinglish/noisy"])
+            self.assertTrue(readiness["blockers"])
 
             self.assertEqual(self.mod.main(["delete", "--yes", "--store-dir", str(store)]), 0)
             self.assertFalse(store.exists())

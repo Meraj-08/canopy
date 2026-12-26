@@ -350,6 +350,12 @@ public enum BrainServerEvent: Sendable, Equatable {
 package struct BudgetTrackingUnavailable: Error {}
 package enum BrainRouteError: Error { case unexpectedProvider }
 
+/// The complete wire vocabulary for local app experience. No arguments or free text.
+public enum AppOperationHint: String, Sendable {
+    case scroll, maximize
+    case move = "move_window"
+}
+
 /// Native Swift 6 WebSocket client connecting Canopy.app to local or wss:// Canopy Brain.
 public actor BrainConnection {
     public let url: URL
@@ -762,6 +768,12 @@ public actor BrainConnection {
         try await sendEnvelope(type: "input.text.append", data: ["text": text, "app_notes": notes])
     }
 
+    package var allowsAppHints: Bool {
+        state == .connected && authority?.isActive == true && routeHandshake?.localOnly == true &&
+            routeHandshake?.integrationMode == BrainIntegrationMode.canopyUsesPlanner.rawValue &&
+            BrainProcessManager.isValidOwnerToken(ownerToken) && BrainProcessManager.isLoopbackHost(url.host ?? "")
+    }
+
     public func sendAXElements(_ elements: [AXElementSnapshot], activeApp: String? = nil,
                                after actionID: String? = nil, guidanceRevision: UUID? = nil,
                                binding: CaptureGrantBinding? = nil,
@@ -770,6 +782,7 @@ public actor BrainConnection {
                                windowShared: Bool = false,
                                sharing: SharingChoices = SharingChoices(),
                                observation: DesktopObservation? = nil,
+                               appHints: [AppOperationHint] = [],
                                lesson: LessonEvidence? = nil,
                                windowText: String? = nil) async throws {
         let encoded = try JSONEncoder().encode(elements)
@@ -794,6 +807,10 @@ public actor BrainConnection {
             if binding.isRevoked { data["scope_revoked"] = true }
         }
         if let observation { addObservationMetadata(observation, to: &data) }
+        if !appHints.isEmpty, allowsAppHints, actionID == nil, let observation,
+           observation.bundleID == activeApp, observation.scanStatus == "complete", observation.layer == nil {
+            data["app_hints"] = appHints.map(\.rawValue)
+        }
         if screenAuthorized == true, windowShared, let windowText { data["window_text"] = windowText }
         lesson?.add(to: &data)
         try await sendEnvelope(type: "ax.elements", data: data)

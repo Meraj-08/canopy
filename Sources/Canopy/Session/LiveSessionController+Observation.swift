@@ -226,6 +226,11 @@ extension LiveSessionController {
                     try await reply(sharingForBrain())
                 }
             } else {
+                var hints: [AppOperationHint] = []
+                if actionID == nil, sent.scanStatus == "complete", sent.layer == nil,
+                   let scope = hintScope(for: observed, executor: executor) {
+                    hints = appExperience.hints.matching(scope)
+                }
                 try await conn.sendAXElements(
                     observation.elements,
                     activeApp: observation.bundleID,
@@ -234,7 +239,7 @@ extension LiveSessionController {
                     binding: axBinding,
                     micAuthorized: micEnabled,
                     screenAuthorized: sharesText, windowShared: sharesWindow, sharing: sharingForBrain(),
-                    observation: sent, lesson: try evidence(), windowText: releasedWindowText
+                    observation: sent, appHints: hints, lesson: try evidence(), windowText: releasedWindowText
                 )
             }
             guard verifiedAfterSend, !sharesText || (captureIsCurrent() && windowAllowsText()) else {

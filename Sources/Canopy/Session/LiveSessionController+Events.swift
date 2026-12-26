@@ -293,6 +293,7 @@ extension LiveSessionController {
             taskSteps = steps
             taskView.steps = Self.visibleSteps(steps, running: true)
         case .taskUpdated(let status, let summary):
+            executor?.clearReferences()
             guard !stopIfNotesPreviewChanged() else { return }
             drivePause.resumed()
             progressID = nil

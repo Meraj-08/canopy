@@ -243,6 +243,15 @@ extension SettingsScreen {
                 }
             }
         }
+        CardSection("App learning") {
+            ToggleRow("Learn scrolling and window placement",
+                      detail: "Only for local Act tasks in this conversation. Verified action names expire after 30 minutes. Turning this off clears them.",
+                      isOn: $content.learnAppHints)
+            RowDivider()
+            SettingRow("Keep hints in memory on this Mac") {
+                Button("Forget hints") { send(.forgetAppHints) }.disabled(!content.hasAppHints)
+            }
+        }.disabled(!content.canChangeAppHints)
         CardSection("Notes about apps") {
             ForEach(content.notes, id: \.self) { name in
                 SettingRow(name) { Button("Edit note") { send(.editNote(name)) }.accessibilityLabel("Edit note for \(name)") }

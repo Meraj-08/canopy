@@ -81,7 +81,7 @@ _UNRESOLVED_TARGET = re.compile(
     r"^(?:(?:please|कृपया) )?(?:"
     r"(?:open|launch|click|move|minimize|maximize|find|search|show|close|read) "
     r"(?:it|this|that|something|things?|whatever|the (?:app|button|file|window|thing))|"
-    r"(?:ये|वो|इसे|उसे|यह|वह|ye|woh|isko|usko) (?:खोलो|दिखाओ|kholo|dikhao))$", re.I,
+    r"(?:ये|वो|इसे|उसे|यह|वह|ye|yeh|wo|woh|ise|use|isko|usko) (?:खोलो|खोल दो|दिखाओ|kholo|khol do|dikhao))$", re.I,
 )
 _COMMAND_NEGATION = re.compile(r"(?:^| )(?:नहीं|मत|nahi|nahin|mat)$", re.I)
 # Explicitly supported reversible commands that contain words also present in the broad button-risk table.
