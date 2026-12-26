@@ -52,6 +52,49 @@ struct GeneralActionTests {
         return gate.endCommand(result)
     }
 
+    @Test func stopDuringPressIdentityScanDoesNotAskOrRetry() async throws {
+        let gate = try gate()
+        let app = App()
+        let risk = ActionRisk.ask("Review press")
+        try #require(gate.beginCommand(revision: #require(gate.activeRevision),
+                                       expiresAt: Date().timeIntervalSince1970 + 60))
+        let result = await GeneralAction.perform(try action(), authority: gate, risk: risk,
+            confirm: { app.asked.append($0); return true },
+            identity: .init(before: { gate.revoke(); return nil }, after: { nil }),
+            current: { true }, recheck: { risk },
+            write: { app.writes += 1; return .delivered }, effect: { .none }, evidence: "")
+        let outcome = gate.endCommand(result)
+        #expect(outcome.dispatchCertainty == .notSent && !outcome.retryable)
+        #expect(app.asked.isEmpty && app.writes == 0)
+    }
+
+    @Test func movementDuringIdentityScanOnlyAsksForFreshPress() async throws {
+        let gate = try gate()
+        let app = App()
+        let risk = ActionRisk.drivePress(RiskControl(role: "AXButton", label: "Circle",
+                                                     bundle: "com.google.Chrome", web: true))
+        for moved in [true, false] {
+            app.current = true
+            let command = try action()
+            try #require(gate.beginCommand(revision: #require(gate.activeRevision),
+                                           expiresAt: Date().timeIntervalSince1970 + 60))
+            let result = await GeneralAction.perform(command, authority: gate, risk: risk,
+                confirm: { app.asked.append($0); return true },
+                identity: .init(before: { app.current = !moved; return nil }, after: { nil }),
+                current: { app.current }, recheck: { risk },
+                write: { app.writes += 1; return .delivered },
+                effect: { .verified("Circle added") }, evidence: "")
+            let outcome = gate.endCommand(result)
+            if moved {
+                #expect(outcome.dispatchCertainty == .notSent && outcome.retryable)
+                #expect(app.asked.isEmpty && app.writes == 0)
+            } else {
+                #expect(outcome.verified && app.writes == 1)
+                #expect(app.asked.count == 1)
+            }
+        }
+    }
+
     @Test func editsThroughMenusAndShortcutsRequireTheOriginalDocument() throws {
         func bound(_ kind: String, _ args: [String: String], role: String? = nil) throws -> Bool {
             let wire: [String: Any] = ["cmd_id": "edit", "kind": kind, "args": args]
