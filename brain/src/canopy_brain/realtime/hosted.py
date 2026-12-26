@@ -85,7 +85,8 @@ class _Turn:
 
 class HostedSession:
     def __init__(self, model: str, *, budget: BudgetGuard, egress: EgressPolicy, audit: Audit,
-                 connector: Connector = connect_hosted, key_env: str = "OPENAI_API_KEY") -> None:
+                 connector: Connector = connect_hosted, key_env: str = "OPENAI_API_KEY",
+                 limit_usd: Callable[[], float | None] = lambda: None) -> None:
         self.client = OpenAIRealtimeClient(model, key_env, egress_policy=egress)
         # Turns overlap here, so each owns its reservation. The bridge still owns egress checks,
         # setup, the stopped state and the text-only rule.
@@ -93,6 +94,7 @@ class HostedSession:
             egress_policy=egress, vendor="openai", model=model))
         self.model = model
         self.budget = budget
+        self._limit_usd = limit_usd
         self._audit = audit
         self._connector = connector
         self._socket: Any = None
@@ -234,6 +236,7 @@ class HostedSession:
         item = f"pic{picture.seq}x{uuid.uuid4().hex[:8]}"
         event = self.client.build_frame_payload(picture.jpeg)
         event["item"]["id"] = item
+        event["event_id"] = _UPLOAD + uuid.uuid4().hex[:16]
         self._audit(0, True)
         self._queue(event)
         self._pictures[picture.seq] = item
@@ -261,7 +264,8 @@ class HostedSession:
             raise HostedSessionError("Live session unavailable")
         # The owner records the upper bound before anything billable is sent.
         reservation = await self.budget.reserve_recorded(
-            VENDOR, MAX_INPUT_TOKENS, max_output, model=self.model, role="live")
+            VENDOR, MAX_INPUT_TOKENS, max_output, model=self.model, role="live",
+            vendor_limit_usd=self._limit_usd())
         self.reservations.append(reservation)
         turn = _Turn(reservation, still_current, asyncio.get_running_loop().create_future(), on_text)
         try:
@@ -385,6 +389,10 @@ class HostedSession:
         """Provider wording can quote the request, so it is never shown or kept."""
         if str(error.get("event_id") or "").startswith(_UPKEEP):
             return  # Deleting or cancelling something that already ended.
+        if str(error.get("event_id") or "").startswith(_UPLOAD):
+            # The conversation still holds the picture before this one, and could answer from it.
+            self.revoke("picture_refused")
+            return
         self._refusals += 1
         for tag, turn in list(self._turns.items()):
             if error.get("event_id") in turn.events:
@@ -433,6 +441,7 @@ class HostedSession:
 
 
 _UPKEEP = "evt_x"
+_UPLOAD = "evt_p"
 
 
 def _upkeep() -> str:

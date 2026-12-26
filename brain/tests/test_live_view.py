@@ -61,6 +61,8 @@ class Hosted:
         if kind == "session.update":
             if self.fixture.accept:
                 self.push("session.updated", session=event["session"])
+        elif kind == "conversation.item.create" and self.fixture.refuse(event):
+            self.push("error", error={"event_id": event.get("event_id"), "code": "invalid_image"})
         elif kind == "conversation.item.create":
             self.items[event["item"].get("id") or f"text{len(self.items)}"] = event["item"]
         elif kind == "conversation.item.delete":
@@ -135,6 +137,7 @@ class LiveFixture(VisionFixture):
         self.hosts, self.hosted_turns, self.accept = [], [], True
         self.verdict = lambda turn: "wait"
         self.reply = lambda turn: "It is exporting your file."
+        self.refuse = lambda event: False
         self.bodies, self.decide = [], lambda pictures: "ax_press #1"
         self.converse = lambda body: "The planner says hello."
         self.arrived, self.release = asyncio.Event(), asyncio.Event()
@@ -497,6 +500,36 @@ class Revocation(LiveFixture):
             await self.close()
             await self.asyncSetUp()
 
+    async def test_a_waiting_question_does_not_move_to_another_window(self):
+        await self.acting()
+        self.session.elements[2] = AXElement(2, "AXTextField", "Code", (0, 0, 9, 9), secure=True)
+        self.bridge.show(live.LivePicture(50, 1.0, jpeg("late")))
+        self.assertFalse(self.bridge._readable())
+        self.say("What is in this window?")
+        await self.settle(lambda: self.bridge._question)
+        await asyncio.sleep(0.1)
+        self.leave(8, "0" * 8 + SCOPE[8:])
+        del self.session.elements[2]
+        self.assertTrue(self.bridge._readable())
+        self.assertEqual((await self.answer())["status"], "unavailable")
+        self.assertNotIn("What is in this window?", json.dumps([h.sent for h in self.hosts] + self.bodies))
+
+    async def test_a_question_asked_while_the_same_window_is_read_again_is_answered(self):
+        self.decide = lambda body: "wait 1500"
+        await self.start()
+        await self.settle(lambda: self.bridge.live)
+        await self.settle(lambda: self.session.vision._frames[-1].decision == "wait")
+        self.submit("ax.invalidated")
+        await self.settle(lambda: not self.bridge._readable())
+        self.say("What is happening?")
+        await self.settle(lambda: self.bridge._question)
+        inspect = (await self.read("action.execute")).data
+        self.assertEqual(inspect["kind"], "inspect")
+        self.observe(2, "again", cmd_id=inspect["cmd_id"])
+        self.submit("action.result", cmd_id=inspect["cmd_id"], ok=True, verified=True, evidence="Inspected.",
+                    dispatch_certainty="not_sent")
+        self.assertEqual((await self.answer())["status"], "answered")
+
     async def test_a_scope_with_a_missing_part_never_opens_or_reuses_a_conversation(self):
         for missing in ("window_id", "display_id"):
             with self.subTest(missing=missing):
@@ -506,6 +539,7 @@ class Revocation(LiveFixture):
                 with patch.object(self.bridge.memory, "begin", wraps=self.bridge.memory.begin) as remembered:
                     self.observe(1, "start", **{missing: None})
                     self.submit("input.text.append", text="Press Next")
+                    await self.settle(lambda: self.bridge._task)
                     for index in range(2):
                         self.say(f"What about step {index}?", f"q{index}")
                         reply = await self.answer(f"q{index}")
@@ -617,7 +651,48 @@ class Fallback(LiveFixture):
         self.assertEqual((await self.read("action.execute")).data["kind"], "ax_press")
 
 
+    async def test_a_refused_picture_is_never_answered_from_the_one_before(self):
+        await self.acting()
+        first = self.hosts[0]
+        self.refuse = lambda event: "input_image" in json.dumps(event)
+        self.assertIsNone(await self.later(2, "exporting", 1, cmd_id=self.command))
+        self.say("What is happening?")
+        reply = await self.answer()
+        self.assertEqual((reply["status"], reply["route"], reply["frame_seq"]), ("answered", "planner", 2))
+        self.assertTrue(first.closed)
+        [body] = [b for b in self.bodies if "user_message" in json.dumps(b)]
+        self.assertIn(base64.b64encode(jpeg("exporting")).decode(), json.dumps(body))
+        self.assertNotIn(base64.b64encode(jpeg("start")).decode(), json.dumps(body))
+
+    async def test_a_picture_refused_during_its_own_question_fails_that_question_over(self):
+        await self.acting()
+        self.refuse = lambda event: "input_image" in json.dumps(event)
+        self.bridge._latest = live.LivePicture(2, 2.0, jpeg("exporting"))  # Not uploaded yet.
+        self.say("What is happening?")
+        reply = await self.answer()
+        self.assertEqual((reply["route"], reply["frame_seq"]), ("planner", 2))
+        self.assertEqual([r.status for r in self.session.budget.reservations if r.role == "live"], ["failed_pending"])
+
+
 class Budget(LiveFixture):
+    async def test_a_turn_must_fit_in_the_remaining_share(self):
+        def committed(usd):
+            return self.session.budget.reserve("openai-realtime", int(usd / 5e-6), 0, model="gpt-realtime-2.1",
+                                               role="live", awaits_recording=True)
+
+        for before, route in ((0.49, "planner"), (0.43, "live")):  # One question reserves $0.062288.
+            with self.subTest(before=before):
+                await self.acting()
+                budget = self.session.budget
+                budget.max_usd = 1.0
+                committed(before)
+                self.say("What is happening?")
+                self.assertEqual((await self.answer())["route"], route)
+                self.assertLessEqual(budget.committed_to("openai-realtime"), 0.5)
+                self.assertIsNone(budget.cap_reason)
+                await self.close()
+                await self.asyncSetUp()
+
     async def test_every_paid_turn_is_recorded_first_and_settled_with_cached_tokens(self):
         await self.acting()
         self.assertFalse([r for r in self.session.budget.reservations if r.role == "live"])  # Connecting is free.

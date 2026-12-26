@@ -397,6 +397,7 @@ class BudgetGuard:
         role: str = "planner",
         awaits_recording: bool = False,
         server: CompatibleServer | None = None,
+        vendor_limit_usd: float | None = None,
     ) -> BudgetReservation:
         if vendor not in LOCAL_VENDORS and vendor not in subscription.SUBSCRIPTION_ROUTES:
             self.check_api_price()
@@ -413,6 +414,9 @@ class BudgetGuard:
         if pricing in CACHE_RATES and (write := CACHE_RATES[pricing][1]) is not None:
             est_usd += max(0, max_in_tok) * (write - MODEL_PRICING_PER_1M[pricing][0]) / 1_000_000
         est_tok = max(0, max_in_tok) + max(0, max_out_tok)
+        if vendor_limit_usd is not None and self.committed_to(vendor) + est_usd > vendor_limit_usd + 1e-12:
+            # The session itself can still afford other work, so this is not its cap.
+            raise BudgetExceededError("This feature's share of the session budget is used up")
         committed_usd = self.spent_usd + self.reserved_usd
         if est_usd > 0 and (committed_usd + est_usd > self.max_usd + 1e-12):
             self.cap_reason = "max_usd"
@@ -455,11 +459,18 @@ class BudgetGuard:
         self.reservations.append(res)
         return res
 
+    def committed_to(self, vendor: str) -> float:
+        """What one vendor has cost, plus everything it may still cost."""
+        return sum(r.actual_usd if r.status == "settled" else r.reserved_usd
+                   for r in self.reservations if r.vendor == vendor and r.status != "released")
+
     async def reserve_recorded(self, vendor: str, max_in_tok: int, max_out_tok: int, *,
-                               model: str, role: str, server: CompatibleServer | None = None) -> BudgetReservation:
+                               model: str, role: str, server: CompatibleServer | None = None,
+                               vendor_limit_usd: float | None = None) -> BudgetReservation:
         """Return only after the owner has counted the upper bound, before submission."""
         reservation = self.reserve(vendor, max_in_tok, max_out_tok, model=model,
-                                   role=role, awaits_recording=True, server=server)
+                                   role=role, awaits_recording=True, server=server,
+                                   vendor_limit_usd=vendor_limit_usd)
         if self.record_spend and reservation.reserved_usd > 0:
             try:
                 await self.record_spend(self.spent_usd + self.reserved_usd)

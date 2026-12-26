@@ -204,7 +204,7 @@ class LiveBridge:
 
         self._opens += 1
         host = HostedSession(self.provider.partition(":")[2], budget=s.budget, egress=s.egress,
-                             audit=audit, connector=self._connector)
+                             audit=audit, connector=self._connector, limit_usd=self._share)
         self._host, self._host_scope = host, scope
         self._spawn(self._connect(host))
 
@@ -226,10 +226,11 @@ class LiveBridge:
             self.revoke("not_shared")
 
     def _affordable(self) -> bool:
-        budget = self.session.budget
-        used = sum(r.actual_usd if r.status == "settled" else r.reserved_usd
-                   for r in budget.reservations if r.vendor == VENDOR and r.status != "released")
-        return used < budget.max_usd * BUDGET_SHARE
+        """Whether trying is worthwhile. The reservation itself enforces the share."""
+        return self.session.budget.committed_to(VENDOR) < self._share()
+
+    def _share(self) -> float:
+        return self.session.budget.max_usd * BUDGET_SHARE
 
     # Verdicts
 
@@ -267,11 +268,11 @@ class LiveBridge:
         """Answer in the background. A newer question replaces an unfinished one."""
         if self._question is not None:
             self._question.cancel()
-        self._question = self._spawn(self._answer(identifier, text))
+        self._question = self._spawn(self._answer(identifier, text, self.epoch))
 
-    async def _answer(self, identifier: str, text: str) -> None:
+    async def _answer(self, identifier: str, text: str, epoch: int) -> None:
+        """`epoch` is when the user asked. The question is about that window and never moves to another."""
         status, reply, route, seq = "unavailable", "", None, None
-        epoch = self.epoch
 
         async def say(words: str, *, final: bool) -> None:
             await self._send("realtime.reply", {
@@ -287,11 +288,12 @@ class LiveBridge:
                 status = "idle"
                 return
             async with asyncio.timeout(ANSWER_TIMEOUT_S):
-                if not await self._settled():
-                    if self.epoch != epoch:
-                        status = self._ended
+                settled = await self._settled()
+                if self.epoch != epoch:
+                    status = self._ended
                     return
-                epoch = self.epoch
+                if not settled:
+                    return
                 scope = self.scope()
                 self._asked = True
                 if scope is None:
