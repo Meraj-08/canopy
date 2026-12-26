@@ -1511,6 +1511,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     evidence = "Stale control rejected before input. Re-evaluate the new controls."
                     if general:
                         evidence = "No input sent. " + str(result.get("reason") or "")
+                    if general or session.vision.enabled:
+                        # The Mac proved that nothing was sent, so the same step is new intent.
                         session.stream_guard.release(cmd)
                 elif accepted:
                     if session.active_app != app or session.mode != mode:

@@ -2,6 +2,7 @@
 import ApplicationServices
 @testable import CanopyBrainClient
 import CanopyOverlay
+import CoreImage
 import CoreVideo
 import CryptoKit
 import Foundation
@@ -34,11 +35,19 @@ struct ContinuousVisionSessionTests {
         let received: URL
         private let output: WindowStreamOutput
         private(set) var permitted = true
+        private let folder: URL
+        private var surface: CGImage?
+        /// Presses that got past every native check, in order.
+        private(set) var pressed: [DesktopAction] = []
+        /// Runs when a signed action has arrived and the controller has not seen it yet.
+        var beforeAction: (DesktopAction) async throws -> Void = { _ in }
+        private(set) var problem: (any Error)?
         /// Digests of the pictures the stream published, in order.
         private(set) var shown: [String] = []
 
         init(url: URL, token: String, received: URL) async throws {
             self.received = received
+            folder = received.deletingLastPathComponent()
             defaults = try #require(UserDefaults(suiteName: domain))
             let pid = pid_t.max
             let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.app",
@@ -51,17 +60,26 @@ struct ContinuousVisionSessionTests {
             let admitted = gate.admit(startMonitor: { { true } })
             try #require(admitted)
             let connection = BrainConnection(url: url, ownerToken: token, authority: gate)
-            try await connection.connect(mode: .drive, driveConsent: true, reportTaskStarts: true, generalActions: true,
+            // Limited Drive. General Drive needs the real input monitor.
+            try await connection.connect(mode: .drive, driveConsent: true, reportTaskStarts: true,
                                          screenAuthorized: true, localOnly: false, integrationMode: .canopyUsesPlanner)
             executor = DesktopActionExecutor(ownerToken: token, authority: gate)
             executor.syntheticWindow = .init(target: target, scope: scope, observation: DesktopObservation(
                 bundleID: target.bundle, elements: [
-                    AXElementSnapshot(ref: 1, role: "AXButton", label: "Next", frame: [1, 2, 30, 40])],
+                    AXElementSnapshot(ref: 1, role: "AXButton", label: "Show Sidebar", frame: [1, 2, 30, 40])],
                 scopeID: UUID(), scanStatus: AXScanStatus.complete.rawValue))
 
             session.recordConnectedProviders([provider])
             for kind in SharingKind.allCases { session.setSharing(kind, company: "Anthropic", enabled: true) }
             session.activeMode = .drive
+            let consented = session.preferences.update { $0.driveConsent = true }
+            try #require(consented)
+            let broker = try ExecutionBroker(directory: folder.appending(path: "broker"))
+            guard case .accepted(let grant) = try broker.admit(caller: "test", request: "1", body: "goal") else {
+                throw ExecutionBroker.Failure.unavailable
+            }
+            executor.isolatedBroker = broker
+            session.grant = grant
             session.connection = connection
             session.authority = gate
             session.executor = executor
@@ -83,6 +101,11 @@ struct ContinuousVisionSessionTests {
             output = stream.makeOutput(for: pinned)
             stream.deliver(from: output, scope: pinned)
             permission = { [unowned self] in permitted }
+            stream.syntheticStill = { [unowned self] in surface }
+            executor.syntheticWindow?.press = { [unowned self] in
+                pressed.append($0)
+                return .success("Synthetic press")
+            }
         }
 
         /// Start the task the way the app does: observe, ask, then follow the Brain's events.
@@ -92,10 +115,13 @@ struct ContinuousVisionSessionTests {
             session.isRunning = true
             try await session.observeTarget(on: connection, target: target)
             #expect(session.visionPump == nil)
-            try await connection.sendTextRequest("Press Next when the export has finished")
+            try await connection.sendTextRequest("Press Show Sidebar when the export has finished")
             let events = await connection.eventStream()
-            session.eventLoopTask = Task { [weak session] in
+            session.eventLoopTask = Task { [weak self, weak session] in
                 for await event in events {
+                    if case .execute(let action) = event {
+                        do { try await self?.beforeAction(action) } catch { self?.problem = error }
+                    }
                     guard let session, session.connection === connection, !Task.isCancelled else { break }
                     await session.handleServerEvent(event)
                 }
@@ -113,6 +139,7 @@ struct ContinuousVisionSessionTests {
             var opaque = UInt32(0xff00_0000) | UInt32(level) * 0x01_0101
             memset_pattern4(try #require(CVPixelBufferGetBaseAddress(buffer)), &opaque, CVPixelBufferGetDataSize(buffer))
             CVPixelBufferUnlockBaseAddress(buffer, [])
+            surface = CIContext().createCGImage(CIImage(cvPixelBuffer: buffer), from: CGRect(x: 0, y: 0, width: 64, height: 48))
             let previous = stream.latest()?.seq
             output.receive(status: .complete, pixels: buffer, age: 0, now: Date().timeIntervalSince1970)
             guard stream.isStreaming else { return }
@@ -141,6 +168,7 @@ struct ContinuousVisionSessionTests {
         struct Entry: Decodable {
             var type: String?, base: UInt32?, picture: String?, model: [String]?
             var seq: UInt32?
+            var ok: Bool?, command: String?
         }
 
         /// What the Brain's socket and model were given, in order.
@@ -159,7 +187,10 @@ struct ContinuousVisionSessionTests {
         }
 
         func end() async {
+            if let problem { Issue.record(problem) }
             let connection = session.connection
+            // This grant belongs to the fixture's broker, not to the app's.
+            session.grant = nil
             session.emergencyStop()
             await connection?.stopAndDisconnect()
             defaults.removePersistentDomain(forName: domain)
@@ -261,7 +292,7 @@ struct ContinuousVisionSessionTests {
         }
     }
 
-    /// The controller answers such a step without executing it. The second look needs a real window.
+    /// The controller answers such a step without executing it.
     @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
           .timeLimit(.minutes(2)))
     func pointerStepsDecidedFromAReplacedPictureAreSuperseded() async throws {
@@ -329,7 +360,110 @@ struct ContinuousVisionSessionTests {
         }
     }
 
-    private func withFixture(_ body: (Fixture) async throws -> Void) async throws {
+    /// Handwriting signed for a window that then changes is never sent. Pip looks again and goes on.
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func supersededHandwritingIsDecidedAgain() async throws {
+        try await withFixture(replies: [#"canvas handwriting 5 5 60 40 "Hi""#]) { fixture in
+            var signed: DesktopAction?
+            fixture.beforeAction = { action in
+                signed = action
+                try await fixture.show(120)
+            }
+            try await fixture.start()
+            try await fixture.until("the model decides again") {
+                try fixture.log().filter { $0.model != nil }.count == 2
+            }
+            let log = try fixture.log()
+            #expect(signed?.kind == "canvas" && signed?.args.value == "Hi" && signed?.args.review == "required")
+            #expect(log.filter { $0.type == "action.result" }.map(\.ok) == [false])
+            #expect(log.last { $0.model != nil }?.model?.last == fixture.shown.last)
+            #expect(fixture.pressed.isEmpty && fixture.session.pendingApproval == nil)
+            #expect(fixture.session.isRunning && fixture.session.authority?.lastWriteTimestamp == nil)
+        }
+    }
+
+    /// The window changes after the Brain signed a press and before the Mac handles it.
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func aSupersededActionIsNotSentAndTheNextOneIs() async throws {
+        try await withFixture(replies: ["ax_press #1", "ax_press #1"]) { fixture in
+            var signed: [DesktopAction] = [], pumps: [VisionFramePump?] = []
+            fixture.beforeAction = { action in
+                #expect(fixture.pressed.isEmpty)
+                signed.append(action)
+                pumps.append(fixture.session.visionPump)
+                #expect(action.permit?.frameSeq == fixture.session.frameProbe.map { Int($0.sequence) })
+                if signed.count == 1 { try await fixture.show(120) }
+            }
+            try await fixture.start()
+            try await fixture.until("both answers reach the Brain") {
+                try fixture.log().filter { $0.type == "action.result" }.count == 2
+            }
+            try #require(signed.count == 2)
+            let (stale, current) = (signed[0], signed[1])
+            #expect(fixture.pressed.map(\.id) == [current.id] && stale.id != current.id)
+            #expect(try #require(current.permit?.frameSeq) > #require(stale.permit?.frameSeq))
+
+            let log = try fixture.log()
+            let results = log.filter { $0.type == "action.result" }
+            #expect(results.map(\.command) == [stale.id, current.id] && results.map(\.ok) == [false, true])
+            // The second decision was made with the changed window as its current picture.
+            #expect(log.compactMap(\.model).prefix(2) == [[fixture.shown[0]], fixture.shown])
+            #expect(fixture.session.isRunning && fixture.session.authority?.hasUnresolvedWrite == false)
+            // Delivery resumed on the new observation.
+            #expect(pumps[1] !== pumps[0] && pumps[0]?.isActive == false && pumps[1] != nil)
+        }
+    }
+
+    /// Delivering the retired action again must never reach the window, and ends the task.
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func aRetiredActionCannotBeReplayed() async throws {
+        try await withFixture(replies: ["ax_press #1"]) { fixture in
+            var signed: DesktopAction?
+            fixture.beforeAction = { action in
+                signed = action
+                try await fixture.show(120)
+            }
+            try await fixture.start()
+            try await fixture.until("the retired action is answered") {
+                try fixture.log().contains { $0.type == "action.result" }
+            }
+            try await fixture.until("the window is observed again") { fixture.session.visionPump != nil }
+            let stale = try #require(signed)
+            #expect(fixture.session.isRunning && fixture.pressed.isEmpty)
+            // Stopping with a grant would open the app's own writer lock. The reason shows which check refused.
+            fixture.session.grant = nil
+            await fixture.session.handleServerEvent(.execute(stale))
+            #expect(fixture.session.statusLine.contains("Action does not match the shared frame"))
+            #expect(fixture.pressed.isEmpty && !fixture.session.isRunning)
+            #expect(fixture.session.authority == nil && fixture.session.frameProbe == nil)
+        }
+    }
+
+    /// A press decided from a later picture runs once while that picture is still what the window shows.
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func aCurrentActionFromALaterPictureRuns() async throws {
+        try await withFixture(replies: ["hold", "ax_press #1"]) { fixture in
+            try await fixture.start()
+            let first = try #require(fixture.session.frameProbe?.sequence)
+            try await fixture.show(120)
+            try await fixture.until("the press is answered") {
+                try fixture.log().contains { $0.type == "action.result" }
+            }
+            let action = try #require(fixture.pressed.first)
+            #expect(fixture.pressed.count == 1 && action.kind == "ax_press")
+            #expect(try #require(action.permit?.frameSeq) > Int(first))
+            let log = try fixture.log()
+            #expect(log.first { $0.type == "action.result" }?.ok == true)
+            #expect(log.first { $0.type == "media.frame.meta" }?.seq.map(Int.init) == action.permit?.frameSeq)
+            #expect(fixture.session.isRunning)
+        }
+    }
+
+    private func withFixture(replies: [String] = [], _ body: (Fixture) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -342,6 +476,7 @@ struct ContinuousVisionSessionTests {
         server.executableURL = URL(fileURLWithPath: try #require(Self.python))
         server.currentDirectoryURL = folder
         server.environment = ["HOME": folder.path, "CANOPY_OWNER_TOKEN": token, "ANTHROPIC_API_KEY": "fixture",
+                              "REPLIES": replies.joined(separator: "|"),
                               "PYTHONPATH": root.appending(path: "brain/src").path]
         server.arguments = ["-B", "-s", "-c", """
         import asyncio, base64, hashlib, json, os, signal, httpx, websockets
@@ -351,6 +486,7 @@ struct ContinuousVisionSessionTests {
         from canopy_brain.server import CanopyBrainServer
 
         pictures = 0
+        replies = [r for r in os.environ["REPLIES"].split("|") if r]
         def record(**entry):
             with open("received", "a") as output:
                 output.write(json.dumps(entry) + "\\n")
@@ -361,9 +497,12 @@ struct ContinuousVisionSessionTests {
             parts = json.loads(request.content)["messages"][0]["content"]
             record(model=[digest(base64.b64decode(p["source"]["data"])) for p in parts if p["type"] == "image"])
             seen = pictures
-            while pictures == seen:
-                await asyncio.sleep(0.01)
-            events = [{"type": "content_block_delta", "delta": {"text": "wait 1500\\n"}},
+            line = replies.pop(0) if replies else "hold"
+            if line == "hold":
+                line = "wait 1500"
+                while pictures == seen:
+                    await asyncio.sleep(0.01)
+            events = [{"type": "content_block_delta", "delta": {"text": line + "\\n"}},
                       {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, {"type": "message_stop"}]
             return httpx.Response(200, content="".join("data: " + json.dumps(e) + "\\n\\n" for e in events).encode())
 
@@ -380,7 +519,8 @@ struct ContinuousVisionSessionTests {
                     pictures += 1
                 else:
                     sent = json.loads(message)
-                    record(type=sent["type"], seq=sent["data"].get("seq"), base=sent["data"].get("base_seq"))
+                    record(type=sent["type"], seq=sent["data"].get("seq"), base=sent["data"].get("base_seq"),
+                           ok=sent["data"].get("ok"), command=sent["data"].get("cmd_id"))
                 return message
             async def recv(self, *args, **kwargs):
                 return self.note(await self.socket.recv(*args, **kwargs))

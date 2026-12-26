@@ -267,6 +267,35 @@ class LaterFramesReachTheModel(VisionFixture):
         await self.settle(lambda: len(self.bodies) == 3)
         self.assertEqual([p for _, p in pictures(self.bodies[2])], [jpeg("start"), jpeg("pressed"), jpeg("result")])
 
+    async def test_only_an_unsent_step_may_be_decided_again(self):
+        """The Mac saw the window change after signing. The new picture can lead to the same control."""
+        limited = [c for c in CAPABILITIES if c != "act.general.v1"]
+        for capabilities in (CAPABILITIES, limited):
+            for certainty in ("not_sent", "possibly_sent"):
+                with self.subTest(general=capabilities is CAPABILITIES, certainty=certainty):
+                    self.decide = lambda shown: "ax_press #1"
+                    if self.bodies:
+                        self.socket.inbox.put_nowait(None)
+                        await self.handler
+                        self.server.nonces.clear()
+                        self.socket, self.generation, self.bodies = Socket(), 1, []
+                        self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
+                    await self.connect(capabilities)
+                    self.observe(1, "start")
+                    self.submit("input.text.append", text="Press Next")
+                    first = (await self.read("action.execute")).data
+                    self.observe(2, "changed", cmd_id=first["cmd_id"])
+                    self.submit("action.result", cmd_id=first["cmd_id"], ok=False, verified=False, retryable=True,
+                                dispatch_certainty=certainty, message="The shared window changed", evidence="")
+                    if certainty == "possibly_sent":
+                        await self.read("task.updated")
+                        self.assertEqual(len(self.bodies), 1)
+                        continue
+                    second = (await self.read("action.execute")).data
+                    self.assertNotEqual(first["cmd_id"], second["cmd_id"])
+                    self.assertEqual((first["permit"]["frame_seq"], second["permit"]["frame_seq"]), (1, 2))
+                    self.assertEqual([p for _, p in pictures(self.bodies[-1])], [jpeg("start"), jpeg("changed")])
+
     async def test_history_survives_a_refresh_of_the_controls(self):
         """The Mac sends this when a later picture comes with different controls."""
         self.decide = lambda shown: "ax_press #1" if shown[-1] == jpeg("finished") else "wait 1500"
