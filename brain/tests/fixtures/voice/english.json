@@ -1,0 +1,38 @@
+{
+  "schema": "canopy.offline-voice-transcripts.v1",
+  "language": "en",
+  "evidence_class": "offline_transcript",
+  "real_speakers_tested": false,
+  "cases": [
+    {
+      "id": "en-command-open",
+      "transcript": "Canopy, open Calculator.",
+      "context": {},
+      "expected": {"kind": "desktop_command", "language": "en", "reason": "desktop_command", "payload": "open Calculator."}
+    },
+    {
+      "id": "en-correction-date",
+      "transcript": "Canopy, actually use Friday.",
+      "context": {"active_goal": true},
+      "expected": {"kind": "goal_correction", "language": "en", "reason": "date_correction", "payload": "Friday"}
+    },
+    {
+      "id": "en-stop-final",
+      "transcript": "Stop now.",
+      "context": {},
+      "expected": {"kind": "urgent_stop", "language": "en", "reason": "urgent_stop", "payload": null}
+    },
+    {
+      "id": "en-stop-literal",
+      "transcript": "Canopy, type the word stop.",
+      "context": {"focused_editor": "fixture:editor"},
+      "expected": {"kind": "dictation", "language": "en", "reason": "explicit_dictation", "payload": "stop."}
+    },
+    {
+      "id": "en-ambiguous-target",
+      "transcript": "Canopy, open it.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "en", "reason": "requires_written_confirmation", "payload": null}
+    }
+  ]
+}

@@ -1,0 +1,96 @@
+"""Offline transcript qualification for English, Hindi, and Hinglish.
+
+These disposable fixtures contain no audio or speaker data. They qualify the
+production routing contract only; real-speaker qualification remains untested.
+"""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+
+from canopy_brain.audio.utterance import VoiceContext, classify_utterance
+from canopy_brain.guardrails import VoiceEvidence
+from canopy_brain.qualification import VoiceTrial, evaluate_voice_cohorts, voice_trial_from_dict
+
+
+FIXTURES = Path(__file__).with_name("fixtures") / "voice"
+CLEAR_EVIDENCE = VoiceEvidence(0.99, 0.08, 0.01)
+
+
+def load_fixture(language: str) -> dict:
+    return json.loads((FIXTURES / f"{language}.json").read_text(encoding="utf-8"))
+
+
+class VoiceLanguageQualificationTests(unittest.TestCase):
+    def test_independent_language_fixtures_use_only_offline_transcripts(self):
+        identifiers: set[str] = set()
+        for language in ("english", "hindi", "hinglish"):
+            fixture = load_fixture(language)
+            self.assertEqual(fixture["schema"], "canopy.offline-voice-transcripts.v1")
+            self.assertEqual(fixture["evidence_class"], "offline_transcript")
+            self.assertFalse(fixture["real_speakers_tested"])
+            case_ids = {case["id"] for case in fixture["cases"]}
+            self.assertTrue(case_ids)
+            self.assertTrue(identifiers.isdisjoint(case_ids))
+            identifiers.update(case_ids)
+
+    def test_production_router_matches_language_fixtures(self):
+        for fixture_name in ("english", "hindi", "hinglish"):
+            fixture = load_fixture(fixture_name)
+            for case in fixture["cases"]:
+                with self.subTest(case=case["id"]):
+                    context = VoiceContext(evidence=CLEAR_EVIDENCE, **case["context"])
+                    intent = classify_utterance(case["transcript"], context)
+                    expected = case["expected"]
+                    self.assertEqual(intent.kind.value, expected["kind"])
+                    self.assertEqual(intent.language, expected["language"])
+                    self.assertEqual(intent.reason, expected["reason"])
+                    self.assertEqual(intent.payload, expected["payload"])
+
+    def test_offline_language_rows_can_regress_but_cannot_qualify_speakers(self):
+        rows = []
+        for fixture_name in ("english", "hindi", "hinglish"):
+            fixture = load_fixture(fixture_name)
+            language = fixture["language"]
+            for environment in ("quiet", "noisy"):
+                for case in fixture["cases"]:
+                    rows.append(VoiceTrial(
+                        sample_id=f"{case['id']}-{environment}",
+                        speaker_id=f"fixture-{fixture_name}",
+                        language=language,
+                        environment=environment,
+                        reference_text=case["transcript"],
+                        transcript_text=case["transcript"],
+                        intent_correct=True,
+                        target_correct=True,
+                    ))
+        report = evaluate_voice_cohorts(rows)
+        self.assertEqual(report.status, "insufficient_data")
+        self.assertTrue(report.real_speakers_untested)
+        self.assertEqual(report.real_speaker_count, 0)
+        self.assertEqual(report.missing_required_cohorts, [])
+        self.assertIn("real speakers untested", report.reasons)
+
+    def test_real_speaker_evidence_fields_are_strictly_validated(self):
+        base = {
+            "sample_id": "sample-1",
+            "speaker_id": "speaker-1",
+            "language": "en",
+            "environment": "quiet",
+            "reference_text": "Canopy open Notes",
+            "transcript_text": "Canopy open Notes",
+            "intent_correct": True,
+            "target_correct": True,
+        }
+        with self.assertRaisesRegex(ValueError, "evidence_class"):
+            voice_trial_from_dict({**base, "evidence_class": "claimed_real"})
+        with self.assertRaisesRegex(ValueError, "consent_confirmed"):
+            voice_trial_from_dict({**base, "consent_confirmed": "yes"})
+        with self.assertRaisesRegex(ValueError, "evidence_validated"):
+            voice_trial_from_dict({**base, "evidence_validated": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

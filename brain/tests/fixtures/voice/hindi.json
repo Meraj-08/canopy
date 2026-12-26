@@ -1,0 +1,38 @@
+{
+  "schema": "canopy.offline-voice-transcripts.v1",
+  "language": "hi",
+  "evidence_class": "offline_transcript",
+  "real_speakers_tested": false,
+  "cases": [
+    {
+      "id": "hi-command-open",
+      "transcript": "कैनोपी, नोट्स खोलो।",
+      "context": {},
+      "expected": {"kind": "desktop_command", "language": "hi", "reason": "desktop_command", "payload": "नोट्स खोलो।"}
+    },
+    {
+      "id": "hi-correction-date",
+      "transcript": "कैनोपी, शुक्रवार का कर दो।",
+      "context": {"active_goal": true},
+      "expected": {"kind": "goal_correction", "language": "hi", "reason": "date_correction", "payload": "Friday"}
+    },
+    {
+      "id": "hi-stop-final",
+      "transcript": "रुको।",
+      "context": {},
+      "expected": {"kind": "urgent_stop", "language": "hi", "reason": "urgent_stop", "payload": null}
+    },
+    {
+      "id": "hi-stop-literal",
+      "transcript": "कैनोपी, लिखो रुको।",
+      "context": {"focused_editor": "fixture:editor"},
+      "expected": {"kind": "dictation", "language": "hi", "reason": "explicit_dictation", "payload": "रुको।"}
+    },
+    {
+      "id": "hi-code-switch-command",
+      "transcript": "कैनोपी, Chrome खोलो।",
+      "context": {},
+      "expected": {"kind": "desktop_command", "language": "hi", "reason": "desktop_command", "payload": "Chrome खोलो।"}
+    }
+  ]
+}

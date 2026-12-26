@@ -3,6 +3,7 @@
 import math
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -279,6 +280,9 @@ class TestVoiceCohorts(unittest.TestCase):
                             transcript_text=hyp if spk < 9 else ref + " uh",
                             intent_correct=True,
                             target_correct=True,
+                            evidence_class="real_speaker",
+                            consent_confirmed=True,
+                            evidence_validated=True,
                             voice_onset_to_recognition_ms=280.0,
                         )
                     )
@@ -295,10 +299,12 @@ class TestVoiceCohorts(unittest.TestCase):
         report = evaluate_voice_cohorts(self._build_passing_cohorts())
         self.assertEqual(report.status, "pass")
         self.assertEqual(report.unique_speaker_count, 10)
+        self.assertEqual(report.real_speaker_count, 10)
+        self.assertFalse(report.real_speakers_untested)
         self.assertEqual(report.missing_required_cohorts, [])
         self.assertEqual(report.total_ambiguous_executions, 0)
         self.assertGreater(report.cohorts["hi/noisy"].wer, 0.0)
-        self.assertEqual(report.cohorts["mixed/quiet"].intent_target_accuracy, 1.0)
+        self.assertEqual(report.cohorts["hinglish/quiet"].intent_target_accuracy, 1.0)
 
     def test_ambiguous_execution_and_spoken_reply_veto_voice_gate(self):
         rows = self._build_passing_cohorts()
@@ -341,6 +347,48 @@ class TestVoiceCohorts(unittest.TestCase):
         rows = [r for r in self._build_passing_cohorts() if r.speaker_id in {"speaker-0", "speaker-1"}]
         report = evaluate_voice_cohorts(rows)
         self.assertEqual(report.status, "insufficient_data")
+
+    def test_offline_transcripts_report_real_speakers_untested(self):
+        rows = [
+            replace(
+                row,
+                evidence_class="offline_transcript",
+                consent_confirmed=False,
+                evidence_validated=False,
+            )
+            for row in self._build_passing_cohorts()
+        ]
+        report = evaluate_voice_cohorts(rows)
+        self.assertEqual(report.status, "insufficient_data")
+        self.assertEqual(report.real_speaker_count, 0)
+        self.assertTrue(report.real_speakers_untested)
+        self.assertEqual(report.unqualified_sample_count, len(rows))
+        self.assertIn("real speakers untested", report.reasons)
+        self.assertEqual(report.cohorts["hinglish/noisy"].status, "insufficient_data")
+
+    def test_each_cohort_requires_ten_validated_real_speakers(self):
+        rows = [
+            replace(row, evidence_validated=False)
+            if row.language == "hi" and row.environment == "noisy" and row.speaker_id == "speaker-9"
+            else row
+            for row in self._build_passing_cohorts()
+        ]
+        report = evaluate_voice_cohorts(rows)
+        self.assertEqual(report.status, "insufficient_data")
+        self.assertEqual(report.cohorts["hi/noisy"].real_speaker_count, 9)
+        self.assertEqual(report.cohorts["hi/noisy"].status, "insufficient_data")
+
+    def test_legacy_mixed_language_normalizes_to_hinglish(self):
+        rows = [row for row in self._build_passing_cohorts() if row.language != "mixed"]
+        rows.extend(
+            replace(row, language="hinglish")
+            for row in self._build_passing_cohorts()
+            if row.language == "mixed"
+        )
+        report = evaluate_voice_cohorts(rows)
+        self.assertEqual(report.status, "pass")
+        self.assertIn("hinglish/quiet", report.cohorts)
+        self.assertNotIn("mixed/quiet", report.cohorts)
 
 
 class TestPairedComparisons(unittest.TestCase):
