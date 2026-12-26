@@ -17,7 +17,7 @@ from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
 from .goal_check import (_FIXED_EVIDENCE, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
-                         document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement,
+                         document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, label_literal_ids,
                          normalize_app, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
@@ -228,6 +228,18 @@ def _input_target(session: BrainSession, cmd: Command) -> tuple:
     if session.general_act and cmd.element_ref is None and cmd.kind in (K.TYPE, K.PRESS):
         return tuple(e.ref for e in session.elements.values() if e.focused)
     return ()
+
+
+def _focused_identity(session: BrainSession, goal: str) -> tuple | None:
+    """Task-local identity for untargeted dictation. Never serialize screen text."""
+    focused = [e for e in session.elements.values() if e.focused]
+    if len(focused) != 1:
+        return None
+    e = focused[0]
+    if e.secure or e.ambiguous or not e.enabled:
+        return None
+    identity = (session.active_app, session.observed_window_id, session.scope_id, e.role, e.frame, e.label)
+    return identity, label_literal_ids(goal, e.label)
 
 
 def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None] | None:
@@ -1018,6 +1030,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     history, results, receipts = [], [], []
     task.steps = task_steps(goal)
     assignments, exhaustive = field_assignments(goal)
+    edits_by_clause = {edit.clause: edit for edit in assignments}
+    focus_bindings = {}
     named_fields = {edit.field for edit in assignments if edit.field is not None}
     presses = explicit_presses(goal)
     cursor = stalled = 0
@@ -1032,7 +1046,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
 
     if resuming:
         for row in task.verified_prefix:
-            if not advance_step(task.steps, row, cursor):
+            if not advance_step(task.steps, row, cursor, edit=edits_by_clause.get(cursor)):
                 task.resumable = False
                 task.status = "blocked"
                 task.summary = "The verified steps no longer match. Check the target before starting a new request."
@@ -1268,6 +1282,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stale", "Could not refresh the authorized target")
                     rejected += 1
                     continue
+                # Pin the focus before the planner can redirect this clause.
+                current_edit = edits_by_clause.get(cursor)
+                if current_edit and current_edit.field is None and cursor not in focus_bindings:
+                    focus_bindings[cursor] = _focused_identity(session, goal)
                 offered_controls = select(session, _priority(goal, task.steps, gap.clause)).all
                 refs = {e.ref for e in offered_controls if e.enabled and (not e.ambiguous or e.same_label)}
                 snapshot = session._subscription_snapshot()
@@ -1603,7 +1621,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if presses and cmd.kind in (K.AX_PRESS, K.CLICK) and control and control.ref in refs:
                     if cursor >= len(presses) or control.label != presses[cursor]:
                         mismatch = PRESS_MISMATCH
-                checking_assignment = False
+                expected_edit = None
                 if assignments and cmd.kind in (K.AX_SET, K.TYPE):
                     value = cmd.args.get("value", cmd.args.get("text"))
                     # Bind both halves of each explicit pair without treating
@@ -1611,14 +1629,18 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     checking_assignment = exhaustive or label in named_fields or any(
                         value == edit.value for edit in assignments)
                     if checking_assignment:
-                        expected = assignments[assignment_index] if assignment_index < len(assignments) else None
-                        if expected is None:
+                        expected_edit = assignments[assignment_index] if assignment_index < len(assignments) else None
+                        if expected_edit is None:
                             mismatch = NO_MORE_EDITS
                         else:
-                            target_matches = (label == expected.field if expected.field is not None
-                                              else label is not None and label not in named_fields)
-                            if cmd.kind != expected.kind or value != expected.value or not target_matches:
-                                mismatch = INSERT_MISMATCH if expected.kind == K.TYPE else FIELD_MISMATCH
+                            if expected_edit.field is None:
+                                bound_focus = focus_bindings.get(expected_edit.clause)
+                                target_matches = bound_focus is not None and bound_focus == _focused_identity(session, goal)
+                            else:
+                                target_matches = label == expected_edit.field
+                            if (cmd.kind != expected_edit.kind or value != expected_edit.value
+                                    or not target_matches):
+                                mismatch = INSERT_MISMATCH if expected_edit.kind == K.TYPE else FIELD_MISMATCH
                 effect = input_identity(app, binding.window_id, cmd, control, session.elements)
                 if repeats(effect, prior_inputs):
                     return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")
@@ -1883,8 +1905,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         last_changed = cursor == prior_cursor + 1
                 if result["ok"] and not accepted:
                     gap.clause = None
-                    if checking_assignment:
-                        assignment_index += 1
                     if document_action:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal,
                                                 evidence_source="ax_readback", document_id=document_id,
@@ -1895,8 +1915,21 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                       == DispatchCertainty.NOT_SENT and safe == "AX placement already matched")
                     if matched:
                         receipts[-1]["matched_steps"] = matched
+                    if expected_edit is not None:
+                        if expected_edit.field is None:
+                            _, focus_ids = focus_bindings[expected_edit.clause]
+                            receipts[-1]["focus_literal_ids"] = focus_ids
+                        if not verified or not advance_step(
+                            task.steps, receipts[-1], expected_edit.clause, edit=expected_edit
+                        ):
+                            return finish("unverified", "Could not verify the requested field edit.")
+                        assignment_index += 1
+                        # Preserve unresolved prerequisites for independent review.
+                        if expected_edit.clause == cursor:
+                            cursor += 1
                     if verified or already_placed:
-                        cursor = account(task.steps, cursor, receipts[-1])
+                        if expected_edit is None:
+                            cursor = account(task.steps, cursor, receipts[-1])
                         if cursor > prior_cursor and not cmd.is_read_only:
                             stalled = waits = rejected = 0
                         if cursor == prior_cursor + 1:

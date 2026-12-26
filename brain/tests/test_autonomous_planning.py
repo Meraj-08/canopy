@@ -135,6 +135,64 @@ class AutonomousPlanningTests(GeneralActFixture):
         self.assertEqual(task["status"], "blocked")
         self.assertFalse(self.commands)
 
+    async def test_adjacent_dictation_stays_in_preceding_field(self):
+        memo = [button(1, "Memo", "AXTextField", focused=True)]
+        self.s.update_elements(memo)
+        goal = 'Insert "A" into "Memo" then type "B"'
+        task = await self.run_goal(
+            ['type "A"', 'type "B"', 'done "checked"', "complete"],
+            [(verified("AX selection replacement matched"), memo)] * 2, goal)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([c["args"]["text"] for c in self.commands], ["A", "B"])
+        self.assertEqual(self.prompts[2]["verified_goal_steps_1_based"], [1, 2])
+        first, second = self.prompts[-1]["receipts"]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        wrong = dict(second, control_literal_ids=[])
+        self.assertFalse((await verify_goal(self.s, goal, [first, wrong], {}))[0])
+        self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_followup_dictation_rejects_unexpected_focus_change(self):
+        self.s.update_elements([button(1, "Memo", "AXTextField", focused=True)])
+        moved = [button(1, "Memo", "AXTextField"), button(2, "Other", "AXTextField", focused=True)]
+        task = await self.run_goal(
+            ['type "A"'] + ['type "B"'] * 3,
+            [(verified("AX selection replacement matched"), moved)], 'Insert "A" into "Memo" then type "B"')
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(len(self.commands), 1)
+
+    async def test_retry_cannot_redirect_first_dictation(self):
+        self.s.update_elements([button(1, "Search", "AXTextField", focused=True)])
+        moved = [button(2, "Other", "AXTextField", focused=True)]
+        task = await self.run_goal(
+            ['type "Paris"'] * 3, [(refused("Moved", retryable=True), moved)],
+            'Type "Paris" then set "City" to "Paris"')
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual(len(self.commands), 1)
+
+    async def test_wrong_field_evidence_cannot_advance_checklist(self):
+        fields = [button(1, "City", "AXTextField")]
+        self.s.update_elements(fields)
+        task = await self.run_goal(
+            ['ax_set #1 "Paris"'], [(verified("AX focus matched"), fields)],
+            'Set "City" to "Paris" then set "Country" to "France"')
+        self.assertEqual(task["status"], "unverified")
+        self.assertEqual([step["state"] for step in task["steps"]], ["pending", "pending"])
+
+    async def test_verified_assignment_ranks_next_field_on_crowded_form(self):
+        self.s.update_elements([button(1, "Profile", "AXTab")])
+        form = [button(2, "City", "AXTextField")]
+        form.extend(button(i, f"City code {i}", "AXTextField") for i in range(3, 180))
+        form.append(button(200, "Country", "AXTextField"))
+        task = await self.run_goal(
+            ['ax_press #1', 'ax_set #2 "Paris"', 'ax_set #200 "France"', 'done "checked"', "complete"],
+            [(verified(), form)] + [(verified("AX field value matched"), form)] * 2,
+            'Select tab "Profile" then set "City" to "Paris" then set "Country" to "France"')
+        self.assertEqual(task["status"], "completed", task)
+        self.assertNotIn(200, [c["ref"] for c in self.prompts[1]["controls"]])
+        self.assertIn(200, [c["ref"] for c in self.prompts[2]["controls"]])
+        self.assertEqual([item[0] for item in self.prompts[2]["checklist"]], [3])
+        self.assertEqual(self.prompts[3]["verified_goal_steps_1_based"], [1, 2, 3])
+
     def test_command_like_text_inside_dictation_stays_literal(self):
         text = '"Paris then set ‘City’ to ‘Paris’"'
         instant = self.s.local_command("Type " + text)

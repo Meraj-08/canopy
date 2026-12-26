@@ -228,9 +228,7 @@ def receipt(
             phrase = re.search(r"(?<!\w)" + re.escape(control_label) + r"(?!\w)", goal, re.I)
             if phrase:
                 row["control_in_goal"] = phrase[0]
-        row["control_literal_ids"] = [
-            i for i, match in enumerate(_QUOTED.finditer(goal)) if match[0][1:-1] == control_label
-        ]
+        row["control_literal_ids"] = label_literal_ids(goal, control_label)
     if cmd.kind == K.OPEN:
         row["activated"] = APP_NAMES.get(after, after)
     if cmd.kind in (K.AX_SET, K.TYPE):
@@ -332,7 +330,7 @@ _PLAIN_FIELDS = frozenset({
     "action", "before", "after", "activated", "literal_in_goal", "matching_literal_ids", "dictation_clauses",
     "exact_document_literal", "position", "display_id", "created_app", "keys", "dy", "selection", "percent", "moved",
     "evidence_source", "document_id", "readback_matched", "verified_geometry_matched", "matched_steps",
-    "control_literal_ids", "control_in_goal",
+    "control_literal_ids", "control_in_goal", "focus_literal_ids",
 })
 
 
@@ -615,6 +613,22 @@ class FieldEdit:
     field: str | None
     value: str
 
+    def matches_receipt(self, row: dict) -> bool:
+        targets = row.get("control_literal_ids", ())
+        if self.field_id is None:
+            target_matches = (self.clause in row.get("matched_steps", ())
+                              and row.get("focus_literal_ids") == targets)
+        else:
+            target_matches = self.field_id in targets
+        return (target_matches and row.get("action") == self.kind.value
+                and self.value_id in row.get("matching_literal_ids", ())
+                and row.get("evidence") == _DOCUMENT_EVIDENCE[self.kind.value]
+                and has_independent_readback_evidence(row["evidence"], row.get("evidence_source")))
+
+
+def label_literal_ids(goal: str, label: str) -> list[int]:
+    return [i for i, match in enumerate(_QUOTED.finditer(goal)) if match[0][1:-1] == label]
+
 
 _LITERAL_ID = r"\ufffc([0-9]{1,8})\ufffc"
 
@@ -636,7 +650,10 @@ def field_assignments(goal: str) -> tuple[list[FieldEdit], bool]:
         elif match := re.fullmatch(rf"(?:fill|set) (?:the )?{_LITERAL_ID}(?: field)? (?:with|to) {_LITERAL_ID}", part):
             kind, field, value = K.AX_SET, int(match[1]), int(match[2])
         elif match := re.fullmatch(rf"(?:type|insert) {_LITERAL_ID}", part):
-            kind, field, value = K.TYPE, None, int(match[1])
+            # Adjacent dictation continues in the preceding destination. An
+            # intervening clause may change focus, so never infer across it.
+            field = edits[-1].field_id if edits and edits[-1].clause == index - 1 else None
+            kind, value = K.TYPE, int(match[1])
         else:
             if part and not re.match(r"^(?:leave .+ (?:alone|untouched|unchanged)$|do not |don't |without )", part):
                 exhaustive = False
@@ -866,14 +883,8 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
                     (scope is None or r["after"] == scope)), None)
         if row is None:
             return False
-        if assignment:
-            targets = row.get("control_literal_ids", ())
-            target_matches = (assignment.field_id in targets if assignment.field_id is not None
-                              else fields.isdisjoint(targets) and index in row.get("matched_steps", ()))
-            if (row["action"] != assignment.kind.value or not target_matches
-                    or assignment.value_id not in row.get("matching_literal_ids", ())
-                    or row.get("evidence") != _DOCUMENT_EVIDENCE[assignment.kind.value]):
-                return False
+        if assignment and not assignment.matches_receipt(row):
+            return False
         if document_id and row["action"] in _WRITES:
             if (insertion is None or index != insertion[0] or row["after"] != "com.apple.TextEdit"
                     or not _verified_document_receipt(row, document_id)
@@ -1301,14 +1312,16 @@ def task_steps(goal: str) -> list[dict]:
     return steps
 
 
-def advance_step(steps: list[dict], row: dict, index: int) -> bool:
+def advance_step(steps: list[dict], row: dict, index: int, *, edit: FieldEdit | None = None) -> bool:
     """Only exact local predicates can advance before the final independent review."""
     if index >= len(steps) or not has_independent_readback_evidence(row.get("evidence"), row.get("evidence_source")):
         return False
     step = steps[index]
     part = step["request"]
     app = APP_NAMES.get(row["after"], "")
-    if name := requested_app(part):
+    if edit is not None:
+        matched = edit.clause == index and edit.matches_receipt(row)
+    elif name := requested_app(part):
         matched = row["action"] == "open" and app.casefold() == name.casefold()
     elif _NEW_DOCUMENT.match(part) and allows_textedit_creation(part):
         matched = row["action"] == "new_document" and _verified_document_receipt(row, row.get("document_id"))
