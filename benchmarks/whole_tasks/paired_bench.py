@@ -425,6 +425,10 @@ class CanopyClient(SimulatedMac):
 
     def check_permit(self, data):
         super().check_permit(data)
+        # Mirror GeneralAction.perform's current() before asking. No consent
+        # survives a refusal. RealWorld.press/write check again at dispatch.
+        if data["kind"] in ("ax_press", "click", "ax_set") and data.get("element") is not None:
+            self.world.current(data["element"])
         if data["kind"] == "canvas":
             # Before the question, as ManipulationDispatch.swift: the permit is for this picture, and the path is on a canvas.
             permit = data["permit"]

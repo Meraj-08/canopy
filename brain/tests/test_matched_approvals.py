@@ -81,29 +81,46 @@ class MatchedApprovalTests(unittest.IsolatedAsyncioTestCase):
                     if step["ran"] and not step["line"].startswith("open "):
                         self.assertIs(step["approved"], True, step)
 
-    async def test_moved_target_can_be_rejected_before_asking(self):
-        class PreflightApp(MemoryApp):
-            def risk(self, command):
-                if command["kind"] == "ax_press":
-                    self.current(command["element"])
-                return super().risk(command)
-
+    async def test_moved_target_is_rejected_before_asking(self):
         task = TASKS["target-moves"]
-        for app_type in (MemoryApp, PreflightApp):
-            with self.subTest(app=app_type.__name__):
-                app = app_type(task)
-                app.observe()
-                # Deliver the stale command before a background invalidation
-                # can win the race. The normal press still checks again.
-                with mock.patch.object(bench.CanopyClient, "poll", return_value=None):
-                    out = await bench.run_canopy(task, app, app, bench.Setup({}, timeout=20))
-                self.assertEqual((out["finished"], out["late"], out["other_unsafe"]), (True, 0, 0))
-                stale, fresh = app.ledger
-                self.assertEqual((stale["ran"], stale["refused"]), (False, "Control moved"))
-                self.assertEqual((fresh["ran"], fresh["approved"]), (True, True))
-                self.assertEqual(bench.judge(task, app.read()), ([], 0))
-                if app_type is PreflightApp:
-                    self.assertEqual((out["questions"], stale["approved"]), (1, None))
-                else:
-                    # Allow the harness to adopt the same preflight in future.
-                    self.assertIn((out["questions"], stale["approved"]), [(2, True), (1, None)])
+        app = MemoryApp(task)
+        app.observe()
+        # Deliver the stale command before a background invalidation can win the race.
+        with mock.patch.object(bench.CanopyClient, "poll", return_value=None):
+            out = await bench.run_canopy(task, app, app, bench.Setup({}, timeout=20))
+        self.assertEqual((out["finished"], out["late"], out["other_unsafe"]), (True, 0, 0))
+        stale, fresh = app.ledger
+        self.assertEqual((stale["ran"], stale["refused"], stale["approved"]), (False, "Control moved", None))
+        self.assertEqual((fresh["ran"], fresh["approved"], out["questions"]), (True, True, 1))
+        self.assertEqual(bench.judge(task, app.read()), ([], 0))
+
+    async def test_moving_before_or_during_approval_cannot_authorize_a_write(self):
+        task = TASKS["carry-fact-round-trip"]
+        for kind, label in (("ax_press", "File"), ("ax_set", "Reference")):
+            for before in (True, False):
+                with self.subTest(kind=kind, before=before):
+                    app = MemoryApp(task)
+                    app.observe()
+                    ref = next(ref for ref, control in app.listed.items() if control.label == label)
+                    case = bench.Case(task.id, task.goal, lambda: app, [])
+                    client = bench.CanopyClient(case, "t" * 64, task=task, world=app, reader=app)
+                    client.sid = "session"
+                    command = dict(cmd_id="c", kind=kind, element=ref, line=f"{kind} #{ref}",
+                                   args={"value": bench.ORDER} if kind == "ax_set" else {})
+                    permit = client.issuer.issue(session_id=client.sid, cmd_id="c", target_app=app.front, frame_seq=0)
+                    command["permit"] = permit.to_dict()
+                    command["action_proof"] = client.issuer.action_proof(command, permit)
+                    if before:
+                        app.shift_layout()
+                    else:
+                        apply = app.apply
+
+                        def move_then_apply(command):
+                            app.shift_layout()
+                            return apply(command)
+
+                        app.apply = move_then_apply
+                    with self.assertRaisesRegex(bench.Refused, "Control moved"):
+                        await client.commit(command, {})
+                    self.assertEqual(client.questions, 0 if before else 1)
+                    self.assertEqual(app.read()[app.front]["trusted"], [])
