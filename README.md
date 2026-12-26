@@ -99,11 +99,6 @@ Direct commands (`open Safari`, window placement, scrolling, exact typing) run l
 | **Review** | Inspect a proposed change and target before choosing **Allow** or **Don't allow**. |
 | **Undo** | Request restoration for eligible verified window geometry changes. Content edits and app launches do not have general undo. |
 
-<p align="center">
-  <img src="website/assets/tour/workspace-sidebar-dark.png" width="900" alt="Canopy workspace with a searchable conversation list, written replies about a garden walk, and a new draft in Preview mode.">
-</p>
-<p align="center"><em>Use the workspace to draft requests and return to earlier conversations.</em></p>
-
 ### Act flows
 
 Supported Act paths include verified scrolling and conditional edit review in Canopy's own panel. After you choose **Allow**, Canopy rechecks the target before editing.
