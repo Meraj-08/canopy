@@ -640,5 +640,115 @@ class EveryRoute(unittest.IsolatedAsyncioTestCase):
         self.assertNotIsInstance(seen[0], FrameSequence)
 
 
+class DuringAction(VisionFixture):
+    async def dispatch(self):
+        self.decide = lambda shown: "ax_press #1" if shown[-1] == jpeg("start") else "pause"
+        await self.connect(CAPABILITIES + ["vision.action.v1"])
+        self.observe(1, "start")
+        self.submit("input.text.append", text="Press Next")
+        self.command = (await self.read("action.execute")).data["cmd_id"]
+        self.arrived.clear()
+
+    async def test_changed_picture_pauses_before_receipt(self):
+        await self.dispatch()
+        self.assertEqual(await self.later(2, "warning", 1, cmd_id="wrong"), "action_pending")
+        self.assertIsNone(await self.later(2, "warning", 1, cmd_id=self.command))
+        pause = await self.read("action.pause")
+        self.assertEqual(pause.data, {"cmd_id": self.command, "seq": 2})
+        self.assertFalse(self.session.desktop.pending[1].done())
+        self.assertEqual((self.session.observation_id, self.session.latest_frame_seq), (1, 1))
+        self.assertEqual([p for _, p in pictures(self.bodies[1])], [jpeg("start"), jpeg("warning")])
+        self.assertEqual(len(self.bodies), 2)
+
+    async def test_subscription_compares_the_same_two_frames(self):
+        host = AsyncMock()
+        host.__aenter__.return_value = host
+        host.complete.side_effect = ["ax_press #1", "pause"]
+        self.enterContext(patch("canopy_brain.subscription.open_adapter", return_value=host))
+        self.enterContext(patch.object(SubscriptionPlannerAdapter, "_check", AsyncMock()))
+        await self.connect(CAPABILITIES + ["vision.action.v1"])
+        self.session.router.select_subscription([parse_provider_spec("codex-acp:model")])
+        self.observe(1, "start", sharing={"openai": {"text": True, "pictures": True}})
+        self.submit("input.text.append", text="Press Next")
+        command = (await self.read("action.execute")).data["cmd_id"]
+        self.assertIsNone(await self.later(2, "warning", 1, cmd_id=command))
+        self.assertEqual((await self.read("action.pause")).data["seq"], 2)
+        self.assertEqual(host.complete.await_args.kwargs["images"], [jpeg("start"), jpeg("warning")])
+
+    async def test_pair_must_fit_the_history_limit(self):
+        await self.dispatch()
+        with patch("canopy_brain.capture.vision.MAX_HISTORY_BYTES", len(jpeg("start")) + 1):
+            self.assertEqual(await self.later(2, "warning", 1, cmd_id=self.command), "bad_frame")
+        self.assertEqual(len(self.bodies), 1)
+
+    async def test_latest_only_and_bounded(self):
+        await self.dispatch()
+        self.release.clear()
+        self.assertIsNone(await self.later(2, "warning", 1, cmd_id=self.command))
+        await asyncio.wait_for(self.arrived.wait(), 2)
+        for seq in range(3, 6):
+            self.assertIsNone(await self.later(seq, str(seq), 1, cmd_id=self.command))
+        self.assertEqual(await self.later(6, "overflow", 1, cmd_id=self.command), "frame_limit")
+        self.release.set()
+        self.assertEqual((await self.read("action.pause")).data["seq"], 5)
+        self.assertEqual(len(self.bodies), 3)
+
+    async def test_model_input_is_never_dispatched_and_receipt_fences_late_pause(self):
+        await self.dispatch()
+        self.decide = lambda shown: "ax_press #1" if shown[-1] == jpeg("busy") else "pause"
+        self.assertIsNone(await self.later(3, "busy", 1, cmd_id=self.command))
+        await asyncio.wait_for(self.arrived.wait(), 2)
+        self.assertEqual(await self.later(2, "old", 1, cmd_id=self.command), "stale_frame")
+        self.arrived.clear()
+        self.release.clear()
+        self.assertIsNone(await self.later(4, "warning", 1, cmd_id=self.command))
+        await asyncio.wait_for(self.arrived.wait(), 2)
+        self.submit("action.result", cmd_id=self.command, ok=False, verified=False, dispatch_certainty="possibly_sent")
+        await self.settle(lambda: self.session.action_vision is None)
+        self.release.set()
+        await self.settle(lambda: not self.session.planner_producers)
+        while not self.socket.sent.empty():
+            self.assertNotIn(self.socket.sent.get_nowait().type, ("action.pause", "action.execute"))
+
+    async def test_post_action_observation_supersedes_inflight_reasoning(self):
+        await self.dispatch()
+        self.release.clear()
+        self.assertIsNone(await self.later(2, "warning", 1, cmd_id=self.command))
+        await asyncio.wait_for(self.arrived.wait(), 2)
+        watch = self.session.action_vision
+        self.observe(3, "settled", cmd_id=self.command)
+        await self.settle(watch.worker.done)
+        self.assertFalse(watch.paused)
+        self.assertEqual((self.session.observation_id, self.session.latest_frame_seq), (2, 3))
+        self.decide = lambda shown: "wait 1500"
+        self.release.set()
+        self.submit("action.result", cmd_id=self.command, ok=True, verified=False, evidence="Pressed once.",
+                    dispatch_certainty="dispatched", change_observed=True)
+        await self.settle(lambda: len(self.bodies) == 3)
+        self.assertEqual([p for _, p in pictures(self.bodies[2])], [jpeg("start"), jpeg("settled")])
+
+    async def test_capture_hold_erases_mailbox_and_fences_pending_reply(self):
+        await self.dispatch()
+        self.release.clear()
+        self.assertIsNone(await self.later(2, "warning", 1, cmd_id=self.command))
+        await asyncio.wait_for(self.arrived.wait(), 2)
+        watch = self.session.action_vision
+        self.session.hold_capture()
+        await self.settle(watch.worker.done)
+        self.assertIsNone(watch.latest)
+        self.assertFalse(watch.paused)
+        self.assertEqual(await self.later(3, "private", 1, cmd_id=self.command), "capture_blocked")
+        self.assertEqual(len(self.bodies), 2)
+
+    async def test_stop_cancels_inflight_request(self):
+        await self.dispatch()
+        self.release.clear()
+        self.assertIsNone(await self.later(2, "warning", 1, cmd_id=self.command))
+        await asyncio.wait_for(self.arrived.wait(), 2)
+        self.submit("task.dismiss")
+        await self.settle(lambda: not self.session.planner_producers and self.session.action_vision is None)
+        self.assertIsNone(self.session.latest_frame_jpeg)
+
+
 if __name__ == "__main__":
     unittest.main()
