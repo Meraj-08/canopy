@@ -207,6 +207,32 @@ struct ScreenReadingTests {
         #expect(found.lines.count == AXScreenReading<Int>.lineLimit && found.status == .partial)
     }
 
+    /// One line over the helper's limit would cost every other line, including one the approval gate needs.
+    @Test func stackedMarksCannotPushTextPastWhatTheHelperAccepts() throws {
+        let marks = "a" + String(repeating: "\u{301}", count: 30)
+        let long = String(repeating: marks + " ", count: 200)
+        let window = FakeWindow()
+        let table = window.add("AXTable", in: 0)
+        for _ in 0..<2 {
+            let row = window.add("AXRow", "Lunch", in: table)
+            window.add("AXStaticText", value: long, in: row)
+        }
+        window.add("AXStaticText", value: long, in: 0)
+        window.add("AXStaticText", value: "Weather", in: 0)
+        let found = window.read()
+        #expect(found.reading.lines.count == 2 && found.reading.lines.last == "Weather")
+        #expect(found.reading.lines.allSatisfy { $0.unicodeScalars.count <= AXScreenReadingLimits.lineScalars })
+        #expect(found.rows.allSatisfy { !$0.detail.isEmpty && $0.detail.unicodeScalars.count <= AXScreenReadingLimits.detailScalars })
+        let twins = try #require(AXScreenReading.twins(found.rows, complete: true)["Lunch"])
+        #expect(twins.members.allSatisfy { ($0.context ?? "").unicodeScalars.count <= AXScreenReadingLimits.contextScalars && $0.context?.isEmpty == false })
+        #expect("héllo".prefix(3, scalars: 10) == "hél" && "abc".prefix(9, scalars: 2) == "ab")
+        #expect((marks + "b").prefix(9, scalars: 5).isEmpty) // Never half a character.
+
+        let python = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appending(path: "../../brain/src/canopy_brain/screen_reading.py"), encoding: .utf8)
+        #expect(python.contains("len(line) > \(AXScreenReadingLimits.lineScalars) "))
+    }
+
     @Test func codesAndSecretsHideRowsAndText() {
         for texts in [["Your code is 482913"], ["Your code is", "482913"], ["password: example"], ["PIN 4821"]] {
             let window = FakeWindow()

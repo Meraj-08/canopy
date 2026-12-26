@@ -271,7 +271,7 @@ struct AXWindowScan<Node: Hashable> {
             guard !line.isEmpty, line.count <= 512, ActionRisk.normalized(line) != ActionRisk.normalized(name),
                   !ActionRisk.words(line).isEmpty, !ActionRisk.disguised(line), !AXControlPolicy.humanCheck(in: line),
                   WindowCaptureScope.allowsText(line) else { return nil }
-            return String(line.prefix(80))
+            return line.prefix(80, scalars: AXScreenReadingLimits.contextScalars)
         }
         for ancestor in (chains[node] ?? []).dropFirst() {
             guard holders[ancestor] == 1 else { return nil }
