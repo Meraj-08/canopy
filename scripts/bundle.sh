@@ -10,7 +10,6 @@ METADATA_ONLY=0
 OPTIONAL_FIELDNOTES=0
 MODE="build" # build | verify-only | dry-run
 JSON_OUTPUT=0
-SWIFT_JOBS="${CANOPY_SWIFT_JOBS:-1}"
 REQUIRE_PYTHON=0
 STAGE_BRAIN="${CANOPY_STAGE_BRAIN:-0}"
 CHECK_NOTARY=0
@@ -67,7 +66,6 @@ Options:
   -h, --help            Show this help message.
 
 Environment variables:
-  CANOPY_SWIFT_JOBS          Swift build concurrency (default: 1).
   CANOPY_SIGN_IDENTITY       Signing identity (default: "-" for ad-hoc).
   CANOPY_BUNDLE_ID_PREFIX    Bundle identifier prefix (default: "dev.canopy").
   CANOPY_APP_VERSION         CFBundleShortVersionString & runtime manifest version (default: "0.1").
@@ -82,11 +80,6 @@ Environment variables:
   CANOPY_WHISPER_VERSION     Optional version string recorded in whisper-helper-manifest.json.
   CANOPY_WHISPER_COMMIT      Optional source commit recorded in whisper-helper-manifest.json.
 USAGE
-}
-
-[[ "$SWIFT_JOBS" =~ ^[1-9][0-9]*$ ]] || {
-    echo "CANOPY_SWIFT_JOBS must be a positive integer" >&2
-    exit 2
 }
 
 while [[ $# -gt 0 ]]; do
@@ -1499,8 +1492,8 @@ fi
 cd "$REPO_ROOT"
 check_build_disk_space "$BUNDLE_DIR" || { emit_report; exit 1; }
 classify_signing_identity "$SIGN_IDENTITY" "configured"
-swift build -c release -j "$SWIFT_JOBS"
-bin="$(swift build -c release -j "$SWIFT_JOBS" --show-bin-path)"
+swift build -c release
+bin="$(swift build -c release --show-bin-path)"
 for name in Canopy FieldNotes; do
     bundle="$BUNDLE_DIR/$name.app"
     mkdir -p "$bundle/Contents/MacOS"
