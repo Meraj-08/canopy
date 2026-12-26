@@ -1,0 +1,15 @@
+{
+  "schema": "canopy.offline-language-acceptance.v1",
+  "evidence_class": "offline_transcript",
+  "real_speakers_tested": false,
+  "fixtures": ["english.json", "hindi.json", "hinglish.json"],
+  "required_languages": ["en", "hi", "hinglish"],
+  "required_categories_per_language": [
+    "wake_command",
+    "correction",
+    "stop",
+    "literal_stop",
+    "false_positive",
+    "noisy_transcript"
+  ]
+}

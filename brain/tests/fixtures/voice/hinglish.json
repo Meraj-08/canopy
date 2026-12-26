@@ -1,0 +1,64 @@
+{
+  "schema": "canopy.offline-voice-transcripts.v1",
+  "language": "hinglish",
+  "evidence_class": "offline_transcript",
+  "real_speakers_tested": false,
+  "cases": [
+    {
+      "id": "hinglish-command-open",
+      "category": "wake_command",
+      "condition": "clean",
+      "transcript": "Canopy, Notes kholo.",
+      "context": {},
+      "expected": {"kind": "desktop_command", "language": "hinglish", "reason": "desktop_command", "payload": "Notes kholo."}
+    },
+    {
+      "id": "hinglish-correction-date",
+      "category": "correction",
+      "condition": "clean",
+      "transcript": "Canopy, Friday kar do.",
+      "context": {"active_goal": true},
+      "expected": {"kind": "goal_correction", "language": "hinglish", "reason": "date_correction", "payload": "Friday"}
+    },
+    {
+      "id": "hinglish-stop-final",
+      "category": "stop",
+      "condition": "clean",
+      "transcript": "ruko.",
+      "context": {},
+      "expected": {"kind": "urgent_stop", "language": "hinglish", "reason": "urgent_stop", "payload": null}
+    },
+    {
+      "id": "hinglish-stop-literal",
+      "category": "literal_stop",
+      "condition": "clean",
+      "transcript": "Canopy, likho ruko.",
+      "context": {"focused_editor": "fixture:editor"},
+      "expected": {"kind": "dictation", "language": "hinglish", "reason": "explicit_dictation", "payload": "ruko."}
+    },
+    {
+      "id": "hinglish-code-switch-read",
+      "category": "code_switching",
+      "condition": "clean",
+      "transcript": "Canopy, payment receipt dikhao.",
+      "context": {},
+      "expected": {"kind": "desktop_command", "language": "hinglish", "reason": "desktop_command", "payload": "payment receipt dikhao."}
+    },
+    {
+      "id": "hinglish-conversational-stop-false-positive",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "She said ruko.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "voice_gate_closed", "payload": null}
+    },
+    {
+      "id": "hinglish-noisy-command",
+      "category": "noisy_transcript",
+      "condition": "noisy",
+      "transcript": "Canopy, [noise] Notes kholo.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "uncertain_transcript", "payload": null}
+    }
+  ]
+}

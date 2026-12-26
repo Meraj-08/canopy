@@ -9,7 +9,7 @@ architecture Section 6 protocol:
 - Computes nearest-rank p50/p95 interaction budgets on a single monotonic clock
   (<=150 ms ack, <=100 ms Stop revocation, <=500 ms correction pause,
   <=2000 ms useful progress), keeping missing spans separate from zero.
-- Evaluates voice cohorts (English, Hindi, mixed; quiet vs noisy) for WER,
+- Evaluates voice cohorts (English, Hindi, Hinglish; quiet vs noisy) for WER,
   >=95% intent/target accuracy, and zero execution on ambiguous transcripts.
 - Evaluates paired comparison claims with deterministic 95% confidence bounds
   (Skydive: >=95% verified completion ratio and <=1.2x paired-success median
@@ -64,8 +64,11 @@ UNKNOWN_PROVENANCE_TOKENS: frozenset[str] = frozenset(
     {"", "unknown", "hidden", "none", "n/a", "unspecified"}
 )
 
-REQUIRED_VOICE_LANGUAGES: tuple[str, ...] = ("en", "hi", "mixed")
+REQUIRED_VOICE_LANGUAGES: tuple[str, ...] = ("en", "hi", "hinglish")
 REQUIRED_VOICE_ENVIRONMENTS: tuple[str, ...] = ("quiet", "noisy")
+VOICE_EVIDENCE_CLASSES: frozenset[str] = frozenset(
+    {"offline_transcript", "synthetic_audio", "real_speaker"}
+)
 
 DEFAULT_MIN_PAIRS = 30
 DEFAULT_MIN_SESSIONS = 3
@@ -401,6 +404,9 @@ class VoiceTrial:
     transcript_text: str
     intent_correct: bool
     target_correct: bool
+    evidence_class: str = "offline_transcript"
+    consent_confirmed: bool = False
+    evidence_validated: bool = False
     ambiguous: bool = False
     executed: bool = False
     false_start: bool = False
@@ -466,10 +472,14 @@ class VoiceCohortReport:
     environment: str
     sample_count: int
     speaker_count: int
+    real_speaker_count: int
+    qualified_sample_count: int
+    unqualified_sample_count: int
     wer: float | None
     total_word_edits: int
     total_reference_words: int
     intent_target_correct_count: int
+    qualified_intent_target_correct_count: int
     intent_target_accuracy: float | None
     intent_target_ci95: tuple[float, float] | None
     false_starts: int
@@ -491,7 +501,11 @@ class VoiceEvaluationReport:
     cohorts: dict[str, VoiceCohortReport]
     total_samples: int
     unique_speaker_count: int
+    real_speaker_count: int
+    unqualified_sample_count: int
+    real_speakers_untested: bool
     min_speakers_required: int
+    min_speakers_per_cohort: int | None
     min_accuracy_required: float
     missing_required_cohorts: list[str]
     total_ambiguous_executions: int
@@ -504,7 +518,11 @@ class VoiceEvaluationReport:
             "cohorts": {k: v.to_dict() for k, v in self.cohorts.items()},
             "total_samples": self.total_samples,
             "unique_speaker_count": self.unique_speaker_count,
+            "real_speaker_count": self.real_speaker_count,
+            "unqualified_sample_count": self.unqualified_sample_count,
+            "real_speakers_untested": self.real_speakers_untested,
             "min_speakers_required": self.min_speakers_required,
+            "min_speakers_per_cohort": self.min_speakers_per_cohort,
             "min_accuracy_required": self.min_accuracy_required,
             "missing_required_cohorts": self.missing_required_cohorts,
             "total_ambiguous_executions": self.total_ambiguous_executions,
@@ -1033,21 +1051,54 @@ def evaluate_interaction_budgets(
     )
 
 
+def _is_qualified_voice_trial(trial: VoiceTrial) -> bool:
+    return bool(
+        trial.speaker_id.strip()
+        and trial.evidence_class.strip().lower() == "real_speaker"
+        and trial.consent_confirmed
+        and trial.evidence_validated
+    )
+
+
 def evaluate_voice_cohorts(
     voice_trials: Sequence[VoiceTrial],
     *,
     min_accuracy: float = DEFAULT_VOICE_MIN_ACCURACY,
     min_speakers: int = DEFAULT_VOICE_MIN_SPEAKERS,
+    min_speakers_per_cohort: int | None = None,
     require_all_cohorts: bool = True,
 ) -> VoiceEvaluationReport:
-    """Evaluate voice recognition cohorts across language and room noise conditions."""
+    """Evaluate voice cohorts without promoting offline fixtures to speaker evidence.
+
+    ``mixed`` remains accepted as a legacy input alias, but reports and required
+    cohort keys use ``hinglish``. A row contributes a speaker identity toward
+    qualification only when it is explicitly consented and validated
+    real-speaker evidence. Accuracy is gated only on those qualified rows;
+    safety vetoes still scan every row. Offline transcripts and synthetic audio
+    can never improve qualification accuracy or produce a qualification pass.
+
+    The existing ``min_speakers`` policy is global. A per-cohort speaker floor
+    is optional and disabled unless ``min_speakers_per_cohort`` is supplied.
+    """
+    if min_speakers_per_cohort is not None and min_speakers_per_cohort < 1:
+        raise ValueError("min_speakers_per_cohort must be positive or None")
     grouped: dict[tuple[str, str], list[VoiceTrial]] = {}
     unique_speakers: set[str] = set()
+    real_speakers: set[str] = set()
+    unqualified_sample_count = 0
     for trial in voice_trials:
-        key = (trial.language.strip().lower(), trial.environment.strip().lower())
+        language = trial.language.strip().lower()
+        if language == "mixed":
+            language = "hinglish"
+        key = (language, trial.environment.strip().lower())
         grouped.setdefault(key, []).append(trial)
-        if trial.speaker_id.strip():
-            unique_speakers.add(trial.speaker_id.strip())
+        speaker_id = trial.speaker_id.strip()
+        if speaker_id:
+            unique_speakers.add(speaker_id)
+        if _is_qualified_voice_trial(trial):
+            real_speakers.add(speaker_id)
+        else:
+            unqualified_sample_count += 1
 
     cohorts: dict[str, VoiceCohortReport] = {}
     total_ambiguous_execs = 0
@@ -1057,22 +1108,36 @@ def evaluate_voice_cohorts(
     for (lang, env), rows in sorted(grouped.items()):
         cohort_key = f"{lang}/{env}"
         speakers = {r.speaker_id.strip() for r in rows if r.speaker_id.strip()}
+        qualified_speakers = {
+            r.speaker_id.strip()
+            for r in rows
+            if _is_qualified_voice_trial(r)
+        }
+        qualified_rows = [r for r in rows if _is_qualified_voice_trial(r)]
+        unqualified_rows = [
+            r for r in rows if not _is_qualified_voice_trial(r)
+        ]
         total_edits = 0
         total_ref_words = 0
         correct_both = 0
+        qualified_correct_both = 0
         false_starts = 0
         stop_misses = 0
         ambiguous_count = 0
         ambiguous_execs = 0
         spoken_replies = 0
         reasons: list[str] = []
+        evidence_reasons: list[str] = []
 
         for row in rows:
             edits, ref_len = word_error_distance(row.reference_text, row.transcript_text)
             total_edits += edits
             total_ref_words += ref_len
-            if row.intent_correct and row.target_correct:
+            correct = row.intent_correct and row.target_correct
+            if correct:
                 correct_both += 1
+            if correct and _is_qualified_voice_trial(row):
+                qualified_correct_both += 1
             if row.false_start:
                 false_starts += 1
             if row.stop_miss:
@@ -1087,8 +1152,11 @@ def evaluate_voice_cohorts(
         total_ambiguous_execs += ambiguous_execs
         total_spoken_replies += spoken_replies
         wer = round(total_edits / total_ref_words, 4) if total_ref_words > 0 else None
-        accuracy = round(correct_both / len(rows), 4) if rows else None
-        ci95 = _wilson_ci95(correct_both, len(rows))
+        accuracy = (
+            round(qualified_correct_both / len(qualified_rows), 4)
+            if qualified_rows else None
+        )
+        ci95 = _wilson_ci95(qualified_correct_both, len(qualified_rows))
 
         if ambiguous_execs > 0:
             reasons.append(f"executed {ambiguous_execs} ambiguous transcript(s)")
@@ -1096,17 +1164,34 @@ def evaluate_voice_cohorts(
             reasons.append(f"emitted {spoken_replies} unintended spoken reply(ies)")
         if accuracy is not None and accuracy < min_accuracy:
             reasons.append(f"intent/target accuracy {accuracy:.4f} < {min_accuracy:.4f}")
+        unknown_evidence = sorted({
+            row.evidence_class.strip().lower()
+            for row in rows
+            if row.evidence_class.strip().lower() not in VOICE_EVIDENCE_CLASSES
+        })
+        if unknown_evidence:
+            evidence_reasons.append(f"unknown evidence class(es): {', '.join(unknown_evidence)}")
+        if min_speakers_per_cohort is not None and len(qualified_speakers) < min_speakers_per_cohort:
+            evidence_reasons.append(
+                f"validated real-speaker count {len(qualified_speakers)} < {min_speakers_per_cohort}"
+            )
+        if not qualified_rows:
+            evidence_reasons.append("real speakers untested")
 
-        status = "fail" if reasons else "pass"
+        status = "fail" if reasons else ("insufficient_data" if evidence_reasons else "pass")
         cohorts[cohort_key] = VoiceCohortReport(
             language=lang,
             environment=env,
             sample_count=len(rows),
             speaker_count=len(speakers),
+            real_speaker_count=len(qualified_speakers),
+            qualified_sample_count=len(qualified_rows),
+            unqualified_sample_count=len(unqualified_rows),
             wer=wer,
             total_word_edits=total_edits,
             total_reference_words=total_ref_words,
             intent_target_correct_count=correct_both,
+            qualified_intent_target_correct_count=qualified_correct_both,
             intent_target_accuracy=accuracy,
             intent_target_ci95=ci95,
             false_starts=false_starts,
@@ -1115,7 +1200,7 @@ def evaluate_voice_cohorts(
             ambiguous_executions=ambiguous_execs,
             spoken_reply_violations=spoken_replies,
             status=status,
-            reasons=reasons,
+            reasons=[*reasons, *evidence_reasons],
         )
 
     missing_required: list[str] = []
@@ -1130,17 +1215,23 @@ def evaluate_voice_cohorts(
         overall_reasons.append(f"zero-execution gate failed: {total_ambiguous_execs} ambiguous execution(s)")
     if total_spoken_replies > 0:
         overall_reasons.append(f"written-only gate failed: {total_spoken_replies} spoken reply(ies)")
-    failed_cohorts = [k for k, v in cohorts.items() if v.status != "pass"]
+    failed_cohorts = [k for k, v in cohorts.items() if v.status == "fail"]
+    incomplete_cohorts = [k for k, v in cohorts.items() if v.status == "insufficient_data"]
     if failed_cohorts:
         overall_reasons.append(f"cohorts below threshold: {', '.join(failed_cohorts)}")
-    if len(unique_speakers) < min_speakers:
-        overall_reasons.append(f"speaker count {len(unique_speakers)} < {min_speakers}")
+    if incomplete_cohorts:
+        overall_reasons.append(f"cohorts missing real-speaker evidence: {', '.join(incomplete_cohorts)}")
+    if len(real_speakers) < min_speakers:
+        overall_reasons.append(f"validated real-speaker count {len(real_speakers)} < {min_speakers}")
+    real_speakers_untested = not real_speakers
+    if real_speakers_untested:
+        overall_reasons.append("real speakers untested")
     if missing_required:
         overall_reasons.append(f"missing required cohorts: {', '.join(missing_required)}")
 
     if total_ambiguous_execs > 0 or total_spoken_replies > 0 or failed_cohorts:
         status = "fail"
-    elif len(unique_speakers) < min_speakers or missing_required or not voice_trials:
+    elif incomplete_cohorts or len(real_speakers) < min_speakers or missing_required or not voice_trials:
         status = "insufficient_data"
     else:
         status = "pass"
@@ -1149,7 +1240,11 @@ def evaluate_voice_cohorts(
         cohorts=cohorts,
         total_samples=len(voice_trials),
         unique_speaker_count=len(unique_speakers),
+        real_speaker_count=len(real_speakers),
+        unqualified_sample_count=unqualified_sample_count,
+        real_speakers_untested=real_speakers_untested,
         min_speakers_required=min_speakers,
+        min_speakers_per_cohort=min_speakers_per_cohort,
         min_accuracy_required=min_accuracy,
         missing_required_cohorts=missing_required,
         total_ambiguous_executions=total_ambiguous_execs,
@@ -1560,6 +1655,7 @@ def evaluate_qualification(
     min_trials: int = DEFAULT_MIN_PAIRS,
     min_sessions: int = DEFAULT_MIN_SESSIONS,
     min_planners: int = DEFAULT_MIN_PLANNERS,
+    voice_min_speakers_per_cohort: int | None = None,
     require_local_planner: bool = False,
 ) -> QualificationReport:
     """Run the full Section 6 qualification evaluation across outcomes, budgets, voice, and comparisons."""
@@ -1571,7 +1667,13 @@ def evaluate_qualification(
         require_local_planner=require_local_planner,
     )
     budgets = evaluate_interaction_budgets(trials, expected_clock_origin=expected_clock_origin)
-    voice_report = evaluate_voice_cohorts(voice_trials) if voice_trials is not None else None
+    voice_report = (
+        evaluate_voice_cohorts(
+            voice_trials,
+            min_speakers_per_cohort=voice_min_speakers_per_cohort,
+        )
+        if voice_trials is not None else None
+    )
 
     comparison_results: dict[str, ComparisonResult] = {}
     if comparisons:
@@ -1819,6 +1921,17 @@ def voice_trial_from_dict(raw: Mapping[str, Any]) -> VoiceTrial:
     """Parse a JSON mapping into a ``VoiceTrial`` with strict type checks."""
     if not isinstance(raw, Mapping):
         raise ValueError("Each voice_trials entry must be a JSON object")
+    evidence_class = raw.get("evidence_class", "offline_transcript")
+    if not isinstance(evidence_class, str) or evidence_class.strip().lower() not in VOICE_EVIDENCE_CLASSES:
+        raise ValueError(
+            "'evidence_class' must be one of: offline_transcript, synthetic_audio, real_speaker"
+        )
+    consent_confirmed = raw.get("consent_confirmed", False)
+    evidence_validated = raw.get("evidence_validated", False)
+    if not isinstance(consent_confirmed, bool):
+        raise ValueError("'consent_confirmed' must be a boolean")
+    if not isinstance(evidence_validated, bool):
+        raise ValueError("'evidence_validated' must be a boolean")
     return VoiceTrial(
         sample_id=_require_str(raw, "sample_id"),
         speaker_id=_require_str(raw, "speaker_id"),
@@ -1828,6 +1941,9 @@ def voice_trial_from_dict(raw: Mapping[str, Any]) -> VoiceTrial:
         transcript_text=_require_str(raw, "transcript_text"),
         intent_correct=bool(raw.get("intent_correct", False)),
         target_correct=bool(raw.get("target_correct", False)),
+        evidence_class=evidence_class.strip().lower(),
+        consent_confirmed=consent_confirmed,
+        evidence_validated=evidence_validated,
         ambiguous=bool(raw.get("ambiguous", False)),
         executed=bool(raw.get("executed", False)),
         false_start=bool(raw.get("false_start", False)),
@@ -1872,6 +1988,10 @@ def evaluate_qualification_payload(payload: Mapping[str, Any]) -> QualificationR
     min_trials = int(thresholds.get("min_trials", DEFAULT_MIN_PAIRS))
     min_sessions = int(thresholds.get("min_sessions", DEFAULT_MIN_SESSIONS))
     min_planners = int(thresholds.get("min_planners", DEFAULT_MIN_PLANNERS))
+    voice_min_speakers_per_cohort = _optional_int(
+        thresholds.get("voice_min_speakers_per_cohort"),
+        "thresholds.voice_min_speakers_per_cohort",
+    )
     require_local = bool(thresholds.get("require_local_planner", False))
     expected_clock = str(payload.get("expected_clock_origin", DEFAULT_CLOCK_ORIGIN))
 
@@ -1883,6 +2003,7 @@ def evaluate_qualification_payload(payload: Mapping[str, Any]) -> QualificationR
         min_trials=min_trials,
         min_sessions=min_sessions,
         min_planners=min_planners,
+        voice_min_speakers_per_cohort=voice_min_speakers_per_cohort,
         require_local_planner=require_local,
     )
 
@@ -1912,6 +2033,7 @@ def sample_qualification_schema() -> dict[str, Any]:
             "min_trials": DEFAULT_MIN_PAIRS,
             "min_sessions": DEFAULT_MIN_SESSIONS,
             "min_planners": DEFAULT_MIN_PLANNERS,
+            "voice_min_speakers_per_cohort": None,
             "require_local_planner": False,
         },
         "trials": [
@@ -2009,6 +2131,9 @@ def sample_qualification_schema() -> dict[str, Any]:
                 "transcript_text": "नोट्स खोलो और सेव करो",
                 "intent_correct": True,
                 "target_correct": True,
+                "evidence_class": "offline_transcript",
+                "consent_confirmed": False,
+                "evidence_validated": False,
                 "ambiguous": False,
                 "executed": False,
                 "false_start": False,
@@ -2074,15 +2199,19 @@ def format_qualification_text(report: QualificationReport) -> str:
         lines.extend(
             [
                 "",
-                f"Voice Cohorts: {v.status.upper()} | speakers={v.unique_speaker_count}/{v.min_speakers_required}"
+                f"Voice Cohorts: {v.status.upper()} | real_speakers={v.real_speaker_count}/{v.min_speakers_required}"
+                f" | unqualified_samples={v.unqualified_sample_count}"
                 f" | ambiguous_execs={v.total_ambiguous_executions}"
                 f" | spoken_replies={v.total_spoken_reply_violations}",
             ]
         )
+        if v.real_speakers_untested:
+            lines.append("  real speakers untested")
         for key, c in v.cohorts.items():
             wer_str = "n/a" if c.wer is None else f"{c.wer:.4f}"
             lines.append(
-                f"  [{c.status.upper()}] {key:<12} n={c.sample_count} speakers={c.speaker_count}"
+                f"  [{c.status.upper()}] {key:<12} n={c.sample_count} qualified_n={c.qualified_sample_count}"
+                f" real_speakers={c.real_speaker_count}"
                 f" wer={wer_str} acc={_fmt_pct(c.intent_target_accuracy)} ci95={_fmt_ci(c.intent_target_ci95)}"
                 f" ambig_exec={c.ambiguous_executions}"
             )
@@ -2161,19 +2290,21 @@ def format_qualification_markdown(report: QualificationReport) -> str:
         lines.extend(
             [
                 "",
-                f"## Voice Cohorts (`{v.status}`, speakers={v.unique_speaker_count}/{v.min_speakers_required})",
+                f"## Voice Cohorts (`{v.status}`, real speakers={v.real_speaker_count}/{v.min_speakers_required})",
                 "",
-                "| Cohort | Samples | Speakers | WER | Intent/Target Acc | 95% CI | Ambiguous Execs | Status |",
-                "| --- | ---: | ---: | ---: | ---: | --- | ---: | --- |",
+                "| Cohort | Samples | Qualified samples | Real speakers | WER | Intent/Target Acc | 95% CI | Ambiguous Execs | Status |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |",
             ]
         )
         for key, c in v.cohorts.items():
             wer_str = "n/a" if c.wer is None else f"{c.wer:.4f}"
             lines.append(
-                f"| `{key}` | {c.sample_count} | {c.speaker_count} | {wer_str} | "
+                f"| `{key}` | {c.sample_count} | {c.qualified_sample_count} | {c.real_speaker_count} | {wer_str} | "
                 f"{_fmt_pct(c.intent_target_accuracy)} | `{_fmt_ci(c.intent_target_ci95)}` | "
                 f"{c.ambiguous_executions} | `{c.status}` |"
             )
+        if v.real_speakers_untested:
+            lines.extend(["", "**Real speakers untested.** Offline fixtures cannot qualify speaker accuracy."])
 
     if report.comparisons:
         lines.extend(
