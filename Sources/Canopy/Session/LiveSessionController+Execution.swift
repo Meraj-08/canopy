@@ -19,6 +19,72 @@ extension LiveSessionController {
         return true
     }
 
+    /// Subscribe before the executor can write. Only pixels captured after a committed write
+    /// can be sent, and they never become the target of a subsequent command.
+    private func observeAction(_ action: DesktopAction, on conn: BrainConnection, executor: DesktopActionExecutor,
+                               probe: WindowPlanProbe?, previousWrite: Double?) -> ActionVisionWatch? {
+        guard continuousVision, let actionProbe = probe, !external, lesson == nil, activeMode == .drive,
+              action.kind != "inspect", let stream = windowStream, let scope = executor.visualScopeID,
+              let gate = authority, let revision = gate.activeRevision else { return nil }
+        let watch = ActionVisionWatch()
+        let actionGeneration = generation
+        let media = mediaGeneration
+        let valid: @MainActor @Sendable () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.connection === conn && self.authority === gate && gate.activeRevision == revision &&
+                self.generation == actionGeneration && self.mediaGeneration == media &&
+                self.windowStream === stream && self.taskStarted && self.nativeActionPending &&
+                self.pendingApproval == nil && self.picturesAllowed && self.screenCaptureEnabled &&
+                self.preferences.effective.driveConsent && !executor.captureHeld &&
+                stream.owns(actionProbe) && stream.consentIsCurrent && !self.stopIfSharingWithdrawn()
+        }
+        let canShare = executor.actionFrameCheck(stream: stream)
+        let updates = stream.observationUpdates()
+        watch.task = Task { [weak self, weak watch] in
+            guard await conn.supportsActionVision else { return }
+            var probe = actionProbe
+            var remaining = 4
+            for await update in updates {
+                guard !Task.isCancelled, case .freshSnapshot = update else { return }
+                guard let write = gate.lastWriteTimestamp, write != previousWrite, valid(),
+                      let frame = stream.latest(), frame.timestamp >= write, probe.isReplaced(by: frame),
+                      canShare(frame), stream.isCurrent(frame)
+                else { continue }
+                probe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
+                watch?.sequence = frame.seq
+                watch?.pause = { [weak self, probe] command, seq in
+                    guard command == action.id, probe.sequence == seq, valid(), stream.allowsPlan(probe)
+                    else { return }
+                    self?.emergencyStop(reason: "The window changed during the action. Check it before continuing.",
+                                        interrupted: true)
+                }
+                self?.readGate.pictureSent()
+                do {
+                    try await conn.sendLaterFrame(frame, replacing: actionProbe.sequence, scopeID: scope,
+                        binding: executor.currentCaptureBinding, command: action.id,
+                        feedback: { [weak watch, weak self, weak conn] event in
+                            guard let watch, watch.sequence != nil, let self, let conn else { return false }
+                            switch event {
+                            case .actionPause(let command, let seq):
+                                watch.pause?(command, seq)
+                            case .budgetReservation:
+                                if self.connection === conn { await self.handleServerEvent(event) }
+                            default: return false
+                            }
+                            return true
+                        },
+                        authorized: { [weak watch] in
+                            watch?.sequence == frame.seq && valid() && stream.isCurrent(frame)
+                        })
+                    remaining -= 1
+                    if remaining == 0 { return }
+                    try await Task.sleep(for: VisionFramePump.interval)
+                } catch { return }
+            }
+        }
+        return watch
+    }
+
     func executeServerAction(_ action: DesktopAction) async {
         guard let executor, let conn = connection, let sid = await conn.sessionID,
               connection === conn, !Task.isCancelled else { return }
@@ -72,6 +138,7 @@ extension LiveSessionController {
             nativeActionPending = false
             executor.interruptedEdit = nil
         }
+        let actionProbe = frameProbe
         let hadPicture = continuousVision && frameProbe != nil
         frameProbe = nil
         let refreshPicture = superseded || (action.kind == "inspect" && refreshNeedsPicture)
@@ -154,6 +221,9 @@ extension LiveSessionController {
             if !manipulationPointer {
                 showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
             }
+            let watch = observeAction(action, on: conn, executor: executor, probe: actionProbe,
+                                      previousWrite: previousWrite)
+            defer { watch?.stop() }
             result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         }
         guard correctionPhase == .idle else {
@@ -337,5 +407,18 @@ extension LiveSessionController {
                 evidence: summary
             ))
         }
+    }
+}
+
+/// The socket may deliver a reply after this command or even this task has ended.
+@MainActor private final class ActionVisionWatch {
+    var task: Task<Void, Never>?
+    var sequence: UInt32?
+    var pause: ((String, UInt32) -> Void)?
+
+    func stop() {
+        sequence = nil
+        pause = nil
+        task?.cancel()
     }
 }

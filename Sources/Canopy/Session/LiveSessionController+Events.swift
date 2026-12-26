@@ -134,6 +134,7 @@ extension LiveSessionController {
             plannerSwitch.confirmActive(model)
             recordActiveProvider(model.providerSpec)
 
+        case .actionPause: return // Consumed by the socket reader during execution.
         case .visionFrame: return // Handled first, above.
         case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
         case .appNotesBypassed:

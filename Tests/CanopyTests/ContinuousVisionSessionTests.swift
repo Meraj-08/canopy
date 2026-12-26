@@ -39,13 +39,15 @@ struct ContinuousVisionSessionTests {
         private var surface: CGImage?
         /// Presses that got past every native check, in order.
         private(set) var pressed: [DesktopAction] = []
+        var duringPress: () async -> Void = {}
+        private(set) var pressReturned = false
         /// Runs when a signed action has arrived and the controller has not seen it yet.
         var beforeAction: (DesktopAction) async throws -> Void = { _ in }
         private(set) var problem: (any Error)?
         /// Digests of the pictures the stream published, in order.
         private(set) var shown: [String] = []
 
-        init(url: URL, token: String, received: URL) async throws {
+        init(url: URL, token: String, received: URL, reservations: Bool) async throws {
             self.received = received
             folder = received.deletingLastPathComponent()
             defaults = try #require(UserDefaults(suiteName: domain))
@@ -62,7 +64,8 @@ struct ContinuousVisionSessionTests {
             let connection = BrainConnection(url: url, ownerToken: token, authority: gate)
             // Limited Drive. General Drive needs the real input monitor.
             try await connection.connect(mode: .drive, driveConsent: true, reportTaskStarts: true,
-                                         screenAuthorized: true, localOnly: false, integrationMode: .canopyUsesPlanner)
+                                         screenAuthorized: true, localOnly: false, integrationMode: .canopyUsesPlanner,
+                                         trackReservations: reservations)
             executor = DesktopActionExecutor(ownerToken: token, authority: gate)
             executor.syntheticWindow = .init(target: target, scope: scope, observation: DesktopObservation(
                 bundleID: target.bundle, elements: [
@@ -104,6 +107,8 @@ struct ContinuousVisionSessionTests {
             stream.syntheticStill = { [unowned self] in surface }
             executor.syntheticWindow?.press = { [unowned self] in
                 pressed.append($0)
+                await duringPress()
+                pressReturned = true
                 return .success("Synthetic press")
             }
         }
@@ -440,7 +445,45 @@ struct ContinuousVisionSessionTests {
         }
     }
 
-    private func withFixture(replies: [String] = [], _ body: (Fixture) async throws -> Void) async throws {
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func changedWindowStopsAnExecutingPressBeforeItsReceipt() async throws {
+        try await withFixture(replies: ["hold", "ax_press #1", "compare"], reservations: true) { fixture in
+            var release: CheckedContinuation<Void, Never>?
+            defer { release?.resume() }
+            fixture.duringPress = { await withCheckedContinuation { release = $0 } }
+            try await fixture.start()
+            try await fixture.show(120)
+            try await fixture.until("the signed press is in progress") { release != nil }
+            let gate = try #require(fixture.session.authority)
+            let action = try #require(fixture.pressed.first)
+            // The test uses an isolated broker. Stop must not touch the app's writer lock.
+            fixture.session.grant = nil
+            try await Task.sleep(for: VisionFramePump.interval)
+            try await fixture.show(230)
+            try await fixture.until("the socket revokes the writer") { gate.isRevoked }
+            #expect(!fixture.pressReturned && fixture.pressed.count == 1)
+            #expect(fixture.session.statusLine.contains("window changed during the action"))
+            let log = try fixture.log()
+            let update = try #require(log.last { $0.type == "media.frame.meta" })
+            #expect(update.command == action.id && update.base.map(Int.init) == action.permit?.frameSeq)
+            // Stop may close the stream before show() can copy its final digest. Compare the
+            // exact signed and in-flight pictures recorded at the socket instead.
+            let before = try #require(log.first { $0.seq == update.base && $0.picture != nil }?.picture)
+            let after = try #require(log.first { $0.seq == update.seq && $0.picture != nil }?.picture)
+            #expect(before != after && before == fixture.shown[1])
+            #expect(log.compactMap(\.model).last == [before, after])
+            #expect(!log.contains { $0.type == "action.result" })
+            #expect(log.filter { $0.type == "budget.recorded" }.count >= 3)
+            release?.resume()
+            release = nil
+            try await fixture.until("the cancelled press unwinds") { fixture.pressReturned }
+            #expect(fixture.pressed.count == 1)
+        }
+    }
+
+    private func withFixture(replies: [String] = [], reservations: Bool = false,
+                             _ body: (Fixture) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -472,9 +515,12 @@ struct ContinuousVisionSessionTests {
 
         async def model(request):
             parts = json.loads(request.content)["messages"][0]["content"]
-            record(model=[digest(base64.b64decode(p["source"]["data"])) for p in parts if p["type"] == "image"])
+            images = [digest(base64.b64decode(p["source"]["data"])) for p in parts if p["type"] == "image"]
+            record(model=images)
             seen = pictures
             line = replies.pop(0) if replies else "hold"
+            if line == "compare":
+                line = "pause" if len(images) == 2 and images[0] != images[1] and "action_in_progress" in str(parts) else "wait"
             if line == "hold":
                 line = "wait 1500"
                 while pictures == seen:
@@ -526,7 +572,7 @@ struct ContinuousVisionSessionTests {
             try await Task.sleep(for: .milliseconds(25))
         }
         let url = try #require(URL(string: "ws://127.0.0.1:\(String(contentsOf: port, encoding: .utf8))/v1/session"))
-        let fixture = try await Fixture(url: url, token: token, received: received)
+        let fixture = try await Fixture(url: url, token: token, received: received, reservations: reservations)
         do { try await body(fixture) } catch {
             await fixture.end()
             throw error
