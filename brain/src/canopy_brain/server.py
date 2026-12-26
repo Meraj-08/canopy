@@ -2897,6 +2897,10 @@ class CanopyBrainServer:
                 return True
             if not correction_paused:
                 return False
+            # A stroke onset can prompt the Mac to pause after the interrupt returned.
+            # The Mac accepts corrections only once it has received task.paused.
+            if pause_job is not None:
+                await asyncio.shield(pause_job)
             if session.mic_authorized and not session.stopped:
                 command, addressed = split_wake_prefix(text)
                 if (addressed and not context.evidence.rejection_reason() and len(text) <= 2000

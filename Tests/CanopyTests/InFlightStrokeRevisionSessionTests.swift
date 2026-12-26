@@ -106,14 +106,16 @@ struct InFlightStrokeRevisionSessionTests {
         #expect(next.ok && gate.strokePlan == nil)
     }
 
-    @Test func speechDuringApprovalPausesOnlyTheMatchingDispatch() throws {
+    @Test(arguments: [false, true])
+    func speechWhileQueuedOrAwaitingApprovalPausesOnlyTheMatchingDispatch(nativePending: Bool) throws {
         let (session, cleanup) = try session()
         defer { cleanup() }
         let gate = LiveExecutionAuthority(mode: .drive)
         try #require(gate.admit { { true } })
         session.authority = gate
         session.isLiveStreaming = true
-        session.nativeActionPending = true
+        // The socket reader records the command before the ordered consumer can mark it pending.
+        session.nativeActionPending = nativePending
         let action = try JSONDecoder().decode(DesktopAction.self, from: Data(
             #"{"cmd_id":"a","kind":"canvas","args":{"canvas_op":"draw"}}"#.utf8))
         gate.received(.execute(action))

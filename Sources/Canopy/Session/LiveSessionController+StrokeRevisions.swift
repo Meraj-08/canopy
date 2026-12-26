@@ -20,9 +20,9 @@ extension LiveSessionController {
     func receiveStrokeTranscript(command: String, sequence: UInt32, final: String?) {
         guard isLiveStreaming else { return }
         guard let plan = activeDrawing else {
-            // The helper can see a dispatch before the user has approved it. Preserve
-            // pause-on-speech until the Mac has admitted this exact drawing.
-            if final == nil, nativeActionPending, authority?.awaitingFirstWrite(of: command) == true {
+            // The reader records the unwritten command before the ordered consumer
+            // marks a native action pending. Honor speech during that gap and approval.
+            if final == nil, authority?.awaitingFirstWrite(of: command) == true {
                 _ = handleLiveCorrection("pause", mode: activeMode, spoken: true)
             }
             return

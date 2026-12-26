@@ -1,6 +1,6 @@
 """Authenticated pause races through the voice, review and checkpoint protocols."""
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from test_voice_route import request
 from test_voice_session import SPEECH, VoiceSessionFixture
@@ -101,13 +101,17 @@ class TestLiveCorrections(VoiceSessionFixture):
         await self.read("task.updated")
         self.assertFalse(self.server.paused)
 
-    async def start_drawing(self, op="draw", *, enabled=True):
+    async def start_drawing(self, op="draw", *, enabled=True, drain=None):
         self.submit("live.start", **request(), live_corrections=True, stroke_revisions=enabled)
         await self.read("live.state")
 
         async def drawing(**kw):
-            await self.session.desktop.execute(
-                {"kind": "canvas", "cmd_id": "a", "args": {"canvas_op": op}}, {})
+            try:
+                await self.session.desktop.execute(
+                    {"kind": "canvas", "cmd_id": "a", "args": {"canvas_op": op}}, {})
+            finally:
+                if drain is not None:
+                    await drain.wait()
             await self.session.desktop.execute(
                 {"kind": "canvas", "cmd_id": "b", "args": {"canvas_op": op}}, {})
 
@@ -144,6 +148,37 @@ class TestLiveCorrections(VoiceSessionFixture):
         await self.read("task.paused")
         self.stt.canned_text = "Canopy, actually draw a cat"
         self.feed(2, bytes(26 * 960))
+        self.assertEqual((await self.read("live.correction")).data, {"text": self.stt.canned_text})
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_drawing_final_waits_for_approval_pause_to_drain(self):
+        from canopy_brain.server import VoiceInput
+
+        release = asyncio.Event()
+        final_arrived = asyncio.Event()
+
+        def observe_final(*args, **kwargs):
+            settled = kwargs["on_settled"]
+
+            async def report_final(text, context):
+                final_arrived.set()
+                return await settled(text, context)
+
+            return VoiceInput(*args, **{**kwargs, "on_settled": report_final})
+
+        try:
+            with patch("canopy_brain.server.VoiceInput", observe_final):
+                await self.start_drawing(drain=release)
+            self.feed(1, SPEECH)
+            await self.read("live.stroke")
+            self.submit("task.pause")
+            await self.read("task.pausing")
+            self.stt.canned_text = "Canopy, actually draw a cat"
+            self.feed(2, bytes(26 * 960))
+            await asyncio.wait_for(final_arrived.wait(), 1)
+        finally:
+            release.set()
+        await self.read("task.paused")
         self.assertEqual((await self.read("live.correction")).data, {"text": self.stt.canned_text})
         self.assertTrue(self.socket.sent.empty())
 
