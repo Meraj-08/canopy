@@ -31,12 +31,16 @@ rotate it one position per round, so each runner goes first once.
 All three run sheets (`run-sheets/canopy.md`, `run-sheets/freefall.md`,
 `run-sheets/deskdive.md`) follow this single shared schedule and parity contract:
 
-- **Canonical 3-round rotation (`context.schedule`):** Encode the 3 rounds as
-  `r1=<A>,<B>,<C>;r2=<B>,<C>,<A>;r3=<C>,<A>,<B>` (for example,
-  `r1=canopy,freefall,deskdive;r2=freefall,deskdive,canopy;r3=deskdive,canopy,freefall`
-  after shuffling the Round 1 order once). Each runner must appear once per
-  round and go first in exactly one round (`score-everyday.py` rejects non-rotating
-  or mismatched schedules with exit code `2`).
+- **Pinned 3-round schedule (`context.schedule`):** `everyday_fixtures.schedule(seed)`
+  shuffles the 20 task IDs per round and shuffles the initial Round 1 runner
+  order **once per task ID**, rotating it one position per round so each runner
+  goes first once per task across the 3 rounds. Record the resulting
+  64-character lowercase hex SHA-256 schedule digest (`session.pin` from
+  `scripts/everyday_session.py`, or the pinned `schedule.json` manifest digest)
+  in `context.schedule`. For single-order synthetic tests or dry runs,
+  `score-everyday.py` also accepts an explicit rotating string
+  `r1=<A>,<B>,<C>;r2=<B>,<C>,<A>;r3=<C>,<A>,<B>` and rejects non-rotating or
+  malformed strings with exit code `2`.
 - **Permissions:** Each product receives every macOS permission its own
   documentation requires, settled before Round 1 and unchanged during all 3
   rounds. Record granted permissions per product in the Section 8 report and

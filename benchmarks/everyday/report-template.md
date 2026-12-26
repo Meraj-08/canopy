@@ -9,7 +9,7 @@
 - **Fixtures (`manifest.json`) SHA-256:** `<sha256>`
 - **Mac & OS Build:** `<mac_id> / <os_build>`
 - **Model & Route:** `<model_snapshot> via <provider_route>`
-- **Rotating 3-Round Schedule (`context.schedule`):** `<r1=...,r2=...,r3=...>`
+- **Pinned Schedule Digest (`context.schedule`):** `<64-char sha256>` (per-ID randomized 3-round rotation from `schedule.json` / `session.pin`)
 - **Observer Log Pins:**
   - Canopy: `<canopy_observer_sha256>`
   - Freefall: `<freefall_observer_sha256>`

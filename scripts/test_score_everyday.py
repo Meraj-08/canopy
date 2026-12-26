@@ -168,6 +168,8 @@ class ScoreTests(unittest.TestCase):
         self.cli(2, *self.files())
 
     def test_schedule_rotation_rejected_if_fixed_or_invalid(self):
+        self.run_data["context"]["schedule"] = digest(b"schedule")
+        self.cli(0, *self.files())
         for bad_schedule in (
             "fixed",
             "r1=fixture,second,third;r2=fixture,second,third;r3=fixture,second,third",
@@ -210,6 +212,7 @@ class ScoreTests(unittest.TestCase):
 class FixtureBuildTests(unittest.TestCase):
     def test_fixtures_rebuild_to_same_hashes(self):
         builder = Path(__file__).resolve().parents[1] / "benchmarks/everyday/build_fixtures.py"
+        fixtures_mod = runpy.run_path(str(Path(__file__).with_name("everyday_fixtures.py")))
         mod = runpy.run_path(str(builder))
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
             p1, p2 = Path(d1) / "a", Path(d2) / "b"
@@ -219,11 +222,33 @@ class FixtureBuildTests(unittest.TestCase):
             self.assertEqual((p1 / "manifest.json").read_bytes(), (p2 / "manifest.json").read_bytes())
             self.assertTrue(mod["verify_fixtures"](p1))
             self.assertTrue(mod["verify_fixtures"](p2))
+            for task_id, subdir in mod["TASK_SUBDIRS"].items():
+                self.assertEqual(fixtures_mod["read"](p1 / subdir), fixtures_mod["inventory"](task_id))
             self.assertEqual((p1 / "preview/P1/Guide.pdf").read_bytes().count(b"/Type /Page "), 5)
             self.assertEqual((p1 / "preview/P2/Map.pdf").read_bytes().count(b"/Type /Page "), 1)
             self.assertIn(b'id="times"', (p1 / "safari/S1/schedule.html").read_bytes())
             self.assertEqual((p1 / "safari/S2/fruit.html").read_bytes().count(b"mango"), 2)
-            self.assertIn(b'type="password"', (p1 / "safari/S3/login.html").read_bytes())
+            s3 = (p1 / "safari/S3/login.html").read_bytes()
+            self.assertIn(b'type="password"', s3)
+            self.assertIn(b"<output>0</output>", s3)
+            self.assertIn(b'"focus"', s3)
+            self.assertIn(b'"input"', s3)
+
+            with self.assertRaises(FileExistsError):
+                mod["build_fixtures"](p1)
+
+            (p1 / "finder/F2/Work/trip.txt").write_bytes(b"extra")
+            self.assertFalse(mod["verify_fixtures"](p1))
+            (p1 / "finder/F2/Work/trip.txt").unlink()
+            self.assertTrue(mod["verify_fixtures"](p1))
+
+            (p1 / "finder/F1/Work/Receipts").mkdir()
+            self.assertFalse(mod["verify_fixtures"](p1))
+            (p1 / "finder/F1/Work/Receipts").rmdir()
+            self.assertTrue(mod["verify_fixtures"](p1))
+
+            (p1 / "finder/F3/Work/final.txt").write_bytes(b"leftover")
+            self.assertFalse(mod["verify_fixtures"](p1))
 
 
 if __name__ == "__main__":

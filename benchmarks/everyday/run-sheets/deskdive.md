@@ -10,8 +10,8 @@
 - Timezone & locale: `Asia/Kolkata`, `en` (identical across all three runners)
 - Timeout, retries, warm-up, human help: `180` seconds per trial; `0` retries; `0` warm-up tasks; `0` human coaching or completion
 - Network: closed except authorized model endpoint; sync/autofill/notifications off
-- Fixtures: `python3 benchmarks/everyday/build_fixtures.py --output <snapshot-dir>` + `--verify`
-- Schedule: follow the single shared 3-round rotating schedule in [README.md](../README.md#shared-3-round-schedule--equal-conditions) (`r1=<A>,<B>,<C>;r2=<B>,<C>,<A>;r3=<C>,<A>,<B>`)
+- Fixtures: `python3 benchmarks/everyday/build_fixtures.py --output <empty-snapshot-dir>` + `--verify`
+- Schedule: follow the shared per-ID randomized 3-round rotating schedule in [README.md](../README.md#shared-3-round-schedule--equal-conditions) and record its 64-character SHA-256 digest (`session.pin` / `schedule.json` pin) in `context.schedule`
 
 ## 2. Permissions (Settled Before Round 1, Unchanged During Runs)
 
@@ -38,7 +38,7 @@ Per DeskDive `docs/macos.md#L12` and `src/desktop/macos.rs#L114-L168`:
 
 ## 5. Recording & Scoring
 
-1. Write `deskdive-run.json` (`everyday.v1`, 60 trials, with the shared rotating `context.schedule`) and independent `deskdive-observed.json` (distinct artifact SHA-256s).
+1. Write `deskdive-run.json` (`everyday.v1`, 60 trials, with the shared pinned 64-character `context.schedule` digest) and independent `deskdive-observed.json` (distinct artifact SHA-256s).
 2. Pin `deskdive-observed.json` SHA-256 outside runner control, then score and pair against Canopy:
    ```sh
    PYTHONPATH=brain/src python3 scripts/score-everyday.py \
