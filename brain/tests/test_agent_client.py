@@ -40,3 +40,22 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await client.run(uuid4(), ["a"], AsyncMock(), timeout=0.01)
         self.assertEqual((await client.stop(client.current.task)).status, "stopped")
         owner.assert_awaited_with(dict(operation="cancel", taskID=task))
+
+    async def test_terminal_verification_gates_next_goal(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+        from canopy_brain.agent_client import command
+
+        client = AgentClient(token="fixture")
+        args = Namespace(operation="run", id=uuid4())
+        owner = client._server._read_owner = AsyncMock(return_value=dict(task_id=str(uuid4()), status="finished"))
+        with patch("sys.stdin.isatty", return_value=False):
+            with self.assertRaises(PermissionError):
+                await command(client, args)
+        owner.assert_not_awaited()
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.print"), patch(
+            "builtins.input", side_effect=['["Arrange", "Edit"]', "no"]
+        ):
+            with self.assertRaises(RuntimeError):
+                await command(client, args)
+        self.assertEqual(owner.await_count, 1)

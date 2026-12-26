@@ -72,3 +72,53 @@ class AgentClient:
             return tuple(completed)
         finally:
             self._busy = False
+
+
+async def command(client, args):
+    """Run reviewed cross-app goals from a JSON array supplied on an interactive terminal."""
+    import json
+    import sys
+
+    if args.operation == "run":
+        if not sys.stdin.isatty():
+            raise PermissionError("Run requires an interactive verifier")
+        goals = json.loads(input("Goals as a JSON array: "))
+
+        async def verify(index, receipt):
+            print(f"Goal {index+1} finished ({receipt.task}). Inspect its destination.")
+            return input("Type verified to confirm the result: ") == "verified"
+
+        try:
+            receipts = await client.run(args.id, goals, verify)
+        except (TimeoutError, asyncio.CancelledError):
+            if client.current:
+                print(f"Check native task {client.current.task} before retrying.", file=sys.stderr)
+            raise
+        return {"verified": len(receipts)}
+    if args.operation == "observe":
+        return await client.observe(args.id, args.view)
+    receipt = await (client.status(args.id) if args.operation == "status" else client.stop(args.id))
+    return {"task_id": str(receipt.task), "status": receipt.status}
+
+
+def main():
+    import argparse
+    import json
+    import os
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=["run", "status", "observe", "stop"])
+    parser.add_argument("id", type=UUID, help="Stable run UUID for run, otherwise native task UUID")
+    parser.add_argument("--view", choices=["task", "window"], default="task")
+    args = parser.parse_args()
+    token = os.environ.get("CANOPY_MCP_TOKEN")
+    if not token:
+        parser.error("Pair with Canopy before requesting a task")
+    try:
+        print(json.dumps(asyncio.run(command(AgentClient(token=token), args))))
+    except (ValueError, RuntimeError, OSError, EOFError) as error:
+        parser.exit(1, f"Workflow stopped ({type(error).__name__}). Check Canopy before retrying.\n")
+
+
+if __name__ == "__main__":
+    main()
