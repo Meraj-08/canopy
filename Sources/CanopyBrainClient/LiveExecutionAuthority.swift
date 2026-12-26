@@ -50,6 +50,8 @@ public final class LiveExecutionAuthority: Sendable {
         var stopAcknowledgedAt: ContinuousClock.Instant?
         var postStopWrites = 0
         var command: Command?
+        var lastCommandID: String?
+        var unwrittenCommand: String?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -115,6 +117,14 @@ public final class LiveExecutionAuthority: Sendable {
     /// A correction fences even commands already queued for the previous turn.
     func received(_ event: BrainServerEvent) {
         switch event {
+        case .execute(let action):
+            // The ordered reader sees the command before any executor can run.
+            // The first native commit permanently removes this negative receipt.
+            state.withLock {
+                guard $0.lastCommandID != action.id else { return }
+                $0.lastCommandID = action.id
+                $0.unwrittenCommand = $0.command == nil && !$0.unresolved ? action.id : nil
+            }
         case .voiceStopped, .liveState("stopped"):
             let now = ContinuousClock.now
             state.withLock {
@@ -138,6 +148,14 @@ public final class LiveExecutionAuthority: Sendable {
             }
         default:
             break
+        }
+    }
+
+    func takeUnsentCorrectionCommand() -> String? {
+        state.withLock { state in
+            guard state.correctionPaused, !state.unresolved else { return nil }
+            defer { state.unwrittenCommand = nil }
+            return state.unwrittenCommand
         }
     }
 
@@ -269,12 +287,26 @@ public final class LiveExecutionAuthority: Sendable {
                 $0.command?.committed = true
             }
             $0.unresolved = true
+            $0.unwrittenCommand = nil
             $0.lastWrite = now
             let mono = ContinuousClock.now
             $0.lastWriteMonotonic = mono
             if let ack = $0.stopAcknowledgedAt, mono > ack {
                 $0.postStopWrites += 1
             }
+            return true
+        }
+    }
+
+    /// A confirmed focus change permits the next part of this command.
+    /// Keep the commit history and never restore its no-write receipt.
+    func settleForeground(revision: UInt64) -> Bool {
+        checkMonitor()
+        return state.withLock {
+            guard $0.inputAllowed, $0.revision == revision, !Task.isCancelled,
+                  let command = $0.command, command.revision == revision, command.committed,
+                  command.expiresAt > Date().timeIntervalSince1970, $0.unresolved else { return false }
+            $0.unresolved = false
             return true
         }
     }

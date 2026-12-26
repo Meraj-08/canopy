@@ -645,7 +645,12 @@ public actor BrainConnection {
                                 }
                                 let checked = voiceGate.receive(event)
                                 authority?.received(checked)
-                                if case .taskPausing = checked { await onPause?() }
+                                if case .taskPausing = checked {
+                                    await onPause?()
+                                    if let id = authority?.takeUnsentCorrectionCommand() {
+                                        try await sendEnvelope(type: "task.unsent", data: ["cmd_id": id])
+                                    }
+                                }
                                 continuation.yield(checked)
                             }
                         case .data(let raw):

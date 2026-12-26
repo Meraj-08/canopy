@@ -2594,6 +2594,17 @@ public final class DesktopActionExecutor {
         return true
     }
 
+    /// Focus can change even if the shortcut never runs. Each activation
+    /// attempt crosses its own write boundary, including the AppKit fallback.
+    static func requestForeground(authority: LiveExecutionAuthority,
+                                  setFrontmost: () -> Bool, activate: () -> Void) -> Bool {
+        guard authority.commitWrite() else { return false }
+        if setFrontmost() { return true }
+        guard authority.commitWrite() else { return false }
+        activate()
+        return true
+    }
+
     /// Existing Drive approval covers this. It never interrupts the user's typing.
     private func comeForward(_ need: FrontStep.Need, target: NSRunningApplication, observed: DesktopTarget,
                              name: String, authority: LiveExecutionAuthority) async -> Bool {
@@ -2602,15 +2613,19 @@ public final class DesktopActionExecutor {
         guard await takeTurn(FrontStep(app: name, opening: need == .turn, inFront: { target.isActive })),
               generalConsent?() == true, authority.activeRevision == revision, !Task.isCancelled else { return false }
         guard need == .front, !inFront() else { return true }
-        guard authority.consume({ true }) else { return false }
         let root = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.25)
-        if AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue) != .success {
-            target.activate()
-        }
+        guard Self.requestForeground(authority: authority, setFrontmost: {
+            AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success
+        }, activate: { _ = target.activate() }) else { return false }
+        return await Self.confirmForeground(authority: authority, revision: revision, inFront: inFront)
+    }
+
+    static func confirmForeground(authority: LiveExecutionAuthority, revision: UInt64,
+                                  inFront: () -> Bool) async -> Bool {
         let deadline = ContinuousClock.now + .seconds(1)
         while !Task.isCancelled, authority.activeRevision == revision, .now < deadline {
-            if inFront() { return true }
+            if inFront() { return authority.settleForeground(revision: revision) }
             try? await Task.sleep(for: .milliseconds(40))
         }
         return false
