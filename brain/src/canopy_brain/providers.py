@@ -813,94 +813,106 @@ class _SSEAdapter(BaseAdapter):
         size = 0
         usage: dict = {}
         waiting_for_usage = False
-        async with _http_stream() as stack:
-            keep = self._keeps_connection
-            if keep:
-                client = self._borrow_client(owner)
-                stack.push(lambda kind, *_: self._return_client(client, kind is not None))
-            else:
-                client = await stack.enter_async_context(self._new_client())
-            if before_send:
-                before_send()
-            opened = False
-            sending_ns = time.monotonic_ns()
-
-            async def trace(event: str, _info: dict) -> None:
-                nonlocal opened
-                opened = opened or event == "connection.connect_tcp.started"
-                if event.endswith(".send_request_body.complete") and on_sent:
-                    on_sent((time.monotonic_ns() - sending_ns) / 1e6, not opened)
-
-            resp = await stack.enter_async_context(client.stream(
-                "POST", url, headers=headers, json=payload, extensions={"trace": trace}))
-            self._check_redirect(url, resp)
-            resp.raise_for_status()
-            if resp.headers.get("content-encoding", "identity").lower() != "identity":
-                raise ValueError("Unsupported planner stream encoding")
-            async with aclosing(_sse_data(resp)) as events:
-                async for data in events:
-                    if data.strip() == self.done_marker:
-                        break
-                    chunk = json.loads(data)
-                    if not isinstance(chunk, dict):
-                        raise ValueError("Invalid planner event")
-                    _check_no_nested_tool_payload(chunk)
-                    if "error" in chunk or chunk.get("type") == "error":
-                        raise ValueError("Planner stream error")
-                    self._read_usage(chunk, usage)
-                    if waiting_for_usage:
-                        if chunk.get("choices"):
-                            raise ValueError("Unexpected planner choice after completion")
-                        continue
-                    delta, done = self._decode(chunk)
-                    if delta:
-                        delta.encode("utf-8")  # reject escaped lone surrogates
-                        if on_fragment:
-                            on_fragment(delta)
-                        size += len(delta)
-                        if size > _MAX_OUTPUT_CHARS:
-                            raise ValueError("Planner output too large")
-                        *lines, tail = (tail + delta).split("\n")
-                        for line in lines:
-                            if line.strip():
-                                _check_no_nested_tool_line(line)
-                                yield line.strip()
-                    if done:
-                        if on_complete:
-                            on_complete()
-                        if payload.get("stream_options", {}).get("include_usage") is True:
-                            waiting_for_usage = True
-                            # The provider has confirmed the end of the text. Only its token
-                            # count is still to come, and the last command need not wait for it.
-                            # An error after this point still stops the plan before its next step.
-                            line, tail = tail.strip(), ""
-                            if line:
-                                _check_no_nested_tool_line(line)
-                                yield line
-                        else:
-                            break
-                else:
-                    raise ValueError("Planner disconnected before completion")
-                inputs, outputs = usage.get("input"), usage.get("output")
-                read, creation = usage.get("read", 0), usage.get("creation", 0)
-                if (on_usage and type(inputs) is int and inputs > 0
-                        and type(outputs) is int and outputs > 0
-                        and type(read) is int and type(creation) is int
-                        and min(read, creation) >= 0 and read + creation <= inputs):
-                    on_usage(inputs, outputs, read, creation)
-                if not keep:
-                    await stack.aclose()
-                if tail.strip():
-                    _check_no_nested_tool_line(tail)
-                    yield tail.strip()
+        for attempt in range(2):
+            retrying = False
+            drop = False
+            async with _http_stream() as stack:
+                keep = self._keeps_connection
                 if keep:
-                    # The step above is already on its way. Nothing read here is used.
-                    try:
-                        async with asyncio.timeout(_DRAIN_S):
-                            async for _ in events:
-                                pass
-                    except Exception:  # noqa: BLE001
-                        pass  # Closing an unfinished reply drops its connection.
+                    client = self._borrow_client(owner)
+                    stack.push(lambda kind, *_: self._return_client(client, drop or kind is not None))
+                else:
+                    client = await stack.enter_async_context(self._new_client())
+                self._validate_destination(url)
+                if before_send:
+                    before_send()
+                opened = False
+                sending_ns = time.monotonic_ns()
+
+                async def trace(event: str, _info: dict) -> None:
+                    nonlocal opened
+                    opened = opened or event == "connection.connect_tcp.started"
+                    if event.endswith(".send_request_body.complete") and on_sent:
+                        on_sent((time.monotonic_ns() - sending_ns) / 1e6, not opened)
+
+                try:
+                    resp = await stack.enter_async_context(client.stream(
+                        "POST", url, headers=headers, json=payload, extensions={"trace": trace}))
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
+                    if not (keep and not opened and attempt == 0):
+                        raise
+                    drop = True
+                    retrying = True
+                if not retrying:
+                    self._check_redirect(url, resp)
+                    resp.raise_for_status()
+                    if resp.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise ValueError("Unsupported planner stream encoding")
+                    async with aclosing(_sse_data(resp)) as events:
+                        async for data in events:
+                            if data.strip() == self.done_marker:
+                                break
+                            chunk = json.loads(data)
+                            if not isinstance(chunk, dict):
+                                raise ValueError("Invalid planner event")
+                            _check_no_nested_tool_payload(chunk)
+                            if "error" in chunk or chunk.get("type") == "error":
+                                raise ValueError("Planner stream error")
+                            self._read_usage(chunk, usage)
+                            if waiting_for_usage:
+                                if chunk.get("choices"):
+                                    raise ValueError("Unexpected planner choice after completion")
+                                continue
+                            delta, done = self._decode(chunk)
+                            if delta:
+                                delta.encode("utf-8")  # reject escaped lone surrogates
+                                if on_fragment:
+                                    on_fragment(delta)
+                                size += len(delta)
+                                if size > _MAX_OUTPUT_CHARS:
+                                    raise ValueError("Planner output too large")
+                                *lines, tail = (tail + delta).split("\n")
+                                for line in lines:
+                                    if line.strip():
+                                        _check_no_nested_tool_line(line)
+                                        yield line.strip()
+                            if done:
+                                if on_complete:
+                                    on_complete()
+                                if payload.get("stream_options", {}).get("include_usage") is True:
+                                    waiting_for_usage = True
+                                    # The provider has confirmed the end of the text. Only its token
+                                    # count is still to come, and the last command need not wait for it.
+                                    # An error after this point still stops the plan before its next step.
+                                    line, tail = tail.strip(), ""
+                                    if line:
+                                        _check_no_nested_tool_line(line)
+                                        yield line
+                                else:
+                                    break
+                        else:
+                            raise ValueError("Planner disconnected before completion")
+                        inputs, outputs = usage.get("input"), usage.get("output")
+                        read, creation = usage.get("read", 0), usage.get("creation", 0)
+                        if (on_usage and type(inputs) is int and inputs > 0
+                                and type(outputs) is int and outputs > 0
+                                and type(read) is int and type(creation) is int
+                                and min(read, creation) >= 0 and read + creation <= inputs):
+                            on_usage(inputs, outputs, read, creation)
+                        if not keep:
+                            await stack.aclose()
+                        if tail.strip():
+                            _check_no_nested_tool_line(tail)
+                            yield tail.strip()
+                        if keep:
+                            # The step above is already on its way. Nothing read here is used.
+                            try:
+                                async with asyncio.timeout(_DRAIN_S):
+                                    async for _ in events:
+                                        pass
+                            except Exception:  # noqa: BLE001
+                                pass  # Closing an unfinished reply drops its connection.
+                    return
 
 
 class OpenAICompatibleAdapter(_SSEAdapter):

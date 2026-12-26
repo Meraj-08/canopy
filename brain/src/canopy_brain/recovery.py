@@ -655,11 +655,13 @@ class _LiveTurn:
         # A complete reply ends by itself in a moment. Reading that end settles its cost, keeps
         # the connection usable and still shows an error to check_stream. Stop never waits.
         timing = getattr(self.session.router, "last_timing", None) or {}
-        if (not self.producer.done() and not self.session.stopped and not asyncio.current_task().cancelling()
-                and (timing.get("reply_complete") or self.first and self.first[1].kind == K.DONE)):
-            await asyncio.wait([self.producer], timeout=REPLY_END_S)
-        self.producer.cancel()
-        await asyncio.gather(self.producer, return_exceptions=True)
+        try:
+            if (not self.producer.done() and not self.session.stopped and not asyncio.current_task().cancelling()
+                    and (timing.get("reply_complete") or self.first and self.first[1].kind == K.DONE)):
+                await asyncio.wait([self.producer], timeout=REPLY_END_S)
+        finally:
+            self.producer.cancel()
+            await asyncio.gather(self.producer, return_exceptions=True)
 
 
 _SCROLL_PROOF = "AX scrollbar moved in requested direction"

@@ -288,6 +288,117 @@ class CompleteStepThenTrouble(IncrementalFixture):
         self.assertTrue(client.is_closed)
         self.assertIsNone(self.session.router.adapters[0]._client)
 
+    async def test_cancel_during_producer_wait_cancels_the_producer(self):
+        from canopy_brain.recovery import _LiveTurn
+
+        turn = object.__new__(_LiveTurn)
+        turn.session = self.session
+        turn.first = None
+        turn.producer = asyncio.create_task(asyncio.sleep(10))
+        self.session.router.last_timing = {"reply_complete": True}
+        stopper = asyncio.create_task(turn._stop_producer())
+        await asyncio.sleep(0.01)
+        stopper.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await stopper
+        self.assertTrue(turn.producer.done())
+
+
+class StaleConnectionRetry(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.enterContext(patch.dict(os.environ, {KEY: "not-a-key"}))
+        self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {"openai:fixture": (0.01, 0.01)}))
+
+    async def _serve(self, handler):
+        writers = []
+
+        async def wrapped(reader, writer):
+            writers.append(writer)
+            try:
+                await handler(reader, writer)
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(wrapped, "127.0.0.1", 0)
+        self.addAsyncCleanup(_close_server, server, writers)
+        return server.sockets[0].getsockname()[1]
+
+    def _router(self, port):
+        router = ModelRouter([ProviderSpec("openai", "fixture", "https://api.openai.com/v1", KEY)])
+        router.adapters[0].transport = first_step.Loopback(port)
+
+        async def close():
+            await asyncio.gather(*router.close_connections())
+        self.addAsyncCleanup(close)
+        return router
+
+    async def test_dead_kept_connection_retries_once_on_a_new_connection(self):
+        connections = 0
+        requests = 0
+
+        async def handle(reader, writer):
+            nonlocal connections, requests
+            connections += 1
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n") if not reader.at_eof() else b""
+                if not head:
+                    break
+                length = 0
+                for line in head.decode().split("\r\n"):
+                    if line.lower().startswith("content-length:"):
+                        length = int(line.split(":", 1)[1].strip())
+                if length:
+                    await reader.readexactly(length)
+                requests += 1
+                if requests == 2:
+                    # Drop the kept socket immediately without sending response headers.
+                    writer.close()
+                    await writer.wait_closed()
+                    return
+                body = delta(f"focus #{requests}\n") + b"data: [DONE]\n\n"
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Connection: keep-alive\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                await writer.drain()
+
+        port = await self._serve(handle)
+        router = self._router(port)
+        _, first, _ = await router.stream_plan(prompt="{}", system="s")
+        self.assertEqual(first, ["focus #1"])
+        first_client = router.adapters[0]._client
+        _, second, _ = await router.stream_plan(prompt="{}", system="s")
+        self.assertEqual(second, ["focus #3"])
+        self.assertEqual((connections, requests), (2, 3))
+        self.assertIsNot(router.adapters[0]._client, first_client)
+
+    async def test_new_connection_transport_error_does_not_retry(self):
+        connections = 0
+
+        async def handle(reader, writer):
+            nonlocal connections
+            connections += 1
+            writer.close()
+            await writer.wait_closed()
+
+        port = await self._serve(handle)
+        router = self._router(port)
+        with self.assertRaises(RuntimeError):
+            await router.stream_plan(prompt="{}", system="s")
+        self.assertEqual(connections, 1)
+
+
+async def _close_server(server, writers):
+    for writer in writers:
+        writer.close()
+    server.close()
+    await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
