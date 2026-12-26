@@ -161,6 +161,38 @@ struct ProductionE2ETests {
         ))
     }
 
+    @Test func turnEvidenceRequiresAdmittedTokenConfiguredModelAndSameTurnSuccess() throws {
+        let configured = try #require(PlannerModelSelection(providerSpec: "ollama:qwen3:8b"))
+        let fallback = try #require(PlannerModelSelection(providerSpec: "lmstudio:qwen3:8b"))
+        var tracker = ProductionE2ETurnTracker(disposableToken: "CanopyToken", expectedPlanner: configured)
+
+        tracker.observe(.plannerActive(configured))
+        tracker.observe(.taskEnded(successfulModelTurn: true))
+        #expect(!tracker.modelTurnObserved)
+
+        tracker.observe(.admittedVoice(requestID: "first", text: "describe this window"))
+        tracker.observe(.plannerActive(configured))
+        tracker.observe(.taskEnded(successfulModelTurn: true))
+        #expect(!tracker.disposableTokenObserved)
+        #expect(!tracker.modelTurnObserved)
+
+        tracker.observe(.admittedVoice(requestID: "second", text: "include canopytoken"))
+        tracker.observe(.plannerActive(fallback))
+        tracker.observe(.taskEnded(successfulModelTurn: true))
+        #expect(tracker.disposableTokenObserved)
+        #expect(tracker.actualPlanner == fallback)
+        #expect(!tracker.configuredPlannerObserved)
+        #expect(!tracker.modelTurnObserved)
+
+        tracker.observe(.admittedVoice(requestID: "third", text: "include CanopyToken"))
+        tracker.observe(.plannerActive(configured))
+        tracker.observe(.taskEnded(successfulModelTurn: false))
+        #expect(tracker.configuredPlannerObserved)
+        #expect(!tracker.modelTurnObserved)
+        tracker.observe(.taskEnded(successfulModelTurn: true))
+        #expect(tracker.modelTurnObserved)
+    }
+
     private func pendingEvidence() -> ProductionE2EEvidence {
         var evidence = completeEvidence()
         evidence.outcome = .blocked
@@ -176,7 +208,7 @@ struct ProductionE2ETests {
         ProductionE2EEvidence(
             runID: UUID(), outcome: .passed, provenance: "production-real", blocker: nil,
             appBundleID: "dev.canopy.Canopy", appExecutable: "Canopy", targetBundle: "com.apple.TextEdit",
-            plannerRoute: "ollama", plannerIsLocalNoCost: true, microphonePermission: true,
+            plannerRoute: "ollama", plannerModel: "ollama:test", plannerIsLocalNoCost: true, microphonePermission: true,
             screenPermission: true, accessibilityPermission: true, inputMonitoringPermission: true,
             operatorPresent: true, microphoneDriver: "av-audio-engine", screenDriver: "screen-capture-kit",
             realMicrophoneStarted: true, realScreenFrameCaptured: true,

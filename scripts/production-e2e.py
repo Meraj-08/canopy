@@ -21,6 +21,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = ".canopy-production-e2e"
 EXPECTED_BUNDLE = "com.apple.TextEdit"
+APP_STARTUP_ALLOWANCE_SECONDS = 15
 
 
 def running_pids(name: str) -> set[int]:
@@ -106,6 +107,8 @@ def validate_evidence(path: Path, *, config_path: Path, require_live: bool) -> d
     if denied:
         raise RuntimeError(f"required production permission missing: {', '.join(denied)}")
     if require_live:
+        if not isinstance(evidence.get("plannerModel"), str) or not evidence["plannerModel"]:
+            raise RuntimeError("live evidence does not identify the actual planner model")
         required = (
             "plannerIsLocalNoCost", "operatorPresent", "realMicrophoneStarted",
             "realScreenFrameCaptured", "disposableTokenObserved",
@@ -153,7 +156,15 @@ def execute(args: argparse.Namespace, *, preflight: bool) -> int:
         if not preflight:
             print("When Canopy shows Listening, speak exactly this disposable phrase:", flush=True)
             print(f"Canopy describe the visible disposable window and include {token}", flush=True)
-        process = subprocess.run([str(binary), "--canopy-production-e2e", str(config)])
+        try:
+            process = subprocess.run(
+                [str(binary), "--canopy-production-e2e", str(config)],
+                timeout=args.timeout + APP_STARTUP_ALLOWANCE_SECONDS,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(
+                f"Canopy exceeded the {args.timeout}-second test timeout plus startup allowance"
+            ) from error
         evidence_path = args.workspace.resolve() / "evidence.json"
         if not evidence_path.is_file():
             raise RuntimeError(f"Canopy exited without evidence (status {process.returncode})")
@@ -162,6 +173,7 @@ def execute(args: argparse.Namespace, *, preflight: bool) -> int:
             "outcome": evidence["outcome"],
             "provenance": evidence["provenance"],
             "plannerRoute": evidence.get("plannerRoute"),
+            "plannerModel": evidence.get("plannerModel"),
             "evidence": str(evidence_path),
         }, sort_keys=True))
         return 0

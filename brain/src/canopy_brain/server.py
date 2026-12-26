@@ -2479,7 +2479,7 @@ class CanopyBrainServer:
                              preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             # An early scan never stands in for this one. The Mac reports window changes only
             # while a task runs, so nothing would say that the scan had gone stale.
-            valid = await observe_target(editor=dictation_context is not None)
+            valid = await observe_target(editor=dictation_context is not None, admitted_request=text)
             if valid and challenge_visible(session.elements):
                 await voice_error("Complete human verification, then repeat your request.")
                 return

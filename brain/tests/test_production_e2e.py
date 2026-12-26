@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,6 +20,33 @@ def load_script():
 
 
 class ProductionE2EHarnessTests(unittest.TestCase):
+    def test_app_process_has_bounded_timeout(self):
+        harness = load_script()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            app = root / "Canopy.app"
+            binary = app / "Contents" / "MacOS" / "Canopy"
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            workspace = root / "isolated"
+            args = type("Args", (), {"app": app, "workspace": workspace, "timeout": 60})()
+            calls = 0
+
+            def pids(name):
+                nonlocal calls
+                if name == "TextEdit":
+                    calls += 1
+                    return set() if calls <= 2 else {4321}
+                return set()
+
+            timeout = harness.subprocess.TimeoutExpired("Canopy", 75)
+            with mock.patch.object(harness, "running_pids", side_effect=pids), \
+                 mock.patch.object(harness.subprocess, "run", side_effect=[mock.Mock(), timeout]) as run, \
+                 mock.patch.object(harness.os, "kill"):
+                with self.assertRaisesRegex(RuntimeError, "startup allowance"):
+                    harness.execute(args, preflight=True)
+            self.assertEqual(run.call_args_list[-1].kwargs["timeout"], 75)
+
     def test_workspace_is_new_and_contains_no_recording(self):
         harness = load_script()
         with tempfile.TemporaryDirectory() as parent:
@@ -45,7 +73,8 @@ class ProductionE2EHarnessTests(unittest.TestCase):
                 "schemaVersion": 1, "runID": config["runID"], "outcome": "passed",
                 "provenance": "production-real", "blocker": None, "fixtureSignals": [],
                 "appBundleID": "dev.canopy.Canopy", "appExecutable": "Canopy",
-                "targetBundle": config["expectedTargetBundle"], "plannerIsLocalNoCost": True,
+                "targetBundle": config["expectedTargetBundle"], "plannerModel": "ollama:qwen3:8b",
+                "plannerIsLocalNoCost": True,
                 "microphonePermission": True, "screenPermission": True,
                 "accessibilityPermission": True, "inputMonitoringPermission": True,
                 "operatorPresent": True, "microphoneDriver": "av-audio-engine",
@@ -76,7 +105,8 @@ class ProductionE2EHarnessTests(unittest.TestCase):
                 "schemaVersion": 1, "runID": config["runID"], "outcome": "passed",
                 "provenance": "production-real", "blocker": None, "fixtureSignals": [],
                 "appBundleID": "dev.canopy.Canopy", "appExecutable": "Canopy",
-                "targetBundle": config["expectedTargetBundle"], "plannerIsLocalNoCost": True,
+                "targetBundle": config["expectedTargetBundle"], "plannerModel": "ollama:qwen3:8b",
+                "plannerIsLocalNoCost": True,
                 "microphonePermission": True, "screenPermission": True,
                 "accessibilityPermission": True, "inputMonitoringPermission": True,
                 "operatorPresent": True, "microphoneDriver": "av-audio-engine",

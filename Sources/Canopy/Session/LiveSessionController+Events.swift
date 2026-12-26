@@ -133,6 +133,7 @@ extension LiveSessionController {
         case .plannerModelActive(let model):
             plannerSwitch.confirmActive(model)
             recordActiveProvider(model.providerSpec)
+            productionE2EObserver?(.plannerActive(model))
 
         case .visionFrame: return // Handled first, above.
         case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
@@ -196,7 +197,7 @@ extension LiveSessionController {
         case .clearOverlay(let revision):
             overlayController.clearGuidance(revision: revision)
 
-        case .voiceObservation(let requestID):
+        case .voiceObservation(let requestID, let admittedText):
             discardVoiceDraft()
             guard let conn = connection, micEnabled, isLiveStreaming, !taskStarted else { return }
             do {
@@ -210,6 +211,7 @@ extension LiveSessionController {
                     return
                 }
                 isRunning = true
+                productionE2EObserver?(.admittedVoice(requestID: requestID, text: admittedText))
                 progressConversation = conversations.selectedID
                 progressPrivate = conversations.isPrivate
                 beginHandoffProgress(goal: "", mode: activeMode)
@@ -321,6 +323,9 @@ extension LiveSessionController {
             applyResult(event, status: status, summary: message, unresolved: unresolved,
                         hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" },
                         notesActionVerified: notesActionVerified)
+            productionE2EObserver?(.taskEnded(successfulModelTurn: ProductionE2EEvidence.completedModelTurn(
+                usedModel: taskView.usedModel, state: taskState, blocker: blocker
+            )))
             settleCorrection(accepted: ["completed", "verified", "response", "dispatched", "sent", "partial"].contains(status))
             release(stopped: status == "stopped")
             // A completed Guide preview is the marker's display interval.

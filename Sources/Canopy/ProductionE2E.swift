@@ -67,6 +67,7 @@ struct ProductionE2EEvidence: Codable, Equatable {
     var appExecutable: String
     var targetBundle: String?
     var plannerRoute: String?
+    var plannerModel: String?
     var plannerIsLocalNoCost: Bool
     var microphonePermission: Bool
     var screenPermission: Bool
@@ -90,7 +91,8 @@ struct ProductionE2EEvidence: Codable, Equatable {
             accessibilityPermission && inputMonitoringPermission && operatorPresent &&
             microphoneDriver == AudioCaptureStreamer.DriverProvenance.avAudioEngine.rawValue &&
             screenDriver == "screen-capture-kit" && realMicrophoneStarted && realScreenFrameCaptured &&
-            disposableTokenObserved && configuredPlannerObserved && modelTurnObserved && fixtureSignals.isEmpty
+            disposableTokenObserved && configuredPlannerObserved && plannerModel?.isEmpty == false &&
+            modelTurnObserved && fixtureSignals.isEmpty
     }
 
     static func completedModelTurn(usedModel: Bool, state: TaskState, blocker: Blocker?) -> Bool {
@@ -145,15 +147,52 @@ struct ProductionE2EEvidence: Codable, Equatable {
     }
 }
 
+enum ProductionE2ERuntimeEvent {
+    case admittedVoice(requestID: String, text: String?)
+    case plannerActive(PlannerModelSelection)
+    case taskEnded(successfulModelTurn: Bool)
+}
+
+struct ProductionE2ETurnTracker {
+    let disposableToken: String
+    var expectedPlanner: PlannerModelSelection?
+    private(set) var requestID: String?
+    private(set) var disposableTokenObserved = false
+    private(set) var actualPlanner: PlannerModelSelection?
+    private(set) var configuredPlannerObserved = false
+    private(set) var modelTurnObserved = false
+
+    mutating func observe(_ event: ProductionE2ERuntimeEvent) {
+        switch event {
+        case .admittedVoice(let requestID, let text):
+            self.requestID = requestID
+            disposableTokenObserved = text?.range(of: disposableToken, options: .caseInsensitive) != nil
+            actualPlanner = nil
+            configuredPlannerObserved = false
+            modelTurnObserved = false
+        case .plannerActive(let planner):
+            guard requestID != nil, disposableTokenObserved else { return }
+            actualPlanner = planner
+            configuredPlannerObserved = planner == expectedPlanner
+        case .taskEnded(let successfulModelTurn):
+            guard requestID != nil, disposableTokenObserved, configuredPlannerObserved,
+                  actualPlanner == expectedPlanner, successfulModelTurn else { return }
+            modelTurnObserved = true
+        }
+    }
+}
+
 @MainActor
 final class ProductionE2ERunner {
     private let configuration: ProductionE2EConfiguration
     private unowned let session: LiveSessionController
     private let startedAt = Date()
+    private var turnTracker: ProductionE2ETurnTracker
 
     init(configuration: ProductionE2EConfiguration, session: LiveSessionController) {
         self.configuration = configuration
         self.session = session
+        self.turnTracker = ProductionE2ETurnTracker(disposableToken: configuration.disposableToken)
     }
 
     static func configuration(arguments: [String] = CommandLine.arguments) throws -> ProductionE2EConfiguration? {
@@ -166,31 +205,36 @@ final class ProductionE2ERunner {
     }
 
     func run() async {
+        let validatedEvidenceURL: URL
         do {
             try configuration.validate()
+            validatedEvidenceURL = configuration.evidenceURL
+        } catch {
+            session.emergencyStop(reason: "Production E2E configuration rejected")
+            NSApp.terminate(nil)
+            return
+        }
+        do {
             var evidence = try preflight()
             if configuration.preflightOnly {
                 evidence.outcome = .preflightPassed
-                try write(evidence)
+                try write(evidence, to: validatedEvidenceURL)
                 NSApp.terminate(nil)
                 return
             }
-            try write(evidence)
+            try write(evidence, to: validatedEvidenceURL)
+            session.productionE2EObserver = { [weak self] event in
+                self?.turnTracker.observe(event)
+            }
+            defer { session.productionE2EObserver = nil }
             session.setLiveVoiceAndScreen(true)
             let deadline = ContinuousClock.now.advanced(by: .seconds(configuration.timeoutSeconds))
             while ContinuousClock.now < deadline {
                 updateRuntimeProvenance(&evidence)
-                evidence.disposableTokenObserved = evidence.disposableTokenObserved ||
-                    session.lastGoalText.range(of: configuration.disposableToken, options: .caseInsensitive) != nil
-                evidence.configuredPlannerObserved = evidence.configuredPlannerObserved || !session.connectedProviders.isEmpty
-                if evidence.disposableTokenObserved,
-                   ProductionE2EEvidence.completedModelTurn(
-                       usedModel: session.taskView.usedModel,
-                       state: session.taskState,
-                       blocker: session.blocker
-                   ) {
-                    evidence.modelTurnObserved = true
-                }
+                evidence.disposableTokenObserved = turnTracker.disposableTokenObserved
+                evidence.configuredPlannerObserved = turnTracker.configuredPlannerObserved
+                evidence.plannerModel = turnTracker.actualPlanner?.providerSpec
+                evidence.modelTurnObserved = turnTracker.modelTurnObserved
                 if evidence.realMicrophoneStarted && evidence.realScreenFrameCaptured && evidence.disposableTokenObserved &&
                     evidence.configuredPlannerObserved && evidence.modelTurnObserved {
                     evidence.outcome = .passed
@@ -198,13 +242,13 @@ final class ProductionE2ERunner {
                         evidence.outcome = .failed
                         evidence.blocker = "runtime driver provenance did not prove a production-real run"
                         evidence.finishedAt = Date()
-                        try write(evidence)
+                        try write(evidence, to: validatedEvidenceURL)
                         session.emergencyStop(reason: "Production E2E provenance rejected")
                         NSApp.terminate(nil)
                         return
                     }
                     evidence.finishedAt = Date()
-                    try write(evidence)
+                    try write(evidence, to: validatedEvidenceURL)
                     session.emergencyStop(reason: "Production E2E complete")
                     NSApp.terminate(nil)
                     return
@@ -214,11 +258,11 @@ final class ProductionE2ERunner {
             evidence.outcome = .failed
             evidence.blocker = "timed out waiting for real microphone, screen frame, disposable token, and configured planner evidence"
             evidence.finishedAt = Date()
-            try write(evidence)
+            try write(evidence, to: validatedEvidenceURL)
         } catch {
             var evidence = blockedEvidence(String(describing: error))
             evidence.finishedAt = Date()
-            try? write(evidence)
+            try? write(evidence, to: validatedEvidenceURL)
         }
         session.emergencyStop(reason: "Production E2E stopped")
         NSApp.terminate(nil)
@@ -229,6 +273,7 @@ final class ProductionE2ERunner {
         let executable = Bundle.main.executableURL?.lastPathComponent ?? ""
         let target = session.foreground()
         let planner = session.preferredPlannerModel
+        turnTracker.expectedPlanner = planner
         let local = planner.map(ModelIdentity.isLocal) == true && session.preferences.effective.localOnly
         let fixtureSignals = detectedFixtureSignals(planner: planner)
         var blockers: [String] = []
@@ -251,7 +296,7 @@ final class ProductionE2ERunner {
             runID: configuration.runID, outcome: .blocked,
             provenance: fixtureSignals.isEmpty ? "preflight-no-capture" : "fixture", blocker: nil,
             appBundleID: Bundle.main.bundleIdentifier, appExecutable: executable, targetBundle: target?.bundle,
-            plannerRoute: planner?.routeID, plannerIsLocalNoCost: local,
+            plannerRoute: planner?.routeID, plannerModel: nil, plannerIsLocalNoCost: local,
             microphonePermission: permission.microphone, screenPermission: permission.screenRecording,
             accessibilityPermission: permission.accessibility, inputMonitoringPermission: permission.inputMonitoring,
             operatorPresent: configuration.operatorPresent, microphoneDriver: "not-started", screenDriver: "not-started",
@@ -267,7 +312,7 @@ final class ProductionE2ERunner {
             runID: configuration.runID, outcome: .blocked, provenance: "preflight-no-capture", blocker: blocker,
             appBundleID: Bundle.main.bundleIdentifier,
             appExecutable: Bundle.main.executableURL?.lastPathComponent ?? "", targetBundle: session.foreground()?.bundle,
-            plannerRoute: session.preferredPlannerModel?.routeID, plannerIsLocalNoCost: false,
+            plannerRoute: session.preferredPlannerModel?.routeID, plannerModel: nil, plannerIsLocalNoCost: false,
             microphonePermission: permission.microphone, screenPermission: permission.screenRecording,
             accessibilityPermission: permission.accessibility, inputMonitoringPermission: permission.inputMonitoring,
             operatorPresent: configuration.operatorPresent, microphoneDriver: "not-started", screenDriver: "not-started",
@@ -302,11 +347,11 @@ final class ProductionE2ERunner {
         )
     }
 
-    private func write(_ evidence: ProductionE2EEvidence) throws {
+    private func write(_ evidence: ProductionE2EEvidence, to validatedEvidenceURL: URL) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(evidence)
-        try data.write(to: configuration.evidenceURL, options: .atomic)
+        try data.write(to: validatedEvidenceURL, options: .atomic)
     }
 }

@@ -58,7 +58,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case drawAnnotation(revision: UUID, id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
     case clearOverlay(revision: UUID?)
     case lesson(LessonEvent)
-    case voiceObservation(requestID: String)
+    case voiceObservation(requestID: String, admittedText: String?)
     case editReadbackAcknowledged(Data)
     case execute(DesktopAction)
     case review(EditReview)
@@ -189,7 +189,11 @@ public enum BrainServerEvent: Sendable, Equatable {
                   let id = data["request_id"] as? String, id.utf8.count == 32,
                   id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
             else { return .error("Invalid voice observation request") }
-            return .voiceObservation(requestID: id)
+            let admittedText = data["admitted_request"] as? String
+            guard data["admitted_request"] == nil ||
+                    (admittedText?.isEmpty == false && (admittedText?.utf8.count ?? 0) <= 4_000)
+            else { return .error("Invalid voice observation request") }
+            return .voiceObservation(requestID: id, admittedText: admittedText)
 
         case "confirm.request":
             guard let bytes = try? JSONSerialization.data(withJSONObject: data),

@@ -76,6 +76,7 @@ final class LiveSessionController: ObservableObject {
     static let textEditLog = Logger(subsystem: "dev.canopy.Canopy", category: "TextEditEntry")
     @Published var activeEntryID: UUID?
     @Published var taskView = TaskView()
+    var productionE2EObserver: ((ProductionE2ERuntimeEvent) -> Void)?
     var taskState: TaskState { taskView.state }
     var blocker: Blocker? { taskView.blocker }
     @Published var pendingApproval: String? {
