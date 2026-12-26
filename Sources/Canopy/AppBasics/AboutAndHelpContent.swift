@@ -200,7 +200,7 @@ struct AboutAndHelpContent: Equatable, Sendable {
             details: [
                 "Act: Pip works in your Mac apps and always asks before sending, deleting, paying, using a password, or acting when unsure.",
                 "Guide: Pip outlines controls and explains the next step without clicking or typing for you.",
-                "Watch: Pip reads status text in one open window on your Mac for up to 10 minutes and tells you when it finishes or fails."
+                "Watch: Pip reads status text in one open window on your Mac for up to 10 minutes by default (choose 1, 4 or 8 hours before starting) and tells you when it finishes or fails."
             ]
         ),
         HelpTopic(

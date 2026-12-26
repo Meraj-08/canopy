@@ -22,12 +22,12 @@ struct WatchGuideStateTests {
     @Test func watchAndGuideActionsNeverLeadToInputOrFileOpening() {
         // Exhaustively verify every action is strictly observational, lifecycle, or written-hint text.
         let watchCases: [WatchAction] = [
-            .selectKind(.export), .setFailureOnly(true), .startWatching,
+            .selectKind(.export), .selectLimit(.oneHour), .setFailureOnly(true), .startWatching,
             .refreshWindow, .stopWatching, .watchAgain, .dismiss
         ]
         for action in watchCases {
             switch action {
-            case .selectKind, .setFailureOnly, .startWatching, .refreshWindow, .stopWatching, .watchAgain, .dismiss:
+            case .selectKind, .selectLimit, .setFailureOnly, .startWatching, .refreshWindow, .stopWatching, .watchAgain, .dismiss:
                 break
             }
         }

@@ -63,9 +63,10 @@ struct PipWatchReading: Sendable {
 actor PipWatchSampling {
     static let shared = PipWatchSampling()
 
-    func sample(pid: pid_t, window: PipWatchHandle, kind: PipWatchKind) -> PipWatchReading? {
-        guard !Task.isCancelled else { return nil }
-        return PipWatchReader(pid: pid, window: window, kind: kind).sample()
+    func sample(pid: pid_t, window: PipWatchHandle, kind: PipWatchKind,
+                until end: ContinuousClock.Instant) -> PipWatchReading? {
+        guard !Task.isCancelled, ContinuousClock.now < end else { return nil }
+        return PipWatchReader(pid: pid, window: window, kind: kind, until: end).sample()
     }
 }
 
@@ -73,7 +74,16 @@ struct PipWatchReader: Sendable {
     let pid: pid_t
     let window: PipWatchHandle
     let kind: PipWatchKind
-    private let deadline = ContinuousClock.now + .seconds(1)
+    private let deadline: ContinuousClock.Instant
+
+    init(pid: pid_t, window: PipWatchHandle, kind: PipWatchKind,
+         until end: ContinuousClock.Instant = .now + .seconds(1)) {
+        self.pid = pid
+        self.window = window
+        self.kind = kind
+        deadline = min(end, ContinuousClock.now + .seconds(1))
+    }
+
     private enum Failure: Error { case unavailable }
 
     func sample() -> PipWatchReading? {
@@ -132,6 +142,7 @@ struct PipWatchReader: Sendable {
             throw Failure.unavailable
         }
         let frame = try bounds(root)
+        try check(root)
         guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                      kCGNullWindowID) as? [[String: Any]],
               let id = Self.uniqueWindow(pid: pid, frame: frame, rows: rows) else { throw Failure.unavailable }
