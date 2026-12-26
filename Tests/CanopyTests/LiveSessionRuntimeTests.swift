@@ -25,6 +25,7 @@ struct LiveSessionRuntimeTests {
         defer { defaults.removePersistentDomain(forName: domain) }
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
         session.setHUDVisible(true)
+        session.enterPlanOnly()
         let request = "Open a blank TextEdit document. Find the departure time on the local travel page "
             + "and put it in that document. Wait for my correction before saving."
         session.draft.load(request)
@@ -35,6 +36,7 @@ struct LiveSessionRuntimeTests {
         try #require(session.submitDraft())
         await Task.yield()
         #expect(!session.isRunning && session.activeRequest == nil && session.connection == nil)
+        #expect(session.activeMode == .drive && session.chosenMode == .act)
         #expect(session.pendingApproval == nil && session.verifiedActions.isEmpty)
         let entry = try #require(session.conversations.selectedConversation?.entries.last)
         #expect(entry.status == .stopped && entry.reply == "Stopped")
@@ -59,14 +61,18 @@ struct LiveSessionRuntimeTests {
         }
     }
 
-    @Test func reviewedTranscriptInPreviewNeverOpensAConnectionOrArmsWatch() {
+    @Test func reviewedTranscriptNeverOpensAConnectionOrArmsWatch() {
         let session = LiveSessionController(defaults: settings, foreground: { nil })
         session.draft.text = "Watch this build."
         session.draft.reviewingVoice = true
         #expect(session.submitDraft())
         #expect(session.connectionState == .disconnected)
         #expect(!session.isRunning)
-        #expect(session.pipWatch.phase == .closed)
+        // Without a window there is nothing to watch, and Pip says so.
+        guard case .notice = session.pipWatch.phase else {
+            Issue.record("Watch must only explain itself here: \(session.pipWatch.phase)")
+            return
+        }
         #expect(session.conversations.selectedConversation?.entries.last?.reply?.isEmpty == false)
     }
 
@@ -152,6 +158,7 @@ struct LiveSessionRuntimeTests {
     @Test func expiryDiscardSupersessionAndStopRemoveTheVoiceOffer() {
         let session = LiveSessionController(defaults: settings, foreground: { nil })
         defer { settings.removePersistentDomain(forName: domain) }
+        session.selectMode(.guide)
         session.isLiveStreaming = true
         let recording = UUID()
         func offer() {
@@ -210,7 +217,7 @@ struct LiveSessionRuntimeTests {
         #expect(!session.hasPlannerModel)
         session.selectPlannerModel(PlannerModelSelection(providerSpec: "ollama:local"))
         #expect(session.hasPlannerModel)
-        #expect(session.activeMode == .dryRun)
+        #expect(session.activeMode == .drive)
         session.selectPlannerModel(nil)
         #expect(!session.hasPlannerModel)
         #expect(!session.liveEnabled && !session.isRunning)
@@ -223,7 +230,7 @@ struct LiveSessionRuntimeTests {
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
         session.setHUDVisible(true)
         session.sendCommand("Open Calculator", mode: .drive)
-        #expect(session.statusLine.contains("consent"))
+        #expect(session.statusLine.contains("needs your OK"))
         #expect(HUDActivity.resolve(companion: session.companion) == .blocked)
         #expect(!session.preferences.effective.driveConsent)
         #expect(session.preferences.update { $0.driveConsent = true })
@@ -299,6 +306,7 @@ struct LiveSessionRuntimeTests {
         var foreground: DesktopTarget?
         let session = LiveSessionController(defaults: defaults, foreground: { foreground })
         #expect(session.preferences.update { $0.localOnly = false })
+        session.enterPlanOnly()
         let authority = LiveExecutionAuthority(mode: .dryRun)
         #expect(authority.admit(detector: nil))
         session.authority = authority
@@ -438,6 +446,7 @@ struct LiveSessionRuntimeTests {
             port: Int.random(in: 49152...65535))
         session.setHUDVisible(true)
         func submit(_ text: String) async throws {
+            session.enterPlanOnly()
             session.draft.load(text)
             try #require(session.submitDraft())
             #expect(!session.submitDraft())

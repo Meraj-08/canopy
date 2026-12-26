@@ -118,13 +118,19 @@ def drags_file(args: dict[str, Any]) -> bool:
 
 REVIEWED_GESTURES = frozenset({CommandKind.REVIEWED_CLICK, CommandKind.REVIEWED_DRAG})
 
+MANIPULATION_STEPS = frozenset({
+    CommandKind.CROSS_DRAG, CommandKind.VISUAL_ACT, CommandKind.CANVAS,
+    CommandKind.OPEN_URL, CommandKind.OPEN_FOLDER, CommandKind.DISPLAY_FOCUS,
+})
+MANIPULATION_IMAGE_STEPS = frozenset({CommandKind.VISUAL_ACT, CommandKind.CANVAS})
+MANIPULATION_HANDOFF_STEPS = frozenset({CommandKind.OPEN_URL, CommandKind.OPEN_FOLDER})
+
 # Steps the Mac classifies itself under act.general.v1. It may run them, ask the
 # user in place or refuse. The Brain can only ask for more care, never less.
 GENERAL_STEPS = frozenset({
     CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT,
     CommandKind.TYPE, CommandKind.AX_SET, CommandKind.PRESS, CommandKind.PIXEL_CLICK,
-    CommandKind.CROSS_DRAG, CommandKind.VISUAL_ACT, CommandKind.CANVAS,
-    CommandKind.OPEN_URL, CommandKind.OPEN_FOLDER, CommandKind.DISPLAY_FOCUS,
+    *MANIPULATION_STEPS,
 })
 
 
@@ -161,6 +167,18 @@ VALID_COLORS = frozenset({
     "red", "orange", "yellow", "green", "mint", "teal", "cyan",
     "blue", "indigo", "purple", "pink", "brown", "gray", "white", "black",
 })
+
+MAX_INK_COORDS = 512
+MAX_INK_TEXT = 200
+MIN_HANDWRITING_PX = 16
+
+
+def valid_ink_text(text: Any) -> bool:
+    """Text a pen can write: some ink, bounded, and no hidden control characters."""
+    # Emoji and Indic text use joiners, which isprintable() rejects.
+    return (isinstance(text, str) and bool(text.strip()) and len(text) <= MAX_INK_TEXT
+            and text.replace("\u200c", "").replace("\u200d", "").isprintable())
+
 
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
 DRAW_ID_RE = re.compile(r"^@([A-Za-z0-9_-]{1,24})$")
@@ -375,8 +393,6 @@ def parse_command(line: str) -> Command | None:
             raise CommandParseError(f"Unsupported visual_act operation: {op!r}")
         x = _parse_int(rest[1], "X")
         y = _parse_int(rest[2], "Y")
-        if x < 0 or y < 0 or x >= 100000 or y >= 100000:
-            raise CommandParseError("visual_act pixel coordinates must be in 0..99999")
         vargs: dict[str, Any] = {"operation": op, "x": x, "y": y}
         idx = 3
         if op in {"drag", "scroll"}:
@@ -407,6 +423,12 @@ def parse_command(line: str) -> Command | None:
             low = extra.lower()
             if low.startswith("mod="):
                 vargs["modifiers"] = _parse_mod_arg(extra)
+            elif low.startswith("display=") and "button" in vargs and extra[8:].strip():
+                vargs["display"] = extra[8:].strip()
+            elif low.startswith("coords=") and "button" in vargs and low[7:] in {
+                "ax", "display_local", "normalized", "backing_pixel",
+            }:
+                vargs["value"] = low[7:]
             elif low in {"left", "right", "middle"} and op == "click":
                 vargs["button"] = low
             elif (m := REPEAT_RE.match(low)) and op == "click":
@@ -416,11 +438,18 @@ def parse_command(line: str) -> Command | None:
                 vargs["count"] = c
             else:
                 raise CommandParseError(f"Unexpected visual_act option: {extra!r}")
+        space = vargs.get("value")
+        minimum = -99999 if space == "ax" else 0
+        maximum = 10000 if space == "normalized" else 99999
+        if not (minimum <= x <= maximum and minimum <= y <= maximum):
+            raise CommandParseError("visual_act point is out of range for its coordinate system")
+        if space and not vargs.get("display"):
+            raise CommandParseError("coords= requires an explicit display selector")
         return Command(CommandKind.VISUAL_ACT, stripped, vargs)
 
     if verb == "cross_drag":
         if len(rest) < 6:
-            raise CommandParseError('cross_drag expects: cross_drag X1 Y1 X2 Y2 "SourceApp" "DestApp" [mod=...] [display=...] [dest_display=...]')
+            raise CommandParseError('cross_drag expects: cross_drag X1 Y1 X2 Y2 "SourceApp" "DestApp" [mod=...] [display=...] [dest_display=...] [expect="new destination label"]')
         x1, y1 = _parse_int(rest[0], "X1"), _parse_int(rest[1], "Y1")
         x2, y2 = _parse_int(rest[2], "X2"), _parse_int(rest[3], "Y2")
         src_app, dst_app = rest[4].strip(), rest[5].strip()
@@ -436,6 +465,11 @@ def parse_command(line: str) -> Command | None:
                 if not val:
                     raise CommandParseError("display= cannot be empty")
                 cdargs["display"] = val
+            elif low.startswith("expect="):
+                label = extra[7:].strip()
+                if not label or len(label) > 96 or not label.isprintable():
+                    raise CommandParseError("expect= requires a printable destination label of at most 96 characters")
+                cdargs["expect"] = label
             elif low.startswith("dest_display="):
                 val = extra.split("=", 1)[1].strip()
                 if not val:
@@ -447,7 +481,7 @@ def parse_command(line: str) -> Command | None:
 
     if verb == "canvas":
         if not rest:
-            raise CommandParseError("canvas expects: canvas draw|pan|zoom|resize|marquee ...")
+            raise CommandParseError("canvas expects: canvas draw|handwriting|pan|zoom|resize|marquee ...")
         op = rest[0].lower()
         tail = rest[1:]
         if op == "draw":
@@ -470,6 +504,18 @@ def parse_command(line: str) -> Command | None:
             if mods:
                 cargs["modifiers"] = mods
             return Command(CommandKind.CANVAS, stripped, cargs)
+        if op == "handwriting":
+            if len(tail) != 5:
+                raise CommandParseError('canvas handwriting expects: canvas handwriting X1 Y1 X2 Y2 "text"')
+            x1, y1, x2, y2 = (_parse_int(tail[i], f"coord{i}") for i in range(4))
+            if abs(x2 - x1) < MIN_HANDWRITING_PX or abs(y2 - y1) < MIN_HANDWRITING_PX:
+                raise CommandParseError(f"canvas handwriting needs an area of at least {MIN_HANDWRITING_PX} by {MIN_HANDWRITING_PX} pixels")
+            if not valid_ink_text(tail[4]):
+                raise CommandParseError(f"canvas handwriting expects 1..{MAX_INK_TEXT} printable characters")
+            return Command(CommandKind.CANVAS, stripped, {
+                "canvas_op": "handwriting", "x": min(x1, x2), "y": min(y1, y2),
+                "dx": max(x1, x2), "dy": max(y1, y2), "value": tail[4],
+            })
         if op == "pan":
             if len(tail) not in (4, 5):
                 raise CommandParseError("canvas pan expects: canvas pan X1 Y1 X2 Y2 [space|middle|scroll]")
@@ -811,10 +857,16 @@ def parse_command(line: str) -> Command | None:
 
     if verb in {"stroke", "pen", "marker"}:
         pos, draw_id, opts = _extract_draw_options(rest)
+        # With an element, points are 0..1000 across and down that element.
+        ref = _parse_ref(pos[0]) if pos else None
+        if ref is not None:
+            pos = pos[1:]
         if len(pos) < 4 or len(pos) % 2 != 0:
             raise CommandParseError(f"{verb} expects an even number of >=4 coordinates")
         coords = [_parse_int(p, "coord") for p in pos]
-        return Command(CommandKind(verb), stripped, {"coords": coords}, draw_id=draw_id, options=opts)
+        if ref is not None and (len(coords) > MAX_INK_COORDS or not all(0 <= c <= 1000 for c in coords)):
+            raise CommandParseError(f"{verb} #N expects 4..{MAX_INK_COORDS} coordinates from 0 to 1000")
+        return Command(CommandKind(verb), stripped, {"coords": coords}, element_ref=ref, draw_id=draw_id, options=opts)
 
     if verb == "answer":
         pos, draw_id, opts = _extract_draw_options(rest)

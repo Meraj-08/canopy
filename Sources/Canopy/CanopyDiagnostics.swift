@@ -77,7 +77,7 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .screenRecording: "Screen Recording is not granted"
         case .microphone: "Microphone is not granted"
         case .inputMonitoring: "Input Monitoring is unavailable"
-        case .driveConsent: "Drive consent is off"
+        case .driveConsent: "Pip may not use your pointer and keyboard yet"
         case .plannerKey: "Planner credentials need attention"
         case .speechKey: "Transcription credentials need attention"
         case .plannerRoute: "Planner route needs review"
@@ -100,9 +100,9 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .microphone:
             "Keep the microphone off and use typed input, or allow Canopy in Privacy & Security > Microphone. Permission alone does not start recording."
         case .inputMonitoring:
-            "Use Guide or Background, or allow Canopy in Privacy & Security > Input Monitoring before retrying Drive. Stop and verify that no input remains held."
+            "Use Guide, or allow Canopy in Privacy & Security > Input Monitoring before trying Act again. Stop and verify that no input remains held."
         case .driveConsent:
-            "Choose a non-Drive mode, or deliberately enable Drive mode in Settings before retrying. This setting is separate from Accessibility."
+            "Choose Guide, or start a task in Act and press Allow when Pip asks. This is separate from Accessibility."
         case .plannerKey:
             "Open Settings > API Keys and configure the credential required by the selected planner, or choose an available local model. Keep credentials out of support reports."
         case .speechKey:
@@ -114,7 +114,7 @@ enum CanopyDiagnosticIssue: String, Equatable, Hashable, Sendable {
         case .connection:
             "Check Start local Canopy Brain automatically, stop the session, and retry. If it still fails, inspect the local brain installation and selected route. This panel ran no connection test."
         case .ambiguousTarget:
-            "Bring one intended, non-secure window to the front, distinguish duplicate windows, and retry Preview. Canopy will not substitute another app or fall back to full-screen capture."
+            "Bring one intended, non-secure window to the front, distinguish duplicate windows, and try again. Canopy will not substitute another app or fall back to full-screen capture."
         case .shortcutUnavailable:
             "The selected global assistant shortcut could not be registered (often used by macOS Input Sources or another app). Choose another shortcut from the Canopy menu bar item → Shortcut, or check System Settings > Keyboard > Keyboard Shortcuts > Input Sources. You can still open Canopy from the menu bar or Dock."
         case .unknownFailure:

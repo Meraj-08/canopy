@@ -35,6 +35,18 @@ A spoken request normally waits for 500 ms of silence. During continuous listeni
 
 **Settings → Advanced → View activity** shows how quickly Pip has answered since the app opened: request to first visible feedback (target 200 ms), request to the first verified reversible step (target 1.5 s), the whole response, and your input to a visible stop when you take over. They are measured on this Mac, kept in memory and hold no task content. A spoken request is timed from when its words reach the app, so speech and recognition are not included. A moment that was not measured is counted as missing, never as zero. The targets are goals, not results: no live timing run has been made for them yet. The same page lists how watches ended and how much checking they did, also in memory only.
 
+## Reading a window
+
+One look at a window reads up to 400 elements and lists up to 160 controls, within 0.7 seconds. If a limit is reached, the look counts as incomplete: nothing is pressed or selected, and the planner is told that what is missing is unknown, not absent.
+
+When text sharing is on for the model, or everything stays on this Mac, the look also reads the rows of native lists and the visible text. In a list too long for one look, the rows in view are read for their names and the others are counted. Those rows cannot be selected, because the rest of the window was not checked.
+
+The planner gets at most 160 controls and rows, chosen by how well their names fit the request, and about 2 KB of this text. It also gets the number left out. When the fuller text of a supported app is in the same prompt, the 2 KB excerpt is left out.
+
+`select #N "exact row name"` replaces the selection in a native list and reads it back twice. It runs without asking only in Finder, Notes, Reminders, Preview and System Settings. Other apps can open or mark an item when it is selected, so there Pip asks first. Rows inside web pages are read as text and cannot be selected.
+
+When you approve a press, a choice or an edit on a named control, Canopy reads the window again right before the question and again after your answer. It stops if the control, its neighbours, its window or display changed, or if another name looks the same. If the plan used a picture, a new picture is needed too.
+
 ## What counts as success
 
 1. The client and brain authenticate using a per-launch owner token. Only one task runs per connection. A second request receives a busy error.

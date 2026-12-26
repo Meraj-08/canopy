@@ -239,6 +239,7 @@ struct OnboardingPictureTests {
         try picture("4-task-no-model", task(.init(hasModel: false)))
         try picture("4-task-no-accessibility", task(.init(hasAccessibility: false)))
         try picture("4-task-pointer", task(.init(phase: .askingPointer)))
+        try picture("4-task-needs-pointer", task(.init(phase: .needsPointer)))
         try picture("4-task-input-waiting", task(.init(phase: .inputMonitoring(.waiting))))
         try picture("4-task-input-monitoring", task(.init(phase: .inputMonitoring(.needsReopen))))
         try picture("4-task-running", task(.init(phase: .task(Example.task(.working)))))

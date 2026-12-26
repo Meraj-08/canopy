@@ -580,6 +580,25 @@ package final class WindowFrameStream {
         self.lostConsent = lostConsent
     }
 
+    #if DEBUG
+    /// Replaces the single-window screenshot in controller tests, which never capture the screen.
+    var syntheticStill: (@MainActor () -> CGImage?)?
+
+    private func publishSyntheticStill(_ image: CGImage?, scope: WindowCaptureScope) async -> FreshObservationOutcome {
+        let request = generation, timestamp = Date().timeIntervalSince1970
+        guard let image, let jpeg = await encoder.encode(image, config: config), let cache = output?.cache else {
+            return makeOutcome(.unavailable, scope: scope, summary: "No synthetic still")
+        }
+        let still = CapturedObservationFrame(
+            seq: nextSequence(), jpeg: jpeg, captureGeneration: request, scope: scope,
+            sample: ScreenFramePipeline.lumaSample16x16(image), timestamp: timestamp,
+            imageSizePx: ScreenFramePipeline.jpegPixelSize(image, maxDimension: config.maxDimensionPx))
+        if cache.publishStill(still) { emitWakeup(.freshSnapshot(still, layoutChanged: false)) }
+        guard isCurrent(still) else { return makeOutcome(.unavailable, scope: scope, summary: "Superseded") }
+        return makeOutcome(.fresh, frame: still, summary: "Synthetic still")
+    }
+    #endif
+
     package func observationUpdates() -> AsyncStream<ObservationWakeup> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(4)) { continuation in
@@ -825,7 +844,8 @@ package final class WindowFrameStream {
         }
     }
 
-    private func start(window: SCWindow, scope: WindowCaptureScope) throws {
+    /// Receives samples for the current generation, whatever produces them.
+    func makeOutput(for scope: WindowCaptureScope) -> WindowStreamOutput {
         let cache = WindowFrameCache(
             scope: scope,
             generation: generation,
@@ -836,11 +856,15 @@ package final class WindowFrameStream {
         )
         let sourceGeneration = generation
         let sourceConsent = consentRevision
-        let sink = WindowStreamOutput(cache: cache) { [weak self] in
+        return WindowStreamOutput(cache: cache) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.handleStreamInterruption(generation: sourceGeneration, consent: sourceConsent)
             }
         }
+    }
+
+    private func start(window: SCWindow, scope: WindowCaptureScope) throws {
+        let sink = makeOutput(for: scope)
         let settings = LiveScreenCapturer.configuration(scope: scope, maxDimension: config.maxDimensionPx)
         settings.pixelFormat = kCVPixelFormatType_32BGRA
         settings.queueDepth = 3
@@ -850,6 +874,19 @@ package final class WindowFrameStream {
         try source.addStreamOutput(sink, type: .screen,
                                    sampleHandlerQueue: DispatchQueue(label: "canopy.window.frames", qos: .utility))
         stream = source
+        deliver(from: sink, scope: scope)
+        source.startCapture { error in
+            if error != nil {
+                sink.interrupt()
+            } else if sink.cache.stopped {
+                source.stopCapture(completionHandler: { _ in })
+            }
+        }
+    }
+
+    /// Encode and publish what the output receives, and keep checking consent and the window.
+    func deliver(from sink: WindowStreamOutput, scope: WindowCaptureScope) {
+        let cache = sink.cache
         output = sink
         let expectedLayoutRevision = layoutRevision
         consumer = Task { [weak self] in
@@ -906,13 +943,6 @@ package final class WindowFrameStream {
                     self.reject(reason: .windowMoved)
                     return
                 }
-            }
-        }
-        source.startCapture { error in
-            if error != nil {
-                sink.interrupt()
-            } else if cache.stopped {
-                source.stopCapture(completionHandler: { _ in })
             }
         }
     }
@@ -1058,6 +1088,9 @@ package final class WindowFrameStream {
             )
         }
 
+        #if DEBUG
+        if let syntheticStill { return await publishSyntheticStill(syntheticStill(), scope: scope) }
+        #endif
         let consent = consentRevision
         let selectionGeneration = generation
         func restartAllowsReacquisition(for expectedScope: WindowCaptureScope) -> Bool {

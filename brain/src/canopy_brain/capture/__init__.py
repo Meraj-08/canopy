@@ -2,5 +2,6 @@
 
 from .displays import DisplayLayout
 from .ring import CapturedFrame, FrameRingBuffer
+from .vision import FrameSequence, VisualFrame, VisualMemory
 
-__all__ = ["CapturedFrame", "DisplayLayout", "FrameRingBuffer"]
+__all__ = ["CapturedFrame", "DisplayLayout", "FrameRingBuffer", "FrameSequence", "VisualFrame", "VisualMemory"]

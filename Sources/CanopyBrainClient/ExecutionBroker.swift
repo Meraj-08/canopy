@@ -218,11 +218,12 @@ public final class ExecutionBroker {
     @discardableResult
     func consumeDesktopAction(_ grant: Grant, action: DesktopAction, sessionID: String,
                               sourceBundle: String?, target: Int? = nil, name: ControlName? = nil,
+                              selection: [String]? = nil,
                               asking: Bool = false, general: Bool = true,
                               stillVisible: (Int) -> Bool = { _ in false }) throws -> Bool {
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         // Older sessions keep their one rule: the same body never runs twice.
-        let input = Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target) : nil
+        let input = Self.steps.contains(action.kind) ? Input(action, bundle: sourceBundle, target: target, selection: selection) : nil
         guard asking || !repeats(input, name: name), input.map(declined.contains) != true else { throw Failure.revoked }
         var askAboutTwin = false
         if let input, let name, let old = declinedNames[NamedInput(input, name)] {
@@ -253,14 +254,21 @@ public final class ExecutionBroker {
 
         var isReturn: Bool { kind == "press" && details[3] == "return" }
 
-        init(_ action: DesktopAction, bundle: String?, target: Int?) {
+        init(_ action: DesktopAction, bundle: String?, target: Int?, selection: [String]? = nil) {
             kind = action.kind == "click" ? "ax_press" : action.kind
             self.bundle = bundle
             self.target = target
             let args = action.args
-            details = [target == nil ? action.element.map(String.init) : nil, args.text, args.value,
+            var common: [String?] = [target == nil ? action.element.map(String.init) : nil, args.text, args.value,
                        args.keys.map { ActionRisk.canonicalKeys($0) ?? $0 }, args.target] +
                 [args.x, args.y, args.dx, args.dy].map { $0.map(String.init) }
+            if let selection, !selection.isEmpty {
+                common.append("sel:" + selection.joined(separator: "\u{1F}"))
+            }
+            details = ManipulationDispatch.kinds.contains(action.kind)
+                ? common + [args.operation, args.canvas_op, args.points, args.app, args.dest_app,
+                            args.display, args.dest_display, args.modifiers, args.button, args.count.map(String.init), args.expect]
+                : common
         }
     }
 
@@ -313,8 +321,9 @@ public final class ExecutionBroker {
 
     /// The same input may already have reached this control. Only the user can
     /// decide to send it again.
-    func mayHaveRun(_ action: DesktopAction, sourceBundle: String?, target: Int?, name: ControlName? = nil) -> Bool {
-        Self.steps.contains(action.kind) && repeats(Input(action, bundle: sourceBundle, target: target), name: name)
+    func mayHaveRun(_ action: DesktopAction, sourceBundle: String?, target: Int?, name: ControlName? = nil,
+                    selection: [String]? = nil) -> Bool {
+        Self.steps.contains(action.kind) && repeats(Input(action, bundle: sourceBundle, target: target, selection: selection), name: name)
     }
 
     private func settleInput(_ result: DesktopResult, opens: Bool) {
@@ -354,8 +363,9 @@ public final class ExecutionBroker {
 
     /// Pressing "Next" twice is ordinary use of an app. The same input is new
     /// intent only after a change seen right after it, before any other input.
-    private static let steps: Set<String> = ["ax_press", "click", "press", "menu", "select", "type", "ax_set",
-                                             "focus", "scroll", "pixel_click"]
+    private static let steps: Set<String> = ManipulationDispatch.kinds.union([
+        "ax_press", "click", "press", "menu", "select", "type", "ax_set", "focus", "scroll", "pixel_click"
+    ])
 
     /// Text can not reopen itself: typing the same words again would double them.
     static func opensStep(_ action: DesktopAction, _ result: DesktopResult) -> Bool {

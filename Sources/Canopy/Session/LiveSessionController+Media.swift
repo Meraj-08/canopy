@@ -13,18 +13,27 @@ extension LiveSessionController {
     func setMicrophoneEnabled(_ enabled: Bool) {
         guard enabled != micEnabled else { return }
         guard enabled else { return emergencyStop(reason: "Microphone stopped") }
-        guard hudVisible != false, !isRunning, !reviewedVoice.isActive else { return }
+        guard hudVisible != false, !reviewedVoice.isActive, correctionPhase == .idle else { return }
+        let joiningTask = isRunning
+        if joiningTask {
+            guard taskStarted, !external, lesson == nil, boundTarget != nil, connection != nil else { return }
+        }
         guard let route = voiceChoice.liveRoute() else {
             statusLine = "Continuous listening requires a verified Whisper model. Choose Voice in Settings or keep typing."
             return
         }
+        followPointerChoice()
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
-        discardPausedTask()
-        prepareForTeaching(startingMedia: .microphone)
-        // The brain announces each voice turn, so a turn must not clear the gate.
-        // Everything said until the microphone stops counts as one task here.
-        readGate.beginTask()
+        if joiningTask {
+            guard target == boundTarget else { return }
+        } else {
+            if !liveEnabled { selectMode(activeMode) }
+            discardPausedTask()
+            prepareForTeaching(startingMedia: .microphone)
+            // A new recording starts with a fresh read gate. Joining a task keeps its history.
+            readGate.beginTask()
+        }
         requestedVoice = route
         micEnabled = true
         statusLine = "Confirming local \(route.modelTitle)…"
@@ -38,14 +47,14 @@ extension LiveSessionController {
         Task { @MainActor in
             guard current == generation, currentMedia == mediaGeneration else { return }
             do {
-                try await ensureConnected(mode: activeMode)
+                if !joiningTask { try await ensureConnected(mode: activeMode) }
                 guard current == generation, currentMedia == mediaGeneration, let conn = connection else { return }
-                try await observeTarget(on: conn, target: target)
+                if !joiningTask { try await observeTarget(on: conn, target: target) }
                 guard current == generation, currentMedia == mediaGeneration else { return }
                 let verifiedLocal = await conn.routeHandshake?.localOnly == true
                 guard current == generation, currentMedia == mediaGeneration, connection === conn else { return }
-                let reviewDraft = verifiedLocal && prepareVoiceDraftRecovery(route: route, target: boundTarget)
-                try await conn.setLive(true, route: route, reviewDraft: reviewDraft)
+                let reviewDraft = !joiningTask && verifiedLocal && prepareVoiceDraftRecovery(route: route, target: boundTarget)
+                try await conn.setLive(true, route: route, reviewDraft: reviewDraft, liveCorrections: true)
             } catch {
                 guard current == generation, currentMedia == mediaGeneration else { return }
                 emergencyStop(reason: "Microphone unavailable. Check Voice settings or keep typing.")
@@ -62,6 +71,17 @@ extension LiveSessionController {
         screenGeneration &+= 1
         observationGeneration &+= 1
         frameProbe = nil
+    }
+
+    /// `windows` is replaced only in tests, which never capture the screen.
+    func makeWindowStream(for target: DesktopTarget, windows: WindowFacts = .live) -> WindowFrameStream {
+        WindowFrameStream(target: target, authorized: { [weak self] in
+            guard let self, self.screenCaptureEnabled, self.hudVisible != false,
+                  self.authority?.isActive == true else { return false }
+            return self.worksBehind || self.foreground() == target
+        }, lostConsent: { [weak self] in
+            self?.emergencyStop(reason: "Shared window changed or became unavailable", interrupted: true)
+        }, windows: windows)
     }
 
     func setScreenCaptureEnabled(_ enabled: Bool) {
@@ -87,9 +107,11 @@ extension LiveSessionController {
             }
             return
         }
-        guard hudVisible != false, !isRunning, !reviewedVoice.isActive else { return }
+        guard hudVisible != false, !isRunning, !reviewedVoice.isActive, correctionPhase == .idle else { return }
+        followPointerChoice()
         let target = foreground()
         guard canStart(activeMode, target: target) else { return }
+        if !liveEnabled { selectMode(activeMode) }
         guard let target, target.window != nil else {
             taskView.blocker = .noWindow
             statusLine = "Focus an accessible window outside Canopy to share it"
@@ -102,15 +124,17 @@ extension LiveSessionController {
         }
         revokeVoiceDraftRecovery()
         discardPausedTask()
+        configureScreenCapture(target)
+        prepareScreenCapture(target)
+    }
+
+    func configureScreenCapture(_ target: DesktopTarget) {
         prepareForTeaching(startingMedia: .screen)
-        windowStream = WindowFrameStream(target: target, authorized: { [weak self] in
-            guard let self, self.screenCaptureEnabled, self.hudVisible != false,
-                  self.authority?.isActive == true else { return false }
-            return self.activeMode == .background || self.foreground() == target
-        }, lostConsent: { [weak self] in
-            self?.emergencyStop(reason: "Shared window changed or became unavailable", interrupted: true)
-        })
+        windowStream = makeWindowStream(for: target)
         screenCaptureEnabled = true
+    }
+
+    private func prepareScreenCapture(_ target: DesktopTarget) {
         let current = generation
         let currentScreen = screenGeneration
         Task { @MainActor in
@@ -161,7 +185,7 @@ extension LiveSessionController {
         overlayController.update(annotations: [], companion: companion)
 
         do {
-            try await observeTarget(on: conn, target: boundTarget)
+            if !isRunning { try await observeTarget(on: conn, target: boundTarget) }
             guard connection === conn, current == mediaGeneration, micEnabled, !Task.isCancelled else { return }
             guard authority?.isActive == true, voiceChoice.liveRoute(recording: route.recording) == route else {
                 return emergencyStop(reason: "Voice model no longer available.")
@@ -220,6 +244,11 @@ extension LiveSessionController {
                             return
                         }
                         self.lastAudio = .now
+                        if self.correctionPhase == .idle,
+                           VoiceMeter.detectsSound(rms: Float(rms), previouslyActive: false) {
+                            self.responseTiming.speechStarted()
+                            self.preliminarySpeech.markSpeechStart()
+                        }
                         self.companion.updateAudioLevel(rms)
                         self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
                         await Self.sendCapturedAudio(generation: current, activeGeneration: {

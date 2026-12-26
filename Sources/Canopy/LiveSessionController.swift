@@ -57,6 +57,7 @@ final class LiveSessionController: ObservableObject {
     var requestedVoice: VoiceRoute?
     @Published var voiceDraftReview = VoiceDraftReview()
     @Published var livePartialTranscript = ""
+    let preliminarySpeech = PreliminarySpeechCoordinator(clock: ResponseTiming.uptimeMs)
     var voiceDraftBinding: VoiceDraftBinding?
     var removeVoiceDraftFocus: (() -> Void)?
     var voiceDraftActivationObserver: NSObjectProtocol?
@@ -97,6 +98,7 @@ final class LiveSessionController: ObservableObject {
     var canSubmitDraft: Bool {
         guard hudVisible != false, draft.pendingTranscript == nil, !reviewedVoice.isActive else { return false }
         if reviewedWatchSubmission?.isStop == true { return true }
+        if correctionControlAvailable(draft.text) { return true }
         return !nativeActionPending &&
             !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             (voiceDraftReview.stage != .editing || VoiceDraftCommand(draft: draft.text) != nil) &&
@@ -147,7 +149,10 @@ final class LiveSessionController: ObservableObject {
     @discardableResult
     func submitDraft() -> Bool {
         guard canSubmitDraft, admitRequest(draft.text) else { return false }
-        if reviewedWatchSubmission == nil, activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
+        if reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text) {
+            guard canBeginTyped() else { return false }
+            if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
+        }
         if voiceDraftReview.stage == .editing {
             guard let command = VoiceDraftCommand(draft: draft.text),
                   let binding = currentVoiceDraftBinding(recheckPrivacy: true),
@@ -166,7 +171,7 @@ final class LiveSessionController: ObservableObject {
 
     let unresolvedIntentPanel = UnresolvedIntentPanel()
 
-    private func reviewUnresolvedDriveIntent() -> Bool {
+    func reviewUnresolvedDriveIntent() -> Bool {
         if unresolvedIntentPanel.isPresenting {
             unresolvedIntentPanel.reveal()
             return true
@@ -175,12 +180,12 @@ final class LiveSessionController: ObservableObject {
               preferences.effective.driveConsent, let broker = ExecutionBroker.shared,
               let review = broker.beginUnresolvedIntentReview() else { return false }
 
-        emergencyStop(reason: "Drive paused for interrupted request review")
+        emergencyStop(reason: "Paused to review an interrupted request")
         let reviewedGeneration = generation
         unresolvedIntentPanel.present(review) { [weak self] inspected in
             guard inspected else {
                 broker.cancelUnresolvedIntentReview(review)
-                self?.statusLine = "Drive remains paused. A previous change is still uncertain."
+                self?.statusLine = "Pip is still paused. A previous change is still uncertain."
                 return
             }
             guard let self, self.generation == reviewedGeneration, self.hudVisible != false,
@@ -192,7 +197,7 @@ final class LiveSessionController: ObservableObject {
             do {
                 try broker.acknowledgeUnresolvedIntent(review, manuallyInspected: inspected)
                 self.clearSubmittedDraft()
-                self.statusLine = "Uncertainty acknowledged. Enter a new Drive request."
+                self.statusLine = "Thanks. You can type a new task."
             } catch {
                 self.statusLine = "Could not acknowledge these receipts. Start a new review."
             }
@@ -201,7 +206,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func reviewAppNotes() -> AppNotes.Review? {
-        guard activeMode == .dryRun, !isRunning, canSubmitDraft, admitRequest(draft.text), !liveEnabled,
+        guard !isRunning, canSubmitDraft, admitRequest(draft.text), !liveEnabled,
               reviewedWatchSubmission == nil, !conversations.isPrivate else { return nil }
         return appNotes.review(target: foreground(), goal: draft.text, isPrivate: conversations.isPrivate)
     }
@@ -210,7 +215,7 @@ final class LiveSessionController: ObservableObject {
     func submitDraftWithAppNotes(_ review: AppNotes.Review, selected: Set<UUID>) -> Bool {
         guard canSubmitDraft, admitRequest(draft.text) else { return false }
         if reviewedWatchSubmission != nil { return submitDraft() }
-        guard submitCommand(draft.text, mode: activeMode, notes: (review, selected)) else { return false }
+        guard submitCommand(draft.text, mode: .dryRun, notes: (review, selected)) else { return false }
         clearSubmittedDraft()
         return true
     }
@@ -287,9 +292,19 @@ final class LiveSessionController: ObservableObject {
         responseTiming.finish(answered: status != .stopped && status != .interrupted)
     }
 
-    @Published var isRunning: Bool = false { didSet { if isRunning { writtenHints.cancel() } } }
+    @Published var isRunning: Bool = false {
+        didSet {
+            if isRunning { writtenHints.cancel() } else { leavePlanOnly() }
+        }
+    }
     @Published var isLiveStreaming: Bool = false
-    @Published var activeMode: BrainExecutionMode = .dryRun
+    /// Act is `.drive` and Guide is `.guide`. `.dryRun` lasts for one request that only plans.
+    @Published var activeMode: BrainExecutionMode
+    /// The user's mode, kept while one request only plans.
+    private var modeAfterPlan: BrainExecutionMode?
+    /// Injected so tests never depend on this Mac's permissions.
+    var accessibilityAllowed: () -> Bool = { true }
+    var inputMonitoringAllowed: () -> Bool = { true }
     @Published var micEnabled = false
     @Published var screenCaptureEnabled = false
     var liveEnabled: Bool { micEnabled || screenCaptureEnabled }
@@ -298,12 +313,19 @@ final class LiveSessionController: ObservableObject {
     var pausedTask: UUID? { drivePause.id }
     private var lockObserver: AnyCancellable?
     var pauseExpiry: Task<Void, Never>?
+    var correctionTimeout: Task<Void, Never>?
+    @Published var correctionPhase: LiveCorrectionPhase = .idle
+    var nativeExecution: Task<Void, Never>?
+    var correctionScreenTarget: DesktopTarget?
+    var correctionFromText = false
+    var resumeLiveMicrophone = false
 
     func discardPausedTask() {
         pauseExpiry?.cancel()
         if pausedTask != nil { taskView.state = .ended(.stopped) }
         drivePause.stop()
         pendingCorrection = nil
+        correctionScreenTarget = nil
         taskSteps = []
     }
 
@@ -471,7 +493,8 @@ final class LiveSessionController: ObservableObject {
         guard hudVisible != false else { return false }
         if let routeRefusal { statusLine = routeRefusal; return false }
         if mode == .drive && !preferences.effective.driveConsent {
-            statusLine = "Drive consent is required in Settings"
+            statusLine = "Pip needs your OK to use your pointer and keyboard."
+            if !external { taskView = TaskView(blocker: .needsPointer) }
         } else if mode != .dryRun && target == nil {
             statusLine = "Focus a supported app outside Canopy and try again"
         } else {
@@ -481,6 +504,7 @@ final class LiveSessionController: ObservableObject {
         return false
     }
     var executor: DesktopActionExecutor?
+    lazy var guidanceFrame: (Int) -> CGRect? = { [weak self] in self?.executor?.guidanceFrame(ref: $0) }
     /// Lightweight click-through agent cursor shown only during Drive actions.
     let agentCursor = CursorOverlay()
     /// Outlives every executor and connection. See ReadContentGate.
@@ -578,7 +602,11 @@ final class LiveSessionController: ObservableObject {
     var targetIsCurrent: Bool {
         guard let boundTarget else { return activeMode == .dryRun }
         return executor?.observedTarget == boundTarget &&
-            (activeMode == .background || foreground() == boundTarget)
+            (worksBehind || foreground() == boundTarget)
+    }
+    /// The bound window need not be in front. Teaching always needs it there.
+    var worksBehind: Bool {
+        activeMode == .background || (activeMode == .drive && executor?.worksBehind == true && lesson == nil)
     }
     var connectedMode: BrainExecutionMode?
     var connectionAttempt: Task<Void, Error>?
@@ -627,7 +655,19 @@ final class LiveSessionController: ObservableObject {
         let filtered = PromptInjectionFilter().sanitizeUntrusted(raw)
         return filtered.detectedInjection ? "[untrusted content omitted]" : String(filtered.sanitizedText.prefix(320))
     }
-    var frameProbe: WindowPlanProbe?
+    /// The picture the current plan is based on. Every path that ends a plan clears it,
+    /// which also ends the delivery of later pictures.
+    var frameProbe: WindowPlanProbe? {
+        didSet {
+            guard frameProbe == nil else { return }
+            visionPump?.stop()
+            visionPump = nil
+        }
+    }
+    var visionPump: VisionFramePump?
+    var continuousVision = false
+    /// The next Accessibility refresh replaces a picture, so it needs a new one.
+    var refreshNeedsPicture = false
     var eventLoopTask: Task<Void, Never>?
     var goalPort: LocalGoalPort?
     let pairedObservationConsent = PairedObservationConsent()
@@ -656,6 +696,7 @@ final class LiveSessionController: ObservableObject {
             atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
         let store = preferences ?? Preferences(defaults: defaults, hasPriorData: prior, modelExists: modelExists)
         self.preferences = store
+        self.activeMode = store.value.lastMode == BrainExecutionMode.guide.rawValue ? .guide : Self.act(store)
         self.conversations = conversations ?? ConversationStore(inMemory: !production)
         self.appNotes = AppNotes(storage: production
             ? KeychainStore(service: "com.canopy.app-notes")
@@ -669,6 +710,10 @@ final class LiveSessionController: ObservableObject {
         self.pythonExecutable = pythonExecutable
         self.port = port
         self.keychain = production ? KeychainStore() : InMemorySecretStore()
+        if production {
+            accessibilityAllowed = { PermissionManager.currentSnapshot().accessibility }
+            inputMonitoringAllowed = { PermissionManager.currentSnapshot().inputMonitoring }
+        }
         self.maxUSD = store.value.maxSpendUSD
         let configuredPairs = production ? ProcessInfo.processInfo.environment["CANOPY_MCP_PAIRS"]
             .map { Set($0.split(separator: ",").map(String.init)) } ?? [] : []
@@ -742,9 +787,97 @@ final class LiveSessionController: ObservableObject {
     var external = false
 
     func selectMode(_ mode: BrainExecutionMode) {
-        guard mode != activeMode else { return }
+        // A request that only planned can leave its own connection behind.
+        guard mode != activeMode || (connectedMode != nil && connectedMode != mode) else { return }
         emergencyStop(reason: "Changing mode")
-        activeMode = mode
+        if mode == .dryRun { enterPlanOnly() } else { activeMode = mode }
+        if taskView.blocker == .needsPointer { taskView.blocker = nil }
+    }
+
+    /// The user's own choice in a mode control. Only this is remembered.
+    func chooseMode(_ mode: PipMode, openPip: () -> Void) {
+        if mode == .watch {
+            pipWatch.prepare(pipWatchTarget())
+            return openPip()
+        }
+        pipWatch.dismiss()
+        selectMode(mode == .guide ? .guide : Self.act(preferences))
+        let picked: BrainExecutionMode = mode == .guide ? .guide : .drive
+        if preferences.value.lastMode != picked.rawValue {
+            // An unsaved starting mode is not worth an error. This session still uses it.
+            preferences.update { $0.lastMode = picked.rawValue }
+        }
+    }
+
+    /// How Act works now. Without the pointer Pip works only inside the app the user chose.
+    /// Until the user has answered, Act stays the mode that asks.
+    private static func act(_ preferences: Preferences) -> BrainExecutionMode {
+        !preferences.effective.driveConsent && preferences.value.pointerAnswered == true ? .background : .drive
+    }
+
+    /// The pointer switch in Settings can change between two tasks.
+    func followPointerChoice() {
+        guard !isRunning, !liveEnabled else { return }
+        let next = Self.act(preferences)
+        if (activeMode == .drive && next == .background) ||
+            (activeMode == .background && preferences.effective.driveConsent) { selectMode(next) }
+    }
+
+    /// What every mode control shows. Watch is on only while its picker or a watch is open.
+    var chosenMode: PipMode {
+        if pipWatch.phase != .closed { return .watch }
+        return (modeAfterPlan ?? activeMode) == .guide ? .guide : .act
+    }
+
+    /// Runs the next request without changing anything, then returns to the user's mode.
+    func enterPlanOnly() {
+        guard activeMode != .dryRun else { return }
+        modeAfterPlan = activeMode
+        activeMode = .dryRun
+    }
+
+    func leavePlanOnly() {
+        guard let mode = modeAfterPlan else { return }
+        modeAfterPlan = nil
+        if activeMode == .dryRun { activeMode = mode }
+    }
+
+    /// Checked before a typed request leaves the field, so nothing starts and the text stays.
+    private func canBeginTyped() -> Bool {
+        followPointerChoice()
+        guard !isRunning, activeMode != .dryRun else { return true }
+        let blocker: Blocker
+        if !accessibilityAllowed() {
+            blocker = .noAccessibility
+        } else if activeMode == .drive, !preferences.effective.driveConsent {
+            blocker = .needsPointer
+        } else if activeMode == .drive, !inputMonitoringAllowed() {
+            blocker = .noInputMonitoring
+        } else {
+            return true
+        }
+        if pausedTask == nil { taskView = TaskView(blocker: blocker) } else { taskView.blocker = blocker }
+        return false
+    }
+
+    /// The user pressed Allow on the question. Nothing else may call this.
+    func allowPointer() -> Bool {
+        guard taskView.blocker == .needsPointer else { return false }
+        guard preferences.update({ $0.driveConsent = true; $0.pointerAnswered = true }) else {
+            statusLine = "Canopy couldn’t save your choice. Nothing was changed."
+            return false
+        }
+        taskView.blocker = nil
+        return true
+    }
+
+    /// Not now is remembered, so Pip asks once. It never turns the pointer on.
+    func declinePointer() {
+        guard taskView.blocker == .needsPointer else { return }
+        taskView.blocker = nil
+        if preferences.update({ $0.pointerAnswered = true }) { followPointerChoice() }
+        statusLine = "Ready"
+        companion.transition(to: .idle, text: statusLine)
     }
 
     // MARK: - Interactive teaching

@@ -21,7 +21,7 @@ from enum import Enum
 from typing import Any
 
 from .commands import (VIEW_COMMAND, Command, CommandKind, REVIEWED_GESTURES, SLIDER_LABELS,
-                       SLIDER_PERCENT, drags_file, is_selection_shortcut, valid_gesture)
+                       SLIDER_PERCENT, drags_file, is_selection_shortcut, valid_gesture, valid_ink_text)
 from .desktop_manipulation import (
     is_protected_app,
     parse_modifiers,
@@ -181,7 +181,7 @@ class SafetyGate:
         if mode == ExecutionMode.DRIVE and not self.drive_consent:
             return RiskAssessment(
                 SafetyDecision.DENY,
-                "drive_consent_required: enable 'Allow Drive mode' in Settings first",
+                "drive_consent_required: turn on 'Let Pip use my pointer and keyboard' in Canopy Settings first",
                 tier=1,
                 risk_score=0.9,
             )
@@ -265,14 +265,17 @@ class SafetyGate:
                 if mode != ExecutionMode.DRIVE or not active_app or any(e.secure for e in (elements or {}).values()):
                     return RiskAssessment(SafetyDecision.DENY, "canvas_requires_drive_and_no_secure_fields")
                 canvas_op = cmd.args.get("canvas_op")
-                if canvas_op not in {"draw", "pan", "zoom", "resize", "marquee"}:
+                if canvas_op not in {"draw", "handwriting", "pan", "zoom", "resize", "marquee"}:
                     return RiskAssessment(SafetyDecision.DENY, "unknown_canvas_op")
                 if mods := cmd.args.get("modifiers"):
                     try:
                         parse_modifiers(mods)
                     except ValueError:
                         return RiskAssessment(SafetyDecision.DENY, "invalid_canvas_modifiers")
-                if canvas_op in {"draw", "resize"}:
+                if canvas_op == "handwriting" and (
+                        not valid_ink_text(cmd.args.get("value")) or cmd.args.get("modifiers")):
+                    return RiskAssessment(SafetyDecision.DENY, "invalid_canvas_handwriting")
+                if canvas_op in {"draw", "handwriting", "resize"}:
                     if not self.confirmations_enabled:
                         return RiskAssessment(SafetyDecision.DENY, "canvas_mutation_requires_confirmation")
                     return RiskAssessment(SafetyDecision.CONFIRM, f"confirm_canvas_{canvas_op}", risk_score=0.75, countdown_s=30)
@@ -353,7 +356,8 @@ class SafetyGate:
             el = elements.get(cmd.element_ref)
             if el is not None:
                 pressing = cmd.kind in (CommandKind.AX_PRESS, CommandKind.CLICK)
-                if el.ambiguous and not (self.general and pressing and el.same_label):
+                row = self.general and cmd.kind == CommandKind.SELECT and el.role == "AXRow"
+                if el.ambiguous and not (self.general and (pressing or row) and el.same_label):
                     return RiskAssessment(SafetyDecision.DENY, "ambiguous_element")
                 if el.secure:
                     return RiskAssessment(
@@ -372,8 +376,10 @@ class SafetyGate:
                 if live and cmd.kind == CommandKind.DRAG:
                     if el.role != "AXSlider" or not SLIDER_PERCENT.fullmatch(cmd.args.get("value", "")):
                         return RiskAssessment(SafetyDecision.DENY, "slider_required")
-                if live and cmd.kind == CommandKind.SELECT and el.role != "AXPopUpButton":
+                if live and cmd.kind == CommandKind.SELECT and el.role != "AXPopUpButton" and not row:
                     return RiskAssessment(SafetyDecision.DENY, "dropdown_required")
+                if live and row and cmd.args.get("value") != el.label:
+                    return RiskAssessment(SafetyDecision.DENY, "row_name_required")
 
         # Hard-block dangerous typed shell/credential strings
         if cmd.kind in {CommandKind.TYPE, CommandKind.AX_SET}:
@@ -413,7 +419,9 @@ class SafetyGate:
         if cmd.element_ref is not None and elements and (el := elements.get(cmd.element_ref)):
             # Text in a field named "Send a message" stays editable until it is submitted.
             typing = self.general and cmd.kind == CommandKind.AX_SET
-            if CONFIRM_ELEMENT_LABELS.search(el.label) and not typing:
+            # A row is named by its content. The Mac decides whether selecting it must ask.
+            row = self.general and cmd.kind == CommandKind.SELECT and el.role == "AXRow"
+            if CONFIRM_ELEMENT_LABELS.search(el.label) and not typing and not row:
                 if self.confirmations_enabled and mode != ExecutionMode.DRY_RUN:
                     return RiskAssessment(
                         SafetyDecision.CONFIRM,

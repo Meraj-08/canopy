@@ -282,7 +282,7 @@ public final class BackgroundExecutor {
     ) -> NativeInputError? {
         guard !Task.isCancelled else { return .authorityRevoked }
         guard mode == .background else {
-            return .requiresDriveMode("BackgroundExecutor requires Background mode.")
+            return .requiresDriveMode("This step runs only inside the app you chose.")
         }
         if let authority {
             guard authority.mode == .background, authority.isActive else {
@@ -399,7 +399,7 @@ public final class BackgroundExecutor {
     ) async -> NativeInputOutcome {
         _ = request
         _ = adapter
-        return .refused(.requiresDriveMode("Pointer drag-and-drop requires Drive mode; forbidden in Background."))
+        return .refused(.requiresDriveMode(pointerNeededMessage))
     }
 
     /// Performs only non-activating, semantic AX editor selection shortcuts on a bound target window.
@@ -428,7 +428,7 @@ public final class BackgroundExecutor {
             value: editor.value,
             current: editor.selectedRange
         ) else {
-            return .refused(.requiresDriveMode("Shortcut '\(request.chord)' is not a non-activating semantic selection; Drive mode required."))
+            return .refused(.requiresDriveMode(pointerNeededMessage))
         }
         if let err = validateContext(expected: request.target, adapter: adapter) {
             return .refused(err)

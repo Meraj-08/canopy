@@ -78,8 +78,8 @@ struct MicrophoneContinuity {
 }
 
 /// The same scaled RMS thresholds as live input, with hysteresis around silence.
-enum VoiceMeter {
-    static func detectsSound(rms: Float, previouslyActive: Bool) -> Bool {
+package enum VoiceMeter {
+    package static func detectsSound(rms: Float, previouslyActive: Bool) -> Bool {
         rms.isFinite && rms * 3 >= (previouslyActive ? 0.05 : 0.10)
     }
 }
@@ -138,7 +138,7 @@ private final class StreamingMicrophone: Sendable {
     }
 }
 
-enum SpokenInterrupt {
+package enum SpokenInterrupt {
     private static let phrases: Set<String> = [
         "stop", "stop stop", "stop it", "stop that", "stop karo", "stop listening", "stop recording",
         "stop the task", "stop the current task",
@@ -162,7 +162,7 @@ enum SpokenInterrupt {
         "stop voice capture", "i'll take it from here", "i will take it from here", "let me take it from here"
     ]
 
-    static func addressedText(_ transcript: String) -> String? {
+    package static func addressedText(_ transcript: String) -> String? {
         let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefix = /^(?:(?:hey|ok|okay|हे|अरे)\s+)?(?:canopy|कैनोपी|कैनेपी)[,.:!?।\s]+/.ignoresCase()
         guard let match = text.firstMatch(of: prefix) else { return nil }
@@ -193,7 +193,7 @@ enum SpokenInterrupt {
         return target.split(whereSeparator: \.isWhitespace).allSatisfy { !blocked.contains($0.lowercased()) }
     }
 
-    static func matches(_ transcript: String, isFinal: Bool = true) -> Bool {
+    package static func matches(_ transcript: String, isFinal: Bool = true) -> Bool {
         let addressed = addressedText(transcript)
         let command = addressed ?? transcript
         let words = command.lowercased().replacingOccurrences(of: "’", with: "'")

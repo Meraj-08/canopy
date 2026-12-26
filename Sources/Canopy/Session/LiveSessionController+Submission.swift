@@ -25,6 +25,13 @@ extension LiveSessionController {
         let arrived = ResponseTiming.uptimeMs()
         guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if notes == nil, resuming == nil, requiredReviewTarget == nil {
+            switch handleLiveCorrection(trimmed, mode: mode) {
+            case .handled: return true
+            case .reviewDraft: return false
+            case .unrecognized: break
+            }
+        }
         let continuation = trimmed.lowercased() == "resume"
         if continuation, let pendingCorrection, !admitRequest(pendingCorrection) { return false }
         if notes == nil, resuming == nil, requiredReviewTarget == nil,
@@ -50,9 +57,11 @@ extension LiveSessionController {
             }
             return true
         }
-        guard hudVisible != false, !trimmed.isEmpty, !isRunning, !nativeActionPending,
+        guard hudVisible != false, correctionPhase == .idle, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }
-        if micEnabled { emergencyStop(reason: "Switched to typed input") }
+        if micEnabled && (!isLiveStreaming || mode != activeMode || continuation) {
+            emergencyStop(reason: "Switched to typed input")
+        }
         let target = foreground()
         if let requiredReviewTarget, target != requiredReviewTarget || !voiceDraftPrivacyAllowed {
             statusLine = "Voice suggestion expired. Type a new request."
@@ -71,7 +80,7 @@ extension LiveSessionController {
         let resumeID = showsTaskSteps ? pausedTask : nil
         if continuation || correcting {
             guard resumeID != nil, mode == .drive, notes == nil, requiredReviewTarget == nil else {
-                statusLine = "No paused Drive task in this conversation."
+                statusLine = "No paused task in this conversation."
                 return false
             }
             if correcting {
@@ -79,6 +88,7 @@ extension LiveSessionController {
                 statusLine = "Change staged. Type Resume to continue."
                 return true
             }
+            guard !reviewUnresolvedDriveIntent() else { return false }
             guard drivePause.allowsResume(confirmed: confirmedResume) else {
                 if pausedTask == nil { discardPausedTask() }
                 statusLine = pausedTask == nil ? "The paused task expired." : "Review the remaining steps before continuing."
@@ -94,10 +104,12 @@ extension LiveSessionController {
         let confirmations = preferences.effective.confirmations
         if textEditEntry, mode != .dryRun {
             let failure: (code: String, message: String)?
-            if mode != .drive {
-                failure = ("entry.drive_mode", "Creating and typing in a new TextEdit document requires Drive.")
+            if mode == .background {
+                failure = ("entry.drive_consent", pointerNeededMessage)
+            } else if mode != .drive {
+                failure = ("entry.drive_mode", "Choose Act to create a document and type in it.")
             } else if !preferences.effective.driveConsent {
-                failure = ("entry.drive_consent", "Drive consent is required in Settings.")
+                failure = ("entry.drive_consent", "Pip needs your OK to use your pointer and keyboard.")
             } else if !confirmations {
                 failure = ("entry.confirmations", "Enable confirmations to review the TextEdit edit.")
             } else if screenCaptureEnabled {
@@ -125,6 +137,8 @@ extension LiveSessionController {
             return false
         }
         selectMode(mode)
+        // A refused start never reaches the end of a run, which restores the user's mode.
+        defer { if !isRunning { leavePlanOnly() } }
         // A general connection never negotiated lesson.v1. Retire it while
         // idle, before reserving this request or capturing its generation.
         prepareForTeaching(goal: trimmed)
@@ -142,7 +156,15 @@ extension LiveSessionController {
         lessonResume = resuming
         let correction = continuation ? pendingCorrection : nil
         awaitingCorrection = correction != nil
-        if !continuation { pendingCorrection = nil }
+        if !continuation {
+            pendingCorrection = nil
+            resumeLiveMicrophone = false
+        }
+        if continuation, let shared = correctionScreenTarget, target == shared,
+           PermissionManager.currentSnapshot().screenRecording {
+            configureScreenCapture(shared)
+        }
+        correctionScreenTarget = nil
         enterTask(resuming: continuation, lessonHandoff: resuming != nil)
         pauseExpiry?.cancel()
         progressID = nil
@@ -167,7 +189,7 @@ extension LiveSessionController {
     static func isMidTaskCorrection(_ text: String) -> Bool {
         let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
-        let pattern = #"^(?:(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s*,\s*\S|(?:actually|instead)\s+use\s+\S|(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s+.+(?:कर\s*दो|करो|वाला|वाली|kar\s*do|karo|wala|wali|instead)\s*[.!।]?$)"#
+        let pattern = #"^(?:(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s*,\s*\S|(?:actually|instead)\s+(?:use|make|draw|change|move|open|select|replace|skip)\s+\S|(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s+.+(?:कर\s*दो|करो|वाला|वाली|kar\s*do|karo|wala|wali|instead)\s*[.!।]?$)"#
         return lower.range(of: pattern, options: .regularExpression) != nil
     }
 
@@ -199,6 +221,8 @@ extension LiveSessionController {
                 try await ensureConnected(mode: mode)
                 guard requestedGeneration == generation, currentTurn === requestedTurn, let conn = connection,
                       let turn = authority?.activeRevision else { return }
+                // A reused session still watches the last task's app.
+                if worksBehind { takeoverDetector?.watch(target.map { .app($0.pid) } ?? .nothing) }
                 if localReview {
                     let verifiedLocal = await conn.routeHandshake?.localOnly == true
                     guard verifiedLocal, voiceDraftPrivacyAllowed, connection === conn,
@@ -223,7 +247,7 @@ extension LiveSessionController {
                 }
                 if lessonResume != nil {
                     guard mode == .drive, driveLessonEnabled, grant != nil, notes == nil else {
-                        return emergencyStop(reason: "Drive authorization changed")
+                        return emergencyStop(reason: "Your permission changed, so Pip stopped.")
                     }
                     statusLine = "Rechecking Photoshop…"
                     try await conn.resumeLesson()
@@ -235,7 +259,7 @@ extension LiveSessionController {
                         throw AppNotes.Failure.previewUnavailable
                     }
                 }
-                statusLine = "Sent (\(mode.rawValue))"
+                statusLine = "Sent"
                 predicate = "entry.send_request"
                 if let resumeID {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
@@ -270,9 +294,9 @@ extension LiveSessionController {
                     )
                 }
             } catch {
-                guard requestedGeneration == generation, currentTurn === requestedTurn else { return }
+                guard requestedGeneration == generation, currentTurn === requestedTurn, correctionPhase == .idle else { return }
                 noteTextEditFailure(predicate)
-                if lessonResume != nil { return emergencyStop(reason: "Couldn’t resume the lesson in Drive") }
+                if lessonResume != nil { return emergencyStop(reason: "Pip couldn’t take over this lesson.") }
                 overlayController.clearGuidance()
                 if let noteFailure = error as? AppNotes.Failure {
                     statusLine = noteFailure.localizedDescription
@@ -287,6 +311,10 @@ extension LiveSessionController {
                     statusLine = routeRefusal
                 } else if error is BrainRouteError {
                     statusLine = "Pip stopped because the connected model didn’t match your choice."
+                } else if blocker == .noInputMonitoring {
+                    statusLine = "Pip needs Input Monitoring before it can start. Nothing was changed."
+                } else if error is TakeoverListenerUnavailable {
+                    statusLine = "Pip couldn’t start noticing your own mouse and keys, so it didn’t begin. Nothing was changed. Try again."
                 } else if blocker == .noWindow {
                     statusLine = "Target changed or unavailable. Focus the intended window and try again."
                 } else {

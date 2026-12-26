@@ -22,10 +22,17 @@ struct OnboardingTaskPage: View {
                 case .choosing: choices
                 case .askingPointer:
                     MessageCard("Let Pip use your pointer and keyboard?",
-                                message: "Pip will switch apps, click and type. Move the mouse or press a key to take over.",
+                                message: "Pip will switch apps, click and type. Click or type in the app it’s using to take over.",
                                 symbol: "cursorarrow.motionlines") {
                         Button("Allow") { send(.allowPointer) }.buttonStyle(.canopyPrimary)
                         Button("Not now") { send(.declinePointer) }.buttonStyle(.canopySecondary)
+                    }
+                case .needsPointer:
+                    MessageCard("Pointer and keyboard are off",
+                                message: "To run it, turn on “Let Pip use my pointer and keyboard” in Settings > Safety. Or choose another task.",
+                                symbol: "cursorarrow.motionlines") {
+                        Button("Open Settings") { send(.openSettings) }.buttonStyle(.canopyPrimary)
+                        Button("Choose another task") { send(.tryAnotherTask) }.buttonStyle(.canopySecondary)
                     }
                 case .inputMonitoring(let state): inputMonitoring(state)
                 case .task(let view): steps(view)
@@ -103,7 +110,7 @@ struct OnboardingTaskPage: View {
         .padding(Theme.Space.l)
         .canopyCard()
         if task.isRunning {
-            Text("Press Esc twice to stop. Move the mouse to take over.")
+            Text("Press Esc twice to stop. Click the app to take over.")
                 .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
                 .padding(.horizontal, 2)
         }
@@ -117,6 +124,7 @@ struct OnboardingTaskPage: View {
         switch task.phase {
         case .choosing: return (start.title, start.text, .idle)
         case .askingPointer: return ("One question first", "You decide this once. You can change it in Settings.", .waitingApproval)
+        case .needsPointer: return ("This task needs your pointer and keyboard", "Pip didn’t start it. Nothing was changed.", .blocked)
         case .inputMonitoring: return ("One more thing from macOS", "Pip must notice your own mouse and keys, to stop when you take over.", .waitingApproval)
         case .task(let view):
             if view.blocker != nil { return ("Pip couldn’t go on", "Pip’s panel says why, and what to do next.", .blocked) }

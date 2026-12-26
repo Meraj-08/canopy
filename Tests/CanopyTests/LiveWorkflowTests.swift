@@ -118,18 +118,19 @@ struct LiveWorkflowTests {
         }
         let all = sources.values.joined(separator: "\n")
         for forbidden in ["WorkflowEditor", "Compose…", "runSteps", "Run workflow", "PlannerSheet",
-                          "ExecutionEngine(", "Coordinator(", "runFixture(", "WorkflowPlan.parse",
+                          "ExecutionEngine(", "runFixture(", "WorkflowPlan.parse",
                           "ControlRoom(", "onLaunchRoutine", "ExecutionBroker.local(instructions)",
                           "GuidanceSpeech", "AVSpeechSynthesizer", "playVoiceOut", "--workflow-test",
                           "handlesExternalEvents", "kAEGetURL"] {
             #expect(!all.contains(forbidden), "Retired entry point: \(forbidden)")
         }
+        // Whole word: PreliminarySpeechCoordinator only times speech and never acts.
+        #expect(all.range(of: #"\bCoordinator\("#, options: .regularExpression) == nil, "Retired entry point: Coordinator(")
         #expect(all.components(separatedBy: "LiveSessionController(").count == 2)
         #expect(all.contains("LiveSessionController(preferences: preferences, modelExists: RetiredModels.exists)"))
         #expect(!all.contains(".sendCommand("))
         // The menu bar and command panel submit through ConnectedPanel. Onboarding keeps its own preview submit.
-        let submitters = ["WorkspaceView.swift", "CanopyHUD.swift", "Onboarding/OnboardingHost.swift",
-                          "Panel/ConnectedPanel.swift"]
+        let submitters = ["WorkspaceView.swift", "Onboarding/OnboardingHost.swift", "Panel/ConnectedPanel.swift"]
         #expect(sources["CanopyApp.swift"]?.contains(".submitDraft(") == false)
         #expect(sources["CanopyApp.swift"]?.contains("openHistory: openHistory") == true)
         #expect(sources["CanopyApp.swift"]?.contains("openHistory: openWorkspace") == false)

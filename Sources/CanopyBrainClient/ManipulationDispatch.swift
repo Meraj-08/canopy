@@ -1,0 +1,368 @@
+import AppKit
+
+/// OS observations and effects used by the signed desktop manipulation route.
+@MainActor
+struct ManipulationBoundary {
+    struct Hit {
+        var namedControl = false
+        var canvas: CGRect?
+    }
+
+    struct Window {
+        let identity: InputTargetIdentity
+        let title: String
+        let current: () -> Bool
+        let hit: (CGPoint) -> Hit?
+        let containsLabel: (String) -> Bool?
+        let focus: () async -> Bool
+    }
+
+    struct Image {
+        let binding: VisualFrameBinding
+        let preview: CapturedObservationFrame
+        let current: () -> Bool
+        let matchingTimestamp: () -> Double?
+        let refresh: () async -> Bool
+    }
+
+    let source: Window?
+    let image: Image?
+    let displays: @MainActor () -> [WindowDisplay]
+    let windowAt: (String, CGPoint) -> Window?
+    let windowOn: (String, String) -> Window?
+    let driver: LiveCGEventDriver
+    let opener: SafeTargetOpener
+    let canPost: () -> Bool
+}
+
+@MainActor
+enum ManipulationDispatch {
+    nonisolated static let kinds: Set<String> = ["visual_act", "canvas", "cross_drag", "display_focus", "open_url", "open_folder"]
+    static let imageKinds: Set<String> = ["visual_act", "canvas"]
+    /// The 16 ms pace of the driver plus its live window and hit tests.
+    private static let secondsPerWaypoint = 0.035
+
+    static func run(
+        _ action: DesktopAction, boundary os: ManipulationBoundary, authority: LiveExecutionAuthority,
+        current: @escaping @MainActor () -> Bool,
+        approval: @MainActor (String, String, ActionConfirmation.Picture?) -> ((String) async -> Bool)?,
+        forceReview: Bool, speed: CursorSpeedPreset
+    ) async -> DesktopResult {
+        guard authority.mode == .drive, action.element == nil, !action.args.hasRepeat,
+              !authority.hasUnresolvedWrite, current() else { return .refused("Manipulation requires current local Drive authority.") }
+
+        let a = action.args
+        let mods = a.modifiers.map { $0.components(separatedBy: "+") } ?? []
+        guard MacKeyMapper.parseModifiers(mods) != nil else { return .refused("Invalid modifiers.") }
+        let outcome: NativeInputOutcome
+        defer { _ = os.driver.releaseAllHeldInputs() }
+
+        switch action.kind {
+        case "open_url", "open_folder":
+            guard let value = a.target else { return .refused("Missing open target.") }
+            let prompt = approval(action.kind == "open_url" ? "Open this address?" : "Open this folder?", value, nil)
+            let ask: (String) async -> Bool = { reason in
+                guard current(), let prompt, await prompt(reason) else { return false }
+                return current()
+            }
+            if action.kind == "open_url" {
+                outcome = await os.opener.openURL(value, authority: authority, confirm: ask)
+            } else {
+                outcome = await os.opener.openFolder(value, authority: authority, confirm: ask)
+            }
+
+        case "display_focus":
+            guard let selector = a.display, !selector.isEmpty, let name = a.app, let target = os.windowOn(name, selector),
+                  current(), target.current() else { return .refused("No unique visible window on the requested display.") }
+            if forceReview {
+                guard let ask = approval("Focus this window?", target.title, nil),
+                      await ask("This step needs your approval."), current(), target.current() else {
+                    return .refused("Window focus declined or target changed.")
+                }
+            }
+            let displays = os.displays()
+            let topology = WindowDisplay.topologyRevision(for: displays)
+            let request = DisplayTargetedFocusRequest(selector: selector, target: target.identity,
+                                                       expectedTopologyRevision: topology)
+            guard case .success = MultiDisplayCoordinateResolver.resolveTargetDisplay(
+                selector: request.selector, target: request.target, displays: displays,
+                expectedTopologyRevision: request.expectedTopologyRevision
+            ), current(), target.current(), os.displays() == displays, authority.commitWrite() else {
+                return .refused("The requested display or window changed.")
+            }
+            let focused = await target.focus()
+            outcome = focused && authority.isActive && os.displays() == displays
+                ? .verifiedSuccess("Focused the window on the requested display.")
+                : .interrupted(.readbackMismatch("Window focus could not be verified."), stepsExecuted: 1, releasedInputs: 0)
+
+        case "cross_drag":
+            guard os.canPost(), let source = os.source, let start = point(a.x, a.y), let end = point(a.dx, a.dy),
+                  let sourceName = a.app, let destName = a.dest_app,
+                  let observed = os.windowAt(sourceName, start), observed.identity == source.identity,
+                  let destination = os.windowAt(destName, end), source.identity.windowID != destination.identity.windowID,
+                  source.identity.displayID != nil, destination.identity.displayID != nil,
+                  let expected = a.expect, !expected.isEmpty, expected.count <= 96,
+                  WindowCaptureScope.allowsText(expected), !AXControlPolicy.humanCheck(in: expected) else {
+                return .refused("Cross-window drag needs two visible windows and an expected new destination label.")
+            }
+            let displays = os.displays()
+            let request = CrossDisplayDragRequest(
+                sourceSelector: a.display ?? "",
+                destinationSelector: a.dest_display ?? "",
+                sourceTarget: source.identity, destinationTarget: destination.identity,
+                sourceCoordinate: .axPoint(start), destinationCoordinate: .axPoint(end),
+                modifiers: mods, speed: speed, expectedTopologyRevision: WindowDisplay.topologyRevision(for: displays),
+                allowCrossApplication: true, requireVerification: true)
+            func endpoints() -> Bool {
+                current() && os.canPost() && source.current() && destination.current() &&
+                    source.hit(start) != nil && destination.hit(end) != nil
+            }
+            guard endpoints(), destination.containsLabel(expected) == false,
+                  let ask = approval("Drag between these windows?",
+                    "\(sourceName) · \(source.title) (\(Int(start.x)), \(Int(start.y))) → \(destName) · \(destination.title) (\(Int(end.x)), \(Int(end.y)))", nil),
+                  await ask("The drop should add “\(expected)” to the destination."),
+                  endpoints(), destination.containsLabel(expected) == false else {
+                return .refused("Cross-window drag declined, obscured, or destination readback unavailable.")
+            }
+            outcome = await os.driver.crossDisplayDrag(request, displaysProvider: { os.displays() }, authority: authority,
+                verifySourceTarget: { current() && os.canPost() && source.current() ? source.identity : nil },
+                verifyDestinationTarget: { destination.current() ? destination.identity : nil },
+                confirm: { _ in endpoints() },
+                verifyUnobscured: { point, target in
+                    (target == source.identity ? source : destination).hit(point) != nil
+                }, verifyReadback: {
+                    for attempt in 0..<8 {
+                        guard !Task.isCancelled, authority.isActive, destination.current(), os.displays() == displays else {
+                            return .mismatch("Destination changed after the drop.")
+                        }
+                        if destination.containsLabel(expected) == true {
+                            return .verified("The expected new label appeared in the destination window.")
+                        }
+                        if attempt < 7 { try? await Task.sleep(for: .milliseconds(80)) }
+                    }
+                    return .unchanged
+                })
+
+        case "visual_act", "canvas":
+            guard os.canPost(), let source = os.source, let image = os.image,
+                  image.binding.hasScopedImage, image.binding.scope.windowID == source.identity.windowID,
+                  image.binding.seq > 0, let permit = action.permit, permit.frameSeq == Int(image.binding.seq),
+                  permit.windowID == source.identity.windowID,
+                  permit.captureGeneration == source.identity.captureGeneration,
+                  let point = point(a.x, a.y) else {
+                return .refused("A matched image of the current window is required.")
+            }
+            let endPixel = Self.point(a.dx, a.dy)
+            let end = endPixel.flatMap { map($0, image.binding) }
+            let displays = os.displays()
+            guard let id = source.identity.displayID,
+                  case .resolved(let display, _) = WindowDisplay.resolveDisplay(id: id, in: displays) else {
+                return .refused("The window display is unavailable.")
+            }
+            let startPixel: CGPoint
+            if action.kind == "visual_act", let space = a.value {
+                guard let selector = a.display, let button = a.button, MouseClickRequest.allowedButtons.contains(button),
+                      case .success(let selected) = MultiDisplayCoordinateResolver.resolveTargetDisplay(
+                        selector: selector, target: source.identity, displays: displays,
+                        expectedTopologyRevision: WindowDisplay.topologyRevision(for: displays)),
+                      let coordinate = displayCoordinate(point, space: space, display: selected),
+                      case .success(let ax) = MultiDisplayCoordinateResolver.resolvePoint(
+                        coordinate, on: selected, target: source.identity) else {
+                    return .refused("The point is outside the requested display or window.")
+                }
+                let bounds = image.binding.scope.bounds
+                startPixel = CGPoint(x: (ax.x - bounds.minX) / bounds.width * image.binding.imageSizePx.width,
+                                     y: (ax.y - bounds.minY) / bounds.height * image.binding.imageSizePx.height)
+            } else {
+                startPixel = point
+            }
+            guard let start = map(startPixel, image.binding) else { return .refused("Point is outside the window image.") }
+            func ready() -> Bool {
+                current() && os.canPost() && source.current() && image.current() && os.displays() == displays &&
+                    (authority.hasUnresolvedWrite || image.matchingTimestamp() != nil)
+            }
+            guard await image.refresh(), ready() else { return .refused("Window image changed.", refresh: true) }
+            let name = a.target ?? "Canvas \(a.canvas_op ?? "")"
+            var description = [source.title, name, a.operation, a.value, a.modifiers].compactMap { $0 }
+            if let count = a.count, count > 1 { description.append("\(count) clicks") }
+            if let button = a.button { description.append("\(button) button") }
+            if let x = a.dx, let y = a.dy {
+                let coordinate = a.operation == "scroll" ? "Scroll by" : "End point"
+                if action.kind == "canvas" || ["drag", "scroll"].contains(a.operation ?? "") {
+                    description.append("\(coordinate) (\(x), \(y))")
+                }
+            }
+            if a.canvas_op == "zoom", let delta = a.dy { description.append("Zoom delta \(delta)") }
+            if let display = a.display { description.append(display) }
+            let picture = ActionConfirmation.Picture(jpeg: image.preview.jpeg, point: startPixel,
+                size: CGPoint(x: image.binding.imageSizePx.width, y: image.binding.imageSizePx.height))
+            let prompt = approval(action.kind == "canvas" ? "Apply this canvas gesture?" : "Use the marked point?",
+                                  description.joined(separator: " · "), picture)
+            let ask: (String) async -> Bool = { reason in
+                guard ready(), let prompt, await prompt(reason), current(), await image.refresh() else { return false }
+                return ready()
+            }
+            if action.kind == "visual_act" {
+                guard let operation = visual(a, end: endPixel, mods: mods, speed: speed),
+                      a.display?.isEmpty != true else { return .refused("Invalid visual operation.") }
+                if a.display != nil {
+                    guard case .click = operation else { return .refused("A visual display selector requires a click.") }
+                }
+                let request = VisualCoordinateRequest(
+                    scope: image.binding.scope, imageSizePx: image.binding.imageSizePx, frameSeq: image.binding.seq,
+                    captureGeneration: source.identity.captureGeneration, layoutRevision: image.binding.layoutRevision,
+                    frameTimestamp: image.preview.timestamp, pixelPoint: startPixel, operation: operation,
+                    targetDescription: name)
+                outcome = await os.driver.performVisualCoordinate(request, authority: authority, displays: displays,
+                    sampleSnapshot: {
+                        guard ready(), let hit = source.hit(start) else { return nil }
+                        var named = hit.namedControl
+                        if case .drag = operation {
+                            guard let end, let last = source.hit(end) else { return nil }
+                            named = named || last.namedControl
+                        }
+                        let timestamp = authority.hasUnresolvedWrite ? nil : image.matchingTimestamp()
+                        let now = Date().timeIntervalSince1970
+                        return VisualTargetVerificationSnapshot(currentScope: image.binding.scope,
+                            currentGeneration: source.identity.captureGeneration, currentLayoutRevision: image.binding.layoutRevision,
+                            nowTimestamp: now, hitAccessibleIsInteractiveNamedControl: named,
+                            framePixelsUnchanged: timestamp != nil, matchingFrameTimestamp: timestamp)
+                    }, confirm: ask, displaySelector: a.display, displaysProvider: { os.displays() },
+                    allowAppearanceChangeAfterWrite: true)
+            } else {
+                guard let operation = canvas(a, start: start, end: end, image: image.binding, mods: mods, speed: speed),
+                      let bounds = source.hit(start)?.canvas else {
+                    return .refused("No accessible canvas surface at the marked point.")
+                }
+                let (gesture, points) = operation
+                let request = CanvasRequest(surface: CanvasSurface(target: source.identity, canvasBounds: bounds),
+                                            operation: gesture, reviewRequired: forceReview)
+                func onCanvas(_ point: CGPoint) -> Bool {
+                    guard display.containsPointSafely(point), let hit = source.hit(point) else { return false }
+                    return hit.canvas == bounds && !hit.namedControl
+                }
+                var writingTime = 0.0
+                if case .drawStrokes(let strokes, _, _) = gesture {
+                    writingTime = Double(strokes.reduce(0) { $0 + CanvasStrokePlanner.streamingWaypoints($1).count })
+                        * secondsPerWaypoint
+                }
+                // The permit covers the whole drawing. Never start words it cannot finish.
+                func timeAllows() -> Bool { Date().timeIntervalSince1970 + writingTime < permit.expiresAt }
+                let tooLong = "This is too much handwriting for one approval. Use a shorter phrase."
+                guard timeAllows() else { return .refused(tooLong) }
+                for (index, point) in points.enumerated() {
+                    // Hit tests are slow. Let Stop and takeover run between them.
+                    if index % 16 == 15 { await Task.yield() }
+                    guard current(), onCanvas(point) else { return .refused("Gesture leaves the unobscured canvas.") }
+                }
+                var expired = false
+                let timedAsk: (String) async -> Bool = { reason in
+                    guard await ask(reason) else { return false }
+                    expired = !timeAllows()
+                    return !expired
+                }
+                let drawn = await os.driver.performCanvas(request, authority: authority, displays: displays,
+                    verifyTarget: {
+                        ready() && points.first.map(onCanvas) == true && points.last.map(onCanvas) == true
+                            ? source.identity : nil
+                    }, confirm: timedAsk, verifyPoint: { onCanvas($0) })
+                if expired { return .refused("The approval left too little time to finish writing. Ask again.") }
+                outcome = drawn
+            }
+        default:
+            return .refused("Unsupported manipulation.")
+        }
+        if outcome.ok, ["open_url", "open_folder"].contains(action.kind) {
+            return .dispatched("macOS accepted the approved open request.", changed: false)
+        }
+        if outcome.verified { return .success(outcome.evidence) }
+        if outcome.ok { return .dispatched(outcome.evidence, changed: false) }
+        let message = outcome.error?.localizedDescription ?? "Desktop input failed."
+        return outcome.dispatchCertainty == .notSent && !authority.hasUnresolvedWrite ? .refused(message) : .failure(message)
+    }
+
+    private static func point(_ x: Int?, _ y: Int?) -> CGPoint? {
+        guard let x, let y, (-100_000...100_000).contains(x), (-100_000...100_000).contains(y) else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
+    private static func map(_ point: CGPoint, _ image: VisualFrameBinding) -> CGPoint? {
+        image.scope.axPoint(fromImagePixel: point, imageSizePx: image.imageSizePx)
+    }
+
+    private static func displayCoordinate(_ point: CGPoint, space: String,
+                                          display: WindowDisplay) -> DisplayCoordinate? {
+        switch space {
+        case "ax": return .axPoint(point)
+        case "display_local": return .displayLocal(point)
+        case "normalized": return .normalized(nx: point.x / 10_000, ny: point.y / 10_000, withinWorkArea: false)
+        case "backing_pixel":
+            guard point.x >= 0, point.y >= 0 else { return nil }
+            return .axPoint(display.backingPixelToAXPoint(point))
+        default: return nil
+        }
+    }
+
+    private static func visual(_ args: DesktopAction.Arguments, end: CGPoint?, mods: [String],
+                               speed: CursorSpeedPreset) -> VisualCoordinateOperation? {
+        switch args.operation {
+        case "click":
+            return .click(button: args.button ?? "left", clickCount: args.count ?? 1, modifiers: mods)
+        case "double", "triple":
+            let count = args.operation == "double" ? 2 : 3
+            guard args.button ?? "left" == "left", args.count ?? count == count else { return nil }
+            return .click(clickCount: count, modifiers: mods)
+        case "right", "middle":
+            guard let button = args.operation, args.button ?? button == button, args.count ?? 1 == 1 else { return nil }
+            return .click(button: button, modifiers: mods)
+        case "move":
+            return mods.isEmpty ? .move : nil
+        case "drag":
+            return end.map { .drag(endPixel: $0, modifiers: mods, speed: speed) }
+        case "scroll":
+            return end.map { .scroll(dx: $0.x, dy: $0.y, steps: 10, modifiers: mods) }
+        default:
+            return nil
+        }
+    }
+
+    private static func canvas(_ a: DesktopAction.Arguments, start: CGPoint, end: CGPoint?, image: VisualFrameBinding,
+                               mods: [String], speed: CursorSpeedPreset) -> (CanvasOperation, [CGPoint])? {
+        if a.canvas_op == "zoom", let delta = a.dy, mods.count == 1 {
+            return (.zoom(anchor: start, delta: Double(delta), modifier: mods[0]), [start])
+        }
+        guard let end else { return nil }
+        switch a.canvas_op {
+        case "draw":
+            guard let raw = a.points, raw.utf8.count <= 4096 else { return nil }
+            let pairs = raw.split(separator: ";", omittingEmptySubsequences: false)
+            guard (2...CanvasRequest.maxDrawPoints).contains(pairs.count) else { return nil }
+            let points = pairs.compactMap { pair -> CGPoint? in
+                let xy = pair.split(separator: ",", omittingEmptySubsequences: false)
+                guard xy.count == 2, let pixel = point(Int(xy[0]), Int(xy[1])) else { return nil }
+                return map(pixel, image)
+            }
+            guard points.count == pairs.count, points.first == start, points.last == end else { return nil }
+            return (.dragDraw(points: points, modifiers: mods, speed: speed), points)
+        case "handwriting":
+            guard mods.isEmpty, let text = a.value, text.count <= OverlayInk.maxCharacters else { return nil }
+            let area = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
+                              width: abs(end.x - start.x), height: abs(end.y - start.y)).insetBy(dx: 1, dy: 1)
+            guard !area.isNull, let strokes = try? CanvasStrokePlanner.handwriting(text, in: area) else { return nil }
+            return (.drawStrokes(strokes: strokes, speed: speed), strokes.flatMap { $0 })
+        case "pan":
+            guard mods.isEmpty else { return nil }
+            let mode: CanvasPanMode
+            switch a.value {
+            case "space": mode = .spaceDrag
+            case "middle": mode = .middleDrag
+            case "scroll": mode = .scrollWheel()
+            default: return nil
+            }
+            return (.pan(start: start, end: end, mode: mode, speed: speed), [start, end])
+        case "resize": return (.resize(handleStart: start, handleEnd: end, modifiers: mods, speed: speed), [start, end])
+        case "marquee": return (.marqueeSelect(origin: start, end: end, modifiers: mods, speed: speed), [start, end])
+        default: return nil
+        }
+    }
+}

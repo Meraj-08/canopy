@@ -122,6 +122,7 @@ public struct VisualTargetVerificationSnapshot: Sendable, Equatable {
     public let hitAccessibleIsSecure: Bool
     public let framePixelsUnchanged: Bool
     public let targetIsFrontmost: Bool
+    public let matchingFrameTimestamp: Double?
 
     public init(
         currentScope: WindowCaptureScope,
@@ -134,7 +135,8 @@ public struct VisualTargetVerificationSnapshot: Sendable, Equatable {
         hitAccessibleIsInteractiveNamedControl: Bool = false,
         hitAccessibleIsSecure: Bool = false,
         framePixelsUnchanged: Bool = true,
-        targetIsFrontmost: Bool = true
+        targetIsFrontmost: Bool = true,
+        matchingFrameTimestamp: Double? = nil
     ) {
         self.currentScope = currentScope
         self.currentGeneration = currentGeneration
@@ -147,6 +149,7 @@ public struct VisualTargetVerificationSnapshot: Sendable, Equatable {
         self.hitAccessibleIsSecure = hitAccessibleIsSecure
         self.framePixelsUnchanged = framePixelsUnchanged
         self.targetIsFrontmost = targetIsFrontmost
+        self.matchingFrameTimestamp = matchingFrameTimestamp
     }
 }
 
@@ -163,6 +166,15 @@ public enum VisualCoordinateValidator {
         _ request: VisualCoordinateRequest,
         against snapshot: VisualTargetVerificationSnapshot,
         displays: [WindowDisplay]
+    ) -> Result<VisualCoordinateResolution, NativeInputError> {
+        validate(request, against: snapshot, displays: displays, verifyAppearance: true)
+    }
+
+    static func validate(
+        _ request: VisualCoordinateRequest,
+        against snapshot: VisualTargetVerificationSnapshot,
+        displays: [WindowDisplay],
+        verifyAppearance: Bool
     ) -> Result<VisualCoordinateResolution, NativeInputError> {
         guard !ActionRisk.protected(request.scope.bundle) else {
             return .failure(.unsafeOperation("Canopy does not operate protected app '\(request.scope.bundle)'."))
@@ -197,12 +209,12 @@ public enum VisualCoordinateValidator {
               snapshot.currentLayoutRevision == request.layoutRevision else {
             return .failure(.staleCaptureGeneration("Window capture generation or layout changed before dispatch."))
         }
-        guard snapshot.framePixelsUnchanged else {
+        guard !verifyAppearance || snapshot.framePixelsUnchanged else {
             return .failure(.staleCaptureGeneration("Captured window pixels changed before dispatch."))
         }
-        guard request.maxFrameAgeSeconds > 0,
-              snapshot.nowTimestamp >= request.frameTimestamp,
-              (snapshot.nowTimestamp - request.frameTimestamp) <= request.maxFrameAgeSeconds else {
+        let timestamp = snapshot.matchingFrameTimestamp ?? request.frameTimestamp
+        guard !verifyAppearance || (request.maxFrameAgeSeconds > 0 && timestamp >= request.frameTimestamp &&
+            (0...request.maxFrameAgeSeconds).contains(snapshot.nowTimestamp - timestamp)) else {
             return .failure(.staleCaptureGeneration("Captured frame expired before visual coordinate dispatch."))
         }
         if let invalidation = request.scope.invalidationReason(comparedTo: snapshot.currentScope) {
@@ -835,6 +847,7 @@ public struct CanvasSurface: Sendable, Equatable {
 }
 
 public enum CanvasOperation: Sendable, Equatable {
+    case drawStrokes(strokes: [[CGPoint]], modifiers: [String] = [], speed: CursorSpeedPreset = .standard)
     case dragDraw(points: [CGPoint], modifiers: [String] = [], speed: CursorSpeedPreset = .standard)
     case pan(start: CGPoint, end: CGPoint, mode: CanvasPanMode = .spaceDrag, speed: CursorSpeedPreset = .standard)
     case zoom(anchor: CGPoint, delta: Double, steps: Int = 6, modifier: String = "cmd")
@@ -843,7 +856,7 @@ public enum CanvasOperation: Sendable, Equatable {
 
     public var isMutatingContent: Bool {
         switch self {
-        case .dragDraw, .resize: true
+        case .drawStrokes, .dragDraw, .resize: true
         case .pan, .zoom, .marqueeSelect: false
         }
     }
@@ -877,25 +890,17 @@ public struct CanvasRequest: Sendable, Equatable {
             return .failure(err)
         }
         switch operation {
+        case .drawStrokes(let strokes, let modifiers, _):
+            guard (1...CanvasStrokePlanner.maxStrokes).contains(strokes.count),
+                  strokes.reduce(0, { $0 + $1.count }) <= CanvasStrokePlanner.maxPoints else {
+                return .failure(.invalidBounds("Canvas drawing exceeds the stroke or waypoint budget."))
+            }
+            for points in strokes {
+                if let error = validateStroke(points, modifiers: modifiers) { return .failure(error) }
+            }
+
         case .dragDraw(let points, let modifiers, _):
-            guard (2...Self.maxDrawPoints).contains(points.count) else {
-                return .failure(.invalidBounds("Canvas drag-draw requires 2...\(Self.maxDrawPoints) waypoints."))
-            }
-            guard MacKeyMapper.parseModifiers(modifiers) != nil else {
-                return .failure(.unsupportedControl("Unsupported or duplicate canvas draw modifiers."))
-            }
-            for pt in points {
-                guard surface.contains(pt) else {
-                    return .failure(.invalidBounds("Canvas drag-draw waypoint lies outside safe canvas bounds."))
-                }
-            }
-            var totalLength = 0.0
-            for i in 1..<points.count {
-                totalLength += hypot(Double(points[i].x - points[i - 1].x), Double(points[i].y - points[i - 1].y))
-            }
-            guard totalLength >= 2.0, totalLength <= DragAndDropRequest.maxDistancePt else {
-                return .failure(.invalidBounds("Canvas drag-draw stroke length is outside bounded range."))
-            }
+            if let error = validateStroke(points, modifiers: modifiers) { return .failure(error) }
 
         case .pan(let start, let end, let mode, _):
             guard surface.contains(start), surface.contains(end) else {
@@ -953,6 +958,25 @@ public struct CanvasRequest: Sendable, Equatable {
             }
         }
         return .success(())
+    }
+
+    private func validateStroke(_ points: [CGPoint], modifiers: [String]) -> NativeInputError? {
+        guard (2...Self.maxDrawPoints).contains(points.count) else {
+            return .invalidBounds("Canvas draw requires 2...\(Self.maxDrawPoints) waypoints per stroke.")
+        }
+        guard MacKeyMapper.parseModifiers(modifiers) != nil else {
+            return .unsupportedControl("Unsupported or duplicate canvas draw modifiers.")
+        }
+        guard points.allSatisfy(surface.contains) else {
+            return .invalidBounds("Canvas draw waypoint lies outside safe canvas bounds.")
+        }
+        let length = zip(points, points.dropFirst()).reduce(0.0) {
+            $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y)
+        }
+        guard length >= 2, length <= DragAndDropRequest.maxDistancePt else {
+            return .invalidBounds("Canvas stroke length is outside bounded range.")
+        }
+        return nil
     }
 }
 

@@ -30,6 +30,39 @@ extension LiveSessionController {
             }
             return
         }
+        switch event {
+        case .taskPausing:
+            preliminarySpeech.cancel(reason: "task_pausing")
+            responseTiming.finishSpeechUtterance()
+            if let conn = connection { beginLiveCorrection(on: conn) }
+            return
+        case .taskPaused(let resumeID, let uncertain):
+            preliminarySpeech.reset()
+            completeLiveCorrectionPause(resumeID: resumeID, uncertain: uncertain)
+            return
+        case .liveCorrection(let text):
+            preliminarySpeech.cancel(reason: "live_correction")
+            responseTiming.finishSpeechUtterance()
+            guard isLiveStreaming, correctionPhase == .parked, !correctionFromText else { return }
+            if handleLiveCorrection(text, mode: activeMode, spoken: true) == .unrecognized {
+                statusLine = "Paused. Say Resume or say what to change, starting with Actually or Instead."
+            }
+            return
+        default: break
+        }
+        if correctionPhase != .idle {
+            switch event {
+            case .voiceStopped, .liveState, .voiceUnavailable, .disconnected, .budgetUpdate,
+                 .voiceFeedback, .liveTranscript, .privacyRedacted: break
+            default: return
+            }
+        }
+        // Bind an accepted picture before the next event, which may be an action based on it.
+        // The correction filter runs first, so a paused task never binds one.
+        if case .visionFrame(let seq, let accepted, let reason) = event {
+            visionPump?.receive(seq: seq, accepted: accepted, reason: reason)
+            return
+        }
         // Only a fresh, scoped read may follow an interrupted edit. The writer
         // remains permanently revoked, even after a matching receipt.
         if let edit = interruptedEdit {
@@ -59,7 +92,7 @@ extension LiveSessionController {
             case .lesson, .sessionCreated, .plannerModelActive, .budgetUpdate, .privacyRedacted, .disconnected, .observationHeld,
                  .voiceStopped, .liveState, .voiceUnavailable: break
             case .execute(let command) where command.kind == "lesson_press" && lesson?.phase == .ready: break
-            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .voiceOut, .voiceFeedback, .voiceDraftOffer, .liveTranscript: return
+            case .statusUpdate, .assistantText, .drawAnnotation, .drawElement, .drawInk, .voiceOut, .voiceFeedback, .voiceDraftOffer, .liveTranscript: return
             default:
                 return emergencyStop(reason: "Lesson interrupted. Check the target.")
             }
@@ -101,6 +134,7 @@ extension LiveSessionController {
             plannerSwitch.confirmActive(model)
             recordActiveProvider(model.providerSpec)
 
+        case .visionFrame: return // Handled first, above.
         case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
         case .appNotesBypassed:
             guard isRunning, taskStarted else { return }
@@ -127,6 +161,23 @@ extension LiveSessionController {
             annotationStore.add(ScreenAnnotation(id: "element-\(ref)", kind: shape, rect: rect,
                                                  elementRef: ref, targetRevision: revision))
             companion.transition(to: .guiding, text: "Guiding")
+            overlayController.update(annotations: annotationStore.items, companion: companion)
+
+        case .drawInk(let ink):
+            guard taskStarted, activeMode == .guide, guidanceObservationIsCurrent(),
+                  let frame = guidanceFrame(ink.ref),
+                  let anchor = overlayController.elementRect(frame, revision: ink.revision) else { return }
+            var note: String?
+            if case .handwriting(let text) = ink.content { note = text }
+            guard let area = overlayController.inkTextArea(beside: anchor, characters: note?.count ?? 1,
+                                                           revision: ink.revision),
+                  let strokes = ink.strokes(anchor: anchor, textArea: area) else { return }
+            annotationStore.add(ScreenAnnotation(
+                id: ink.id, kind: note == nil ? AnnotationKind(rawValue: ink.kind) ?? .pen : .pen,
+                rect: note == nil ? anchor : area, label: note, colorName: ink.color,
+                elementRef: ink.ref, targetRevision: ink.revision, strokes: strokes
+            ))
+            companion.transition(to: .guiding, text: note ?? "Guiding")
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
         case .drawAnnotation(let revision, let id, let kind, let x, let y, let w, let h, let label):
@@ -159,12 +210,16 @@ extension LiveSessionController {
                     return
                 }
                 isRunning = true
+                progressConversation = conversations.selectedID
+                progressPrivate = conversations.isPrivate
                 beginHandoffProgress(goal: "", mode: activeMode)
                 statusLine = "Checking voice target…"
                 companion.transition(to: .thinking, text: statusLine)
                 try await observeTarget(on: conn, target: boundTarget, voiceQuery: requestID)
             } catch {
-                if connection === conn { emergencyStop(reason: "Could not refresh the voice target") }
+                if connection === conn, correctionPhase == .idle {
+                    emergencyStop(reason: "Could not refresh the voice target")
+                }
             }
 
         case .review(let review):
@@ -188,7 +243,10 @@ extension LiveSessionController {
             }
             editReviews.invalidate()
             reviewPanel.dismiss()
-            await executeServerAction(action)
+            let execution = Task { @MainActor in await executeServerAction(action) }
+            nativeExecution = execution
+            await execution.value
+            nativeExecution = nil
 
         case .taskStarted(let mode, let target):
             guard hudVisible != false, isRunning, !taskStarted, mode == activeMode,
@@ -205,6 +263,10 @@ extension LiveSessionController {
             }
             isRunning = true
             statusLine = "Working…"
+            if resumeLiveMicrophone {
+                resumeLiveMicrophone = false
+                setMicrophoneEnabled(true)
+            }
 
         case .taskProgress(let id, let steps):
             guard taskStarted, isRunning, activeMode == .drive, !external else { return }
@@ -279,6 +341,7 @@ extension LiveSessionController {
             }
             overlayController.update(annotations: annotationStore.items, companion: companion)
 
+        case .taskPausing, .taskPaused, .liveCorrection: return
         case .budgetReservation: return // Handled before task-specific filtering.
         case .budgetUpdate(let report):
             guard report.spentUSD.isFinite, report.remainingUSD.isFinite, report.maxUSD.isFinite,
@@ -309,9 +372,13 @@ extension LiveSessionController {
             emergencyStop(reason: "Brain did not confirm the selected voice model.")
 
         case .voiceStopped(let message):
+            preliminarySpeech.cancel(reason: "voice_stopped")
+            responseTiming.finishSpeechUtterance()
             emergencyStop(reason: message)
 
         case .liveState("stopped"):
+            preliminarySpeech.cancel(reason: "live_stopped")
+            responseTiming.finishSpeechUtterance()
             emergencyStop(reason: "Live voice and screen stopped")
 
         case .liveState:
@@ -334,6 +401,8 @@ extension LiveSessionController {
 
         case .voiceFeedback(let message):
             livePartialTranscript = ""
+            preliminarySpeech.reset()
+            responseTiming.finishSpeechUtterance()
             updateVoiceFeedback(message)
 
         case .voiceDraftOffer(let recording, let command):
@@ -344,7 +413,15 @@ extension LiveSessionController {
         case .liveTranscript(let text, let isFinal):
             guard isLiveStreaming, !isFinal else {
                 livePartialTranscript = ""
+                if isFinal {
+                    preliminarySpeech.reset()
+                }
                 return
+            }
+            if correctionPhase == .idle {
+                responseTiming.speechStarted()
+                preliminarySpeech.markSpeechStart()
+                _ = preliminarySpeech.onPartial(text, mode: activeMode, activeApp: observedBundle)
             }
             livePartialTranscript = text
 

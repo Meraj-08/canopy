@@ -69,6 +69,8 @@ struct RequestGuardTests {
         #expect(try Data(contentsOf: url) == initial)
         #expect(store.conversations.flatMap(\.entries).isEmpty)
         session.discardPausedTask()
+        // Act would ask about the pointer first. This only checks that the numbers are allowed.
+        session.selectMode(.dryRun)
         session.draft.load("open invoice 123456")
         try #require(session.submitDraft())
         #expect(session.activeRequest == "open invoice 123456")

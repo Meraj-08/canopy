@@ -21,13 +21,10 @@ struct CommandPanel<Approval: View>: View {
     var notesLine: String? = nil
     var notesNotice: String? = nil
     var width: CGFloat?
-    var actTitle: String = "Act"
-    var chooseExecutionMode: ((BrainExecutionMode) -> Void)?
 
     init(state: PanelState, mode: Binding<PipMode>, text: Binding<String>, notesLine: String? = nil,
-         notesNotice: String? = nil, width: CGFloat? = nil, actTitle: String = "Act",
+         notesNotice: String? = nil, width: CGFloat? = nil,
          perform: @escaping (PanelAction) -> Void,
-         chooseExecutionMode: ((BrainExecutionMode) -> Void)? = nil,
          @ViewBuilder approval: () -> Approval) {
         self.state = state
         _mode = mode
@@ -35,9 +32,7 @@ struct CommandPanel<Approval: View>: View {
         self.notesLine = notesLine
         self.notesNotice = notesNotice
         self.width = width
-        self.actTitle = actTitle
         self.perform = perform
-        self.chooseExecutionMode = chooseExecutionMode
         self.approval = approval()
     }
 
@@ -45,8 +40,7 @@ struct CommandPanel<Approval: View>: View {
 
     var body: some View {
         PanelContent(state: state, isCompact: false, mode: $mode, text: $text, perform: perform,
-                     approval: approval, notesLine: notesLine, notesNotice: notesNotice, actTitle: actTitle,
-                     chooseExecutionMode: chooseExecutionMode)
+                     approval: approval, notesLine: notesLine, notesNotice: notesNotice)
             .frame(width: width ?? (state.task.state == .asking ? state.approvalWidth : Theme.Size.panelWidth))
             .canopyPanelSurface(shadow: true)
             .accessibilityElement(children: .contain)
@@ -79,8 +73,6 @@ struct PanelContent<Approval: View>: View {
     let approval: Approval
     var notesLine: String? = nil
     var notesNotice: String? = nil
-    var actTitle: String = "Act"
-    var chooseExecutionMode: ((BrainExecutionMode) -> Void)? = nil
     @KitState private var showsDirectCommands = false
     @KitState private var composerFocusRequest = 0
 
@@ -157,19 +149,7 @@ struct PanelContent<Approval: View>: View {
     private var topBar: some View {
         VStack(spacing: 0) {
             HStack(spacing: Theme.Space.s) {
-                SegmentPicker.modes($mode, act: actTitle)
-                if let chooseExecutionMode {
-                    Menu {
-                        ForEach(PanelExecutionChoices.modes, id: \.self) { mode in
-                            Button(PanelExecutionChoices.title(mode)) { chooseExecutionMode(mode) }
-                        }
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .accessibilityLabel("Execution mode")
-                }
+                SegmentPicker.modes($mode)
                 Spacer(minLength: 0)
                 if !isCompact { modelTag }
             }
@@ -205,6 +185,10 @@ struct PanelContent<Approval: View>: View {
         if state.isPrivate {
             Text("Not saved").font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
                 .accessibilityLabel("Not saved")
+        }
+        if task.isRunning, task.state != .asking, let notice = task.notice {
+            Text(notice).font(.canopyBody).foregroundStyle(.canopyText)
+                .fixedSize(horizontal: false, vertical: true)
         }
         if task.state == .asking {
             StepRow("Waiting for your answer", mark: .working)

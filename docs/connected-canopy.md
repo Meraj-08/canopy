@@ -2,19 +2,21 @@
 
 Pip is Canopy’s compact control on the desktop. Click Pip or press **Control–Space** to expand the live command panel. If macOS reserves that shortcut, check **Shortcut** in the leaf menu for the active combination. To work in a larger window, choose **Open Workspace** from the panel or Dock menu. Use **Open live command panel** in the workspace to return to the panel.
 
-## Preview a goal and follow its progress
+## Give Pip a task and follow its progress
 
-1. Bring a disposable document with enough text to scroll to the front. Open Pip and choose **Dry run**.
-2. In **Describe a goal**, type `scroll down` and choose **Preview goal**. Check the proposed effect and confirm the document stayed unchanged.
-3. To try a real action, grant macOS Accessibility (AX) access to Canopy, focus the same document and choose **Background**. Submit with **Run goal** and check for actual movement in the intended document.
-4. Follow progress in the live command panel or open **Workspace options → Task history**. A verified step has evidence for an observed effect. **Uncertain** means inspect the target before attempting the action again. Use **Show review** when the task is waiting for approval.
+1. Allow Accessibility for Canopy in macOS. Bring a disposable document with enough text to scroll to the front and open Pip. **Act** is already chosen.
+2. Type `scroll down` and press Return. The first time, Pip asks **Let Pip use your pointer and keyboard?** Choose **Allow** to go on. **Not now** starts nothing and keeps your text. Pip then works only inside the app you chose and does not ask again. You can allow the pointer later in Settings > Safety.
+3. Follow progress in the panel or open **Workspace options → Task history**. A checked step has evidence for its effect. **Uncertain** means look at the app before trying again.
 
 | Mode | What happens |
 | --- | --- |
-| **Dry run** | Previews the action without sending desktop input. A configured planner can still receive context. |
-| **Guide** | Points out supported controls for you to operate. |
-| **Background** | Uses supported Accessibility controls within the observed target app. |
-| **Drive** | Can change focus. Enable it in Settings and check that macOS allows Canopy to monitor input. Your input can interrupt a run. |
+| **Act** | Pip does the task in your apps. This is the starting mode. It works only after you allow it to use your pointer and keyboard, and you can turn that off in **Settings → Safety**. |
+| **Guide** | Points out supported controls for you to use. Pip never clicks or types. |
+| **Watch** | Follows a visible export, download, upload, render or build and tells you when it ends. |
+
+Canopy remembers whether you last chose Act or Guide. It never opens with a watch already running. Older history entries made in the former preview mode say **Preview only, nothing was changed**.
+
+Two requests only plan and change nothing: one you send with **Review app notes…**, and one from a paired client when no app window is in front or Pip may not use your pointer yet. The paired request card says so before you approve it.
 
 Use **Stop** or press **Esc** twice with the input monitor available. Stop cancels pending work. Inspect the target for actions that already took effect. Supported actions include named launch, window placement, accessible text updates, vertical scrolling, focus and selected presentation controls. Canopy requires review for supported proposed edits. Handle sends, payments and deletions yourself.
 

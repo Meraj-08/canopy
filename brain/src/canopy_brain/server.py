@@ -20,22 +20,25 @@ from typing import Any
 
 import websockets
 
-from . import adaptive, lesson, manual_lessons
+from . import adaptive, lesson, manual_lessons, screen_reading
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
                         current_app_notes, read_app_notes, task_app_notes, without_app_notes)
 from .audio import LocalWhisperSTT, WhisperCppServerSTT, route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
+from .capture.vision import VISION_CAPABILITY, VisualMemory
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
-                       GENERAL_STEPS, REVIEWED_GESTURES, parse_command)
+                       GENERAL_STEPS, MANIPULATION_STEPS, MANIPULATION_IMAGE_STEPS, MANIPULATION_HANDOFF_STEPS,
+                       MAX_INK_TEXT, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
-from .goal_check import APP_NAMES, normalize_app
+from .goal_check import APP_NAMES, normalize_app, receipt
 from .guardrails import PromptInjectionGuard
-from .instant import direct_request, match_instant_command, only_refuses_open
+from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
+from .instant import InstantMatch, direct_request, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
-from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop
+from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop, split_wake_prefix
 from .live import LiveConfig, LiveSession, LiveState
 from .realtime.hints import DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
@@ -47,6 +50,7 @@ from .realtime import (
 )
 from .protocol import (
     AXElement,
+    BinaryFrame,
     CaptureBinding,
     DisplayInfo,
     Envelope,
@@ -54,12 +58,13 @@ from .protocol import (
     MediaKind,
     MediaRequirement,
     SameLabel,
+    Selection,
     decode_media_frame,
     verify_owner_proof,
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import requested_by_user, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
+from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
 from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .streaming_risk import escalate
@@ -233,17 +238,21 @@ class BrainSession:
         self.displays: list[DisplayInfo] = []
         self.elements: dict[int, AXElement] = {}
         self.window_text: str | None = None
-        # Window text posing as instructions was dropped from this observation. An image may still show it.
+        self.screen_text: screen_reading.ScreenText | None = None
+        # Text, rows or a selection posing as instructions were dropped from this observation.
+        # An image may still show them.
         self.window_text_withheld = False
         self.observation_id = 0
         self.observation_invalidated = asyncio.Event()
         self.scope_id: str | None = None
         self.scan_status: str | None = None
+        self.selections: tuple[Selection, ...] = ()
         self.transient_layer: str | None = None
         self.guidance_revision: str | None = None
         self.frame_observation = -1
         self.latest_frame_seq: int = 0
         self.latest_frame_jpeg: bytes | None = None
+        self.vision = VisualMemory()
         self.mic_authorized: bool = False
         self.screen_authorized: bool = False
         self.window_shared = False  # For guidance only. Never grants access to an observation.
@@ -447,6 +456,8 @@ class BrainSession:
 
     def invalidate_observation(self) -> None:
         self.window_text = None
+        self.screen_text = None
+        self.selections = ()
         self.scroll_memory = ScrollFollowupMemory()
         self.observation_invalidated.set()
         self.guidance_revision = None
@@ -481,6 +492,32 @@ class BrainSession:
             return
         self.window_text = text
 
+    def receive_selections(self, data: dict[str, Any]) -> None:
+        """Accept selected rows and items only from a current, shared window."""
+        self.selections = ()
+        if (not self.general_act or data.get("screen_authorized") is not True or data.get("window_shared") is not True
+                or not self.screen_authorized or not self.window_shared
+                or data.get("capture_held") or data.get("scope_revoked")
+                or self.capture_held or self.scope_revoked or self.observation_invalidated.is_set()
+                or self.has_secure_control() or private_window(self)
+                or self.scan_status not in ("complete", "truncated") or not self.scope_id):
+            return
+        selections = Selection.list_from_wire(data.get("selections"))
+        if data.get("selections") and not selections:
+            # Refused unread, so nothing is known about what it says. A picture may still show it.
+            self.window_text_withheld = True
+            return
+        texts = [text for selection in selections for text in selection.texts()]
+        # The Mac already withheld private rows. Anything found here means it
+        # missed one, possibly split across cells, so none of it is used.
+        if PromptInjectionGuard().scan_fragments(texts)[0]:
+            self.window_text_withheld = True
+            return
+        if (any(self.privacy.scrub_label(text)[1] for text in texts)
+                or texts and self.privacy.scrub_area("\n".join(texts))[1]):
+            return
+        self.selections = selections
+
     def has_secure_control(self) -> bool:
         return any(el.secure for el in self.elements.values())
 
@@ -492,6 +529,9 @@ class BrainSession:
         invalidate_review: bool = True,
     ) -> int:
         self.window_text = None
+        self.screen_text = None
+        self.vision.clear()
+        self.selections = ()
         self.capture_held = True
         self.capture_hold_reason = reason
         self.capture_generation = max(self.capture_generation + 1, int(new_generation or 0))
@@ -515,6 +555,9 @@ class BrainSession:
     def revoke_capture_scope(self, reason: str = "scope_revoked") -> int:
         self.scroll_memory = ScrollFollowupMemory()
         self.window_text = None
+        self.screen_text = None
+        self.vision.clear()
+        self.selections = ()
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
@@ -611,6 +654,8 @@ class BrainSession:
         self.elements = {el.ref: el for el in elements}
         self.window_text_withheld = False
         self.window_text = None
+        self.screen_text = None
+        self.selections = ()
 
         if clear_hold and self.capture_held:
             self.capture_held = False
@@ -669,6 +714,10 @@ class BrainSession:
             self.omission_reason = omission_reason
         else:
             self.omission_reason = omission_reason
+        # Earlier pictures live only while every observation still allows pictures.
+        if (not self.screen_authorized or self.omission_reason or self.scope_revoked or self.capture_held
+                or self.media_requirement != MediaRequirement.IMAGE_REQUIRED):
+            self.vision.clear()
 
     def guide_markers(self, outcome: dict[str, Any], observation: int, revision: str | None):
         """Return only approved Guide previews anchored to the original AX snapshot."""
@@ -676,7 +725,7 @@ class BrainSession:
                 or self.observation_id != observation or outcome["task"]["status"] != "preview"):
             return []
         markers = {}
-        for result in outcome.get("results", []):
+        for index, result in enumerate(outcome.get("results", [])):
             if not result.get("ok") or result.get("status") != "preview":
                 continue
             command = result.get("command", {})
@@ -684,8 +733,24 @@ class BrainSession:
             if kind == "clear":
                 markers.clear()
                 continue
+            draw_id = command.get("draw_id")
+            if kind == "erase":
+                if draw_id:
+                    markers.pop(f"@{draw_id}", None)
+                continue
             ref = command.get("element")
             element = self.elements.get(ref)
+            if (kind in ("pen", "stroke", "marker", "text") and element and not element.ambiguous
+                    and not self.has_secure_control()):
+                args = command.get("args", {})
+                ink = ({"text": args["text"][:MAX_INK_TEXT]} if kind == "text" else {"points": args["coords"]})
+                key = f"@{draw_id}" if draw_id else f"ink-{index}"
+                # Reusing an id replaces that ink, which is how it moves.
+                markers.pop(key, None)
+                markers[key] = {"coordinate_space": "ax_element", "guidance_revision": revision,
+                                "element": ref, "kind": kind, "id": key,
+                                "color": command.get("options", {}).get("color", "red"), **ink}
+                continue
             if kind in ("box", "circle", "ellipse") and element and not element.secure and not element.ambiguous:
                 markers[ref] = {"coordinate_space": "ax_element", "guidance_revision": revision,
                                 "element": ref, "kind": kind}
@@ -719,8 +784,54 @@ class BrainSession:
             self.frame_observation = self.observation_id
             self.latest_frame_seq = frame.seq
             self.latest_frame_jpeg = frame.payload
+            if scope := self._vision_scope():
+                self.vision.remember(seq=frame.seq, ts=frame.ts, jpeg=frame.payload, scope=scope,
+                                     now=time.monotonic(), later=False, directives=observed_directives(self)[0])
             return {"kind": "screen_frame", "seq": frame.seq, "bytes": len(frame.payload)}
         return {"kind": frame.kind.name.lower(), "seq": frame.seq, "bytes": len(frame.payload)}
+
+    def _vision_scope(self) -> tuple | None:
+        """The one shared window that pictures may be compared across."""
+        if not (self.vision.enabled and self.active_app and self.scope_id and self.visual_binding_complete
+                and self.screen_authorized):
+            return None
+        return self.active_app, self.scope_id, self.observed_window_id, self.bound_display_id
+
+    def ingest_later_frame(self, frame: BinaryFrame, meta: dict[str, Any]) -> str | None:
+        """Replace the picture of the current observation. Returns why it was refused, or None.
+
+        The Accessibility binding stays as it is, so nothing here can widen the shared window
+        or authorize an action. A decision made from the previous picture is retired instead.
+        """
+        def reason() -> str | None:
+            if not self.vision.enabled:
+                return "unsupported"
+            if (self.stopped or self.capture_held or self.scope_revoked or self.has_secure_control()
+                    or self.omission_reason is not None or not self.screen_authorized or not self.window_shared
+                    or self.media_requirement != MediaRequirement.IMAGE_REQUIRED
+                    or self.live.state == LiveState.STOPPED or private_window(self)):
+                return "capture_blocked"
+            if (self.observation_invalidated.is_set() or self._vision_scope() is None
+                    or self.frame_observation != self.observation_id or not self.latest_frame_jpeg
+                    or any(type(meta.get(key)) is not type(value) or meta[key] != value for key, value in (
+                        ("scope_id", self.scope_id), ("capture_generation", self.capture_generation),
+                        ("window_id", self.observed_window_id), ("display_id", self.bound_display_id),
+                        ("base_seq", self.latest_frame_seq)))):
+                return "stale_observation"
+            # The Mac is acting on, or asking about, the picture it already bound.
+            pending = getattr(self.desktop, "pending", None)
+            if self.pending_effect or self.review or (pending and not pending[1].done()):
+                return "action_pending"
+            return self.vision.refusal(seq=frame.seq, ts=frame.ts, jpeg=frame.payload,
+                                       latest_seq=self.latest_frame_seq, wall=time.time(), now=time.monotonic())
+
+        if refused := reason():
+            return self.vision.drop(refused)
+        self.latest_frame_seq = frame.seq
+        self.latest_frame_jpeg = frame.payload
+        self.vision.remember(seq=frame.seq, ts=frame.ts, jpeg=frame.payload, scope=self._vision_scope(),
+                             now=time.monotonic(), later=True, directives=observed_directives(self)[0])
+        return None
 
     def _make_trace(
         self,
@@ -744,6 +855,8 @@ class BrainSession:
             clock_origin=DEFAULT_CLOCK_ORIGIN,
         )
         trace.mark("admission", monotonic_ns=int(ctx.get("admission_ns", admission_ns)))
+        if (speech_ns := ctx.get("speech_start_ns")) is not None:
+            trace.mark("speech_start", monotonic_ns=int(speech_ns))
         if (snap := ctx.get("snapshot_ready_ns")) is not None:
             trace.mark("snapshot_readiness", monotonic_ns=int(snap))
         if (first := ctx.get("first_output_ns")) is not None:
@@ -836,15 +949,22 @@ class BrainSession:
         if gesture and not gesture_ready():
             record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Current image and local gesture review required"}
-        if cmd.kind in (CommandKind.VISUAL_CLICK, CommandKind.PIXEL_CLICK, CommandKind.VISUAL_ACT) and (
+        if cmd.kind in MANIPULATION_STEPS and not general and self.mode in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND):
+            return {"ok": False, "status": "blocked", "reason": "Local general Drive actions required"}
+        if cmd.kind in (CommandKind.VISUAL_CLICK, CommandKind.PIXEL_CLICK, *MANIPULATION_IMAGE_STEPS) and (
             self.media_requirement != MediaRequirement.IMAGE_REQUIRED or not self.screen_authorized
             or not self.bound_window_id or not self.bound_display_id or not self.bound_display_scale
             or self.capture_generation <= 0 or self.latest_frame_seq <= 0 or self.is_visual_turn_blocked()
+            or (cmd.kind in MANIPULATION_IMAGE_STEPS and task is not None
+                and (gesture_frame is None or gesture_frame[0] != self.latest_frame_seq
+                     or gesture_frame[1] is not self.latest_frame_jpeg))
         ):
             record_outcome(pending_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Matched window image required"}
         proposed_mode = self.mode
         proposed_revision = (self.observation_id, self.active_app, proposed_mode, self.scope_id, self.target_app)
+        # The permit names the newest picture, so it must still be the one this step was decided from.
+        proposed_picture = self.vision.revision
         binding = self.current_capture_binding()
         if "snapshot_readiness" not in trace.events and (self.active_app or self.elements):
             trace.mark("snapshot_readiness")
@@ -997,7 +1117,8 @@ class BrainSession:
             if (assessment.decision != SafetyDecision.CONFIRM or not gesture_ready()
                     or target != self.active_app or cmd != parse_command(cmd.raw)):
                 record_outcome(pending_id, False, failed_reason="stale")
-                return {"ok": False, "status": "stale", "reason": "Gesture review context changed"}
+                return {"ok": False, "status": "stale", "reason": "Gesture review context changed",
+                        "superseded": self.vision.revision != proposed_picture}
             cmd_id = self.next_cmd_id()
         elif lesson_press:
             # Only Lesson.press can supply this local, expiring decision. The
@@ -1062,6 +1183,10 @@ class BrainSession:
                 or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
             record_outcome(cmd_id, False, failed_reason="stale")
             return {"ok": False, "status": "stale", "reason": "Observation changed before dispatch"}
+        if not cmd.is_read_only and self.vision.revision != proposed_picture:
+            record_outcome(cmd_id, False, failed_reason="stale")
+            return {"ok": False, "status": "stale", "reason": "The window image changed before dispatch",
+                    "superseded": True}
         # Check after all awaited policy work, immediately before signing.
         if not cmd.is_read_only and self.pending_effect:
             record_outcome(cmd_id, False, failed_reason="handoff")
@@ -1128,6 +1253,8 @@ class BrainSession:
             trace.mark("native_commit", monotonic_ns=dispatch_ns)
         if result.get("ok") and certainty not in ("not_sent", "possibly_sent", "dispatched"):
             trace.mark("observed_effect")
+            if is_reversible_command(cmd) and "speech_start" in trace.events:
+                trace.mark("first_reversible_action")
         # In tracked sessions the connection accepts exactly one AX snapshot
         # tagged with this pending action's ID. A partial change is never a
         # success, even when native readback supports an explicit Undo.
@@ -1137,11 +1264,15 @@ class BrainSession:
                         or (binding.window_id is not None and self.observed_window_id != binding.window_id)):
             result = dict(ok=False, status="stale", reason="Cannot verify the partially changed window")
             partial = False
+        independently_verified_drop = (cmd.kind == CommandKind.CROSS_DRAG and certainty == "observed_effect"
+                                       and result.get("evidence") == "The expected new label appeared in the destination window.")
         # A delivery acknowledgement cannot establish which app now owns focus.
         # Check even the last launch, before updating follow-up context or undo.
         if result["ok"] and self.stopped:
             result = dict(ok=False, status="stopped", reason="Stopped")
-        elif result["ok"] and (
+        elif result["ok"] and not (
+            (cmd.kind in MANIPULATION_HANDOFF_STEPS and certainty == "dispatched") or independently_verified_drop
+        ) and (
             (destination and self.observation_id <= revision)
             or self.active_app != (destination or target)
         ):
@@ -1149,7 +1280,8 @@ class BrainSession:
         acknowledged_navigation = first_party_navigation and not self.voice_v1 and not delivery_unknown
         # The Mac settles an accepted general step itself. It proves nothing about
         # the goal, and planning continues only from a fresh observation.
-        if mutation and (partial or certainty in ("not_sent", "dispatched") or acknowledged_navigation or (
+        if mutation and (partial or certainty in ("not_sent", "dispatched") or acknowledged_navigation or
+                         (independently_verified_drop and result["ok"]) or (
                 not defer_document_receipt and result["ok"]
                 and result["status"] == "verified" and certainty == "observed_effect"
                 and (not (self.voice_v1 or self.tracked_observations) or self.observation_id == revision + 1))):
@@ -1341,6 +1473,7 @@ class BrainSession:
         screened, redactions = self.privacy.scrub_request(goal)
         if redactions:
             return self.private_request_stop()
+        self.vision.forget_earlier()
         task.text = screened
         task.resume_id = str(uuid.uuid4())
         task.status = "running"
@@ -1361,9 +1494,12 @@ class BrainSession:
         except BudgetExceededError:
             task.status, task.summary = "blocked", "User spend or token limit reached"
             return dict(task=task.to_dict())
-        with self.router.task_scope(notes_company) as task.notes_tie:
-            return await run_live_plan(self, task, task.text, redactions,
-                                       max_turns=128 - task.attempts, deadline=1200 - task.active_seconds, resuming=True)
+        try:
+            with self.router.task_scope(notes_company) as task.notes_tie:
+                return await run_live_plan(self, task, task.text, redactions, max_turns=128 - task.attempts,
+                                           deadline=1200 - task.active_seconds, resuming=True)
+        finally:
+            self.vision.forget_earlier()
 
     @staticmethod
     def private_request_stop() -> dict:
@@ -1371,12 +1507,38 @@ class BrainSession:
         return dict(task=dict(status="blocked", resumable=False, summary=PrivacyShield.REQUEST_BLOCKED),
                     results=[])
 
-    async def run_task(self, text: str, *, routine_param: str = "") -> dict[str, Any]:
-        """Run an end-to-end user request through instant, routine, and planner paths."""
-        with self.router.task_scope():
-            return await self._run_task(text, routine_param=routine_param)
+    def local_command(self, text: str) -> InstantMatch | None:
+        """What this request means without a model, on the current observation."""
+        return match_instant_command(
+            text, last_app=self.last_app,
+            elements=self.elements if self.scan_status == "complete" else None,
+            followup=self.scroll_memory.receipt,
+            followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
+                                                   self._scroll_target(), time.monotonic(), self.scope_id),
+        )
 
-    async def _run_task(self, text: str, *, routine_param: str) -> dict[str, Any]:
+    async def run_task(self, text: str, *, routine_param: str = "",
+                       speech_start_ns: int | None = None,
+                       preliminary_receipts: list[dict] | None = None, early: bool = False) -> dict[str, Any]:
+        """Run an end-to-end user request through instant, routine, and planner paths.
+
+        `early` marks words heard before the user finished. They may only run as a local command.
+        """
+        try:
+            with self.router.task_scope():
+                return await self._run_task(
+                    text,
+                    routine_param=routine_param,
+                    speech_start_ns=speech_start_ns,
+                    preliminary_receipts=preliminary_receipts,
+                    early=early,
+                )
+        finally:
+            self.vision.forget_earlier()
+
+    async def _run_task(self, text: str, *, routine_param: str,
+                        speech_start_ns: int | None = None,
+                        preliminary_receipts: list[dict] | None = None, early: bool = False) -> dict[str, Any]:
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
         scrubbed_text, redactions = self.privacy.scrub_request(text)
@@ -1390,20 +1552,18 @@ class BrainSession:
         instant = routine = None
         # A reviewed preview explicitly asks the planner to consider the selected notes.
         if notes is None or not notes.reviewed:
-            instant = match_instant_command(
-                scrubbed_text, last_app=self.last_app,
-                elements=self.elements if self.scan_status == "complete" else None,
-                followup=self.scroll_memory.receipt,
-                followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
-                                                       self._scroll_target(), time.monotonic(), self.scope_id),
-            )
+            instant = self.local_command(scrubbed_text)
             if instant is None:
                 routine = self.routines.get(scrubbed_text)
+        if early and instant is None:
+            return dict(task=dict(status="blocked", resumable=False, summary="Waiting for the rest of the request."),
+                        results=[])
         if routine:
             for template in (routine.request_template, *(step.text for step in routine.steps)):
                 if self.privacy.scrub_request(template.replace(PLACEHOLDER, routine_param))[1]:
                     return self.private_request_stop()
         self.stream_guard.begin_turn()
+        self.vision.forget_earlier()
         task_id = f"task_{uuid.uuid4().hex[:8]}"
         task = TaskRecord(task_id=task_id, text=scrubbed_text, mode=self.mode.value,
                           notes_tie=self.router.notes_tie)
@@ -1422,6 +1582,7 @@ class BrainSession:
                 "route": "instant",
                 "admission_ns": admission_ns,
                 "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
+                **({"speech_start_ns": speech_start_ns} if speech_start_ns is not None else {}),
             }
             async with without_app_notes():
                 results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
@@ -1450,6 +1611,7 @@ class BrainSession:
                     "route": "routine",
                     "admission_ns": admission_ns,
                     "snapshot_ready_ns": now_monotonic_ns() if (self.active_app or self.elements) else None,
+                    **({"speech_start_ns": speech_start_ns} if speech_start_ns is not None else {}),
                 }
                 async with without_app_notes():
                     results = await self._execute_plan(task, resolution.commands, "routine:local",
@@ -1505,8 +1667,11 @@ class BrainSession:
             if request is not None:
                 async with without_app_notes():
                     return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns,
-                                               request=request)
-            return await run_live_plan(self, task, scrubbed_text, redactions, admission_ns=admission_ns)
+                                               request=request, speech_start_ns=speech_start_ns)
+            return await run_live_plan(
+                self, task, scrubbed_text, redactions, admission_ns=admission_ns,
+                speech_start_ns=speech_start_ns, preliminary_receipts=preliminary_receipts,
+            )
 
         # 4. General multi-model streaming planner with PrivacyShield audit
         full_prompt = describe(self, [], scrubbed_text)
@@ -1647,7 +1812,7 @@ class CanopyBrainServer:
 
     @staticmethod
     def _valid_voice_controls(controls: Any) -> bool:
-        if not isinstance(controls, list) or len(controls) > 160:
+        if not isinstance(controls, list) or len(controls) > screen_reading.MAX_ELEMENTS:
             return False
         seen = set()
         for el in controls:
@@ -1856,6 +2021,11 @@ class CanopyBrainServer:
                         and isinstance(requested, list) and "planner.model.switch" in requested):
                     reply["capabilities"].append("planner.model.switch")
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
+                        and all(c in requested for c in ("task.started", "capture.invalidation", VISION_CAPABILITY))
+                        and integration_mode == "canopy_uses_planner"):
+                    session.vision.enabled = True
+                    reply["capabilities"].append(VISION_CAPABILITY)
+                if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
                         and "budget.reserve.v1" in requested):
                     reply["capabilities"].append("budget.reserve.v1")
                 # No verified Live route currently supports the required written-only
@@ -1911,6 +2081,8 @@ class CanopyBrainServer:
         last_observed_command = None
         accept_screen = False
         accept_screen_gen: int | None = None
+        # The one announced later picture whose bytes have not arrived yet.
+        later_frame: dict[str, Any] | None = None
         switch_enabled = False
         hints_enabled = False
         text_only_hints = False
@@ -1940,6 +2112,27 @@ class CanopyBrainServer:
                         raise BudgetExceededError("The app declined the reservation")
             finally:
                 pending_spend.pop(key, None)
+
+        async def emit_frame_reply(seq: int, refused: str | None) -> None:
+            await emit("media.frame.ack", {"seq": seq, "accepted": refused is None,
+                                           **({"reason": refused} if refused else {})})
+
+        async def push_hint_frame(jpeg: bytes) -> None:
+            if not (hints and hints.config.allow_screen_frames and session.screen_authorized
+                    and session.allowed_to_receive(vendor_of(hints.config.provider))[1]):
+                return
+            try:
+                hints.push_frame(
+                    jpeg,
+                    screen_authorized=True,
+                    observation_id=session.scope_id,
+                    capture_held=session.capture_held,
+                    scope_revoked=session.scope_revoked,
+                    has_secure_control=session.has_secure_control(),
+                )
+            except (ValueError, BudgetExceededError):
+                await emit_hints_error("input_rejected", "Hint frame exceeded the limit.")
+                await stop_hints("input_rejected")
 
         async def emit_hint(event: RealtimeHintEvent) -> None:
             if hints is None or session.stopped:
@@ -2123,8 +2316,11 @@ class CanopyBrainServer:
             await emit("task.app_notes.bypassed", {})
 
         async def run(text: str | None, *, resuming=False, saved=None, app_notes: AppNotes | None = None,
-                      app_notes_rejected=False) -> None:
+                      app_notes_rejected=False, speech_start_ns: int | None = None,
+                      preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             nonlocal last_active_model
+            if early and session.local_command(text) is None:
+                return  # The fresh window no longer fits. Say nothing and wait for the whole request.
             # Each new task starts at the primary on both ends of this connection.
             last_active_model = None
             if task_events:
@@ -2147,7 +2343,9 @@ class CanopyBrainServer:
                         outcome = await session.resume_task(saved, text)
                     else:
                         with task_app_notes(app_notes):
-                            outcome = await session.run_task(text)
+                            spoken = {k: v for k, v in (("speech_start_ns", speech_start_ns),
+                                                        ("preliminary_receipts", preliminary_receipts), ("early", early)) if v}
+                            outcome = await session.run_task(text, **spoken)
                     if asyncio.current_task().cancelling():
                         return
                     if task_events:
@@ -2271,7 +2469,13 @@ class CanopyBrainServer:
             await emit("task.updated", outcome)
             await emit("budget.update", session.budget.report())
 
-        async def run_speech(text: str, dictation_context: VoiceContext | None = None) -> None:
+        speech_start_ns: int | None = None
+
+        async def run_speech(text: str, dictation_context: VoiceContext | None = None,
+                             *, speech_ns: int | None = None,
+                             preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
+            # An early scan never stands in for this one. The Mac reports window changes only
+            # while a task runs, so nothing would say that the scan had gone stale.
             valid = await observe_target(editor=dictation_context is not None)
             if valid and challenge_visible(session.elements):
                 await voice_error("Complete human verification, then repeat your request.")
@@ -2291,14 +2495,16 @@ class CanopyBrainServer:
                         "No fresh voice target. Check the intended app and repeat the request."}})
             elif voice and session.mic_authorized and not session.stopped:
                 if dictation_context is None:
-                    await run(text)
+                    await run(text, speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
                 else:
                     await run_dictation(text, dictation_context)
 
         async def start(text: str, *, speech: bool = False, app_notes: AppNotes | None = None,
-                        app_notes_rejected=False) -> None:
+                        app_notes_rejected=False, speech_ns: int | None = None,
+                        preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             nonlocal worker
-            if speech and not session.mic_authorized:
+            # A correction can arrive while a caller waits for an early step to settle.
+            if speech and (not session.mic_authorized or correction_paused):
                 return
             if session.privacy.scrub_request(text)[1]:
                 await emit("task.updated", session.private_request_stop())
@@ -2317,22 +2523,75 @@ class CanopyBrainServer:
                 if intent or current_lesson:
                     worker = asyncio.create_task(run_lesson(intent or "check", "voice" if speech else "typed", text))
                 else:
-                    worker = asyncio.create_task(run_speech(text) if speech and refresh_voice
-                                                 else run(text, app_notes=app_notes,
-                                                          app_notes_rejected=app_notes_rejected))
+                    worker = asyncio.create_task(
+                        run_speech(text, speech_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
+                        if speech and refresh_voice
+                        else run(text, app_notes=app_notes, app_notes_rejected=app_notes_rejected,
+                                 speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
+                    )
 
         def cancel_worker() -> asyncio.Task | None:
             if not worker or worker.done():
                 return None
             if session.pending_effect:
                 session.pending_effect = replace(session.pending_effect, interrupted=True)
-            worker.cancel()
+            if not worker.cancelling():
+                worker.cancel()
             if session.review:
                 session.review.invalidate()
             for task in session.tasks.values():
                 if task.status in ("running", "waiting_confirm"):
                     task.status = "stopped"
             return worker
+
+        # A paused socket can deliver settled local speech, but cannot admit another turn.
+        # Resumption uses a new socket with a fresh observation and new permits.
+        correction_paused = False
+        pause_job: asyncio.Task | None = None
+
+        def pause_for_correction() -> asyncio.Task | None:
+            nonlocal correction_paused, accept_screen, screen_binding, pause_job, early_step
+            if correction_paused or session.stopped:
+                return pause_job
+            correction_paused = True
+            early_step = None
+            accept_screen = False
+            screen_binding = None
+            session.latest_frame_jpeg = None
+            session.vision.clear()
+            if idle_switch and not idle_switch.done():
+                idle_switch.cancel()
+            task = next(reversed(session.tasks.values()), None)
+            pending = cancel_worker()
+
+            async def settle_pause() -> None:
+                await emit("task.pausing", {})
+                if pending:
+                    await asyncio.shield(asyncio.gather(pending, return_exceptions=True))
+                if session.stopped:
+                    return
+                token = None
+                if (pending and task and task.status == "stopped" and task.resumable
+                        and task.checkpoint_target and task.steps and session.on_progress
+                        and not session.pending_effect and session.mode == ExecutionMode.DRIVE):
+                    self._pause(session, task)
+                    token = task.resume_id
+                await emit("task.paused", {"resume_id": token, "uncertain": session.pending_effect is not None})
+
+            pause_job = asyncio.create_task(settle_pause())
+            return pause_job
+
+        async def settled_correction(text: str, context: VoiceContext) -> bool:
+            if not correction_paused:
+                return False
+            if session.mic_authorized and not session.stopped:
+                command, addressed = split_wake_prefix(text)
+                if (addressed and not context.evidence.rejection_reason() and len(text) <= 2000
+                        and command.strip() and not session.privacy.scrub_request(text)[1]):
+                    await emit("live.correction", {"text": text.strip()})
+                else:
+                    await voice_feedback("Start with Canopy and repeat, or type the correction.")
+            return True
 
         async def interrupt() -> None:
             model = pending_model
@@ -2341,6 +2600,13 @@ class CanopyBrainServer:
                 await asyncio.gather(pending, return_exceptions=True)
                 if model is not None and pending_model is None:
                     await switch_result(model[0], "failed", code="cancelled")
+
+        async def correction_interrupt() -> None:
+            if current_lesson:
+                await interrupt()
+            elif (worker and not worker.done()) or correction_paused:
+                if job := pause_for_correction():
+                    await asyncio.shield(job)
 
         async def voice_error(message: str) -> None:
             await emit("error", {"code": "voice_error", "message": message})
@@ -2358,22 +2624,30 @@ class CanopyBrainServer:
             if not session.stopped:
                 await emit("live.transcript", {"text": "", "final": True})
 
-        early_step: tuple[asyncio.Task, set[str]] | None = None
+        early_step: tuple[asyncio.Task, set[str], PreliminaryAction | None, str | None, int | None] | None = None
+
+        def on_speech_start(started_ns: int) -> None:
+            nonlocal speech_start_ns, early_step
+            speech_start_ns = started_ns
+            early_step = None
 
         async def voice_early(text: str) -> bool:
             nonlocal early_step
             # The same fresh observation, permit and native checks as any spoken
             # command. Only an idle session that may act can start one early.
-            if (not session.mic_authorized or session.stopped or current_lesson or session.review is not None
+            if (correction_paused or not session.mic_authorized or session.stopped or current_lesson or session.review is not None
                     or session.pending_effect or pending_model is not None
                     or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
                     or (worker and not worker.done())):
                 return False
+            if session.decider.backend != "local":
+                return False  # The risk check would ask an online model before the user has finished.
             before = worker, set(session.tasks)
-            await start(text, speech=True)
+            before_app = session.active_app
+            await start(text, speech=True, speech_ns=speech_start_ns, early=True)
             if worker is before[0]:
                 return False
-            early_step = (worker, before[1])
+            early_step = (worker, before[1], None, before_app, speech_start_ns)
             return True
 
         async def voice_early_retract(opposite: str) -> None:
@@ -2389,6 +2663,100 @@ class CanopyBrainServer:
             await start(opposite, speech=True)
             if worker is not None and worker is not step[0]:
                 await asyncio.gather(worker, return_exceptions=True)
+
+        async def voice_preliminary(action: PreliminaryAction) -> bool:
+            nonlocal early_step
+            if (correction_paused or not session.mic_authorized or session.stopped or current_lesson
+                    or session.review is not None or session.pending_effect or pending_model is not None
+                    or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
+                    or (worker and not worker.done())):
+                return False
+            if action.kind == PreliminaryKind.PRE_SCAN:
+                if not session.active_app or session.active_app == "*":
+                    return False
+                obs_adm = now_monotonic_ns()
+                valid = await observe_target()
+                if correction_paused or not valid or session.stopped or challenge_visible(session.elements):
+                    return False
+                trace = session._make_trace(
+                    cmd_id=session.next_cmd_id(),
+                    provider_name="preliminary:prescan",
+                    task=None,
+                    admission_ns=obs_adm,
+                    revision=session.observation_id,
+                    trace_context={"speech_start_ns": speech_start_ns} if speech_start_ns is not None else None,
+                )
+                if speech_start_ns is not None:
+                    trace.mark("first_reversible_action")
+                trace.mark("observed_effect")
+                trace.mark("visible_response")
+                session.telemetry.finalize_trace(
+                    trace,
+                    cmd_id=trace.attempt_id.split(":")[-1],
+                    command="inspect",
+                    mode=session.mode.value,
+                    provider="preliminary:prescan",
+                    ok=True,
+                )
+                return True
+
+            if session.decider.backend != "local":
+                return False  # The risk check would ask an online model before the user has finished.
+            before = worker, set(session.tasks)
+            before_app = session.active_app
+            cmd_text = action.spoken_command or action.command.raw
+            await start(cmd_text, speech=True, speech_ns=speech_start_ns, early=True)
+            if worker is before[0]:
+                return False
+            early_step = (worker, before[1], action, before_app, speech_start_ns)
+            return True
+
+        async def voice_preliminary_cancel(reason: str, opposite: str | None) -> None:
+            nonlocal early_step
+            step, early_step = early_step, None
+            if step is None or worker is not step[0]:
+                return
+            if not step[0].done():
+                cancel_worker()
+            await asyncio.gather(step[0], return_exceptions=True)
+            proven = any(task.commands_verified for key, task in session.tasks.items() if key not in step[1])
+            if not proven or not opposite or session.pending_effect or session.stopped or worker is not step[0]:
+                return
+            await start(opposite, speech=True)
+            if worker is not None and worker is not step[0]:
+                await asyncio.gather(worker, return_exceptions=True)
+
+        async def voice_preliminary_settled() -> bool:
+            step = early_step
+            if step is None or worker is not step[0]:
+                return False
+            await asyncio.gather(step[0], return_exceptions=True)
+            return any(task.commands_verified for key, task in session.tasks.items() if key not in step[1])
+
+        async def voice_command(text: str) -> None:
+            nonlocal early_step
+            step, early_step = early_step, None
+            prelim_receipts: list[dict] | None = None
+            turn_speech_ns = speech_start_ns
+            if step is not None and worker is step[0]:
+                if not step[0].done():
+                    await asyncio.gather(step[0], return_exceptions=True)
+                action = step[2]
+                before_app = step[3]
+                turn_speech_ns = step[4] if step[4] is not None else speech_start_ns
+                new_tasks = [task for key, task in session.tasks.items() if key not in step[1]]
+                if action is not None and any(t.commands_verified > 0 for t in new_tasks) and session.active_app:
+                    row = receipt(
+                        action.command,
+                        before_app or session.active_app,
+                        session.active_app,
+                        "Preliminary action verified",
+                        text,
+                    )
+                    row["fingerprint"] = action.command.fingerprint
+                    row["app_before"] = before_app
+                    prelim_receipts = [row]
+            await start(text, speech=True, speech_ns=turn_speech_ns, preliminary_receipts=prelim_receipts)
 
         async def voice_dictation(text: str, context: VoiceContext) -> None:
             nonlocal worker
@@ -2451,21 +2819,28 @@ class CanopyBrainServer:
             can_offer_draft = (selected is not None and selected["language_hint"] == "en"
                                and data.get("review_draft") is True and session.local_only
                                and session.mode != ExecutionMode.DRIVE)
+            can_preliminary = refresh_voice and isinstance(recognizer, (LocalWhisperSTT, WhisperCppServerSTT))
             voice = VoiceInput(
                 session.live,
-                on_command=lambda text: start(text, speech=True),
+                on_command=voice_command,
                 lesson_active=lambda: current_lesson is not None,
-                on_interrupt=interrupt,
+                on_interrupt=(correction_interrupt if data.get("live_corrections") is True and selected
+                              else interrupt),
                 on_error=voice_feedback,
                 on_draft_offer=draft_offer if can_offer_draft else None,
                 on_stop=spoken_stop,
                 on_dictation=voice_dictation,
                 on_partial=voice_partial,
                 on_partial_clear=voice_partial_clear,
+                on_settled=(settled_correction if data.get("live_corrections") is True and selected else None),
                 # Local recognition only, so a pause never costs money or sends more audio out.
-                on_early=voice_early if refresh_voice and isinstance(
-                    recognizer, (LocalWhisperSTT, WhisperCppServerSTT)) else None,
+                on_early=voice_early if can_preliminary else None,
                 on_early_retract=voice_early_retract,
+                on_preliminary=voice_preliminary if can_preliminary else None,
+                on_preliminary_cancel=voice_preliminary_cancel,
+                on_preliminary_settled=voice_preliminary_settled,
+                on_speech_start=on_speech_start,
+                preliminary_context=lambda: (session.mode, session.active_app, session.elements),
                 stt=recognizer,
                 local_only=session.local_only,
                 egress=session.egress,
@@ -2489,8 +2864,8 @@ class CanopyBrainServer:
 
         async def shutdown(reason: str, *, written_reply: str | None = None) -> None:
             nonlocal voice, pending_model, current_lesson, checkpoint_on_disconnect
-            checkpoint_on_disconnect = reason == "disconnect"
-            if not checkpoint_on_disconnect:
+            checkpoint_on_disconnect = reason == "disconnect" and not correction_paused
+            if reason != "disconnect":
                 for task in session.tasks.values():
                     task.resumable = False
                     self._take_checkpoint(task.resume_id)
@@ -2510,6 +2885,7 @@ class CanopyBrainServer:
             hints_stop_task = asyncio.create_task(stop_hints(reason)) if hints is not None else None
             if hints_stop_task is not None:
                 jobs.add(hints_stop_task)
+            session.vision.clear()
             session.latest_frame_jpeg = None
             session.latest_frame_seq = 0
             live_stop = reason in ("live.stop", "voice_stop")
@@ -2519,6 +2895,9 @@ class CanopyBrainServer:
                 state = session.live.stop("voice_stop" if reason == "voice_stop" else "client_stop")
             else:
                 session.stop_all()
+            if pause_job and not pause_job.done():
+                pause_job.cancel()
+                jobs.add(pause_job)
             if pending:
                 jobs.add(pending)
             if idle_switch and not idle_switch.done():
@@ -2552,6 +2931,8 @@ class CanopyBrainServer:
                                 continue
                             await emit("error", {"code": "bad_frame", "message": "Bad media packet"})
                             continue
+                        if correction_paused and frame.kind != MediaKind.AUDIO_IN:
+                            continue
                         if frame.kind == MediaKind.AUDIO_IN:
                             if voice and session.mic_authorized:
                                 damaged = voice.damaged(frame.seq, frame.payload)
@@ -2568,27 +2949,23 @@ class CanopyBrainServer:
                                 except (ValueError, BudgetExceededError):
                                     await emit_hints_error("input_rejected", "Hint audio exceeded the limit.")
                                     await stop_hints("input_rejected")
+                        elif (frame.kind == MediaKind.SCREEN_FRAME and later_frame is not None
+                              and later_frame["seq"] == frame.seq):
+                            # Never let a late picture stand in for the first one of a newer observation.
+                            meta, later_frame = later_frame, None
+                            refused = ("stale_observation" if voice_ready is not None
+                                       else session.ingest_later_frame(frame, meta))
+                            if refused is None:
+                                await push_hint_frame(frame.payload)
+                            await emit_frame_reply(frame.seq, refused)
                         elif frame.kind == MediaKind.SCREEN_FRAME and voice_ready is not None:
                             if not voice_ready.done() and frame.seq == voice_frame:
                                 result = session.ingest_binary_frame(message, expected_generation=voice_frame_gen)
                                 voice_ready.set_result(result["kind"] == "screen_frame")
                         elif frame.kind == MediaKind.SCREEN_FRAME and accept_screen:
                             ingested = session.ingest_binary_frame(message, expected_generation=accept_screen_gen)
-                            if (hints and hints.config.allow_screen_frames and session.screen_authorized
-                                    and session.allowed_to_receive(vendor_of(hints.config.provider))[1]
-                                    and ingested.get("kind") == "screen_frame"):
-                                try:
-                                    hints.push_frame(
-                                        frame.payload,
-                                        screen_authorized=True,
-                                        observation_id=session.scope_id,
-                                        capture_held=session.capture_held,
-                                        scope_revoked=session.scope_revoked,
-                                        has_secure_control=session.has_secure_control(),
-                                    )
-                                except (ValueError, BudgetExceededError):
-                                    await emit_hints_error("input_rejected", "Hint frame exceeded the limit.")
-                                    await stop_hints("input_rejected")
+                            if ingested.get("kind") == "screen_frame":
+                                await push_hint_frame(frame.payload)
                     continue
                 try:
                     env = Envelope.from_json(message)
@@ -2667,6 +3044,12 @@ class CanopyBrainServer:
                 # Live planning always requires a command-tagged snapshot, even
                 # when the client did not subscribe to task lifecycle events.
                 bind_observation = session.tracked_observations
+                if correction_paused and env.type not in ("task.dismiss", "live.stop", "budget.recorded", "budget.refused"):
+                    continue
+                if env.type == "task.pause":
+                    if self.owner_token and env.session == session.session_id and not current_lesson and not env.data:
+                        pause_for_correction()
+                    continue
                 if voice and env.type in ("input.text.append", "task.resume", "undo.request", "planner.model.switch",
                                           "observation.held", "ax.invalidated"):
                     voice.supersede()
@@ -2706,6 +3089,14 @@ class CanopyBrainServer:
                     pending = pending_spend.get(key) if isinstance(key, str) else None
                     if env.session == session.session_id and pending and not pending.done():
                         pending.set_result(env.type == "budget.recorded" and set(env.data) == {"request_id"})
+                elif env.type == "media.frame.meta":
+                    seq = env.data.get("seq")
+                    if not session.vision.enabled or env.session != session.session_id or type(seq) is not int \
+                            or not 0 < seq <= 0xFFFFFFFF:
+                        await emit("error", {"code": "bad_frame", "message": "Unexpected picture"})
+                    else:
+                        # One slot. A newer announcement replaces a picture that never came.
+                        later_frame = env.data
                 elif env.type == "planner.model.switch":
                     await request_model_switch(env)
                 elif env.type == "confirm.reply":
@@ -2905,6 +3296,8 @@ class CanopyBrainServer:
                                 value_preview=None if e.get("secure") else e.get("value"),
                                 ambiguous=e.get("ambiguous") is True,
                                 same_label=SameLabel.from_wire(e.get("same_label")) if session.general_act else None,
+                                detail=e["detail"][:400] if isinstance(e.get("detail"), str) else None,
+                                selected=e.get("selected") is True,
                             ) for e in env.data.get("elements", [])
                         ],
                         guidance_revision=env.data.get("guidance_revision"),
@@ -2922,7 +3315,10 @@ class CanopyBrainServer:
                         session.hold_capture(omission_str or "capture_held", new_generation=obs_gen)
                     if revoked_flag:
                         session.revoke_capture_scope(omission_str or "scope_revoked")
+                    # First, because a code in the rows must not cost the window its other text.
+                    screen_reading.receive(session, env.data.get("screen_text"))
                     session.receive_window_text(env.data)
+                    session.receive_selections(env.data)
                     screen_binding = None
                     if (isinstance(observed, str) and observed.strip() and observed == session.active_app
                             and session.scope_id and type(win_id) is int and win_id > 0

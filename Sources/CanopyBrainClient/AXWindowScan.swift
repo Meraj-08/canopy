@@ -19,6 +19,10 @@ public struct AXSameLabel: Codable, Sendable, Equatable {
     }
 }
 
+/// How far up a control's parents are followed, itself included. Web pages nest
+/// deeply. A control past this is never judged, so its window blocks input.
+enum AXAncestry { static let limit = 64 }
+
 /// Reads of one Accessibility tree. The executor passes live reads and the
 /// fixtures pass a described window, so both run the same decisions.
 struct AXNodeReader<Node: Hashable> {
@@ -28,23 +32,14 @@ struct AXNodeReader<Node: Hashable> {
     let children: (Node, Int) -> (nodes: [Node], status: AXScanStatus)
     /// The node takes typed text, whatever its role claims. True if unknown.
     let acceptsText: (Node) -> Bool
+    /// Selected children under one attribute, up to a limit. Nil if unreadable.
+    var selected: (Node, String, Int) -> AXSelectedNodes<Node>? = { _, _, _ in nil }
 
     func role(_ node: Node) -> String { text(node, kAXRoleAttribute) }
 
     func rawLabel(_ node: Node) -> String {
         let title = text(node, kAXTitleAttribute)
         return title.isEmpty ? text(node, kAXDescriptionAttribute) : title
-    }
-
-    func path(_ node: Node, through ancestor: Node) -> [Node]? {
-        var current: Node? = node
-        var chain: [Node] = []
-        while let node = current, chain.count < 24, !chain.contains(node) {
-            chain.append(node)
-            if node == ancestor { return chain }
-            current = parent(node)
-        }
-        return nil
     }
 }
 
@@ -118,9 +113,18 @@ struct AXWindowScan<Node: Hashable> {
         }
     }
 
+    /// How much of the window was judged. A node that could not be traced to the
+    /// root was read but not judged, and it may be a password field.
+    private(set) var status: AXScanStatus
+    /// At least one node was read but could not be traced to the root.
+    private(set) var hasUntraced = false
     /// In tree order, ending at a human check.
     private(set) var findings: [Finding] = []
     private(set) var controls: [Node] = []
+    /// From each node up to the root, as read in this pass.
+    private(set) var chains: [Node: [Node]] = [:]
+    /// Tables, lists and outlines, which may hold a selection.
+    private(set) var collections: [Node] = []
     /// Controls that carry a sensitive word but take no text.
     private(set) var worded: Set<Node> = []
     private(set) var groups: [String: Group] = [:]
@@ -131,14 +135,16 @@ struct AXWindowScan<Node: Hashable> {
     /// `general` is false for sessions that keep the older, stricter policy.
     init(_ traversal: AXTraversal<Node>, root: Node?, bundle: String, general: Bool, reader: AXNodeReader<Node>,
          label: (Node) -> String, withinBudget: () -> Bool = { true }) {
+        status = traversal.status
         guard let root else { return }
-        var chains: [Node: [Node]] = [:]
         var visible: [Node] = []
         for node in traversal.nodes {
-            guard let chain = reader.path(node, through: root) else { continue }
+            guard let chain = Self.path(node, through: root, known: chains, reader: reader) else { continue }
             chains[node] = chain
             visible.append(node)
         }
+        hasUntraced = visible.count < traversal.nodes.count
+        if status == .complete, hasUntraced { status = .truncated }
         var names: [String: [Node]] = [:]
         for node in visible {
             let role = reader.role(node)
@@ -159,6 +165,7 @@ struct AXWindowScan<Node: Hashable> {
                 human = true
                 findings.append(.human(node))
             }
+            if AXFormRank.collections.contains(role) { collections.append(node) }
             guard AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role) else {
                 if !human { findings.append(.other(node)) }
                 continue
@@ -183,14 +190,64 @@ struct AXWindowScan<Node: Hashable> {
         if controls.contains(where: { !WindowCaptureScope.allowsText(label($0), words: !worded.contains($0)) }) {
             blocked = true
         }
-        let texts = visible.filter { reader.role($0) == kAXStaticTextRole }
+        // Texts under each node, in tree order. Only same-named controls need them.
+        var texts: [Node: [Node]] = [:]
+        if general, names.contains(where: { $0.value.count > 1 }) {
+            for text in visible where reader.role(text) == kAXStaticTextRole {
+                for ancestor in chains[text] ?? [] { texts[ancestor, default: []].append(text) }
+            }
+        }
         for (name, nodes) in names where nodes.count > 1 {
-            groups[name] = Group(complete: traversal.status == .complete, members: nodes.map { node in
+            var holders: [Node: Int] = [:]
+            for node in nodes { for ancestor in chains[node] ?? [] { holders[ancestor, default: 0] += 1 } }
+            groups[name] = Group(complete: status == .complete, members: nodes.map { node in
                 .init(node: node, role: reader.role(node), frame: reader.frame(node),
                       context: general && withinBudget()
-                        ? Self.context(node, named: name, among: nodes, chains: chains, texts: texts, reader: reader) : nil)
+                        ? Self.context(node, named: name, holders: holders, chains: chains, texts: texts, reader: reader) : nil)
             })
         }
+    }
+
+    /// Rows and text may leave this scan only when every node in it was judged.
+    var allowsScreenText: Bool { !hasUntraced && !blocked && !human }
+
+    /// Why an answer cannot count for this window. The scan is taken again right
+    /// before the question and right after it.
+    func approvalRefusal(layer: AXScanStatus) -> TargetRefusal? {
+        guard !blocked, !human else { return .protectedContent }
+        return status(listing: controls.count, layer: layer) == .complete ? nil : .incompleteScan
+    }
+
+    /// The node's parents up to `root`. Nil if they are too many, repeat or end
+    /// elsewhere. Paths already read in this pass are reused, so each parent is
+    /// read once, which leaves time for the nodes themselves.
+    private static func path(_ node: Node, through root: Node, known: [Node: [Node]],
+                             reader: AXNodeReader<Node>) -> [Node]? {
+        var current: Node? = node
+        var chain: [Node] = []
+        while let next = current, chain.count < AXAncestry.limit, !chain.contains(next) {
+            if let rest = known[next] {
+                guard chain.count + rest.count <= AXAncestry.limit, !rest.contains(where: chain.contains) else { return nil }
+                return chain + rest
+            }
+            chain.append(next)
+            if next == root { return chain }
+            current = reader.parent(next)
+        }
+        return nil
+    }
+
+    /// The status to report when `listed` controls are sent. Input needs `complete`.
+    func status(listing listed: Int, layer: AXScanStatus) -> AXScanStatus {
+        guard layer == .complete else { return layer }
+        return status == .complete && listed < controls.count ? .truncated : status
+    }
+
+    /// What is selected in the window's tables and lists, under the same rule as
+    /// rows and text. Nothing is reported if any node went unjudged.
+    func selections(reader: AXNodeReader<Node>, withinBudget: () -> Bool) -> [AXSelection] {
+        guard allowsScreenText, privateWindow == nil else { return [] }
+        return AXSelection.read(in: collections, reader: reader, withinBudget: withinBudget)
     }
 
     /// Read the window again, for the check right before a press.
@@ -207,19 +264,19 @@ struct AXWindowScan<Node: Hashable> {
 
     /// The nearest usable name on a row, section or form that holds this
     /// control and none of the others that share its label.
-    private static func context(_ node: Node, named name: String, among nodes: [Node], chains: [Node: [Node]],
-                                texts: [Node], reader: AXNodeReader<Node>) -> String? {
+    private static func context(_ node: Node, named name: String, holders: [Node: Int], chains: [Node: [Node]],
+                                texts: [Node: [Node]], reader: AXNodeReader<Node>) -> String? {
         func usable(_ text: String) -> String? {
             let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             guard !line.isEmpty, line.count <= 512, ActionRisk.normalized(line) != ActionRisk.normalized(name),
                   !ActionRisk.words(line).isEmpty, !ActionRisk.disguised(line), !AXControlPolicy.humanCheck(in: line),
                   WindowCaptureScope.allowsText(line) else { return nil }
-            return String(line.prefix(80))
+            return line.prefix(80, scalars: AXScreenReadingLimits.contextScalars)
         }
         for ancestor in (chains[node] ?? []).dropFirst() {
-            guard !nodes.contains(where: { $0 != node && chains[$0]?.contains(ancestor) == true }) else { return nil }
+            guard holders[ancestor] == 1 else { return nil }
             if let title = usable(reader.rawLabel(ancestor)) { return title }
-            for text in texts where chains[text]?.contains(ancestor) == true && chains[text]?.contains(node) != true {
+            for text in texts[ancestor] ?? [] where chains[text]?.contains(node) != true {
                 let value = reader.text(text, kAXValueAttribute)
                 if let found = usable(value.isEmpty ? reader.rawLabel(text) : value) { return found }
             }

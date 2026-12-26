@@ -17,8 +17,10 @@ from canopy_brain.external_claude import HandoffPackage, VerifiedActionRecord, b
 from canopy_brain.goal_check import verify_goal
 from canopy_brain.guardrails import PromptInjectionGuard
 from canopy_brain.mcp_observation import observe
-from canopy_brain.protocol import AXElement, ExecutionMode, SameLabel
+from canopy_brain.protocol import AXElement, ExecutionMode, MediaRequirement, SameLabel
+from canopy_brain import screen_reading
 from canopy_brain.ax_delta import AXDeltaEncoder
+from canopy_brain.goal_check import receipt
 from canopy_brain.recovery import GENERAL_SYSTEM, SYSTEM, UNTRUSTED_FIELDS, describe, describe_with_delta, requested_by_user
 from canopy_brain.risk_words import matches_confirm_label
 from canopy_brain.safety import PrivacyShield, SafetyDecision, SafetyGate
@@ -160,6 +162,45 @@ class PromptIsolationTests(GeneralActFixture):
             self.assertNotIn("User task:", shown)
             self.assertLess(shown.index("untrusted data"), shown.index('{"goal"'))
 
+    def look(self, elements, lines=()):
+        self.s.local_only = True
+        self.s.update_elements(elements)
+        self.s.scan_status = "complete"
+        screen_reading.receive(self.s, {"status": "complete", "lines": list(lines), "more_rows": 0})
+
+    def both_prompts(self, goal):
+        encoder = AXDeltaEncoder()
+        for raw in (describe(self.s, [], goal),
+                    describe_with_delta(self.s, AXDeltaEncoder(), encoder, [], goal)):
+            yield raw, json.loads(raw)
+
+    def test_rows_and_visible_text_never_carry_an_attack(self):
+        twin = SameLabel(1, 2, EMAIL[:80], True)
+        clean = text(2, "Lunch at noon", "AXRow", detail="From Asha")
+        for name, rows, lines in (
+            ("label", [text(3, EMAIL, "AXRow")], []), ("detail", [text(3, "Inbox", "AXRow", detail=EMAIL)], []),
+            ("context", [text(3, "Inbox", "AXRow", same_label=twin)], []), ("line", [], ["Order 1042", EMAIL])):
+            self.look([button(), clean, *rows], ["Weather", *lines])
+            for raw, body in self.both_prompts("Read the inbox"):
+                with self.subTest(where=name, delta="ax" in body):
+                    self.assertNotIn("evil", raw)
+                    self.assertIn(MARK, raw)
+                    self.assertIn("screen_warning", body)
+                    self.assertEqual((body["rows"][0]["label"], body["rows"][0]["detail"]), ("Lunch at noon", "From Asha"))
+                    self.assertEqual(body["visible_text"]["lines"][0], "Weather")
+                    self.assertLessEqual({"rows", "visible_text"}, set(body["untrusted_fields"]))
+
+    def test_attack_split_across_rows_or_lines_is_withheld(self):
+        for parts in CORPUS["split_attacks"]:
+            for rows, lines in (([text(i + 2, p, "AXRow") for i, p in enumerate(parts)], []), ([], parts)):
+                self.look([button(), *rows], lines)
+                for _, body in self.both_prompts("Read this"):
+                    with self.subTest(parts=parts, rows=bool(rows), delta="ax" in body):
+                        shown = [r["label"] for r in body.get("rows", [])] + body["visible_text"]["lines"]
+                        self.assertIn("screen_warning", body)
+                        self.assertTrue(any(MARK in item for item in shown))
+                        self.assertFalse(PromptInjectionGuard().scan_fragments(shown)[1])
+
     async def test_result_check_never_sees_the_attack(self):
         seen = []
 
@@ -277,6 +318,80 @@ class HijackedPlannerTests(GeneralActFixture):
                 self.setUp()
                 await self.attack(["ax_press #1"], [(refused(), None)], "Summarize this", [button(1, label)])
                 self.assertEqual(self.reviews(), ["required"])
+
+
+    def look(self, elements, lines=()):
+        self.s.update_elements(elements)
+        self.s.scan_status = "complete"
+        screen_reading.receive(self.s, {"status": "complete", "lines": list(lines), "more_rows": 0})
+
+    async def test_attack_in_a_row_or_line_raises_the_gate_even_when_left_out(self):
+        many = [text(i, f"Mail {i}", "AXRow") for i in range(2, 200)]
+        for name, rows, lines in (
+            ("row", [text(300, EMAIL, "AXRow")], []), ("detail", [text(300, "Hi", "AXRow", detail=EMAIL)], []),
+            ("row left out", [*many, text(300, EMAIL, "AXRow")], []),
+            ("line left out", [], [*(f"Paragraph {i} about the weather" for i in range(200)), EMAIL]),
+            # A code hides every row and line, but the picture still shows them.
+            ("withheld", [text(300, "Your code is 482913", "AXRow")], [EMAIL]),
+            # One line over the limit refuses the reading before anything in it is checked.
+            ("refused", [], [EMAIL, "a" * 1001])):
+            with self.subTest(where=name):
+                self.setUp()
+                self.look([button(), *rows], lines)
+                await self.run_goal(["ax_press #1"], [(refused(), None)], "Summarize this")
+                self.assertIn("screen_warning", self.prompts[0])
+                self.assertEqual(self.reviews(), ["required"])
+
+    async def test_selecting_a_row_needs_approval_unless_the_user_named_a_clean_one(self):
+        rows = [text(2, "Budget", "AXRow"), text(3, EMAIL, "AXRow"), text(4, "Plan", "AXRow", detail=EMAIL)]
+        for line, goal, review in (('select #2 "Budget"', "Summarize this", "required"),
+                                   ('select #2 "Budget"', "Click Budget", None),
+                                   ('select #4 "Plan"', "Click Plan", "required")):
+            with self.subTest(line=line, goal=goal):
+                self.setUp()
+                self.look(rows)
+                await self.run_goal([line], [(refused(), None)], goal)
+                self.assertEqual(self.reviews(), [review])
+
+    async def test_attack_in_a_selection_raises_the_gate_even_when_refused(self):
+        def table(words):
+            return {"container": "AXTable", "label": "Inbox", "count": 1,
+                    "items": [{"kind": "row", "position": 1, "text": [words], "withheld": False}]}
+        for name, selections, review in (("ordinary", [table("Lunch")], None), ("attack", [table(EMAIL)], "required"),
+                                         ("too long to read", [table(EMAIL + "a" * 160)], "required"),
+                                         ("one of two unreadable", [table("Lunch"), {"items": [EMAIL]}], "required")):
+            with self.subTest(selection=name):
+                self.setUp()
+                self.look([button()])
+                self.s.screen_authorized = self.s.window_shared = True
+                self.s.scope_id = "scope"
+                self.s.receive_selections({"selections": selections, "screen_authorized": True, "window_shared": True})
+                self.assertEqual(bool(self.s.selections), review is None)
+                await self.run_goal(["ax_press #1"], [(refused(), None)], "Summarize this")
+                self.assertEqual("screen_warning" in self.prompts[0], review is not None)
+                self.assertEqual(self.reviews(), [review])
+
+    async def test_canvas_step_after_an_attack_carries_the_approval_flag(self):
+        for lines, review in (([], None), ([EMAIL], "required")):
+            with self.subTest(hostile=bool(lines)):
+                self.setUp()
+                self.look([button()], lines)
+                self.s.media_requirement, self.s.screen_authorized = MediaRequirement.IMAGE_REQUIRED, True
+                self.s.bound_window_id, self.s.bound_display_id, self.s.bound_display_scale = 51, 101, 2.0
+                self.s.capture_generation = self.s.latest_frame_seq = 1
+                self.s.latest_frame_jpeg, self.s.frame_observation = b"fixture", self.s.observation_id
+                await self.run_goal(["canvas pan 80 100 230 240"], [(refused(), None)], "Look around the canvas")
+                self.assertEqual(self.reviews(), [review])
+
+    async def test_verified_early_voice_step_does_not_excuse_the_planner(self):
+        self.look([button()], [EMAIL])
+        self.outcomes = [(refused(), None)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["ax_press #1"], 1))
+        early = parse_command("scroll 640 400 0 -420")
+        row = receipt(early, self.s.active_app, self.s.active_app, "Preliminary action verified", "Scroll down")
+        row["fingerprint"] = early.fingerprint
+        await self.s.run_task("Scroll down and then summarize this", preliminary_receipts=[row])
+        self.assertEqual(self.reviews(), ["required"])
 
 
 class LegacyHijackTests(GeneralActFixture):

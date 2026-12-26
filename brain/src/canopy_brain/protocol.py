@@ -10,7 +10,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, ClassVar
 
 MEDIA_HEADER_STRUCT = struct.Struct(">BdI")
 MEDIA_HEADER_BYTES = MEDIA_HEADER_STRUCT.size  # 13 bytes
@@ -204,6 +204,61 @@ class SameLabel:
         return cls(position, count, context, value["distinct"])
 
 
+@dataclass(frozen=True, slots=True)
+class SelectedItem:
+    """One selected row, cell or list item. The text is untrusted screen content."""
+    kind: str
+    position: int | None
+    text: tuple[str, ...]
+    withheld: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Selection:
+    """What is selected in one table, list or outline. Never an input target."""
+    container: str
+    label: str
+    count: int
+    items: tuple[SelectedItem, ...]
+
+    CONTAINERS: ClassVar[frozenset[str]] = frozenset({"AXTable", "AXOutline", "AXList", "AXGrid", "AXBrowser"})
+    MAX_CONTAINERS: ClassVar[int] = 4
+    MAX_ITEMS: ClassVar[int] = 8
+
+    def texts(self) -> list[str]:
+        return [t for t in (self.label, *(t for item in self.items for t in item.text)) if t]
+
+    @classmethod
+    def from_wire(cls, value: Any) -> Selection | None:
+        if not isinstance(value, dict) or not isinstance(value.get("items"), list):
+            return None
+        container, label, count = value.get("container"), value.get("label"), value.get("count")
+        if (not isinstance(container, str) or container not in cls.CONTAINERS
+                or not isinstance(label, str) or len(label) > 160
+                or type(count) is not int or not 1 <= len(value["items"]) <= min(count, cls.MAX_ITEMS)):
+            return None
+        items = []
+        for raw in value["items"]:
+            if not isinstance(raw, dict):
+                return None
+            position, text, withheld = raw.get("position"), raw.get("text"), raw.get("withheld")
+            if (raw.get("kind") not in ("row", "cell", "item") or type(withheld) is not bool
+                    or position is not None and (type(position) is not int or position < 1)
+                    or not isinstance(text, list) or len(text) > 6 or withheld and text
+                    or any(not isinstance(t, str) or len(t) > 160 for t in text)):
+                return None
+            items.append(SelectedItem(raw["kind"], position, tuple(text), withheld))
+        return cls(container, label, count, tuple(items))
+
+    @classmethod
+    def list_from_wire(cls, value: Any) -> tuple[Selection, ...]:
+        """All of a valid list, or nothing. A partial selection could mislead."""
+        if not isinstance(value, list) or len(value) > cls.MAX_CONTAINERS:
+            return ()
+        parsed = tuple(cls.from_wire(item) for item in value)
+        return () if None in parsed else parsed
+
+
 @dataclass(slots=True)
 class AXElement:
     ref: int
@@ -216,6 +271,8 @@ class AXElement:
     value_preview: str | None = None  # Always None when secure=True
     ambiguous: bool = False
     same_label: SameLabel | None = None
+    detail: str | None = None  # Other visible text in a row. Untrusted.
+    selected: bool = False
 
     def safe_summary(self) -> dict[str, Any]:
         """Return a privacy-safe summary that never leaks secure field values."""

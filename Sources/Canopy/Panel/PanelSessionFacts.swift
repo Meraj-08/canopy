@@ -1,39 +1,6 @@
 import CanopyBrainClient
 import Foundation
 
-/// Saved companies and the connected model, from preferences and the provider list.
-/// A live connection never fills a saved slot. An empty provider list means direct commands only.
-/// The panel's Act, Guide, and Watch control, bound to the session's execution mode.
-struct PanelModeChoice: Equatable {
-    var returnMode: BrainExecutionMode
-    var watching: Bool
-    var active: BrainExecutionMode
-    var watchOpen: Bool
-
-    var selection: PipMode {
-        if watching || watchOpen { return .watch }
-        return active == .guide ? .guide : .act
-    }
-
-    /// The first segment names the mode a task would use. Preview is not labeled Act.
-    var actTitle: String {
-        switch active == .guide ? returnMode : active {
-        case .dryRun: "Preview"
-        case .drive: "Drive"
-        case .guide, .background: "Act"
-        }
-    }
-
-    /// The execution mode to select, if the segment changes one. Watch does not.
-    func executionMode(for next: PipMode) -> BrainExecutionMode? {
-        switch next {
-        case .watch: return nil
-        case .guide: return .guide
-        case .act: return returnMode == .guide ? .background : returnMode
-        }
-    }
-}
-
 /// Keeps the open-draft review in front of every start and retry.
 enum PanelDraftGate {
     @discardableResult
@@ -51,20 +18,6 @@ enum PanelDraftGate {
             return false
         }
         return true
-    }
-}
-
-/// The execution modes the workspace already offers, with the labels the panel shows.
-enum PanelExecutionChoices {
-    static let modes: [BrainExecutionMode] = [.dryRun, .guide, .background, .drive]
-
-    static func title(_ mode: BrainExecutionMode) -> String {
-        switch mode {
-        case .dryRun: "Preview"
-        case .guide: "Guide"
-        case .background: "Background"
-        case .drive: "Drive"
-        }
     }
 }
 

@@ -68,6 +68,9 @@ struct GeneralActionAccess {
     }
 }
 
+/// Act never starts unless Pip can notice the user taking over.
+struct TakeoverListenerUnavailable: Error {}
+
 extension LiveSessionController {
     /// Retire the previous socket before the caller captures its generation.
     func prepareForTeaching(startingMedia: GeneralActionAccess.Media? = nil, goal: String = "") {
@@ -97,8 +100,8 @@ extension LiveSessionController {
 
     private func explainLimitedDrive(mediaFirst: Bool = false) {
         let line = mediaFirst
-            ? "This session started without a Drive task. Pip can only use basic steps. Stop sharing and the microphone, then start a new Drive session to enable typing and clicking."
-            : "Drive is limited. Pip can’t type or click outside the basic supported steps in this session."
+            ? "This session started without a task. Pip can only use basic steps. Stop sharing and the microphone, then start a new task to enable typing and clicking."
+            : "Pip is limited here. It can’t type or click outside the basic supported steps in this session."
         statusLine = line
         companion.transition(to: .thinking, text: line)
         if let currentTurn {
@@ -176,7 +179,7 @@ extension LiveSessionController {
             case .idle, .ready: break
             case .limited: explainLimitedDrive(mediaFirst: executor?.startedWithoutTask == true)
             case .stop:
-                emergencyStop(reason: "Drive approval changed. Pip can’t type or click in this session.")
+                emergencyStop(reason: "Your approval changed. Pip can’t type or click in this session.")
                 throw CancellationError()
             }
             return
@@ -242,29 +245,38 @@ extension LiveSessionController {
         let confirmations = preferences.effective.confirmations
 
         if mode == .drive && !driveConsent {
-            throw BrainProtocolError.invalidEnvelope("Drive consent is required")
+            throw BrainProtocolError.invalidEnvelope("Pip needs your OK to use your pointer and keyboard.")
         }
         let gate = LiveExecutionAuthority(mode: mode)
         let takeoverConfig = HumanTakeoverConfig(pointerTolerance: PointerTolerance(
             storedValue: defaults.object(forKey: PointerTolerance.defaultsKey)
         ))
-        let detector = mode == .drive ? HumanTakeoverDetector(revoking: gate, config: takeoverConfig) { [weak self, weak gate] event in
+        var detector = mode == .drive || mode == .background ? HumanTakeoverDetector(revoking: gate, config: takeoverConfig) { [weak self, weak gate] event in
             guard let gate else { return }
             Task { @MainActor in
                 guard let self, self.authority === gate else { return }
                 self.emergencyStop(reason: event.kind == .monitorUnavailable
-                    ? "Drive stopped because input monitoring failed" : "Drive stopped by human input",
+                    ? "Pip stopped because it could no longer notice your own clicks and keys."
+                    : event.inTargetApp ? "Pip stopped because you used the app it was working in."
+                    : event.kind == .doubleEscape ? "Stopped (Esc×2)" : "Pip stopped because you took over.",
                     takeover: event.kind != .monitorUnavailable)
                 if event.kind != .monitorUnavailable { self.responseTiming.takenOver(inputMs: event.timestampMs) }
             }
         } : nil
         detector?.arm(initialCursor: CGEvent(source: nil)?.location)
+        if mode == .background { detector?.watch(.nothing) }
         guard gate.admit(detector: detector) else {
             detector?.stopLiveMonitor()
-            throw BrainProtocolError.invalidEnvelope("Drive requires an active input monitor. Check Input Monitoring permission.")
+            if !inputMonitoringAllowed() { taskView.blocker = .noInputMonitoring }
+            throw TakeoverListenerUnavailable()
         }
+        if mode == .background, detector?.isMonitoring != true {
+            detector?.stopLiveMonitor()
+            detector = nil
+        }
+        let watching = detector
         authority = gate
-        takeoverDetector = detector
+        takeoverDetector = watching
         defer {
             if authority === gate && connection == nil {
                 gate.revoke()
@@ -352,6 +364,7 @@ extension LiveSessionController {
             let handshake = await candidate.routeHandshake
             let supportsSwitch = await candidate.supportsPlannerSwitch
             let granted = await candidate.supportsGeneralActions
+            let vision = await candidate.supportsContinuousVision
             guard gate.isActive, !Task.isCancelled else {
                 await candidate.stopAndDisconnect()
                 throw CancellationError()
@@ -377,6 +390,7 @@ extension LiveSessionController {
             native.generalActions = DesktopActionExecutor.allowsGeneralActions(
                 requested: general && generalAccess(localOwner: localOwner).sessionAllowed, granted: granted,
                 paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
+            native.worksBehind = native.generalActions && !negotiation.mediaFirst
             // A partial echo may already have enabled the general planner.
             // Never install a narrow executor on that session.
             if negotiation.retryLimited(requested: general, admitted: native.generalActions) {
@@ -395,6 +409,8 @@ extension LiveSessionController {
             self.maxUSD = min(savedCap, previousSpendUSD + offset + (handshake?.maxSpendUSD ?? maxSpendUSD))
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
             executor = native
+            continuousVision = vision && !external
+            refreshNeedsPicture = false
             native.connect(to: readGate)
             connectedMode = mode
             conn = candidate
@@ -410,7 +426,10 @@ extension LiveSessionController {
             }
         }
 
-        let stream = await conn.eventStream()
+        let stream = await conn.eventStream(onPause: { [weak self, weak conn] in
+            guard let conn else { return }
+            await self?.beginLiveCorrection(on: conn)
+        })
         guard connection === conn, !Task.isCancelled else { return }
         eventLoopTask?.cancel()
         eventLoopTask = Task { @MainActor [weak self] in

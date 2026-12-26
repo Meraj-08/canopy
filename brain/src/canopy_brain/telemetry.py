@@ -23,6 +23,7 @@ from typing import Any
 DEFAULT_CLOCK_ORIGIN = "brain.monotonic"
 
 BOUNDARY_NAMES: tuple[str, ...] = (
+    "speech_start",
     "admission",
     "snapshot_readiness",
     "first_model_output",
@@ -30,6 +31,7 @@ BOUNDARY_NAMES: tuple[str, ...] = (
     "local_authorization",
     "native_commit",
     "observed_effect",
+    "first_reversible_action",
     "visible_response",
 )
 
@@ -50,6 +52,7 @@ MILESTONE_DEFINITIONS: dict[str, tuple[str, str]] = {
     "time_to_first_model_output_ms": ("admission", "first_model_output"),
     "time_to_native_commit_ms": ("admission", "native_commit"),
     "time_to_first_ack_action_ms": ("admission", "observed_effect"),
+    "time_to_first_reversible_action_ms": ("speech_start", "first_reversible_action"),
     "time_to_visible_response_ms": ("admission", "visible_response"),
 }
 
@@ -399,7 +402,12 @@ class AttemptTrace:
         if not intervals and len(self.events) >= 2:
             # Fallback for sparse boundary sets (e.g. admission -> visible_response on one clock):
             # only pair monotonically ordered endpoints that exist in BOUNDARY_NAMES order.
-            ordered = [self.events[b] for b in BOUNDARY_NAMES if b in self.events]
+            # Exclude speech_start/first_reversible_action so end_to_end_ms always measures from admission.
+            ordered = [
+                self.events[b]
+                for b in BOUNDARY_NAMES
+                if b not in ("speech_start", "first_reversible_action") and b in self.events
+            ]
             if len(ordered) >= 2:
                 for prev, curr in zip(ordered, ordered[1:]):
                     if curr.monotonic_ns < prev.monotonic_ns:
@@ -589,9 +597,12 @@ def _milestone_stats(samples: list[ClockSample], milestone: str) -> dict[str, An
     """
     groups: dict[tuple[str, int] | tuple[str, int, str], list[ClockSample]] = {}
     for idx, sample in enumerate(samples):
+        speech_start = sample.boundaries_ns.get("speech_start") if milestone == "time_to_first_reversible_action_ms" else None
         adm = sample.boundaries_ns.get("admission")
-        if sample.goal_id and adm is not None and _is_valid_number(adm):
-            key: tuple[str, int] | tuple[str, int, str] = (sample.goal_id, int(adm))
+        if speech_start is not None and _is_valid_number(speech_start):
+            key: tuple[str, int] | tuple[str, int, str] = ("__speech__", int(speech_start))
+        elif sample.goal_id and adm is not None and _is_valid_number(adm):
+            key = (sample.goal_id, int(adm))
         else:
             key = ("__independent__", idx, "")
         groups.setdefault(key, []).append(sample)

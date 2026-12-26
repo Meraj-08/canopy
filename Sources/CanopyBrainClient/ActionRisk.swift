@@ -791,7 +791,7 @@ extension ActionRisk {
 
 extension ActionRisk {
     enum Route {
-        case text, button, shortcut, menu, choice, pixel, navigation
+        case text, button, shortcut, menu, choice, pixel, navigation, manipulation
         case activate, newDocument, window, slider, reviewedGesture, visual, inspection
     }
 
@@ -801,6 +801,7 @@ extension ActionRisk {
     static func route(_ action: DesktopAction, bundle: String, general: Bool, reviewedEdit: Bool = false) -> Route? {
         guard !protected(bundle), action.args.review == nil ||
               (general && action.args.review == "required") else { return nil }
+        if ManipulationDispatch.kinds.contains(action.kind) { return general ? .manipulation : nil }
         switch action.kind {
         case "type", "ax_set": return general || reviewedEdit ? .text : nil
         case "click", "ax_press": return .button
@@ -910,6 +911,8 @@ extension ActionRisk {
             return .refuse("Canopy does not operate this app.")
         }
         switch request.operation {
+        case .drawStrokes:
+            return .ask("Confirm drawing the requested strokes on the canvas.")
         case .dragDraw:
             return .ask("Confirm drawing a stroke on the canvas.")
         case .resize:

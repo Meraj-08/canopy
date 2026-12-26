@@ -423,8 +423,8 @@ def build_actionable_fixes(
                 "app",
                 "permission",
                 "app_input_monitoring",
-                "Canopy.app does not have Input Monitoring permission for Drive mode.",
-                f"Use Guide or Watch, or enable Canopy.app in {SETTINGS_PATHS['input_monitoring']} before retrying Drive.",
+                "Canopy.app does not have Input Monitoring permission, which Act needs.",
+                f"Use Guide or Watch, or enable Canopy.app in {SETTINGS_PATHS['input_monitoring']} before trying Act again.",
             )
 
         if "drive_consent" in issues or (
@@ -434,8 +434,8 @@ def build_actionable_fixes(
                 "app",
                 "safety",
                 "app_drive_consent",
-                "Drive mode is selected while Drive consent is off.",
-                "Choose a non-Drive mode, or explicitly enable Drive mode in Canopy Settings.",
+                "Act may not use your pointer and keyboard yet.",
+                "Use Guide or Watch, or turn on 'Let Pip use my pointer and keyboard' in Canopy Settings.",
             )
 
         if app_readiness.get("planner_recipient") == "no_model":
@@ -626,7 +626,7 @@ def format_combined_doctor_report(report: dict[str, Any]) -> str:
             else f"fresh ({_format_age(app.get('age_seconds'))})"
         )
         lines.append(f"  Snapshot: {app['status'].upper()} · {freshness} · pid={app.get('pid')} · version={app.get('app_version')}")
-        lines.append(f"  Mode: {app['mode']} · Connection: {app['connection']} · Local-only: {app['local_only']} · Drive consent: {app['drive_consent']}")
+        lines.append(f"  Mode: {app['mode']} · Connection: {app['connection']} · Local-only: {app['local_only']} · Pointer allowed: {app['drive_consent']}")
         perms = app["permissions"]
         perm_str = ", ".join(f"{k}={'granted' if perms.get(k) else 'not_granted'}" for k in PERMISSION_KEYS)
         lines.append(f"  App permissions: {perm_str}")

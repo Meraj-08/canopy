@@ -12,6 +12,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }()
     private(set) lazy var liveSession = LiveSessionController(preferences: preferences, modelExists: RetiredModels.exists)
     private let telemetry = TelemetryDashboardModel()
+    private let annotations = AnnotationCanvasWindow()
     private var workspaceWindow: NSWindow?
     private var setupWindow: NSWindow?
     private var settingsWindow: NSWindow?
@@ -118,6 +119,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let appChanges { NSWorkspace.shared.notificationCenter.removeObserver(appChanges) }
         shortcut.stop()
         assistant.stop()
+        annotations.canvas.cancelActiveDrawing()
         liveSession.shutdownOnQuit()
     }
 
@@ -139,6 +141,8 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc func openCommandPanel() {
         assistant.showExpanded()
     }
+
+    func openAnnotations() { annotations.open() }
 
     @objc func openWorkspace() {
         present(workspaceWindowForPresentation())
@@ -177,6 +181,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             startingAt: place, shortcut: { [weak self] in self?.shortcut.active })
         host.close = { [weak self] in self?.setupWindow?.close() }
         host.reopen = { [weak self] in self?.reopenCanopy() }
+        host.openSettings = { [weak self] in self?.openSettings() }
         let window = makeWindow("Welcome to Canopy", content: OnboardingHostView(host: host))
         window.delegate = self
         window.styleMask.remove(.resizable)

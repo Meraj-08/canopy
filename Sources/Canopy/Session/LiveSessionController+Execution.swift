@@ -12,7 +12,7 @@ extension LiveSessionController {
     func checkEditDestination(_ executor: DesktopActionExecutor) -> Bool {
         guard activeMode == .drive, !external else { return true }
         guard editReviews.document.matches(entry: currentTurn?.entryID, current: executor.editDestination),
-              let target = executor.observedTarget, foreground() == target else {
+              let target = executor.observedTarget, worksBehind || foreground() == target else {
             emergencyStop(reason: "Pip stopped because the original document changed or closed. Focus the document you want and start a new request.")
             return false
         }
@@ -26,7 +26,7 @@ extension LiveSessionController {
         companion.transition(to: .acting, text: action.kind)
         overlayController.update(annotations: annotationStore.items, companion: companion)
         if activeMode == .drive && !preferences.effective.driveConsent {
-            emergencyStop(reason: "Drive consent withdrawn")
+            emergencyStop(reason: "You turned off pointer and keyboard use, so Pip stopped.")
             return
         }
         if action.id.hasPrefix("review-"), ["type", "ax_set"].contains(action.kind),
@@ -46,7 +46,8 @@ extension LiveSessionController {
         pendingApproval = nil
         conversation?.pending(id: action.id, review: false)
         let localGoal = !external && !lastGoalText.isEmpty
-        guard validateVisualPlan() else { return }
+        let superseded = visualPlanSuperseded(action)
+        guard superseded || validateVisualPlan() else { return }
         if let frameProbe, action.permit?.frameSeq != Int(frameProbe.sequence) {
             emergencyStop(reason: "Action does not match the shared frame", interrupted: true)
             return
@@ -62,6 +63,7 @@ extension LiveSessionController {
         defer {
             executor.generalConsent = nil
             executor.confirmAction = nil
+            executor.takeTurn = nil
             executor.reviewGesture = nil
             executor.passiveOverlayID = nil
             executor.gestureConsent = nil
@@ -70,12 +72,15 @@ extension LiveSessionController {
             nativeActionPending = false
             executor.interruptedEdit = nil
         }
+        let hadPicture = continuousVision && frameProbe != nil
         frameProbe = nil
-        if ["move_window", "maximize"].contains(action.kind) { windowStream?.prepareForPlacement() }
+        let refreshPicture = superseded || (action.kind == "inspect" && refreshNeedsPicture)
+        refreshNeedsPicture = false
+        if !superseded, ["move_window", "maximize"].contains(action.kind) { windowStream?.prepareForPlacement() }
         if ["reviewed_click", "reviewed_drag"].contains(action.kind) {
             guard let detector = takeoverDetector, let gate = authority, activeMode == .drive,
                   !external, screenCaptureEnabled, detector.isMonitoring else {
-                return emergencyStop(reason: "Visual review requires local Drive and screen sharing")
+                return emergencyStop(reason: "Pip needs Act and a shared window for this step.")
             }
             executor.passiveOverlayID = { [weak self] in self?.overlayController.passiveWindowID }
             executor.gestureConsent = { [weak self, weak executor] in
@@ -100,10 +105,16 @@ extension LiveSessionController {
                 return approved
             }
         }
+        let manipulationPointer = ["visual_act", "canvas", "cross_drag"].contains(action.kind)
+        if manipulationPointer {
+            // The native driver owns these coordinates. A planner pixel is not an AX point.
+            agentCursor.dismiss(.hidden)
+            executor.passiveOverlayID = { [weak self] in self?.overlayController.passiveWindowID }
+        }
         if executor.generalActions, action.kind != "lesson_press", lesson == nil {
             guard let gate, let detector = takeoverDetector, let grant, let conversation,
                   taskStarted, generalAccess().allowed else {
-                return emergencyStop(reason: "Local Drive approval expired. Pip can’t type or click.")
+                return emergencyStop(reason: "Your approval expired. Pip can’t type or click.")
             }
             executor.generalConsent = { [weak self] in
                 guard let self else { return false }
@@ -112,6 +123,9 @@ extension LiveSessionController {
                     self.taskStarted && gate.activeRevision == revision && revision != nil &&
                     self.windowStream?.consentIsCurrent != false &&
                     self.generalAccess(reviewing: true).allowed
+            }
+            executor.takeTurn = { [weak self, weak executor] step in
+                await self?.takeTurn(step, detector: detector) { executor?.generalConsent?() == true } ?? false
             }
             executor.confirmAction = { [weak self, weak executor] request, valid in
                 guard let self, let executor, executor.generalConsent?() == true, valid() else { return false }
@@ -127,14 +141,26 @@ extension LiveSessionController {
                 }) {
                     executor.generalConsent?() == true && valid()
                 }
-                if approved { self.showAgentCursor(for: action) }
+                if approved && !manipulationPointer { self.showAgentCursor(for: action) }
                 return approved
             }
         }
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
-        showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
-        let result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
+        let result: DesktopResult
+        if superseded {
+            result = .pictureChanged
+        } else {
+            if !manipulationPointer {
+                showAgentCursorBeforeExecute(for: action, reviewGestureInstalled: executor.reviewGesture != nil)
+            }
+            result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
+        }
+        guard correctionPhase == .idle else {
+            conversation?.record(id: action.id, kind: action.kind, verified: result.verified,
+                                 certainty: result.dispatchCertainty)
+            return
+        }
         dismissAgentCursorIfNotSent(result)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp
@@ -185,9 +211,19 @@ extension LiveSessionController {
             return emergencyStop(reason: result.message, interrupted: true)
         }
         do {
-            try await observeTarget(on: conn, target: executor.targetAfter(action, result: result),
-                                    allowWindowChange: result.verified && action.kind == "minimize",
-                                    after: action.id, capture: action.kind != "inspect" && result.ok, frameSince: cutoff)
+            let openHandoff = result.ok && ["open_url", "open_folder"].contains(action.kind)
+            let target = executor.targetAfter(action, result: result)
+            let crossDragHandoff = result.verified && action.kind == "cross_drag" && foreground() != target
+            if openHandoff || crossDragHandoff {
+                try await conn.sendActionResult(id: action.id, result: result)
+                return
+            }
+            let displayFocus = result.verified && action.kind == "display_focus"
+            let canCapture = action.kind != "inspect" && result.ok && (!displayFocus || target == windowStream?.target)
+            let lookAgain = refreshPicture || (hadPicture && result.canLookAgain && !executor.captureHeld)
+            try await observeTarget(on: conn, target: target,
+                                    allowWindowChange: result.verified && (action.kind == "minimize" || displayFocus),
+                                    after: action.id, capture: canCapture || lookAgain, frameSince: cutoff)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
                   !Task.isCancelled else { return await reconcile() }
@@ -199,11 +235,13 @@ extension LiveSessionController {
                 editReviews.document.created(entry: entry, verified: executor.editDestination)
             }
             try await conn.sendActionResult(id: action.id, result: result)
-            if ["reviewed_click", "reviewed_drag"].contains(action.kind),
+            startContinuousVision(on: conn)
+            if ["reviewed_click", "reviewed_drag", "cross_drag", "visual_act", "canvas"].contains(action.kind),
                result.dispatchCertainty == .possiblySent, connection === conn {
                 emergencyStop(reason: "Visual effect uncertain. Check the window before continuing.", interrupted: true)
             }
         } catch {
+            guard correctionPhase == .idle else { return }
             if error is CancellationError, authority?.isActive == false, executor.interruptedEdit != nil {
                 await reconcile()
             } else if connection === conn, currentTurn === conversation {
@@ -211,6 +249,43 @@ extension LiveSessionController {
                 emergencyStop(reason: "Could not deliver verification")
             }
         }
+    }
+
+    /// Pip needs the keyboard for one step. Tell the user, then wait for them to
+    /// pause. It never brings an app forward while they are typing or clicking.
+    func takeTurn(_ step: FrontStep, detector: HumanTakeoverDetector, within limit: Duration = .seconds(10),
+                  allowed: @MainActor () -> Bool) async -> Bool {
+        defer { taskView.notice = nil }
+        let deadline = ContinuousClock.now + limit
+        while !Task.isCancelled, .now < deadline, allowed() {
+            if detector.claimInput(quietMs: step.quietMs) { return allowed() }
+            if (step.opening || !step.inFront()), taskView.notice == nil {
+                taskView.notice = step.notice
+                statusLine = step.notice
+                companion.transition(to: .acting, text: step.notice)
+            }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return false
+    }
+
+    /// Restores the last silent plain-text replacement in TextEdit if the
+    /// document still matches what Pip wrote; otherwise copies the old text.
+    func restoreLastTextEdit() -> TextEditRestoreStore.Outcome {
+        guard let outcome = executor?.textEditRestore.restore() else {
+            return .unavailable("There is nothing to restore.")
+        }
+        switch outcome {
+        case .restored(let message):
+            statusLine = message
+        case .changedCopyOffered(let oldText):
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(oldText, forType: .string)
+            statusLine = "The document changed since Pip edited it. The previous text was copied to your clipboard."
+        case .unavailable(let message):
+            statusLine = message
+        }
+        return outcome
     }
 
     private static func editStage(_ kind: String) -> String {

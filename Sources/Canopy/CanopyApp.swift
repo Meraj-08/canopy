@@ -19,7 +19,7 @@ struct CanopyApp: App {
             MenuBarHost(draft: delegate.liveSession.draft, liveSession: delegate.liveSession,
                         choice: delegate.liveSession.voiceChoice, reviewed: delegate.liveSession.reviewedVoice, assistant: delegate.assistant,
                         shortcut: delegate.shortcut, openWorkspace: delegate.openWorkspace,
-                        openHistory: delegate.openHistory,
+                        openHistory: delegate.openHistory, openAnnotations: delegate.openAnnotations,
                         openSetup: delegate.openSetup, openSettings: delegate.openSettings)
         }
         .menuBarExtraStyle(.window)
@@ -32,6 +32,7 @@ struct CanopyApp: App {
                 Button("Show Assistant", action: delegate.showAssistant)
                 Button("Open Command Panel", action: delegate.openCommandPanel)
                 Button("Open Workspace", action: delegate.openWorkspace)
+                Button("Open Annotations", action: delegate.openAnnotations)
                 Button("Show Introduction", action: delegate.openSetup)
                 Button("Activity Details", action: delegate.openTelemetry)
             }
@@ -54,6 +55,7 @@ private struct MenuBarHost: View {
     @ObservedObject var shortcut: AssistantShortcutController
     var openWorkspace: () -> Void
     var openHistory: () -> Void
+    var openAnnotations: () -> Void
     var openSetup: () -> Void
     var openSettings: () -> Void
     @StateObject private var presentation = MenuBarPresentation()
@@ -66,6 +68,8 @@ private struct MenuBarHost: View {
                 openHistory: openHistory,
                 openSettings: openSettings
             )
+            Button("Open Annotations", action: openAnnotations)
+                .padding(.bottom, 6)
             Toggle("Live microphone", isOn: Binding(
                 get: { liveSession.micEnabled },
                 set: { liveSession.setMicrophoneEnabled($0) }

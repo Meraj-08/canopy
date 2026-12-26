@@ -47,6 +47,22 @@ struct LiveExecutionAuthorityTests {
         #expect(gate.hasUnresolvedWrite == committed)
     }
 
+    @Test func correctionPauseKeepsOnlyAudioAndNeverReopensTheOldWriter() throws {
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        let revision = try #require(gate.activeRevision)
+        let expiry = Date().timeIntervalSince1970 + 60
+        gate.received(.taskPausing)
+        gate.finishInterruption()
+        #expect(gate.allowsLiveAudio)
+        #expect(!gate.consume { true })
+        #expect(!gate.beginCommand(revision: revision, expiresAt: expiry))
+        #expect(!gate.commitWrite())
+        gate.revoke()
+        gate.received(.taskPausing) // A late packet cannot reopen the microphone after Stop.
+        #expect(!gate.allowsLiveAudio)
+    }
+
     @Test func correctionCannotResumePreviousCommandAfterFenceLifts() throws {
         let gate = LiveExecutionAuthority(mode: .background)
         try #require(gate.admit(detector: nil))

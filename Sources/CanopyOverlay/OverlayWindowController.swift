@@ -424,6 +424,11 @@ public final class OverlayWindowController {
         return state.elementRect(frame, revision: revision, now: .now)
     }
 
+    /// Room for a handwritten note beside an element, inside the visible target window.
+    public func inkTextArea(beside element: CGRect, characters: Int, revision: UUID) -> CGRect? {
+        state.inkTextArea(beside: element, characters: characters, revision: revision, now: .now)
+    }
+
     public func spotlightRect(axFrame: CGRect, revision: UUID) -> CGRect? {
         refreshTarget()
         return state.elementRect(axFrame, revision: revision, now: .now)
@@ -931,6 +936,30 @@ final class OverlayRenderState: ObservableObject {
               let display = placement.display, let windowFrame, let primaryTop,
               windowFrame.contains(frame) else { return nil }
         return display.axToDisplayLocal(frame, primaryTop: primaryTop)
+    }
+
+    func inkTextArea(beside element: CGRect, characters: Int, revision: UUID,
+                     now: ContinuousClock.Instant) -> CGRect? {
+        guard verified, let guidance, guidance.revision == revision, now < guidance.expires,
+              let display = placement.display,
+              let window = visibleLocalWindowRect(display: display)?.insetBy(dx: 8, dy: 8),
+              window.width >= 48, window.height >= 24 else { return nil }
+        let width = min(window.width, min(420, max(72, CGFloat(characters) * 16)))
+        let lines = max(1, ceil(CGFloat(characters) * 16 / width))
+        let height = min(window.height, lines * 40)
+        let x = min(max(element.minX, window.minX), window.maxX - width)
+        let y = min(max(element.midY - height / 2, window.minY), window.maxY - height)
+        let candidates = [
+            CGPoint(x: x, y: element.maxY + 10), CGPoint(x: x, y: element.minY - 10 - height),
+            CGPoint(x: element.maxX + 10, y: y), CGPoint(x: element.minX - 10 - width, y: y),
+        ]
+        let size = CGSize(width: width, height: height)
+        if let free = candidates.first(where: { window.contains(CGRect(origin: $0, size: size)) }) {
+            return CGRect(origin: free, size: size)
+        }
+        // A pane that fills the window has no free side, so write inside its top corner.
+        let inside = min(max(element.minY + 12, window.minY), window.maxY - height)
+        return CGRect(origin: CGPoint(x: x, y: inside), size: size)
     }
 
     func elementPoint(_ point: CGPoint, revision: UUID, now: ContinuousClock.Instant) -> CGPoint? {

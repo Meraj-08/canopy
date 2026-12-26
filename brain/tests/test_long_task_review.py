@@ -3,9 +3,9 @@ import asyncio
 from unittest.mock import AsyncMock
 
 if __package__:
-    from .test_general_act import GeneralActFixture, ReviewFixture, button, sent, verified
+    from .test_general_act import GeneralActFixture, ReviewFixture, button, refused, sent, verified
 else:
-    from test_general_act import GeneralActFixture, ReviewFixture, button, sent, verified
+    from test_general_act import GeneralActFixture, ReviewFixture, button, refused, sent, verified
 
 from canopy_brain.protocol import make_owner_proof
 from canopy_brain.providers import BudgetExceededError
@@ -97,6 +97,19 @@ class LongTaskReview(GeneralActFixture):
             ("local:fixture", ['say "Check the draft"'], 1)])
         await self.s.resume_task(saved, "actually, use Friday")
         self.assertNotIn("type", [c["kind"] for c in self.commands])
+
+    async def test_resumed_task_still_asks_after_a_hostile_screen(self):
+        for hostile in (False, True):
+            with self.subTest(hostile=hostile):
+                self.setUp()
+                task, saved = await self.pause_after_first_step()
+                task.saw_directives = hostile
+                control = button(9, "Continue")
+                self.outcomes = [(verified("Inspected"), [control], self.s.active_app, 42), (refused(), None)]
+                self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["ax_press #9"], 1))
+                await self.s.resume_task(saved, "resume")
+                self.assertEqual([(c["kind"], c["args"].get("review")) for c in self.commands][-1],
+                                 ("ax_press", "required" if hostile else None))
 
     async def test_inspection_must_still_match_the_checkpoint(self):
         _, saved = await self.pause_after_first_step()
@@ -240,6 +253,38 @@ class DismissalReview(ReviewFixture):
         await self.read("task.started")
         await self.status("blocked")  # No action.execute, even for inspection.
         self.session.router.stream_plan.assert_not_awaited()
+
+    async def test_live_pause_resumes_revised_goal_on_fresh_socket(self):
+        self.observe_target()
+
+        async def pending(**kw):
+            await asyncio.Future()
+
+        self.session.router.stream_plan = pending
+        self.post("input.text.append", text="Prepare a draft for Friday")
+        await self.read("task.started")
+        token = (await self.read("task.progress")).data["id"]
+        self.post("task.pause")
+        await self.read("task.pausing")
+        self.assertEqual((await self.read("task.paused")).data, {"resume_id": token, "uncertain": False})
+
+        await self.reconnect("corrected")
+        self.target["scope_id"] = "22222222-2222-2222-2222-222222222222"
+        self.post("ax.elements", **self.target)
+        planned = AsyncMock(return_value=("local:fixture", ['say "Check the draft"'], 1))
+        self.session.router.stream_plan = planned
+        self.post("task.resume", resume_id=token, text="resume", correction="Actually, use Saturday")
+        await self.read("task.started")
+        inspect = (await self.read("action.execute")).data
+        self.assertEqual(inspect["kind"], "inspect")
+        self.post("ax.elements", **self.target, cmd_id=inspect["cmd_id"])
+        self.post("action.result", cmd_id=inspect["cmd_id"], ok=True, verified=True, evidence="Fresh target")
+        progress = await self.read("task.progress")
+        self.assertNotEqual(progress.data["id"], token)
+        self.assertIn("Saturday", progress.data["steps"][0]["request"])
+        await self.read("task.updated")
+        self.assertTrue(planned.await_count)
+        self.assertNotIn(token, self.server.paused)
 
     async def test_dismiss_paused(self):
         token = await self.pause_and_reconnect()

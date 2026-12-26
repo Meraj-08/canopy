@@ -319,7 +319,7 @@ private struct ConversationWorkspace: View {
 
     private var composerArea: some View {
         WorkspaceComposer(session: session, store: store, draft: draft, voice: voice, presentation: presentation,
-                          focused: $composerFocused, openSettings: showSettings, submitGoal: submitGoal)
+                          focused: $composerFocused, openSettings: showSettings, submitGoal: submitGoal, openPip: { openAssistant?() })
             .id(session.contextRevision)
             .frame(maxWidth: WorkspaceColors.columnWidth)
             .padding(.horizontal, 22)
@@ -335,6 +335,9 @@ private struct ConversationWorkspace: View {
         if session.submitDraft() {
             presentation.voiceOpen = false
             jumpToEntry(session.activeEntryID)
+        } else if session.taskView.blocker != nil {
+            // Pip's panel shows what stands in the way. The text stays in the field.
+            openAssistant?()
         }
     }
 
@@ -456,15 +459,13 @@ private struct WorkspaceComposer: View {
     var focused: FocusState<Bool>.Binding
     var openSettings: () -> Void
     var submitGoal: () -> Void
+    var openPip: () -> Void
 
-    @AppStorage("canopy.driveConsent") private var driveConsent = false
     @AppStorage("canopy.integrationMode") private var integrationMode = BrainIntegrationMode.canopyUsesPlanner.rawValue
     @Environment(\.colorScheme) private var scheme
 
     private var capturing: Bool { voice.isActive }
     private var voiceAvailable: Bool { session.canRecord || capturing }
-    private var preview: Bool { session.activeMode == .dryRun || session.activeMode == .guide }
-    private var needsDriveConsent: Bool { session.activeMode == .drive && !driveConsent }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -544,14 +545,15 @@ private struct WorkspaceComposer: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 addMenu
-                TextField("Send a message", text: $draft.text, axis: .vertical)
+                TextField(session.isRunning ? "Pause, resume, or correct the task" : "Send a message",
+                          text: $draft.text, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .lineLimit(1...5)
                     .padding(.vertical, 7)
                     .focused(focused)
                     .accessibilityLabel("Send a message")
-                    .disabled(session.isRunning || capturing)
+                    .disabled(capturing)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 modePicker
                 if session.pendingApproval != nil {
@@ -580,9 +582,6 @@ private struct WorkspaceComposer: View {
             .background(WorkspaceColors.composer(scheme), in: RoundedRectangle(cornerRadius: 22))
             .overlay {
                 RoundedRectangle(cornerRadius: 22).strokeBorder(.primary.opacity(0.09)).allowsHitTesting(false)
-            }
-            if needsDriveConsent {
-                Button("Enable Drive in Settings…", action: openSettings).font(.caption)
             }
         }
         .onChange(of: voice.isActive) { _, active in
@@ -616,15 +615,12 @@ private struct WorkspaceComposer: View {
 
     private var modePicker: some View {
         Menu {
-            Picker("Mode", selection: Binding(get: { session.activeMode }, set: { session.selectMode($0) })) {
-                Text("Preview · No edits").tag(BrainExecutionMode.dryRun)
-                Text("Guide · No edits").tag(BrainExecutionMode.guide)
-                Text("Background · Act in target").tag(BrainExecutionMode.background)
-                Text("Drive · Allow focus changes").tag(BrainExecutionMode.drive)
+            Picker("Mode", selection: Binding(get: { session.chosenMode }, set: { session.chooseMode($0, openPip: openPip) })) {
+                ForEach(PipMode.allCases, id: \.self) { Text($0.title).tag($0) }
             }
         } label: {
             HStack(spacing: 4) {
-                Text(session.activeMode == .dryRun ? "Preview" : session.activeMode.rawValue.capitalized)
+                Text(session.chosenMode.title)
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
             }
             .font(.callout.weight(.medium))
@@ -640,13 +636,25 @@ private struct WorkspaceComposer: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("Mode")
-        .accessibilityValue(session.activeMode == .dryRun ? "Preview" : session.activeMode.rawValue.capitalized)
-        .help(preview ? "No desktop edits" : "Focus the intended window and open the command panel there.")
+        .accessibilityValue(session.chosenMode.title)
+        .help(session.chosenMode == .guide ? "Pip shows you. It never clicks or types." : "Focus the intended window and open the command panel there.")
         .disabled(session.isRunning || session.liveEnabled || capturing)
     }
 
     @ViewBuilder private var primaryAction: some View {
-        if capturing || session.isRunning || session.liveEnabled {
+        let activity = session.isRunning || session.liveEnabled
+        let submitsControl = activity && !capturing && session.correctionControlAvailable(draft.text)
+        if submitsControl || (!activity && !capturing) {
+            let enabled = session.canSubmitDraft && draft.pendingTranscript == nil
+            let title = submitsControl ? "Submit task control" : "Start"
+            Button(action: submitGoal) { actionCircle("arrow.up", enabled: enabled) }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!enabled)
+                .accessibilityLabel(title)
+                .help(title + " (⌘↩)")
+        }
+        if capturing || activity {
             Button(role: .destructive) {
                 if capturing { voice.stop() }
                 if session.isRunning || session.liveEnabled { session.emergencyStop(reason: "Stopped") }
@@ -655,15 +663,6 @@ private struct WorkspaceComposer: View {
             .accessibilityLabel("Stop")
             .help("Stop current activity")
             .keyboardShortcut(.cancelAction)
-        } else {
-            let enabled = session.canSubmitDraft && draft.pendingTranscript == nil && !needsDriveConsent
-            let title = preview ? "Preview goal" : "Run goal"
-            Button(action: submitGoal) { actionCircle("arrow.up", enabled: enabled) }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!enabled)
-                .accessibilityLabel(title)
-                .help(title + " (⌘↩)")
         }
     }
 

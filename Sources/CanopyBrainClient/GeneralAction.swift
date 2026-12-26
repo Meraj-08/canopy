@@ -27,6 +27,11 @@ package struct ActionConfirmation: Equatable, Sendable {
     package var counted = false
     package var index: Int?
     package var total: Int?
+    /// Optional list of 2..5 steps shown on one approval card (Section 7).
+    package var steps: [StepListApproval.StepSummary]?
+    /// Optional Finder rename (Section 2): shown once before typing.
+    package var renameFrom: String?
+    package var renameTo: String?
 
     package struct Picture: Equatable, Sendable {
         package let jpeg: Data
@@ -129,8 +134,10 @@ enum GeneralAction {
 
     static func reviewedText(_ text: String, into field: RiskControl, replaces: Bool,
                              approvedDestination: Bool = false,
-                             createdBlankDocument: Bool = false) -> ActionRisk {
+                             createdBlankDocument: Bool = false,
+                             quiet: QuietEdit = QuietEdit()) -> ActionRisk {
         guard RequestGuard.allows(text) else { return .refuse(RequestGuard.refusal) }
+        if quiet.allows(text, into: field, replaces: replaces) { return .run }
         let base = ActionRisk.text(text, into: field, replaces: replaces)
         let id = field.bundle.lowercased()
         if id == "com.apple.finder", field.role == "AXTextField", !field.web,
@@ -150,6 +157,13 @@ enum GeneralAction {
         return base.raised(to: .ask("Others may see this text as soon as it is typed. Review this edit before applying it."))
     }
 
+    /// Fresh evidence that an answer is about the control the user was shown.
+    struct Identity {
+        /// Runs right before the question, so nobody is asked about a control that cannot be confirmed.
+        let before: () -> TargetRefusal?
+        let after: () async -> TargetRefusal?
+    }
+
     struct Timing {
         var settle = Duration.milliseconds(1200)
         var interval = Duration.milliseconds(80)
@@ -158,7 +172,7 @@ enum GeneralAction {
     static func perform(_ action: DesktopAction, authority: LiveExecutionAuthority, risk: ActionRisk, repeated: Bool = false,
                         pace: CursorSpeedPreset = .quick,
                         sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-                        confirm: ((String) async -> Bool)?,
+                        confirm: ((String) async -> Bool)?, identity: Identity? = nil,
                         current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
                         ready: () -> Bool = { true }, requireVerification: Bool = false,
                         write: () async -> Delivery, effect: () -> Effect,
@@ -187,8 +201,14 @@ enum GeneralAction {
             guard let confirm else {
                 return .refused(reason + " Canopy must ask first, and approvals are turned off.")
             }
+            if let refusal = identity?.before() {
+                return .refused(refusal.message + " Nothing was sent.", refresh: true)
+            }
             asked = true
             guard await confirm(reason) else { return .refused("You did not approve this step.") }
+            if let refusal = await identity?.after() {
+                return .refused(refusal.message + " Nothing was sent.")
+            }
         case .run: break
         }
         guard !Task.isCancelled, authority.activeRevision == turn, !authority.hasUnresolvedWrite, current() else {

@@ -177,6 +177,15 @@ extension PanelMessage {
         case .noWindow:
             self.init(title: "Which app?", line: "Click the window you want, or name the app.",
                       tone: .accent, symbol: "macwindow.on.rectangle")
+        case .needsPointer:
+            self.init(title: "Let Pip use your pointer and keyboard?",
+                      line: "Pip will switch apps, click and type. \(PanelCopy.takeover).",
+                      tone: .accent, symbol: "cursorarrow.motionlines",
+                      choices: [.init("Allow", .allowPointer), .init("Not now", .declinePointer)])
+        case .noInputMonitoring:
+            self.init(title: "Pip needs Input Monitoring",
+                      line: "It lets Pip notice when you take over. \(CanopyPermission.inputMonitoring.allowStep)",
+                      tone: .caution, symbol: "keyboard", choices: [.init("Allow", .allowInputMonitoring)])
         case .unreadableWindow:
             self.init(title: "Pip can't read this window", line: "\(app ?? "This app") doesn't describe its buttons.",
                       tone: .caution, symbol: "eye.slash.fill", choices: [.init("Use a picture instead", .usePicture)])
@@ -239,7 +248,7 @@ extension PanelMessage {
 /// The words around the field.
 enum PanelCopy {
     /// One sentence for taking over. Session work that changes how a stop feels edits only this.
-    static let takeover = "Move the mouse to take over"
+    static let takeover = "Click or type in the app to take over"
     static let typePasswordsYourself = "You type passwords yourself."
 
     /// "OpenAI", "OpenAI or Anthropic", "OpenAI, Anthropic or xAI".

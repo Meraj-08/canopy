@@ -180,7 +180,8 @@ struct RichNativeInputTests {
         #expect((try? MenuPathRequest(target: validTarget, path: ["View", "Show Sidebar"]).validate().get()) != nil)
     }
 
-    @Test func driveDriverExecutesTaggedPrimitivesAndReleasesHeldInputsOnMidDragRevocation() async throws {
+    @Test(arguments: [false, true])
+    func driveDriverExecutesTaggedPrimitivesAndReleasesHeldInputsOnMidDragRevocation(correction: Bool) async throws {
         let transport = RecordingEventTransport(initialCursor: CGPoint(x: 150, y: 150))
         let driver = LiveCGEventDriver(transport: transport, stepSleepMs: 0)
         let authority = LiveExecutionAuthority(mode: .drive)
@@ -249,17 +250,21 @@ struct RichNativeInputTests {
         transport.clear()
         var dragCount = 0
         transport.onPost = { record, _ in
-            if case .mouseDragged = record {
+            switch record {
+            case .mouseDragged, .mouseDraggedModified:
                 dragCount += 1
                 if dragCount == 2 {
-                    authority.revoke()
+                    if correction { authority.received(.taskPausing) }
+                    else { authority.revoke() }
                 }
+            default: break
             }
         }
         let dragRequest = DragAndDropRequest(
             sourceTarget: target,
             startPoint: CGPoint(x: 180, y: 180),
             endPoint: CGPoint(x: 700, y: 500),
+            modifiers: correction ? ["shift"] : [],
             speed: .calm,
             maxSteps: 20
         )
@@ -270,8 +275,10 @@ struct RichNativeInputTests {
         )
         #expect(!dragOutcome.ok && !dragOutcome.verified)
         #expect(dragOutcome.error == .authorityRevoked)
-        #expect(dragOutcome.releasedHeldInputs == 1)
+        #expect(dragOutcome.releasedHeldInputs == (correction ? 2 : 1))
         #expect(dragOutcome.dispatchCertainty == .possiblySent)
+        #expect(dragCount == 2)
+        #expect(driver.releaseAllHeldInputs() == 0)
         if case .mouseUp("left", _, _, _) = transport.events.last {} else {
             Issue.record("Expected emergency mouseUp at end of aborted drag")
         }
@@ -285,7 +292,8 @@ struct RichNativeInputTests {
         var liveSource = target
         var dragSteps2 = 0
         transport.onPost = { record, _ in
-            if case .mouseDragged = record {
+            switch record {
+            case .mouseDragged, .mouseDraggedModified:
                 dragSteps2 += 1
                 if dragSteps2 == 1 {
                     liveSource = InputTargetIdentity(
@@ -297,6 +305,7 @@ struct RichNativeInputTests {
                         requireDocumentIdentity: true
                     )
                 }
+            default: break
             }
         }
         let driftOutcome = await driver.dragAndDrop(
@@ -304,7 +313,7 @@ struct RichNativeInputTests {
             authority: authority2,
             verifySourceTarget: { liveSource }
         )
-        #expect(!driftOutcome.ok && driftOutcome.releasedHeldInputs == 1)
+        #expect(!driftOutcome.ok && driftOutcome.releasedHeldInputs == (correction ? 2 : 1))
         if case .windowIdentityMismatch = driftOutcome.error {} else {
             Issue.record("Expected windowIdentityMismatch when window swapped mid-drag")
         }

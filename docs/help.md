@@ -35,6 +35,7 @@ You can use direct commands on your Mac with no model connected and nothing sent
 Canopy asks only for the permissions a feature needs:
 
 - **Accessibility:** Required so Pip can read button names, click, and type in apps you allow.
+- **Lists and text:** Turn on text sharing for your model, and Pip can also read the rows of a list and the text you can see, and select a row by its name. If a window is too long to read in full, Pip cannot select a row in it.
 - **Screen Recording:** Needed only when you turn on window sharing for tasks that require looking at a window.
 - **Microphone and Speech Recognition:** Requested only when you click the microphone and choose voice typing.
 - **Input Monitoring:** Requested only if needed to detect a click, scroll, key press, or double-Escape stop.

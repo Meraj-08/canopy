@@ -259,6 +259,7 @@ enum PanelAction: Equatable {
     case connectModel, chooseModel, openModelSettings, signIn, replaceKey, acceptCharges, useLocalModel, changeLimit
     case allowAccessibility, allowScreenRecording, continueWithoutPicture, usePicture
     case shareNamesOnce, shareNamesAlways, declineSharing
+    case allowPointer, declinePointer, allowInputMonitoring
     case newTask, newPrivateTask, openHistory, openSettings, hidePip, openPip, closePanel, quit
 }
 
@@ -305,10 +306,10 @@ extension PanelState {
             case .noModel: return .noModel
             case .slow: return .thinking
             case .busy: return .working
-            case .noWindow, .needsNamesAndText: return .waitingApproval
+            case .noWindow, .needsNamesAndText, .needsPointer: return .waitingApproval
             case .modelRetired, .signedOut, .planUsedUp, .badKey, .chargesUnclear,
                  .offline, .localServerOff, .spendingLimit, .priceUnknown,
-                 .noAccessibility, .permissionLost, .noScreenRecording,
+                 .noAccessibility, .permissionLost, .noScreenRecording, .noInputMonitoring,
                  .unreadableWindow, .windowTooBig, .passwordOnScreen,
                  .secretOnScreen, .secretInRequest, .humanCheck, .helperRestarted:
                 return .blocked
@@ -457,7 +458,7 @@ struct PanelPresentation: Equatable {
         return true
     }
 
-    var composerCorrects: Bool { task.isRunning && state.canCorrect }
+    var composerCorrects: Bool { (task.isRunning || isPaused) && state.canCorrect }
 
     /// Opening the panel in a withheld state must not focus the field.
     var composerTakesFocus: Bool { showsComposer && activeAmbiguousApp == nil }

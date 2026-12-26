@@ -71,7 +71,7 @@ struct CanopyDiagnosticsTests {
         let drive = CanopyDiagnosticsModel.snapshot(input: driveInput)
         #expect(Set(drive.issues) == [.inputMonitoring, .driveConsent])
         #expect(drive.issues[0].remedy.contains("Input Monitoring"))
-        #expect(drive.issues[1].remedy.contains("Drive mode"))
+        #expect(drive.issues[1].remedy.contains("press Allow"))
     }
 
     @Test func absentKeyChangedRouteAndFailedConnectionAreNotConflated() {

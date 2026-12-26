@@ -20,6 +20,13 @@ struct VisualFrameBinding: Sendable {
             (0...WindowFrameCache.maxAge).contains(now - timestamp)
     }
 
+    /// Same window, source and layout, and strictly newer.
+    func canAdvance(to frame: CapturedObservationFrame, layoutRevision: UInt64) -> Bool {
+        self.layoutRevision == layoutRevision && frame.captureGeneration == captureGeneration
+            && frame.scope == scope && frame.seq > seq && frame.timestamp > timestamp
+            && frame.imageSizePx == imageSizePx && !frame.jpeg.isEmpty && frame.sample.count == 256
+    }
+
     init(_ frame: CapturedObservationFrame, layoutRevision: UInt64) {
         seq = frame.seq
         scope = frame.scope
@@ -86,6 +93,19 @@ enum VerifiedTarget {
         guard ids.count == 1, let id = ids.first, id > 0, scope.windowID == 0 || scope.windowID == id else { return nil }
         return WindowCaptureScope(pid: scope.pid, bundle: scope.bundle, windowID: id,
                                   bounds: scope.bounds, display: scope.display)
+    }
+
+    /// Two windows can share a frame. macOS lists them front to back, and the
+    /// caller already knows this one has the focus.
+    static func frontWindowID(pid: pid_t, bounds: CGRect, rows: [[String: Any]]? = nil) -> UInt32? {
+        let rows = rows ?? CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                      kCGNullWindowID) as? [[String: Any]] ?? []
+        return rows.lazy.compactMap { row -> UInt32? in
+            guard row[kCGWindowOwnerPID as String] as? pid_t == pid, row[kCGWindowLayer as String] as? Int == 0,
+                  let frame = row[kCGWindowBounds as String] as? NSDictionary,
+                  CGRect(dictionaryRepresentation: frame as CFDictionary) == bounds else { return nil }
+            return row[kCGWindowNumber as String] as? UInt32
+        }.first { $0 > 0 }
     }
 
     static func button(_ title: String, in elements: [AXElementSnapshot]) -> AXElementSnapshot? {
@@ -252,11 +272,21 @@ extension VerifiedTarget {
         return nil
     }
 
+    /// For controls that share one exact name, where the caller compares the whole
+    /// group: another name that only looks the same still stops the step.
+    static func hasLookAlike(_ label: String, in controls: [AXElementSnapshot]) -> Bool {
+        let key = comparisonKey(label)
+        return controls.contains { $0.label != label && comparisonKey($0.label) == key }
+    }
+
     /// Both observations must come from the same executor in AX traversal order.
     /// Only previousReference can carry a handle's identity across scans.
     /// This returns evidence only. The caller still checks authority, policy and hit.
+    /// `fullNames` means labels are complete and were already checked for secrets.
+    /// `surface` is the frame of a menu or popover that reaches past the window.
     static func reidentify(ref: Int, from original: DesktopObservation, in current: DesktopObservation,
-                           originalScope: WindowCaptureScope, currentScope: WindowCaptureScope)
+                           originalScope: WindowCaptureScope, currentScope: WindowCaptureScope,
+                           fullNames: Bool = false, surface: CGRect? = nil)
         -> Result<AXElementSnapshot, TargetRefusal> {
         guard originalScope.pid > 0, originalScope.windowID != 0, !originalScope.bundle.isEmpty,
               originalScope.pid == currentScope.pid, originalScope.windowID == currentScope.windowID,
@@ -271,11 +301,11 @@ extension VerifiedTarget {
         guard let index = before.firstIndex(where: { $0.ref == ref }) else { return .failure(.missing) }
         let target = before[index]
         // DesktopActionExecutor.label clips to 96 characters without a flag.
-        guard target.label.count < 96 else { return .failure(.incompleteLabel) }
+        guard fullNames || target.label.count < 96 else { return .failure(.incompleteLabel) }
         guard ref > 0, !target.role.isEmpty,
               !target.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !target.label.uppercased().contains("[REDACTED") else { return .failure(.unavailable) }
-        guard WindowCaptureScope.allowsText(target.label) else { return .failure(.protectedContent) }
+        guard WindowCaptureScope.allowsText(target.label, words: !fullNames) else { return .failure(.protectedContent) }
         for controls in [before, after] {
             if let reason = conflict(for: target.label, in: controls) { return .failure(reason) }
         }
@@ -283,7 +313,7 @@ extension VerifiedTarget {
             return .failure(after.contains { $0.label == target.label } ? .replaced : .missing)
         }
         let found = after[next]
-        guard found.label.count < 96 else { return .failure(.incompleteLabel) }
+        guard fullNames || found.label.count < 96 else { return .failure(.incompleteLabel) }
         guard found.role == target.role else { return .failure(.roleChanged) }
         guard found.label == target.label else { return .failure(.labelChanged) }
         guard target.enabled, found.enabled else { return .failure(.unavailable) }
@@ -291,7 +321,7 @@ extension VerifiedTarget {
             let i = index + offset, j = next + offset
             guard before.indices.contains(i) == after.indices.contains(j) else { return .failure(.neighboursChanged) }
             if before.indices.contains(i) {
-                guard before[i].label.count < 96, after[j].label.count < 96 else {
+                guard fullNames || (before[i].label.count < 96 && after[j].label.count < 96) else {
                     return .failure(.incompleteLabel)
                 }
                 guard before[i].ref == after[j].ref, before[i].role == after[j].role,
@@ -301,7 +331,7 @@ extension VerifiedTarget {
         let f = found.frame
         guard f.count == 4, f.allSatisfy(\.isFinite), f[2] > 0, f[3] > 0,
               !currentScope.bounds.isInfinite, !currentScope.bounds.isEmpty,
-              currentScope.bounds.contains(CGRect(x: f[0], y: f[1], width: f[2], height: f[3])) else {
+              (surface ?? currentScope.bounds).contains(CGRect(x: f[0], y: f[1], width: f[2], height: f[3])) else {
             return .failure(.outsideWindow)
         }
         return .success(found)
@@ -311,13 +341,15 @@ extension VerifiedTarget {
     static func reidentify(ref: Int, from original: DesktopObservation, in current: DesktopObservation,
                            originalScope: WindowCaptureScope, currentScope: WindowCaptureScope,
                            frame: VisualFrameBinding, generation: UInt64, layoutRevision: UInt64,
-                           sequence: UInt32, now: Double) -> Result<AXElementSnapshot, TargetRefusal> {
+                           sequence: UInt32, now: Double, fullNames: Bool = false,
+                           surface: CGRect? = nil) -> Result<AXElementSnapshot, TargetRefusal> {
         guard frame.scope == currentScope else { return .failure(.windowChanged) }
         guard let display = currentScope.display, display.bounds.contains(currentScope.bounds),
               display.scale.isFinite, display.scale > 0 else { return .failure(.displayChanged) }
         guard frame.isCurrent(generation: generation, layoutRevision: layoutRevision,
                               sequence: sequence, now: now) else { return .failure(.staleFrame) }
         return reidentify(ref: ref, from: original, in: current,
-                          originalScope: originalScope, currentScope: currentScope)
+                          originalScope: originalScope, currentScope: currentScope,
+                          fullNames: fullNames, surface: surface)
     }
 }

@@ -33,6 +33,7 @@ public final class LiveExecutionAuthority: Sendable {
     private struct State {
         var admitted = false
         var revoked = false
+        var correctionPaused = false
         var interruptions = 0
         var remoteStop = false
         var interruptedEditSealed = false
@@ -67,7 +68,7 @@ public final class LiveExecutionAuthority: Sendable {
     }
 
     func admit(startMonitor: () -> (@Sendable () -> Bool)?) -> Bool {
-        let health = mode == .drive ? startMonitor() : nil
+        let health = mode == .drive || mode == .background ? startMonitor() : nil
         guard mode != .drive || health?() == true else { return false }
         return state.withLock {
             guard !$0.admitted, !$0.revoked else { return false }
@@ -94,11 +95,16 @@ public final class LiveExecutionAuthority: Sendable {
         }
     }
 
-    public func revoke() {
+    public func revoke() { revoke(keepingCorrectionAudio: false) }
+
+    package func pauseForCorrection() { revoke(keepingCorrectionAudio: true) }
+
+    private func revoke(keepingCorrectionAudio: Bool) {
         let now = ContinuousClock.now
         state.withLock {
             if $0.stopRequestedAt == nil { $0.stopRequestedAt = now }
             if $0.stopAcknowledgedAt == nil { $0.stopAcknowledgedAt = now }
+            $0.correctionPaused = keepingCorrectionAudio && (!$0.revoked || $0.correctionPaused)
             $0.remoteStop = false
             $0.interruptedEditSealed = false
             $0.revoked = true
@@ -114,9 +120,12 @@ public final class LiveExecutionAuthority: Sendable {
             state.withLock {
                 if $0.stopRequestedAt == nil { $0.stopRequestedAt = now }
                 if $0.stopAcknowledgedAt == nil { $0.stopAcknowledgedAt = now }
+                $0.correctionPaused = false
                 $0.remoteStop = !$0.revoked
                 $0.revoked = true
             }
+        case .taskPausing:
+            pauseForCorrection()
         case .disconnected, .liveState, .voiceUnavailable:
             revoke()
         case .taskUpdated("stopped", _):
@@ -182,6 +191,8 @@ public final class LiveExecutionAuthority: Sendable {
         checkMonitor()
         return state.withLock { $0.active ? $0.revision : nil }
     }
+
+    var allowsLiveAudio: Bool { state.withLock { !$0.revoked || $0.correctionPaused } }
 
     var isRevoked: Bool { state.withLock { $0.revoked } }
 
