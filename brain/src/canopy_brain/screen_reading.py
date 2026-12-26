@@ -55,13 +55,16 @@ def receive(session: BrainSession, raw: Any) -> None:
     window itself is still refused when its own controls fail that check. Nothing is
     kept while the window is held or revoked, or while it holds a protected field.
     """
-    from .recovery import private_window
+    from .recovery import private_window, observed_directives
 
     reading = ScreenText.from_wire(raw)
     session.screen_text = reading
     if not (reading and reading.lines) and not any(e.role == ROW for e in session.elements.values()):
         return
     if session.capture_held or session.scope_revoked or session.has_secure_control() or private_window(session):
+        if observed_directives(session)[0]:
+            # The words are dropped, but a picture of the same window may still show them.
+            session.window_text_withheld = True
         session.elements = {ref: e for ref, e in session.elements.items() if e.role != ROW}
         session.screen_text = ScreenText("withheld", (), reading.more_rows if reading else 0)
 

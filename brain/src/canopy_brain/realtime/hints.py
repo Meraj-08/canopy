@@ -39,7 +39,7 @@ import httpx
 import websockets
 
 from ..egress.policy import EgressPolicy, EgressViolation
-from ..guardrails import PromptInjectionGuard
+from ..guardrails import INJECTION_PHRASES, PromptInjectionGuard, normalize_obfuscated_text
 from ..egress.catalog import GEMINI_WRITTEN, UNAVAILABLE
 from ..providers import BudgetExceededError, BudgetGuard, ModelUnavailableError
 from ..safety import PrivacyShield
@@ -550,8 +550,9 @@ class RealtimeHintsController:
                 or len(question.encode()) > 512
                 or any(unicodedata.category(ch).startswith("C") or ch in "\u2028\u2029" for ch in question)):
             raise HintsConsentError("Invalid written question")
-        _, findings = self.injection_guard.quarantine(question)
-        if findings or self.begin_turn() is None:
+        # The user's own words, so only the unambiguous phrases. The wider rules are for screen text.
+        asked = normalize_obfuscated_text(question)
+        if any(phrase in asked for _, phrase, _ in INJECTION_PHRASES) or self.begin_turn() is None:
             raise HintsConsentError("Question blocked")
         self.egress_policy.validate_url(WRITTEN_URL, vendor=self._vendor)
         key = os.environ.get(self.config.key_env, "").strip()
