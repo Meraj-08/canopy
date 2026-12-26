@@ -40,6 +40,12 @@ Keep them outside the baseline counts and the timed sheet.
 - **Cadence and reuse, `28daed58`.** 64 Python and 16 Swift tests passed. Two Swift
   bridge tests were skipped. Mock frames and loopback connections exercise suppression
   and reuse. They supply no live capture timing or chapter offsets.
+- **In-flight interruption, `78b215e5`.** The owner ran
+  `changedWindowStopsAnExecutingPressBeforeItsReceipt` twice successfully. During
+  one suspended synthetic AX press, the model saw two distinct frames tied to the
+  action. The writer gate was revoked before the receipt and the press count stayed
+  at one after release. The 2.456 s and 2.681 s durations cover entire tests.
+  Interruption latency and the final destination state remain unmeasured.
 
 Before integration, rerun on one combined revision. Check that action-bound
 `media.frame.meta` and pause events preserve identity and freshness through cadence
