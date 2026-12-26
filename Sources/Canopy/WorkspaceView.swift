@@ -493,6 +493,9 @@ private struct WorkspaceComposer: View {
                 }
                 Divider()
             }
+            if !session.backgroundSchedule.steps.isEmpty {
+                backgroundQueue
+            }
             if session.showsTaskSteps {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 5) {
@@ -589,6 +592,32 @@ private struct WorkspaceComposer: View {
         }
     }
 
+    private var backgroundQueue: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("Background queue").bold()
+                Spacer()
+                if session.backgroundSchedule.running {
+                    Button("Stop queue") { session.emergencyStop(reason: "Background queue stopped") }
+                } else {
+                    Button("Clear") { session.backgroundSchedule = BackgroundSchedule() }
+                    Button("Run in order") { session.runBackgroundQueue() }
+                        .disabled(!session.canRecord || !draft.text.isEmpty || session.backgroundDestinations.isEmpty)
+                }
+            }
+            Text("One change per app. Each must be verified before the next starts.")
+                .foregroundStyle(.secondary)
+            ForEach(session.backgroundSchedule.steps) { step in
+                HStack {
+                    Image(systemName: step.id == session.backgroundSchedule.current?.id ? "play.fill" : "circle")
+                    Text(verbatim: step.target.bundle).bold()
+                    Text(verbatim: step.repeatsEdit ? "Repeat verified edit" : step.goal)
+                        .lineLimit(1).help(step.goal)
+                }
+            }
+        }.font(.caption)
+    }
+
     private var addMenu: some View {
         Menu {
             Button("Browser lookup…", systemImage: "safari") { presentation.sheet = .browser }
@@ -606,6 +635,20 @@ private struct WorkspaceComposer: View {
                         }
                     }
                 }.disabled(!session.canSubmitDraft || capturing)
+            }
+            if !session.queueDestinations.isEmpty {
+                Menu("Queue draft in background") {
+                    ForEach(session.queueDestinations) { route in
+                        Button(route.target.bundle) { session.queueDraft(route.id) }
+                    }
+                }.disabled(!session.canSubmitDraft || capturing)
+                if session.backgroundSchedule.steps.last?.literal != nil && draft.text.isEmpty {
+                    Menu("Repeat verified text in…") {
+                        ForEach(session.queueDestinations) { route in
+                            Button(route.target.bundle) { session.queueDraft(route.id, repeatingEdit: true) }
+                        }
+                    }
+                }
             }
             if session.canRequestUndo {
                 Button("Request undo", systemImage: "arrow.uturn.backward", action: session.requestUndo)

@@ -435,9 +435,18 @@ public actor BrainConnection {
             ["task.started", "permits.hmac", "action.execute"].allSatisfy(capabilities.contains)
     }
 
+    static let scopedBackgroundCapability = "background.scoped.v1"
+
+    static func supportsScopedBackground(_ capabilities: [String]) -> Bool {
+        let required = [scopedBackgroundCapability, "task.started", "capture.invalidation"]
+        return required.allSatisfy(capabilities.contains) &&
+            !capabilities.contains("app.notes.v1") && !capabilities.contains("voice.observe")
+    }
+
     public func connect(
         mode: BrainExecutionMode = .dryRun,
         targetApp: String? = nil,
+        scopedBackground: Bool = false,
         driveConsent: Bool = false,
         confirmations: Bool = true,
         reportTaskStarts: Bool = false,
@@ -457,6 +466,13 @@ public actor BrainConnection {
         trackReservations: Bool = false,
         revokedTasks: Set<UUID> = []
     ) async throws {
+        if scopedBackground {
+            guard mode == .background, reportTaskStarts, !writtenHintOnly, !micAuthorized, !screenAuthorized,
+                  let targetApp, !targetApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, targetApp != "*",
+                  authority?.mode == .background, authority?.isActive == true,
+                  BrainProcessManager.isValidOwnerToken(ownerToken), BrainProcessManager.isLoopbackHost(url.host ?? "")
+            else { throw BrainProtocolError.invalidEnvelope("Scoped background session unavailable") }
+        }
         if mode == .drive {
             guard driveConsent, let authority, authority.mode == .drive, authority.isActive else {
                 throw BrainProtocolError.invalidEnvelope("Pip needs your OK to use your pointer and keyboard, and an active input monitor")
@@ -520,7 +536,7 @@ public actor BrainConnection {
         }
         // Later pictures replace the one under an observation, so only a verified helper on this
         // Mac that reports task starts and invalidations may receive them.
-        let requestVision = reportTaskStarts && !writtenHintOnly && integrationMode == .canopyUsesPlanner &&
+        let requestVision = !scopedBackground && reportTaskStarts && !writtenHintOnly && integrationMode == .canopyUsesPlanner &&
             BrainProcessManager.isValidOwnerToken(ownerToken) && BrainProcessManager.isLoopbackHost(url.host ?? "")
         if requestVision, var features = payload["capabilities"] as? [String] {
             features.append(contentsOf: [Self.continuousVision, "vision.action.v1"])
@@ -528,6 +544,11 @@ public actor BrainConnection {
         }
         let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
         if writtenHintOnly { payload["capabilities"] = hintCapabilities }
+        if scopedBackground {
+            payload["capabilities"] = [Self.scopedBackgroundCapability, "task.started", "ax.elements",
+                                       "ax.verify", "capture.invalidation", "permits.hmac"]
+                + (trackReservations ? ["budget.reserve.v1"] : [])
+        }
         if let targetApp { payload["target_app"] = targetApp }
         if let maxSpendUSD, maxSpendUSD.isFinite, maxSpendUSD > 0 {
             payload["max_spend_usd"] = maxSpendUSD
@@ -567,6 +588,9 @@ public actor BrainConnection {
                 else { throw BrainProtocolError.invalidEnvelope("Brain authentication failed") }
             }
             let capabilities = data["capabilities"] as? [String] ?? []
+            if scopedBackground && !Self.supportsScopedBackground(capabilities) {
+                throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain for scoped background work")
+            }
             if trackReservations && (ownerToken == nil || !capabilities.contains("budget.reserve.v1")) {
                 throw BudgetTrackingUnavailable()
             }

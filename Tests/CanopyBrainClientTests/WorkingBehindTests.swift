@@ -24,7 +24,7 @@ struct WorkingBehindTests {
 
     nonisolated private static func probe(front: Bool? = false,
                               windows: @escaping @Sendable () -> [[String: Any]]? = desk) -> TouchProbe {
-        TouchProbe(isFrontmost: { _ in front }, windows: windows)
+        TouchProbe(frontmostPID: { front.map { $0 ? Self.target : Self.other } }, windows: windows)
     }
 
     private func session(_ probe: TouchProbe, scope: TakeoverScope = .app(target)) throws
@@ -61,6 +61,64 @@ struct WorkingBehindTests {
         #expect(detector.observeMouseClick(at: Self.onOther, nowMs: 5020) == nil)
         detector.receive(.scrollWheel, try mouse(.scrollWheel, Self.onOther))
         #expect(gate.isActive && gate.commitWrite() && detector.takeoverCount == 0)
+    }
+
+    @Test func scopedConnectionFailsClosedWithoutHelperAndTargetSupport() async {
+        let legacy = ["task.started", "capture.invalidation"]
+        let scoped = legacy + ["background.scoped.v1"]
+        #expect(!BrainConnection.supportsScopedBackground(legacy))
+        #expect(BrainConnection.supportsScopedBackground(scoped))
+        #expect(!BrainConnection.supportsScopedBackground(scoped + ["app.notes.v1"]))
+        #expect(!BrainConnection.supportsScopedBackground(scoped + ["voice.observe"]))
+        let client = BrainConnection()
+        do {
+            try await client.connect(mode: .background, targetApp: "*", scopedBackground: true, reportTaskStarts: true)
+            Issue.record("A wildcard cannot authorize a background destination.")
+        } catch BrainProtocolError.invalidEnvelope {
+            // Rejected before attempting a connection.
+        } catch { Issue.record("Unexpected connection attempt") }
+    }
+
+    @Test func queuedAppsShareOneProbeAndStopBeforeAnotherWrite() throws {
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let probe = TouchProbe(frontmostPID: { Self.other }, windows: {
+            reads.withLock { $0 += 1 }
+            return Self.desk()
+        })
+        let (gate, detector) = try session(probe, scope: .apps([Self.dock, Self.target]))
+        #expect(detector.observeMouseClick(at: Self.onOther) == nil)
+        #expect(reads.withLock { $0 } == 1)
+        #expect(gate.isActive)
+        #expect(detector.observeMouseClick(at: Self.onTarget)?.inTargetApp == true)
+        #expect(!gate.isActive && !gate.commitWrite())
+    }
+
+    @Test func eightAppsUseOneFrontmostLookupAndAtMostOneWindowSnapshotPerKey() throws {
+        let queued = Set<pid_t>(501...508)
+        for front: pid_t? in [Self.other, 508, nil] {
+            let lookups = OSAllocatedUnfairLock(initialState: 0)
+            let snapshots = OSAllocatedUnfairLock(initialState: 0)
+            let probe = TouchProbe(frontmostPID: {
+                lookups.withLock { $0 += 1 }
+                return front
+            }, windows: {
+                snapshots.withLock { $0 += 1 }
+                return Self.desk()
+            })
+            let (gate, detector) = try session(probe, scope: .apps(queued))
+            let event = detector.observeKeyDown(keyCode: 0)
+            #expect(lookups.withLock { $0 } == 1)
+            #expect(snapshots.withLock { $0 } == (front == nil ? 1 : 0))
+            #expect((event != nil) == (front == 508))
+            #expect(gate.isActive == (front != 508))
+        }
+    }
+
+    @Test func typingInAWaitingAppRevokesTheActiveApp() throws {
+        let probe = TouchProbe(frontmostPID: { Self.other }, windows: Self.desk)
+        let (gate, detector) = try session(probe, scope: .apps([Self.target, Self.other]))
+        #expect(detector.observeKeyDown(keyCode: 0)?.inTargetApp == true)
+        #expect(!gate.isActive && !gate.commitWrite())
     }
 
     @Test func leavingTheTargetWithTheAppSwitcherIsNotATakeover() throws {
@@ -217,9 +275,9 @@ struct WorkingBehindTests {
     /// The scope can change while the desktop is being read.
     @Test func inputJudgedUnderAnOldScopeTakesOver() throws {
         let holder = OSAllocatedUnfairLock<HumanTakeoverDetector?>(initialState: nil)
-        let probe = TouchProbe(isFrontmost: { _ in
+        let probe = TouchProbe(frontmostPID: {
             _ = holder.withLock { $0 }?.claimInput(quietMs: 0, nowMs: 10_000)
-            return false
+            return Self.other
         }, windows: Self.desk)
         let (gate, detector) = try session(probe)
         holder.withLock { $0 = detector }

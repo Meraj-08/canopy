@@ -48,6 +48,10 @@ extension LiveSessionController {
               let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) else {
             return .unrecognized
         }
+        if backgroundSchedule.running {
+            emergencyStop(reason: "Background queue stopped. Review the last app before continuing.")
+            return .handled
+        }
         switch command {
         case .stop:
             emergencyStop(reason: "Stopped")

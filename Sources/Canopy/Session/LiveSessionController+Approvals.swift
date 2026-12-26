@@ -80,6 +80,9 @@ extension LiveSessionController {
                   let decision = self.editReviews.resolve(ticket, allow: approved, generation: self.generation,
                                                          revision: gate.activeRevision) else { return }
             self.pendingApproval = nil
+            guard self.backgroundStepIsCurrent(self.boundTarget) else {
+                return self.emergencyStop(reason: "The queued document changed during review.")
+            }
             if approved && !self.checkEditDestination(executor) { return }
             let enabled = self.preferences.effective.confirmations
             let safe = self.windowStream?.consentIsCurrent ?? true
