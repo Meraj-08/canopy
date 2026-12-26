@@ -546,6 +546,7 @@ package final class WindowFrameStream {
     package var currentTargetBounds: CGRect? { pinned?.bounds }
     package var currentGeneration: UInt64 { generation }
     package var currentLayoutRevision: UInt64 { layoutRevision }
+    package var driverProvenance: String { windows.driverProvenance.rawValue }
     private let authorized: @MainActor () -> Bool
     private let lostConsent: @MainActor () -> Void
     let windows: WindowFacts

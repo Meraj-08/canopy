@@ -73,6 +73,8 @@ struct ProductionE2EEvidence: Codable, Equatable {
     var accessibilityPermission: Bool
     var inputMonitoringPermission: Bool
     var operatorPresent: Bool
+    var microphoneDriver: String
+    var screenDriver: String
     var realMicrophoneStarted: Bool
     var realScreenFrameCaptured: Bool
     var disposableTokenObserved: Bool
@@ -85,7 +87,9 @@ struct ProductionE2EEvidence: Codable, Equatable {
     var provesRealEndToEnd: Bool {
         outcome == .passed && provenance == "production-real" && blocker == nil &&
             appBundleID == "dev.canopy.Canopy" && appExecutable == "Canopy" && plannerIsLocalNoCost && microphonePermission && screenPermission &&
-            accessibilityPermission && operatorPresent && realMicrophoneStarted && realScreenFrameCaptured &&
+            accessibilityPermission && inputMonitoringPermission && operatorPresent &&
+            microphoneDriver == AudioCaptureStreamer.DriverProvenance.avAudioEngine.rawValue &&
+            screenDriver == "screen-capture-kit" && realMicrophoneStarted && realScreenFrameCaptured &&
             disposableTokenObserved && configuredPlannerObserved && modelTurnObserved && fixtureSignals.isEmpty
     }
 }
@@ -126,6 +130,7 @@ final class ProductionE2ERunner {
             while ContinuousClock.now < deadline {
                 evidence.realMicrophoneStarted = evidence.realMicrophoneStarted || session.isLiveStreaming
                 evidence.realScreenFrameCaptured = evidence.realScreenFrameCaptured || session.frameProbe != nil
+                updateRuntimeProvenance(&evidence)
                 evidence.disposableTokenObserved = evidence.disposableTokenObserved ||
                     session.lastGoalText.range(of: configuration.disposableToken, options: .caseInsensitive) != nil
                 evidence.configuredPlannerObserved = evidence.configuredPlannerObserved || !session.connectedProviders.isEmpty
@@ -136,6 +141,15 @@ final class ProductionE2ERunner {
                 if evidence.realMicrophoneStarted && evidence.realScreenFrameCaptured && evidence.disposableTokenObserved &&
                     evidence.configuredPlannerObserved && evidence.modelTurnObserved {
                     evidence.outcome = .passed
+                    guard evidence.provesRealEndToEnd else {
+                        evidence.outcome = .failed
+                        evidence.blocker = "runtime driver provenance did not prove a production-real run"
+                        evidence.finishedAt = Date()
+                        try write(evidence)
+                        session.emergencyStop(reason: "Production E2E provenance rejected")
+                        NSApp.terminate(nil)
+                        return
+                    }
                     evidence.finishedAt = Date()
                     try write(evidence)
                     session.emergencyStop(reason: "Production E2E complete")
@@ -181,12 +195,14 @@ final class ProductionE2ERunner {
         if !local { blockers.append("configured planner is not a locally provable no-cost route") }
         if !blockers.isEmpty { throw ProductionE2EError.invalidConfiguration(blockers.joined(separator: "; ")) }
         return ProductionE2EEvidence(
-            runID: configuration.runID, outcome: .blocked, provenance: "production-real", blocker: nil,
+            runID: configuration.runID, outcome: .blocked,
+            provenance: fixtureSignals.isEmpty ? "preflight-no-capture" : "fixture", blocker: nil,
             appBundleID: Bundle.main.bundleIdentifier, appExecutable: executable, targetBundle: target?.bundle,
             plannerRoute: planner?.routeID, plannerIsLocalNoCost: local,
             microphonePermission: permission.microphone, screenPermission: permission.screenRecording,
             accessibilityPermission: permission.accessibility, inputMonitoringPermission: permission.inputMonitoring,
-            operatorPresent: configuration.operatorPresent, realMicrophoneStarted: false,
+            operatorPresent: configuration.operatorPresent, microphoneDriver: "not-started", screenDriver: "not-started",
+            realMicrophoneStarted: false,
             realScreenFrameCaptured: false, disposableTokenObserved: false, configuredPlannerObserved: false,
             modelTurnObserved: false, fixtureSignals: fixtureSignals, startedAt: startedAt, finishedAt: Date()
         )
@@ -195,13 +211,14 @@ final class ProductionE2ERunner {
     private func blockedEvidence(_ blocker: String) -> ProductionE2EEvidence {
         let permission = PermissionManager.currentSnapshot()
         return ProductionE2EEvidence(
-            runID: configuration.runID, outcome: .blocked, provenance: "production-real", blocker: blocker,
+            runID: configuration.runID, outcome: .blocked, provenance: "preflight-no-capture", blocker: blocker,
             appBundleID: Bundle.main.bundleIdentifier,
             appExecutable: Bundle.main.executableURL?.lastPathComponent ?? "", targetBundle: session.foreground()?.bundle,
             plannerRoute: session.preferredPlannerModel?.routeID, plannerIsLocalNoCost: false,
             microphonePermission: permission.microphone, screenPermission: permission.screenRecording,
             accessibilityPermission: permission.accessibility, inputMonitoringPermission: permission.inputMonitoring,
-            operatorPresent: configuration.operatorPresent, realMicrophoneStarted: false,
+            operatorPresent: configuration.operatorPresent, microphoneDriver: "not-started", screenDriver: "not-started",
+            realMicrophoneStarted: false,
             realScreenFrameCaptured: false, disposableTokenObserved: false, configuredPlannerObserved: false,
             modelTurnObserved: false, fixtureSignals: detectedFixtureSignals(planner: session.preferredPlannerModel),
             startedAt: startedAt, finishedAt: Date()
@@ -220,6 +237,28 @@ final class ProductionE2ERunner {
             signals.append("planner:\(route)")
         }
         return signals.sorted()
+    }
+
+    private func updateRuntimeProvenance(_ evidence: inout ProductionE2EEvidence) {
+        evidence.microphoneDriver = session.audio.driverProvenance.rawValue
+        evidence.screenDriver = session.windowStream?.driverProvenance ?? "unknown"
+        var signals = detectedFixtureSignals(planner: session.preferredPlannerModel)
+        if evidence.realMicrophoneStarted,
+           evidence.microphoneDriver != AudioCaptureStreamer.DriverProvenance.avAudioEngine.rawValue {
+            signals.append("microphone-driver:\(evidence.microphoneDriver)")
+        }
+        if evidence.realScreenFrameCaptured, evidence.screenDriver != "screen-capture-kit" {
+            signals.append("screen-driver:\(evidence.screenDriver)")
+        }
+        evidence.fixtureSignals = Array(Set(signals)).sorted()
+        if !evidence.fixtureSignals.isEmpty {
+            evidence.provenance = "fixture"
+        } else if evidence.microphoneDriver == AudioCaptureStreamer.DriverProvenance.avAudioEngine.rawValue,
+                  evidence.screenDriver == "screen-capture-kit" {
+            evidence.provenance = "production-real"
+        } else {
+            evidence.provenance = "unknown"
+        }
     }
 
     private func write(_ evidence: ProductionE2EEvidence) throws {

@@ -21,6 +21,15 @@ struct ProductionE2ETests {
         evidence = completeEvidence()
         evidence.modelTurnObserved = false
         #expect(!evidence.provesRealEndToEnd)
+        evidence = completeEvidence()
+        evidence.inputMonitoringPermission = false
+        #expect(!evidence.provesRealEndToEnd)
+        evidence = completeEvidence()
+        evidence.microphoneDriver = "offline-submitted"
+        #expect(!evidence.provesRealEndToEnd)
+        evidence = completeEvidence()
+        evidence.screenDriver = "unknown"
+        #expect(!evidence.provesRealEndToEnd)
     }
 
     @Test func configurationRequiresMarkedIsolatedWorkspace() throws {
@@ -58,7 +67,8 @@ struct ProductionE2ETests {
             appBundleID: "dev.canopy.Canopy", appExecutable: "Canopy", targetBundle: "com.apple.TextEdit",
             plannerRoute: "ollama", plannerIsLocalNoCost: true, microphonePermission: true,
             screenPermission: true, accessibilityPermission: true, inputMonitoringPermission: true,
-            operatorPresent: true, realMicrophoneStarted: true, realScreenFrameCaptured: true,
+            operatorPresent: true, microphoneDriver: "av-audio-engine", screenDriver: "screen-capture-kit",
+            realMicrophoneStarted: true, realScreenFrameCaptured: true,
             disposableTokenObserved: true, configuredPlannerObserved: true, modelTurnObserved: true,
             fixtureSignals: [], startedAt: .now, finishedAt: .now
         )

@@ -161,15 +161,20 @@ listening:
 python3 scripts/production-e2e.py run \
   --workspace /tmp/canopy-production-e2e-live
 python3 scripts/production-e2e.py check \
-  /tmp/canopy-production-e2e-live/evidence.json
+  /tmp/canopy-production-e2e-live/evidence.json \
+  --config /tmp/canopy-production-e2e-live/config.json
 ```
 
 The evidence contains no audio, pixels, transcript, prompt, or secret. It
-records allowlisted permission/provenance booleans, bundle and local route IDs,
+records allowlisted permission/provenance booleans, runtime driver IDs, bundle
+and local route IDs,
 timestamps, and whether independent production microphone, ScreenCaptureKit,
 disposable-token, configured-planner, and model-turn signals were observed.
-The checker rejects fixture labels, simulated-input signals, missing signals,
-and blocked or incomplete outcomes.
+The checker binds evidence to the adjacent configuration, workspace marker,
+run ID, and target bundle. It rejects fixture or unknown drivers,
+simulated-input signals, missing permissions or signals, and blocked or
+incomplete outcomes. Preflight is explicitly labeled `preflight-no-capture`
+and cannot be mistaken for real end-to-end evidence.
 
 The earlier live helper, planner, voice and visual scenarios have been retired.
 The results below describe historical runs.

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import uuid
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,28 +36,90 @@ class ProductionE2EHarnessTests(unittest.TestCase):
 
     def test_fixture_or_incomplete_evidence_is_rejected(self):
         harness = load_script()
-        base = {
-            "schemaVersion": 1, "outcome": "passed", "provenance": "production-real",
-            "blocker": None, "fixtureSignals": [], "appExecutable": "Canopy",
-            "plannerIsLocalNoCost": True, "microphonePermission": True,
-            "screenPermission": True, "accessibilityPermission": True,
-            "operatorPresent": True, "realMicrophoneStarted": True,
-            "realScreenFrameCaptured": True, "disposableTokenObserved": True,
-            "configuredPlannerObserved": True, "modelTurnObserved": True,
-        }
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "evidence.json"
+            workspace = Path(folder) / "isolated"
+            config_path, _ = harness.prepare_workspace(workspace, preflight=False, timeout=60)
+            config = json.loads(config_path.read_text())
+            path = workspace / "evidence.json"
+            base = {
+                "schemaVersion": 1, "runID": config["runID"], "outcome": "passed",
+                "provenance": "production-real", "blocker": None, "fixtureSignals": [],
+                "appBundleID": "dev.canopy.Canopy", "appExecutable": "Canopy",
+                "targetBundle": config["expectedTargetBundle"], "plannerIsLocalNoCost": True,
+                "microphonePermission": True, "screenPermission": True,
+                "accessibilityPermission": True, "inputMonitoringPermission": True,
+                "operatorPresent": True, "microphoneDriver": "av-audio-engine",
+                "screenDriver": "screen-capture-kit", "realMicrophoneStarted": True,
+                "realScreenFrameCaptured": True, "disposableTokenObserved": True,
+                "configuredPlannerObserved": True, "modelTurnObserved": True,
+            }
             path.write_text(json.dumps(base))
-            harness.validate_evidence(path, require_live=True)
+            harness.validate_evidence(path, config_path=config_path, require_live=True)
             base["fixtureSignals"] = ["simulated-audio"]
             path.write_text(json.dumps(base))
             with self.assertRaisesRegex(RuntimeError, "fixture"):
-                harness.validate_evidence(path, require_live=True)
+                harness.validate_evidence(path, config_path=config_path, require_live=True)
             base["fixtureSignals"] = []
             base["realScreenFrameCaptured"] = False
             path.write_text(json.dumps(base))
             with self.assertRaisesRegex(RuntimeError, "real E2E evidence incomplete"):
-                harness.validate_evidence(path, require_live=True)
+                harness.validate_evidence(path, config_path=config_path, require_live=True)
+
+    def test_evidence_is_bound_to_context_permissions_and_real_drivers(self):
+        harness = load_script()
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder) / "isolated"
+            config_path, _ = harness.prepare_workspace(workspace, preflight=False, timeout=60)
+            config = json.loads(config_path.read_text())
+            path = workspace / "evidence.json"
+            evidence = {
+                "schemaVersion": 1, "runID": config["runID"], "outcome": "passed",
+                "provenance": "production-real", "blocker": None, "fixtureSignals": [],
+                "appBundleID": "dev.canopy.Canopy", "appExecutable": "Canopy",
+                "targetBundle": config["expectedTargetBundle"], "plannerIsLocalNoCost": True,
+                "microphonePermission": True, "screenPermission": True,
+                "accessibilityPermission": True, "inputMonitoringPermission": True,
+                "operatorPresent": True, "microphoneDriver": "av-audio-engine",
+                "screenDriver": "screen-capture-kit", "realMicrophoneStarted": True,
+                "realScreenFrameCaptured": True, "disposableTokenObserved": True,
+                "configuredPlannerObserved": True, "modelTurnObserved": True,
+            }
+            mutations = (
+                ("runID", str(uuid.uuid4()), "runID"),
+                ("targetBundle", "example.fixture", "target bundle"),
+                ("inputMonitoringPermission", False, "permission missing"),
+                ("microphoneDriver", "offline-submitted", "driver provenance"),
+                ("screenDriver", "unknown", "driver provenance"),
+            )
+            for key, value, message in mutations:
+                with self.subTest(key=key):
+                    changed = dict(evidence)
+                    changed[key] = value
+                    path.write_text(json.dumps(changed))
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        harness.validate_evidence(path, config_path=config_path, require_live=True)
+
+    def test_preflight_is_explicitly_non_capture(self):
+        harness = load_script()
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder) / "isolated"
+            config_path, _ = harness.prepare_workspace(workspace, preflight=True, timeout=60)
+            config = json.loads(config_path.read_text())
+            evidence = {
+                "schemaVersion": 1, "runID": config["runID"], "outcome": "preflightPassed",
+                "provenance": "preflight-no-capture", "blocker": None, "fixtureSignals": [],
+                "appBundleID": "dev.canopy.Canopy", "appExecutable": "Canopy",
+                "targetBundle": config["expectedTargetBundle"], "microphonePermission": True,
+                "screenPermission": True, "accessibilityPermission": True,
+                "inputMonitoringPermission": True,
+            }
+            path = workspace / "evidence.json"
+            path.write_text(json.dumps(evidence))
+            harness.validate_evidence(path, config_path=config_path, require_live=False)
+            evidence["provenance"] = "production-real"
+            path.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(RuntimeError, "capture did not run"):
+                harness.validate_evidence(path, config_path=config_path, require_live=False)
 
 
 if __name__ == "__main__":

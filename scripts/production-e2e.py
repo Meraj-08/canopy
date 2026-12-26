@@ -58,28 +58,72 @@ def prepare_workspace(path: Path, *, preflight: bool, timeout: int) -> tuple[Pat
     return config_path, token
 
 
-def validate_evidence(path: Path, *, require_live: bool) -> dict:
+def load_expected_context(config_path: Path, evidence_path: Path) -> dict:
+    config_path = config_path.expanduser().resolve()
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if config.get("schemaVersion") != 1:
+        raise RuntimeError("unsupported or missing configuration schema")
+    try:
+        configured_run_id = str(uuid.UUID(str(config.get("runID", ""))))
+    except ValueError as error:
+        raise RuntimeError("configuration runID is not a UUID") from error
+    workspace = Path(config.get("workspace", "")).expanduser().resolve()
+    if config_path.parent != workspace:
+        raise RuntimeError("configuration is not directly inside its isolated workspace")
+    configured_evidence = Path(config.get("evidencePath", "")).expanduser().resolve()
+    if configured_evidence != evidence_path.expanduser().resolve() or configured_evidence.parent != workspace:
+        raise RuntimeError("evidence path does not match the isolated configuration")
+    marker = (workspace / MARKER).read_text(encoding="utf-8").strip()
+    if marker.lower() != configured_run_id.lower():
+        raise RuntimeError("workspace marker does not match configured runID")
+    if config.get("expectedTargetBundle") != EXPECTED_BUNDLE:
+        raise RuntimeError("configuration target bundle is not the isolated TextEdit target")
+    return config
+
+
+def validate_evidence(path: Path, *, config_path: Path, require_live: bool) -> dict:
+    config = load_expected_context(config_path, path)
+    if bool(config.get("preflightOnly")) != (not require_live):
+        raise RuntimeError("requested evidence mode does not match the isolated configuration")
     evidence = json.loads(path.read_text(encoding="utf-8"))
     if evidence.get("schemaVersion") != 1:
         raise RuntimeError("unsupported or missing evidence schema")
-    if evidence.get("provenance") != "production-real":
-        raise RuntimeError("evidence is not labeled production-real")
+    if str(evidence.get("runID", "")).lower() != str(config["runID"]).lower():
+        raise RuntimeError("evidence runID does not match the isolated configuration")
+    if evidence.get("targetBundle") != config["expectedTargetBundle"]:
+        raise RuntimeError("evidence target bundle does not match the isolated configuration")
+    if evidence.get("appBundleID") != "dev.canopy.Canopy" or evidence.get("appExecutable") != "Canopy":
+        raise RuntimeError("evidence does not identify the production Canopy application")
     if evidence.get("fixtureSignals"):
         raise RuntimeError(f"fixture evidence rejected: {evidence['fixtureSignals']}")
     if evidence.get("blocker"):
         raise RuntimeError(evidence["blocker"])
+    permissions = (
+        "microphonePermission", "screenPermission", "accessibilityPermission",
+        "inputMonitoringPermission",
+    )
+    denied = [name for name in permissions if evidence.get(name) is not True]
+    if denied:
+        raise RuntimeError(f"required production permission missing: {', '.join(denied)}")
     if require_live:
         required = (
-            "plannerIsLocalNoCost", "microphonePermission", "screenPermission",
-            "accessibilityPermission", "operatorPresent", "realMicrophoneStarted",
+            "plannerIsLocalNoCost", "operatorPresent", "realMicrophoneStarted",
             "realScreenFrameCaptured", "disposableTokenObserved",
             "configuredPlannerObserved", "modelTurnObserved",
         )
         missing = [name for name in required if evidence.get(name) is not True]
-        if evidence.get("outcome") != "passed" or evidence.get("appExecutable") != "Canopy" or missing:
+        if evidence.get("provenance") != "production-real":
+            raise RuntimeError("live evidence is not derived as production-real")
+        drivers = (evidence.get("microphoneDriver"), evidence.get("screenDriver"))
+        if drivers != ("av-audio-engine", "screen-capture-kit"):
+            raise RuntimeError(f"runtime driver provenance is unknown or non-production: {drivers}")
+        if evidence.get("outcome") != "passed" or missing:
             raise RuntimeError(f"real E2E evidence incomplete: {', '.join(missing) or evidence.get('outcome')}")
-    elif evidence.get("outcome") != "preflightPassed":
-        raise RuntimeError(f"preflight did not pass: {evidence.get('outcome')}")
+    else:
+        if evidence.get("provenance") != "preflight-no-capture":
+            raise RuntimeError("preflight evidence must explicitly state that capture did not run")
+        if evidence.get("outcome") != "preflightPassed":
+            raise RuntimeError(f"preflight did not pass: {evidence.get('outcome')}")
     return evidence
 
 
@@ -113,7 +157,7 @@ def execute(args: argparse.Namespace, *, preflight: bool) -> int:
         evidence_path = args.workspace.resolve() / "evidence.json"
         if not evidence_path.is_file():
             raise RuntimeError(f"Canopy exited without evidence (status {process.returncode})")
-        evidence = validate_evidence(evidence_path, require_live=not preflight)
+        evidence = validate_evidence(evidence_path, config_path=config, require_live=not preflight)
         print(json.dumps({
             "outcome": evidence["outcome"],
             "provenance": evidence["provenance"],
@@ -139,11 +183,12 @@ def main() -> int:
         child.add_argument("--timeout", type=int, default=120)
     check = subparsers.add_parser("check")
     check.add_argument("evidence", type=Path)
+    check.add_argument("--config", type=Path, required=True)
     check.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "check":
-            validate_evidence(args.evidence, require_live=not args.preflight)
+            validate_evidence(args.evidence, config_path=args.config, require_live=not args.preflight)
             print("evidence valid")
             return 0
         return execute(args, preflight=args.command == "preflight")
