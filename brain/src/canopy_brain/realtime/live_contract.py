@@ -24,6 +24,11 @@ class LiveScope:
     display_id: int | None
     provider: str
 
+    @property
+    def complete(self) -> bool:
+        """Two scopes that miss the same field are not proof of the same window. Never reuse those."""
+        return bool(self.app_id and self.task_id and self.scope_id and self.window_id and self.display_id)
+
 
 @dataclass(frozen=True, slots=True)
 class LivePicture:

@@ -34,6 +34,7 @@ from .protocol import ExecutionMode
 from .providers import BudgetGuard, DEFAULT_KEY_ENVS, ProviderSpec, parse_provider_spec
 from .egress.policy import EgressViolation
 from .subscription import bridge
+from .realtime.live_contract import LIVE_PROVIDER
 from .qualification import (
     evaluate_qualification_payload,
     format_measurement_markdown,
@@ -541,6 +542,8 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--provider")
     p_serve.add_argument("--max-cost", type=_max_cost, default=2.0, help="Estimated USD budget for this server")
     p_serve.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
+    p_serve.add_argument("--live", choices=[LIVE_PROVIDER], default=None,
+                         help="Let an opted-in app session keep one hosted live view of the shared window. May cost money.")
 
     p_run.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
     p_serve.add_argument("--decider-allow-plan-age", action="store_true",
@@ -743,6 +746,7 @@ def main(argv: list[str] | None = None) -> int:
                 subscription_allow_cloud=args.subscription_allow_cloud,
                 subscription_allow_fallback=args.subscription_allow_fallback,
                 subscription_provider_billing=args.subscription_provider_billing,
+                live_provider=args.live,
             )
         except ValueError as exc:
             parser.error(str(exc))

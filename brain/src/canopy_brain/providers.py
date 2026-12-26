@@ -18,6 +18,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, AsyncIterator
@@ -253,6 +254,7 @@ def compute_route_digest(
     subscription_allow_cloud: bool = False,
     subscription_allow_fallback: bool = False,
     subscription_provider_billing: str | None = None,
+    live_provider: str | None = None,
 ) -> str:
     """Deterministic SHA-256 digest of the effective routing and budget configuration."""
     payload = {
@@ -277,6 +279,8 @@ def compute_route_digest(
         payload["subscription_allow_fallback"] = subscription_allow_fallback
         if subscription_provider_billing:
             payload["subscription_provider_billing"] = subscription_provider_billing
+    if live_provider:
+        payload["live_provider"] = live_provider
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -1293,6 +1297,20 @@ class ModelRouter:
         self.subscription_provider_billing = specs[0].vendor if managed_billing else None
         if self._task_route.get() is not None:
             self._task_route.set(0)
+
+    def for_conversation(self, snapshot: Callable[[], object]) -> ModelRouter:
+        """The same models, limits and notes tie, for a question asked while a task is planning.
+
+        Its connections, timing and failures stay its own, so a question cannot disturb the
+        task's next step. The caller closes its connections.
+        """
+        router = copy(self)
+        router.adapters = [build_adapter(a.spec, egress=self.egress, transport=a.transport) for a in self.adapters]
+        router._circuits = {spec.full_name: _CircuitState() for spec in self.specs}
+        router.last_timing = None
+        router.before_planner_turn = router.on_planner_success = None
+        router.subscription_snapshot = snapshot
+        return router
 
     def close_connections(self) -> list[asyncio.Task]:
         """No open model connection outlives Stop, sign-out or a change of model."""

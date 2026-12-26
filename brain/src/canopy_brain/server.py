@@ -12,6 +12,7 @@ import asyncio
 from copy import deepcopy
 import hmac
 import math
+import os
 import re
 import time
 import uuid
@@ -41,6 +42,9 @@ from .instant import InstantMatch, direct_request, match_instant_command, only_r
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop, split_wake_prefix
 from .live import LiveConfig, LiveSession, LiveState
+from .realtime.live import MAX_QUESTION_CHARS, LiveBridge
+from .realtime.live_contract import LIVE_CAPABILITY, LIVE_PROVIDER, LivePicture
+from .realtime.hosted import connect_hosted
 from .realtime.hints import DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
     HINTS_CAPABILITY,
@@ -257,6 +261,9 @@ class BrainSession:
         self.vision = VisualMemory()
         self.action_vision_enabled = False
         self.action_vision: ActionVision | None = None
+        # Only after the user turns on live view. Display and advice, never control.
+        self.live_bridge: LiveBridge | None = None
+        self.live_provider: str | None = None  # The route this launch may use. Part of its digest.
         self.mic_authorized: bool = False
         self.screen_authorized: bool = False
         self.window_shared = False  # For guidance only. Never grants access to an observation.
@@ -426,12 +433,15 @@ class BrainSession:
             subscription_allow_cloud=self.router.subscription_allow_cloud,
             subscription_allow_fallback=self.router.subscription_allow_fallback,
             subscription_provider_billing=self.router.subscription_provider_billing,
+            live_provider=self.live_provider,
         )
         return self.decider.config.route_digest(base)
 
     def stop_all(self) -> None:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
         self.stopped = True
+        if self.live_bridge:
+            self.live_bridge.revoke("session_stopped")
         for producer in self.planner_producers:
             producer.cancel()
         self.router.close_connections()
@@ -541,6 +551,8 @@ class BrainSession:
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
+        if self.live_bridge:
+            self.live_bridge.revoke(reason)
         if self.action_vision:
             self.action_vision.cancel()
         self.selections = ()
@@ -569,6 +581,8 @@ class BrainSession:
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
+        if self.live_bridge:
+            self.live_bridge.revoke(reason)
         if self.action_vision:
             self.action_vision.cancel()
         self.selections = ()
@@ -808,6 +822,8 @@ class BrainSession:
             if scope:
                 self.vision.remember(seq=frame.seq, ts=frame.ts, jpeg=frame.payload, scope=scope,
                                      now=time.monotonic(), later=False, directives=observed_directives(self)[0])
+                if self.live_bridge:
+                    self.live_bridge.show(LivePicture(frame.seq, frame.ts, frame.payload))
             return {"kind": "screen_frame", "seq": frame.seq, "bytes": len(frame.payload)}
         return {"kind": frame.kind.name.lower(), "seq": frame.seq, "bytes": len(frame.payload)}
 
@@ -860,6 +876,8 @@ class BrainSession:
         self.latest_frame_jpeg = frame.payload
         self.vision.remember(seq=frame.seq, ts=frame.ts, jpeg=frame.payload, scope=self._vision_scope(),
                              now=time.monotonic(), later=True, directives=observed_directives(self)[0])
+        if self.live_bridge:
+            self.live_bridge.show(LivePicture(frame.seq, frame.ts, frame.payload))
         return None
 
     def _make_trace(
@@ -1901,8 +1919,16 @@ class CanopyBrainServer:
         subscription_allow_fallback: bool = False,
         subscription_provider_billing: str | None = None,
         realtime_hints_connector: Any | None = None,
+        live_provider: str | None = None,
+        live_connector: Any = connect_hosted,
         legacy_placeholder: bool = False,
     ) -> None:
+        if live_provider is not None and (
+                live_provider != LIVE_PROVIDER or local_only or host not in LOOPBACK_HOSTS
+                or not owner_token or len(owner_token) < 32 or any(c.isspace() for c in owner_token)):
+            raise ValueError(f"Live view requires {LIVE_PROVIDER} and an authenticated loopback server")
+        self.live_provider = live_provider
+        self.live_connector = live_connector
         self.host = host
         self.port = port
         self.providers = providers or []
@@ -2019,6 +2045,7 @@ class CanopyBrainServer:
         )
         session.mic_authorized = data.get("mic_authorized") is True
         session.screen_authorized = data.get("screen_authorized") is True
+        session.live_provider = self.live_provider
         expected_digest = data.get("expected_route_digest")
         digest = session.route_digest()
         # Older clients pin the placeholder digest. Check all privacy and budget
@@ -2080,6 +2107,20 @@ class CanopyBrainServer:
                     if ACTION_VISION in requested:
                         session.action_vision_enabled = True
                         reply["capabilities"].append(ACTION_VISION)
+                    # Off unless this launch and this connection both carry the user's choice.
+                    if (self.live_provider and LIVE_CAPABILITY in requested and data.get("live_consent") is True
+                            and "budget.reserve.v1" in requested and not session.local_only
+                            and mode == ExecutionMode.DRIVE and session.safety.drive_consent
+                            and session.router.specs and session.router.specs[0].vendor == "openai"
+                            and os.environ.get("OPENAI_API_KEY")):
+                        async def emit_live(kind: str, body: dict[str, Any]) -> None:
+                            await websocket.send(Envelope(kind, body, session=session.session_id).to_json())
+
+                        session.live_bridge = LiveBridge(session, emit_live, provider=self.live_provider,
+                                                         connector=self.live_connector)
+                        session.vision.on_clear = session.live_bridge.drifted
+                        reply["capabilities"].append(LIVE_CAPABILITY)
+                        reply["live_provider"] = self.live_provider
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
                         and "budget.reserve.v1" in requested):
                     reply["capabilities"].append("budget.reserve.v1")
@@ -2623,6 +2664,8 @@ class CanopyBrainServer:
             screen_binding = None
             session.latest_frame_jpeg = None
             session.vision.clear()
+            if session.live_bridge:
+                session.live_bridge.revoke("paused")
             if idle_switch and not idle_switch.done():
                 idle_switch.cancel()
             task = next(reversed(session.tasks.values()), None)
@@ -2980,6 +3023,10 @@ class CanopyBrainServer:
             session.latest_frame_seq = 0
             jobs.update(session.router.close_connections())
             live_stop = reason in ("live.stop", "voice_stop")
+            if session.live_bridge:
+                session.live_bridge.revoke(reason)
+                if not live_stop:
+                    jobs.add(asyncio.create_task(session.live_bridge.close()))
             if session.pending_effect and live_stop:
                 written_reply = "Stopped. An action may have reached the desktop. Check it before repeating."
             if live_stop:
@@ -3484,6 +3531,16 @@ class CanopyBrainServer:
                         if not route_required and "voice_route" not in env.data:
                             # Also runs if Stop cancels the task before its first instruction.
                             preparation.add_done_callback(release_legacy_preparation)
+                elif env.type == "realtime.say":
+                    # A question about the running task. It is never a command and cannot start one.
+                    identifier, text = env.data.get("id"), env.data.get("text")
+                    if (session.live_bridge is None or env.session != session.session_id or session.stopped
+                            or set(env.data) != {"id", "text"} or not isinstance(identifier, str)
+                            or not 0 < len(identifier) <= 64 or not isinstance(text, str)
+                            or not text.strip() or len(text) > MAX_QUESTION_CHARS):
+                        await emit("error", {"code": "live_unavailable", "message": "Pip cannot answer that right now"})
+                    else:
+                        session.live_bridge.ask(identifier, text.strip())
                 elif env.type == "realtime.hints.start":
                     if env.session != session.session_id:
                         await emit_hints_error("unauthorized", "Session mismatch for realtime hints.")

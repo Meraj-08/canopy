@@ -1014,10 +1014,18 @@ async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, reda
             finally:
                 direct_only.reset(token)
         else:
-            outcome = await _run_live_plan(
-                session, task, goal, redactions, max_turns, deadline, admission_ns, resuming,
-                speech_start_ns=speech_start_ns, preliminary_receipts=preliminary_receipts,
-            )
+            # A resumed task starts a new live conversation. Nothing carries over from the old one.
+            bridge = session.live_bridge
+            if bridge:
+                bridge.begin(task)
+            try:
+                outcome = await _run_live_plan(
+                    session, task, goal, redactions, max_turns, deadline, admission_ns, resuming,
+                    speech_start_ns=speech_start_ns, preliminary_receipts=preliminary_receipts,
+                )
+            finally:
+                if bridge:
+                    bridge.end()
     finally:
         task.active_seconds += asyncio.get_running_loop().time() - started
         session.tracked_observations = tracked
