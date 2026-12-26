@@ -119,6 +119,28 @@ class VoiceLanguageQualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "evidence_validated"):
             voice_trial_from_dict({**base, "evidence_validated": 1})
 
+    def test_noise_environment_alias_maps_to_canonical_noisy_cohort(self):
+        rows = [
+            VoiceTrial(
+                sample_id=f"{lang}-noise-1",
+                speaker_id="fixture-speaker",
+                language=lang,
+                environment="noise",
+                reference_text="open Notes",
+                transcript_text="open Notes",
+                intent_correct=True,
+                target_correct=True,
+            )
+            for lang in ("en", "hi", "mixed")
+        ]
+        report = evaluate_voice_cohorts(rows)
+        self.assertEqual(report.status, "insufficient_data")
+        self.assertEqual(report.real_speaker_count, 0)
+        self.assertIn("en/noisy", report.cohorts)
+        self.assertIn("hi/noisy", report.cohorts)
+        self.assertIn("hinglish/noisy", report.cohorts)
+        self.assertEqual(report.missing_required_cohorts, ["en/quiet", "hi/quiet", "hinglish/quiet"])
+
 
 if __name__ == "__main__":
     unittest.main()

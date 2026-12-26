@@ -444,18 +444,61 @@ def cmd_status(args: argparse.Namespace) -> int:
         if kind in by_kind:
             by_kind[kind] += 1
 
+    consented = sorted(
+        s for s, info in consent.get("speakers", {}).items() if isinstance(info, dict) and info.get("agreed") is True
+    )
+    consented_set = set(consented)
+    required_cohorts = [f"{lang}/{env}" for lang in ("en", "hi", "hinglish") for env in ("quiet", "noisy")]
+    cohort_clips = {cohort: 0 for cohort in required_cohorts}
+    cohort_consented_speakers: dict[str, set[str]] = {cohort: set() for cohort in required_cohorts}
+    for clip in clips:
+        lang = str(clip.get("language", "")).strip().lower()
+        cond = str(clip.get("acoustic_condition", "")).strip().lower()
+        if cond == "noise":
+            cond = "noisy"
+        cohort_key = f"{lang}/{cond}"
+        if cohort_key in cohort_clips:
+            cohort_clips[cohort_key] += 1
+            speaker_id = str(clip.get("speaker_id", "")).strip()
+            if speaker_id and speaker_id in consented_set:
+                cohort_consented_speakers[cohort_key].add(speaker_id)
+    missing_cohorts = [cohort for cohort in required_cohorts if cohort_clips[cohort] == 0]
+    required_speakers = 10
+    blockers: list[str] = []
+    if not consented:
+        blockers.append("no consented real speakers")
+    if len(consented) < required_speakers:
+        blockers.append(f"consented speaker count {len(consented)} < {required_speakers}")
+    if missing_cohorts:
+        blockers.append(f"missing required cohorts: {', '.join(missing_cohorts)}")
+    # Recorded clips in this manifest are not independently validated real-speaker evidence yet.
+    blockers.append("manifest clips are unvalidated (evidence_validated=false)")
+
     corpus_lang = {lang: sum(1 for r in corpus.values() if r["language"] == lang) for lang in ("en", "hi", "hinglish")}
     summary = {
         "store_dir": str(store_dir),
         "outside_git": True,
-        "consented_speakers": sorted(
-            s for s, info in consent.get("speakers", {}).items() if isinstance(info, dict) and info.get("agreed") is True
-        ),
+        "consented_speakers": consented,
         "total_clips": len(clips),
         "by_language": by_lang,
         "corpus_prompts_by_language": corpus_lang,
         "by_condition": by_condition,
         "by_kind": by_kind,
+        "qualification_readiness": {
+            "consented_speaker_count": len(consented),
+            "validated_real_speaker_count": 0,
+            "required_speakers": required_speakers,
+            "by_cohort": {
+                cohort: {
+                    "clips": cohort_clips[cohort],
+                    "consented_speakers": len(cohort_consented_speakers[cohort]),
+                }
+                for cohort in required_cohorts
+            },
+            "missing_cohorts": missing_cohorts,
+            "ready_for_qualification": False,
+            "blockers": blockers,
+        },
     }
     if args.format == "json":
         json.dump(summary, sys.stdout, indent=2)
@@ -467,6 +510,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"by_language: {summary['by_language']} (corpus prompts: {summary['corpus_prompts_by_language']})")
         print(f"by_condition: {summary['by_condition']}")
         print(f"corrections: {by_kind['correction']}, stop: {by_kind['interruption']}")
+        print(f"validated_real_speakers: 0/{required_speakers} | missing_cohorts: {', '.join(missing_cohorts) or 'none'}")
+        print(f"blockers: {'; '.join(blockers)}")
     return 0
 
 
