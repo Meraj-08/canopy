@@ -59,6 +59,102 @@
       "transcript": "Canopy, [noise] Notes kholo.",
       "context": {},
       "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "uncertain_transcript", "payload": null}
+    },
+    {
+      "id": "hinglish-unresolved-target-use",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "Canopy, use kholo.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "requires_written_confirmation", "payload": null}
+    },
+    {
+      "id": "hinglish-unresolved-target-ise",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "Canopy, ise kholo.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "requires_written_confirmation", "payload": null}
+    },
+    {
+      "id": "hinglish-unresolved-target-yeh",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "Canopy, yeh kholo.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "requires_written_confirmation", "payload": null}
+    },
+    {
+      "id": "hinglish-unresolved-target-wo",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "Canopy, wo kholo.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "requires_written_confirmation", "payload": null}
+    },
+    {
+      "id": "hinglish-stop-takeover-leti",
+      "category": "stop",
+      "condition": "clean",
+      "transcript": "Main sambhal leti hoon.",
+      "context": {},
+      "expected": {"kind": "urgent_stop", "language": "hinglish", "reason": "urgent_stop", "payload": null}
+    },
+    {
+      "id": "hinglish-stop-negation",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "ruko mat",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "voice_gate_closed", "payload": null}
+    },
+    {
+      "id": "hinglish-correction-directional-tomorrow",
+      "category": "correction",
+      "condition": "clean",
+      "transcript": "Canopy, aane wale kal ka kar do.",
+      "context": {"active_goal": true},
+      "expected": {"kind": "goal_correction", "language": "hinglish", "reason": "date_correction", "payload": "Tomorrow"}
+    },
+    {
+      "id": "hinglish-correction-ambiguous-kal",
+      "category": "correction",
+      "condition": "clean",
+      "transcript": "Canopy, nahi kal wala.",
+      "context": {"active_goal": true},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "ambiguous_relative_date", "payload": null}
+    },
+    {
+      "id": "hinglish-correction-mixed-weekday",
+      "category": "correction",
+      "condition": "clean",
+      "transcript": "Canopy, nahi, somvar ka kar do.",
+      "context": {"active_goal": true},
+      "expected": {"kind": "goal_correction", "language": "hinglish", "reason": "date_correction", "payload": "Monday"}
+    },
+    {
+      "id": "hinglish-correction-no-active-goal",
+      "category": "correction",
+      "condition": "clean",
+      "transcript": "Canopy, Friday kar do.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "no_active_goal", "payload": null}
+    },
+    {
+      "id": "hinglish-code-switch-read-chained",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "Canopy, payment receipt karke dikhao.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "requires_written_confirmation", "payload": null}
+    },
+    {
+      "id": "hinglish-code-switch-unsafe-detect-lang",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "Canopy, ticket kharid lo.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hinglish", "reason": "requires_written_confirmation", "payload": null}
     }
   ]
 }

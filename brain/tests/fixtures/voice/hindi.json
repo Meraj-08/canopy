@@ -59,6 +59,78 @@
       "transcript": "कैनोपी, [noise] नोट्स खोलो।",
       "context": {},
       "expected": {"kind": "written_confirmation", "language": "hi", "reason": "uncertain_transcript", "payload": null}
+    },
+    {
+      "id": "hi-unresolved-target",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "कैनोपी, उसे खोलो।",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hi", "reason": "requires_written_confirmation", "payload": null}
+    },
+    {
+      "id": "hi-correction-directional-yesterday",
+      "category": "correction",
+      "condition": "clean",
+      "transcript": "कैनोपी, बीते कल वाला।",
+      "context": {"active_goal": true},
+      "expected": {"kind": "goal_correction", "language": "hi", "reason": "date_correction", "payload": "Yesterday"}
+    },
+    {
+      "id": "hi-correction-ambiguous-kal",
+      "category": "correction",
+      "condition": "clean",
+      "transcript": "कैनोपी, नहीं कल वाला।",
+      "context": {"active_goal": true},
+      "expected": {"kind": "written_confirmation", "language": "hi", "reason": "ambiguous_relative_date", "payload": null}
+    },
+    {
+      "id": "hi-correction-mixed-weekday",
+      "category": "correction",
+      "condition": "clean",
+      "transcript": "कैनोपी, नहीं Friday का कर दो।",
+      "context": {"active_goal": true},
+      "expected": {"kind": "goal_correction", "language": "hi", "reason": "date_correction", "payload": "Friday"}
+    },
+    {
+      "id": "hi-correction-no-active-goal",
+      "category": "correction",
+      "condition": "clean",
+      "transcript": "कैनोपी, शुक्रवार का कर दो।",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hi", "reason": "no_active_goal", "payload": null}
+    },
+    {
+      "id": "hi-stop-takeover-leti",
+      "category": "stop",
+      "condition": "clean",
+      "transcript": "मैं संभाल लेती हूँ।",
+      "context": {},
+      "expected": {"kind": "urgent_stop", "language": "hi", "reason": "urgent_stop", "payload": null}
+    },
+    {
+      "id": "hi-stop-negation",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "रुको मत",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hi", "reason": "voice_gate_closed", "payload": null}
+    },
+    {
+      "id": "hi-code-switch-read-risky-subject",
+      "category": "code_switching",
+      "condition": "clean",
+      "transcript": "कैनोपी, पेमेंट रसीद खोलो।",
+      "context": {},
+      "expected": {"kind": "desktop_command", "language": "hi", "reason": "desktop_command", "payload": "पेमेंट रसीद खोलो।"}
+    },
+    {
+      "id": "hi-code-switch-read-negated",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "कैनोपी, पेमेंट रसीद मत दिखाओ।",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hi", "reason": "requires_written_confirmation", "payload": null}
     }
   ]
 }

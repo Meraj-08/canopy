@@ -16,7 +16,9 @@ HINGLISH_MARKERS = frozenset(
         "isme", "pe", "mein", "aur", "se", "ko", "nahi", "nahin", "haan", "theek",
         "abhi", "mat", "kal", "parso", "parson", "aaj", "wala", "wali", "darasal",
         "neeche", "upar", "kijiye", "sambhal", "sambhalta", "sambhalti",
-        "chhod", "chhodo", "bas", "sunna", "rukiye", "rokiye", "hun",
+        "chhod", "chhodo", "bas", "sunna", "rukiye", "rokiye", "hun", "hoon",
+        "leta", "leti", "kharid", "khareed", "bhej", "bhejo", "dabao", "daba",
+        "ispe", "uspe", "isko", "usko",
     }
 )
 
@@ -57,12 +59,14 @@ _URGENT_STOP = re.compile(
     r"chhod do|chhodo|chhod|bas kar|bas karo|mat kar|mat karo|"
     r"sunna band karo|sunna band kar do|"
     r"main sambhal lunga|main sambhal lungi|main sambhalta hoon|main sambhalta hun|main sambhalti hoon|"
+    r"main sambhal leta hoon|main sambhal leta hun|main sambhal leti hoon|main sambhal leti hun|"
     r"स्टॉप|कैंसल|कैंसल करो|"
     r"रोको|रोको रोको|रुको|रुको रुको|रुक जा|रुक जाओ|रोक दो|रोक दीजिए|रुकिए|"
     r"बंद करो|बंद कर दो|बन्द करो|बन्द कर दो|बंद कीजिए|बन्द कीजिए|रद्द करो|रद करो|"
     r"छोड़ दो|छोड़ो|छोड़|बस कर|बस करो|मत करो|"
     r"सुनना बंद करो|सुनना बंद कर दो|सुनना बन्द करो|सुनना बन्द कर दो|"
-    r"मैं संभाल लूँगा|मैं संभाल लूंगा|मैं संभाल लूँगी|मैं संभालता हूँ|मैं संभालता हूं|मैं संभालती हूँ)"
+    r"मैं संभाल लूँगा|मैं संभाल लूंगा|मैं संभाल लूँगी|मैं संभालता हूँ|मैं संभालता हूं|मैं संभालती हूँ|"
+    r"मैं संभाल लेता हूँ|मैं संभाल लेता हूं|मैं संभाल लेती हूँ|मैं संभाल लेती हूं)"
     r"(?:[ ,]+(?:now|please|अभी|abhi))?",
     re.I,
 )
@@ -198,7 +202,13 @@ def correction_date(text: str) -> str | None:
     cleaned = " ".join(text.casefold().replace("’", "'").split()).rstrip(".!।")
     if dir_match := _DIRECTIONAL_CORRECTION_RE.fullmatch(cleaned):
         body = dir_match.group("body").strip()
-        if dir_match["lead"] or dir_match["use"] or dir_match["suffix"]:
+        has_dir_cue = bool(
+            dir_match["lead"]
+            or dir_match["use"]
+            or dir_match["suffix"]
+            or re.search(r"\s+(?:वाला|वाली|का|की|के|wala|wali|waala|ka|ki|ke)$", body, re.I)
+        )
+        if has_dir_cue:
             for pat, resolved in _DIRECTIONAL_RELATIVE_DATES:
                 if pat.fullmatch(body):
                     return resolved
