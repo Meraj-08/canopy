@@ -346,6 +346,22 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         summary = bench.summarize([row])
         self.assertEqual((summary["run"], summary["harness_errors"]), (0, 1))
 
+    async def test_fixture_only_preserves_reader_and_records_approval_attempts(self):
+        task = TASKS["compose-with-controls"]
+        app = MemoryApp(task)
+        setup = bench.Setup({CHROME: mock.Mock()}, check_foreground=False)
+        with (mock.patch.object(bench, "RealWorld", return_value=app),
+              mock.patch.object(bench, "Reader", return_value=app),
+              mock.patch.object(bench, "front_pid", side_effect=AssertionError("desktop access")) as front):
+            result = await bench.run_one(task, "Canopy", setup)
+        front.assert_not_called()
+        self.assertTrue(result["verified"], result)
+        self.assertIsNotNone(result["seconds"]["verified"])
+        self.assertEqual(result["foreground"], dict(checks=0, taken=None))
+        self.assertIsNone(bench.summarize([result])["foreground_taken"])
+        self.assertEqual(result["questions"], 4)
+        self.assertEqual(result["attempts"], [dict(kind="ax_press", approved=True, ran=True, refused=None)] * 4)
+
 
 def row(product, number, verified=True, ended=1.0, **changes):
     seconds = dict(first_input=0.1, verified=ended if verified else None, ended=ended, interrupt_to_end=None, correction_to_input=None)
@@ -413,6 +429,8 @@ class ReportTests(unittest.TestCase):
     def test_a_foreground_that_was_never_checked_is_not_a_zero(self):
         report = self.report([row("Canopy", 1), row("Freefall", 1, foreground=dict(checks=0, taken=False))])
         self.assertIn("| 0 (1 not checked) |", bench.markdown(report))
+        skipped = self.report([row("Canopy", 1, foreground=dict(checks=0, taken=None))])
+        self.assertIn("| unmeasured |", bench.markdown(skipped))
 
     def test_schedule_is_repeatable_and_takes_turns_going_first(self):
         tasks = bench.TASKS[:4]

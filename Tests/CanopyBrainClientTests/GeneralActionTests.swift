@@ -160,15 +160,16 @@ struct GeneralActionTests {
         #expect(app.writes == 1 && !result.verified && result.dispatchCertainty == .dispatched)
     }
 
-    @Test func stopDuringPressIdentityScanDoesNotAskOrRetry() async throws {
+    @Test(arguments: ["ax_press", "click", "ax_set", "type", "select"], [true, false])
+    func stopDuringIdentityScanDoesNotAskOrRetry(kind: String, incomplete: Bool) async throws {
         let gate = try gate()
         let app = App()
         let risk = ActionRisk.ask("Review press")
         try #require(gate.beginCommand(revision: #require(gate.activeRevision),
                                        expiresAt: Date().timeIntervalSince1970 + 60))
-        let result = await GeneralAction.perform(try action(), authority: gate, risk: risk,
+        let result = await GeneralAction.perform(try action(kind: kind), authority: gate, risk: risk,
             confirm: { app.asked.append($0); return true },
-            identity: .init(before: { gate.revoke(); return nil }, after: { nil }),
+            identity: .init(before: { gate.revoke(); return incomplete ? .incompleteScan : nil }, after: { nil }),
             current: { true }, recheck: { risk },
             write: { app.writes += 1; return .delivered }, effect: { .none }, evidence: "")
         let outcome = gate.endCommand(result)
@@ -176,14 +177,29 @@ struct GeneralActionTests {
         #expect(app.asked.isEmpty && app.writes == 0)
     }
 
-    @Test func movementDuringIdentityScanOnlyAsksForFreshPress() async throws {
+    @Test func expiredPermitAfterIdentityScanDoesNotAskOrRetry() async throws {
         let gate = try gate()
         let app = App()
-        let risk = ActionRisk.drivePress(RiskControl(role: "AXButton", label: "Circle",
-                                                     bundle: "com.google.Chrome", web: true))
+        try #require(gate.beginCommand(revision: #require(gate.activeRevision),
+                                       expiresAt: Date().timeIntervalSince1970 + 60))
+        let result = await GeneralAction.perform(try action(kind: "ax_set", expires: -1), authority: gate,
+            risk: .ask("Review edit"), confirm: { app.asked.append($0); return true },
+            identity: .init(before: { nil }, after: { nil }),
+            current: { true }, recheck: { .ask("Review edit") },
+            write: { app.writes += 1; return .delivered }, effect: { .none }, evidence: "")
+        let outcome = gate.endCommand(result)
+        #expect(outcome.dispatchCertainty == .notSent && !outcome.retryable)
+        #expect(app.asked.isEmpty && app.writes == 0)
+    }
+
+    @Test(arguments: ["ax_press", "click", "ax_set", "type", "select"])
+    func changeDuringIdentityScanOnlyAsksForFreshTarget(kind: String) async throws {
+        let gate = try gate()
+        let app = App()
+        let risk = ActionRisk.ask("Review change")
         for moved in [true, false] {
             app.current = true
-            let command = try action()
+            let command = try action(kind: kind)
             try #require(gate.beginCommand(revision: #require(gate.activeRevision),
                                            expiresAt: Date().timeIntervalSince1970 + 60))
             let result = await GeneralAction.perform(command, authority: gate, risk: risk,
@@ -191,7 +207,7 @@ struct GeneralActionTests {
                 identity: .init(before: { app.current = !moved; return nil }, after: { nil }),
                 current: { app.current }, recheck: { risk },
                 write: { app.writes += 1; return .delivered },
-                effect: { .verified("Circle added") }, evidence: "")
+                effect: { .verified("Change verified") }, evidence: "")
             let outcome = gate.endCommand(result)
             if moved {
                 #expect(outcome.dispatchCertainty == .notSent && outcome.retryable)
