@@ -614,6 +614,10 @@ class FieldEdit:
     value: str
     focus_id: int | None = None
 
+    @property
+    def destination_id(self) -> int | None:
+        return self.field_id if self.field_id is not None else self.focus_id
+
     def matches_receipt(self, row: dict) -> bool:
         targets = row.get("control_literal_ids", ())
         if self.field_id is None:
@@ -646,6 +650,7 @@ def field_assignments(goal: str) -> tuple[list[FieldEdit], bool]:
     clauses = _clauses(goal)
     for index, part in enumerate(clauses):
         part = part.lower()
+        focus_id = None
         if _QUOTED_FOCUS.fullmatch(part):
             continue
         if match := re.fullmatch(
@@ -658,17 +663,20 @@ def field_assignments(goal: str) -> tuple[list[FieldEdit], bool]:
         elif match := re.fullmatch(rf"(?:type|insert) {_LITERAL_ID}", part):
             # Adjacent dictation continues in the preceding destination. An
             # intervening clause may change focus, so never infer across it.
-            field = edits[-1].field_id if edits and edits[-1].clause == index - 1 else None
+            field = None
+            if edits and edits[-1].clause == index - 1:
+                field, focus_id = edits[-1].field_id, edits[-1].focus_id
+            elif index and (focus := _QUOTED_FOCUS.fullmatch(clauses[index - 1])):
+                focus_id = int(focus[1])
             kind, value = K.TYPE, int(match[1])
         else:
             if part and not re.match(r"^(?:leave .+ (?:alone|untouched|unchanged)$|do not |don't |without )", part):
                 exhaustive = False
             continue
-        focus = _QUOTED_FOCUS.fullmatch(clauses[index - 1]) if index and field is None else None
         edits.append(FieldEdit(index, kind, field, value, values[field] if field is not None else None,
-                               values[value], int(focus[1]) if focus else None))
+                               values[value], focus_id))
     # Ordinary dictation without a named field keeps its existing handling.
-    return (edits if any(edit.field is not None or edit.focus_id is not None for edit in edits) else []), exhaustive
+    return (edits if any(edit.destination_id is not None for edit in edits) else []), exhaustive
 
 
 def _matches_parameters(index: int, part: str, row: dict) -> bool:
@@ -761,7 +769,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
     # even if it came before navigation or after the last assignment.
     edits, exhaustive = field_assignments(goal)
     by_clause = {edit.clause: edit for edit in edits}
-    fields = {edit.field_id for edit in edits if edit.field_id is not None}
+    fields = {edit.destination_id for edit in edits if edit.destination_id is not None}
     values = {edit.value_id for edit in edits}
 
     def assignment_write(row):

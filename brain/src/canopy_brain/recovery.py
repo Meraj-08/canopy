@@ -1034,7 +1034,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     assignments, exhaustive = field_assignments(goal)
     edits_by_clause = {edit.clause: edit for edit in assignments}
     focus_bindings = {}
-    named_fields = {edit.field for edit in assignments if edit.field is not None}
+    named_fields = {edit.destination_id for edit in assignments if edit.destination_id is not None}
     presses = explicit_presses(goal)
     cursor = stalled = 0
     allow_advance = not resuming and unconditional_sequence(goal, task.steps)
@@ -1631,7 +1631,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     value = cmd.args.get("value", cmd.args.get("text"))
                     # Bind both halves of each explicit pair without treating
                     # other clauses (e.g. a search prerequisite) as assignments.
-                    checking_assignment = exhaustive or label in named_fields or any(
+                    target_ids = label_literal_ids(goal, label) if label is not None else ()
+                    checking_assignment = exhaustive or not named_fields.isdisjoint(target_ids) or any(
                         value == edit.value for edit in assignments)
                     if checking_assignment:
                         expected_edit = assignments[assignment_index] if assignment_index < len(assignments) else None
@@ -1936,6 +1937,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             task.steps, receipts[-1], expected_edit.clause, edit=expected_edit
                         ):
                             return finish("unverified", "Could not verify the requested field edit.")
+                        following = edits_by_clause.get(expected_edit.clause + 1)
+                        if (expected_edit.focus_id is not None and following
+                                and following.focus_id == expected_edit.focus_id):
+                            focus_bindings[following.clause] = focus_bindings[expected_edit.clause]
                         assignment_index += 1
                         # Preserve unresolved prerequisites for independent review.
                         if expected_edit.clause == cursor:

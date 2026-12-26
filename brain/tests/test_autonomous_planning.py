@@ -160,6 +160,66 @@ class AutonomousPlanningTests(GeneralActFixture):
         self.assertEqual(task["status"], "blocked")
         self.assertEqual(len(self.commands), 1)
 
+    async def test_named_focus_protects_destination_in_mixed_goal(self):
+        tab = button(2, "Profile", "AXTab")
+        self.s.update_elements([button(1, "Memo", "AXTextField"), tab])
+        focused = [button(1, "Memo", "AXTextField", focused=True), tab]
+        goal = 'Focus "Memo" then type "A" then select tab "Profile"'
+        task = await self.run_goal(
+            ['focus #1', 'type "Wrong"', 'type "A"', 'ax_press #2', 'done "checked"', "complete"],
+            [(verified("AX focus matched"), focused), (verified("AX selection replacement matched"), focused),
+             (verified("AX tab selected"), focused)], goal)
+        self.assertEqual([c["kind"] for c in self.commands], ["focus", "type", "ax_press"])
+        self.assertEqual(self.commands[1]["args"]["text"], "A")
+        self.assertEqual(task["status"], "completed", task)
+        focus, typed, selected = self.prompts[-1]["receipts"]
+        wrong = dict(typed, matching_literal_ids=[], matched_steps=[])
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        self.assertFalse((await verify_goal(self.s, goal, [focus, wrong, typed, selected], {}))[0])
+        self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_named_focus_continues_across_adjacent_dictation(self):
+        self.s.update_elements([button(1, "Memo", "AXTextField")])
+        focused = [button(1, "Memo", "AXTextField", focused=True)]
+        moved = [button(2, "Other", "AXTextField", focused=True)]
+        task = await self.run_goal(
+            ['focus #1', 'type "A"'] + ['type "B"'] * 3,
+            [(verified("AX focus matched"), focused), (verified("AX selection replacement matched"), moved)],
+            'Focus "Memo" then type "A" then type "B"')
+        self.assertIn(task["status"], ("stale", "blocked"))
+        self.assertEqual([c["kind"] for c in self.commands], ["focus", "type"])
+
+    async def test_adjacent_dictation_rejects_same_label_different_editor(self):
+        self.s.update_elements([button(1, "Memo", "AXTextField")])
+        focused = [button(1, "Memo", "AXTextField", focused=True)]
+        moved = [AXElement(2, "AXTextField", "Memo", (50, 60, 30, 40), focused=True)]
+        task = await self.run_goal(
+            ['focus #1', 'type "A"'] + ['type "B"'] * 3,
+            [(verified("AX focus matched"), focused), (verified("AX selection replacement matched"), moved)],
+            'Focus "Memo" then type "A" then type "B"')
+        self.assertEqual(task["status"], "blocked")
+        self.assertEqual([c["kind"] for c in self.commands], ["focus", "type"])
+
+    async def test_adjacent_dictation_verifies_both_focused_writes(self):
+        self.s.update_elements([button(1, "Memo", "AXTextField")])
+        focused = [button(1, "Memo", "AXTextField", focused=True)]
+        goal = 'Focus "Memo" then type "A" then type "B"'
+        task = await self.run_goal(
+            ['focus #1', 'type "A"', 'type "B"', 'done "checked"', "complete"],
+            [(verified("AX focus matched"), focused)] + [(verified("AX selection replacement matched"), focused)] * 2,
+            goal)
+        self.assertEqual(task["status"], "completed", task)
+        focus, first, second = self.prompts[-1]["receipts"]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        wrong = dict(second, control_literal_ids=[], focus_literal_ids=[])
+        self.assertFalse((await verify_goal(self.s, goal, [focus, first, wrong], {}))[0])
+        self.s.router.stream_plan.assert_not_awaited()
+
+    def test_adjacent_dictation_inherits_only_current_focus(self):
+        edits, _ = field_assignments(
+            'Focus "Memo" then type "A" then insert "B" then focus "Note" then type "C" then type "D"')
+        self.assertEqual([e.focus_id for e in edits], [0, 0, 3, 3])
+
     async def test_named_focus_binds_following_dictation_before_assignment(self):
         fields = [button(1, "Search", "AXTextField"), button(2, "City", "AXTextField")]
         focused = [button(7, "Search", "AXTextField", focused=True), fields[1]]
