@@ -46,7 +46,8 @@ from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop, split_wake_prefix
 from .live import LiveConfig, LiveSession, LiveState
 from .realtime.live import MAX_QUESTION_CHARS, LiveBridge
-from .realtime.live_contract import LIVE_CAPABILITY, LIVE_PROVIDER, LivePicture
+from .realtime.live_contract import LIVE_CAPABILITY, LIVE_PROVIDER, LivePicture, LiveScope
+from .realtime.planning import LOCAL_PLANNER_CAPABILITY, LocalPlannerSession, PlanningTurn, StaleProposal
 from .realtime.hosted import connect_hosted
 from .realtime.hints import DEFAULT_HINTS_PROVIDER, WRITTEN_PROVIDER, TEXT_HINT_CAPABILITY
 from .realtime import (
@@ -278,7 +279,10 @@ class BrainSession:
         self.vision = VisualMemory()
         self.action_vision_enabled = False
         self.action_vision: ActionVision | None = None
-        # Only after the user turns on live view. Display and advice, never control.
+        # Separate opt-ins. Neither provider can approve or dispatch an action.
+        self.local_planner: LocalPlannerSession | None = None
+        self.local_scope: LiveScope | None = None
+        self.observed_display_id: int | None = None
         self.live_bridge: LiveBridge | None = None
         self.live_provider: str | None = None  # The route this launch may use. Part of its digest.
         self.mic_authorized: bool = False
@@ -373,6 +377,76 @@ class BrainSession:
             provider=provider, redactions={}, frame_included=has_frame,
             target_app=self.active_app, char_count=len(prompt),
         )
+
+    def close_local_planner(self) -> list[asyncio.Task]:
+        self.local_scope = None
+        return self.local_planner.close() if self.local_planner else []
+
+    def planning_turn(self, task: TaskRecord) -> PlanningTurn | None:
+        """Bind the optional source to exactly this admitted planner observation."""
+        local, bridge = self.local_planner, self.live_bridge
+        if local is None and not (bridge and bridge.live):
+            return None
+        router = self.router
+        specs = tuple(router.specs)
+        if local:
+            if not specs or any(not is_local(spec.vendor) for spec in specs):
+                self.close_local_planner()
+                raise StaleProposal
+            names = frozenset(spec.full_name for spec in specs)
+            scope = LiveScope(self.active_app or "", self.observed_window_id, task.task_id,
+                              self.scope_id, self.observed_display_id, specs[0].full_name)
+            if self.local_scope != scope:
+                self.close_local_planner()
+                self.local_scope = scope
+            else:
+                scope = self.local_scope
+        else:
+            # The primary router owns app-note admission and any company tie.
+            scope = bridge.scope()
+            if (not scope or scope.task_id != task.task_id or not bridge.allowed()
+                    or not self.budget.record_spend or current_app_notes.get() or router.notes_company
+                    or router.primary_unavailable or router.primary_price_unknown):
+                return None
+            names = frozenset({bridge.provider})
+            epoch = bridge.epoch
+
+        owner = asyncio.current_task()
+        adapters = router.adapters
+        snapshot = self._subscription_snapshot()
+        binding = self.current_capture_binding()
+        target = self.target_app
+        sharing = self.sharing, self.screen_authorized, self.window_shared
+        frame = self.latest_frame_seq, self.vision.revision
+
+        def current() -> bool:
+            if (owner.cancelling() or self.stopped or task.status != "running"
+                    or not self.general_act or self.mode != ExecutionMode.DRIVE
+                    or not self.safety.drive_consent or not self.tracked_observations
+                    or self.integration_mode != "canopy_uses_planner" or self.pending_effect or self.review
+                    or not scope.complete or self.observation_invalidated.is_set() or not binding.is_actionable
+                    or self._subscription_snapshot() != snapshot or self.current_capture_binding() != binding
+                    or self.target_app != target or (self.sharing, self.screen_authorized, self.window_shared) != sharing
+                    or frame != (self.latest_frame_seq, self.vision.revision)
+                    or self.is_visual_turn_blocked() or challenge_visible(self.elements)
+                    or self.router is not router or router.adapters is not adapters or tuple(router.specs) != specs
+                    or self.observed_window_id != scope.window_id or self.observed_display_id != scope.display_id):
+                return False
+            if local:
+                # An AX-only observation needs no picture grant. Never infer
+                # permission to use pixels from an image requirement alone.
+                return (self.local_planner is local and self.local_scope is scope
+                        and (not self.latest_frame_jpeg or self.screen_authorized and self.window_shared
+                             and self.visual_binding_complete and self.frame_observation == self.observation_id))
+            return (self.live_bridge is bridge and bridge.epoch == epoch and bridge.scope() == scope
+                    and bridge.allowed() and self.budget.record_spend is not None)
+
+        if not current():
+            if local:
+                self.close_local_planner()
+                raise StaleProposal
+            return None
+        return PlanningTurn(local or bridge, scope, names, current)
 
     def _scroll_target(self) -> str:
         if (not self.active_app or not (self.scope_id or self.observed_window_id)
@@ -488,11 +562,16 @@ class BrainSession:
             self.review.invalidate()
         self.app_hints = None
         self.scroll_memory = ScrollFollowupMemory()
+        if mode != self.mode or drive_consent is False:
+            self.close_local_planner()
+            if self.live_bridge:
+                self.live_bridge.revoke("mode_changed")
         self.mode = mode
         if drive_consent is not None:
             self.safety.drive_consent = drive_consent
 
     def invalidate_observation(self) -> None:
+        self.close_local_planner()
         self.app_hints = None
         self.window_text = None
         self.screen_text = None
@@ -572,6 +651,7 @@ class BrainSession:
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
+        self.close_local_planner()
         if self.live_bridge:
             self.live_bridge.revoke(reason)
         if self.action_vision:
@@ -602,6 +682,7 @@ class BrainSession:
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
+        self.close_local_planner()
         if self.live_bridge:
             self.live_bridge.revoke(reason)
         if self.action_vision:
@@ -738,6 +819,12 @@ class BrainSession:
             and media_requirement == MediaRequirement.IMAGE_REQUIRED
         )
         self.observed_window_id = window_id
+        self.observed_display_id = display_id
+        scope = self.local_scope
+        if scope and ((self.active_app, window_id, self.scope_id, display_id)
+                      != (scope.app_id, scope.window_id, scope.scope_id, scope.display_id)
+                      or self.has_secure_control() or challenge_visible(self.elements)):
+            self.close_local_planner()
         if window_id is not None:
             self.bound_window_id = int(window_id)
         if display_id is not None:
@@ -1255,6 +1342,10 @@ class BrainSession:
             return {"ok": False, "status": "stopped"}
         if live_turn is not None:
             live_turn.check_stream()
+            if live_turn.scoped and not live_turn.scoped.still_current():
+                record_outcome(cmd_id, False, failed_reason="stale")
+                return {"ok": False, "status": "stale", "reason": "Planner scope changed",
+                        "superseded": self.vision.revision != proposed_picture}
         # Review intentionally holds and releases capture, advancing generation.
         # The actual window, display, target and observation must still match.
         if review and not lesson_press and not gesture:
@@ -1322,7 +1413,8 @@ class BrainSession:
         watch = None
         if (mutation and task and self.action_vision_enabled and self.vision and self.latest_frame_jpeg
                 and self.frame_observation == revision and isinstance(self.desktop, DesktopDispatch)
-                and self.router.specs and provider_name == self.router.specs[0].full_name
+                and self.router.specs and (provider_name == self.router.specs[0].full_name
+                    or self.live_bridge and provider_name == self.live_bridge.provider)
                 and self.mode == ExecutionMode.DRIVE):
             watch = self.action_vision = ActionVision(self, cmd_id, cmd.kind.value, task)
         try:
@@ -2203,6 +2295,24 @@ class CanopyBrainServer:
         if not session.decider_on_this_mac:
             reply["checker_company"] = COMPANIES.get(vendor_of(session.decider.backend))
         requested = data.get("capabilities")
+        local_planning = isinstance(requested, list) and LOCAL_PLANNER_CAPABILITY in requested
+        if local_planning or data.get("local_planner_consent") is True:
+            if (not local_planning or data.get("local_planner_consent") is not True
+                    or mode != ExecutionMode.DRIVE or not session.safety.drive_consent
+                    or self.host not in LOOPBACK_HOSTS or integration_mode != "canopy_uses_planner"
+                    or not all(c in requested for c in ("task.started", "capture.invalidation", GENERAL_CAPABILITY))):
+                raise PermissionError("Local planning requires consent and general Drive")
+            if (not session.router.specs or any(not is_local(s.vendor) for s in session.router.specs)
+                    or not session.decider_on_this_mac):
+                raise PermissionError("Local planning requires only local models and a local checker")
+            try:
+                from .realtime.local_planner import LocalPlanner
+            except ModuleNotFoundError as exc:
+                if exc.name != __package__ + ".realtime.local_planner":
+                    raise
+                raise PermissionError("Local planning is unavailable in this build") from None
+            session.local_planner = LocalPlanner(session.router)
+            reply["capabilities"].append(LOCAL_PLANNER_CAPABILITY)
         if isinstance(requested, list) and "capture.invalidation" in requested:
             reply["capabilities"].append("capture.invalidation")
         if isinstance(requested, list) and "task.started" in requested:
@@ -2240,7 +2350,7 @@ class CanopyBrainServer:
                         and isinstance(requested, list)
                         and all(c in requested for c in ("task.started", APP_NOTES_CAPABILITY))):
                     reply["capabilities"].append(APP_NOTES_CAPABILITY)
-                if (len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
+                if (not local_planning and len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
                         and isinstance(requested, list) and "planner.model.switch" in requested):
                     reply["capabilities"].append("planner.model.switch")
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
@@ -2814,6 +2924,7 @@ class CanopyBrainServer:
             screen_binding = None
             session.latest_frame_jpeg = None
             session.vision.clear()
+            session.close_local_planner()
             if session.live_bridge:
                 session.live_bridge.revoke("paused")
             if idle_switch and not idle_switch.done():
@@ -3217,6 +3328,7 @@ class CanopyBrainServer:
             session.vision.clear()
             session.latest_frame_jpeg = None
             session.latest_frame_seq = 0
+            jobs.update(session.close_local_planner())
             jobs.update(session.router.close_connections())
             live_stop = reason in ("live.stop", "voice_stop")
             if session.live_bridge:

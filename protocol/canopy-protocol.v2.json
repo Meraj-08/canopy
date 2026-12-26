@@ -41,7 +41,8 @@
     "capture.invalidation",
     "background.scoped.v1",
     "vision.continuous.v1",
-    "realtime.live.v1"
+    "realtime.live.v1",
+    "realtime.local.planner.v1"
   ],
   "x-client-errors": [
     "stale_target",
