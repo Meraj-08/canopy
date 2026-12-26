@@ -129,10 +129,10 @@ def fingerprint(value) -> str:
     return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
 
 
-def target_context(elements, *, include_values=True) -> str:
+def target_context(elements, *, include_values=True, selection_only=False) -> str:
     # AX references churn. Pin the editor, visible before-state and selected document/tab,
     # ignoring unrelated banners and changes in enumeration order.
     return fingerprint(sorted(fingerprint((
-        e.role, e.label, tuple(map(float, e.frame)), e.focused, e.selected,
+        e.role, e.label, tuple(map(float, e.frame)), e.focused and not selection_only, e.selected,
         e.enabled, e.ambiguous, e.secure, e.value_preview if include_values else None, e.detail,
-    )) for e in elements.values() if e.focused or e.selected))
+    )) for e in elements.values() if e.selected or (e.focused and not selection_only)))

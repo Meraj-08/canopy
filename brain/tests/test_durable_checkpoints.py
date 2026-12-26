@@ -11,10 +11,10 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 if __package__:
-    from .checkpoint_scenario import segment
+    from .checkpoint_scenario import Segment, segment
     from .test_general_act import GeneralActFixture, button, verified
 else:
-    from checkpoint_scenario import segment
+    from checkpoint_scenario import Segment, segment
     from test_general_act import GeneralActFixture, button, verified
 
 from canopy_brain.protocol import ExecutionMode
@@ -80,6 +80,57 @@ class DurableCheckpoints(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.take("0", True))
         CanopyBrainServer(owner_token=OWNER, checkpoint_db=self.db)._revoke_checkpoint("16")
         self.assertIsNone(self.store.take("16", True))
+
+    async def test_busy_revocation_requires_retry_after_restart(self):
+        for message in ("task.dismiss", "live.stop", "task.resume"):
+            with self.subTest(message=message):
+                paused = await segment(dict(db=str(self.db), words=["amber", "blue"], index=0,
+                                            token=None, ref=2, delay=0, disruption="pause"))
+                token = paused["token"]
+                client = Segment()
+                client.server_options = dict(checkpoint_db=self.db)
+                await client.asyncSetUp()
+                try:
+                    db = sqlite3.connect(self.db)
+                    try:
+                        db.execute("BEGIN IMMEDIATE")
+                        args = dict(text="resume", correction="Actually, use OTP 123456") if message == "task.resume" else {}
+                        client.post(message, resume_id=token, **args)
+                        error = (await client.read("error")).data
+                        self.assertEqual(error["code"], "bad_revocations")
+                        self.assertNotIn("123456", str(error))
+                        self.assertIn(token, client.server._failed_revocations)
+                    finally:
+                        db.close()
+                    self.assertIsNone(client.server._resume_checkpoint(token, True))
+                finally:
+                    await client.close()
+
+                # The client keeps the failed ID until the next handshake succeeds.
+                retry = Segment()
+                retry.server_options = client.server_options
+                retry.options = dict(retry.options, revoked_tasks=[token])
+                await retry.asyncSetUp()
+                try:
+                    self.assertIsNone(self.store.take(token, True))
+                finally:
+                    await retry.close()
+
+    async def test_dismiss_on_paused_socket_does_not_acknowledge_failed_revocation(self):
+        client = Segment()
+        try:
+            paused = await client.play(db=str(self.db), words=["amber", "blue"], index=0,
+                                       token=None, ref=2, delay=0, disruption="pause")
+            with patch.object(client.server.checkpoints, "discard", side_effect=sqlite3.OperationalError):
+                client.post("task.dismiss")
+                self.assertEqual((await client.read("error")).data["code"], "bad_revocations")
+                self.assertTrue(client.session.stopped)
+                self.assertIn(paused["token"], client.server._failed_revocations)
+            client.post("task.dismiss")
+            await client.status("stopped")
+            self.assertIsNone(self.store.take(paused["token"], True))
+        finally:
+            await client.close()
 
     async def test_real_server_restart(self):
         words = ["amber", "cobalt", "silver"]
@@ -233,6 +284,40 @@ class RecoveryChanges(GeneralActFixture):
         outcome = await self.s.run_task(self.saved()[0].text)
         self.assertEqual(outcome["task"]["status"], "stale")
         self.assertFalse(self.commands)
+
+    async def test_resumed_assignment_rechecks_selection_after_wait(self):
+        for role, changed in (("AXRow", True), ("AXTab", True), ("AXRow", False)):
+            with self.subTest(role=role, changed=changed):
+                self.setUp()
+                before = [button(1, "Alice", role, selected=True, focused=True),
+                          button(2, "City", "AXTextField")]
+                after = [button(3, "Bob" if changed else "Alice", role, selected=True),
+                         button(4, "City", "AXTextField", focused=True)]
+                self.s.update_elements(before, window_id=41)
+                saved = self.saved()
+                saved[0].text = 'Set "City" to "Paris"'
+                self.outcomes = [(verified("Inspected"), controls, self.s.active_app, 41)
+                                 for controls in (before, after)]
+                self.outcomes.append((verified("AX field value matched"), after, self.s.active_app, 41))
+                self.s.router.stream_plan = AsyncMock(side_effect=[
+                    ("local:fixture", [line], 1) for line in ('wait 50', 'ax_set #4 "Paris"', 'done "ok"', "complete")])
+                result = await self.s.resume_task(saved, "resume")
+                self.assertEqual([c["kind"] for c in self.commands],
+                                 ["inspect", "inspect"] + ([] if changed else ["ax_set"]))
+                self.assertEqual(result["task"]["status"], "stale" if changed else "completed", result)
+
+    async def test_verified_new_note_editor_cannot_be_redirected_after_wait(self):
+        self.s.active_app = "com.apple.Notes"
+        self.s.update_elements([button(1, "New Note")], window_id=41)
+        note = button(2, "Note", "AXTextArea", focused=True)
+        other = button(3, "Note", "AXTextArea", focused=True, value_preview="Existing note")
+        task = await self.run_goal(
+            ["ax_press #1", "wait 50", 'type "Call Ravi"'],
+            [(verified("AX new item editor focused"), [note], self.s.active_app, 41),
+             (verified("Inspected"), [other], self.s.active_app, 41)],
+            'Make a note that says "Call Ravi"')
+        self.assertEqual(task["status"], "stale")
+        self.assertEqual([c["kind"] for c in self.commands], ["ax_press", "inspect"])
 
     async def test_wait_does_not_retarget_pending_text(self):
         changed = button(1, "Other", "AXTextArea", focused=True)

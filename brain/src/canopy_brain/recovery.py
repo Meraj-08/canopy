@@ -18,7 +18,7 @@ from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
 from .goal_check import (_FIXED_EVIDENCE, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, label_literal_ids,
-                         normalize_app, receipt, requested_app, requested_input, requests_document, verify_goal,
+                         normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
 from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
@@ -1246,6 +1246,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                              or (task.checkpoint_context and task.checkpoint_context != target_context(session.elements))):
                 return finish("blocked", "Could not recheck the paused task and its target")
             admission = session._subscription_snapshot()
+            # A named edit may move focus within the same selected document.
+            # Only verified progress may establish a new selection after resume.
+            selection = target_context(session.elements, selection_only=True) if resuming else None
             await publish()
             if session._subscription_snapshot() != admission:
                 return finish("stale", "Target changed while reporting progress")
@@ -1666,6 +1669,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if resuming and cmd.kind in (K.TYPE, K.AX_SET) and cursor >= len(task.steps):
                     return finish("blocked", "No requested edits remain after resuming.")
                 if cmd.kind in (K.TYPE, K.AX_SET) and cursor < len(task.steps):
+                    if resuming and selection != target_context(session.elements, selection_only=True):
+                        return finish("stale", "The selected document changed. Check the remaining steps.")
                     wanted = requested_input(task.steps[cursor]["request"])
                     value = cmd.args.get("value", cmd.args.get("text"))
                     if (wanted and wanted[0] == "edit" and cursor not in edits_by_clause
@@ -1991,6 +1996,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             task.verified_inputs.append(effect)
                             # An editor binding cannot survive a new Drive connection.
                             task.resumable = previously_safe and not document_action
+                # Creating and filling a note is one clause. Pin its newly verified
+                # editor before typing, without advancing the checklist or granting a pause.
+                if (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and app == "com.apple.Notes"
+                        and safe == "AX new item editor focused" and cursor == prior_cursor
+                        and cursor < len(task.steps) and NOTE_CREATION.fullmatch(task.steps[cursor]["request"])):
+                    task.checkpoint_context = target_context(session.elements)
                 if cursor != prior_cursor:
                     redirected = (editor_before is not None and cursor == prior_cursor + 1
                                   and target_context(session.elements, include_values=False) != editor_before)
@@ -1999,6 +2010,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if not accepted:
                         visits.clear()
                     observation = session._subscription_snapshot()
+                    if resuming and verified:
+                        selection = target_context(session.elements, selection_only=True)
                     await publish()
                     if redirected:
                         return finish("stale", "Focus changed after the edit. Check the remaining text.")

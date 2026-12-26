@@ -1964,13 +1964,6 @@ class CanopyBrainServer:
         self.sessions: dict[str, BrainSession] = {}
 
     def _take_checkpoint(self, token: str) -> tuple | None:
-        if self.checkpoints:
-            try:
-                self.checkpoints.discard(token)
-                self._failed_revocations.discard(token)
-            except (OSError, sqlite3.Error):
-                self._failed_revocations.add(token)
-            return None
         entry = self.paused.pop(token, None)
         if entry is None:
             return None
@@ -2005,15 +1998,23 @@ class CanopyBrainServer:
                 return None  # Keep the checkpoint for explicit confirmation.
         return self._take_checkpoint(token)
 
-    def _revoke_checkpoint(self, token: str) -> None:
-        self._take_checkpoint(token)
+    def _revoke_checkpoint(self, token: str) -> bool:
         # A disconnect may still be cancelling its worker. Prevent it from
         # publishing the checkpoint after a different owner socket dismissed it.
         for session in self.sessions.values():
             for task in session.tasks.values():
                 if task.resume_id == token:
                     task.resumable = False
-                    return
+        if self.checkpoints:
+            try:
+                self.checkpoints.discard(token)
+                self._failed_revocations.discard(token)
+            except (OSError, sqlite3.Error):
+                self._failed_revocations.add(token)
+                return False
+        else:
+            self._take_checkpoint(token)
+        return True
 
     def _pause(self, session: BrainSession, task: TaskRecord) -> bool:
         if (session.mode != ExecutionMode.DRIVE or getattr(session, "scoped_background", False)
@@ -3034,7 +3035,11 @@ class CanopyBrainServer:
                 state.data["voice_route"] = selected
             await emit("live.state", state.data)
 
-        async def shutdown(reason: str, *, written_reply: str | None = None) -> None:
+        async def revocation_error() -> None:
+            # A terminal task update would make the client forget its pending resume ID.
+            await emit("error", {"code": "bad_revocations", "message": "Reconnect to retry revoking paused tasks."})
+
+        async def shutdown(reason: str, *, written_reply: str | None = None, revoke: str | None = None) -> None:
             nonlocal voice, pending_model, current_lesson, checkpoint_on_disconnect
             checkpoint_on_disconnect = reason == "disconnect" and not correction_paused
             if reason != "disconnect":
@@ -3067,11 +3072,15 @@ class CanopyBrainServer:
                 state = session.live.stop("voice_stop" if reason == "voice_stop" else "client_stop")
             else:
                 session.stop_all()
-            if reason != "disconnect":
-                # Only an explicitly paused connection can already have a saved grant.
-                # Revoke input before touching disk and avoid I/O per historical task.
-                if correction_paused and (paused_task := next(reversed(session.tasks.values()), None)):
-                    self._take_checkpoint(paused_task.resume_id)
+            # Cancel input before touching disk. A stop may also carry a grant
+            # from a previous socket. Attempt both even if one deletion fails.
+            tokens = {revoke} if revoke is not None else set()
+            if reason != "disconnect" and correction_paused and session.tasks:
+                tokens.add(next(reversed(session.tasks.values())).resume_id)
+            revoked = True
+            for token in tokens:
+                if not self._revoke_checkpoint(token):
+                    revoked = False
             if pause_job and not pause_job.done():
                 pause_job.cancel()
                 jobs.add(pause_job)
@@ -3080,6 +3089,9 @@ class CanopyBrainServer:
             if idle_switch and not idle_switch.done():
                 jobs.add(idle_switch)
             try:
+                if not revoked:
+                    await revocation_error()
+                    return
                 if model and reason != "disconnect":
                     await switch_result(model[0], "failed", code="cancelled")
                 if live_stop:
@@ -3165,7 +3177,7 @@ class CanopyBrainServer:
                         for token in self._failed_revocations.union(revoked):
                             self._revoke_checkpoint(token)
                         if self._failed_revocations:
-                            await emit("error", {"code": "bad_revocations", "message": "Could not revoke paused tasks"})
+                            await revocation_error()
                             return
                         revocations_processed = True
                         reply["revocations_processed"] = True
@@ -3196,14 +3208,18 @@ class CanopyBrainServer:
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
-                if self.owner_token and env.type in ("task.dismiss", "live.stop"):
-                    token = env.data.get("resume_id")
-                    if isinstance(token, str):
-                        self._revoke_checkpoint(token)
+                if env.type in ("task.dismiss", "live.stop"):
+                    token = env.data.get("resume_id") if self.owner_token else None
+                    if text_only_hints:
+                        if isinstance(token, str) and not self._revoke_checkpoint(token):
+                            await revocation_error()
+                        return
+                    await shutdown(env.type, revoke=token if isinstance(token, str) else None)
+                    continue
                 if text_only_hints:
                     # A dedicated socket cannot dispatch commands, issue approvals, or accept media.
                     if env.session != session.session_id or env.type in (
-                        "realtime.hints.stop", "realtime.hints.pause", "task.dismiss", "live.stop"
+                        "realtime.hints.stop", "realtime.hints.pause"
                     ):
                         return
                     if env.type == "realtime.hints.start" and hints is None and env.data == {
@@ -3233,7 +3249,7 @@ class CanopyBrainServer:
                             and env.data == {"cmd_id": effect.command_id}):
                         unsent.set()
                     continue
-                if correction_paused and env.type not in ("task.dismiss", "live.stop", "budget.recorded", "budget.refused"):
+                if correction_paused and env.type not in ("budget.recorded", "budget.refused"):
                     continue
                 if env.type == "task.pause":
                     if self.owner_token and env.session == session.session_id and not current_lesson and not env.data:
@@ -3546,8 +3562,9 @@ class CanopyBrainServer:
                             await emit("error", {"code": "invalid_resume", "message": "Cannot resume here"})
                         elif session.privacy.scrub_request(correction)[1]:
                             # Even an older grant awaiting confirmation must not be replayable.
-                            if revocations_processed:
-                                self._take_checkpoint(token)
+                            if revocations_processed and not self._revoke_checkpoint(token):
+                                await revocation_error()
+                                return
                             await emit("task.updated", session.private_request_stop())
                         else:
                             saved = (self._resume_checkpoint(token, env.data.get("confirmed") is True)
@@ -3584,8 +3601,6 @@ class CanopyBrainServer:
                 elif env.type == "realtime.hints.stop":
                     if env.session == session.session_id:
                         await stop_hints("client_stop")
-                elif env.type in ("live.stop", "task.dismiss"):
-                    await shutdown(env.type)
                 elif env.type == "lesson.resume":
                     # New Drive socket. No old reference, permit, or review is accepted.
                     if (not teaching or env.data or current_lesson or session.stopped
