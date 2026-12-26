@@ -27,6 +27,27 @@ A failed stream cannot switch providers after any text arrives. Stop cancels pen
 
 After a verified vertical scroll, “again” and “a little more” can repeat or halve that scroll for 15 seconds in the same session, mode and window scope. Without a matching receipt Canopy replies in writing and sends no input.
 
+## Recovering a paused Drive task
+
+The Python server keeps paused tasks in memory by default. A launcher can opt into durable pauses by installing the brain's `checkpoints` extra and adding `--checkpoint-db /path/to/private/drive.sqlite` to the existing authenticated loopback `serve` command. Use a dedicated database in an owner-only directory. The Mac launcher and release bundle do not enable this option yet.
+
+A pause or detected disconnect can save a verified prefix and remaining request once the planner has stopped. A possible write blocks recovery. Only a matching native `task.unsent` during pause can resolve an interrupted command as unsent. A hard crash before the database commits the pause leaves no recoverable grant. Inspect the destination before starting a new task.
+
+- Keep the original client-held resume ID and the same per-launch owner identity across a brain restart. Losing either ends recovery. The database stores up to 16 AES-GCM encrypted pauses, including the screened goal, progress, effect fingerprints, route, app-notes company restriction and budget. It contains no permits, approvals, screenshots or app notes.
+- Reconnect with current Drive consent, confirmations and the offline revocation list. An explicit `task.resume` consumes one grant atomically. After five minutes the client must also confirm the remaining steps. Grants expire after 30 minutes. Expired rows are removed on startup, on the next save or on attempted use.
+- If a checkpoint read fails, the server sends `checkpoint_unavailable` and disconnects before starting the task. The Mac queues the pending ID for revocation on reconnect.
+- If a stop or private correction returns `bad_revocations`, input has stopped but the grant may still exist on disk. Retain the ID for revocation, include it in `revoked_tasks` on reconnect and wait for `revocations_processed` before dropping it. Never resume that ID.
+- Recheck the app, window and focused or selected controls before and after a fresh inspection. The planner compares the observable editor state independently of AX reference numbers. It cannot distinguish two documents that expose identical state in the same window. The Mac must still recheck the destination, contents and selection and review each resumed text edit. A correction can change only the unfinished suffix.
+- No learning or approval protocol change is required. Tasks with attached app notes stay ineligible for resume. The router retains any existing company restriction. A checkpoint never supplies a new grant to use notes or send information to another provider.
+
+For an offline timing drill, run the following from the repository root with the extra installed. Each segment starts a new Python process. The transport, planner responses, approval decisions and desktop effects are simulated. Real elapsed time includes injected planner delays. No microphone, desktop access or provider is needed.
+
+```sh
+python brain/tests/checkpoint_scenario.py --seed 20675 --seconds 150 --ending finish
+python brain/tests/checkpoint_scenario.py --seed 20674 --seconds 150 --ending redirect
+python brain/tests/checkpoint_scenario.py --seed 20673 --seconds 150 --ending duplicate
+```
+
 ## Live view
 
 Live view is off by default. **Settings → Privacy** offers it only when your main model is an OpenAI API model and you allow window pictures for OpenAI. During an Act task, the helper then keeps one text and picture conversation open with `gpt-realtime-2.1`. It receives the pictures the task already shares, and it does two things:

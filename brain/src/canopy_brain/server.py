@@ -14,9 +14,11 @@ import hmac
 import math
 import os
 import re
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 import websockets
@@ -35,7 +37,7 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
                        MAX_INK_TEXT, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
-from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt
+from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt, task_steps
 from .guardrails import PromptInjectionGuard
 from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
 from .instant import InstantMatch, direct_request, match_instant_command, only_refuses_open
@@ -72,11 +74,14 @@ from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, Provi
 from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
 from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
+from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
+from .task_progress import fingerprint, target_context
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
 from .safety import PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
+from .usage_capture import UsageRecorder
 from .telemetry import (
     DEFAULT_CLOCK_ORIGIN,
     AttemptTrace,
@@ -103,6 +108,9 @@ class TaskRecord:
     resumable: bool = True
     attempts: int = 0
     checkpoint_target: tuple = ()
+    checkpoint_context: str = ""
+    restored_effects: list[str] = field(default_factory=list)
+    resumed: bool = False
     active_seconds: float = 0
     created_at: float = field(default_factory=time.time)
     # Shared with the router while the task runs. None means it is not known who used the app notes.
@@ -135,8 +143,6 @@ GENERAL_CAPABILITY = "act.general.v1"
 APP_NOTES_CAPABILITY = "app.notes.v1"
 PRODUCTION_E2E_EVIDENCE = "production.e2e.evidence.v1"
 REPEAT_CAPABILITY = "act.repeat.v1"
-PAUSE_SECONDS = 30 * 60
-REVIEW_AFTER_SECONDS = 5 * 60
 
 
 @dataclass(slots=True)
@@ -893,6 +899,8 @@ class BrainSession:
         ctx = trace_context or {}
         goal_id = str(ctx.get("goal_id") or (task.task_id if task is not None else f"goal_{cmd_id}"))
         attempt_id = str(ctx.get("attempt_id") or f"{goal_id}:cmd:{cmd_id}")
+        if (plan := ctx.get("usage_plan")) is not None:
+            plan.attempts.append(attempt_id)
         route = str(ctx.get("route") or provider_name)
         trace = AttemptTrace(
             goal_id=goal_id,
@@ -1187,7 +1195,8 @@ class BrainSession:
                 and cmd.args.get("keys") == "return"
                 and assessment.reason == "confirm_destructive_shortcut:return"
             )
-            if repeated or unrequested or (assessment.decision == SafetyDecision.CONFIRM
+            resumed_edit = task and task.resumed and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)
+            if repeated or resumed_edit or unrequested or (assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
                             and not defer_return_to_mac):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})
@@ -1470,7 +1479,8 @@ class BrainSession:
         # Session limits follow the task across reconnects. Unknown usage
         # stays charged even if the original transport has gone away.
         b = self.budget
-        usage = BudgetGuard(max_usd=b.max_usd, max_tokens=b.max_tokens,
+        usage = BudgetGuard(max_usd=b.max_usd, max_tokens=b.max_tokens, max_calls=b.max_calls,
+                            calls=b.calls + sum(r.status == "pending" for r in b.reservations),
                             spent_usd=b.spent_usd, reserved_usd=b.reserved_usd,
                             price_unknown=b.price_unknown, provider_managed_attempts=b.provider_managed_attempts,
                             input_tokens=b.input_tokens, reserved_tokens=b.reserved_tokens, output_tokens=b.output_tokens,
@@ -1491,9 +1501,13 @@ class BrainSession:
 
         if self.privacy.scrub_request(request)[1]:
             return self.private_request_stop()
-        if not saved or self.stopped or self.mode != ExecutionMode.DRIVE or not self.safety.drive_consent:
+        if (not saved or self.stopped or self.mode != ExecutionMode.DRIVE
+                or getattr(self, "scoped_background", False) or not self.safety.drive_consent):
             return blocked()
         task, route, usage, old_session, app, window, *notes = saved
+        # A new foreground connection cannot promote an old background request.
+        if task.mode != ExecutionMode.DRIVE.value:
+            return blocked()
         # Without a record of who used the app notes, the task may only continue on this Mac.
         notes_company = notes[0] if notes else THIS_MAC
         if self.privacy.scrub_request(task.text)[1] or any(
@@ -1504,7 +1518,9 @@ class BrainSession:
                 or not app or not window or (self.active_app, self.observed_window_id) != (app, window)
                 or not self.scope_id or self.scope_revoked or self.capture_held
                 or self.has_secure_control() or self.observation_invalidated.is_set()
-                or self.scan_status != "complete" or self.transient_layer):
+                or self.scan_status != "complete" or self.transient_layer or challenge_visible(self.elements)
+                or not self.review_enabled or self.review
+                or (task.checkpoint_context and task.checkpoint_context != target_context(self.elements))):
             return blocked()
         if not self.router.specs:
             return self._no_model(task)
@@ -1540,9 +1556,14 @@ class BrainSession:
             return self.private_request_stop()
         self.vision.forget_earlier()
         task.text = screened
+        task.resumed = True
         task.resume_id = str(uuid.uuid4())
         task.status = "running"
         self.tasks[task.task_id] = task
+        self.budget.calls += usage.calls
+        if usage.max_calls is not None:
+            self.budget.max_calls = (usage.max_calls if self.budget.max_calls is None
+                                     else min(self.budget.max_calls, usage.max_calls))
         self.budget.max_tokens = min(self.budget.max_tokens, usage.max_tokens)
         self.budget.max_usd = min(self.budget.max_usd, usage.max_usd)
         self.budget.spent_usd += usage.spent_usd
@@ -1758,6 +1779,7 @@ class BrainSession:
         snapshot_ready_ns = now_monotonic_ns()
         if hasattr(self.router, "last_timing"):
             self.router.last_timing = None
+        usage_plan = self.telemetry.begin(self) if isinstance(self.telemetry, UsageRecorder) else None
         try:
             provider_used, lines, inference_ms = await self.router.stream_plan(
                 prompt=full_prompt,
@@ -1766,7 +1788,10 @@ class BrainSession:
         except AppNotesWindowChanged:
             task.status, task.summary = "stale", WINDOW_CHANGED
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            if cancelled and usage_plan is None:
+                raise
             fail_trace = AttemptTrace(
                 goal_id=task_id,
                 revision=entry_revision,
@@ -1774,6 +1799,8 @@ class BrainSession:
                 route="planner",
                 clock_origin=DEFAULT_CLOCK_ORIGIN,
             )
+            if usage_plan is not None:
+                usage_plan.attempts.append(fail_trace.attempt_id)
             fail_trace.mark("admission", monotonic_ns=admission_ns)
             fail_trace.mark("snapshot_readiness", monotonic_ns=snapshot_ready_ns)
             last_timing = getattr(self.router, "last_timing", None)
@@ -1792,8 +1819,10 @@ class BrainSession:
                 mode=self.mode.value,
                 provider=failed_provider,
                 ok=False,
-                failed_reason="planner_error",
+                failed_reason="cancelled" if cancelled else "planner_error",
             )
+            if cancelled:
+                raise
             if isinstance(exc, SubscriptionError):
                 task.status = "blocked"
                 task.summary = (exc.detail if exc.code == "host_refused" else f"Subscription planner unavailable ({exc.code}).")
@@ -1827,6 +1856,7 @@ class BrainSession:
             )
 
         plan_ctx = {
+            "usage_plan": usage_plan,
             "goal_id": task_id,
             "revision": entry_revision,
             "route": f"planner:{provider_used}",
@@ -1911,6 +1941,7 @@ class CanopyBrainServer:
         providers: list[ProviderSpec] | None = None,
         decider_backend: str | DecisionConfig = "local",
         owner_token: str | None = None,
+        checkpoint_db: Path | None = None,
         action_timeout: float = 12.0,
         max_cost_usd: float = 2.00,
         max_tokens: int = 500_000,
@@ -1950,7 +1981,14 @@ class CanopyBrainServer:
         if self.decider_backend.allow_paid and local_only:
             raise ValueError("Local-only mode blocks cloud decisions")
         self.owner_token = owner_token
-        # One-use, process-local continuations. Never keep a connection or AX refs.
+        self.checkpoints = None
+        self._failed_revocations: set[str] = set()
+        if checkpoint_db is not None:
+            if (host not in LOOPBACK_HOSTS or not owner_token or len(owner_token) < 32
+                    or any(c.isspace() for c in owner_token)):
+                raise ValueError("Durable checkpoints require an authenticated loopback server")
+            self.checkpoints = CheckpointStore(checkpoint_db, owner_token)
+        # The default remains memory-only. Never maintain a second copy of a durable grant.
         self.paused: dict[str, tuple[asyncio.TimerHandle, tuple]] = {}
         self.subscription_allow_cloud = subscription_allow_cloud
         self.subscription_allow_fallback = subscription_allow_fallback
@@ -1976,6 +2014,21 @@ class CanopyBrainServer:
         return saved if asyncio.get_running_loop().time() < expiry.when() else None
 
     def _resume_checkpoint(self, token: str, confirmed: bool) -> tuple | None:
+        if self.checkpoints:
+            if token in self._failed_revocations:
+                return None
+            data = self.checkpoints.take(token, confirmed)
+            if not data or data.get("task", {}).get("mode") != ExecutionMode.DRIVE.value:
+                return None
+            task = TaskRecord(**data["task"], resume_id=token, status="stopped",
+                              restored_effects=data["effects"])
+            task.checkpoint_target = tuple(task.checkpoint_target)
+            task.steps = task_steps(task.text)
+            # For suffix correction only. The planner re-verifies every prefix receipt.
+            for step in task.steps[:len(task.verified_prefix)]:
+                step.update(done=True, state="verified")
+            return (task, data["route"], BudgetGuard(**data["budget"]), data["session"],
+                    *task.checkpoint_target, data["notes"])
         entry = self.paused.get(token)
         if entry and not confirmed:
             remaining = entry[0].when() - asyncio.get_running_loop().time()
@@ -1983,17 +2036,55 @@ class CanopyBrainServer:
                 return None  # Keep the checkpoint for explicit confirmation.
         return self._take_checkpoint(token)
 
-    def _revoke_checkpoint(self, token: str) -> None:
-        self._take_checkpoint(token)
+    def _revoke_checkpoint(self, token: str) -> bool:
         # A disconnect may still be cancelling its worker. Prevent it from
         # publishing the checkpoint after a different owner socket dismissed it.
         for session in self.sessions.values():
             for task in session.tasks.values():
                 if task.resume_id == token:
                     task.resumable = False
-                    return
+        if self.checkpoints:
+            try:
+                self.checkpoints.discard(token)
+                self._failed_revocations.discard(token)
+            except (OSError, sqlite3.Error):
+                self._failed_revocations.add(token)
+                return False
+        else:
+            self._take_checkpoint(token)
+        return True
 
-    def _pause(self, session: BrainSession, task: TaskRecord) -> None:
+    def _pause(self, session: BrainSession, task: TaskRecord) -> bool:
+        if (session.mode != ExecutionMode.DRIVE or getattr(session, "scoped_background", False)
+                or task.mode != ExecutionMode.DRIVE.value or session.pending_effect or not task.resumable):
+            return False
+        if self.checkpoints:
+            _, route, budget, old_session, app, window, notes = session.checkpoint(task)
+            if (not app or not window or not task.checkpoint_context
+                    or len(task.verified_prefix) >= len(task.steps)
+                    or len(task.verified_prefix) != len(task.verified_inputs) + len(task.restored_effects)):
+                return False
+            # Never persist a command, approval, AX ref, peer list, frame, note or reservation.
+            # Without co-visible peers, a repeated logical effect is always ambiguous.
+            effects = task.restored_effects + [fingerprint(key) for key, _, _ in task.verified_inputs]
+            fields = ("task_id", "text", "mode", "commands_dispatched", "commands_blocked",
+                      "commands_verified", "attempts", "active_seconds", "created_at",
+                      "checkpoint_target", "checkpoint_context", "saw_directives")
+            receipt_fields = ("action", "before", "after", "evidence", "evidence_source", "activated",
+                              "matched_steps", "position", "matching_literal_ids", "literal_in_goal",
+                              "control_literal_ids", "focus_literal_ids", "dictation_clauses", "control_in_goal")
+            prefix = [{k: row[k] for k in receipt_fields if k in row} for row in task.verified_prefix]
+            usage = ("max_usd", "max_tokens", "max_calls", "calls", "spent_usd", "reserved_usd",
+                     "price_unknown", "provider_managed_attempts", "input_tokens", "reserved_tokens",
+                     "output_tokens", "cache_read_tokens", "cache_creation_tokens", "carried_usd")
+            try:
+                self.checkpoints.save(task.resume_id, dict(
+                    task={**{k: getattr(task, k) for k in fields}, "verified_prefix": prefix},
+                    effects=effects, route=route, session=old_session, notes=notes,
+                    budget={k: getattr(budget, k) for k in usage}))
+            except (OSError, sqlite3.Error, ValueError):
+                return False  # A failed durable save cannot issue a memory-only grant.
+            return True
         if len(self.paused) >= 16:
             self._take_checkpoint(next(iter(self.paused)))
         # Stop after takeover may be entirely offline. Bound both the lifetime
@@ -2001,6 +2092,7 @@ class CanopyBrainServer:
         token = task.resume_id
         expiry = asyncio.get_running_loop().call_later(PAUSE_SECONDS, self.paused.pop, token, None)
         self.paused[token] = expiry, session.checkpoint(task)
+        return True
 
     async def serve_forever(self) -> None:
         async with websockets.serve(self.handle_connection, self.host, self.port):
@@ -2710,8 +2802,8 @@ class CanopyBrainServer:
                 if (pending and task and task.status == "stopped" and task.resumable
                         and task.checkpoint_target and task.steps and session.on_progress
                         and not session.pending_effect and session.mode == ExecutionMode.DRIVE):
-                    self._pause(session, task)
-                    token = task.resume_id
+                    if self._pause(session, task):
+                        token = task.resume_id
                 await emit("task.paused", {"resume_id": token, "uncertain": session.pending_effect is not None})
 
             pause_job = asyncio.create_task(settle_pause())
@@ -2998,13 +3090,16 @@ class CanopyBrainServer:
                 state.data["voice_route"] = selected
             await emit("live.state", state.data)
 
-        async def shutdown(reason: str, *, written_reply: str | None = None) -> None:
+        async def revocation_error() -> None:
+            # A terminal task update would make the client forget its pending resume ID.
+            await emit("error", {"code": "bad_revocations", "message": "Reconnect to retry revoking paused tasks."})
+
+        async def shutdown(reason: str, *, written_reply: str | None = None, revoke: str | None = None) -> None:
             nonlocal voice, pending_model, current_lesson, checkpoint_on_disconnect
             checkpoint_on_disconnect = reason == "disconnect" and not correction_paused
             if reason != "disconnect":
                 for task in session.tasks.values():
                     task.resumable = False
-                    self._take_checkpoint(task.resume_id)
             current_lesson = None
             model, pending_model = pending_model, None
             if idle_switch and not idle_switch.done():
@@ -3036,6 +3131,15 @@ class CanopyBrainServer:
                 state = session.live.stop("voice_stop" if reason == "voice_stop" else "client_stop")
             else:
                 session.stop_all()
+            # Cancel input before touching disk. A stop may also carry a grant
+            # from a previous socket. Attempt both even if one deletion fails.
+            tokens = {revoke} if revoke is not None else set()
+            if reason != "disconnect" and correction_paused and session.tasks:
+                tokens.add(next(reversed(session.tasks.values())).resume_id)
+            revoked = True
+            for token in tokens:
+                if not self._revoke_checkpoint(token):
+                    revoked = False
             if pause_job and not pause_job.done():
                 pause_job.cancel()
                 jobs.add(pause_job)
@@ -3044,6 +3148,9 @@ class CanopyBrainServer:
             if idle_switch and not idle_switch.done():
                 jobs.add(idle_switch)
             try:
+                if not revoked:
+                    await revocation_error()
+                    return
                 if model and reason != "disconnect":
                     await switch_result(model[0], "failed", code="cancelled")
                 if live_stop:
@@ -3126,8 +3233,11 @@ class CanopyBrainServer:
                         if not isinstance(revoked, list) or not all(isinstance(t, str) for t in revoked):
                             await emit("error", {"code": "bad_revocations", "message": "Invalid task revocations"})
                             return
-                        for token in revoked:
+                        for token in self._failed_revocations.union(revoked):
                             self._revoke_checkpoint(token)
+                        if self._failed_revocations:
+                            await revocation_error()
+                            return
                         revocations_processed = True
                         reply["revocations_processed"] = True
                     self.sessions[session.session_id] = session
@@ -3157,14 +3267,18 @@ class CanopyBrainServer:
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
                     continue
-                if self.owner_token and env.type in ("task.dismiss", "live.stop"):
-                    token = env.data.get("resume_id")
-                    if isinstance(token, str):
-                        self._revoke_checkpoint(token)
+                if env.type in ("task.dismiss", "live.stop"):
+                    token = env.data.get("resume_id") if self.owner_token else None
+                    if text_only_hints:
+                        if isinstance(token, str) and not self._revoke_checkpoint(token):
+                            await revocation_error()
+                        return
+                    await shutdown(env.type, revoke=token if isinstance(token, str) else None)
+                    continue
                 if text_only_hints:
                     # A dedicated socket cannot dispatch commands, issue approvals, or accept media.
                     if env.session != session.session_id or env.type in (
-                        "realtime.hints.stop", "realtime.hints.pause", "task.dismiss", "live.stop"
+                        "realtime.hints.stop", "realtime.hints.pause"
                     ):
                         return
                     if env.type == "realtime.hints.start" and hints is None and env.data == {
@@ -3194,7 +3308,7 @@ class CanopyBrainServer:
                             and env.data == {"cmd_id": effect.command_id}):
                         unsent.set()
                     continue
-                if correction_paused and env.type not in ("task.dismiss", "live.stop", "budget.recorded", "budget.refused"):
+                if correction_paused and env.type not in ("budget.recorded", "budget.refused"):
                     continue
                 if env.type == "task.pause":
                     if self.owner_token and env.session == session.session_id and not current_lesson and not env.data:
@@ -3507,12 +3621,20 @@ class CanopyBrainServer:
                             await emit("error", {"code": "invalid_resume", "message": "Cannot resume here"})
                         elif session.privacy.scrub_request(correction)[1]:
                             # Even an older grant awaiting confirmation must not be replayable.
-                            if revocations_processed:
-                                self._take_checkpoint(token)
+                            if revocations_processed and not self._revoke_checkpoint(token):
+                                await revocation_error()
+                                return
                             await emit("task.updated", session.private_request_stop())
                         else:
-                            saved = (self._resume_checkpoint(token, env.data.get("confirmed") is True)
-                                     if revocations_processed else None)
+                            try:
+                                saved = (self._resume_checkpoint(token, env.data.get("confirmed") is True)
+                                         if revocations_processed else None)
+                            except (OSError, sqlite3.Error):
+                                # The grant may still exist. Disconnect before task.updated
+                                # clears the client's pending ID so it can revoke on reconnect.
+                                await emit("error", {"code": "checkpoint_unavailable",
+                                                     "message": "Could not read the paused task. Reconnect to revoke it."})
+                                return
                             worker = asyncio.create_task(run(correction or text, resuming=True, saved=saved))
                     elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")
@@ -3555,8 +3677,6 @@ class CanopyBrainServer:
                 elif env.type == "realtime.hints.stop":
                     if env.session == session.session_id:
                         await stop_hints("client_stop")
-                elif env.type in ("live.stop", "task.dismiss"):
-                    await shutdown(env.type)
                 elif env.type == "lesson.resume":
                     # New Drive socket. No old reference, permit, or review is accepted.
                     if (not teaching or env.data or current_lesson or session.stopped

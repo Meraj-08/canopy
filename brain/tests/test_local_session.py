@@ -5,6 +5,12 @@ from unittest.mock import AsyncMock
 import httpx
 
 from canopy_brain.realtime.local import LocalSession
+from canopy_brain.providers import InterruptedPlannerReply, ModelRouter, parse_provider_spec
+
+if __package__:
+    from .test_provider_streaming import Body, delta, DONE
+else:
+    from test_provider_streaming import Body, delta, DONE
 
 
 class LocalTests(unittest.IsolatedAsyncioTestCase):
@@ -216,3 +222,148 @@ class LocalTests(unittest.IsolatedAsyncioTestCase):
         session.ask.assert_awaited_once()
         emit.assert_not_awaited()
         session.stop.assert_awaited_once_with()
+
+
+class LocalFailoverTests(unittest.IsolatedAsyncioTestCase):
+    def session(self, handler):
+        session = LocalSession(["ollama:a", "lmstudio:b"], transport=httpx.MockTransport(handler))
+        self.addAsyncCleanup(session.stop)
+        return session
+
+    def reply(self):
+        return httpx.Response(200, stream=Body(delta("answer"), DONE))
+
+    async def test_only_distinct_local_selections_accepted(self):
+        for backup in ("ollama:a", "openai:chat", "ollama:foo:Cloud", "lmstudio:chat-cloud"):
+            with self.subTest(backup=backup), self.assertRaises(ValueError):
+                LocalSession(["ollama:a", backup])
+
+    async def test_stall_is_cancelled_before_backup_and_health_recovers(self):
+        closed = asyncio.Event()
+        calls = []
+
+        async def handle(request):
+            calls.append(request.url.port)
+            if request.url.port == 11434 and len(calls) <= 3:
+                closed.clear()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+            self.assertTrue(closed.is_set())
+            return self.reply()
+
+        session = self.session(handle)
+        self.assertEqual(session.health(), {"ollama:a": "unknown", "lmstudio:b": "unknown"})
+        emit = AsyncMock()
+        for status in ("retry", "cooldown", "cooldown"):
+            await session.ask("hello", emit, timeout_s=0.2)
+            self.assertEqual(session.health(), {"ollama:a": status, "lmstudio:b": "healthy"})
+        self.assertEqual(calls, [11434, 1234, 11434, 1234, 1234])
+        self.assertEqual(emit.await_count, 3)
+        session._router._circuits["ollama:a"].open_until = 0
+        self.assertEqual(session.health()["ollama:a"], "retry")
+        await session.ask("back", emit)
+        self.assertEqual(calls[-1], 11434)
+        self.assertEqual(session.health()["ollama:a"], "healthy")
+
+    async def test_transport_failure_only_retries_before_any_text(self):
+        for prefix in ("", "part", "line\npart"):
+            with self.subTest(prefix=prefix):
+                calls = []
+                body = Body(delta(prefix), httpx.ReadError("private"))
+
+                def handle(request):
+                    calls.append(request.url.port)
+                    return httpx.Response(200, stream=body) if len(calls) == 1 else self.reply()
+
+                session = self.session(handle)
+                emit = AsyncMock()
+                if prefix:
+                    with self.assertRaises(InterruptedPlannerReply):
+                        await session.ask("question", emit)
+                    self.assertEqual(calls, [11434])
+                    self.assertEqual(emit.await_count, int("\n" in prefix))
+                else:
+                    await session.ask("question", emit)
+                    self.assertEqual(calls, [11434, 1234])
+                    emit.assert_awaited_once_with(dict(provider="lmstudio:b", text="answer", executable=False))
+                self.assertEqual(body.closed, 1)
+
+    async def test_cancel_after_line_keeps_session_without_partial_history(self):
+        body = Body(delta("first\nunfinished"), asyncio.Event())
+        requests = []
+        seen = asyncio.Event()
+
+        def handle(request):
+            requests.append(request)
+            return httpx.Response(200, stream=body) if len(requests) == 1 else self.reply()
+
+        session = self.session(handle)
+        emit = AsyncMock(side_effect=lambda _: seen.set())
+        task = asyncio.create_task(session.ask("discard me", emit))
+        await asyncio.wait_for(seen.wait(), 1)
+        await session.cancel_turn()
+        self.assertTrue(task.cancelled())
+        self.assertEqual(body.closed, 1)
+        emit.assert_awaited_once_with(dict(provider="ollama:a", text="first", executable=False))
+        await session.ask("new question", emit)
+        self.assertEqual([r.url.port for r in requests], [11434, 11434])
+        self.assertNotIn(b"discard me", requests[-1].content)
+
+    async def test_empty_or_disconnected_local_only_attempted_once(self):
+        for failure in (Body(), Body(DONE), httpx.RemoteProtocolError("closed")):
+            with self.subTest(failure=failure):
+                calls = []
+
+                def handle(request):
+                    calls.append(request.url.port)
+                    if len(calls) > 1:
+                        return self.reply()
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return httpx.Response(200, stream=failure)
+
+                session = self.session(handle)
+                await session.ask("question", AsyncMock())
+                self.assertEqual(calls, [11434, 1234])
+
+    async def test_disconnect_does_not_expand_to_remote_backup(self):
+        calls = []
+
+        def handle(request):
+            calls.append(request.url.host)
+            raise httpx.ReadError("closed")
+
+        router = ModelRouter([parse_provider_spec("ollama:a"), parse_provider_spec("openai:fixture")],
+                             transport=httpx.MockTransport(handle))
+        with self.assertRaisesRegex(RuntimeError, "ReadError"):
+            await router.stream_plan(prompt="question")
+        self.assertEqual(calls, ["127.0.0.1"])
+        self.assertEqual(router.budget.calls, 1)
+
+    async def test_health_command_is_passive(self):
+        from canopy_brain.realtime.local import serve
+        session = self.session(lambda _: self.fail("Unexpected probe"))
+        emit = AsyncMock()
+        await serve(session, AsyncMock(side_effect=[b'{"health": true}', b'']), emit)
+        self.assertEqual([call.args[0] for call in emit.await_args_list], [
+            {"seq": 1, "health": {"ollama:a": "unknown", "lmstudio:b": "unknown"}},
+            {"seq": 1, "done": True},
+        ])
+
+    async def test_stalled_partial_fragment_never_falls_back(self):
+        body = Body(delta("not yet a line"), asyncio.Event())
+        calls = []
+
+        def handle(request):
+            calls.append(request.url.port)
+            return httpx.Response(200, stream=body)
+
+        session = self.session(handle)
+        emit = AsyncMock()
+        with self.assertRaises(TimeoutError):
+            await session.ask("question", emit, timeout_s=0.2)
+        self.assertEqual(calls, [11434])
+        self.assertEqual(body.closed, 1)
+        emit.assert_not_awaited()

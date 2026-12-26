@@ -539,6 +539,8 @@ def main(argv: list[str] | None = None) -> int:
     p_serve = sub.add_parser("serve", help="Start the local WebSocket brain server")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--checkpoint-db", type=Path,
+                         help="Owner-only SQLite file for encrypted Drive pauses (requires checkpoints extra)")
     p_serve.add_argument("--provider")
     p_serve.add_argument("--max-cost", type=_max_cost, default=2.0, help="Estimated USD budget for this server")
     p_serve.add_argument("--local-only", action="store_true", help="Block all remote outbound destinations")
@@ -741,6 +743,7 @@ def main(argv: list[str] | None = None) -> int:
                 legacy_placeholder=_legacy_placeholder(args.provider),
                 **({"decider_backend": decider} if decider.allow_text else {}),
                 owner_token=owner_token,
+                **({"checkpoint_db": args.checkpoint_db} if args.checkpoint_db else {}),
                 max_cost_usd=args.max_cost,
                 local_only=args.local_only,
                 subscription_allow_cloud=args.subscription_allow_cloud,

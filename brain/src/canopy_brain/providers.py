@@ -25,6 +25,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
+from .usage_capture import PlanUsage
 from .capture.vision import captioned_images, earlier_frames
 from .compatible import CompatibleServer
 from .egress.catalog import DECISIONS_RATE, LIVE_RATE, MODEL_CATALOG, UNAVAILABLE
@@ -136,6 +137,10 @@ def parse_provider_spec(spec: str, *, key_env: str | None = None, base_url: str 
 
 class BudgetExceededError(RuntimeError):
     pass
+
+
+class _EmptyReply(RuntimeError):
+    """The provider closed the stream without a usable reply."""
 
 
 class InterruptedPlannerReply(RuntimeError):
@@ -824,6 +829,7 @@ class _SSEAdapter(BaseAdapter):
         frame_jpeg: bytes | None = None,
         on_fragment: Callable[[str], None] | None = None,
         on_usage: Callable[[int, int, int, int], None] | None = None,
+        capture: PlanUsage | None = None,
         before_send: Callable[[], None] | None = None,
         on_sent: Callable[[float, bool], None] | None = None,
         on_complete: Callable[[], None] | None = None,
@@ -852,22 +858,40 @@ class _SSEAdapter(BaseAdapter):
                 self._validate_destination(url)
                 if before_send:
                     before_send()
+                call = None
+                unsent = False
+
+                def mark_sent():
+                    nonlocal call
+                    if capture is not None and call is None:
+                        call = capture.sent(self.spec.full_name)
+
                 opened = False
                 sending_ns = time.monotonic_ns()
 
                 async def trace(event: str, _info: dict) -> None:
                     nonlocal opened
                     opened = opened or event == "connection.connect_tcp.started"
-                    if event.endswith(".send_request_body.complete") and on_sent:
-                        on_sent((time.monotonic_ns() - sending_ns) / 1e6, not opened)
+                    if event.endswith(".send_request_body.complete"):
+                        mark_sent()
+                        if on_sent:
+                            on_sent((time.monotonic_ns() - sending_ns) / 1e6, not opened)
 
                 try:
                     resp = await stack.enter_async_context(client.stream(
                         "POST", url, headers=headers, json=payload, extensions={"trace": trace}))
+                    mark_sent()  # A response proves submission even without transport tracing.
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                    unsent = True
+                    raise
                 except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
-                    if not (keep and not opened and attempt == 0):
+                    if not (keep and self.spec.vendor not in LOCAL_VENDORS and not opened and attempt == 0):
                         raise
                     retrying = True
+                finally:
+                    if capture is not None and call is None and not unsent:
+                        # No proof that bytes left. Never report a guessed inventory.
+                        capture.complete = False
                 if not retrying:
                     self._check_redirect(url, resp)
                     resp.raise_for_status()
@@ -916,9 +940,16 @@ class _SSEAdapter(BaseAdapter):
                                 else:
                                     break
                         else:
-                            raise ValueError("Planner disconnected before completion")
+                            raise _EmptyReply("Planner disconnected before completion")
                         inputs, outputs = usage.get("input"), usage.get("output")
                         read, creation = usage.get("read", 0), usage.get("creation", 0)
+                        if (call is not None and usage.get("explicit_cache")
+                                and all(type(n) is int and n >= 0 for n in (inputs, outputs, read, creation))
+                                and read + creation <= inputs):
+                            call["model"] = _tier(self.spec.full_name, inputs)
+                            call["usage"] = dict(ordinary_input_tokens=inputs - read - creation,
+                                                 cache_read_input_tokens=read,
+                                                 cache_creation_input_tokens=creation, output_tokens=outputs)
                         if (on_usage and type(inputs) is int and inputs > 0
                                 and type(outputs) is int and outputs > 0
                                 and type(read) is int and type(creation) is int
@@ -1013,6 +1044,9 @@ class OpenAICompatibleAdapter(_SSEAdapter):
                 details = reported.get("prompt_tokens_details") or {}
                 if isinstance(details, dict):
                     read = reported.get("prompt_cache_hit_tokens", 0) if self.spec.vendor == "deepseek" else 0
+                    usage["explicit_cache"] = ("cache_write_tokens" in details and (
+                        "cached_tokens" in details or
+                        (self.spec.vendor == "deepseek" and "prompt_cache_hit_tokens" in reported)))
                     usage.update(input=inputs, output=outputs, read=details.get("cached_tokens", read),
                                  creation=details.get("cache_write_tokens", 0))
 
@@ -1081,6 +1115,8 @@ class AnthropicAdapter(_SSEAdapter):
                     creation = reported.get("cache_creation") or {}
                     if (isinstance(creation, dict) and not creation.get("ephemeral_1h_input_tokens")
                             and creation.get("ephemeral_5m_input_tokens", counts[1]) == counts[1]):
+                        usage["explicit_cache"] = ("cache_creation_input_tokens" in reported
+                                                   and "cache_read_input_tokens" in reported)
                         usage.update(input=sum(counts), creation=counts[1], read=counts[2])
         elif chunk.get("type") == "message_delta" and isinstance(reported := chunk.get("usage"), dict):
             usage["output"] = reported.get("output_tokens")
@@ -1228,6 +1264,7 @@ def build_adapter(
 class _CircuitState:
     failures: int = 0
     open_until: float = 0.0
+    succeeded: bool = False
 
 
 async def _batch_lines(lines: list[str]) -> AsyncGenerator[str, None]:
@@ -1255,6 +1292,8 @@ class ModelRouter:
         subscription_audit: Callable[[str, str, bool], None] | None = None,
         sharing: Callable[[str], tuple[bool, bool]] | None = None,
     ) -> None:
+        if any(s.vendor in LOCAL_VENDORS and "cloud" in s.model.lower() for s in specs):
+            raise ValueError("Choose a downloaded local model")
         self.specs = specs
         # Returns (names and text, pictures) for a vendor. A session always sets it.
         self.sharing = sharing
@@ -1274,6 +1313,7 @@ class ModelRouter:
         self.subscription_provider_billing = subscription_provider_billing
         self.subscription_snapshot = subscription_snapshot
         self.subscription_audit = subscription_audit
+        self.usage_plan: ContextVar[PlanUsage | None] = ContextVar("usage_plan", default=None)
         self._task_route: ContextVar[int | None] = ContextVar("task_route", default=None)
         self.budget = budget or BudgetGuard()
         self.budget.subscription_plan = self.has_subscription
@@ -1338,6 +1378,7 @@ class ModelRouter:
     @contextmanager
     def task_scope(self, notes_company: str | None = None):
         """One task. A resumed task passes the company that already used its app notes."""
+        usage_token = self.usage_plan.set(None)
         token = self._task_route.set(0)
         tie = [notes_company]
         notes = self._notes_company.set(tie)
@@ -1345,6 +1386,7 @@ class ModelRouter:
             yield tie
         finally:
             self._notes_company.reset(notes)
+            self.usage_plan.reset(usage_token)
             self._task_route.reset(token)
 
     @property
@@ -1368,6 +1410,25 @@ class ModelRouter:
     def _is_open(self, name: str, now: float) -> bool:
         st = self._circuits[name]
         return st.open_until > now
+
+    def local_health(self) -> dict[str, str]:
+        """Passive observations only. Never probe, discover or select another endpoint."""
+        now = time.monotonic()
+        result = {}
+        for spec in self.specs:
+            if spec.vendor in LOCAL_VENDORS:
+                state = self._circuits[spec.full_name]
+                result[spec.full_name] = (
+                    "cooldown" if state.open_until > now else
+                    "retry" if state.failures else "healthy" if state.succeeded else "unknown"
+                )
+        return result
+
+    def _record_failure(self, name: str) -> None:
+        state = self._circuits[name]
+        state.failures += 1
+        if state.failures >= self.failure_threshold:
+            state.open_until = time.monotonic() + self.cooldown_s
 
     def _validate_adapter(self, adapter: BaseAdapter) -> None:
         vendor = adapter.spec.vendor
@@ -1512,6 +1573,8 @@ class ModelRouter:
             if (task := asyncio.current_task()) and task.cancelling():
                 raise asyncio.CancelledError
 
+        # Never turn a local stall or ambiguous disconnect into cloud consent.
+        local_chain = all(a.spec.vendor in LOCAL_VENDORS for a in adapters[:end])
         skipped_company = False
         for index in range(start, end):
             check_turn()
@@ -1571,7 +1634,11 @@ class ModelRouter:
             }
             is_subscription = isinstance(adapter, SubscriptionPlannerAdapter)
             is_sse = isinstance(adapter, _SSEAdapter)
+            capture = self.usage_plan.get()
+            if capture is not None:
+                capture.pending += 1
             submitted = False
+            subscription_confirmed = False
             output_chars = 0
             count = 0
             usage: tuple[int, int, int, int] | None = None
@@ -1596,6 +1663,8 @@ class ModelRouter:
                     except Exception:
                         raise EgressViolation("Planner submission audit failed") from None
                 submitted = True
+                if capture is not None and not (is_sse or is_subscription):
+                    capture.complete = False
                 if managed_billing:
                     self.budget.provider_managed_attempts += 1
 
@@ -1606,12 +1675,17 @@ class ModelRouter:
                 else:
                     self.budget.release(res, reason=reason)
 
+            first_read: asyncio.Timeout | None = None
+
             def fragment(text: str) -> None:
                 nonlocal output_chars
                 if text and has_notes and self.notes_company is None:
                     self.notes_company = COMPANIES.get(adapter.spec.vendor, THIS_MAC)
                 if text and timing["first_output_ns"] is None:
                     timing["first_output_ns"] = time.monotonic_ns()
+                    # A prefix (even without a newline) commits this turn to one provider.
+                    if first_read is not None and not first_read.expired():
+                        first_read.reschedule(deadline)
                 output_chars += len(text)
                 if output_chars > _MAX_OUTPUT_CHARS:
                     raise ValueError("Planner output too large")
@@ -1641,6 +1715,11 @@ class ModelRouter:
                             before_prompt=before_prompt, allow_cloud=self.subscription_allow_cloud,
                             managed_billing=managed_billing,
                         )
+                    # before_prompt precedes host-side model and billing checks.
+                    # A returned reply confirms inference even if parsing fails.
+                    if capture is not None:
+                        capture.sent(name)
+                        subscription_confirmed = True
                     fragment(output)
                     lines = [line.strip() for line in output.splitlines() if line.strip()]
                     if len(lines) > _MAX_LINES:
@@ -1652,7 +1731,7 @@ class ModelRouter:
                     source = adapter.stream_lines(
                         prompt=text, system=system, frame_jpeg=frame_jpeg,
                         before_send=before_prompt, on_fragment=fragment, on_usage=record_usage, on_sent=sent,
-                        on_complete=complete,
+                        on_complete=complete, **({"capture": capture} if capture is not None else {}),
                     )
                 else:
                     before_prompt()
@@ -1662,8 +1741,18 @@ class ModelRouter:
                     while True:
                         # Never leave a timeout armed on the caller during a yield.
                         check_turn()
-                        async with asyncio.timeout_at(deadline):
+                        read_deadline = deadline
+                        if local_chain and not count and index + 1 < end:
+                            # Split remaining time among explicitly selected, eligible locals.
+                            now_read = loop.time()
+                            backups = sum(not self._is_open(a.spec.full_name, now)
+                                          for a in adapters[index + 1:end])
+                            if backups:
+                                read_deadline = now_read + (deadline - now_read) / (1 + backups)
+                        async with asyncio.timeout_at(read_deadline) as timer:
+                            first_read = timer if read_deadline < deadline else None
                             line = await anext(source, None)
+                        first_read = None
                         check_turn()
                         if line is None:
                             break
@@ -1683,10 +1772,10 @@ class ModelRouter:
                         self.last_timing = timing
                         yield name, line, (ready_ns - started_ns) / 1e6
                 if not count:
-                    raise RuntimeError("Provider returned no command")
+                    raise _EmptyReply("Provider returned no command")
                 account()
                 timing["ok"] = True
-                self._circuits[name] = _CircuitState()
+                self._circuits[name] = _CircuitState(succeeded=True)
                 return
             except GeneratorExit:
                 # The provider may have generated an unread suffix.
@@ -1697,6 +1786,12 @@ class ModelRouter:
             except (asyncio.CancelledError, TimeoutError) as exc:
                 reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else "timeout"
                 fail(exc, reason if submitted else reason + "_before_prompt")
+                if reason == "timeout" and submitted and local_chain and self.adapters is adapters:
+                    self._record_failure(name)
+                    if not count and not output_chars and index + 1 < end:
+                        check_turn()
+                        last_err = exc
+                        continue
                 raise
             except subscription.SubscriptionError as exc:
                 fail(exc, exc.code)
@@ -1721,18 +1816,21 @@ class ModelRouter:
                     ) from None
                 last_err = exc
                 check_turn()
-                st = self._circuits[name]
-                st.failures += 1
-                if st.failures >= self.failure_threshold:
-                    st.open_until = time.monotonic() + self.cooldown_s
+                self._record_failure(name)
                 # A rejected request can fail over. Never replay a text prefix
                 # or an ambiguous failure while reading a successful response.
                 rejected = isinstance(exc, (httpx.HTTPStatusError, httpx.ConnectError))
                 if count or output_chars:
                     raise InterruptedPlannerReply("Planner failed after partial output") from None
+                if local_chain and isinstance(exc, (httpx.TransportError, _EmptyReply)):
+                    continue
                 if is_sse and submitted and not rejected:
                     raise RuntimeError(f"Planner failed ({type(exc).__name__})") from None
             finally:
+                if capture is not None:
+                    if is_subscription and submitted and not subscription_confirmed:
+                        capture.complete = False
+                    capture.pending -= 1
                 timing["completed_ns"] = time.monotonic_ns()
                 self.last_timing = timing
 

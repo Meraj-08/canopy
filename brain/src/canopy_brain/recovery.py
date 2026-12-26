@@ -18,10 +18,11 @@ from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
 from .goal_check import (_FIXED_EVIDENCE, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, label_literal_ids,
-                         normalize_app, receipt, requested_app, requested_input, requests_document, verify_goal,
+                         normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
-from .task_progress import account, input_identity, matching_inputs, navigation_step, repeats, target_changed, unconditional_sequence
+from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
+                            repeats, target_changed, target_context, unconditional_sequence)
 from .guardrails import PromptInjectionGuard, normalize_obfuscated_text
 from .instant import APP_ALIASES, open_conflicts_with_request
 from .protocol import AXElement
@@ -35,6 +36,7 @@ from .screen_reading import ROW, Selection, select, visible_text
 from .sharing import BASIC_ROLES, ScreenPrompt
 from .streaming_risk import StreamingRiskPipeline
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
+from .usage_capture import UsageRecorder
 from .telemetry import DEFAULT_CLOCK_ORIGIN, AttemptTrace, now_monotonic_ns
 
 if TYPE_CHECKING:
@@ -1051,6 +1053,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
 
     async def publish():
         task.checkpoint_target = (session.active_app, session.observed_window_id)
+        task.checkpoint_context = target_context(session.elements)
         if session.on_progress:
             await session.on_progress(task)
 
@@ -1247,9 +1250,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             if resuming and (not task.resumable or cursor >= len(task.steps)
                              or not await inspect(session.active_app, session.mode, session.scope_id)
                              or session.has_secure_control() or session.scan_status != "complete"
-                             or session.transient_layer or session.capture_held or session.scope_revoked):
+                             or session.transient_layer or session.capture_held or session.scope_revoked
+                             or challenge_visible(session.elements)
+                             or (task.checkpoint_context and task.checkpoint_context != target_context(session.elements))):
                 return finish("blocked", "Could not recheck the paused task and its target")
+            admission = session._subscription_snapshot()
+            # A named edit may move focus within the same selected document.
+            # Only verified progress may establish a new selection after resume.
+            selection = target_context(session.elements, selection_only=True) if resuming else None
             await publish()
+            if session._subscription_snapshot() != admission:
+                return finish("stale", "Target changed while reporting progress")
             for turns in range(1, max_turns + 1):
                 task.attempts += 1
                 await cleanup.aclose()
@@ -1264,6 +1275,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     "admission_ns": turn_admission_ns,
                     **({"speech_start_ns": speech_start_ns} if speech_start_ns is not None and turns == 1 else {}),
                 }
+                if isinstance(session.telemetry, UsageRecorder):
+                    session.telemetry.begin(session, active_turn_ctx["attempt_id"])
                 if session.stopped or task.status == "stopped":
                     return finish("stopped", "Stopped")
                 if reason := user_handoff(session, goal):
@@ -1287,6 +1300,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 mode = session.mode
                 scope = session.scope_id
                 binding = session.current_capture_binding()
+                observed_window = session.observed_window_id
                 target = session.target_app
                 if session.observation_invalidated.is_set():
                     if not app or rejected >= 2 or not await inspect(app, mode, scope):
@@ -1416,7 +1430,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 inference += latency
                 if used.startswith("fake:"):
                     return finish("blocked", "Configure a planner for non-local commands")
-                if not app or (session.active_app, session.mode, session.scope_id, session.target_app) != (app, mode, scope, target):
+                if (not app or (session.active_app, session.mode, session.scope_id, session.target_app)
+                        != (app, mode, scope, target)
+                        or session.observed_window_id != observed_window):
                     return finish("stale", "Authorized target or mode changed during planning")
                 if revision != session.observation_id or session.observation_invalidated.is_set():
                     # No action was issued. Inspect a local hold before using any new refs.
@@ -1657,8 +1673,25 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                     or not target_matches):
                                 mismatch = INSERT_MISMATCH if expected_edit.kind == K.TYPE else FIELD_MISMATCH
                 effect = input_identity(app, binding.window_id, cmd, control, session.elements)
-                if repeats(effect, prior_inputs):
+                if repeats(effect, prior_inputs) or (task.restored_effects and fingerprint(effect[0]) in task.restored_effects):
                     return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")
+                # Re-numbering is harmless. Rebinding pending dictation to a different
+                # editor, document or selected row after a wait/refusal/resume is not.
+                if resuming and cmd.kind in (K.TYPE, K.AX_SET) and cursor >= len(task.steps):
+                    return finish("blocked", "No requested edits remain after resuming.")
+                if cmd.kind in (K.TYPE, K.AX_SET) and cursor < len(task.steps):
+                    if resuming and selection != target_context(session.elements, selection_only=True):
+                        return finish("stale", "The selected document changed. Check the remaining steps.")
+                    wanted = requested_input(task.steps[cursor]["request"])
+                    value = cmd.args.get("value", cmd.args.get("text"))
+                    if (wanted and wanted[0] == "edit" and cursor not in edits_by_clause
+                            and (resuming or value == wanted[1])):
+                        if task.checkpoint_context != target_context(session.elements):
+                            return finish("stale", "The intended editor changed. Check the remaining text.")
+                        if resuming and (not edit_target or not edit_target.focused or edit_target.ambiguous
+                                         or not edit_target.enabled or edit_target.secure
+                                         or value != wanted[1]):
+                            return finish("blocked", "The paused edit no longer matches the focused editor or text.")
                 replay = key in sent_keys or repeats(effect, unproven)
                 verified_repeat = key in completed or repeats(effect, verified_edits)
                 general = session.general_act and cmd.kind in GENERAL_STEPS
@@ -1739,6 +1772,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stale", MOVING_WINDOW)
                     continue
                 previous_refs = set(session.elements)
+                # Adjacent literal dictation shares a destination. The edit itself may
+                # change its value but cannot authorize another field.
+                next_input = (requested_input(task.steps[cursor + 1]["request"])
+                              if text_step and cursor + 1 < len(task.steps) and cursor + 1 not in edits_by_clause
+                              else None)
+                editor_before = (target_context(session.elements, include_values=False)
+                                 if next_input and next_input[0] == "edit" else None)
                 pending_dispatch = not cmd.is_read_only
                 previously_safe = task.resumable
                 if general and (repeated or changed_again):
@@ -1967,11 +2007,27 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             task.verified_inputs.append(effect)
                             # An editor binding cannot survive a new Drive connection.
                             task.resumable = previously_safe and not document_action
+                # Creating and filling a note is one clause. Pin its newly verified
+                # editor before typing, without advancing the checklist or granting a pause.
+                if (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and app == "com.apple.Notes"
+                        and safe == "AX new item editor focused" and cursor == prior_cursor
+                        and cursor < len(task.steps) and NOTE_CREATION.fullmatch(task.steps[cursor]["request"])):
+                    task.checkpoint_context = target_context(session.elements)
+                    if resuming:
+                        selection = target_context(session.elements, selection_only=True)
                 if cursor != prior_cursor:
+                    redirected = (editor_before is not None and cursor == prior_cursor + 1
+                                  and target_context(session.elements, include_values=False) != editor_before)
+                    if redirected:
+                        task.resumable = False
                     if not accepted:
                         visits.clear()
                     observation = session._subscription_snapshot()
+                    if resuming and verified:
+                        selection = target_context(session.elements, selection_only=True)
                     await publish()
+                    if redirected:
+                        return finish("stale", "Focus changed after the edit. Check the remaining text.")
                     if session.stopped:
                         return finish("stopped", "Stopped")
                     if session._subscription_snapshot() != observation:
@@ -1994,6 +2050,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     continuation = observation, turn.advance or remaining
                 history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status=result["status"],
                                     app_before=app, after=session.active_app, target=cmd.args.get("target") if cmd.kind == K.OPEN else None, evidence=safe))
+    except asyncio.CancelledError:
+        if isinstance(session.telemetry, UsageRecorder):
+            record_turn_failure("cancelled", "Cancelled")
+        raise
     except CommandParseError:
         return finish("parse_error", "Invalid planner output")
     except TimeoutError:
