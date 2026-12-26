@@ -311,6 +311,9 @@ class AttemptTrace:
         self.events: dict[str, TimingEvent] = {}
         self.external_intervals: dict[str, dict[str, Any]] = {}
         self.anomalies: list[str] = []
+        # Set only from a real measurement. Both lie inside a boundary span, so never add them to a total.
+        self.transport_ms: float | None = None
+        self.app_response_ms: float | None = None
 
     def _add_anomaly(self, tag: str) -> None:
         if tag not in self.anomalies:
@@ -460,10 +463,10 @@ class AttemptTrace:
             ok=ok,
             wrong_target=wrong_target,
             observation_ms=spans.get("snapshot_ms"),
-            transport_ms=None,
+            transport_ms=_normalize_non_negative_ms(self.transport_ms),
             inference_ms=inference_ms,
             dispatch_ms=spans.get("commit_ms"),
-            app_response_ms=None,
+            app_response_ms=_normalize_non_negative_ms(self.app_response_ms),
             feedback_ms=spans.get("observed_effect_ms"),
             verification_ms=None,
             goal_id=self.goal_id,
@@ -1000,6 +1003,11 @@ class TelemetryRecorder:
             "summary": summary,
             "milestones": milestones,
             "spans": spans,
+            # Parts of the spans above, measured on their own. Never add them to a total.
+            "measured_clocks": {
+                name: _metric_stats(self.samples, lambda s, name=name: getattr(s, name))
+                for name in ("transport_ms", "app_response_ms")
+            },
             "by_route": by_route,
             "samples": samples_out,
         }
