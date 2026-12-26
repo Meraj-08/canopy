@@ -136,6 +136,17 @@ enum QuietMenu {
             }
             return .run
         }
+        // Tightens ActionRisk's reversible "new reminder" match so only Apple-signed
+        // Reminders > File > New Reminder runs silently.
+        if item.role == "AXMenuItem", item.surface == .menu,
+           ActionRisk.normalized(item.label) == "new reminder" {
+            guard appleSigned, windowClear, item.bundle == "com.apple.reminders",
+                  item.menuBar == "File", effectiveParents.isEmpty, item.label == "New Reminder",
+                  !item.web, !item.isChoice, !item.sensitiveWord else {
+                return usual.raised(to: .ask("Check this menu item before choosing it."))
+            }
+            return .run
+        }
         guard appleSigned, windowClear, item.role == "AXMenuItem", item.surface == .menu, !item.web, !item.isChoice,
               !item.sensitiveWord, let menu = item.menuBar else { return usual }
         if !effectiveParents.isEmpty {
@@ -150,10 +161,18 @@ enum QuietMenu {
                            windowClear: Bool, windowTitle: String) -> ActionRisk {
         let usual = ActionRisk.drivePress(control, among: twins)
         if case .refuse = usual { return usual }
+        if control.role == "AXButton", ActionRisk.normalized(control.label) == "new reminder" {
+            guard appleSigned, windowClear, control.bundle == "com.apple.reminders",
+                  control.label == "New Reminder", control.surface == .window,
+                  !control.web, control.page == nil, !control.secure, !control.sensitiveWord,
+                  twins == nil else {
+                return usual.raised(to: .ask("Check this button before pressing it."))
+            }
+            return .run
+        }
         guard appleSigned, windowClear, control.role == "AXButton", control.surface == .window,
               !control.web, control.page == nil, !control.secure, !control.sensitiveWord,
               twins == nil else { return usual }
-        if control.bundle == "com.apple.reminders", control.label == "New Reminder" { return .run }
         if ["com.apple.systempreferences", "com.apple.systemsettings"].contains(control.bundle),
            control.label == "About", windowTitle == "General" { return .run }
         return usual

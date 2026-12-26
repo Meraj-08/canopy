@@ -416,8 +416,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         observePointerAction(at: point, reviewTarget: nil, userDataTag: userDataTag, nowMs: nowMs)
     }
 
-    private func observePointerAction(at point: CGPoint, reviewTarget: Int64?, isUp: Bool = false,
-                                      isDrag: Bool = false, userDataTag: Int64, nowMs: UInt64) -> TakeoverEvent? {
+    private func observePointerAction(at point: CGPoint, reviewTarget: Int64?,
+                                      pressed: Bool = false, userDataTag: Int64, nowMs: UInt64) -> TakeoverEvent? {
         let spared = harmless(tag: userDataTag) { probe.pointer(at: point, reaches: $0) }
         let triggered: TakeoverEvent? = lock.withLock { state in
             if userDataTag == state.config.injectedEventMagicTag {
@@ -426,22 +426,12 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             }
             state.lastInputMs = max(state.lastInputMs ?? 0, nowMs)
             guard state.observesInput else { return nil }
-            if isUp {
-                let dragging = state.pressElsewhere
-                state.pressElsewhere = false
-                guard dragging, spared == nil else {
-                    state.lastCursorPoint = point
-                    return nil
-                }
-            } else if let spared, state.scope == spared {
-                if !isDrag { state.pressElsewhere = true }
-                state.lastCursorPoint = point
-                return nil
-            } else if isDrag, !state.pressElsewhere, spared != nil {
+            if let reviewTarget, state.reviewWindow == reviewTarget {
                 state.lastCursorPoint = point
                 return nil
             }
-            if let reviewTarget, state.reviewWindow == reviewTarget {
+            if let spared, state.scope == spared {
+                if pressed { state.pressElsewhere = true }
                 state.lastCursorPoint = point
                 return nil
             }
@@ -585,18 +575,37 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             observeMotion(to: event.location, userDataTag: tag,
                           eventMs: stamp == 0 ? deliveredMs : min(stamp, deliveredMs),
                           deliveredMs: deliveredMs)
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            // Releasing a drag over the target can drop something into it.
+            let dropped = lock.withLock { state in
+                guard tag != state.config.injectedEventMagicTag, state.scope != .everything else { return false }
+                defer { state.pressElsewhere = false }
+                return state.pressElsewhere
+            }
+            if dropped {
+                _ = observePointerAction(at: event.location, reviewTarget: nil, userDataTag: tag, nowMs: Self.monotonicMs())
+            }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
              .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let pressed = [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(type)
+            let coasting = type == .scrollWheel && event.getIntegerValueField(.scrollWheelEventMomentumPhase) != 0
+            let location = event.location
+            let elsewhere = lock.withLock { state in
+                guard tag != state.config.injectedEventMagicTag, state.scope != .everything, !pressed,
+                      coasting || (type != .scrollWheel && state.pressElsewhere) else { return false }
+                // Still going to the window where it started.
+                state.lastInputMs = max(state.lastInputMs ?? 0, Self.monotonicMs())
+                state.lastCursorPoint = location
+                return true
+            }
+            guard !elsewhere else { return }
             let panelInteraction = type == .leftMouseDown || type == .scrollWheel || type == .leftMouseDragged
-            let isDrag = type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged
             var target: Int64?
             if panelInteraction, lock.withLock({ $0.reviewWindow != nil && tag != $0.config.injectedEventMagicTag }) {
                 let window = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
                 target = window > 0 ? window : (hitTest ?? windowAt)(event.location)
             }
-            _ = observePointerAction(at: event.location, reviewTarget: target, isDrag: isDrag, userDataTag: tag, nowMs: Self.monotonicMs())
-        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
-            _ = observePointerAction(at: event.location, reviewTarget: nil, isUp: true, userDataTag: tag, nowMs: Self.monotonicMs())
+            _ = observePointerAction(at: event.location, reviewTarget: target, pressed: pressed, userDataTag: tag, nowMs: Self.monotonicMs())
         case .keyDown:
             observeKeyDown(keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
                            flags: event.flags, userDataTag: tag)
