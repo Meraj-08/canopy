@@ -174,6 +174,58 @@ struct ContinuousVisionTests {
         #expect(window.sent == [2] && window.bindings.isEmpty && window.reobserved == 0 && !window.pump.isActive)
     }
 
+    @Test func adaptiveCadenceGrowsOnIdleAndBackpressureAndBoostsOnAction() async throws {
+        let updates = AsyncStream.makeStream(of: ObservationWakeup.self, bufferingPolicy: .bufferingNewest(4))
+        var latest: CapturedObservationFrame?
+        var bound: UInt32 = 1
+        var replyReason: String? = "rate_limited"
+        let cadence = VisionFramePump.Cadence(
+            minInterval: .milliseconds(20),
+            baseInterval: .milliseconds(40),
+            maxInterval: .milliseconds(120),
+            actionBoostWindow: .milliseconds(200),
+            backoffFactor: 2.0,
+            idleFactor: 2.0
+        )
+        var pump: VisionFramePump!
+        pump = VisionFramePump(source: .init(candidate: {
+            guard let frame = latest, frame.seq > bound else { return .unchanged }
+            return .frame(frame)
+        }, send: { frame in
+            if let reason = replyReason {
+                replyReason = nil
+                pump.receive(seq: frame.seq, accepted: false, reason: reason)
+            } else {
+                pump.receive(seq: frame.seq, accepted: true, reason: nil)
+            }
+        }, bind: { frame in
+            bound = frame.seq
+            return true
+        }, observeAgain: {}), cadence: cadence)
+
+        pump.start(updates.stream)
+        // Initial start check returns .unchanged and grows currentInterval toward maxInterval.
+        for _ in 0..<200 where pump.unchangedCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(pump.unchangedCount == 1)
+        #expect(pump.currentInterval == .milliseconds(80))
+
+        // Backpressure backs off cleanly and is bounded by maxInterval.
+        latest = frame(2)
+        updates.continuation.yield(.freshSnapshot(frame(2), layoutChanged: false))
+        for _ in 0..<200 where pump.acceptedCount == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(pump.backpressureCount == 1)
+        #expect(pump.droppedCount == 1)
+        #expect(pump.acceptedCount == 1)
+
+        // Action completion boosts cadence back down to minInterval.
+        pump.noteActionCompleted()
+        #expect(pump.actionBoostCount == 1)
+        #expect(pump.currentInterval == cadence.minInterval)
+
+        pump.stop()
+        #expect(pump.currentInterval == cadence.baseInterval)
+    }
+
     @Test func withdrawnPermissionSendsNothingAndEndsQuietly() async throws {
         let window = Window()
         window.sendFails = true

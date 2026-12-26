@@ -3164,6 +3164,8 @@ class CanopyBrainServer:
                         session.pending_effect = replace(effect, confirmed=True)
                     if not (session.desktop and session.desktop.receive(env)) and not confirmed:
                         await emit("error", {"code": "unexpected_result", "message": "No matching action"})
+                    elif env.data.get("ok") is True:
+                        session.vision.note_action(time.monotonic())
                 elif env.type == "ax.invalidated":
                     if (bind_observation or hints_enabled) and self.owner_token and env.session == session.session_id:
                         accept_screen = False
