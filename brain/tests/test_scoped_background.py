@@ -164,6 +164,37 @@ class ScopedBackgroundTests(ReviewFixture):
         self.assertEqual((await self.read("error")).data["code"], "inactive")
         self.assertFalse(self.session.tasks)
 
+    async def assert_content_rejected(self, elements, **metadata):
+        self.post("ax.elements", active_app=APP, elements=elements, window_shared=False, **metadata)
+        self.post("input.text.append", text="Type Blue sky")
+        self.assertEqual((await self.read("error")).data["code"], "stale_target")
+        self.assertEqual(self.session.observation_id, 1)
+        self.assertEqual(list(self.session.elements), [1])
+        self.assertIsNone(self.session.screen_text)
+        self.assertFalse(self.session.tasks)
+        self.session.router.stream_plan.assert_not_awaited()
+
+    async def test_screen_lines_rejected_before_observation_update(self):
+        await self.assert_content_rejected(
+            [self.field], screen_text={"status": "complete", "lines": ["Unshared text"], "more_rows": 0})
+
+    async def test_off_status_cannot_hide_lines(self):
+        await self.assert_content_rejected(
+            [self.field], screen_text={"status": "off", "lines": ["Unshared text"], "more_rows": 0})
+
+    async def test_row_among_controls_rejected_before_observation_update(self):
+        row = dict(self.field, ref=2, role="AXRow", label="Unshared row", focused=False)
+        await self.assert_content_rejected(
+            [self.field, row], screen_text={"status": "off", "lines": [], "more_rows": 0})
+
+    async def test_swift_empty_screen_reading_allows_review(self):
+        self.post("ax.elements", active_app=APP, elements=[self.field], window_shared=False,
+                  screen_text={"status": "off", "lines": [], "more_rows": 0})
+        await self.literal()
+        self.assertEqual(self.session.observation_id, 2)
+        self.assertIsNotNone(self.session.review)
+        self.assertIsNone(self.session.desktop.pending)
+
     async def test_window_text_cannot_follow_a_control_observation(self):
         self.post("ax.elements", active_app=APP, elements=[], window_text="Other context")
         self.assertEqual((await self.read("error")).data["code"], "stale_target")

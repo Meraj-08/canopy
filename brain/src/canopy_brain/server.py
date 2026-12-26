@@ -1885,6 +1885,16 @@ class CanopyBrainServer:
     SPEND_RECORD_TIMEOUT = 5.0
 
     @staticmethod
+    def _background_controls_only(data: dict[str, Any]) -> bool:
+        # Swift sends ScreenReading.off even when text sharing is disabled.
+        # Check the raw payload before parsing can discard lines marked "off".
+        if "screen_text" in data and data["screen_text"] != {"status": "off", "lines": [], "more_rows": 0}:
+            return False
+        controls = data.get("elements", [])
+        return (isinstance(controls, list) and len(controls) <= screen_reading.MAX_ELEMENTS
+                and all(isinstance(el, dict) and el.get("role") != screen_reading.ROW for el in controls))
+
+    @staticmethod
     def _valid_voice_controls(controls: Any) -> bool:
         if not isinstance(controls, list) or len(controls) > screen_reading.MAX_ELEMENTS:
             return False
@@ -3331,6 +3341,7 @@ class CanopyBrainServer:
                             valid_scope = False
                         if (observed != session.target_app or not valid_scope
                                 or (background_scope and scope != background_scope)
+                                or not self._background_controls_only(env.data)
                                 or any(env.data.get(key) for key in ("mic_authorized", "screen_authorized",
                                                                     "window_shared", "window_text", "selections"))):
                             await emit("error", {"code": "stale_target", "message": "Background target changed"})
