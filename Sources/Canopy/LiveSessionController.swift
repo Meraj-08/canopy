@@ -76,6 +76,8 @@ final class LiveSessionController: ObservableObject {
     static let textEditLog = Logger(subsystem: "dev.canopy.Canopy", category: "TextEditEntry")
     @Published var activeEntryID: UUID?
     @Published var taskView = TaskView()
+    var productionE2EObserver: ((ProductionE2ERuntimeEvent) -> Void)?
+    var productionE2ETargetDocument: URL?
     var taskState: TaskState { taskView.state }
     var blocker: Blocker? { taskView.blocker }
     @Published var pendingApproval: String? {
@@ -272,7 +274,9 @@ final class LiveSessionController: ObservableObject {
         return true
     }
 
-    func finishTurn(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false) {
+    func finishTurn(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false,
+                    notifyProductionE2E: Bool = true) {
+        let productionTurnID = currentTurn?.entryID
         if agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
             agentCursor.dismiss(.hidden)
         }
@@ -289,6 +293,9 @@ final class LiveSessionController: ObservableObject {
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
         tracingTextEdit = false
         currentTurn = nil
+        if notifyProductionE2E, let productionTurnID {
+            productionE2EObserver?(.taskEnded(turnID: productionTurnID, successfulModelTurn: false))
+        }
         responseTiming.finish(answered: status != .stopped && status != .interrupted)
     }
 

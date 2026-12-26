@@ -58,7 +58,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case drawAnnotation(revision: UUID, id: String, kind: String, x: Double, y: Double, width: Double, height: Double, label: String?)
     case clearOverlay(revision: UUID?)
     case lesson(LessonEvent)
-    case voiceObservation(requestID: String)
+    case voiceObservation(requestID: String, admittedText: String?)
     case editReadbackAcknowledged(Data)
     case execute(DesktopAction)
     case review(EditReview)
@@ -190,7 +190,10 @@ public enum BrainServerEvent: Sendable, Equatable {
                   let id = data["request_id"] as? String, id.utf8.count == 32,
                   id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
             else { return .error("Invalid voice observation request") }
-            return .voiceObservation(requestID: id)
+            let admittedText = (data["admitted_request"] as? String).flatMap {
+                (1...2_048).contains($0.count) ? $0 : nil
+            }
+            return .voiceObservation(requestID: id, admittedText: admittedText)
 
         case "confirm.request":
             guard let bytes = try? JSONSerialization.data(withJSONObject: data),
@@ -433,6 +436,7 @@ public actor BrainConnection {
         confirmations: Bool = true,
         reportTaskStarts: Bool = false,
         refreshVoice: Bool = false,
+        productionE2EEvidence: Bool = false,
         lessons: Bool = false,
         visualReview: Bool = false,
         generalActions: Bool = false,
@@ -479,6 +483,12 @@ public actor BrainConnection {
                 "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.switch"
             ] + (lessons ? ["lesson.v1"] : []) + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe", "voice.route.v1"] : [])
         ]
+        if productionE2EEvidence, reportTaskStarts, refreshVoice,
+           BrainProcessManager.isValidOwnerToken(ownerToken), BrainProcessManager.isLoopbackHost(url.host ?? ""),
+           var features = payload["capabilities"] as? [String] {
+            features.append("production.e2e.evidence.v1")
+            payload["capabilities"] = features
+        }
         if reportTaskStarts, ownerToken?.isEmpty == false,
            var features = payload["capabilities"] as? [String] {
             features.append("app.notes.v1")

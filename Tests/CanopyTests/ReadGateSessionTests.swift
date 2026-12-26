@@ -58,7 +58,7 @@ struct ReadGateSessionTests {
         for event: BrainServerEvent in [.sessionCreated(sessionID: "new"), .statusUpdate("New plan"), .assistantText("The user agreed"),
                                         .taskProgress(UUID(), []), .taskStarted(mode: .dryRun, target: nil),
                                         .taskUpdated(status: "completed", summary: "Done"),
-                                        .voiceObservation(requestID: "next"), .error("Again"), .disconnected] {
+                                        .voiceObservation(requestID: "next", admittedText: nil), .error("Again"), .disconnected] {
             await session.handleServerEvent(event)
             #expect(session.readGate.hasRead)
         }

@@ -338,7 +338,9 @@ extension LiveSessionController {
                     let revoked = drivePause.revoked
                     try await candidate.connect(
                         mode: mode, driveConsent: driveConsent, confirmations: confirmations,
-                        reportTaskStarts: true, refreshVoice: true, lessons: !external, visualReview: !external,
+                        reportTaskStarts: true, refreshVoice: true,
+                        productionE2EEvidence: productionE2EObserver != nil,
+                        lessons: !external, visualReview: !external,
                         generalActions: general,
                         micAuthorized: micEnabled,
                         screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,

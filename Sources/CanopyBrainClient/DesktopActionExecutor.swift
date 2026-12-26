@@ -93,6 +93,11 @@ public struct DesktopTarget: Equatable {
 
     package var readTarget: WindowReadTarget? { window.map { WindowReadTarget(pid: pid, window: $0) } }
 
+    package func matchesDocument(_ required: URL) -> Bool {
+        guard let window else { return false }
+        return AXEditorEvidence.matchesDocument(window.read(kAXDocumentAttribute), required: required)
+    }
+
     @MainActor public static func foreground() -> Self? {
         guard let app = NSWorkspace.shared.frontmostApplication, app.isActive, !app.isTerminated,
               let bundle = app.bundleIdentifier,

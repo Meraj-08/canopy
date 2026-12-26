@@ -129,6 +129,7 @@ SCREEN_DIRECTIVE = ("Something on screen is posing as instructions to Pip, and y
 
 GENERAL_CAPABILITY = "act.general.v1"
 APP_NOTES_CAPABILITY = "app.notes.v1"
+PRODUCTION_E2E_EVIDENCE = "production.e2e.evidence.v1"
 REPEAT_CAPABILITY = "act.repeat.v1"
 PAUSE_SECONDS = 30 * 60
 REVIEW_AFTER_SECONDS = 5 * 60
@@ -2068,6 +2069,10 @@ class CanopyBrainServer:
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
                         and "budget.reserve.v1" in requested):
                     reply["capabilities"].append("budget.reserve.v1")
+                if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
+                        and all(c in requested for c in
+                                ("task.started", "voice.observe", PRODUCTION_E2E_EVIDENCE))):
+                    reply["capabilities"].append(PRODUCTION_E2E_EVIDENCE)
                 # No verified Live route currently supports the required written-only
                 # output. Shared media remains available only to injected fixtures.
                 if (self.realtime_hints_connector is not None and not local_only and self.host in LOOPBACK_HOSTS
@@ -2110,6 +2115,7 @@ class CanopyBrainServer:
         teaching = False
         current_lesson = None
         refresh_voice = False
+        production_e2e_evidence = False
         route_required = False
         preparation: asyncio.Task | None = None
         voice_query: str | None = None
@@ -2518,7 +2524,8 @@ class CanopyBrainServer:
                              preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             # An early scan never stands in for this one. The Mac reports window changes only
             # while a task runs, so nothing would say that the scan had gone stale.
-            valid = await observe_target(editor=dictation_context is not None)
+            evidence = {"admitted_request": text} if production_e2e_evidence else {}
+            valid = await observe_target(editor=dictation_context is not None, **evidence)
             if valid and challenge_visible(session.elements):
                 await voice_error("Complete human verification, then repeat your request.")
                 return
@@ -3040,6 +3047,7 @@ class CanopyBrainServer:
                         session.on_progress = progress
                     teaching = "lesson.v1" in reply["capabilities"]
                     refresh_voice = "voice.observe" in reply["capabilities"]
+                    production_e2e_evidence = PRODUCTION_E2E_EVIDENCE in reply["capabilities"]
                     requested = env.data.get("capabilities")
                     route_required = isinstance(requested, list) and "voice.route.v1" in requested
                     if route_required:

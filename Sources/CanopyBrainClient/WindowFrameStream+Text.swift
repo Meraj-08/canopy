@@ -3,12 +3,20 @@ import CoreGraphics
 
 /// What macOS reports about windows. Reading these never captures a picture.
 package struct WindowFacts {
+    package enum DriverProvenance: String, Sendable {
+        case unknown
+        case screenCaptureKit = "screen-capture-kit"
+        case injectedWindowFacts = "injected-window-facts"
+    }
+
+    package var driverProvenance: DriverProvenance = .injectedWindowFacts
     package var permitted: @MainActor () -> Bool
     package var focused: @MainActor (DesktopTarget, AXUIElement) -> WindowCaptureScope?
     package var listed: @MainActor (UInt32) -> [[String: Any]]?
     package var find: @MainActor (WindowCaptureScope) async throws -> (id: UInt32, display: DisplayGeometry?)?
 
     @MainActor package static let live = WindowFacts(
+        driverProvenance: .screenCaptureKit,
         permitted: { CGPreflightScreenCaptureAccess() },
         focused: { WindowCaptureScope.focused(pid: $0.pid, bundle: $0.bundle, observedWindow: $1) },
         listed: { CGWindowListCopyWindowInfo(.optionIncludingWindow, $0) as? [[String: Any]] },

@@ -133,6 +133,9 @@ extension LiveSessionController {
         case .plannerModelActive(let model):
             plannerSwitch.confirmActive(model)
             recordActiveProvider(model.providerSpec)
+            if let turnID = currentTurn?.entryID {
+                productionE2EObserver?(.plannerActive(turnID: turnID, model: model))
+            }
 
         case .actionPause: return // Consumed by the socket reader during execution.
         case .visionFrame: return // Handled first, above.
@@ -197,7 +200,7 @@ extension LiveSessionController {
         case .clearOverlay(let revision):
             overlayController.clearGuidance(revision: revision)
 
-        case .voiceObservation(let requestID):
+        case .voiceObservation(let requestID, let admittedText):
             discardVoiceDraft()
             guard let conn = connection, micEnabled, isLiveStreaming, !taskStarted else { return }
             do {
@@ -211,6 +214,9 @@ extension LiveSessionController {
                     return
                 }
                 isRunning = true
+                if let turnID = currentTurn?.entryID {
+                    productionE2EObserver?(.admittedVoice(turnID: turnID, text: admittedText))
+                }
                 progressConversation = conversations.selectedID
                 progressPrivate = conversations.isPrivate
                 beginHandoffProgress(goal: "", mode: activeMode)
@@ -318,10 +324,19 @@ extension LiveSessionController {
             }
             let message = summary.isEmpty ? status : summary
             let notesActionVerified = currentTurn?.usedAppNotes == true && currentTurn?.hasVerifiedAction == true
-            finishTurn(outcome, summary: message, unresolved: unresolved)
+            let productionTurnID = currentTurn?.entryID
+            finishTurn(outcome, summary: message, unresolved: unresolved, notifyProductionE2E: false)
             applyResult(event, status: status, summary: message, unresolved: unresolved,
                         hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" },
                         notesActionVerified: notesActionVerified)
+            if let productionTurnID {
+                productionE2EObserver?(.taskEnded(
+                    turnID: productionTurnID,
+                    successfulModelTurn: ProductionE2EEvidence.completedModelTurn(
+                        usedModel: taskView.usedModel, state: taskState, blocker: blocker
+                    )
+                ))
+            }
             settleCorrection(accepted: ["completed", "verified", "response", "dispatched", "sent", "partial"].contains(status))
             release(stopped: status == "stopped")
             // A completed Guide preview is the marker's display interval.

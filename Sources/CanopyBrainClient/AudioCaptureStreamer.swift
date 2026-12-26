@@ -197,6 +197,12 @@ public struct BoundedAudioChunkBuffer: Sendable {
 /// The capture engine has no output path. All playback attempts are rejected.
 @MainActor
 public final class AudioCaptureStreamer {
+    public enum DriverProvenance: String, Codable, Sendable {
+        case unknown
+        case avAudioEngine = "av-audio-engine"
+        case offlineSubmitted = "offline-submitted"
+    }
+
     public static let audioOutputEnabled: Bool = AudioOutputPolicy.isAudioOutputEnabled
 
     private var engine: AVAudioEngine?
@@ -206,6 +212,7 @@ public final class AudioCaptureStreamer {
     public private(set) var inputBuffer: BoundedAudioChunkBuffer
     public private(set) var blockedPlaybackAttempts: Int = 0
     public private(set) var blockedPlaybackBytes: Int = 0
+    public private(set) var driverProvenance: DriverProvenance = .unknown
 
     public var generation: UInt64 { inputBuffer.generation }
     public var isRevoked: Bool { inputBuffer.isRevoked }
@@ -289,6 +296,7 @@ public final class AudioCaptureStreamer {
             try sessionEngine.start()
             engine = sessionEngine
             isCapturing = true
+            driverProvenance = .avAudioEngine
         } catch {
             input.removeTap(onBus: 0)
             sessionEngine.stop()
@@ -306,6 +314,7 @@ public final class AudioCaptureStreamer {
         timestamp: Double = Date().timeIntervalSince1970,
         generation explicitGeneration: UInt64? = nil
     ) -> AudioCaptureChunk? {
+        if !isCapturing { driverProvenance = .offlineSubmitted }
         guard let chunk = inputBuffer.push(
             pcm16: pcm16,
             rms: rms,

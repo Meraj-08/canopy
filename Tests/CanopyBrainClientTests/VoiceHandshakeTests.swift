@@ -7,7 +7,21 @@ struct VoiceHandshakeTests {
     @Test func voiceObservationRequiresSessionPurposeAndFreshRequestID() {
         let id = "0123456789abcdef0123456789abcdef"
         let query = #"{"type":"ax.query","session":"s","data":{"purpose":"voice","request_id":"\#(id)"}}"#
-        #expect(BrainServerEvent.parse(jsonString: query, expectedSession: "s") == .voiceObservation(requestID: id))
+        #expect(BrainServerEvent.parse(jsonString: query, expectedSession: "s") ==
+            .voiceObservation(requestID: id, admittedText: nil))
+        let admitted = #"{"type":"ax.query","session":"s","data":{"purpose":"voice","request_id":"\#(id)","admitted_request":"Canopy inspect Token123"}}"#
+        #expect(BrainServerEvent.parse(jsonString: admitted, expectedSession: "s") ==
+            .voiceObservation(requestID: id, admittedText: "Canopy inspect Token123"))
+        let hindi = String(repeating: "न", count: 2_048)
+        let longAdmitted = #"{"type":"ax.query","session":"s","data":{"purpose":"voice","request_id":"\#(id)","admitted_request":"\#(hindi)"}}"#
+        #expect(BrainServerEvent.parse(jsonString: longAdmitted, expectedSession: "s") ==
+            .voiceObservation(requestID: id, admittedText: hindi))
+        let oversized = longAdmitted.replacingOccurrences(of: hindi, with: hindi + "न")
+        #expect(BrainServerEvent.parse(jsonString: oversized, expectedSession: "s") ==
+            .voiceObservation(requestID: id, admittedText: nil))
+        let malformed = longAdmitted.replacingOccurrences(of: #""\#(hindi)""#, with: "42")
+        #expect(BrainServerEvent.parse(jsonString: malformed, expectedSession: "s") ==
+            .voiceObservation(requestID: id, admittedText: nil))
         #expect(BrainServerEvent.parse(jsonString: query, expectedSession: "old") == nil)
         for invalid in [query.replacingOccurrences(of: "voice", with: "other"),
                         query.replacingOccurrences(of: id, with: "a"),

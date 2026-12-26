@@ -225,7 +225,7 @@ struct SharingSessionTests {
                 if case .budgetReservation = event { Issue.record("Unexpected cost request"); break }
                 if case .taskUpdated = event.lifecycleEvent { break }
                 if case .voiceReady = event { ready = true }
-                guard case .voiceObservation(let query) = event else { continue }
+                guard case .voiceObservation(let query, _) = event else { continue }
                 try #require(ready && gate.isActive)
                 let released = try await session.sendSharedVoiceText(on: conn, query: query, stage: { choices in
                     let item = AXElementSnapshot(ref: 1, role: "AXLink", label: "PrivateWidget", frame: [0, 0, 10, 10])
