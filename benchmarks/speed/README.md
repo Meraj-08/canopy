@@ -1,4 +1,63 @@
-# Offline planner replay
+# Speed checks
+
+Two offline runners. Neither uses a real model, network or Mac input.
+
+## Submit to first verified step (simulated)
+
+`python benchmarks/speed/first_step.py --runs 20 --output /tmp/speed.jsonl`
+
+The brain, router, HTTP client, safety gate, permits and telemetry are the real
+ones. The model is a loopback server with **fixed delays** and the Mac is a
+scripted peer. To compare revisions, copy the runner into the other checkout
+and alternate the runs. `scripts/latency-replay.py compare` reads the output.
+
+Measured 25 December 2026, 774dbbcc against this branch. Three alternating
+rounds of 20 runs each, on a busy shared Mac. Delays: new connection 120 ms,
+first token 400 ms, chunk 10 ms, app 20 ms. Each run has three steps and five
+model calls. The ranges cover the three rounds.
+
+| Simulated | Before p50 | After p50 | Before p95 | After p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Submit to first verified step | 606–608 ms | 583–585 ms | 609–636 ms | 590–617 ms |
+| Submit to finished task | 3,029–3,031 ms | 2,526–2,535 ms | 3,034–3,067 ms | 2,533–2,570 ms |
+| Connections per task | 5 | 1 | | |
+
+Where the first step goes, as the range of the three p50 values:
+
+| Stage | Before | After | Set by |
+| --- | ---: | ---: | --- |
+| Open the connection | 122 ms | 122 ms | stub |
+| First token | 401 ms | 401 ms | stub |
+| Text of the reply | 35–36 ms | 35 ms | stub |
+| App | 21–22 ms | 21–22 ms | stub |
+| Waiting after the text was confirmed complete | 24 ms | 1 ms | Canopy |
+| Everything else in the brain | about 3 ms | about 3 ms | Canopy |
+
+The floor with these delays is 570 ms, or about 580 ms as the timers really ran.
+Canopy's own share fell from about 27 ms to about 4 ms, so little is left to
+remove here. The saving is the time a provider takes to send its token count
+after the text. With a real provider that time is **unmeasured**.
+
+A first line that ends in a newline was already sent before the reply ended. The
+last line has no newline, so it now goes once the provider confirms the end of
+the text. Unconfirmed text is never sent, because the line could still grow.
+Every step passes the same checks. A later error or Stop blocks the next step.
+
+The first call still opens its connection, because Canopy contacts no provider
+before a request needs a model. Building the HTTPS client is not in these
+figures. It took about 6 ms p50 and 11 ms p95 on this Mac.
+
+On the Mac, a press with no readable proof still waits the full 1,200 ms after
+it is sent. Ending that wait early on a still window was tried and dropped: an
+app that reacts after 600 ms would be read too soon. An app slower than 1,200 ms
+can still be read before it reacts. Such a press is recorded as sent, not
+checked, and is not repeated on its own.
+
+A stream that closes before its end cannot be reused, so a model that keeps
+writing after its first command still costs a new connection on the next call.
+Plan routes, local servers and a user's own compatible server are unchanged.
+
+## Offline planner replay
 
 Run `python benchmarks/speed/run.py` with the brain dependencies available. To
 compare revisions, copy the same runner into the corresponding path in each
