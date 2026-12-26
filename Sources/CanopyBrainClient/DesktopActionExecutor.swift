@@ -369,6 +369,8 @@ public final class DesktopActionExecutor {
         let scope: WindowCaptureScope
         var observation: DesktopObservation
         var sensitive = false
+        /// Takes the place of the final input, once the permit, grant and authority have allowed it.
+        var press: (@MainActor (DesktopAction) async -> DesktopResult)?
     }
     var syntheticWindow: SyntheticWindow?
     #endif
@@ -1758,8 +1760,15 @@ public final class DesktopActionExecutor {
         guard !hasSecureControl else {
             return .refused("Secure control detected; action blocked")
         }
+        #if DEBUG
+        let synthetic = syntheticWindow
+        let isolated = isolatedBroker != nil && synthetic == nil
+        let targeted = synthetic?.target.bundle ?? app?.bundleIdentifier
+        #else
         let isolated = isolatedBroker != nil
-        guard let bundle = isolated ? "com.example.fixture" : app?.bundleIdentifier else {
+        let targeted = app?.bundleIdentifier
+        #endif
+        guard let bundle = isolated ? "com.example.fixture" : targeted else {
             return .refused("Application no longer targeted")
         }
         guard !visualHold || action.kind == "inspect" else {
@@ -1781,6 +1790,14 @@ public final class DesktopActionExecutor {
         guard !generalActions || (mode == .drive && generalConsent?() == true && confirmAction != nil) else {
             return .refused("Pip can’t type or click without local Drive approval.")
         }
+        #if DEBUG
+        if let synthetic {
+            guard route == .button, let press = synthetic.press, authority.commitWrite() else {
+                return .refused("No synthetic input")
+            }
+            return await press(action)
+        }
+        #endif
         guard let target = app, let observedTarget, target.bundleIdentifier == bundle,
               mode == .background || (target.isActive && observedTarget == DesktopTarget.foreground())
         else { return .refused("Application no longer targeted") }
