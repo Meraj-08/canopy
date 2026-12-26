@@ -302,8 +302,9 @@ extension LiveSessionController {
                     ? preferred?.routeID : nil
             )
             let brainAlreadyRunning = await processManager.isRunning
-            let activePlan = await processManager.activePlan
-            if needsManagedLaunch(running: brainAlreadyRunning, active: activePlan, requested: plan) {
+            // Compare what was asked for: the brain may be on another port because this one was busy.
+            let runningPlan = await processManager.requestedPlan
+            if needsManagedLaunch(running: brainAlreadyRunning, active: runningPlan, requested: plan) {
                 try Task.checkCancellation()
                 try await processManager.start(plan: plan, secrets: keychain)
                 try Task.checkCancellation()

@@ -147,9 +147,8 @@ extension LiveSessionController {
 
     func shutdownOnQuit() {
         emergencyStop(reason: "Shutting down", interrupted: true)
-        Task {
-            await claudeExternalAgent.stopSession(liveSession: self)
-            await processManager.stop()
-        }
+        Task { await claudeExternalAgent.stopSession(liveSession: self) }
+        // The app exits as soon as this returns, so a Task would never get to stop the brain.
+        processManager.stopForQuit()
     }
 }
