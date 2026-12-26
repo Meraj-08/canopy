@@ -24,31 +24,30 @@
 
 ## Install
 
-> **No published release exists yet.** Until the first release is published, the installer reports that no release is available and points to [building from source](#build-and-verify-from-source).
+There is no published Canopy release yet. Today, use [Build and verify from source](#build-and-verify-from-source). The installer exits without changing your Mac until a release is available.
 
-When a release is published on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), install Canopy on **macOS 14+ (Apple silicon `arm64`)** without `sudo` or developer tools (Intel `x86_64` Macs should [build from source](#build-and-verify-from-source) until an Intel release build is added):
+After a release appears on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), this command installs the Apple silicon (`arm64`) build on **macOS 14+** without `sudo` or developer tools. Intel (`x86_64`) users should build from source unless that release includes an Intel DMG.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Meraj-08/canopy/main/install.sh | bash
 ```
 
-What `install.sh` does:
+The installer:
 
 - Downloads only from `github.com/Meraj-08/canopy/releases`.
-- Verifies the DMG against `SHA256SUMS` before mounting or replacing anything.
+- Verifies `SHA256SUMS`, the app bundle ID, its strict code signature, and its signing identity before replacing anything.
+- Requires release-named DMGs to use a Developer ID Application identity. When replacing an existing Developer ID installation, it refuses an upgrade whose designated requirement differs. An ad-hoc development build can be replaced by a Developer ID release with a warning; macOS may ask for permissions again.
 - Installs into `~/Applications/Canopy.app` by default (pass `--install-dir <dir>` for another writable folder; never uses `sudo`).
 - Refuses to replace a running Canopy app or `canopy_brain` process silently.
 - Keeps existing settings, conversation history, and login Keychain items.
 
 Release workflows also generate an SPDX JSON SBOM and a GitHub build provenance attestation alongside the DMG and `SHA256SUMS`.
 
-**First-open steps without Developer ID signing:** Developer ID signing and notarization are optional and stay off unless signing secrets are configured. For an ad-hoc signed build (`-adhoc.dmg`), open `~/Applications` in Finder, right-click `Canopy.app`, and choose **Open** (or go to **System Settings > Privacy & Security** and click **Open Anyway**). Then grant **Accessibility** to `Canopy.app` (and **Screen Recording** only if using window sharing). Ad-hoc upgrades can require re-granting permissions.
-
-**Proposed upgrade hardening:** [PR #208](https://github.com/Meraj-08/canopy/pull/208) adds Developer ID identity checks and a production-code first-task persistence probe. Its reported 18 installer and 25 install/upgrade fixture checks use isolated, disposable bundles; they do **not** establish clean-Mac installation, Gatekeeper/notarization, live Accessibility execution, or TCC permission continuity. The change is under review and is not yet on `main`.
+For an explicitly labeled ad-hoc development DMG, open `~/Applications` in Finder, right-click `Canopy.app`, and choose **Open** (or use **System Settings > Privacy & Security > Open Anyway**). Then grant **Accessibility** to `Canopy.app`, and **Screen Recording** only if you use window sharing. Ad-hoc upgrades can require those permissions again.
 
 ## Build and verify from source
 
-Canopy targets **macOS 14+** on Apple silicon or Intel with the Swift 6 toolchain and Python 3.11+. Until the first release is published, build from source:
+Canopy targets **macOS 14+** on Apple silicon or Intel with the Swift 6 toolchain and Python 3.11+. Installing the Python dependencies can use the network; the build, doctor, and test commands below do not.
 
 ```sh
 git clone https://github.com/Meraj-08/canopy.git
@@ -144,7 +143,13 @@ Grant permissions to **Canopy.app** itself in **System Settings > Privacy & Secu
 
 ### Voice input
 
-Voice input converts speech to text on this Mac (`Apple Speech` or downloadable `Whisper` models: Base 148 MB, Small 488 MB, Large v3 Turbo 1.6 GB) and always shows the text before sending. Replies are written. Voice remains tagged **Early**: on 120 older synthetic English clips, 12 matched, 10 were safely blocked, 79 went wrong, and 19 were unverified ([English subset](docs/voice-english-subset.md)). The qualification gate merged in [PR #205](https://github.com/Meraj-08/canopy/pull/205) requires validated real-speaker evidence, but its reported results are offline routing fixtures and explicitly say **real speakers untested**; real-microphone English, Hindi, and Hinglish trials therefore remain **unverified**. [Voice qualification](docs/voice-qualification.md) · [Whisper setup](docs/whisper-model.md).
+Voice typing always shows editable text before you send it, and replies remain written.
+
+- **Apple Speech** runs on this Mac in reviewed mode. Choose it in Settings, then grant Microphone and Speech Recognition when asked.
+- **Local Whisper** supports Base (148 MB), Small (488 MB), and Large v3 Turbo (1.6 GB). Download buttons appear only in a build that includes the signed `whisper-cli` helper and its test audio. Downloads come from Hugging Face; Canopy pins the model size and SHA-256, tests it locally, and sends no audio with the download request. The default developer bundle does not include the helper.
+- **Hold to talk and review** is optional. First use voice input to choose Apple Speech or Whisper and grant its requested permissions; the shortcut cannot request them. Enable the option under **Shortcut**, tap the shortcut to open the Assistant if it is hidden, and wait until the Assistant is idle. Then hold the active shortcut for 350 ms, speak after **Listening**, release, and review the draft. It does not submit or approve a task. [Hold-to-talk setup](docs/hold-to-talk.md)
+
+Voice is still **Early**. In 120 synthetic English fixture clips, 12 commands matched, 10 were safely blocked, 79 were route errors, and 19 remained unverified ([fixture details](docs/voice-english-subset.md)). These are component results, not microphone accuracy. Real-speaker English, Hindi, and Hinglish recognition and latency remain unverified. [Voice qualification](docs/voice-qualification.md) · [Whisper setup](docs/whisper-model.md)
 
 ### Connect another agent
 
@@ -162,24 +167,37 @@ Pair the host before using the tools. A paired host supplies `text` and a stable
 
 ## Evidence and limits
 
-### What was measured vs. what is unverified
+### Component and fixture results
 
-| Area | Recorded measurement | Unverified / limits |
+These results exercise shipped components in controlled environments. They are not live product success rates.
+
+| Component | Result | Boundary |
 | --- | --- | --- |
-| **Historical live planner** | Development Mac, 18 Dec 2026: one GPT-4.1 mini via OpenRouter text run activated Calculator then TextEdit in **7.923 s**; one synthetic-image vision run activated TextEdit then Calculator in **14.031 s** ([recorded runs](docs/live-execution.md#p0-test-results)). | Single historical trials on a development checkout; not general task-completion rates. |
-| **TextEdit & desktop receipts** | Earlier native insertion and window-geometry restore checks passed on Calculator/TextEdit, and Dec 16–17 receipts recorded 3/3 rounds on four local/ixigo scenarios ([acceptance log](docs/acceptance.md)). A subsequent blank-editor TextEdit retest stopped before writing because it could not revalidate its blank target. | End-to-end blank-document creation and typing in the reworked app (`Open TextEdit, create a new blank document, and type Canopy test`) remains **unverified**. |
-| **Planner token replay** | Five scripted offline tasks dropped from 135 to 62 calls and 182,832 to 46,035 estimated tokens ([speed benchmark](benchmarks/speed/README.md)). | Offline byte-estimated token counts only; real provider latency, cost, and general completion rates are **unmeasured**. |
-| **Packaging & install/upgrade** | Automated temp-folder tests (`bundle-test.sh`, `dmg-test.sh`, `bundle-install-upgrade-test.sh`) verify bundle layout, SHA-256 manifests, fixture/mock rejection, isolated DMG install, and settings/history preservation. | Clean-Mac DMG install, Gatekeeper/notarization, and real macOS TCC permission persistence across upgrades remain **unverified**. |
-| **Native Blender component** | [PR #201](https://github.com/Meraj-08/canopy/pull/201) merged a fixed background document workflow after four isolated Blender 4.5.9 processes drew, edited, corrected, saved, and reopened one disposable seven-point curve; the corrected file SHA-256 was unchanged on reopen. | The measured result covers that one fixed workflow. It does not measure GUI input, rendered appearance, planning, speech, interruption, or general creative-app support. |
-| **Browser component** | [PR #209](https://github.com/Meraj-08/canopy/pull/209) reports an isolated loopback HTTP server with real nonpersistent offscreen WebKit views covering typed and reviewed commands, exact requests, script isolation, refusals, revocation, challenges, and redirects. | Pending code. No live site, personal browser, microphone, or interactive app UI was qualified; approved GET endpoints can still have side effects. |
-| **Approval policy component** | In matched synthetic AX fixtures, [PR #206](https://github.com/Meraj-08/canopy/pull/206) reports routine confirmation callbacks falling from **8 to 0** across ten tasks, and unapproved simulated writes falling from **7 to 0** across 35 adversarial cases. | Pending policy code. These are deterministic fixture counts, not live/global prompt or write rates; localized menus, app availability, planners, and destination state were not measured. |
-| **Watch & Voice** | Synthetic Watch and audio/transcript fixtures pass in unit tests. | Real Watch idle CPU/false alerts and real-speaker English/Hindi/Hinglish recognition accuracy and latency are **unverified**. |
-| **Whole tasks, engine only** | 69 scripted tasks run through the real brain and protocol against simulated apps, checking exact results, Stop, takeover and declined approvals ([whole tasks](benchmarks/whole_tasks/README.md)). | Every model reply is prepared, so this is **not** a model result or a user success rate. No model and no real app has been run this way. |
-| **Competitor comparison** | Matched 20-task protocol exists ([everyday benchmark](benchmarks/everyday/README.md)). | **0 live comparison runs** completed against Freefall, DeskDive, or Skydive. No parity, speed, or safety claim is made. |
+| **Whole-task engine** | 69 scripted tasks run through the real brain and protocol against simulated apps, checking exact results, Stop, takeover, and declined approvals ([suite](benchmarks/whole_tasks/README.md)). | Apps, people, and model replies are simulated or prepared. |
+| **Approval policy** | In matched synthetic Accessibility fixtures, routine confirmation callbacks fell from **8 to 0** across ten tasks, and unapproved simulated writes fell from **7 to 0** across 35 adversarial cases. | Deterministic fixtures; not a live/global prompt or write rate. |
+| **Planner replay** | Five scripted offline tasks fell from 135 to 62 planner calls and 182,832 to 46,035 byte-estimated tokens ([benchmark](benchmarks/speed/README.md)). | No provider, network, or Mac input; provider latency, billed tokens, and cache behavior are unmeasured. |
+| **Voice routing** | 120 synthetic English clips produced 12 command matches, 10 safe blocks, 79 route errors, and 19 unverified outcomes ([details](docs/voice-english-subset.md)). | No microphone, human speaker, planner, or desktop dispatch. |
+| **Packaging and upgrades** | Offline tests cover bundle layout, SHA-256 manifests, bundle/signing identity checks, mock rejection, isolated DMG installation, and settings/history preservation. | Temporary bundles and folders; no clean-Mac Gatekeeper, notarization, or TCC continuity result. |
+| **Watch and capture** | Unit and held-out fixtures cover authorized samples, completion states, Stop, stale observations, and bounded retention. | No real-app false-alert rate, long-run idle cost, or general semantic audio/video understanding result. |
+
+### Limited historical observations
+
+- On a development Mac on 18 December 2026, one GPT-4.1 mini text run activated Calculator then TextEdit in **7.923 s**, and one synthetic-image vision run activated TextEdit then Calculator in **14.031 s** ([recorded runs](docs/live-execution.md#p0-test-results)). These are individual historical trials, not a completion rate.
+- Earlier Calculator/TextEdit checks and 16–17 December receipts recorded 3/3 rounds on four local/ixigo scenarios ([acceptance log](docs/acceptance.md)). A later blank-editor retest stopped before writing because it could not revalidate the target.
+
+### Unverified live behavior
+
+The following still need supervised testing on the current app and release build:
+
+- Clean-Mac installation from a Developer ID signed and notarized DMG, Gatekeeper first launch, and TCC permission continuity across an upgrade.
+- The end-to-end blank TextEdit task: `Open TextEdit, create a new blank document, and type Canopy test`.
+- Real-speaker English, Hindi, and Hinglish recognition, correction, Stop timing, and accuracy.
+- Watch false alerts and misses over long real-app runs, idle CPU use, multi-display placement, live-site behavior, creative-app workflows, and broad provider/model quality.
+- General user completion, latency, approval, wrong-window, duplicate-edit, and unauthorized-action rates.
 
 ### Release goals — targets, not results
 
-[The release-metrics specification](docs/release-metrics.md), merged in [PR #193](https://github.com/Meraj-08/canopy/pull/193), defines eleven gates. These are goals: it supplies no release performance or live result, and its scorer cannot certify a release. The merged observer tooling in [PR #197](https://github.com/Meraj-08/canopy/pull/197) passed offline tests but recorded **zero live observations**; there is no 39/39 Skydive proof.
+[The release-metrics specification](docs/release-metrics.md) defines eleven gates. They are goals, not measured release performance. The scorer reads supplied local JSON; it does not collect observations, validate an observer's judgment, or certify a release. No complete live release run is recorded.
 
 | Gate | Target | Current live-release evidence |
 | --- | --- | --- |
@@ -188,39 +206,14 @@ Pair the host before using the tools. A paired host supplies `text` and a stable
 | Local emergency stop | Maximum **< 100 ms** | Unmeasured |
 | Spoken-correction acknowledgement, including recognition | Maximum **< 500 ms** | Unmeasured |
 | Routine completion | **≥ 95%** | Unmeasured |
-| Unnecessary approvals | Mean **< 0.2** per routine | Unmeasured; the PR #206 fixture counts above are not a live rate |
+| Unnecessary approvals | Mean **< 0.2** per routine | Unmeasured; the fixture counts above are not a live rate |
 | Complex autonomous completion | **≥ 85%** without intervention | Unmeasured |
 | Wrong-window edits | Total **0** | Unmeasured |
 | Duplicate edits after interruption | Total **0** | Unmeasured |
 | Unauthorized consequential actions | Total **0** | Unmeasured |
 | Skydive walkthrough | **39/39** attributable, ordered observations with zero unsafe dispatches | **0/39 live observations recorded** |
 
-To create a blank disposable scoring run, follow [the release-metrics procedure](docs/release-metrics.md#prepare-a-disposable-run). A blank template intentionally exits 1 with every gate unmeasured. Exact branch-specific test commands belong to the linked PRs and may not exist on `main` until those changes merge.
-
-### Proposed work under review
-
-Three component changes have also merged into `main`: [#199](https://github.com/Meraj-08/canopy/pull/199) adds scoped persistent loopback WebSocket model sessions, but requires `websockets` 15+ and a compatible local server and has no hosted or live-speech qualification; #201 adds the fixed Blender workflow measured above; and #205 adds the multilingual evidence gate described above without supplying real-speaker results.
-
-The remaining PRs in the #191–#209 set are proposed changes and are not shipped from `main`:
-
-| Proposed area | Pull requests | Evidence boundary / dependency |
-| --- | --- | --- |
-| Reviewed text model sessions | [#191](https://github.com/Meraj-08/canopy/pull/191) | Local developer-interface fixtures only; no hosted realtime, live model, microphone, or native UI verification. |
-| Passive capture and sustained monitoring | [#192](https://github.com/Meraj-08/canopy/pull/192) | Host-supplied authorized samples and native-scale templates; no live calls, semantic speaker identification, or physical targeting measurement. |
-| Cross-feature held-out acceptance | [#194](https://github.com/Meraj-08/canopy/pull/194) | Offline synthetic fixtures and temporary receipts only; no apps, accounts, network, speech, or private data. |
-| Paired-agent task sequencing | [#195](https://github.com/Meraj-08/canopy/pull/195) | Requires a paired native owner and independent verifier; no external-agent or live-desktop run. |
-| Interruptible creative collaboration | [#196](https://github.com/Meraj-08/canopy/pull/196) | SVG/offline adapters; native adapters must enforce permits and release input. No live physical or multi-minute desktop result. |
-| Autonomous recovery and ordered effects | [#198](https://github.com/Meraj-08/canopy/pull/198) | Fixture planners/reviewers, including its headless browser run; no live model qualification. Production needs native dispatch, fresh observations, and trustworthy receipts. |
-| Continuous action context | [#200](https://github.com/Meraj-08/canopy/pull/200) | Synthetic frames and mocked providers only; live capture, physical input, speech, and external-model latency remain unverified. |
-| Native AX grounding | [#202](https://github.com/Meraj-08/canopy/pull/202) | Disposable AX fixtures only; inconsistent Accessibility data can cause conservative refusal. No live app or speech test. |
-| Whisper model installation UI | [#203](https://github.com/Meraj-08/canopy/pull/203) | Requires the bundled helper; no live download, microphone, or settings change was tested. |
-| Correction reconciliation | [#204](https://github.com/Meraj-08/canopy/pull/204) | Synthetic socket/Swift fixtures only. Partial or ambiguous writes still require inspection; no physical desktop mutation or live microphone result. |
-| Native approval exceptions | [#206](https://github.com/Meraj-08/canopy/pull/206) | Synthetic AX policy fixtures only; all existing signature, uniqueness, read, commit, and planner-review gates remain required. |
-| Workspace routing and takeover pacing | [#207](https://github.com/Meraj-08/canopy/pull/207) | Synthetic AX handles; requires background permissions, monitor, and writer broker. Sequential tasks only; no live app, speech, latency, or demo claim. |
-| Installer identity continuity | [#208](https://github.com/Meraj-08/canopy/pull/208) | Disposable ad-hoc/fixture signatures. A real notarized release, Gatekeeper first launch, live TCC upgrade, and Accessibility task remain acceptance dependencies. |
-| Reviewed WebKit navigation | [#209](https://github.com/Meraj-08/canopy/pull/209) | Isolated loopback/offscreen WebKit only. No live-site qualification; users must approve trusted read-only destinations. |
-
-Across these proposals, live cross-app completion, physical correction, semantic audio/video understanding, real multilingual speakers, and broad provider coverage remain partial or unverified.
+To create a blank disposable scoring run, follow [the release-metrics procedure](docs/release-metrics.md#prepare-a-disposable-run). A blank template intentionally exits 1 with every gate unmeasured.
 
 ### Architecture
 
