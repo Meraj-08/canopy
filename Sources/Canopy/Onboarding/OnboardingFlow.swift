@@ -206,7 +206,8 @@ struct OnboardingFooter: View {
         if isRunning {
             StopButton { send(.stopTask) }
         } else if !screen.task.hasAccessibility {
-            primary("Finish", .finish)
+            Button("Finish without a task") { send(.finish) }.buttonStyle(.canopyQuiet)
+            primary("Review Accessibility", .fixAccessibility)
         } else if case .task = screen.task.phase {
             Button("Try another") { send(.tryAnotherTask) }.buttonStyle(.canopySecondary)
             primary("Finish", .finish)

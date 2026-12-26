@@ -73,6 +73,10 @@ final class OnboardingHost: ObservableObject {
         var next = OnboardingScreen(step: step)
         next.models = models
         next.permissions = .init(accessibility: permissions.state(.accessibility), screenRecording: permissions.state(.screenRecording))
+        if !next.permissions.accessibility.isAllowed, pending != nil {
+            pending = nil
+            phase = .choosing
+        }
         next.registeredShortcut = shortcut()
         if case .task(let shown) = phase, session.taskView.request == shown.request, session.taskView.started != nil { phase = .task(session.taskView) }
         if case .inputMonitoring = phase {
@@ -137,9 +141,11 @@ final class OnboardingHost: ObservableObject {
         case .allow(let permission): Task { await permissions.ask(permission) }
         case .openSystemSettings(let permission): openURL(permission.systemSettingsURL)
         case .reopenCanopy: comeBack()
-        case .start(let request): begin(request)
+        case .start(let request):
+            guard phase == .choosing, canStartFirstTask() else { return }
+            begin(request)
         case .allowPointer:
-            guard phase == .askingPointer, let request = pending else { return }
+            guard phase == .askingPointer, let request = pending, canStartFirstTask() else { return }
             guard session.preferences.update({ $0.driveConsent = true; $0.pointerAnswered = true }) else {
                 problem = "Canopy couldn’t save your choice. Nothing was changed."
                 return
@@ -160,7 +166,9 @@ final class OnboardingHost: ObservableObject {
                 }
             }
             runner.stop()
-        case .tryAnotherTask: phase = .choosing
+        case .tryAnotherTask:
+            pending = nil
+            phase = .choosing
         case .fixAccessibility: go(.permissions)
         }
     }
@@ -204,6 +212,11 @@ final class OnboardingHost: ObservableObject {
 
     // MARK: First task
 
+    private func canStartFirstTask() -> Bool {
+        permissions.refresh()
+        return permissions.state(.accessibility).isAllowed
+    }
+
     private func begin(_ request: OnboardingRequest) {
         pending = request
         let saved = session.preferences.value
@@ -218,8 +231,8 @@ final class OnboardingHost: ObservableObject {
                 phase = .askingPointer
                 return
             }
-            permissions.refresh()
             guard permissions.snapshot.inputMonitoring else {
+                pending = nil
                 phase = .inputMonitoring(permissions.state(.inputMonitoring))
                 return
             }

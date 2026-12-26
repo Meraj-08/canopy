@@ -51,9 +51,12 @@ cat > "$FAKE_SRC/Canopy.app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 echo "v1.0.0" > "$FAKE_SRC/Canopy.app/Contents/Resources/version.txt"
+/usr/bin/codesign --force --sign - "$FAKE_SRC/Canopy.app" >/dev/null 2>&1
 
 SERVER_DIR="$TMP_ROOT/server"
-mkdir -p "$SERVER_DIR/releases" "$SERVER_DIR/download/v1.0.0" "$SERVER_DIR/download/v1.0.0-bad" "$SERVER_DIR/download/v1.0.0-trunc"
+mkdir -p "$SERVER_DIR/releases" "$SERVER_DIR/download/v1.0.0" "$SERVER_DIR/download/v1.0.0-bad" \
+    "$SERVER_DIR/download/v1.0.0-trunc" "$SERVER_DIR/download/v1.0.6" \
+    "$SERVER_DIR/download/v1.0.7" "$SERVER_DIR/download/v1.0.8" "$SERVER_DIR/download/v1.0.9"
 DMG_NAME="Canopy-1.0.0-${ARCH}-adhoc.dmg"
 DMG_PATH="$SERVER_DIR/download/v1.0.0/${DMG_NAME}"
 /usr/bin/hdiutil create -volname "Canopy" -srcfolder "$FAKE_SRC" -ov -format UDZO "$DMG_PATH" >/dev/null
@@ -68,6 +71,37 @@ echo "0000000000000000000000000000000000000000000000000000000000000000  ${DMG_NA
 # Interrupted / truncated download release (SHA256SUMS matches full DMG, file is truncated).
 head -c 512 "$DMG_PATH" > "$SERVER_DIR/download/v1.0.0-trunc/${DMG_NAME}"
 echo "${GOOD_SHA}  ${DMG_NAME}" > "$SERVER_DIR/download/v1.0.0-trunc/SHA256SUMS"
+
+# Identity failures: wrong bundle ID, post-signing tamper, release-named ad-hoc app,
+# and a Developer ID team/designated-requirement mismatch (using a codesign-only fixture).
+BAD_ID_SRC="$TMP_ROOT/bad-id-src"
+cp -R "$FAKE_SRC" "$BAD_ID_SRC"
+/usr/bin/plutil -replace CFBundleIdentifier -string "dev.canopy.Impostor" "$BAD_ID_SRC/Canopy.app/Contents/Info.plist"
+/usr/bin/codesign --force --sign - "$BAD_ID_SRC/Canopy.app" >/dev/null 2>&1
+BAD_ID_DMG_NAME="Canopy-1.0.6-${ARCH}-adhoc.dmg"
+BAD_ID_DMG="$SERVER_DIR/download/v1.0.6/$BAD_ID_DMG_NAME"
+/usr/bin/hdiutil create -volname "Canopy" -srcfolder "$BAD_ID_SRC" -ov -format UDZO "$BAD_ID_DMG" >/dev/null
+echo "$(shasum -a 256 "$BAD_ID_DMG" | awk '{print $1}')  $BAD_ID_DMG_NAME" > "$SERVER_DIR/download/v1.0.6/SHA256SUMS"
+
+TAMPERED_SRC="$TMP_ROOT/tampered-src"
+cp -R "$FAKE_SRC" "$TAMPERED_SRC"
+echo "changed after signing" >> "$TAMPERED_SRC/Canopy.app/Contents/Resources/version.txt"
+TAMPERED_DMG_NAME="Canopy-1.0.7-${ARCH}-adhoc.dmg"
+TAMPERED_DMG="$SERVER_DIR/download/v1.0.7/$TAMPERED_DMG_NAME"
+/usr/bin/hdiutil create -volname "Canopy" -srcfolder "$TAMPERED_SRC" -ov -format UDZO "$TAMPERED_DMG" >/dev/null
+echo "$(shasum -a 256 "$TAMPERED_DMG" | awk '{print $1}')  $TAMPERED_DMG_NAME" > "$SERVER_DIR/download/v1.0.7/SHA256SUMS"
+
+FALSE_RELEASE_DMG_NAME="Canopy-1.0.8-localization.1-${ARCH}.dmg"
+cp "$DMG_PATH" "$SERVER_DIR/download/v1.0.8/$FALSE_RELEASE_DMG_NAME"
+echo "$GOOD_SHA  $FALSE_RELEASE_DMG_NAME" > "$SERVER_DIR/download/v1.0.8/SHA256SUMS"
+
+TEAM_B_SRC="$TMP_ROOT/team-b-src"
+cp -R "$FAKE_SRC" "$TEAM_B_SRC"
+echo "TEAMBBBBBB" > "$TEAM_B_SRC/Canopy.app/Contents/Resources/test-team-id"
+TEAM_B_DMG_NAME="Canopy-1.0.9-${ARCH}.dmg"
+TEAM_B_DMG="$SERVER_DIR/download/v1.0.9/$TEAM_B_DMG_NAME"
+/usr/bin/hdiutil create -volname "Canopy" -srcfolder "$TEAM_B_SRC" -ov -format UDZO "$TEAM_B_DMG" >/dev/null
+echo "$(shasum -a 256 "$TEAM_B_DMG" | awk '{print $1}')  $TEAM_B_DMG_NAME" > "$SERVER_DIR/download/v1.0.9/SHA256SUMS"
 
 # Fake pgrep executables (never running vs. always running).
 PGREP_IDLE="$TMP_ROOT/pgrep-idle"
@@ -188,6 +222,27 @@ cat > "$SERVER_DIR/releases/tags/v1.0.5" <<JSON
 }
 JSON
 
+cat > "$SERVER_DIR/releases/tags/v1.0.6" <<JSON
+{"tag_name":"v1.0.6","draft":false,"assets":[
+{"name":"${BAD_ID_DMG_NAME}","browser_download_url":"${BASE_URL}/download/v1.0.6/${BAD_ID_DMG_NAME}"},
+{"name":"SHA256SUMS","browser_download_url":"${BASE_URL}/download/v1.0.6/SHA256SUMS"}]}
+JSON
+cat > "$SERVER_DIR/releases/tags/v1.0.7" <<JSON
+{"tag_name":"v1.0.7","draft":false,"assets":[
+{"name":"${TAMPERED_DMG_NAME}","browser_download_url":"${BASE_URL}/download/v1.0.7/${TAMPERED_DMG_NAME}"},
+{"name":"SHA256SUMS","browser_download_url":"${BASE_URL}/download/v1.0.7/SHA256SUMS"}]}
+JSON
+cat > "$SERVER_DIR/releases/tags/v1.0.8" <<JSON
+{"tag_name":"v1.0.8","draft":false,"assets":[
+{"name":"${FALSE_RELEASE_DMG_NAME}","browser_download_url":"${BASE_URL}/download/v1.0.8/${FALSE_RELEASE_DMG_NAME}"},
+{"name":"SHA256SUMS","browser_download_url":"${BASE_URL}/download/v1.0.8/SHA256SUMS"}]}
+JSON
+cat > "$SERVER_DIR/releases/tags/v1.0.9" <<JSON
+{"tag_name":"v1.0.9","draft":false,"assets":[
+{"name":"${TEAM_B_DMG_NAME}","browser_download_url":"${BASE_URL}/download/v1.0.9/${TEAM_B_DMG_NAME}"},
+{"name":"SHA256SUMS","browser_download_url":"${BASE_URL}/download/v1.0.9/SHA256SUMS"}]}
+JSON
+
 /usr/bin/python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$SERVER_DIR" >/dev/null 2>&1 &
 SERVER_PID=$!
 
@@ -221,6 +276,7 @@ fi
 # Test 2: Upgrade replaces Canopy.app while preserving existing settings.
 mkdir -p "$INSTALL1/Canopy.app/Contents/Resources"
 echo "v0.9.0" > "$INSTALL1/Canopy.app/Contents/Resources/version.txt"
+/usr/bin/codesign --force --sign - "$INSTALL1/Canopy.app" >/dev/null 2>&1
 OUT2="$(HOME="$HOME1" CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
     bash "$INSTALL_SH" --install-dir "$INSTALL1" 2>&1)" && RC2=0 || RC2=$?
 if [[ "$RC2" -eq 0 && "$(cat "$INSTALL1/Canopy.app/Contents/Resources/version.txt")" == "v1.0.0" \
@@ -232,6 +288,7 @@ fi
 
 # Test 3: Wrong checksum is rejected before installing and preserves existing app.
 echo "v0.9.0" > "$INSTALL1/Canopy.app/Contents/Resources/version.txt"
+/usr/bin/codesign --force --sign - "$INSTALL1/Canopy.app" >/dev/null 2>&1
 OUT3="$(HOME="$HOME1" CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
     bash "$INSTALL_SH" --version v1.0.1 --install-dir "$INSTALL1" 2>&1)" && RC3=0 || RC3=$?
 if [[ "$RC3" -ne 0 && "$OUT3" == *"Checksum mismatch"* \
@@ -347,6 +404,87 @@ if [[ "$RC13" -ne 0 && "$OUT13" == *"Apple silicon (arm64) only"* ]]; then
     pass "real Intel Mac still refused the arm64-only release"
 else
     fail "real Intel test failed (rc=$RC13): $OUT13"
+fi
+
+# Tests 14-16: downloaded identity failures leave the existing signed app untouched.
+for case_spec in \
+    "v1.0.6|bundle identifier" \
+    "v1.0.7|valid strict code signature" \
+    "v1.0.8|not signed with a Developer ID Application identity"; do
+    version="${case_spec%%|*}"
+    expected="${case_spec#*|}"
+    before="$(shasum -a 256 "$INSTALL1/Canopy.app/Contents/Resources/version.txt" | awk '{print $1}')"
+    output="$(HOME="$HOME1" CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
+        bash "$INSTALL_SH" --version "$version" --install-dir "$INSTALL1" 2>&1)" && rc=0 || rc=$?
+    after="$(shasum -a 256 "$INSTALL1/Canopy.app/Contents/Resources/version.txt" | awk '{print $1}')"
+    if [[ "$rc" -ne 0 && "$output" == *"$expected"* && "$before" == "$after" ]]; then
+        pass "$version identity failure rejected before replacement"
+    else
+        fail "$version identity failure test failed (rc=$rc): $output"
+    fi
+done
+
+# Tests 17-18: Developer ID continuity accepts the same identity and refuses a changed one.
+FAKE_CODESIGN="$TMP_ROOT/codesign-fixture"
+cat > "$FAKE_CODESIGN" <<'SH'
+#!/bin/bash
+set -eu
+app="${@: -1}"
+team="TEAMAAAAAA"
+[[ -f "$app/Contents/Resources/test-team-id" ]] && team="$(cat "$app/Contents/Resources/test-team-id")"
+case "$1" in
+    --verify) exit 0 ;;
+    -dv)
+        echo "Identifier=dev.canopy.Canopy" >&2
+        if [[ ! -f "$app/Contents/Resources/test-team-id" ]]; then
+            echo "Signature=adhoc" >&2
+            exit 0
+        fi
+        echo "Authority=Developer ID Application: Canopy Fixture ($team)" >&2
+        echo "TeamIdentifier=$team" >&2
+        ;;
+    -dr)
+        echo "designated => identifier \"dev.canopy.Canopy\" and anchor apple generic and certificate leaf[subject.OU] = $team" >&2
+        ;;
+    *) exit 2 ;;
+esac
+SH
+chmod +x "$FAKE_CODESIGN"
+TEAM_HOME="$TMP_ROOT/team-home"
+TEAM_INSTALL="$TEAM_HOME/Applications"
+mkdir -p "$TEAM_INSTALL"
+cp -R "$FAKE_SRC/Canopy.app" "$TEAM_INSTALL/Canopy.app"
+echo "TEAMAAAAAA" > "$TEAM_INSTALL/Canopy.app/Contents/Resources/test-team-id"
+OUT17="$(HOME="$TEAM_HOME" CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
+    CANOPY_INSTALL_TEST_CODESIGN="$FAKE_CODESIGN" bash "$INSTALL_SH" --version v1.0.9 --install-dir "$TEAM_INSTALL" 2>&1)" && RC17=0 || RC17=$?
+if [[ "$RC17" -ne 0 && "$OUT17" == *"different Developer ID designated requirement"* \
+    && "$(cat "$TEAM_INSTALL/Canopy.app/Contents/Resources/test-team-id")" == "TEAMAAAAAA" ]]; then
+    pass "Developer ID team/designated-requirement change rejected before replacement"
+else
+    fail "Developer ID continuity test failed (rc=$RC17): $OUT17"
+fi
+
+TEAM_MATCH_HOME="$TMP_ROOT/team-match-home"
+TEAM_MATCH_INSTALL="$TEAM_MATCH_HOME/Applications"
+mkdir -p "$TEAM_MATCH_INSTALL"
+cp -R "$FAKE_SRC/Canopy.app" "$TEAM_MATCH_INSTALL/Canopy.app"
+echo "TEAMBBBBBB" > "$TEAM_MATCH_INSTALL/Canopy.app/Contents/Resources/test-team-id"
+OUT18="$(HOME="$TEAM_MATCH_HOME" CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
+    CANOPY_INSTALL_TEST_CODESIGN="$FAKE_CODESIGN" bash "$INSTALL_SH" --version v1.0.9 --install-dir "$TEAM_MATCH_INSTALL" 2>&1)" && RC18=0 || RC18=$?
+if [[ "$RC18" -eq 0 && "$OUT18" == *"Upgrade identity verified (Developer ID team TEAMBBBBBB)"* \
+    && "$(cat "$TEAM_MATCH_INSTALL/Canopy.app/Contents/Resources/test-team-id")" == "TEAMBBBBBB" ]]; then
+    pass "matching Developer ID team/designated requirement permits upgrade"
+else
+    fail "matching Developer ID continuity test failed (rc=$RC18): $OUT18"
+fi
+
+OUT19="$(HOME="$TEAM_HOME" CANOPY_INSTALL_TEST_BASE_URL="$BASE_URL" CANOPY_INSTALL_TEST_PGREP="$PGREP_IDLE" \
+    CANOPY_INSTALL_TEST_CODESIGN="$FAKE_CODESIGN" bash "$INSTALL_SH" --install-dir "$TEAM_INSTALL" 2>&1)" && RC19=0 || RC19=$?
+if [[ "$RC19" -ne 0 && "$OUT19" == *"Refusing to replace a developer-id installation"* \
+    && "$(cat "$TEAM_INSTALL/Canopy.app/Contents/Resources/test-team-id")" == "TEAMAAAAAA" ]]; then
+    pass "latest ad-hoc build cannot replace a Developer ID installation"
+else
+    fail "Developer ID downgrade test failed (rc=$RC19): $OUT19"
 fi
 
 echo "Summary: ${PASS_COUNT} pass, ${FAIL_COUNT} fail"

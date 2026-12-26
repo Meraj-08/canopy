@@ -3,10 +3,11 @@ set -euo pipefail
 
 # Canopy installer for macOS.
 # Downloads only from https://github.com/Meraj-08/canopy/releases,
-# verifies SHA256SUMS before mounting or installing, requires no sudo,
+# verifies SHA256SUMS plus app/signing identity before installing, requires no sudo,
 # refuses to replace a running Canopy app, and preserves all user settings.
 
 REPO="Meraj-08/canopy"
+EXPECTED_BUNDLE_ID="dev.canopy.Canopy"
 API_BASE="https://api.github.com/repos/${REPO}/releases"
 DOWNLOAD_PREFIX="https://github.com/${REPO}/releases/download/"
 
@@ -21,6 +22,7 @@ HDIUTIL_BIN="${CANOPY_INSTALL_TEST_HDIUTIL:-/usr/bin/hdiutil}"
 PGREP_BIN="${CANOPY_INSTALL_TEST_PGREP:-/usr/bin/pgrep}"
 CURL_BIN="${CANOPY_INSTALL_TEST_CURL:-/usr/bin/curl}"
 SYSCTL_BIN="${CANOPY_INSTALL_TEST_SYSCTL:-/usr/sbin/sysctl}"
+CODESIGN_BIN=/usr/bin/codesign
 PROTO_ARGS=(--proto '=https' --proto-redir '=https')
 
 usage() {
@@ -38,6 +40,7 @@ Options:
 Safety guarantees:
   - Downloads only from github.com/Meraj-08/canopy releases.
   - Verifies SHA256SUMS before mounting or replacing anything.
+  - Verifies the Canopy bundle ID, code signature, and upgrade signing continuity.
   - Never uses sudo.
   - Never replaces a running Canopy app silently.
   - Preserves settings, conversation history, and login Keychain items.
@@ -94,6 +97,9 @@ fi
 if [[ -n "$TEST_BASE_URL" ]]; then
     case "$TEST_BASE_URL" in
         http://127.0.0.1:*|http://localhost:*)
+            [[ "$TEST_BASE_URL" =~ ^http://(127\.0\.0\.1|localhost):[0-9]+/?$ ]] || exit 2
+            CODESIGN_BIN="${CANOPY_INSTALL_TEST_CODESIGN:-/usr/bin/codesign}"
+            validate_tool_override "CANOPY_INSTALL_TEST_CODESIGN" "$CODESIGN_BIN"
             TEST_BASE_URL="${TEST_BASE_URL%/}"
             API_BASE="${TEST_BASE_URL}/releases"
             DOWNLOAD_PREFIX="${TEST_BASE_URL}/download/"
@@ -163,6 +169,110 @@ check_install_dir_writable() {
             exit 1
         fi
     fi
+}
+
+# Populate SIGN_CLASS, SIGN_TEAM, and SIGN_REQUIREMENT after verifying a bundle.
+# This uses only macOS system tools and never reads or changes a signing keychain.
+inspect_app_identity() {
+    local app="$1" label="$2"
+    local plist="$app/Contents/Info.plist"
+    local bundle_id="" info="" requirement="" authority="" signature="" team=""
+
+    if [[ ! -f "$plist" ]]; then
+        echo "Error: ${label} is missing Contents/Info.plist." >&2
+        return 1
+    fi
+    bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$plist" 2>/dev/null || true)"
+    if [[ "$bundle_id" != "$EXPECTED_BUNDLE_ID" ]]; then
+        echo "Error: ${label} has bundle identifier '${bundle_id:-<missing>}', expected '${EXPECTED_BUNDLE_ID}'." >&2
+        return 1
+    fi
+    if ! "$CODESIGN_BIN" --verify --deep --strict "$app" >/dev/null 2>&1; then
+        echo "Error: ${label} does not have a valid strict code signature." >&2
+        return 1
+    fi
+    info="$("$CODESIGN_BIN" -dv --verbose=4 "$app" 2>&1 || true)"
+    if ! grep -Fxq "Identifier=$EXPECTED_BUNDLE_ID" <<< "$info"; then
+        echo "Error: ${label} has an unexpected signed identifier." >&2
+        return 1
+    fi
+    requirement="$("$CODESIGN_BIN" -dr - "$app" 2>&1 || true)"
+    signature="$(printf '%s\n' "$info" | awk -F= '/^Signature=/{print $2; exit}')"
+    authority="$(printf '%s\n' "$info" | awk -F= '/^Authority=/{print $2; exit}')"
+    team="$(printf '%s\n' "$info" | awk -F= '/^TeamIdentifier=/{print $2; exit}')"
+    requirement="$(printf '%s\n' "$requirement" | sed -n 's/^.*designated => //p' | head -n 1)"
+
+    SIGN_TEAM="$team"
+    SIGN_REQUIREMENT="$requirement"
+    if [[ "$signature" == "adhoc" ]]; then
+        SIGN_CLASS="ad-hoc"
+    elif [[ "$authority" == "Developer ID Application:"* && -n "$team" && "$team" != "not set" && -n "$requirement" ]]; then
+        SIGN_CLASS="developer-id"
+    elif [[ -n "$authority" && -n "$requirement" ]]; then
+        SIGN_CLASS="custom"
+    else
+        echo "Error: Could not determine the signing identity for ${label}." >&2
+        return 1
+    fi
+}
+
+verify_install_identity() {
+    local incoming="$1" existing="$INSTALL_DIR/Canopy.app"
+    local incoming_class incoming_team incoming_requirement
+    local existing_class existing_team existing_requirement
+
+    inspect_app_identity "$incoming" "Downloaded Canopy.app" || return 1
+    incoming_class="$SIGN_CLASS"
+    incoming_team="$SIGN_TEAM"
+    incoming_requirement="$SIGN_REQUIREMENT"
+
+    # A release-named asset must really carry a stable Developer ID identity.
+    # Explicit -adhoc/local assets remain usable for development, with an honest warning below.
+    local low_name
+    low_name="$(printf '%s' "$DMG_NAME" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$low_name" != *-adhoc.dmg && "$low_name" != *-ad-hoc.dmg && "$low_name" != *-local.dmg &&
+          "$incoming_class" != "developer-id" ]]; then
+        echo "Error: Release ${DMG_NAME} is not signed with a Developer ID Application identity." >&2
+        echo "Refusing an identity that cannot preserve macOS permissions across upgrades." >&2
+        return 1
+    fi
+
+    if [[ -d "$existing" ]]; then
+        inspect_app_identity "$existing" "Installed Canopy.app" || {
+            echo "The installed app was left unchanged. Move it aside only after reviewing its identity." >&2
+            return 1
+        }
+        existing_class="$SIGN_CLASS"
+        existing_team="$SIGN_TEAM"
+        existing_requirement="$SIGN_REQUIREMENT"
+
+        if [[ "$existing_class" != "ad-hoc" && "$existing_class" != "$incoming_class" ]]; then
+            echo "Error: Refusing to replace a $existing_class installation with a $incoming_class build. The installed app is unchanged." >&2
+            return 1
+        elif [[ "$existing_class" == "developer-id" ]]; then
+            if [[ "$existing_team" != "$incoming_team" || "$existing_requirement" != "$incoming_requirement" ]]; then
+                echo "Error: Downloaded Canopy.app has a different Developer ID designated requirement." >&2
+                echo "Refusing the upgrade so existing macOS permission grants are not silently orphaned." >&2
+                return 1
+            fi
+            echo "Upgrade identity verified (Developer ID team ${incoming_team}); macOS permission identity is unchanged."
+        elif [[ "$existing_class" == "$incoming_class" && "$incoming_class" == "custom" ]]; then
+            if [[ "$existing_requirement" != "$incoming_requirement" ]]; then
+                echo "Error: Downloaded Canopy.app has a different designated requirement." >&2
+                echo "Refusing the upgrade so existing macOS permission grants are not silently orphaned." >&2
+                return 1
+            fi
+            echo "Upgrade signing requirement verified; app identity is unchanged."
+        elif [[ "$existing_class" == "ad-hoc" && "$incoming_class" == "ad-hoc" ]]; then
+            echo "Warning: Ad-hoc signatures cannot prove stable macOS permission identity; permissions may be requested again."
+        else
+            echo "Warning: Signing class changed from ${existing_class} to ${incoming_class}; macOS may ask for permissions again."
+        fi
+    elif [[ "$incoming_class" == "developer-id" ]]; then
+        echo "App identity verified (Developer ID team ${incoming_team})."
+    fi
+
+    VERIFIED_SIGN_CLASS="$incoming_class"
 }
 
 TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/canopy-install.XXXXXX")"
@@ -397,6 +507,12 @@ if [[ ! -d "$MOUNT_DIR/Canopy.app" ]]; then
     exit 1
 fi
 
+SIGN_CLASS=""
+SIGN_TEAM=""
+SIGN_REQUIREMENT=""
+VERIFIED_SIGN_CLASS=""
+verify_install_identity "$MOUNT_DIR/Canopy.app"
+
 STAGED_NEW="$INSTALL_DIR/.Canopy.app.new.$$"
 BACKUP_APP="$INSTALL_DIR/.Canopy.app.backup.$$"
 echo "Installing Canopy.app into ${INSTALL_DIR}..."
@@ -417,8 +533,7 @@ echo ""
 echo "Installed Canopy ${TAG} at ${INSTALL_DIR}/Canopy.app"
 echo "Your settings, history, and login Keychain items were kept."
 
-LOW_DMG="$(printf '%s' "$DMG_NAME" | tr '[:upper:]' '[:lower:]')"
-if [[ "$LOW_DMG" == *adhoc* || "$LOW_DMG" == *ad-hoc* || "$LOW_DMG" == *local* ]]; then
+if [[ "$VERIFIED_SIGN_CLASS" == "ad-hoc" ]]; then
     echo ""
     echo "Note: This build is ad-hoc signed and not notarized with Apple."
     echo "First-open steps on macOS:"
