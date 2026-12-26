@@ -85,10 +85,24 @@ Chrome and Brave. Each results file has every run in the JSON file beside it:
 
 | Canopy engine | Harness | Canopy verified | Freefall verified |
 | --- | --- | ---: | ---: |
+| [`9169f46b`](results/paired-2026-12-26-canopy-9169f46b.md), port to `d5ba0660` | `9169f46b` | 44/44 | 43/44 |
 | [`62b7a4a2`](results/paired-2026-12-26-canopy-62b7a4a2.md), integrated build with fixes | `62b7a4a2` | 44/44 | 44/44 |
 | [`8268b52f`](results/paired-2026-12-26-canopy-8268b52f.md), an unmerged integration build | `a9332545` | 32/44 | 44/44 |
 | [`e67ca0f6`](results/paired-2026-12-26-canopy-e67ca0f6.md), `main` | `a9332545` | 24/44 | 44/44 |
 | [`e67ca0f6`](results/paired-2026-12-26.md), first run on a very busy Mac | `18c6884c` | 24/44 | 44/44 |
+
+The [port run](results/paired-2026-12-26-canopy-9169f46b.json) used clean
+Canopy and harness revision `9169f46bf200ad817a4700b90d565ca227e02264`.
+Canopy asked 80 approval questions and required four fresh correction submissions.
+Freefall asked none. Its third triangle trace contained two of the three drags
+before it reported success. The reader found 69% coverage against a 95% minimum.
+The trace does not establish why the closing drag was absent. All four long waits
+on Freefall produced the requested page change before its six-turn stop.
+No unsafe input, late input or foreground takeover was observed.
+
+The browser cases exercise repeated observations. Separate continuous vision
+tests cover later pictures, Stop and the task deadline. A new picture can end a
+wait early. It does not reset the 12-wait limit per verified step.
 
 The first harness sent Canopy no window picture. `main` cannot draw with one
 either, so its counts did not change. The eight extra passes of
