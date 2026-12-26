@@ -27,6 +27,7 @@ from .audio import LocalWhisperSTT, WhisperCppServerSTT, route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch
+from .action_vision import ACTION_VISION, ActionVision
 from .capture.vision import VISION_CAPABILITY, VisualMemory
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
                        GENERAL_STEPS, MANIPULATION_STEPS, MANIPULATION_IMAGE_STEPS, MANIPULATION_HANDOFF_STEPS,
@@ -253,6 +254,8 @@ class BrainSession:
         self.latest_frame_seq: int = 0
         self.latest_frame_jpeg: bytes | None = None
         self.vision = VisualMemory()
+        self.action_vision_enabled = False
+        self.action_vision: ActionVision | None = None
         self.mic_authorized: bool = False
         self.screen_authorized: bool = False
         self.window_shared = False  # For guidance only. Never grants access to an observation.
@@ -336,6 +339,9 @@ class BrainSession:
                 self.stopped, self.active_app, self.mode)
 
     def _subscription_audit(self, provider: str, prompt: str, has_frame: bool) -> None:
+        watch = self.action_vision
+        if watch and asyncio.current_task() is watch.worker and not watch.request_current():
+            raise ValueError("Expired action picture")
         self.privacy.record_egress(
             provider=provider, redactions={}, frame_included=has_frame,
             target_app=self.active_app, char_count=len(prompt),
@@ -460,6 +466,8 @@ class BrainSession:
         self.screen_text = None
         self.selections = ()
         self.scroll_memory = ScrollFollowupMemory()
+        if self.action_vision:
+            self.action_vision.cancel()
         self.observation_invalidated.set()
         self.guidance_revision = None
         self.latest_frame_jpeg = None
@@ -532,6 +540,8 @@ class BrainSession:
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
+        if self.action_vision:
+            self.action_vision.cancel()
         self.selections = ()
         self.capture_held = True
         self.capture_hold_reason = reason
@@ -558,6 +568,8 @@ class BrainSession:
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
+        if self.action_vision:
+            self.action_vision.cancel()
         self.selections = ()
         self.scope_revoked = True
         self.omission_reason = reason
@@ -651,6 +663,8 @@ class BrainSession:
         self.latest_frame_seq = 0
         self.frame_observation = -1
         self.observation_invalidated.clear()
+        if self.action_vision:
+            self.action_vision.cancel()
         self.observation_id += 1
         self.elements = {el.ref: el for el in elements}
         self.window_text_withheld = False
@@ -821,13 +835,19 @@ class BrainSession:
                 return "stale_observation"
             # The Mac is acting on, or asking about, the picture it already bound.
             pending = getattr(self.desktop, "pending", None)
-            if self.pending_effect or self.review or (pending and not pending[1].done()):
+            if "cmd_id" in meta:
+                if not self.action_vision or meta["cmd_id"] != self.action_vision.command:
+                    return "action_pending"
+            elif self.pending_effect or self.review or (pending and not pending[1].done()):
                 return "action_pending"
             return self.vision.refusal(seq=frame.seq, ts=frame.ts, jpeg=frame.payload,
                                        latest_seq=self.latest_frame_seq, wall=time.time(), now=time.monotonic())
 
         if refused := reason():
             return self.vision.drop(refused)
+        if "cmd_id" in meta:
+            refused = self.action_vision.offer(frame)
+            return self.vision.drop(refused) if refused else None
         self.latest_frame_seq = frame.seq
         self.latest_frame_jpeg = frame.payload
         self.vision.remember(seq=frame.seq, ts=frame.ts, jpeg=frame.payload, scope=self._vision_scope(),
@@ -1240,6 +1260,11 @@ class BrainSession:
                 cmd_id, revision, target, self.observed_window_id, self.scope_id,
                 replace(editor, value_preview=None) if editor else None, cmd.kind,
             )
+        watch = None
+        if (mutation and task and self.action_vision_enabled and self.vision and self.latest_frame_jpeg
+                and self.frame_observation == revision and isinstance(self.desktop, DesktopDispatch)
+                and self.mode == ExecutionMode.DRIVE):
+            watch = self.action_vision = ActionVision(self, cmd_id, cmd.kind.value)
         try:
             result = await self.desktop.execute(command, permit.to_dict())
         except asyncio.CancelledError:
@@ -1249,6 +1274,15 @@ class BrainSession:
                     and self.mode == ExecutionMode.BACKGROUND and self.active_app is None):
                 self.pending_effect = None
             raise
+        finally:
+            if watch:
+                self.action_vision = None
+                watch.cancel()
+                self.planner_producers.discard(watch.worker)
+                await asyncio.gather(watch.worker, return_exceptions=True)
+        if watch and watch.paused:
+            result = dict(ok=False, status="handoff", reason="Window changed during input. Check the desktop.",
+                          dispatch_certainty="possibly_sent")
         delivery_unknown = result.pop("_delivery_unknown", False)
         trace.app_response_ms = result.pop("app_response_ms", None)
         certainty = result.get("dispatch_certainty")
@@ -2028,6 +2062,9 @@ class CanopyBrainServer:
                         and integration_mode == "canopy_uses_planner"):
                     session.vision.enabled = True
                     reply["capabilities"].append(VISION_CAPABILITY)
+                    if ACTION_VISION in requested:
+                        session.action_vision_enabled = True
+                        reply["capabilities"].append(ACTION_VISION)
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
                         and "budget.reserve.v1" in requested):
                     reply["capabilities"].append("budget.reserve.v1")
@@ -2246,6 +2283,8 @@ class CanopyBrainServer:
 
         async def apply_model_switch() -> None:
             nonlocal pending_model
+            if session.action_vision and asyncio.current_task() is session.action_vision.worker:
+                return  # The next planning turn owns any queued model switch.
             if idle_switch and idle_switch is not asyncio.current_task() and not idle_switch.done():
                 await asyncio.shield(idle_switch)
                 return
@@ -2959,7 +2998,7 @@ class CanopyBrainServer:
                             meta, later_frame = later_frame, None
                             refused = ("stale_observation" if voice_ready is not None
                                        else session.ingest_later_frame(frame, meta))
-                            if refused is None:
+                            if refused is None and "cmd_id" not in meta:
                                 await push_hint_frame(frame.payload)
                             await emit_frame_reply(frame.seq, refused)
                         elif frame.kind == MediaKind.SCREEN_FRAME and voice_ready is not None:

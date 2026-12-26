@@ -150,6 +150,10 @@ class VisualMemory:
             if frame.seq == seq:
                 self._frames[index] = replace(frame, decision=decision)
 
+    def comparison(self, frame) -> FrameSequence:
+        """A temporary before/after pair. Neither the permit nor the observation advances."""
+        return FrameSequence(VisualFrame(frame.seq, frame.ts, frame.payload), (self._frames[-1],))
+
     def sequence(self, current: bytes | None) -> bytes | None:
         """The current picture with its history, if this memory belongs to it."""
         if not self.enabled or not current or len(self._frames) < 2 or self._frames[-1].jpeg != current:
