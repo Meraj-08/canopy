@@ -5,6 +5,8 @@ Each record includes seq (one-based input line number). Each reply ends in a don
 """
 import asyncio
 import json
+import os
+import stat
 import sys
 from collections import deque
 from contextlib import aclosing
@@ -98,8 +100,35 @@ async def main():
     async def emit(record):
         print(json.dumps(record), flush=True)
 
+    fd = sys.stdin.fileno()
+    loop = asyncio.get_running_loop()
+    mode = os.fstat(fd).st_mode
+    waitable = stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode) or os.isatty(fd)
+    eof = False
+    buffer = bytearray()
+
     async def read():
-        return await asyncio.to_thread(sys.stdin.buffer.readline, 16385)
+        # A cancelled thread blocked in readline would keep asyncio.run alive.
+        # Wait for pipe/terminal readiness without consuming a partial line there.
+        nonlocal eof
+        if not waitable:
+            return sys.stdin.buffer.readline(16385)
+        while not eof and b"\n" not in buffer and len(buffer) < 16385:
+            ready = asyncio.Event()
+            loop.add_reader(fd, ready.set)
+            try:
+                await ready.wait()
+            finally:
+                loop.remove_reader(fd)
+            chunk = os.read(fd, 16385 - len(buffer))
+            if not chunk:
+                eof = True
+                break
+            buffer.extend(chunk)
+        end = buffer.find(b"\n") + 1 or len(buffer)
+        line = bytes(buffer[:end])
+        del buffer[:end]
+        return line
 
     await serve(session, read, emit)
 

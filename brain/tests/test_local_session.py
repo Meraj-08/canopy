@@ -131,3 +131,50 @@ class LocalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["seq"] for item in records], [1, 2, 1, 1])
         self.assertIn("error", records[1])
         self.assertTrue(records[-1]["done"])
+
+    async def test_cli_exits_on_broken_stdout_while_stdin_remains_open(self):
+        import os
+        import sys
+
+        # Close the read end before spawning. A rejected ask exercises the worker
+        # reply path without contacting a local model or closing the input pipe.
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as output:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "canopy_brain.realtime.local", "ollama:fixture",
+                stdin=asyncio.subprocess.PIPE, stdout=output, stderr=asyncio.subprocess.PIPE,
+            )
+        try:
+            proc.stdin.write(b'{"ask":""}\n')
+            await proc.stdin.drain()
+            self.assertNotEqual(await asyncio.wait_for(proc.wait(), 4), 0)
+            self.assertIn(b"BrokenPipeError", await proc.stderr.read())
+        finally:
+            proc.stdin.close()
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+
+    async def test_cli_pipe_buffers_fragments_and_drains_final_unterminated_line(self):
+        import json
+        import sys
+
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "canopy_brain.realtime.local", "ollama:fixture",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            proc.stdin.write(b'{"select":["vllm:fixture"]}\n{"sel')
+            await proc.stdin.drain()
+            first = await asyncio.wait_for(proc.stdout.readline(), 4)
+            self.assertEqual(json.loads(first), {"seq": 1, "done": True})
+            rest, err = await asyncio.wait_for(proc.communicate(
+                b'ect":["ollama:fixture"]}\n{"ask":""}'), 4)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual([json.loads(line) for line in rest.splitlines()],
+                             [{"seq": 2, "done": True}, {"seq": 3, "error": "ValueError"}])
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
