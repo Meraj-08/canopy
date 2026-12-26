@@ -31,6 +31,8 @@ extension LiveSessionController {
             return
         }
         switch event {
+        case .liveReply(let reply): return receiveLiveReply(reply)
+        case .liveView(let report): return noteLiveView(report)
         case .taskPausing:
             preliminarySpeech.cancel(reason: "task_pausing")
             responseTiming.finishSpeechUtterance()
@@ -376,7 +378,7 @@ extension LiveSessionController {
                 finishBackgroundStep(queuedStep.id, completed: verifiedQueueTurn && !unresolved && authority?.isActive == true)
             }
 
-        case .taskPausing, .taskPaused, .liveCorrection: return
+        case .taskPausing, .taskPaused, .liveCorrection, .liveReply, .liveView: return
         case .budgetReservation: return // Handled before task-specific filtering.
         case .budgetUpdate(let report):
             guard report.spentUSD.isFinite, report.remainingUSD.isFinite, report.maxUSD.isFinite,

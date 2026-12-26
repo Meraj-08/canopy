@@ -19,6 +19,7 @@ else:
     from test_general_act import GeneralActFixture, button, verified
 
 from canopy_brain.protocol import ExecutionMode
+from canopy_brain.providers import BudgetExceededError
 from canopy_brain.server import CanopyBrainServer, TaskRecord
 from canopy_brain.storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
 from canopy_brain.task_progress import target_context
@@ -438,6 +439,26 @@ class RecoveryChanges(GeneralActFixture):
             self.assertEqual(saved[2].reserved_tokens, self.s.budget.reserved_tokens)
             self.assertFalse(saved[2].reservations)
             self.assertIsNone(server._resume_checkpoint(task.resume_id, True))
+
+    @durable
+    async def test_live_share_survives_restart(self):
+        def reserve(budget, usd, **limit):
+            return budget.reserve("openai-realtime", round(usd / 5e-6), 0, model="gpt-realtime-2.1", role="live", **limit)
+
+        with tempfile.TemporaryDirectory() as directory:
+            options = dict(owner_token=OWNER, checkpoint_db=Path(directory) / "resume.sqlite")
+            task = self.saved()[0]
+            task.steps = [dict(done=False)]
+            before = self.s.budget
+            before.max_usd = 1.0
+            before.settle(reserve(before, 0.29), 58_000, 0)
+            before.mark_usage_unknown(reserve(before, 0.20))
+            self.assertTrue(CanopyBrainServer(**options)._pause(self.s, task))
+            after = CanopyBrainServer(**options)._resume_checkpoint(task.resume_id, True)[2]
+        self.assertAlmostEqual(after.committed_to("openai-realtime"), 0.49)
+        self.assertAlmostEqual(after.spent_usd + after.reserved_usd, 0.49)
+        with self.assertRaises(BudgetExceededError):
+            reserve(after, 0.062288, vendor_limit_usd=0.5)
 
     @durable
     async def test_disk_failure_never_falls_back_to_another_grant(self):

@@ -41,6 +41,7 @@ struct PanelConnection {
         // The session does not yet say whether a request was sent.
         state.requestSent = .unknown
         state.canCorrect = session.admitsLiveCorrections
+        state.canAsk = session.liveViewUse.connected && session.taskStarted
         state.approvalNeedsPicture = false
         state.supportsPrivateTasks = true
         state.isPrivate = session.conversations.isPrivate
@@ -64,7 +65,7 @@ struct PanelConnection {
             if mode != .watch { submitReviewed(text) }
         case .correct(let text):
             if mode == .act, session.admitsLiveCorrections {
-                let correction = session.correctionControlAvailable(text) ? text : "Instead, " + text
+                let correction = session.correctionControlAvailable(text) || session.asksLiveView(text) ? text : "Instead, " + text
                 submitReviewed(correction)
             }
         case .keepWaiting, .editRequest, .dismissAppChoice, .chooseApp, .speak, .stopSpeaking:

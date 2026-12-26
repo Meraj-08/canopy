@@ -108,7 +108,7 @@ final class LiveSessionController: ObservableObject {
     var canSubmitDraft: Bool {
         guard hudVisible != false, draft.pendingTranscript == nil, !reviewedVoice.isActive else { return false }
         if reviewedWatchSubmission?.isStop == true { return true }
-        if correctionControlAvailable(draft.text) { return true }
+        if correctionControlAvailable(draft.text) || asksLiveView(draft.text) { return true }
         return !nativeActionPending &&
             !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             (voiceDraftReview.stage != .editing || VoiceDraftCommand(draft: draft.text) != nil) &&
@@ -166,7 +166,7 @@ final class LiveSessionController: ObservableObject {
                 return false
             }
         }
-        if reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text) {
+        if reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text), !asksLiveView(draft.text) {
             guard canBeginTyped() else { return false }
             if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         }
@@ -311,6 +311,7 @@ final class LiveSessionController: ObservableObject {
         if currentTurn != nil || active || isRunning || unresolved {
             endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
         }
+        settleLiveAnswer()
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
         tracingTextEdit = false
         currentTurn = nil
@@ -447,6 +448,7 @@ final class LiveSessionController: ObservableObject {
 
     let preferences: Preferences
     var sharingGate = SharingGate()
+    var liveViewUse = LiveViewUse()
     var hasPlannerModel: Bool {
         preferredPlannerModel != nil || !preferences.effective.providerChain.isEmpty
     }

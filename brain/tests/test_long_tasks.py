@@ -199,6 +199,37 @@ class LongTasks(GeneralActFixture):
         self.s.router.stream_plan.assert_not_awaited()
         self.assertFalse(self.commands)
 
+    async def test_resume_keeps_what_live_view_already_used(self):
+        live = "openai-realtime"
+
+        def reserve(usd, **limit):
+            return self.s.budget.reserve(live, round(usd / 5e-6), 0, model="gpt-realtime-2.1", role="live", **limit)
+
+        self.s.budget.max_usd = 1.0
+        self.s.budget.max_tokens = 1_000_000
+        self.s.budget.settle(reserve(0.29), 58_000, 0)
+        self.s.budget.mark_usage_unknown(reserve(0.20))
+        self.s.budget.release(reserve(0.10))
+        spent = self.s.budget.spent_usd
+        saved = await self.pause_after_open(spent=spent)
+        self.assertEqual(self.s.budget.committed_to(live), 0)
+        self.s.budget.max_usd = 1.0
+        self.s.budget.max_tokens = 1_000_000
+        self.outcomes = [(verified("Inspected"), [button(8)], "com.apple.Notes", 42)]
+        self.s.router.stream_plan = AsyncMock(side_effect=BudgetExceededError("cap"))
+        await self.s.resume_task(saved, "resume")
+
+        budget = self.s.budget
+        self.assertAlmostEqual(budget.committed_to(live), 0.49)
+        self.assertAlmostEqual(budget.spent_usd + budget.reserved_usd, 0.49)  # Carried once, not charged again.
+        with self.assertRaises(BudgetExceededError):
+            reserve(0.062288, vendor_limit_usd=0.5)
+        reserve(0.005, vendor_limit_usd=0.5)
+        # A second pause carries the earlier amount and the new one.
+        again = self.s.checkpoint(next(iter(self.s.tasks.values())))[2]
+        self.assertAlmostEqual(again.committed_to(live), 0.495)
+        self.assertAlmostEqual(again.spent_usd + again.reserved_usd, 0.495)
+
     async def pause_after_open(self, spent=0.01):
         self.s.scope_id = "old"
         self.s.update_elements([], window_id=10)

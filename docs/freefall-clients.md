@@ -81,6 +81,7 @@ The authoritative schema is [protocol/freefall-protocol.v1.json](https://github.
 | `task.updated` | Reports task ID, state, title, notes and origin. A successful eligible task may offer a routine for review. Its presence is optional. |
 | `clock.report`, `error` | Supply optional per-command timing measurements or an error code and message. Unmeasured clocks may be null. |
 | `live.state`, `live.transcript`, `live.activity` | Report live availability, provider, rates and errors, streaming words and their finality, and speaker activity or interruption. |
+| `realtime.reply`, `realtime.live.state` | Only after `session.create` asked for `realtime.live.v1` with `live_consent: true` and the reply granted it. The first carries an answer to `realtime.say` (`id`, all `text` so far, `final`, and a `status` on the last one). The second reports `live`, `fallback` or `off` with median timings. Neither ever starts, approves or ends an action. |
 | `ax.query` | Requests an accessibility snapshot. The client enforces its own process binding even if the query names another app. |
 
 ### Transport and contract tests

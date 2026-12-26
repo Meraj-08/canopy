@@ -81,6 +81,8 @@ public enum BrainServerEvent: Sendable, Equatable {
     case taskPausing
     case taskPaused(resumeID: UUID?, uncertain: Bool)
     case liveCorrection(String)
+    case liveReply(LiveReply)
+    case liveView(LiveViewReport)
     case voiceOut(pcm16: Data, seq: UInt32)
     case observationHeld(generation: UInt64, reason: String)
     case actionPause(command: String, seq: UInt32)
@@ -295,6 +297,12 @@ public enum BrainServerEvent: Sendable, Equatable {
             guard expectedSession != nil, let text = data["text"] as? String, !text.isEmpty,
                   text.count <= 2000 else { return nil }
             return .liveCorrection(text)
+        case "realtime.reply":
+            guard expectedSession != nil else { return nil }
+            return LiveReply(wire: data).map { .liveReply($0) }
+        case "realtime.live.state":
+            guard expectedSession != nil else { return nil }
+            return LiveViewReport(wire: data).map { .liveView($0) }
         case "live.transcript":
             guard let isFinal = data["final"] as? Bool else { return nil }
             if isFinal {
@@ -333,6 +341,9 @@ public enum BrainServerEvent: Sendable, Equatable {
             let message = data["message"] as? String
             switch data["code"] as? String {
             case "no_model": return .noModel
+            case "live_unavailable":
+                // Only the question failed. The task goes on.
+                return .liveReply(LiveReply(id: nil, text: "", status: .unavailable))
             case "voice_unavailable":
                 return .voiceUnavailable(message ?? "Voice input unavailable")
             case "voice_feedback":
@@ -370,6 +381,7 @@ public actor BrainConnection {
     package private(set) var supportsAppNotes = false
     package private(set) var supportsGeneralActions = false
     package private(set) var supportsActionVision = false
+    package private(set) var supportsLiveView = false
     private var actionFeedback: (@MainActor @Sendable (BrainServerEvent) async -> Bool)?
     package private(set) var supportsContinuousVision = false
     private var receiveLoopTask: Task<Void, Never>?
@@ -464,6 +476,7 @@ public actor BrainConnection {
         expectedProviders: [String]? = nil,
         writtenHintOnly: Bool = false,
         trackReservations: Bool = false,
+        liveView: Bool = false,
         revokedTasks: Set<UUID> = []
     ) async throws {
         if scopedBackground {
@@ -542,6 +555,13 @@ public actor BrainConnection {
             features.append(contentsOf: [Self.continuousVision, "vision.action.v1"])
             payload["capabilities"] = features
         }
+        // A paid, hosted view needs everything the pictures need, and the user's own choice.
+        let requestLive = liveView && requestVision && mode == .drive && driveConsent && trackReservations && localOnly == false
+        if requestLive, var features = payload["capabilities"] as? [String] {
+            features.append(LiveView.capability)
+            payload["capabilities"] = features
+            payload["live_consent"] = true
+        }
         let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
         if writtenHintOnly { payload["capabilities"] = hintCapabilities }
         if scopedBackground {
@@ -619,9 +639,12 @@ public actor BrainConnection {
             guard requestVision || !capabilities.contains(Self.continuousVision) else {
                 throw BrainProtocolError.invalidEnvelope("The helper enabled unrequested continuous pictures.")
             }
+            let live = try LiveView.negotiated(requested: requestLive, capabilities: capabilities,
+                                               provider: data["live_provider"] as? String)
             self.routeHandshake = handshake
             supportsContinuousVision = requestVision && capabilities.contains(Self.continuousVision)
             supportsActionVision = supportsContinuousVision && capabilities.contains("vision.action.v1")
+            supportsLiveView = live && supportsActionVision
             supportsPlannerSwitch = capabilities.contains("planner.model.switch")
             supportsAppNotes = ownerToken?.isEmpty == false && capabilities.contains("app.notes.v1")
             supportsGeneralActions = Self.negotiatedGeneralActions(
@@ -646,7 +669,9 @@ public actor BrainConnection {
     }
 
     /// Streams decoded text & binary server events until the WebSocket disconnects.
-    public func eventStream(onPause: (@Sendable () async -> Void)? = nil) -> AsyncStream<BrainServerEvent> {
+    /// `immediate` receives what a live view needs during a native action, which the ordered consumer waits for.
+    public func eventStream(onPause: (@Sendable () async -> Void)? = nil,
+                            immediate: (@Sendable (BrainServerEvent) async -> Void)? = nil) -> AsyncStream<BrainServerEvent> {
         AsyncStream { continuation in
             self.receiveLoopTask?.cancel()
             guard let ws = self.task else {
@@ -665,6 +690,15 @@ public actor BrainConnection {
                             if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
                                 if case .sessionCreated = event { continue }
                                 // The ordered event consumer is awaiting the native result.
+                                if supportsLiveView, let immediate {
+                                    switch event {
+                                    // Both budget events, so a report never overtakes its own reservation.
+                                    case .budgetReservation, .budgetUpdate, .liveReply, .liveView:
+                                        await immediate(event)
+                                        continue
+                                    default: break
+                                    }
+                                }
                                 switch event {
                                 case .actionPause:
                                     _ = await actionFeedback?(event)
@@ -747,6 +781,13 @@ public actor BrainConnection {
             throw CancellationError()
         }
         try await sendEnvelope(type: "budget.recorded", data: ["request_id": id.uuidString.lowercased()])
+    }
+
+    /// Asks about the running task. It is never a command, and a newer question replaces it.
+    package func sendLiveQuestion(_ text: String, id: String) async throws {
+        guard supportsLiveView, state == .connected, sessionID != nil, authority?.isActive == true,
+              (1...LiveView.maxQuestion).contains(text.unicodeScalars.count) else { throw CancellationError() }
+        try await sendEnvelope(type: "realtime.say", data: ["id": id, "text": text])
     }
 
     public func sendTextRequest(_ text: String) async throws {

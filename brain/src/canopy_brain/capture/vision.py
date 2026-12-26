@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import math
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 VISION_CAPABILITY = "vision.continuous.v1"
@@ -86,6 +87,8 @@ class VisualMemory:
         self.revision = 0
         self.dropped: dict[str, int] = {}
         self.changed = asyncio.Event()
+        # Told whenever pictures are dropped, so no other holder outlives them.
+        self.on_clear: Callable[[], None] | None = None
         self._frames: deque[VisualFrame] = deque()
         self._scope: tuple | None = None
         self._action_watermark: tuple[int, float, bytes] | None = None
@@ -123,6 +126,8 @@ class VisualMemory:
         self._action_watermark = None
         self._accepted_at = -math.inf
         self._reset_cadence()
+        if self.on_clear:
+            self.on_clear()
 
     def effective_min_interval(self, now: float) -> float:
         """Bounded minimum spacing between accepted later frames."""

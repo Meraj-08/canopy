@@ -36,6 +36,11 @@ extension LiveSessionController {
             case .reviewDraft: return false
             case .unrecognized: break
             }
+            // Stop and corrections were handled above, and a chosen window is always a new task.
+            if routedTarget == nil, mode == activeMode, asksLiveView(trimmed) {
+                askLiveView(trimmed)
+                return true
+            }
         }
         let continuation = trimmed.lowercased() == "resume"
         if continuation, let pendingCorrection, !admitRequest(pendingCorrection) { return false }
@@ -147,6 +152,7 @@ extension LiveSessionController {
         // A general connection never negotiated lesson.v1. Retire it while
         // idle, before reserving this request or capturing its generation.
         prepareForTeaching(goal: trimmed)
+        prepareForLiveView()
         guard beginTurn(goal: trimmed, target: target, mode: mode, transientReply: notes != nil,
                         arrivedMs: arrived) else { return false }
         if continuation { taskView.steps = Self.visibleSteps(taskSteps, running: false) }

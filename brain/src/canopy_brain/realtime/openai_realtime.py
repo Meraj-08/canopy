@@ -1,4 +1,9 @@
-"""OpenAI Realtime API WebSocket wire protocol client (text-only replies, audio-in only)."""
+"""OpenAI Realtime API WebSocket wire protocol client (text-only replies, audio-in only).
+
+Hosted sessions use the current protocol. `dialect="v1"` keeps the older event shape that
+local servers still implement. OpenAI itself no longer accepts that one.
+https://developers.openai.com/api/docs/guides/realtime#beta-to-ga-migration
+"""
 
 from __future__ import annotations
 
@@ -34,9 +39,13 @@ class OpenAIRealtimeClient(RealtimeTransport):
         *,
         egress_policy: EgressPolicy | None = None,
         text_only: bool = True,
+        dialect: str = "ga",
     ) -> None:
         if not text_only:
             raise AudioOutputBlockedError("Canopy enforces text-only replies; audio output is disabled")
+        if dialect not in ("ga", "v1"):
+            raise ValueError("Unknown Realtime dialect")
+        self.dialect = dialect
         self.model = model
         self.key_env = key_env
         self.egress_policy = egress_policy
@@ -53,10 +62,7 @@ class OpenAIRealtimeClient(RealtimeTransport):
         key = os.environ.get(self.key_env)
         if not key:
             raise RuntimeError(f"Missing {self.key_env} for OpenAI Realtime")
-        return {
-            "Authorization": f"Bearer {key}",
-            "OpenAI-Beta": "realtime=v1",
-        }
+        return {"Authorization": f"Bearer {key}", **({"OpenAI-Beta": "realtime=v1"} if self.dialect == "v1" else {})}
 
     def build_setup_payload(self, system_instruction: str) -> dict[str, Any]:
         tools = [
@@ -68,21 +74,14 @@ class OpenAIRealtimeClient(RealtimeTransport):
             }
             for t in LIVE_TOOL_DECLARATIONS
         ]
-        return {
-            "type": "session.update",
-            "session": {
-                "instructions": system_instruction,
-                # Audio is input-only; model replies must be text-only.
-                "modalities": ["text"],
-                "input_audio_format": "pcm16",
-                "turn_detection": {
-                    "type": "server_vad",
-                    "silence_duration_ms": 380,
-                    "interrupt_response": True,
-                },
-                "tools": tools,
-            },
-        }
+        turn_detection = {"type": "server_vad", "silence_duration_ms": 380, "interrupt_response": True}
+        # Audio is input-only; model replies must be text-only.
+        if self.dialect == "v1":
+            shape = {"modalities": ["text"], "input_audio_format": "pcm16", "turn_detection": turn_detection}
+        else:
+            shape = {"type": "realtime", "output_modalities": ["text"], "audio": {"input": {
+                "format": {"type": "audio/pcm", "rate": 24_000}, "turn_detection": turn_detection}}}
+        return {"type": "session.update", "session": {"instructions": system_instruction, **shape, "tools": tools}}
 
     def build_audio_payload(self, pcm16: bytes, sample_rate: int = 24_000) -> dict[str, Any]:
         if len(pcm16) % 2 != 0:
@@ -142,11 +141,12 @@ class OpenAIRealtimeClient(RealtimeTransport):
                 "playback_allowed": False,
                 "reason": TEXT_ONLY_POLICY_REASON,
             }
-        if ev_type in {"response.text.delta", "response.audio_transcript.delta"}:
+        if ev_type in {"response.output_text.delta", "response.text.delta",
+                       "response.output_audio_transcript.delta", "response.audio_transcript.delta"}:
             return {
                 "kind": "text",
                 "text": str(event.get("delta", "")),
-                "source": "audio_transcript" if ev_type == "response.audio_transcript.delta" else "text",
+                "source": "audio_transcript" if "transcript" in ev_type else "text",
                 "playback_allowed": False,
             }
         if ev_type == "response.function_call_arguments.done":

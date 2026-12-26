@@ -123,6 +123,9 @@ struct SettingsContent {
     var shareText: Set<String> = []
     var sharePictures: Set<String> = []
     var shareNotes: Set<String> = []
+    /// Only offered for the user's own OpenAI API model with window pictures on.
+    var liveViewOffered = false
+    var liveView = false
     var plannerCompanies: [String] = []
     var checker: String?
     var codexMessage: String?

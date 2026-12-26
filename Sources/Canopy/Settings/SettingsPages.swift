@@ -209,6 +209,11 @@ extension SettingsScreen {
                     OnlineSharing(company: company, text: sharing(company, \.shareText),
                                   pictures: sharing(company, \.sharePictures), nextTask: content.taskRunning,
                                   switches: content.sharingSwitches && SharingCompany(name: company) != nil)
+                    if company == SharingCompany.openai.name, content.liveViewOffered {
+                        CardSection {
+                            ToggleRow("Live view", detail: LiveViewWords.detail, isOn: $content.liveView)
+                        }
+                    }
                 } else {
                     CardSection("Step checks by \(company)") {
                         ToggleRow("Send names and text on screen to \(company)",
@@ -357,6 +362,11 @@ extension SettingsScreen {
             .disabled(!agent.allowed && (other != nil || content.pairedObservationBlock != nil))
         }
     }
+}
+
+enum LiveViewWords {
+    static let detail = "While Pip works, OpenAI’s live model keeps watching the window, so Pip can check steps sooner "
+        + "and answer your questions about the task. This uses your OpenAI key and adds to the cost, within your spending limit."
 }
 
 struct OnlineSharing: View {

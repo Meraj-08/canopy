@@ -58,6 +58,8 @@ struct PanelState: Equatable {
     /// The host can pause and then apply a correction. Off, so a running task
     /// has no field that would call `submitDraft`.
     var canCorrect = false
+    /// A live view can answer questions while the task runs.
+    var canAsk = false
     /// The question card needs the wider picture layout.
     var approvalNeedsPicture = false
     /// Private tasks exist only when the host says so.
@@ -470,12 +472,14 @@ struct PanelPresentation: Equatable {
     private var isPaused: Bool { if case .paused = task.end { true } else { false } }
 
     var composerFieldLabel: String {
+        if task.isRunning, state.canAsk { return "Change this task or ask about it" }
         if task.isRunning || isPaused { return "Change this task" }
         if case .question = task.end { return "Your answer" }
         return "Your request"
     }
 
     var composerSendLabel: String {
+        if task.isRunning, state.canAsk { return "Send" }
         if task.isRunning || isPaused { return "Change task" }
         if case .question = task.end { return "Answer" }
         return "Start"

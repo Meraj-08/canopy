@@ -40,7 +40,8 @@
     "budget.guard",
     "capture.invalidation",
     "background.scoped.v1",
-    "vision.continuous.v1"
+    "vision.continuous.v1",
+    "realtime.live.v1"
   ],
   "x-client-errors": [
     "stale_target",
@@ -123,6 +124,9 @@
         "live.state",
         "live.transcript",
         "live.activity",
+        "realtime.say",
+        "realtime.reply",
+        "realtime.live.state",
         "undo.request",
         "undo.result",
         "privacy.audit",

@@ -18,6 +18,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, AsyncIterator
@@ -27,7 +28,7 @@ import httpx
 from .usage_capture import PlanUsage
 from .capture.vision import captioned_images, earlier_frames
 from .compatible import CompatibleServer
-from .egress.catalog import DECISIONS_RATE, MODEL_CATALOG, UNAVAILABLE
+from .egress.catalog import DECISIONS_RATE, LIVE_RATE, MODEL_CATALOG, UNAVAILABLE
 from .egress.policy import EgressPolicy, EgressViolation, LOCAL_VENDORS
 from .provider_routes import Billing, Capability, RouteRequest, select_route
 from . import subscription
@@ -71,6 +72,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 # Never bill a mixed-media stream using a text-only rate.
 _RATES = {entry.spec: entry for entry in MODEL_CATALOG if not entry.realtime}
 _RATES["decisions:" + DECISIONS_RATE.spec] = DECISIONS_RATE
+_RATES["live:" + LIVE_RATE.spec] = LIVE_RATE
 MODEL_PRICING_PER_1M = {vendor: (0.0, 0.0) for vendor in LOCAL_VENDORS}
 CACHE_RATES: dict[str, tuple[float, float | None]] = {}
 for _key, _entry in _RATES.items():
@@ -97,6 +99,8 @@ def _price_key(vendor: str, model: str, role: str = "planner", inputs: int = 0) 
     key = f"{vendor}:{model}"
     if role == "decider" and key == DECISIONS_RATE.spec:
         key = "decisions:" + key
+    elif role == "live" and key == LIVE_RATE.spec:
+        key = "live:" + key
     return _tier(key, inputs)
 
 
@@ -255,6 +259,7 @@ def compute_route_digest(
     subscription_allow_cloud: bool = False,
     subscription_allow_fallback: bool = False,
     subscription_provider_billing: str | None = None,
+    live_provider: str | None = None,
 ) -> str:
     """Deterministic SHA-256 digest of the effective routing and budget configuration."""
     payload = {
@@ -279,6 +284,8 @@ def compute_route_digest(
         payload["subscription_allow_fallback"] = subscription_allow_fallback
         if subscription_provider_billing:
             payload["subscription_provider_billing"] = subscription_provider_billing
+    if live_provider:
+        payload["live_provider"] = live_provider
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -328,6 +335,8 @@ class BudgetGuard:
     failed_attempts: int = 0
     provider_managed_attempts: int = 0
     reservations: list[BudgetReservation] = field(default_factory=list)
+    # What each vendor was committed to before a reconnect. Already part of the totals above.
+    carried_usd: dict[str, float] = field(default_factory=dict)
     _seq: int = 0
     price_unknown: bool = False
     subscription_plan: bool = False
@@ -395,6 +404,7 @@ class BudgetGuard:
         role: str = "planner",
         awaits_recording: bool = False,
         server: CompatibleServer | None = None,
+        vendor_limit_usd: float | None = None,
     ) -> BudgetReservation:
         if vendor not in LOCAL_VENDORS and vendor not in subscription.SUBSCRIPTION_ROUTES:
             self.check_api_price()
@@ -411,6 +421,9 @@ class BudgetGuard:
         if pricing in CACHE_RATES and (write := CACHE_RATES[pricing][1]) is not None:
             est_usd += max(0, max_in_tok) * (write - MODEL_PRICING_PER_1M[pricing][0]) / 1_000_000
         est_tok = max(0, max_in_tok) + max(0, max_out_tok)
+        if vendor_limit_usd is not None and self.committed_to(vendor) + est_usd > vendor_limit_usd + 1e-12:
+            # The session itself can still afford other work, so this is not its cap.
+            raise BudgetExceededError("This feature's share of the session budget is used up")
         committed_usd = self.spent_usd + self.reserved_usd
         if est_usd > 0 and (committed_usd + est_usd > self.max_usd + 1e-12):
             self.cap_reason = "max_usd"
@@ -453,11 +466,23 @@ class BudgetGuard:
         self.reservations.append(res)
         return res
 
+    def committed_to(self, vendor: str) -> float:
+        """What one vendor has cost, plus everything it may still cost."""
+        return self.carried_usd.get(vendor, 0.0) + sum(
+            r.actual_usd if r.status == "settled" else r.reserved_usd
+            for r in self.reservations if r.vendor == vendor and r.status != "released")
+
+    def committed_by_vendor(self) -> dict[str, float]:
+        return {vendor: self.committed_to(vendor)
+                for vendor in {*self.carried_usd, *(r.vendor for r in self.reservations)}}
+
     async def reserve_recorded(self, vendor: str, max_in_tok: int, max_out_tok: int, *,
-                               model: str, role: str, server: CompatibleServer | None = None) -> BudgetReservation:
+                               model: str, role: str, server: CompatibleServer | None = None,
+                               vendor_limit_usd: float | None = None) -> BudgetReservation:
         """Return only after the owner has counted the upper bound, before submission."""
         reservation = self.reserve(vendor, max_in_tok, max_out_tok, model=model,
-                                   role=role, awaits_recording=True, server=server)
+                                   role=role, awaits_recording=True, server=server,
+                                   vendor_limit_usd=vendor_limit_usd)
         if self.record_spend and reservation.reserved_usd > 0:
             try:
                 await self.record_spend(self.spent_usd + self.reserved_usd)
@@ -1330,6 +1355,20 @@ class ModelRouter:
         self.subscription_provider_billing = specs[0].vendor if managed_billing else None
         if self._task_route.get() is not None:
             self._task_route.set(0)
+
+    def for_conversation(self, snapshot: Callable[[], object]) -> ModelRouter:
+        """The same models, limits and notes tie, for a question asked while a task is planning.
+
+        Its connections, timing and failures stay its own, so a question cannot disturb the
+        task's next step. The caller closes its connections.
+        """
+        router = copy(self)
+        router.adapters = [build_adapter(a.spec, egress=self.egress, transport=a.transport) for a in self.adapters]
+        router._circuits = {spec.full_name: _CircuitState() for spec in self.specs}
+        router.last_timing = None
+        router.before_planner_turn = router.on_planner_success = None
+        router.subscription_snapshot = snapshot
+        return router
 
     def close_connections(self) -> list[asyncio.Task]:
         """No open model connection outlives Stop, sign-out or a change of model."""
