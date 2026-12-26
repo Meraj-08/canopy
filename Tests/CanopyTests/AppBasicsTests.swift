@@ -382,7 +382,66 @@ struct UpdateCheckServiceTests {
         guard case .failed = app.state else { Issue.record("Missing launch error"); return }
         let relaunched = UpdateCheckService(currentVersionString: "1.0.0", transport: feed(), defaults: defaults)
         #expect(!relaunched.canInstall)
-        guard case .failed = relaunched.state else { Issue.record("Missing recovery message"); return }
+        #expect(relaunched.installNotice != nil)
+    }
+
+    @Test func recoverySurvivesDueAutomaticLookupUntilDismissedOrInstalled() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = feed()
+        var date = Date()
+        func service(_ version: String = "1.9.0") -> UpdateCheckService {
+            UpdateCheckService(currentVersionString: version, transport: transport, now: { date },
+                               defaults: defaults, installer: UpdateInstaller { _ in })
+        }
+
+        let app = service()
+        app.setAutomaticUpdates(true)
+        await app.checkAutomaticallyIfDue()
+        app.installOnQuit()
+        date.addTimeInterval(86_401)
+        let relaunched = service()
+        let notice = try #require(relaunched.installNotice)
+        #expect(relaunched.automaticUpdates)
+        await relaunched.checkAutomaticallyIfDue()
+        #expect(transport.requestedURLs.count == 2)
+        #expect(relaunched.releaseForQuit?.tagName == "v1.10.0")
+        #expect(relaunched.installNotice == notice)
+        #expect(service().installNotice == notice)
+        relaunched.dismissInstallNotice()
+        #expect(relaunched.installNotice == nil)
+        #expect(service().installNotice == nil)
+
+        relaunched.installOnQuit()
+        #expect(service().installNotice != nil)
+        #expect(service("1.10.0").installNotice == nil)
+        #expect(service().installNotice == nil)
+    }
+
+    @Test func expiredReleaseRequiresRecheckInSettingsAndAtQuit() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var date = Date()
+        var launches = [String]()
+        let app = UpdateCheckService(currentVersionString: "1.9.0", transport: feed(), now: { date },
+                                     defaults: defaults, installer: UpdateInstaller { launches.append($0) })
+        app.setAutomaticUpdates(true)
+        await app.checkForUpdates()
+        date.addTimeInterval(86_399)
+        #expect(app.freshRelease?.tagName == "v1.10.0")
+        #expect(app.releaseForQuit?.tagName == "v1.10.0")
+        date.addTimeInterval(1)
+        #expect(app.freshRelease == nil)
+        #expect(app.releaseForQuit == nil)
+        app.installOnQuit()
+        #expect(launches.isEmpty)
+        await app.checkForUpdates()
+        #expect(app.freshRelease?.tagName == "v1.10.0")
+        #expect(app.releaseForQuit?.tagName == "v1.10.0")
+        app.installOnQuit()
+        #expect(launches == ["v1.10.0"])
     }
 
     @Test func handlesNoPublishedReleases404() async {

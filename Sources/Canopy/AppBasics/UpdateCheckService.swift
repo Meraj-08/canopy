@@ -208,6 +208,8 @@ final class UpdateCheckService: ObservableObject {
     nonisolated static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/Meraj-08/canopy/releases/latest")!
 
     @Published private(set) var state: UpdateCheckState = .idle
+    @Published private(set) var installNotice: String?
+    private var expiry: Task<Void, Never>?
 
     private enum Key {
         static let enabled = "Canopy.automaticUpdates"
@@ -245,15 +247,37 @@ final class UpdateCheckService: ObservableObject {
         self.networkAllowed = networkAllowed
         automaticUpdates = canInstall && defaults?.bool(forKey: Key.enabled) == true
         if let attempted = defaults?.string(forKey: Key.attempted), let target = AppVersion(attempted) {
-            defaults?.removeObject(forKey: Key.attempted)
-            if let currentVersion, currentVersion < target {
-                state = .failed("The last update didn’t finish. Quit other Canopy copies, check disk space and try again.")
+            if let currentVersion, !(currentVersion < target) {
+                defaults?.removeObject(forKey: Key.attempted)
+            } else {
+                installNotice = "The last update didn’t finish. Quit other Canopy copies, check disk space and try again."
             }
         }
     }
 
     var currentVersion: AppVersion? {
         currentVersionString.flatMap(AppVersion.init)
+    }
+
+    func dismissInstallNotice() {
+        guard installNotice != nil else { return }
+        defaults?.removeObject(forKey: Key.attempted)
+        installNotice = nil
+    }
+
+    /// A stale lookup must offer a fresh check in Settings, even when the
+    /// previous release still exists on GitHub.
+    var freshRelease: UpdateRelease? {
+        guard case .updateAvailable(_, let release, let date) = state,
+              (0..<Self.interval).contains(now().timeIntervalSince(date)) else { return nil }
+        return release
+    }
+
+    var releaseForQuit: UpdateRelease? {
+        guard automaticUpdates, defaults?.bool(forKey: Key.enabled) == true,
+              networkAllowed(), installer != nil, let release = freshRelease,
+              release.hasInstallerAssets, let currentVersion, release.version > currentVersion else { return nil }
+        return release
     }
 
     func setAutomaticUpdates(_ enabled: Bool) {
@@ -264,6 +288,7 @@ final class UpdateCheckService: ObservableObject {
     }
 
     func invalidateCheck() {
+        expiry?.cancel()
         lookup?.cancel()
         lookup = nil
         state = .idle
@@ -280,11 +305,7 @@ final class UpdateCheckService: ObservableObject {
     }
 
     func installOnQuit() {
-        guard automaticUpdates, defaults?.bool(forKey: Key.enabled) == true,
-              networkAllowed(), let installer,
-              case .updateAvailable(let current, let release, let date) = state,
-              release.hasInstallerAssets, release.version > current, (0..<Self.interval).contains(now().timeIntervalSince(date))
-        else { return }
+        guard let release = releaseForQuit, let installer else { return }
         invalidateCheck()
         defaults?.set(release.tagName, forKey: Key.attempted)
         do {
@@ -301,6 +322,7 @@ final class UpdateCheckService: ObservableObject {
             return
         }
 
+        expiry?.cancel()
         state = .checking
         let checkedAt = now()
 
@@ -346,6 +368,13 @@ final class UpdateCheckService: ObservableObject {
                     hasInstallerAssets: payload.hasInstallerAssets
                 )
                 state = .updateAvailable(current: current, release: release, checkedAt: checkedAt)
+                // Refresh an already-open Settings window at expiry. This
+                // notification never starts a network request.
+                let remaining = checkedAt.addingTimeInterval(Self.interval).timeIntervalSince(now())
+                expiry = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(max(0, remaining))) } catch { return }
+                    self?.objectWillChange.send()
+                }
             } else {
                 state = .upToDate(current: current, checkedAt: checkedAt)
             }

@@ -47,6 +47,12 @@ extension SettingsScreen {
                       isOn: $content.automaticUpdates)
                 .disabled(!content.canInstallUpdates || (content.localOnly && !content.automaticUpdates))
             RowDivider()
+            if let notice = content.installNotice {
+                SettingRow("Update incomplete", detail: notice) {
+                    Button("Dismiss") { send(.dismissInstallNotice) }
+                }
+                RowDivider()
+            }
             SettingRow("Updates", detail: content.updateNote) {
                 if content.checkingUpdate { BusyRing() }
                 if content.updateReady { Button("Open download page") { send(.openRelease) } }

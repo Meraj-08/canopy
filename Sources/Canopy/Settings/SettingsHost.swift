@@ -153,20 +153,23 @@ final class SettingsHost: ObservableObject {
         next.notes = session.appNotes.library.map { [$0.name] } ?? []
         next.automaticUpdates = updates.automaticUpdates
         next.canInstallUpdates = updates.canInstall
+        next.installNotice = updates.installNotice
+        next.checkingUpdate = updates.state == .checking
+        next.updateReady = updates.freshRelease != nil
         next.updateNote = Self.words(updates.state)
         if session.plannerLocalOnly {
             next.updateNote = "Updates are paused while everything stays on this Mac."
+        } else if case .updateAvailable = updates.state, !next.updateReady {
+            next.updateNote = "The last update check has expired. Check again for the latest version."
+        } else if let release = updates.releaseForQuit {
+            next.updateNote = "Canopy will try to install \(release.version.displayString) when you quit."
         } else if updates.automaticUpdates {
-            if case .updateAvailable(_, let release, _) = updates.state {
-                next.updateNote = release.hasInstallerAssets
-                    ? "Canopy will try to install \(release.version.displayString) when you quit."
-                    : "Version \(release.version.displayString) has no automatic download for this Mac."
+            if let release = updates.freshRelease, !release.hasInstallerAssets {
+                next.updateNote = "Version \(release.version.displayString) has no automatic download for this Mac."
             } else if updates.state == .idle {
                 next.updateNote = "Automatic updates are on."
             }
         }
-        next.checkingUpdate = updates.state == .checking
-        if case .updateAvailable = updates.state { next.updateReady = true } else { next.updateReady = false }
         readModels(into: &next, saved: saved)
         next.readSharing(session.sharingChoices, planners: session.sharingPlannerCompanies, checker: session.checkerCompany)
         content = next
@@ -338,6 +341,7 @@ final class SettingsHost: ObservableObject {
         case .source: actions.openURL(UpdateCheckService.repositoryWebURL)
         case .checkUpdates: Task { await updates.checkForUpdates() }
         case .openRelease: updates.openReleasePage()
+        case .dismissInstallNotice: updates.dismissInstallNotice()
         case .history: actions.history()
         case .addNote, .editNote:
             if session.conversations.isPrivate { notice = "Notes aren’t available while tasks are not being saved." } else { sheet = .notes }
