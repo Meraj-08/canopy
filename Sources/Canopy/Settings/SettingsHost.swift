@@ -181,6 +181,8 @@ final class SettingsHost: ObservableObject {
         next.readSharing(session.sharingChoices, planners: session.sharingPlannerCompanies, checker: session.checkerCompany)
         next.liveViewOffered = session.liveViewOffered
         next.liveView = session.liveViewChosen
+        next.localPlannerOffered = session.localPlannerOffered
+        next.localPlanner = session.localPlannerChosen
         content = next
     }
 
@@ -268,6 +270,10 @@ final class SettingsHost: ObservableObject {
         if next.liveView != old.liveView, !next.liveView || old.liveViewOffered, !session.setLiveView(next.liveView) {
             notice = next.liveView ? "Canopy couldn’t save this. Live view stays off."
                 : "Canopy couldn’t save this. Live view is off until you quit. Try again before restarting."
+        }
+        if next.localPlanner != old.localPlanner, !session.setLocalPlanner(next.localPlanner) {
+            notice = next.localPlanner ? "Canopy couldn’t turn on local planning. Check your models and finish any active task."
+                : "Local planning is off until you quit. Canopy couldn’t save this. Try again before restarting."
         }
         if next.automaticUpdates != old.automaticUpdates {
             updates.setAutomaticUpdates(next.automaticUpdates)

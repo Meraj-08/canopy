@@ -84,6 +84,12 @@ The authoritative schema is [protocol/freefall-protocol.v1.json](https://github.
 | `realtime.reply`, `realtime.live.state` | Only after `session.create` asked for `realtime.live.v1` with `live_consent: true` and the reply granted it. The first carries an answer to `realtime.say` (`id`, all `text` so far, `final`, and a `status` on the last one). The second reports `live`, `fallback` or `off` with median timings. Neither ever starts, approves or ends an action. |
 | `ax.query` | Requests an accessibility snapshot. The client enforces its own process binding even if the query names another app. |
 
+### Scoped planning in Drive
+
+With `act.general.v1`, an opted-in live connection can propose one command from the current shared picture and permitted controls. The planner uses an isolated turn. Conversation replies cannot supply commands or approvals. Each proposal follows the ordinary checks, signed dispatch, native review and verification.
+
+For persistent local planning, request `realtime.local.planner.v1`, `act.general.v1`, `task.started` and `capture.invalidation` with `local_planner_consent: true` and Drive consent. Require the capability echoes before submitting work. The primary, fallback and checker must all be local. AX-only observations still need the app, scope, window and display IDs. Pictures require separate screen authorization and window sharing. Stop and reconnect to change consent or models.
+
 ### Transport and contract tests
 
 - `clients/core/src/transport.rs` supplies `WsTransport` and an in-memory `mem_pair`. The Rust transport checks a local WebSocket address and the session path in `loopback_addr`. The unit test `only_loopback_brains` exercises this boundary.

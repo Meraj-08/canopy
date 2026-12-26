@@ -133,6 +133,7 @@ extension LiveSessionController {
         connection = nil
         plannerSwitch.disconnect()
         plannerSwitchSupported = false
+        localPlannerConnected = false
         liveViewUse.launched = false
         liveViewUse.connected = false
         let preservingTask = pausedTask != nil

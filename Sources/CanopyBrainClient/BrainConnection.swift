@@ -392,6 +392,7 @@ public actor BrainConnection {
     package private(set) var supportsGeneralActions = false
     package private(set) var supportsActionVision = false
     package private(set) var supportsLiveView = false
+    package private(set) var supportsLocalPlanner = false
     private var actionFeedback: (@MainActor @Sendable (BrainServerEvent) async -> Bool)?
     package private(set) var supportsContinuousVision = false
     private var receiveLoopTask: Task<Void, Never>?
@@ -465,7 +466,20 @@ public actor BrainConnection {
             !capabilities.contains("app.notes.v1") && !capabilities.contains("voice.observe")
     }
 
-    public func connect(
+    static let localPlannerCapability = "realtime.local.planner.v1"
+    private static let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
+
+    static func validateLocalPlanner(requested: Bool, general: Bool, capabilities: [String],
+                                     data: [String: Any]) throws {
+        guard requested == capabilities.contains(localPlannerCapability),
+              !requested || (general && capabilities.contains("capture.invalidation") &&
+                !capabilities.contains("planner.model.switch") && !capabilities.contains(LiveView.capability) &&
+                data["live_provider"] == nil && data["checker_company"] == nil &&
+                data["integration_mode"] as? String == BrainIntegrationMode.canopyUsesPlanner.rawValue)
+        else { throw BrainProtocolError.invalidEnvelope("Canopy Brain couldn’t confirm local planning.") }
+    }
+
+    nonisolated func sessionCreatePayload(
         mode: BrainExecutionMode = .dryRun,
         targetApp: String? = nil,
         scopedBackground: Bool = false,
@@ -487,8 +501,9 @@ public actor BrainConnection {
         writtenHintOnly: Bool = false,
         trackReservations: Bool = false,
         liveView: Bool = false,
+        localPlanner: Bool = false,
         revokedTasks: Set<UUID> = []
-    ) async throws {
+    ) throws -> [String: Any] {
         if scopedBackground {
             guard mode == .background, reportTaskStarts, !writtenHintOnly, !micAuthorized, !screenAuthorized,
                   let targetApp, !targetApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, targetApp != "*",
@@ -501,18 +516,6 @@ public actor BrainConnection {
                 throw BrainProtocolError.invalidEnvelope("Pip needs your OK to use your pointer and keyboard, and an active input monitor")
             }
         }
-        state = .connecting
-        let ws = session.webSocketTask(with: url)
-        self.task = ws
-        ws.resume()
-        // A listening socket is not readiness. Bound both the initial send and
-        // the authenticated session acknowledgement, without timing out live turns.
-        let timeout = Task {
-            try await Task.sleep(for: .seconds(5))
-            ws.cancel(with: .goingAway, reason: nil)
-        }
-        defer { timeout.cancel() }
-
         var payload: [String: Any] = [
             "client": "Canopy.app/2.0",
             "mode": mode.rawValue,
@@ -572,12 +575,23 @@ public actor BrainConnection {
             payload["capabilities"] = features
             payload["live_consent"] = true
         }
-        let hintCapabilities = ["realtime.hints.v1", "realtime.hints.text.v1"]
-        if writtenHintOnly { payload["capabilities"] = hintCapabilities }
+        if writtenHintOnly { payload["capabilities"] = Self.hintCapabilities }
         if scopedBackground {
             payload["capabilities"] = [Self.scopedBackgroundCapability, "task.started", "ax.elements",
                                        "ax.verify", "capture.invalidation", "permits.hmac"]
                 + (trackReservations ? ["budget.reserve.v1"] : [])
+        }
+        if localPlanner {
+            guard requestGeneral, !liveView, targetApp == nil, !scopedBackground,
+                  url.scheme == "ws", url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+                  let expectedProviders, Preferences.PlannerRoutes.supportsLocalPlanner(expectedProviders),
+                  var features = payload["capabilities"] as? [String] else {
+                throw BrainProtocolError.invalidEnvelope("Local planning requires general Drive with local models.")
+            }
+            features.removeAll { $0 == "planner.model.switch" }
+            features.append(Self.localPlannerCapability)
+            payload["capabilities"] = features
+            payload["local_planner_consent"] = true
         }
         if let targetApp { payload["target_app"] = targetApp }
         if let maxSpendUSD, maxSpendUSD.isFinite, maxSpendUSD > 0 {
@@ -598,6 +612,59 @@ public actor BrainConnection {
             payload["owner_nonce"] = nonce
             payload["owner_proof"] = OwnerProof.sign(token: ownerToken, nonce: nonce)
         }
+
+        return payload
+    }
+
+    public func connect(
+        mode: BrainExecutionMode = .dryRun,
+        targetApp: String? = nil,
+        scopedBackground: Bool = false,
+        driveConsent: Bool = false,
+        confirmations: Bool = true,
+        reportTaskStarts: Bool = false,
+        refreshVoice: Bool = false,
+        productionE2EEvidence: Bool = false,
+        lessons: Bool = false,
+        visualReview: Bool = false,
+        generalActions: Bool = false,
+        micAuthorized: Bool = false,
+        screenAuthorized: Bool = false,
+        maxSpendUSD: Double? = nil,
+        localOnly: Bool? = true,
+        integrationMode: BrainIntegrationMode? = nil,
+        expectedRouteDigest: String? = nil,
+        expectedProviders: [String]? = nil,
+        writtenHintOnly: Bool = false,
+        trackReservations: Bool = false,
+        liveView: Bool = false,
+        localPlanner: Bool = false,
+        revokedTasks: Set<UUID> = []
+    ) async throws {
+        let payload = try sessionCreatePayload(
+            mode: mode, targetApp: targetApp, scopedBackground: scopedBackground,
+            driveConsent: driveConsent, confirmations: confirmations, reportTaskStarts: reportTaskStarts,
+            refreshVoice: refreshVoice, productionE2EEvidence: productionE2EEvidence, lessons: lessons,
+            visualReview: visualReview, generalActions: generalActions, micAuthorized: micAuthorized,
+            screenAuthorized: screenAuthorized, maxSpendUSD: maxSpendUSD, localOnly: localOnly,
+            integrationMode: integrationMode, expectedRouteDigest: expectedRouteDigest,
+            expectedProviders: expectedProviders, writtenHintOnly: writtenHintOnly,
+            trackReservations: trackReservations, liveView: liveView, localPlanner: localPlanner, revokedTasks: revokedTasks)
+        let requested = payload["capabilities"] as? [String] ?? []
+        let requestGeneral = requested.contains("act.general.v1")
+        let requestVision = requested.contains(Self.continuousVision)
+        let requestLive = requested.contains(LiveView.capability)
+        state = .connecting
+        let ws = session.webSocketTask(with: url)
+        self.task = ws
+        ws.resume()
+        // A listening socket is not readiness. Bound both the initial send and
+        // the authenticated session acknowledgement, without timing out live turns.
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(5))
+            ws.cancel(with: .goingAway, reason: nil)
+        }
+        defer { timeout.cancel() }
 
         do {
             try await sendEnvelope(type: "session.create", data: payload)
@@ -639,7 +706,7 @@ public actor BrainConnection {
             if writtenHintOnly {
                 guard ownerToken != nil, object["session"] as? String == id,
                       data["mode"] as? String == BrainExecutionMode.dryRun.rawValue,
-                      data["capabilities"] as? [String] == hintCapabilities,
+                      data["capabilities"] as? [String] == Self.hintCapabilities,
                       handshake.localOnly == false, handshake.maxSpendUSD != nil
                 else { throw BrainProtocolError.invalidEnvelope("Written hints unavailable") }
             }
@@ -651,14 +718,17 @@ public actor BrainConnection {
             }
             let live = try LiveView.negotiated(requested: requestLive, capabilities: capabilities,
                                                provider: data["live_provider"] as? String)
+            let general = Self.negotiatedGeneralActions(
+                requested: requestGeneral, capabilities: capabilities, synchronized: data["revocations_processed"] as? Bool == true)
+            try Self.validateLocalPlanner(requested: localPlanner, general: general, capabilities: capabilities, data: data)
+            supportsGeneralActions = general
+            supportsLocalPlanner = localPlanner
             self.routeHandshake = handshake
             supportsContinuousVision = requestVision && capabilities.contains(Self.continuousVision)
             supportsActionVision = supportsContinuousVision && capabilities.contains("vision.action.v1")
             supportsLiveView = live && supportsActionVision
             supportsPlannerSwitch = capabilities.contains("planner.model.switch")
             supportsAppNotes = ownerToken?.isEmpty == false && capabilities.contains("app.notes.v1")
-            supportsGeneralActions = Self.negotiatedGeneralActions(
-                requested: requestGeneral, capabilities: capabilities, synchronized: data["revocations_processed"] as? Bool == true)
             voiceRefreshUnavailable = !refreshVoice || !capabilities.contains("voice.observe") ||
                 !capabilities.contains("voice.route.v1")
             if mode == .drive && authority?.isActive != true { throw CancellationError() }
@@ -761,7 +831,7 @@ public actor BrainConnection {
         allowSubscriptionCloud: Bool,
         allowProviderManagedBilling: Bool = false
     ) async throws {
-        guard state == .connected, sessionID != nil, ownerToken != nil, authority?.isActive == true else {
+        guard !supportsLocalPlanner, state == .connected, sessionID != nil, ownerToken != nil, authority?.isActive == true else {
             throw BrainProtocolError.invalidEnvelope("An authenticated Canopy session is required")
         }
         var data: [String: Any] = [
@@ -1093,6 +1163,12 @@ public actor BrainConnection {
         let bytes = try JSONSerialization.data(withJSONObject: env)
         guard let text = String(data: bytes, encoding: .utf8) else {
             throw BrainProtocolError.invalidEnvelope("UTF-8 encoding failed")
+        }
+        // Stop can revoke native authority before the disconnect reaches this actor.
+        // Keep the pause, readback and result channels available for settlement.
+        if supportsLocalPlanner && ["input.text.append", "undo.request", "task.resume", "confirm.reply",
+                                    "ax.elements", "ax.result", "ax.text.pending", "ax.text.confirm"].contains(type) {
+            guard authority?.isActive == true, !Task.isCancelled else { throw CancellationError() }
         }
         try await task.send(.string(text))
     }

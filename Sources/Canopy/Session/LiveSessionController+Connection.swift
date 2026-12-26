@@ -115,6 +115,7 @@ extension LiveSessionController {
         connection = nil
         plannerSwitch.disconnect()
         plannerSwitchSupported = false
+        localPlannerConnected = false
         liveViewUse.launched = false
         liveViewUse.connected = false
         connectedMode = nil
@@ -129,7 +130,9 @@ extension LiveSessionController {
     private var grantsStillCurrent: Bool {
         let saved = preferences.value
         let effective = preferences.effective
-        return saved.localOnly == effective.localOnly && saved.driveConsent == effective.driveConsent &&
+        return saved.localPlannerConsent == effective.localPlannerConsent &&
+            (!localPlannerConnected || (localPlannerChosen && effective.supportsLocalPlanner)) &&
+            saved.localOnly == effective.localOnly && saved.driveConsent == effective.driveConsent &&
             saved.confirmations == effective.confirmations && saved.subscriptionAllowCloud == effective.subscriptionAllowCloud &&
             saved.providerManagedPlannerModel == effective.providerManagedPlannerModel &&
             saved.providerChain == effective.providerChain && saved.preferredPlannerModel == effective.preferredPlannerModel
@@ -142,6 +145,10 @@ extension LiveSessionController {
     }
 
     func ensureConnected(mode: BrainExecutionMode) async throws {
+        if let refusal = localPlannerRefusal(for: mode) {
+            if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
+            throw BrainProtocolError.invalidEnvelope(refusal)
+        }
         if let routeRefusal { throw BrainProtocolError.invalidEnvelope(routeRefusal) }
         if !grantsStillCurrent {
             if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
@@ -159,6 +166,10 @@ extension LiveSessionController {
                 throw CancellationError()
             }
             let access = generalAccess()
+            if localPlannerConnected && !access.sessionAllowed {
+                emergencyStop(reason: "Local planning is no longer available.")
+                throw CancellationError()
+            }
             switch access.reuse(general: executor?.generalActions == true) {
             case .idle, .ready: break
             case .limited: explainLimitedDrive(mediaFirst: executor?.startedWithoutTask == true)
@@ -194,6 +205,8 @@ extension LiveSessionController {
             throw BrainProtocolError.invalidEnvelope("Pip couldn’t read your saved settings. Your choices were not changed.")
         }
         let routes = plannerRoutes
+        let localChoice = localPlannerChosen && mode == .drive && !external
+        if let refusal = localPlannerRefusal(for: mode) { throw BrainProtocolError.invalidEnvelope(refusal) }
         let savedCap = preferences.effective.maxSpendUSD
         // Resume restores the checkpoint's budget in the helper. An ordinary
         // reconnect must carry even a reservation whose final report never arrived.
@@ -226,7 +239,7 @@ extension LiveSessionController {
         // The running helper holds a paused task's checkpoint. Turning live view on must not replace it.
         var resumingWithout = false
         if drivePause.isResuming, let held = await processManager.requestedPlan { resumingWithout = !held.usesLiveView }
-        let live = wantsLiveView && !resumingWithout
+        let live = !localChoice && wantsLiveView && !resumingWithout
         // The digest covers a live view too, and the saved one is for a session without it.
         let expectedDigest = !live && savedCap == maxSpendUSD && !providerChain.isEmpty && providerChain == requested && savedRouteDigest?.isEmpty == false
             ? savedRouteDigest : nil
@@ -317,15 +330,20 @@ extension LiveSessionController {
             let candidate = BrainConnection(url: plan.websocketURL, ownerToken: ownerToken, authority: gate)
             let localOwner = plan.isLoopbackHost && BrainProcessManager.isValidOwnerToken(ownerToken)
             var general = false
+            var localPlanner = false
             while true {
                 try Task.checkCancellation()
                 guard gate.isActive, await processManager.isRunning else {
                     throw BrainProtocolError.invalidEnvelope("Local brain stopped before it was ready")
                 }
                 do {
+                    let access = generalAccess(localOwner: localOwner)
                     general = !negotiation.limited && mode == .drive && driveConsent && confirmations &&
-                        integrationMode == .canopyUsesPlanner &&
-                        generalAccess(localOwner: localOwner).sessionAllowed
+                        integrationMode == .canopyUsesPlanner && access.sessionAllowed
+                    let request = try requestLocalPlanner(mode: mode, general: general, providers: providerChain,
+                                                          launchedWithLiveView: plan.usesLiveView)
+                    guard !localPlanner || request else { throw CancellationError() }
+                    localPlanner = request
                     let revoked = drivePause.revoked
                     try await candidate.connect(
                         mode: mode, targetApp: backgroundSchedule.current?.target.bundle,
@@ -339,7 +357,7 @@ extension LiveSessionController {
                         screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                         localOnly: localOnly, integrationMode: integrationMode,
                         expectedRouteDigest: expectedDigest, expectedProviders: providerChain.split(separator: ",").map(String.init),
-                        trackReservations: !localOnly, liveView: live, revokedTasks: revoked
+                        trackReservations: !localOnly, liveView: live, localPlanner: localPlanner, revokedTasks: revoked
                     )
                     drivePause.acknowledge(revoked)
                     guard drivePause.revoked.isEmpty else {
@@ -386,6 +404,12 @@ extension LiveSessionController {
             negotiation.configure(native,
                 requested: general && generalAccess(localOwner: localOwner).sessionAllowed, granted: granted,
                 paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
+            // Never downgrade a local handshake or let its executor work behind another app.
+            if localPlanner && (!native.generalActions || !localPlannerChosen || localPlannerRefusal(for: mode) != nil) {
+                await candidate.stopAndDisconnect()
+                throw CancellationError()
+            }
+            if localPlanner { native.worksBehind = false }
             // A partial echo may already have enabled the general planner.
             // Never install a narrow executor on that session.
             if negotiation.retryLimited(requested: general, admitted: native.generalActions) {
@@ -405,6 +429,7 @@ extension LiveSessionController {
             if mode == .drive && !native.generalActions { explainLimitedDrive(mediaFirst: negotiation.mediaFirst) }
             executor = native
             continuousVision = vision && !external
+            localPlannerConnected = localPlanner
             liveViewUse.launched = live
             liveViewUse.connected = liveGranted && continuousVision
             refreshNeedsPicture = false
@@ -412,7 +437,7 @@ extension LiveSessionController {
             connectedMode = mode
             conn = candidate
             self.connection = conn
-            plannerSwitchSupported = supportsSwitch && !native.generalActions && !external && integrationMode == .canopyUsesPlanner
+            plannerSwitchSupported = supportsSwitch && !localChoice && !native.generalActions && !external && integrationMode == .canopyUsesPlanner
             self.connectionState = .connected
             break
         }

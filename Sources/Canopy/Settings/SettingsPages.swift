@@ -216,6 +216,12 @@ extension SettingsScreen {
                           else { send(.localOnly(on)) }
                       }))
         }
+        CardSection {
+            ToggleRow("Local planning in Act",
+                      detail: "For front-window tasks, Pip keeps a connection to your model on this Mac. It uses task details, controls and permitted text or pictures. Any backup must be local. Approvals and Stop still apply.",
+                      isOn: $content.localPlanner)
+                .disabled(!content.localPlanner && !content.localPlannerOffered)
+        }
         if !content.recipients.isEmpty || content.backupRecipientUnknown {
             ForEach(content.recipients, id: \.self) { company in
                 if content.plannerRecipients.contains(company) {
@@ -378,8 +384,8 @@ extension SettingsScreen {
 }
 
 enum LiveViewWords {
-    static let detail = "While Pip works, OpenAI’s live model keeps watching the window, so Pip can check steps sooner "
-        + "and answer your questions about the task. This uses your OpenAI key and adds to the cost, within your spending limit."
+    static let detail = "OpenAI’s live model watches the shared window to check steps, suggest actions in Act "
+        + "and answer questions. This uses your OpenAI key and adds to the cost, within your spending limit."
 }
 
 struct OnlineSharing: View {

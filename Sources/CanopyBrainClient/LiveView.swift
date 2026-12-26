@@ -1,7 +1,7 @@
 import Foundation
 
 /// One warm hosted view of the window Pip works in, and answers while it acts.
-/// It only shows words and advises. It never proposes, approves or sends an action.
+/// It may suggest steps in general Drive. Approval and execution stay with the app.
 public enum LiveView {
     public static let capability = "realtime.live.v1"
     public static let provider = "openai-realtime:gpt-realtime-2.1"
