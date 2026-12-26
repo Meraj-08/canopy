@@ -4,6 +4,17 @@ import Testing
 
 @MainActor
 struct WhisperSettingsTests {
+    @Test func setupAnnouncesNetworkOrOfflineActionWithModelAndSize() {
+        for model in WhisperModel.allCases {
+            for download in [true, false] {
+                let label = WhisperSetupLabel(model: model, size: "1.6 GB", download: download)
+                let expected = download ? "Download and use" : "Verify and use"
+                #expect(label.action == expected)
+                #expect(label.accessibility == expected + " " + model.title + " (1.6 GB)")
+            }
+        }
+    }
+
     @Test func explicitDownloadOnlyForTheChosenMissingModel() {
         var state = SettingsContent(version: "", shortcuts: [], language: .india, whisperSize: "", keyCompanies: [])
         state.permittedWhisper = [.base, .small]
