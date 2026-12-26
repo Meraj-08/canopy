@@ -41,7 +41,8 @@ struct AXAncestryTests {
                 let all = children[node] ?? []
                 return (Array(all.prefix(max(0, limit))), all.count > limit ? .truncated : .complete)
             }, acceptsText: { ["AXTextField", "AXSecureTextField"].contains(window.roles[$0]) })
-        let tree = AXTraversal.scan([0], limit: 400, withinBudget: withinBudget, children: reader.children)
+        let tree = AXTraversal.scanForForms(0, limit: 1_200, base: 400, withinBudget: withinBudget, withinDiscovery: { true },
+                                            role: { window.roles[$0] }, children: reader.children)
         return AXWindowScan(tree, root: 0, bundle: "com.example.app", general: true, reader: reader,
                             label: { reader.rawLabel($0) })
     }
@@ -54,7 +55,7 @@ struct AXAncestryTests {
         }
     }
 
-    @Test(arguments: [0, 200, 380])
+    @Test(arguments: [0, 380, 900])
     func aSecureFieldIsNeverMissedAtAnyDepth(others: Int) {
         for depth in [0, 21, 22, 23, 24, 40, 62, 63, 64, 90] {
             var window = Window()
@@ -67,7 +68,7 @@ struct AXAncestryTests {
         }
     }
 
-    @Test(arguments: [0, 200, 380])
+    @Test(arguments: [0, 380, 900])
     func deepPagesAreStillUsable(others: Int) {
         for depth in [22, 23, 24, 40, 62] {
             var window = Window()
@@ -76,6 +77,7 @@ struct AXAncestryTests {
             window.fill(to: others)
             let found = scan(window)
             #expect(allows(found) && found.controls == [field], "\(depth)")
+            #expect(found.chains[field]?.count == depth + 2 && found.chains[field]?.last == 0)
         }
         var window = Window()
         window.add("AXTextField", "City", to: window.nest(63))
@@ -138,7 +140,7 @@ struct AXAncestryTests {
 
     @Test func aLongListWithEveryNodeTracedMayStillBeRead() {
         var window = inbox()
-        window.fill(to: 450)
+        window.fill(to: 1_300)
         let found = scan(window)
         // Too long to act in, but nothing in it went unjudged.
         #expect(found.status == .truncated && found.allowsScreenText)
@@ -243,7 +245,7 @@ struct AXAncestryTests {
     }
 
     @Test func theNodeCutoffIsUnchanged() {
-        for count in [1, 200, 399, 400] {
+        for count in [1, 399, 400, 401, 800, 1_199, 1_200] {
             var window = Window()
             window.fill(to: count)
             #expect(allows(scan(window)), "\(count)")
@@ -252,7 +254,7 @@ struct AXAncestryTests {
             budget = count / 2
             #expect(!allows(scan(window, withinBudget: { budget -= 1; return budget >= 0 })), "\(count)")
         }
-        for count in [401, 2_000] {
+        for count in [1_201, 2_000] {
             var window = Window()
             window.fill(to: count)
             #expect(!allows(scan(window)) && !scan(window).hasUntraced, "\(count)")

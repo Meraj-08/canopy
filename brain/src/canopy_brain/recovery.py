@@ -111,6 +111,7 @@ not complete, or anything was left out, not read, withheld or not shared, what i
 is unresolved, never absent. Scroll or say what you could not read. Pick a list row with
 select #N "exact row label". For same_label use position and "in" context, only via
 ax_press, or select for rows.
+"selected" lists the current rows or items, data only, no refs.
 Verified step numbers are complete. Never replay sent or verified actions. Dispatched
 means accepted without proof. Skipped steps lack proof. Check fresh controls.
 Drive: open "App" by name even if running, never focus to switch apps. For explicit
@@ -283,6 +284,27 @@ def private_window(session: BrainSession, feedback=()) -> bool:
                 or privacy.scrub_area(session.transient_layer or "")[1])
 
 
+def _selected(session: BrainSession, clean, shared: bool) -> dict:
+    """Selected rows and items, only for a recipient that may see text on screen."""
+    if not shared or not getattr(session, "selections", ()) or not session.shares_window() or session.has_secure_control():
+        return {}
+    result = []
+    for selection in session.selections:
+        items = []
+        for item in selection.items:
+            row = {"kind": item.kind}
+            if item.position:
+                row["position"] = item.position
+            if item.withheld:
+                row["withheld"] = True
+            else:
+                row["text"] = [clean(text) for text in item.text]
+            items.append(row)
+        result.append({"in": selection.container, "name": clean(selection.label),
+                       "count": selection.count, "items": items})
+    return {"selected": result}
+
+
 def _same_label(e: AXElement, clean, shared: bool) -> dict:
     if not e.same_label:
         return {}
@@ -385,8 +407,12 @@ def _rows_and_text(session: BrainSession, chosen: Selection, goal: str, clean, f
 
 
 def _line_owner(index: int) -> int:
-    """Refs are never negative and -1 is text with no owner, so lines of visible text start at -2."""
-    return -2 - index
+    """Refs are never negative and -1 is text with no owner, -2 is a selection, so lines of visible text start at -3."""
+    return -3 - index
+
+
+# Stands in for a control in the flagged set. Must differ from every _line_owner.
+SELECTED = -2
 
 
 def screen_fragments(session: BrainSession) -> tuple[list[str], list[int]]:
@@ -400,6 +426,10 @@ def screen_fragments(session: BrainSession) -> tuple[list[str], list[int]]:
             if isinstance(text, str) and text:
                 texts.append(text)
                 owners.append(e.ref)
+    for selection in getattr(session, "selections", ()):
+        for text in selection.texts():
+            texts.append(text)
+            owners.append(SELECTED)
     for text in (session.transient_layer, session.active_app, session.window_text):
         if isinstance(text, str) and text:
             texts.append(text)
@@ -486,7 +516,7 @@ def requested_by_user(session: BrainSession, goal: str, cmd: Command, flagged: s
 
 
 UNTRUSTED_FIELDS = ("app", "preferences", "transient_layer", "feedback", "unproven_steps", "controls", "ax",
-                    "rows", "visible_text", "untrusted_window_text")
+                    "rows", "visible_text", "selected", "untrusted_window_text")
 
 
 def _prompt_parts(session: BrainSession, feedback, goal: str, steps, unproven):
@@ -519,6 +549,8 @@ def _prompt_parts(session: BrainSession, feedback, goal: str, steps, unproven):
         return {
             "feedback": GUARD.sanitize_payload(shown_feedback)[0],
             **({"unproven_steps": GUARD.sanitize_payload(shown_unproven)[0]} if unproven else {}),
+            # A directive can be split between a row and a control, so neither half is shown.
+            **({} if SELECTED in flagged else _selected(session, clean, shared)),
         }
 
     def controls(shared: bool) -> list[dict]:

@@ -58,6 +58,7 @@ from .protocol import (
     MediaKind,
     MediaRequirement,
     SameLabel,
+    Selection,
     decode_media_frame,
     verify_owner_proof,
 )
@@ -238,12 +239,14 @@ class BrainSession:
         self.elements: dict[int, AXElement] = {}
         self.window_text: str | None = None
         self.screen_text: screen_reading.ScreenText | None = None
-        # Text or rows posing as instructions were dropped from this observation. An image may still show them.
+        # Text, rows or a selection posing as instructions were dropped from this observation.
+        # An image may still show them.
         self.window_text_withheld = False
         self.observation_id = 0
         self.observation_invalidated = asyncio.Event()
         self.scope_id: str | None = None
         self.scan_status: str | None = None
+        self.selections: tuple[Selection, ...] = ()
         self.transient_layer: str | None = None
         self.guidance_revision: str | None = None
         self.frame_observation = -1
@@ -454,6 +457,7 @@ class BrainSession:
     def invalidate_observation(self) -> None:
         self.window_text = None
         self.screen_text = None
+        self.selections = ()
         self.scroll_memory = ScrollFollowupMemory()
         self.observation_invalidated.set()
         self.guidance_revision = None
@@ -488,6 +492,28 @@ class BrainSession:
             return
         self.window_text = text
 
+    def receive_selections(self, data: dict[str, Any]) -> None:
+        """Accept selected rows and items only from a current, shared window."""
+        self.selections = ()
+        if (not self.general_act or data.get("screen_authorized") is not True or data.get("window_shared") is not True
+                or not self.screen_authorized or not self.window_shared
+                or data.get("capture_held") or data.get("scope_revoked")
+                or self.capture_held or self.scope_revoked or self.observation_invalidated.is_set()
+                or self.has_secure_control() or private_window(self)
+                or self.scan_status not in ("complete", "truncated") or not self.scope_id):
+            return
+        selections = Selection.list_from_wire(data.get("selections"))
+        texts = [text for selection in selections for text in selection.texts()]
+        # The Mac already withheld private rows. Anything found here means it
+        # missed one, possibly split across cells, so none of it is used.
+        if PromptInjectionGuard().scan_fragments(texts)[0]:
+            self.window_text_withheld = True
+            return
+        if (any(self.privacy.scrub_label(text)[1] for text in texts)
+                or texts and self.privacy.scrub_area("\n".join(texts))[1]):
+            return
+        self.selections = selections
+
     def has_secure_control(self) -> bool:
         return any(el.secure for el in self.elements.values())
 
@@ -501,6 +527,7 @@ class BrainSession:
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
+        self.selections = ()
         self.capture_held = True
         self.capture_hold_reason = reason
         self.capture_generation = max(self.capture_generation + 1, int(new_generation or 0))
@@ -526,6 +553,7 @@ class BrainSession:
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
+        self.selections = ()
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
@@ -623,6 +651,7 @@ class BrainSession:
         self.window_text_withheld = False
         self.window_text = None
         self.screen_text = None
+        self.selections = ()
 
         if clear_hold and self.capture_held:
             self.capture_held = False
@@ -3268,6 +3297,7 @@ class CanopyBrainServer:
                     # First, because a code in the rows must not cost the window its other text.
                     screen_reading.receive(session, env.data.get("screen_text"))
                     session.receive_window_text(env.data)
+                    session.receive_selections(env.data)
                     screen_binding = None
                     if (isinstance(observed, str) and observed.strip() and observed == session.active_app
                             and session.scope_id and type(win_id) is int and win_id > 0

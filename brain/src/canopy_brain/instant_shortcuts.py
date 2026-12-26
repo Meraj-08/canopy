@@ -445,3 +445,24 @@ def browser_request(request: str) -> tuple[str, str] | None:
                     return action, value
                 return action, ""
     return None
+
+
+_FORM_REQUESTS = (
+    ("read_form", re.compile(r"read (?:the|this) form", re.I)),
+    ("fill", re.compile(r'fill(?: in)? "(?P<field>[^"]+)" with "(?P<value>[^"]*)"', re.I)),
+    ("check", re.compile(r'(?:check|tick) "(?P<field>[^"]+)"', re.I)),
+    ("uncheck", re.compile(r'(?:uncheck|untick) "(?P<field>[^"]+)"', re.I)),
+    ("choose", re.compile(r'(?:choose|select) "(?P<value>[^"]+)" (?:for|in) "(?P<field>[^"]+)"', re.I)),
+)
+
+
+def browser_form_request(request: str) -> tuple[str, str, str] | None:
+    """Match one user instruction about one form field: action, field, value."""
+    if len(request) > 4608 or request.splitlines() != [request]:
+        return None
+    for action, pattern in _FORM_REQUESTS:
+        if match := pattern.fullmatch(request.strip()):
+            groups = match.groupdict()
+            field = groups.get("field") or ""
+            return None if action != "read_form" and not field.strip() else (action, field, groups.get("value") or "")
+    return None

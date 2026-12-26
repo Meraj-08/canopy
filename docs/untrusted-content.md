@@ -9,6 +9,7 @@ as data. Only the user's request can ask for something.
 | Rows and visible text (`screen_reading`) | A row or line holding part of a directive is withheld whole. Rows and lines left out of the prompt, or hidden because of a code, are still checked for the gate |
 | Window pictures (`capture/vision.py`) | A picture keeps a mark when the text read with it held a directive. The gate stays on while that picture can be sent, even if the page has changed |
 | Shared window text (`receive_window_text`) | Text with a directive is dropped whole, and the action gate still turns on |
+| Selected rows and items (`receive_selections`) | A selection with a directive is dropped whole and the action gate turns on; one split between a row and a control is withheld from the prompt |
 | Result check (`goal_check.verify_goal`) | Receipts are sanitized before review |
 | Risk checker (`decider`) | A persuasive label is never sent; the answer is caution |
 | Plan tools (`tool_provider_mcp`) and paired agents (`mcp_observation`) | Lines posing as instructions are withheld and a warning is added |

@@ -138,7 +138,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     // Matches the narrower VideoResult text pattern so ordinary titles like
     // "I'm Not a Robot" or "Checking Your Browser" are not mistaken for challenges.
-    private static let domChallengeCheckJS = #"""
+    static let domChallengeCheckJS = #"""
     (/verify (that )?you are (a )?human|unusual traffic from|confirm you.re not a bot/i.test((document.body?.innerText ?? '').slice(0, 8000))
       || Array.from(document.querySelectorAll('iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,#challenge-form')).some(visible))
     """#
