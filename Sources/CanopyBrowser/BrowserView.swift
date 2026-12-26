@@ -5,7 +5,7 @@ import WebKit
 @MainActor
 private final class Board: NSObject, ObservableObject, NSWindowDelegate {
     static let shared = Board()
-    let pages = WebTarget.allCases.map { BrowserPage($0) }
+    let pages = WebTarget.lookupTargets.map { BrowserPage($0) }
     @Published var selection: WebTarget? {
         didSet {
             if let oldValue, oldValue != selection { page(oldValue).relinquish() }
@@ -74,7 +74,7 @@ private struct Workbench: View {
             HStack {
                 Picker("View", selection: $board.selection) {
                     Text("Grid").tag(nil as WebTarget?)
-                    ForEach(WebTarget.allCases) { Text($0.rawValue).tag(Optional($0)) }
+                    ForEach(WebTarget.lookupTargets) { Text($0.rawValue).tag(Optional($0)) }
                 }.labelsHidden().pickerStyle(.segmented)
                 if !large {
                     Button { board.expand() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
@@ -214,6 +214,7 @@ private struct Pane: View {
         case .weather: "Search Google"
         case .video: "Search YouTube"
         case .rail: "View trains on ixigo"
+        case .form: "Open form"
         }
     }
 }

@@ -32,30 +32,35 @@ extension BrowserPage {
 
     private static let formReadScript = formSupport + #"""
     const challenge = \#(domChallengeCheckJS);
-    const elements = [];
-    let complete = true, visited = 0, overflow = false;
-    const walk = root => {
-      for (const e of root.querySelectorAll('*')) {
-        if (++visited > 50000) { overflow = true; return; }
-        if (e.shadowRoot) walk(e.shadowRoot);
-        if (e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement || e instanceof HTMLSelectElement) {
-          if (!visible(e)) continue;
-          if (kindOf(e)) elements.push(e);
-          else if (!['submit', 'button', 'reset', 'image'].includes(e.type)) complete = false;
-        } else if ((e instanceof HTMLIFrameElement || e.isContentEditable && !parentOf(e)?.isContentEditable
-            || e.matches('[role="textbox"],[role="combobox"],[role="checkbox"],[role="radio"],[role="switch"]')) && visible(e)) {
-          complete = false;
+    const scan = () => {
+      const elements = [];
+      let complete = true, visited = 0, overflow = false;
+      const walk = root => {
+        for (const e of root.querySelectorAll('*')) {
+          if (++visited > 50000) { overflow = true; return; }
+          if (e.shadowRoot) walk(e.shadowRoot);
+          if (e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement || e instanceof HTMLSelectElement) {
+            if (!visible(e)) continue;
+            if (kindOf(e)) elements.push(e);
+            else if (!['submit', 'button', 'reset', 'image'].includes(e.type)) complete = false;
+          } else if ((e instanceof HTMLIFrameElement || e.isContentEditable && !parentOf(e)?.isContentEditable
+              || e.matches('[role="textbox"],[role="combobox"],[role="checkbox"],[role="radio"],[role="switch"]')) && visible(e)) {
+            complete = false;
+          }
         }
-      }
+      };
+      if (!challenge) walk(document);
+      return { elements, complete, overflow };
     };
-    if (!challenge) walk(document);
+    let { elements, complete, overflow } = scan();
     // Checked over every field, including those past the listed ones.
     const credentials = elements.some(e => e.type === 'password'
       || /password|one-time-code|cc-/i.test(e.getAttribute('autocomplete') || ''));
-    if (elements.length > limit) overflow = true;
+    if (elements.length > limit || elements.some(e => e instanceof HTMLSelectElement &&
+        (e.options.length > 300 || Array.from(e.options).some(o => o.label.length > 200)))) overflow = true;
     const listed = elements.slice(0, limit);
     const textOf = (e, skip) => {
-      if (!e) return '';
+      if (!e || e.matches('input,select,textarea,script,style,[hidden],[aria-hidden=true]')) return '';
       const copy = e.cloneNode(true);
       copy.querySelectorAll('select,textarea,input,script,style,[hidden],[aria-hidden="true"]').forEach(n => n.remove());
       return clean(copy.textContent);
@@ -71,10 +76,30 @@ extension BrowserPage {
       if (!set) return '';
       return clean(set.getAttribute('aria-label')) || textOf(set.querySelector(':scope > legend'));
     };
+    // Named controls can shadow form.action and form.method even in an isolated world.
+    const actionOf = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'action').get;
+    const methodOf = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'method').get;
+    // Compare edits and option destinations inside the isolated world. Never export values.
+    const identity = e => JSON.stringify([kindOf(e), labelOf(e), groupOf(e), e.type, e.name, e.id,
+      e.getAttribute('autocomplete'), e.placeholder, e.title, e.getAttribute('aria-description'),
+      e.required, e.getAttribute('aria-required'), locked(e),
+      e.form ? [actionOf.call(e.form), methodOf.call(e.form)] : null,
+      e instanceof HTMLSelectElement ? Array.from(e.options, o => [o.label, o.value, o.matches(':disabled')]) : null]);
+    const state = e => JSON.stringify([e.value, e.checked, e.selectedIndex]);
     const previous = globalThis.canopyForm;
     const same = !!previous && previous.token === prior && previous.elements.length === listed.length
-      && listed.every((e, i) => e === previous.elements[i]);
-    globalThis.canopyForm = { token, elements: listed };
+      && listed.every((e, i) => e === previous.elements[i] && previous.matches(e, i));
+    const identities = listed.map(identity), states = listed.map(state);
+    const matches = (e, i, checkState = true) => e.isConnected && visible(e)
+      && identities[i] === identity(e) && (!checkState || states[i] === state(e));
+    // Re-scan synchronously at dispatch, including open shadow roots. A page
+    // handler may have added a password field or replaced another control.
+    const unchanged = () => {
+      const now = scan();
+      return !now.overflow && now.complete === complete && now.elements.length === listed.length
+        && listed.every((e, i) => e === now.elements[i] && matches(e, i, false));
+    };
+    globalThis.canopyForm = { token, elements: listed, matches, unchanged };
     const fields = listed.map(e => {
       const r = e.getBoundingClientRect();
       const kind = kindOf(e);
@@ -86,7 +111,7 @@ extension BrowserPage {
         locked: locked(e), valid: e.validity.valid,
         filled: kind === 'checkbox' || kind === 'radio' ? e.checked : e.value !== '',
         checked: kind === 'checkbox' || kind === 'radio' ? e.checked : null,
-        options: kind === 'choice' ? Array.from(e.options).filter(o => !o.disabled).slice(0, 300).map(o => clean(o.label).slice(0, 200)) : [],
+        options: kind === 'choice' ? Array.from(e.options).filter(o => !o.matches(':disabled')).slice(0, 300).map(o => clean(o.label).slice(0, 200)) : [],
         selected: kind === 'choice' ? Array.from(e.selectedOptions).map(o => clean(o.label).slice(0, 200)) : [],
         frame: [r.x, r.y, r.width, r.height]
       };
@@ -99,15 +124,15 @@ extension BrowserPage {
     private static let formWriteScript = formSupport + #"""
     const form = globalThis.canopyForm;
     const reply = (state, field) => JSON.stringify({ url: location.href, state, field: field || 0 });
-    if (!form || form.token !== token || location.href !== address) return reply('changed');
+    if (!form || form.token !== token || location.href !== address || !form.unchanged()) return reply('changed');
     const work = [];
     for (const entry of entries) {
       const e = form.elements[entry.field - 1];
-      if (!e || !e.isConnected || !visible(e) || locked(e) || e.type === 'password' || kindOf(e) !== entry.kind) {
+      if (!e || !form.matches(e, entry.field - 1) || locked(e) || e.type === 'password' || kindOf(e) !== entry.kind) {
         return reply('changed', entry.field);
       }
       if (entry.kind === 'choice') {
-        const matches = Array.from(e.options).filter(o => !o.disabled && clean(o.label).slice(0, 200) === entry.text);
+        const matches = Array.from(e.options).filter(o => !o.matches(':disabled') && clean(o.label) === entry.text);
         if (matches.length !== 1) return reply('changed', entry.field);
         work.push([e, entry, matches[0]]);
       } else {
@@ -128,7 +153,10 @@ extension BrowserPage {
       e.dispatchEvent(new Event('change', { bubbles: true }));
     };
     for (const [e, entry, option] of work) {
-      if (!e.isConnected || locked(e) || e.type === 'password') return reply('partial', entry.field);
+      if (location.href !== address || !form.matches(e, entry.field - 1) || \#(domChallengeCheckJS)
+          || !form.unchanged() || (option && !Array.from(e.options).includes(option))) {
+        return reply('partial', entry.field);
+      }
       if (entry.kind === 'checkbox' || entry.kind === 'radio') {
         if (e.checked !== entry.on) e.click();
       } else if (option) {
@@ -138,21 +166,21 @@ extension BrowserPage {
         notify(e);
       }
     }
-    globalThis.canopyFilled = { receipt: token, elements: form.elements };
+    globalThis.canopyFilled = { receipt: token, elements: form.elements, matches: form.matches };
     return reply('sent');
     """#
 
     /// Runs after the page's own handlers had time to react.
     private static let formVerifyScript = formSupport + #"""
-    await new Promise(done => setTimeout(done, 120));
+    if (settle) await new Promise(done => setTimeout(done, 120));
     const filled = globalThis.canopyFilled;
     if (!filled || filled.receipt !== token || location.href !== address) return null;
     return JSON.stringify(entries.filter(entry => {
       const e = filled.elements[entry.field - 1];
-      if (!e || !e.isConnected || kindOf(e) !== entry.kind) return true;
+      if (!e || !filled.matches(e, entry.field - 1, false) || !e.validity.valid || kindOf(e) !== entry.kind) return true;
       if (entry.kind === 'checkbox' || entry.kind === 'radio') return e.checked !== entry.on;
       if (entry.kind === 'choice') {
-        return e.selectedOptions.length !== 1 || clean(e.selectedOptions[0].label).slice(0, 200) !== entry.text;
+        return e.selectedOptions.length !== 1 || clean(e.selectedOptions[0].label) !== entry.text;
       }
       return e.value !== entry.text;
     }).map(entry => entry.field));
@@ -179,7 +207,7 @@ extension BrowserPage {
     private func formPage() throws -> (view: WKWebView, url: URL) {
         try Task.checkCancellation()
         guard !isPrivateOrIncognito else { throw DOMFormError.privateWindow }
-        guard let view = page, let url = view.url, WebTarget.permitted(url), !loading, !view.isLoading, error == nil
+        guard navigationID != nil, let view = page, let url = view.url, WebTarget.permitted(url), !loading, !view.isLoading, error == nil
         else { throw DOMFormError.unavailable }
         guard !needsCheck, !WebTarget.humanCheck(url, title: view.title) else { throw DOMFormError.challenge }
         return (view, url)
@@ -192,16 +220,17 @@ extension BrowserPage {
 
     private func readForm(prior: String) async throws -> (snapshot: DOMFormSnapshot, same: Bool) {
         let (view, url) = try formPage()
+        guard let navigationID else { throw DOMFormError.changed }
         let token = UUID().uuidString
         let json = try await runForm(Self.formReadScript, [
             "token": token, "prior": prior, "limit": DOMFormPolicy.fieldLimit
         ], in: view)
         let current = try formPage()
-        guard current.view === view, current.url == url,
+        guard self.navigationID == navigationID, current.view === view, current.url == url,
               let raw = try? JSONDecoder().decode(DOMFormRaw.self, from: Data(json.utf8)),
               URL(string: raw.url) == url, let origin = WebTarget.origin(of: url) else { throw DOMFormError.changed }
         guard !raw.challenge, !WebTarget.humanCheck(url, title: raw.title) else { throw DOMFormError.challenge }
-        return (DOMFormSnapshot(origin: origin, url: url, token: token, raw: raw), raw.same)
+        return (DOMFormSnapshot(origin: origin, url: url, token: token, navigationID: navigationID, raw: raw), raw.same)
     }
 
     /// Fills the fields the user approved, once, and reads them back.
@@ -212,9 +241,10 @@ extension BrowserPage {
     /// - Returns: the form as the page shows it afterwards.
     @discardableResult
     func fillForm(_ snapshot: DOMFormSnapshot, entries: [DOMFormEntry],
+                  authorized: @MainActor () -> Bool = { true },
                   approve: @MainActor (DOMFormReview) async -> Bool) async throws -> DOMFormSnapshot {
         let (view, url) = try formPage()
-        guard url == snapshot.url, !snapshot.token.isEmpty else { throw DOMFormError.changed }
+        guard navigationID == snapshot.navigationID, url == snapshot.url, !snapshot.token.isEmpty else { throw DOMFormError.changed }
         guard !snapshot.hasCredentials else { throw DOMFormError.credentials }
         guard !snapshot.overflow else { throw DOMFormError.tooLarge }
         guard !entries.isEmpty, entries.count <= DOMFormPolicy.entryLimit else {
@@ -248,10 +278,11 @@ extension BrowserPage {
         let (fresh, same) = try await readForm(prior: snapshot.token)
         guard !fresh.hasCredentials else { throw DOMFormError.credentials }
         guard !fresh.overflow else { throw DOMFormError.tooLarge }
-        guard same, self.page === view, fresh.url == snapshot.url, fresh.raw.count == snapshot.raw.count,
+        guard same, fresh.navigationID == snapshot.navigationID, self.page === view, fresh.url == snapshot.url, fresh.raw.count == snapshot.raw.count,
               zip(fresh.raw, snapshot.raw).allSatisfy({ $0.matches($1) }) else { throw DOMFormError.changed }
         try Task.checkCancellation()
 
+        guard authorized() else { throw DOMFormError.declined }
         let arguments: [String: Any] = ["token": fresh.token, "address": url.absoluteString, "entries": wire]
         guard let json = try? await runForm(Self.formWriteScript, arguments, in: view),
               let reply = try? JSONDecoder().decode(WriteReply.self, from: Data(json.utf8)) else {
@@ -263,11 +294,18 @@ extension BrowserPage {
         case "rejected": throw DOMFormError.rejected(reply.field)
         default: throw DOMFormError.uncertain
         }
-        guard let json = try? await runForm(Self.formVerifyScript, arguments, in: view),
+        var verification = arguments
+        verification["settle"] = true
+        guard let json = try? await runForm(Self.formVerifyScript, verification, in: view),
               let wrong = try? JSONDecoder().decode([Int].self, from: Data(json.utf8)),
-              self.page === view, view.url == url, !loading, !view.isLoading else { throw DOMFormError.uncertain }
+              navigationID == snapshot.navigationID, self.page === view, view.url == url, !loading, !view.isLoading else { throw DOMFormError.uncertain }
         guard wrong.isEmpty else { throw DOMFormError.unverified(wrong) }
-        guard let after = try? await inspectForm(), after.url == url else { throw DOMFormError.uncertain }
+        guard let after = try? await inspectForm(), after.url == url, after.navigationID == snapshot.navigationID,
+              !after.hasCredentials, !after.overflow else { throw DOMFormError.uncertain }
+        verification["settle"] = false
+        guard let final = try? await runForm(Self.formVerifyScript, verification, in: view),
+              final == "[]", let current = try? formPage(), current.view === view,
+              current.url == url, navigationID == snapshot.navigationID else { throw DOMFormError.uncertain }
         return after
     }
 }
@@ -276,6 +314,9 @@ extension WebTask {
     /// The page this task opened, while it is still the one on screen.
     private func formPage() throws -> BrowserPage {
         guard let tab = boundTab, let page = BrowserView.page(for: tab) else { throw WebTaskError.navigationChanged }
+        guard let current = page.tabIdentity, current.url == tab.url, !tab.isPrivateOrIncognito,
+              BrowserTargetResolver.revalidate(bound: tab, currentCandidates: [current], requireActiveTab: true).tab != nil
+        else { throw WebTaskError.navigationChanged }
         return page
     }
 
@@ -288,6 +329,10 @@ extension WebTask {
     @discardableResult
     public func fillForm(_ snapshot: DOMFormSnapshot, entries: [DOMFormEntry],
                          approve: @MainActor (DOMFormReview) async -> Bool) async throws -> DOMFormSnapshot {
-        try await formPage().fillForm(snapshot, entries: entries, approve: approve)
+        let page = try formPage()
+        let original = boundTab
+        return try await page.fillForm(snapshot, entries: entries, authorized: {
+            self.boundTab == original && (try? self.formPage()) === page
+        }, approve: approve)
     }
 }

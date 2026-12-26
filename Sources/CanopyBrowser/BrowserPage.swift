@@ -76,6 +76,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var allowedMainFrame: URL?
     private var mainFramePermit = false
     private let scopedVideoLookup: Bool
+    private var scopedNavigation: Bool { scopedVideoLookup || target == .form }
     private let loadRequest: (WKWebView, URLRequest) -> WKNavigation?
     private var readyWaiters: [(id: UUID, continuation: CheckedContinuation<PageReadyOutcome, Never>)] = []
     private var webObservations: [NSKeyValueObservation] = []
@@ -679,7 +680,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             view = WKWebView(frame: .zero, configuration: configuration)
             view.navigationDelegate = self
             view.uiDelegate = self
-            view.allowsBackForwardNavigationGestures = !scopedVideoLookup
+            view.allowsBackForwardNavigationGestures = !scopedNavigation
             view.pageZoom = zoom
             // WebKit can report a same-document Back's URL while `isLoading` is still true,
             // so check again when either one changes.
@@ -708,7 +709,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         needsCheck = false
         navigationID = UUID()
         allowedMainFrame = url
-        mainFramePermit = scopedVideoLookup
+        mainFramePermit = scopedNavigation
         requested = loadRequest(view, URLRequest(url: url, timeoutInterval: 35))
         if requested == nil {
             relinquish()
@@ -841,7 +842,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     func acknowledge() { needsCheck = false }
 
     func consumeScopedNavigation(_ request: URLRequest, isMainFrame: Bool) -> Bool {
-        guard scopedVideoLookup, mainFramePermit, isMainFrame, request.httpMethod == "GET",
+        guard scopedNavigation, mainFramePermit, isMainFrame, request.httpMethod == "GET",
               request.url == allowedMainFrame, navigationID != nil else { return false }
         mainFramePermit = false
         return true
@@ -849,7 +850,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
-        if scopedVideoLookup {
+        if scopedNavigation {
             let allowed = consumeScopedNavigation(action.request, isMainFrame: action.targetFrame?.isMainFrame == true)
             decisionHandler(allowed ? .allow : .cancel)
         } else if action.targetFrame?.isMainFrame == false {
@@ -868,7 +869,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
-        if scopedVideoLookup, !response.isForMainFrame || !response.canShowMIMEType
+        if scopedNavigation, !response.isForMainFrame || !response.canShowMIMEType
             || response.response.url != allowedMainFrame
             || navigationID == nil {
             decisionHandler(.cancel)
@@ -883,7 +884,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if navigation !== requested {
             relinquish()
-            if scopedVideoLookup {
+            if scopedNavigation {
                 webView.stopLoading()
                 loading = false
                 error = VideoError.stale.localizedDescription
@@ -970,7 +971,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if scopedVideoLookup { relinquish() }
+        if scopedNavigation { relinquish() }
         requested = nil
         awaitingSameDocumentBack = false
         loading = false

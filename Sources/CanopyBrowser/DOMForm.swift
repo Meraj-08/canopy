@@ -46,6 +46,7 @@ public struct DOMFormSnapshot: Codable, Sendable, Equatable {
     /// False if some fields could not be listed, such as those in a frame.
     public let complete: Bool
 
+    let navigationID: UUID?
     let token: String
     let url: URL
     let raw: [DOMFormRaw.Field]
@@ -54,14 +55,15 @@ public struct DOMFormSnapshot: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey { case origin, fields, hasCredentials = "has_credentials", complete }
 
-    init(origin: String, url: URL, token: String, raw: DOMFormRaw) {
+    init(origin: String, url: URL, token: String, navigationID: UUID, raw: DOMFormRaw) {
         self.origin = origin
         self.url = url
+        self.navigationID = navigationID
         self.token = token
         self.raw = raw.fields
         overflow = raw.overflow
         fields = raw.fields.enumerated().map { DOMFormPolicy.field($1, id: $0 + 1) }
-        hasCredentials = raw.credentials || raw.fields.contains(where: DOMFormPolicy.blocksPage)
+        hasCredentials = raw.credentials || fields.contains { $0.gate == .credential }
         complete = raw.complete
     }
 
@@ -72,6 +74,7 @@ public struct DOMFormSnapshot: Codable, Sendable, Equatable {
         fields = try values.decode([DOMFormField].self, forKey: .fields)
         hasCredentials = try values.decode(Bool.self, forKey: .hasCredentials)
         complete = try values.decode(Bool.self, forKey: .complete)
+        navigationID = nil
         token = ""
         url = URL(fileURLWithPath: "/")
         raw = []
@@ -205,7 +208,7 @@ enum DOMFormPolicy {
                 AXTreeCrawler.isSecureField(role: "AXTextField", subrole: "", title: $0, descriptionText: "")
             }
         }) { return .credential }
-        guard (texts + field.options).allSatisfy(safe) else { return .unsafeText }
+        guard (texts + field.options + field.selected).allSatisfy(safe) else { return .unsafeText }
         return field.locked ? .locked : nil
     }
 
@@ -222,7 +225,8 @@ enum DOMFormPolicy {
 
     static func safe(_ text: String) -> Bool {
         let filter = PromptInjectionFilter()
-        return text.utf8.count <= 8_192 && !filter.scanAndQuarantine(text, source: .webPage).detected &&
+        return !text.unicodeScalars.contains { $0.properties.generalCategory == .format || $0.properties.generalCategory == .control } &&
+            text.utf8.count <= 8_192 && !filter.scanAndQuarantine(text, source: .webPage).detected &&
             filter.redactSecrets(text).redactionCount == 0
     }
 
@@ -241,7 +245,7 @@ enum DOMFormPolicy {
                 }
             }
             return text.utf16.count <= textLimit && !hidden &&
-                PromptInjectionFilter().redactSecrets(text).redactionCount == 0
+                ScreenSecrets.area(text, online: true) == text
         case (.checked, .checkbox): return true
         // A radio button is cleared by choosing another one.
         case (.checked(let on), .radio): return on

@@ -419,7 +419,7 @@ private struct ConversationWorkspace: View {
                 presentation.historyDestination = .select(chat: chat, entry: entry)
             }
         case .browser:
-            BrowserTaskView()
+            BrowserTaskView(session: session, isPrivate: store.isPrivate, busy: locked)
         case .diagnostics:
             CanopyDiagnosticsView(liveSession: session, shortcut: shortcut)
         case .model:
