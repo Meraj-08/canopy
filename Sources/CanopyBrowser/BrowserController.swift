@@ -203,10 +203,17 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         }
     }
 
+    func isCurrentRevision(_ token: String) -> Bool {
+        !running && !stopped && !loading && !view.isLoading && navigationID != nil
+            && latestRevisionToken == token && lastObservation?.revisionToken == token
+            && currentURL == view.url && latestRawSnapshot?.url == currentURL?.absoluteString
+    }
+
     private func beginExclusive() throws {
         guard !stopped else { throw BrowserControllerError.stopped }
         guard !isPrivateOrIncognito else { throw BrowserControllerError.privateWindow }
         guard !running else { throw BrowserControllerError.busy }
+        latestRevisionToken = nil
         running = true
     }
 
@@ -541,16 +548,15 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             guard await approve(review) else { throw BrowserControllerError.declined }
             try validateActiveState(authorized: authorized, expectLoaded: true, expectedURL: sourceURL, expectedNavID: navID)
 
-            let rechecked = try await inspectSearchTarget(sourceURL: sourceURL, query: query)
-            guard case .liveDOM(let freshToken, let freshLabel, let freshTrigger) = rechecked,
+            let rechecked = try await inspectSearchTarget(sourceURL: sourceURL, query: query, approvedToken: token)
+            guard case .liveDOM(_, let freshLabel, let freshTrigger) = rechecked,
                   freshLabel == fieldLabel, freshTrigger == triggerButtonLabel else {
                 throw BrowserControllerError.stale("Search input changed during approval.")
             }
-            _ = token // prior token validated; execute with freshToken
             let replyJSON = try await evalController(
                 Self.liveSearchScript,
                 arguments: [
-                    "token": freshToken,
+                    "token": token,
                     "address": sourceURL.absoluteString,
                     "query": query,
                     "settleTimeoutMs": 2200,
@@ -581,8 +587,8 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             try await reconcilePostActionURL(previousURL: sourceURL, authorized: authorized)
             let after = try await observeInternal(authorized: authorized, requireNoCredentials: true)
             let urlChanged = currentURL != sourceURL
-            let domChanged = reply.mutated
-                || urlChanged
+            // Transient mutations (e.g. focus styling) are useful only for settling.
+            let domChanged = urlChanged
                 || after.liveRegions != before.liveRegions
                 || after.textSummary != before.textSummary
                 || after.links != before.links
@@ -1381,7 +1387,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             return DOMLinkElement(
                 id: index + 1,
                 label: safeLabel ? item.label : "",
-                path: gate == nil ? resolved?.path : nil,
+                path: gate == nil && !item.privatePath ? resolved?.path : nil,
                 sameOrigin: sameOrigin,
                 gate: gate
             )
@@ -1404,8 +1410,8 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
         domVersion += 1
         let observation = DOMPageObservation(
-            origin: origin,
-            path: url.path.isEmpty ? "/" : url.path,
+            origin: raw.privateOrigin ? "[redacted]" : origin,
+            path: raw.privatePath ? "[redacted]" : (url.path.isEmpty ? "/" : url.path),
             title: safeTitle,
             revisionToken: token,
             domVersion: domVersion,
@@ -1464,6 +1470,9 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         in observation: DOMPageObservation,
         raw: RawObservation
     ) throws -> DOMControlElement {
+        guard !raw.controlOverflow else {
+            throw BrowserControllerError.ambiguous("Too many controls on the page to match uniquely.")
+        }
         let matchingIndices = raw.controls.indices.filter { idx in
             let item = raw.controls[idx]
             guard VideoResult.normalize(item.label) == needle else { return false }
@@ -1501,14 +1510,14 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         case liveDOM(token: String, fieldLabel: String, triggerButtonLabel: String?)
     }
 
-    private func inspectSearchTarget(sourceURL: URL, query: String) async throws -> SearchPlan {
-        let token = UUID().uuidString
+    private func inspectSearchTarget(sourceURL: URL, query: String, approvedToken: String? = nil) async throws -> SearchPlan {
+        let token = approvedToken ?? UUID().uuidString
         let json = try await evalController(
             Self.inspectSearchScript,
-            arguments: ["token": token, "address": sourceURL.absoluteString]
+            arguments: ["token": token, "recheck": approvedToken != nil]
         )
         guard let raw = try? JSONDecoder().decode(RawSearchTarget.self, from: Data(json.utf8)),
-              URL(string: raw.url) == sourceURL else {
+              URL(string: raw.url) == sourceURL, raw.mode != "changed" else {
             throw BrowserControllerError.stale("Page changed while locating search input.")
         }
         if raw.challenge { needsCheck = true; throw BrowserControllerError.challenge }
@@ -1751,6 +1760,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             let label: String
             let rawHref: String
             let resolvedHref: String
+            let privatePath: Bool
         }
 
         struct RawLiveRegion: Decodable {
@@ -1764,8 +1774,11 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         let challenge: Bool
         let credentials: Bool
         let hasMetaRefresh: Bool
+        let privateOrigin: Bool
+        let privatePath: Bool
         let overflow: Bool
         let linkOverflow: Bool
+        let controlOverflow: Bool
         let complete: Bool
         let sameFields: Bool
         let sameControls: Bool
@@ -1800,7 +1813,6 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     private struct LiveSearchReply: Decodable {
         let state: String
         let readbackValue: String
-        let mutated: Bool
     }
 
     private struct FormWriteReply: Decodable {
@@ -1974,15 +1986,15 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
           if (visible(e)) {
             if (e.matches && e.matches('h1,h2,h3,h4,h5,h6,[role="heading"]')) {
               const t = textWithoutInputs(e);
-              if (t && sections.length < 80) sections.push(t.slice(0, 200));
+              if (t && sections.length < 80) sections.push(t);
             }
             if (e.matches && e.matches('[role="status"],[role="alert"],[aria-live],output,[data-status],[data-readback]')) {
               const t = textWithoutInputs(e);
               if (t && liveRegions.length < 24) {
                 liveRegions.push({
                   role: e.getAttribute('role') || e.tagName.toLowerCase(),
-                  label: clean(e.getAttribute('aria-label') || e.getAttribute('data-label') || '').slice(0, 120),
-                  text: t.slice(0, 600)
+                  label: clean(e.getAttribute('aria-label') || e.getAttribute('data-label') || ''),
+                  text: t
                 });
               }
             }
@@ -2050,6 +2062,12 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       }
       return text;
     };
+    const privatePath = path => {
+      try {
+        const decoded = decodeURIComponent(path);
+        return redact(decoded) !== decoded;
+      } catch { return true; }
+    };
     globalThis.canopyController = {
       token,
       fields: listedFields,
@@ -2066,17 +2084,18 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       const kind = kindOf(e);
       return {
         kind,
-        label: labelOfField(e).slice(0, 9000),
-        group: groupOf(e).slice(0, 9000),
-        hints: [e.type, e.getAttribute('autocomplete'), e.name, e.id, e.placeholder, e.title, e.getAttribute('aria-description')]
+        label: redact(labelOfField(e)).slice(0, 9000),
+        group: redact(groupOf(e)).slice(0, 9000),
+        // Keep original labels in the private safety checks, never the planner snapshot.
+        hints: [labelOfField(e), groupOf(e), e.type, e.getAttribute('autocomplete'), e.name, e.id, e.placeholder, e.title, e.getAttribute('aria-description')]
           .map(s => clean(s).slice(0, 9000)),
         required: e.required || e.getAttribute('aria-required') === 'true',
         locked: locked(e),
         valid: e.validity.valid,
         filled: kind === 'checkbox' || kind === 'radio' ? e.checked : e.value !== '',
         checked: kind === 'checkbox' || kind === 'radio' ? e.checked : null,
-        options: kind === 'choice' ? Array.from(e.options).filter(o => !o.matches(':disabled')).slice(0, 300).map(o => clean(o.label).slice(0, 200)) : [],
-        selected: kind === 'choice' ? Array.from(e.selectedOptions).map(o => clean(o.label).slice(0, 200)) : [],
+        options: kind === 'choice' ? Array.from(e.options).filter(o => !o.matches(':disabled')).slice(0, 300).map(o => redact(clean(o.label)).slice(0, 200)) : [],
+        selected: kind === 'choice' ? Array.from(e.selectedOptions).map(o => redact(clean(o.label)).slice(0, 200)) : [],
         frame: [r.x, r.y, r.width, r.height]
       };
     });
@@ -2092,10 +2111,10 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       const role = e.getAttribute('role') || (e.tagName === 'SUMMARY' ? 'disclosure' : 'button');
       const details = e.tagName === 'SUMMARY' ? e.closest('details') : null;
       return {
-        role,
-        label: labelOfControl(e).slice(0, 512),
-        group: groupOf(e).slice(0, 512),
-        hints: [e.name, e.id, e.title, e.getAttribute('aria-description'), e.getAttribute('data-action'), e.type]
+        role: redact(role),
+        label: redact(labelOfControl(e)).slice(0, 512),
+        group: redact(groupOf(e)).slice(0, 512),
+        hints: [labelOfControl(e), groupOf(e), e.name, e.id, e.title, e.getAttribute('aria-description'), e.getAttribute('data-action'), e.type]
           .map(s => clean(s).slice(0, 512)),
         locked: locked(e),
         isSubmit,
@@ -2106,7 +2125,8 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     });
 
     const outLinks = listedLinks.map(e => ({
-      label: textWithoutInputs(e).slice(0, 512),
+      label: redact(textWithoutInputs(e)).slice(0, 512),
+      privatePath: privatePath(e.pathname),
       rawHref: (e.getAttribute('href') || '').trim().slice(0, 4096),
       resolvedHref: (e.href || '').slice(0, 4096)
     })).filter(l => l.label.length > 0);
@@ -2117,21 +2137,24 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
     return JSON.stringify({
       url: location.href,
-      title: document.title || '',
+      title: redact(clean(document.title)),
+      privateOrigin: redact(location.origin) !== location.origin,
+      privatePath: privatePath(location.pathname),
       challenge,
       credentials,
       hasMetaRefresh,
       overflow,
-      linkOverflow: scanned.linkOverflow,
+      linkOverflow: scanned.overflow || scanned.linkOverflow,
+      controlOverflow: scanned.overflow || scanned.controls.length > controlLimit,
       complete: scanned.complete && !overflow,
       sameFields,
       sameControls,
       fields: outFields,
       controls: outControls,
       links: outLinks,
-      sections: scanned.sections.map(redact),
+      sections: scanned.sections.map(t => redact(t).slice(0, 200)),
       liveRegions: scanned.liveRegions.map(item => ({
-        ...item, label: redact(item.label), text: redact(item.text)
+        role: redact(item.role), label: redact(item.label).slice(0, 120), text: redact(item.text).slice(0, 600)
       })),
       textSummary
     });
@@ -2146,6 +2169,10 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     if (hasChallengeDOM()) return reply('challenge');
     const beforeScan = ctrl.scanAll();
     if (hasCredentialInputs(beforeScan.fields)) return reply('credentials');
+    if (beforeScan.overflow || beforeScan.controls.length !== ctrl.controls.length
+        || !beforeScan.controls.every((candidate, i) => candidate === ctrl.controls[i] && ctrl.matchesControl(candidate, i))) {
+      return reply('changed');
+    }
 
     // Consume one-shot token before triggering click.
     ctrl.token = null;
@@ -2225,17 +2252,32 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     }
 
     if (mode === 'live') {
-      const container = form || input.closest('[role="search"],section,div') || document;
-      const buttons = Array.from(container.querySelectorAll('button[type="button"],[role="button"]')).filter(b => {
-        if (!visible(b) || locked(b)) return false;
-        const lbl = labelOfControl(b).toLowerCase();
-        return lbl === 'search' || lbl === 'filter' || lbl === 'find' || lbl === 'apply filter';
-      });
-      if (buttons.length === 1) trigger = buttons[0];
-      globalThis.canopySearch = {
-        token, input, trigger,
-        identity: JSON.stringify([label, input.name, input.id, input.type, isLocked])
+      const container = () => input.form || input.closest('[role="search"],section,div') || document;
+      const findTrigger = () => {
+        const buttons = Array.from(container().querySelectorAll('button[type="button"],[role="button"]')).filter(b =>
+          visible(b) && !locked(b) && ['search','filter','find','apply filter'].includes(labelOfControl(b).toLowerCase())
+        );
+        return buttons.length === 1 ? buttons[0] : null;
       };
+      trigger = findTrigger();
+      if (recheck) {
+        const saved = globalThis.canopySearch;
+        if (!saved || saved.token !== token || saved.input !== input || saved.trigger !== trigger
+            || !saved.matches() || saved.value !== input.value) mode = 'changed';
+      } else {
+        const root = container();
+        const identity = () => JSON.stringify([
+          labelOfField(input), input.name, input.id, input.type, input.placeholder, input.title,
+          input.getAttribute('role'), input.getAttribute('autocomplete'), input.maxLength,
+          form && [actionOf.call(form), methodOf.call(form), form.getAttribute('target')],
+          trigger && [labelOfControl(trigger), trigger.name, trigger.id, trigger.title, trigger.type,
+                      trigger.getAttribute('role'), trigger.getAttribute('data-action')]
+        ]);
+        const approved = identity();
+        const matches = () => input.isConnected && visible(input) && !locked(input)
+          && input.form === form && container() === root && findTrigger() === trigger && identity() === approved;
+        globalThis.canopySearch = { token, input, trigger, matches, value: input.value };
+      }
     }
 
     return JSON.stringify({
@@ -2256,11 +2298,10 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
     private static let liveSearchScript = domSupportJS + #"""
     const s = globalThis.canopySearch;
-    const reply = (state, readbackValue = '', mutated = false) =>
-      JSON.stringify({ state, readbackValue, mutated });
-    if (!s || s.token !== token || location.href !== address) return reply('changed');
+    const reply = (state, readbackValue = '') => JSON.stringify({ state, readbackValue });
+    if (!s || s.token !== token || location.href !== address || !s.matches()
+        || s.input.value !== s.value) return reply('changed');
     const input = s.input;
-    if (!input || !input.isConnected || !visible(input) || locked(input)) return reply('changed');
     if (hasChallengeDOM()) return reply('challenge');
     const allInputs = Array.from(document.querySelectorAll('input')).filter(visible);
     if (hasCredentialInputs(allInputs)) return reply('credentials');
@@ -2271,39 +2312,23 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       return reply('rejected');
     }
 
-    s.token = null;
-    let mutated = false;
-    let lastMutation = performance.now();
-    const observer = new MutationObserver(records => {
-      if (records.length > 0) {
-        mutated = true;
-        lastMutation = performance.now();
-      }
-    });
-    if (document.documentElement) {
-      observer.observe(document.documentElement, {
-        subtree: true, childList: true, attributes: true, characterData: true
-      });
-    }
+    globalThis.canopySearch = null;
     input.value = query;
     input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
-    if (s.trigger && s.trigger.isConnected && visible(s.trigger) && !locked(s.trigger)) {
+    if (s.trigger) {
+      // Page handlers can replace or repurpose the approved button synchronously.
+      if (location.href !== address || input.value !== query || !s.matches()) return reply('changed');
+      if (hasChallengeDOM()) return reply('challenge');
+      if (hasCredentialInputs(Array.from(document.querySelectorAll('input')).filter(visible))) return reply('credentials');
       s.trigger.click();
     }
-    const start = performance.now();
-    await nextFrameOrTimeout();
-    while (performance.now() - start < settleTimeoutMs) {
-      const busy = pageBusy();
-      if (!busy && performance.now() - lastMutation >= quietMs) break;
-      await new Promise(r => setTimeout(r, 30));
-    }
-    observer.disconnect();
-    if (hasChallengeDOM()) return reply('challenge', input.value, mutated);
+    await waitForSettlement(settleTimeoutMs, quietMs);
+    if (hasChallengeDOM()) return reply('challenge');
     const postInputs = Array.from(document.querySelectorAll('input')).filter(visible);
-    if (hasCredentialInputs(postInputs)) return reply('credentials', input.value, mutated);
+    if (hasCredentialInputs(postInputs)) return reply('credentials');
     if (input.value === query) (globalThis.canopyApprovedValues ??= new WeakMap()).set(input, query);
-    return reply('applied', input.value, mutated);
+    return reply('applied', input.value);
     """#
 
     private static let formWriteAndSettleScript = domSupportJS + #"""

@@ -94,9 +94,23 @@ private final class DynamicLoopbackSite: @unchecked Sendable {
                 <button type="button" onclick="history.pushState(null, '', '#details')">Details</button>
                 <button type="button" onclick="history.pushState(null, '', '#timeline')">Timeline</button>
                 """, 0)
+        case "/reflections":
+            return ("200 OK", "text/html", """
+                <title>Trips in Bengaluru</title>
+                <section aria-label="Details for Bengaluru">
+                  <label>City Bengaluru<input value="Bengaluru"></label>
+                  <label>Routes<select><option>Via Bengaluru</option></select></label>
+                  <button type="button">Show Bengaluru</button>
+                  <a href="/Bengaluru">Visit Bengaluru</a>
+                </section>
+                """, 0)
+        case "/many-controls":
+            let details = "<button type='button'>Details</button>"
+            let others = String(repeating: "<button type='button'>Other</button>", count: 199)
+            return ("200 OK", "text/html", details + others + details, 0)
         case "/static-search":
             return ("200 OK", "text/html", """
-                <form action="/"><input type="search" name="s"><button type="submit">Search</button></form>
+                <form action="/"><input type="search" name="s" oninput="this.classList.toggle('typed')"><button type="submit">Search</button></form>
                 """, 0)
         case "/alerts":
             return ("200 OK", "text/html", Self.hubHTML, 0)
@@ -418,6 +432,110 @@ struct BrowserControllerIntegrationTests {
         let typed = try await controller.view.evaluateJavaScript("document.querySelector('input').value") as? String
         #expect(typed == "metro")
         #expect(!site.paths.contains(where: { $0.hasPrefix("/?s=") }))
+    }
+
+    @Test(arguments: ["input", "button", "handler"])
+    func searchRequiresTheApprovedElements(change: String) async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        _ = try await controller.open(base, authorized: { true }) { _ in true }
+        let setup = """
+            window.clicks = 0;
+            const field = document.getElementById('route-q');
+            const button = document.getElementById('filter-btn');
+            document.addEventListener('click', () => window.clicks++);
+            """
+        let edit = switch change {
+        case "input": "field.replaceWith(field.cloneNode(true))"
+        case "button": "button.replaceWith(button.cloneNode(true))"
+        default: "field.addEventListener('input', () => button.dataset.action = 'delete')"
+        }
+        do {
+            _ = try await controller.search("metro", authorized: { true }) { _ in
+                do { _ = try await controller.view.evaluateJavaScript(setup + edit) }
+                catch { Issue.record("Fixture failed: \(error)"); return false }
+                return true
+            }
+            Issue.record("Expected stale live search")
+        } catch BrowserControllerError.stale {}
+        let clicks = try await controller.view.evaluateJavaScript("window.clicks") as? Int
+        let value = try await controller.view.evaluateJavaScript("document.getElementById('route-q').value") as? String
+        #expect(clicks == 0)
+        #expect(value == (change == "handler" ? "metro" : ""))
+    }
+
+    @Test func plannerObservationRedactsReflectedFieldValues() async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        let opened = try await controller.open(base.appendingPathComponent("reflections"), authorized: { true }) { _ in true }
+        let observation = opened.observation
+        #expect(observation.title.contains("Trips in"))
+        #expect(observation.fields.count == 2)
+        #expect(observation.controls.count == 1)
+        #expect(observation.links.count == 1)
+        let json = String(decoding: try JSONEncoder().encode(observation), as: UTF8.self)
+        #expect(!json.contains("Bengaluru"))
+    }
+
+    @Test func duplicateBeyondControlLimitRefusesApproval() async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        _ = try await controller.open(base.appendingPathComponent("many-controls"), authorized: { true }) { _ in true }
+        do {
+            _ = try await controller.clickControl(named: "Details", authorized: { true }) { _ in
+                Issue.record("Cannot approve a non-unique control")
+                return false
+            }
+            Issue.record("Expected ambiguity")
+        } catch BrowserControllerError.ambiguous {}
+    }
+
+    @Test func navigationDuringProposalInvalidatesTheObservedRevision() async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        let adapter = try BrowserPlanningAdapter(controller: controller)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+        _ = try await controller.open(base, authorized: { true }) { _ in true }
+
+        struct NavigatingProposer: BrowserActionProposer {
+            let navigate: @MainActor @Sendable () async throws -> Void
+
+            func propose(goal: String, observation: DOMPageObservation,
+                         history: [BrowserStepSummary]) async throws -> BrowserPlanProposal {
+                try await navigate()
+                return .action(.clickControl(label: "Filters", group: nil), revisionToken: observation.revisionToken)
+            }
+        }
+        let proposer = NavigatingProposer {
+            _ = try await controller.open(base.appendingPathComponent("alerts"), authorized: { true }) { _ in true }
+        }
+        do {
+            _ = try await adapter.runPlan(goal: "Show filters", proposer: proposer, maxSteps: 1, authorized: { true }) { _ in
+                Issue.record("An obsolete proposal must not request approval")
+                return false
+            }
+            Issue.record("Expected stale proposal")
+        } catch BrowserControllerError.stale {}
+        #expect(controller.view.url?.path == "/alerts")
     }
 
     @Test func productionURLPolicyRejectsLoopbackAndRiskyURLs() throws {
@@ -941,6 +1059,18 @@ struct BrowserControllerIntegrationTests {
                 return true
             }
         }
+        // A newer observation supersedes even a matching pair of older tokens on the same page.
+        _ = try await controller.observe(authorized: { true })
+        do {
+            _ = try await adapter.executeProposal(
+                .action(.clickControl(label: "Overview", group: nil), revisionToken: freshObs.revisionToken),
+                expectedRevision: freshObs.revisionToken, authorized: { true }
+            ) { _ in
+                askedForStale = true
+                return false
+            }
+            Issue.record("Expected superseded observation to fail")
+        } catch BrowserControllerError.stale {}
         #expect(!askedForStale)
     }
 

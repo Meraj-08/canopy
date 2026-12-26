@@ -369,7 +369,7 @@ public final class BrowserPlanningAdapter {
         guard case .action(let action, let revisionToken) = proposal else {
             throw BrowserControllerError.invalidRequest("Proposal does not contain an executable action.")
         }
-        guard revisionToken == expectedRevision else {
+        guard revisionToken == expectedRevision, controller.isCurrentRevision(revisionToken) else {
             throw BrowserControllerError.stale("Planner proposal referenced a stale DOM revision.")
         }
         return try await executeAction(action, authorized: authorized, approve: approve)
@@ -426,6 +426,9 @@ public final class BrowserPlanningAdapter {
             guard !controller.stopped else { throw BrowserControllerError.stopped }
             guard authorized() else { throw BrowserControllerError.unauthorized }
 
+            guard controller.isCurrentRevision(observation.revisionToken) else {
+                throw BrowserControllerError.stale("Page changed while the planner was deciding.")
+            }
             switch proposal {
             case .complete(let summary):
                 let safeSummary = BrowserControlPolicy.sanitizeUntrustedExcerpt(summary, limit: 500)
