@@ -58,6 +58,7 @@ class _Exchange:
     question: str
     labels: tuple[str, ...]
     answer: str
+    followup: bool
 
 
 def _safe(parts: tuple[str, ...]) -> bool:
@@ -78,6 +79,10 @@ def _mentions(text: str, names: tuple[str, ...]) -> list[str]:
     return [s for s in names if re.search(rf"(?<!\w){re.escape(s)}(?!\w)", text, re.I)]
 
 
+def _ordinals(text: str) -> list[int]:
+    return [i for i, word in enumerate(_ORDINALS) if re.search(rf"\b{word}\b", text, re.I)]
+
+
 def _reference(history: deque[_Exchange], question: str, current: tuple[str, ...]) -> str | None:
     """Follow pronouns back through consecutive turns while the label stays unique."""
     if not current or _mentions(question, current):
@@ -86,7 +91,7 @@ def _reference(history: deque[_Exchange], question: str, current: tuple[str, ...
     surfaces = [current]
     for row in reversed(history):
         surfaces.append(row.labels)
-        ordinals = [i for i, word in enumerate(_ORDINALS) if re.search(rf"\b{word}\b", question, re.I)]
+        ordinals = _ordinals(question)
         if ordinals:
             if len(ordinals) != 1 or ordinals[0] >= len(row.labels):
                 return None
@@ -97,7 +102,7 @@ def _reference(history: deque[_Exchange], question: str, current: tuple[str, ...
         mentions = _mentions(row.question, row.labels) or _mentions(row.answer, row.labels)
         if len(mentions) > 1:
             return None
-        if mentions or len(row.labels) == 1:
+        if mentions or (len(row.labels) == 1 and not row.followup):
             name = mentions[0] if mentions else row.labels[0]
             break
         question = row.question
@@ -187,4 +192,6 @@ class ScopedContextMemory:
         if self._clock() - started >= _TTL or not _safe((question, answer, *names)):
             self.purge()
             return
-        self._history.append(_Exchange(started, question, names, _excerpt(answer)))
+        # A follow-up cannot acquire a new target just because its antecedent expired.
+        followup = bool(self._history and (_REFERENCE.search(question) or _ordinals(question)))
+        self._history.append(_Exchange(started, question, names, _excerpt(answer), followup))

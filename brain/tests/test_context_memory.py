@@ -64,8 +64,22 @@ class ContextMemoryTests(unittest.TestCase):
         self.assertEqual(json.loads(turn.context)["possible_label"], "Save")
         self.now = 120
         self.assertNotIn("possible_label", self.memory.begin(SCOPE, "Where is that?", labels=NAMES).context)
-        self.ask()
-        self.ask("Where is that?", "No longer visible.", labels=("Close", "Open"))
+        for remaining in (("Close", "Open"), ("Close",)):
+            with self.subTest(remaining=remaining):
+                self.memory.purge()
+                self.ask()
+                self.now += 30
+                self.ask("Where is that?", "No longer visible.", labels=remaining)
+                self.assertNotIn("possible_label", self.memory.begin(SCOPE, "Where is it?", labels=NAMES).context)
+                self.now += 90  # Losing the original turn must not turn the gap into a new target.
+                self.assertNotIn("possible_label", self.memory.begin(SCOPE, "Where is it?", labels=NAMES).context)
+
+    def test_single_control_can_anchor_a_new_question_but_not_redirect_an_ordinal(self):
+        self.ask("What is this?", "A button.", labels=("Save",))
+        turn = self.memory.begin(SCOPE, "Where is it?", labels=NAMES)
+        self.assertEqual(json.loads(turn.context)["possible_label"], "Save")
+        self.ask("Which buttons are here?", "Three buttons.")
+        self.ask("Where is the second one?", "No longer visible.", labels=("Close",))
         self.assertNotIn("possible_label", self.memory.begin(SCOPE, "Where is it?", labels=NAMES).context)
 
     def test_explicit_target_and_withheld_answer_do_not_inherit_old_focus(self):
