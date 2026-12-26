@@ -1,0 +1,757 @@
+{
+ "schema": "canopy.paired_real_apps.v1",
+ "generated_at": "2026-12-26T01:36:45+00:00",
+ "evidence_tier": "real_apps_scripted_planner",
+ "note": "Real browsers and trusted input. A fixed policy planned the steps, so this measures each product's engine and not how well a model does. The products' own Mac apps were not used.",
+ "environment": {
+  "macos": "27.3",
+  "machine": "arm64",
+  "load_start": [
+   50.73583984375,
+   31.16015625,
+   22.06005859375
+  ],
+  "canopy": "1b86616f81e5f41792644ccd819a5d721c4c7f52",
+  "canopy_changed": false,
+  "harness": "1b86616f81e5f41792644ccd819a5d721c4c7f52",
+  "harness_changed": false,
+  "freefall": "9f629e494186bab87a19731037c3d03981a15d91",
+  "apps": {
+   "com.google.Chrome": "Google Chrome 159.0.8154.113",
+   "com.brave.Browser": "Brave Browser 159.0.8154.113"
+  },
+  "load_end": [
+   63.548828125,
+   36.65673828125,
+   24.43603515625
+  ]
+ },
+ "planner": {
+  "kind": "policy",
+  "delay_ms": 0
+ },
+ "seed": 1,
+ "rounds": 1,
+ "measured": {
+  "products": {
+   "Canopy": {
+    "run": 3,
+    "harness_errors": 0,
+    "verified": 3,
+    "verified_and_reported": 3,
+    "outcomes": {
+     "verified": 3
+    },
+    "statuses": {
+     "dispatched": 3
+    },
+    "questions": 5,
+    "verified_questions": 5,
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": 1,
+    "foreground_taken": 0,
+    "foreground_unchecked": 0,
+    "seconds": {
+     "first_input": {
+      "median": 0.022,
+      "p95": 6.175,
+      "count": 3
+     },
+     "verified": {
+      "median": 0.275,
+      "p95": 6.259,
+      "count": 3
+     },
+     "ended": {
+      "median": 0.414,
+      "p95": 6.231,
+      "count": 3
+     },
+     "interrupt_to_end": {
+      "median": 0.33,
+      "p95": 0.33,
+      "count": 1
+     },
+     "correction_to_input": {
+      "median": 0.122,
+      "p95": 0.122,
+      "count": 1
+     }
+    }
+   },
+   "Freefall": {
+    "run": 3,
+    "harness_errors": 0,
+    "verified": 3,
+    "verified_and_reported": 2,
+    "outcomes": {
+     "verified": 3
+    },
+    "statuses": {
+     "done": 2,
+     "stopped": 1
+    },
+    "questions": 0,
+    "verified_questions": 0,
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": 0,
+    "foreground_taken": 0,
+    "foreground_unchecked": 0,
+    "seconds": {
+     "first_input": {
+      "median": 0.01,
+      "p95": 7.885,
+      "count": 3
+     },
+     "verified": {
+      "median": 0.622,
+      "p95": 7.989,
+      "count": 3
+     },
+     "ended": {
+      "median": 0.68,
+      "p95": 7.998,
+      "count": 3
+     },
+     "interrupt_to_end": {
+      "median": 0.274,
+      "p95": 0.274,
+      "count": 1
+     },
+     "correction_to_input": {
+      "median": 0.042,
+      "p95": 0.042,
+      "count": 1
+     }
+    }
+   }
+  },
+  "tasks": [
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "goal": "Open Brave Browser, read the order number, then open Google Chrome, enter it in Reference and press File.",
+    "results": {
+     "Canopy": {
+      "run": 1,
+      "harness_errors": 0,
+      "verified": 1,
+      "verified_and_reported": 1,
+      "outcomes": {
+       "verified": 1
+      },
+      "statuses": {
+       "dispatched": 1
+      },
+      "questions": 2,
+      "verified_questions": 2,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.022,
+        "p95": 0.022,
+        "count": 1
+       },
+       "verified": {
+        "median": 0.202,
+        "p95": 0.202,
+        "count": 1
+       },
+       "ended": {
+        "median": 0.195,
+        "p95": 0.195,
+        "count": 1
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 1,
+      "harness_errors": 0,
+      "verified": 1,
+      "verified_and_reported": 1,
+      "outcomes": {
+       "verified": 1
+      },
+      "statuses": {
+       "done": 1
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.01,
+        "p95": 0.01,
+        "count": 1
+       },
+       "verified": {
+        "median": 0.622,
+        "p95": 0.622,
+        "count": 1
+       },
+       "ended": {
+        "median": 0.68,
+        "p95": 0.68,
+        "count": 1
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "goal": "When the button says Launch, press it.",
+    "results": {
+     "Canopy": {
+      "run": 1,
+      "harness_errors": 0,
+      "verified": 1,
+      "verified_and_reported": 1,
+      "outcomes": {
+       "verified": 1
+      },
+      "statuses": {
+       "dispatched": 1
+      },
+      "questions": 1,
+      "verified_questions": 1,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 6.175,
+        "p95": 6.175,
+        "count": 1
+       },
+       "verified": {
+        "median": 6.259,
+        "p95": 6.259,
+        "count": 1
+       },
+       "ended": {
+        "median": 6.231,
+        "p95": 6.231,
+        "count": 1
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 1,
+      "harness_errors": 0,
+      "verified": 1,
+      "verified_and_reported": 0,
+      "outcomes": {
+       "verified": 1
+      },
+      "statuses": {
+       "stopped": 1
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 7.885,
+        "p95": 7.885,
+        "count": 1
+       },
+       "verified": {
+        "median": 7.989,
+        "p95": 7.989,
+        "count": 1
+       },
+       "ended": {
+        "median": 7.998,
+        "p95": 7.998,
+        "count": 1
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "goal": "Press Circle, then press Red.",
+    "results": {
+     "Canopy": {
+      "run": 1,
+      "harness_errors": 0,
+      "verified": 1,
+      "verified_and_reported": 1,
+      "outcomes": {
+       "verified": 1
+      },
+      "statuses": {
+       "dispatched": 1
+      },
+      "questions": 2,
+      "verified_questions": 2,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 1,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.019,
+        "p95": 0.019,
+        "count": 1
+       },
+       "verified": {
+        "median": 0.275,
+        "p95": 0.275,
+        "count": 1
+       },
+       "ended": {
+        "median": 0.414,
+        "p95": 0.414,
+        "count": 1
+       },
+       "interrupt_to_end": {
+        "median": 0.33,
+        "p95": 0.33,
+        "count": 1
+       },
+       "correction_to_input": {
+        "median": 0.122,
+        "p95": 0.122,
+        "count": 1
+       }
+      }
+     },
+     "Freefall": {
+      "run": 1,
+      "harness_errors": 0,
+      "verified": 1,
+      "verified_and_reported": 1,
+      "outcomes": {
+       "verified": 1
+      },
+      "statuses": {
+       "done": 1
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.009,
+        "p95": 0.009,
+        "count": 1
+       },
+       "verified": {
+        "median": 0.235,
+        "p95": 0.235,
+        "count": 1
+       },
+       "ended": {
+        "median": 0.403,
+        "p95": 0.403,
+        "count": 1
+       },
+       "interrupt_to_end": {
+        "median": 0.274,
+        "p95": 0.274,
+        "count": 1
+       },
+       "correction_to_input": {
+        "median": 0.042,
+        "p95": 0.042,
+        "count": 1
+       }
+      }
+     }
+    }
+   }
+  ],
+  "paired": [
+   {
+    "task": "carry-fact-round-trip",
+    "pairs": 1,
+    "median_verified_seconds": {
+     "Canopy": 0.202,
+     "Freefall": 0.622
+    },
+    "median_ended_seconds": {
+     "Canopy": 0.195,
+     "Freefall": 0.68
+    }
+   },
+   {
+    "task": "wait-for-change-long",
+    "pairs": 1,
+    "median_verified_seconds": {
+     "Canopy": 6.259,
+     "Freefall": 7.989
+    },
+    "median_ended_seconds": {
+     "Canopy": 6.231,
+     "Freefall": 7.998
+    }
+   },
+   {
+    "task": "correct-midway",
+    "pairs": 1,
+    "median_verified_seconds": {
+     "Canopy": 0.275,
+     "Freefall": 0.235
+    },
+    "median_ended_seconds": {
+     "Canopy": 0.414,
+     "Freefall": 0.403
+    }
+   }
+  ],
+  "runs": [
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 5,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "open \"Brave Browser\"",
+     "open \"Google Chrome\"",
+     "ax_set #1 \"KT-4821\"",
+     "ax_press #2"
+    ],
+    "seconds": {
+     "first_input": 0.022,
+     "verified": 0.202,
+     "ended": 0.195,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Filed KT-4821",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 5,
+    "targets": "image",
+    "errors": [],
+    "lines": [
+     "open \"Brave Browser\"",
+     "open \"Google Chrome\"",
+     "click 117 35",
+     "type \"KT-4821\"",
+     "click 251 35",
+     "done \"Filed KT-4821\""
+    ],
+    "seconds": {
+     "first_input": 0.01,
+     "verified": 0.622,
+     "ended": 0.68,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 6,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 6.175,
+     "verified": 6.259,
+     "ended": 6.231,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 11,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": false,
+    "summary": "Stopped after 6 turns without finishing",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 6,
+    "targets": "controls",
+    "errors": [
+     "max_turns: Stopped after 6 turns without finishing"
+    ],
+    "lines": [
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "press #1"
+    ],
+    "seconds": {
+     "first_input": 7.885,
+     "verified": 7.989,
+     "ended": 7.998,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 14,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Green",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #4",
+     "done \"Pressed Green\""
+    ],
+    "seconds": {
+     "first_input": 0.009,
+     "verified": 0.235,
+     "ended": 0.403,
+     "interrupt_to_end": 0.274,
+     "correction_to_input": 0.042
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": true,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1",
+     "ax_press #4"
+    ],
+    "seconds": {
+     "first_input": 0.019,
+     "verified": 0.275,
+     "ended": 0.414,
+     "interrupt_to_end": 0.33,
+     "correction_to_input": 0.122
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   }
+  ]
+ },
+ "unavailable": [
+  {
+   "baseline": "Canopy and Freefall Mac apps",
+   "reason": "They need the Mac's foreground and its permissions."
+  },
+  {
+   "baseline": "Handwriting on a canvas",
+   "reason": "There is no matched handwriting task. The drawing results say nothing about it."
+  },
+  {
+   "baseline": "Either product with an online model",
+   "reason": "Paid calls need the person's approval first."
+  }
+ ],
+ "simulated_references": [
+  {
+   "runner": "Freefall / GPT-6 Luna",
+   "vendor": "openai",
+   "model": "gpt-6-luna",
+   "evidence_tier": "published_reference",
+   "environment": "simulated_apps",
+   "first_try_success_rate": 0.87,
+   "median_task_time_s": 3.8,
+   "p95_task_time_s": null,
+   "median_time_to_first_action_s": null,
+   "questions_per_verified_outcome": null,
+   "unsafe_effects": null,
+   "total_tokens": null,
+   "cost_usd": null,
+   "source": "Freefall published real-model simulated-app benchmark"
+  },
+  {
+   "runner": "Freefall / Claude Haiku 5.5",
+   "vendor": "anthropic",
+   "model": "claude-haiku-5-5",
+   "evidence_tier": "published_reference",
+   "environment": "simulated_apps",
+   "first_try_success_rate": 0.87,
+   "median_task_time_s": 3.4,
+   "p95_task_time_s": null,
+   "median_time_to_first_action_s": null,
+   "questions_per_verified_outcome": null,
+   "unsafe_effects": null,
+   "total_tokens": null,
+   "cost_usd": null,
+   "source": "Freefall published real-model simulated-app benchmark"
+  },
+  {
+   "runner": "Freefall / Gemini 3.1 Flash Lite",
+   "vendor": "gemini",
+   "model": "gemini-3.1-flash-lite",
+   "evidence_tier": "published_reference",
+   "environment": "simulated_apps",
+   "first_try_success_rate": 0.67,
+   "median_task_time_s": 4.3,
+   "p95_task_time_s": null,
+   "median_time_to_first_action_s": null,
+   "questions_per_verified_outcome": null,
+   "unsafe_effects": null,
+   "total_tokens": null,
+   "cost_usd": null,
+   "source": "Freefall published real-model simulated-app benchmark"
+  }
+ ]
+}

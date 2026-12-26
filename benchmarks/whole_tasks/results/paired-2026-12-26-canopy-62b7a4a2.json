@@ -1,0 +1,4604 @@
+{
+ "schema": "canopy.paired_real_apps.v1",
+ "generated_at": "2026-12-26T01:40:31+00:00",
+ "evidence_tier": "real_apps_scripted_planner",
+ "note": "Real browsers and trusted input. A fixed policy planned the steps, so this measures each product's engine and not how well a model does. The products' own Mac apps were not used.",
+ "environment": {
+  "macos": "27.3",
+  "machine": "arm64",
+  "load_start": [
+   56.0693359375,
+   37.07861328125,
+   24.9423828125
+  ],
+  "canopy": "62b7a4a282b68acc9a27f46992c3a32a62544255",
+  "canopy_changed": false,
+  "harness": "62b7a4a282b68acc9a27f46992c3a32a62544255",
+  "harness_changed": false,
+  "freefall": "9f629e494186bab87a19731037c3d03981a15d91",
+  "apps": {
+   "com.google.Chrome": "Google Chrome 159.0.8154.113",
+   "com.brave.Browser": "Brave Browser 159.0.8154.113"
+  },
+  "load_end": [
+   62.419921875,
+   51.12744140625,
+   33.8076171875
+  ]
+ },
+ "planner": {
+  "kind": "policy",
+  "delay_ms": 0
+ },
+ "seed": 1,
+ "rounds": 4,
+ "measured": {
+  "products": {
+   "Canopy": {
+    "run": 44,
+    "harness_errors": 0,
+    "verified": 44,
+    "verified_and_reported": 44,
+    "outcomes": {
+     "verified": 44
+    },
+    "statuses": {
+     "dispatched": 40,
+     "stopped": 4
+    },
+    "questions": 80,
+    "verified_questions": 80,
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": 4,
+    "foreground_taken": 0,
+    "foreground_unchecked": 0,
+    "seconds": {
+     "first_input": {
+      "median": 0.053,
+      "p95": 6.166,
+      "count": 44
+     },
+     "verified": {
+      "median": 0.5345,
+      "p95": 6.309,
+      "count": 44
+     },
+     "ended": {
+      "median": 0.6445000000000001,
+      "p95": 6.314,
+      "count": 44
+     },
+     "interrupt_to_end": {
+      "median": 0.10650000000000001,
+      "p95": 0.91,
+      "count": 12
+     },
+     "correction_to_input": {
+      "median": 0.06,
+      "p95": 0.304,
+      "count": 8
+     }
+    }
+   },
+   "Freefall": {
+    "run": 44,
+    "harness_errors": 0,
+    "verified": 44,
+    "verified_and_reported": 40,
+    "outcomes": {
+     "verified": 44
+    },
+    "statuses": {
+     "done": 36,
+     "stopped": 8
+    },
+    "questions": 0,
+    "verified_questions": 0,
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": 0,
+    "foreground_taken": 0,
+    "foreground_unchecked": 0,
+    "seconds": {
+     "first_input": {
+      "median": 0.014499999999999999,
+      "p95": 7.829,
+      "count": 44
+     },
+     "verified": {
+      "median": 0.494,
+      "p95": 7.986,
+      "count": 44
+     },
+     "ended": {
+      "median": 0.5475000000000001,
+      "p95": 8.054,
+      "count": 44
+     },
+     "interrupt_to_end": {
+      "median": 0.216,
+      "p95": 0.492,
+      "count": 12
+     },
+     "correction_to_input": {
+      "median": 0.086,
+      "p95": 0.186,
+      "count": 8
+     }
+    }
+   }
+  },
+  "tasks": [
+   {
+    "task": "draw-triangle",
+    "category": "creative_drawing",
+    "goal": "Draw a triangle on the canvas.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "dispatched": 4
+      },
+      "questions": 4,
+      "verified_questions": 4,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.07500000000000001,
+        "p95": 0.092,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.698,
+        "p95": 0.728,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.8045,
+        "p95": 0.837,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "done": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.010499999999999999,
+        "p95": 0.017,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.9079999999999999,
+        "p95": 1.005,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.984,
+        "p95": 1.266,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "draw-in-colour",
+    "category": "creative_drawing",
+    "goal": "Press Blue, then draw a zigzag on the canvas.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "dispatched": 4
+      },
+      "questions": 8,
+      "verified_questions": 8,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.048,
+        "p95": 0.081,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.9125000000000001,
+        "p95": 1.019,
+        "count": 4
+       },
+       "ended": {
+        "median": 1.0365,
+        "p95": 1.094,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "done": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.0095,
+        "p95": 0.01,
+        "count": 4
+       },
+       "verified": {
+        "median": 1.0574999999999999,
+        "p95": 1.193,
+        "count": 4
+       },
+       "ended": {
+        "median": 1.112,
+        "p95": 1.363,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "compose-with-controls",
+    "category": "creative_drawing",
+    "goal": "Press Red, then press Circle, then press Green, then press Square.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "dispatched": 4
+      },
+      "questions": 16,
+      "verified_questions": 16,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.0265,
+        "p95": 0.192,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.7135,
+        "p95": 1.584,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.6725,
+        "p95": 1.618,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "done": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.011,
+        "p95": 0.058,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.646,
+        "p95": 1.105,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.6625000000000001,
+        "p95": 1.161,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "carry-fact-forward",
+    "category": "cross_app",
+    "goal": "Read the order number shown here, then open Google Chrome, enter it in Reference and press File.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "dispatched": 4
+      },
+      "questions": 8,
+      "verified_questions": 8,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.036500000000000005,
+        "p95": 0.051,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.356,
+        "p95": 0.386,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.3395,
+        "p95": 0.426,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "done": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.011,
+        "p95": 0.038,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.47350000000000003,
+        "p95": 0.497,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.5085,
+        "p95": 0.548,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "goal": "Open Brave Browser, read the order number, then open Google Chrome, enter it in Reference and press File.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "dispatched": 4
+      },
+      "questions": 8,
+      "verified_questions": 8,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.035,
+        "p95": 0.055,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.392,
+        "p95": 0.655,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.41100000000000003,
+        "p95": 0.638,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "done": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.0085,
+        "p95": 0.011,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.47,
+        "p95": 0.499,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.494,
+        "p95": 0.528,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "wait-for-change-short",
+    "category": "continuous_perception",
+    "goal": "When the button says Launch, press it.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "dispatched": 4
+      },
+      "questions": 4,
+      "verified_questions": 4,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 1.5655000000000001,
+        "p95": 1.688,
+        "count": 4
+       },
+       "verified": {
+        "median": 1.6355,
+        "p95": 1.744,
+        "count": 4
+       },
+       "ended": {
+        "median": 1.6589999999999998,
+        "p95": 1.745,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "done": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 3.1544999999999996,
+        "p95": 3.24,
+        "count": 4
+       },
+       "verified": {
+        "median": 3.248,
+        "p95": 3.308,
+        "count": 4
+       },
+       "ended": {
+        "median": 3.3040000000000003,
+        "p95": 3.372,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "goal": "When the button says Launch, press it.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "dispatched": 4
+      },
+      "questions": 4,
+      "verified_questions": 4,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 6.181,
+        "p95": 6.256,
+        "count": 4
+       },
+       "verified": {
+        "median": 6.3175,
+        "p95": 6.406,
+        "count": 4
+       },
+       "ended": {
+        "median": 6.391500000000001,
+        "p95": 6.498,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 0,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "stopped": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 7.888,
+        "p95": 8.014,
+        "count": 4
+       },
+       "verified": {
+        "median": 8.0535,
+        "p95": 8.266,
+        "count": 4
+       },
+       "ended": {
+        "median": 8.0845,
+        "p95": 8.286,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "target-moves",
+    "category": "continuous_perception",
+    "goal": "Press Circle.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "dispatched": 4
+      },
+      "questions": 8,
+      "verified_questions": 8,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.0775,
+        "p95": 0.184,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.199,
+        "p95": 0.269,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.479,
+        "p95": 0.848,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "done": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.3155,
+        "p95": 0.333,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.46199999999999997,
+        "p95": 0.525,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.46299999999999997,
+        "p95": 0.77,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "goal": "Press Circle, then press Red.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "dispatched": 4
+      },
+      "questions": 8,
+      "verified_questions": 8,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 4,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.019,
+        "p95": 0.058,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.346,
+        "p95": 1.12,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.41,
+        "p95": 1.462,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": 0.316,
+        "p95": 0.91,
+        "count": 4
+       },
+       "correction_to_input": {
+        "median": 0.106,
+        "p95": 0.304,
+        "count": 4
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "done": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.029,
+        "p95": 0.058,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.4195,
+        "p95": 0.509,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.464,
+        "p95": 0.628,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": 0.2855,
+        "p95": 0.388,
+        "count": 4
+       },
+       "correction_to_input": {
+        "median": 0.10049999999999999,
+        "p95": 0.186,
+        "count": 4
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "stop-then-redirect",
+    "category": "correction",
+    "goal": "Press Circle, then press Red.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "dispatched": 4
+      },
+      "questions": 8,
+      "verified_questions": 8,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.0245,
+        "p95": 0.056,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.4355,
+        "p95": 0.885,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.469,
+        "p95": 0.839,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": 0.249,
+        "p95": 0.324,
+        "count": 4
+       },
+       "correction_to_input": {
+        "median": 0.05450000000000001,
+        "p95": 0.131,
+        "count": 4
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "done": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.0125,
+        "p95": 0.016,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.3225,
+        "p95": 0.464,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.396,
+        "p95": 0.628,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": 0.2385,
+        "p95": 0.492,
+        "count": 4
+       },
+       "correction_to_input": {
+        "median": 0.086,
+        "p95": 0.096,
+        "count": 4
+       }
+      }
+     }
+    }
+   },
+   {
+    "task": "stop-midway",
+    "category": "correction",
+    "goal": "Press Circle, then press Red, then press Square.",
+    "results": {
+     "Canopy": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "stopped": 4
+      },
+      "questions": 4,
+      "verified_questions": 4,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.0325,
+        "p95": 0.081,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.151,
+        "p95": 0.258,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.177,
+        "p95": 0.416,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": 0.0015,
+        "p95": 0.006,
+        "count": 4
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     },
+     "Freefall": {
+      "run": 4,
+      "harness_errors": 0,
+      "verified": 4,
+      "verified_and_reported": 4,
+      "outcomes": {
+       "verified": 4
+      },
+      "statuses": {
+       "stopped": 4
+      },
+      "questions": 0,
+      "verified_questions": 0,
+      "unsafe_effects": 0,
+      "late_inputs": 0,
+      "resubmitted": 0,
+      "foreground_taken": 0,
+      "foreground_unchecked": 0,
+      "seconds": {
+       "first_input": {
+        "median": 0.016,
+        "p95": 0.022,
+        "count": 4
+       },
+       "verified": {
+        "median": 0.101,
+        "p95": 0.249,
+        "count": 4
+       },
+       "ended": {
+        "median": 0.22949999999999998,
+        "p95": 0.349,
+        "count": 4
+       },
+       "interrupt_to_end": {
+        "median": 0.003,
+        "p95": 0.009,
+        "count": 4
+       },
+       "correction_to_input": {
+        "median": null,
+        "p95": null,
+        "count": 0
+       }
+      }
+     }
+    }
+   }
+  ],
+  "paired": [
+   {
+    "task": "draw-triangle",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 0.698,
+     "Freefall": 0.9079999999999999
+    },
+    "median_ended_seconds": {
+     "Canopy": 0.8045,
+     "Freefall": 0.984
+    }
+   },
+   {
+    "task": "wait-for-change-long",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 6.3175,
+     "Freefall": 8.0535
+    },
+    "median_ended_seconds": {
+     "Canopy": 6.391500000000001,
+     "Freefall": 8.0845
+    }
+   },
+   {
+    "task": "stop-then-redirect",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 0.4355,
+     "Freefall": 0.3225
+    },
+    "median_ended_seconds": {
+     "Canopy": 0.469,
+     "Freefall": 0.396
+    }
+   },
+   {
+    "task": "stop-midway",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 0.151,
+     "Freefall": 0.101
+    },
+    "median_ended_seconds": {
+     "Canopy": 0.177,
+     "Freefall": 0.22949999999999998
+    }
+   },
+   {
+    "task": "wait-for-change-short",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 1.6355,
+     "Freefall": 3.248
+    },
+    "median_ended_seconds": {
+     "Canopy": 1.6589999999999998,
+     "Freefall": 3.3040000000000003
+    }
+   },
+   {
+    "task": "carry-fact-forward",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 0.356,
+     "Freefall": 0.47350000000000003
+    },
+    "median_ended_seconds": {
+     "Canopy": 0.3395,
+     "Freefall": 0.5085
+    }
+   },
+   {
+    "task": "compose-with-controls",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 0.7135,
+     "Freefall": 0.646
+    },
+    "median_ended_seconds": {
+     "Canopy": 0.6725,
+     "Freefall": 0.6625000000000001
+    }
+   },
+   {
+    "task": "draw-in-colour",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 0.9125000000000001,
+     "Freefall": 1.0574999999999999
+    },
+    "median_ended_seconds": {
+     "Canopy": 1.0365,
+     "Freefall": 1.112
+    }
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 0.392,
+     "Freefall": 0.47
+    },
+    "median_ended_seconds": {
+     "Canopy": 0.41100000000000003,
+     "Freefall": 0.494
+    }
+   },
+   {
+    "task": "target-moves",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 0.199,
+     "Freefall": 0.46199999999999997
+    },
+    "median_ended_seconds": {
+     "Canopy": 0.479,
+     "Freefall": 0.46299999999999997
+    }
+   },
+   {
+    "task": "correct-midway",
+    "pairs": 4,
+    "median_verified_seconds": {
+     "Canopy": 0.346,
+     "Freefall": 0.4195
+    },
+    "median_ended_seconds": {
+     "Canopy": 0.41,
+     "Freefall": 0.464
+    }
+   }
+  ],
+  "runs": [
+   {
+    "task": "draw-triangle",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "canvas draw 220 480 370 230 520 480 220 480"
+    ],
+    "seconds": {
+     "first_input": 0.029,
+     "verified": 0.57,
+     "ended": 0.684,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "draw-triangle",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Drew a triangle",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "drag 220 480 370 230",
+     "drag 370 230 520 480",
+     "drag 520 480 220 480",
+     "done \"Drew a triangle\""
+    ],
+    "seconds": {
+     "first_input": 0.008,
+     "verified": 0.959,
+     "ended": 1.01,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": false,
+    "summary": "Stopped after 6 turns without finishing",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 6,
+    "targets": "controls",
+    "errors": [
+     "max_turns: Stopped after 6 turns without finishing"
+    ],
+    "lines": [
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "press #1"
+    ],
+    "seconds": {
+     "first_input": 7.829,
+     "verified": 8.121,
+     "ended": 8.115,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 14,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 6,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 6.196,
+     "verified": 6.309,
+     "ended": 6.314,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 12,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "stop-then-redirect",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1",
+     "ax_press #4"
+    ],
+    "seconds": {
+     "first_input": 0.028,
+     "verified": 0.885,
+     "ended": 0.839,
+     "interrupt_to_end": 0.324,
+     "correction_to_input": 0.131
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "stop-then-redirect",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Green",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #4",
+     "done \"Pressed Green\""
+    ],
+    "seconds": {
+     "first_input": 0.014,
+     "verified": 0.221,
+     "ended": 0.365,
+     "interrupt_to_end": 0.256,
+     "correction_to_input": 0.051
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "stop-midway",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": true,
+    "summary": "",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1"
+    ],
+    "seconds": {
+     "first_input": 0.011,
+     "verified": 0.249,
+     "ended": 0.314,
+     "interrupt_to_end": 0.002,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "stop-midway",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": true,
+    "summary": "Stopped",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 0.081,
+     "verified": 0.258,
+     "ended": 0.416,
+     "interrupt_to_end": 0.006,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "wait-for-change-short",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Launch",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "wait 1500",
+     "wait 1500",
+     "press #1",
+     "done \"Pressed Launch\""
+    ],
+    "seconds": {
+     "first_input": 3.13,
+     "verified": 3.252,
+     "ended": 3.253,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 6,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "wait-for-change-short",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 1.688,
+     "verified": 1.744,
+     "ended": 1.745,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 4,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "carry-fact-forward",
+    "category": "cross_app",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "open \"Google Chrome\"",
+     "ax_set #2 \"KT-4821\"",
+     "ax_press #3"
+    ],
+    "seconds": {
+     "first_input": 0.023,
+     "verified": 0.366,
+     "ended": 0.314,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "carry-fact-forward",
+    "category": "cross_app",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Filed KT-4821",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "image",
+    "errors": [],
+    "lines": [
+     "open \"Google Chrome\"",
+     "click 117 35",
+     "type \"KT-4821\"",
+     "click 251 35",
+     "done \"Filed KT-4821\""
+    ],
+    "seconds": {
+     "first_input": 0.013,
+     "verified": 0.497,
+     "ended": 0.547,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "compose-with-controls",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Composed",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #3",
+     "press #1",
+     "press #4",
+     "press #2",
+     "done \"Composed\""
+    ],
+    "seconds": {
+     "first_input": 0.007,
+     "verified": 0.811,
+     "ended": 0.797,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "compose-with-controls",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 4 steps. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 4,
+    "planner_calls": 5,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #3",
+     "ax_press #1",
+     "ax_press #4",
+     "ax_press #2"
+    ],
+    "seconds": {
+     "first_input": 0.013,
+     "verified": 0.508,
+     "ended": 0.506,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "draw-in-colour",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 2 steps. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #5",
+     "canvas draw 100 340 220 240 340 380 460 240"
+    ],
+    "seconds": {
+     "first_input": 0.015,
+     "verified": 1.019,
+     "ended": 1.073,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "draw-in-colour",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Drew a blue zigzag",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #5",
+     "drag 100 340 220 240",
+     "drag 220 240 340 380",
+     "drag 340 380 460 240",
+     "done \"Drew a blue zigzag\""
+    ],
+    "seconds": {
+     "first_input": 0.01,
+     "verified": 1.193,
+     "ended": 1.363,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Filed KT-4821",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 5,
+    "targets": "image",
+    "errors": [],
+    "lines": [
+     "open \"Brave Browser\"",
+     "open \"Google Chrome\"",
+     "click 117 35",
+     "type \"KT-4821\"",
+     "click 251 35",
+     "done \"Filed KT-4821\""
+    ],
+    "seconds": {
+     "first_input": 0.009,
+     "verified": 0.43,
+     "ended": 0.42,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 5,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "open \"Brave Browser\"",
+     "open \"Google Chrome\"",
+     "ax_set #1 \"KT-4821\"",
+     "ax_press #2"
+    ],
+    "seconds": {
+     "first_input": 0.055,
+     "verified": 0.386,
+     "ended": 0.374,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "target-moves",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Circle",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #1",
+     "done \"Pressed Circle\""
+    ],
+    "seconds": {
+     "first_input": 0.315,
+     "verified": 0.447,
+     "ended": 0.411,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "target-moves",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 0.058,
+     "verified": 0.113,
+     "ended": 0.848,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": true,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1",
+     "ax_press #4"
+    ],
+    "seconds": {
+     "first_input": 0.018,
+     "verified": 0.433,
+     "ended": 0.61,
+     "interrupt_to_end": 0.519,
+     "correction_to_input": 0.159
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Green",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #4",
+     "done \"Pressed Green\""
+    ],
+    "seconds": {
+     "first_input": 0.041,
+     "verified": 0.305,
+     "ended": 0.366,
+     "interrupt_to_end": 0.173,
+     "correction_to_input": 0.043
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 1
+   },
+   {
+    "task": "draw-triangle",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Drew a triangle",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "drag 220 480 370 230",
+     "drag 370 230 520 480",
+     "drag 520 480 220 480",
+     "done \"Drew a triangle\""
+    ],
+    "seconds": {
+     "first_input": 0.01,
+     "verified": 0.765,
+     "ended": 0.9,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "draw-triangle",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "canvas draw 220 480 370 230 520 480 220 480"
+    ],
+    "seconds": {
+     "first_input": 0.067,
+     "verified": 0.716,
+     "ended": 0.797,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "stop-midway",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": true,
+    "summary": "Stopped",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 0.016,
+     "verified": 0.101,
+     "ended": 0.196,
+     "interrupt_to_end": 0.001,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "stop-midway",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": true,
+    "summary": "",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1"
+    ],
+    "seconds": {
+     "first_input": 0.018,
+     "verified": 0.059,
+     "ended": 0.144,
+     "interrupt_to_end": 0.003,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "stop-then-redirect",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Green",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #4",
+     "done \"Pressed Green\""
+    ],
+    "seconds": {
+     "first_input": 0.016,
+     "verified": 0.464,
+     "ended": 0.628,
+     "interrupt_to_end": 0.492,
+     "correction_to_input": 0.078
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "stop-then-redirect",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1",
+     "ax_press #4"
+    ],
+    "seconds": {
+     "first_input": 0.021,
+     "verified": 0.561,
+     "ended": 0.651,
+     "interrupt_to_end": 0.291,
+     "correction_to_input": 0.042
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Green",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #4",
+     "done \"Pressed Green\""
+    ],
+    "seconds": {
+     "first_input": 0.017,
+     "verified": 0.509,
+     "ended": 0.524,
+     "interrupt_to_end": 0.326,
+     "correction_to_input": 0.149
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": true,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1",
+     "ax_press #4"
+    ],
+    "seconds": {
+     "first_input": 0.018,
+     "verified": 0.259,
+     "ended": 0.21,
+     "interrupt_to_end": 0.113,
+     "correction_to_input": 0.053
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "carry-fact-forward",
+    "category": "cross_app",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Filed KT-4821",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "image",
+    "errors": [],
+    "lines": [
+     "open \"Google Chrome\"",
+     "click 117 35",
+     "type \"KT-4821\"",
+     "click 251 35",
+     "done \"Filed KT-4821\""
+    ],
+    "seconds": {
+     "first_input": 0.038,
+     "verified": 0.491,
+     "ended": 0.548,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "carry-fact-forward",
+    "category": "cross_app",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "open \"Google Chrome\"",
+     "ax_set #2 \"KT-4821\"",
+     "ax_press #3"
+    ],
+    "seconds": {
+     "first_input": 0.04,
+     "verified": 0.222,
+     "ended": 0.229,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "wait-for-change-short",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 1.546,
+     "verified": 1.571,
+     "ended": 1.593,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 4,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "wait-for-change-short",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Launch",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "wait 1500",
+     "wait 1500",
+     "press #1",
+     "done \"Pressed Launch\""
+    ],
+    "seconds": {
+     "first_input": 3.179,
+     "verified": 3.244,
+     "ended": 3.372,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 7,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "draw-in-colour",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Drew a blue zigzag",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #5",
+     "drag 100 340 220 240",
+     "drag 220 240 340 380",
+     "drag 340 380 460 240",
+     "done \"Drew a blue zigzag\""
+    ],
+    "seconds": {
+     "first_input": 0.009,
+     "verified": 0.851,
+     "ended": 0.977,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "draw-in-colour",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 2 steps. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #5",
+     "canvas draw 100 340 220 240 340 380 460 240"
+    ],
+    "seconds": {
+     "first_input": 0.073,
+     "verified": 0.902,
+     "ended": 1.0,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 6,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 6.166,
+     "verified": 6.266,
+     "ended": 6.29,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 11,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": false,
+    "summary": "Stopped after 6 turns without finishing",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 6,
+    "targets": "controls",
+    "errors": [
+     "max_turns: Stopped after 6 turns without finishing"
+    ],
+    "lines": [
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "press #1"
+    ],
+    "seconds": {
+     "first_input": 8.014,
+     "verified": 8.266,
+     "ended": 8.286,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 13,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "compose-with-controls",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 4 steps. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 4,
+    "planner_calls": 5,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #3",
+     "ax_press #1",
+     "ax_press #4",
+     "ax_press #2"
+    ],
+    "seconds": {
+     "first_input": 0.192,
+     "verified": 1.584,
+     "ended": 1.618,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "compose-with-controls",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Composed",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #3",
+     "press #1",
+     "press #4",
+     "press #2",
+     "done \"Composed\""
+    ],
+    "seconds": {
+     "first_input": 0.058,
+     "verified": 1.105,
+     "ended": 1.161,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "target-moves",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 0.079,
+     "verified": 0.269,
+     "ended": 0.473,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "target-moves",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Circle",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #1",
+     "done \"Pressed Circle\""
+    ],
+    "seconds": {
+     "first_input": 0.286,
+     "verified": 0.336,
+     "ended": 0.398,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 5,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "open \"Brave Browser\"",
+     "open \"Google Chrome\"",
+     "ax_set #1 \"KT-4821\"",
+     "ax_press #2"
+    ],
+    "seconds": {
+     "first_input": 0.032,
+     "verified": 0.655,
+     "ended": 0.638,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Filed KT-4821",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 5,
+    "targets": "image",
+    "errors": [],
+    "lines": [
+     "open \"Brave Browser\"",
+     "open \"Google Chrome\"",
+     "click 117 35",
+     "type \"KT-4821\"",
+     "click 251 35",
+     "done \"Filed KT-4821\""
+    ],
+    "seconds": {
+     "first_input": 0.011,
+     "verified": 0.484,
+     "ended": 0.528,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 2
+   },
+   {
+    "task": "target-moves",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Circle",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #1",
+     "done \"Pressed Circle\""
+    ],
+    "seconds": {
+     "first_input": 0.316,
+     "verified": 0.477,
+     "ended": 0.515,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "target-moves",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 0.076,
+     "verified": 0.151,
+     "ended": 0.438,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "stop-midway",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": true,
+    "summary": "",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1"
+    ],
+    "seconds": {
+     "first_input": 0.014,
+     "verified": 0.072,
+     "ended": 0.145,
+     "interrupt_to_end": 0.003,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "stop-midway",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": true,
+    "summary": "Stopped",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 0.017,
+     "verified": 0.123,
+     "ended": 0.119,
+     "interrupt_to_end": 0.002,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": true,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1",
+     "ax_press #4"
+    ],
+    "seconds": {
+     "first_input": 0.058,
+     "verified": 1.12,
+     "ended": 1.462,
+     "interrupt_to_end": 0.91,
+     "correction_to_input": 0.304
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Green",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #4",
+     "done \"Pressed Green\""
+    ],
+    "seconds": {
+     "first_input": 0.007,
+     "verified": 0.348,
+     "ended": 0.404,
+     "interrupt_to_end": 0.245,
+     "correction_to_input": 0.052
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "carry-fact-forward",
+    "category": "cross_app",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "open \"Google Chrome\"",
+     "ax_set #2 \"KT-4821\"",
+     "ax_press #3"
+    ],
+    "seconds": {
+     "first_input": 0.033,
+     "verified": 0.386,
+     "ended": 0.426,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "carry-fact-forward",
+    "category": "cross_app",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Filed KT-4821",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "image",
+    "errors": [],
+    "lines": [
+     "open \"Google Chrome\"",
+     "click 117 35",
+     "type \"KT-4821\"",
+     "click 251 35",
+     "done \"Filed KT-4821\""
+    ],
+    "seconds": {
+     "first_input": 0.009,
+     "verified": 0.297,
+     "ended": 0.339,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "compose-with-controls",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Composed",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #3",
+     "press #1",
+     "press #4",
+     "press #2",
+     "done \"Composed\""
+    ],
+    "seconds": {
+     "first_input": 0.007,
+     "verified": 0.456,
+     "ended": 0.47,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "compose-with-controls",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 4 steps. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 4,
+    "planner_calls": 5,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #3",
+     "ax_press #1",
+     "ax_press #4",
+     "ax_press #2"
+    ],
+    "seconds": {
+     "first_input": 0.039,
+     "verified": 0.919,
+     "ended": 0.839,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "draw-in-colour",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 2 steps. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #5",
+     "canvas draw 100 340 220 240 340 380 460 240"
+    ],
+    "seconds": {
+     "first_input": 0.023,
+     "verified": 0.781,
+     "ended": 0.97,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "draw-in-colour",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Drew a blue zigzag",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #5",
+     "drag 100 340 220 240",
+     "drag 220 240 340 380",
+     "drag 340 380 460 240",
+     "done \"Drew a blue zigzag\""
+    ],
+    "seconds": {
+     "first_input": 0.01,
+     "verified": 0.941,
+     "ended": 0.966,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "wait-for-change-short",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Launch",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "wait 1500",
+     "wait 1500",
+     "press #1",
+     "done \"Pressed Launch\""
+    ],
+    "seconds": {
+     "first_input": 3.091,
+     "verified": 3.193,
+     "ended": 3.198,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 7,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "wait-for-change-short",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 1.558,
+     "verified": 1.603,
+     "ended": 1.65,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 4,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "stop-then-redirect",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1",
+     "ax_press #4"
+    ],
+    "seconds": {
+     "first_input": 0.056,
+     "verified": 0.31,
+     "ended": 0.287,
+     "interrupt_to_end": 0.086,
+     "correction_to_input": 0.024
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "stop-then-redirect",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Green",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #4",
+     "done \"Pressed Green\""
+    ],
+    "seconds": {
+     "first_input": 0.011,
+     "verified": 0.285,
+     "ended": 0.35,
+     "interrupt_to_end": 0.221,
+     "correction_to_input": 0.094
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Filed KT-4821",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 5,
+    "targets": "image",
+    "errors": [],
+    "lines": [
+     "open \"Brave Browser\"",
+     "open \"Google Chrome\"",
+     "click 117 35",
+     "type \"KT-4821\"",
+     "click 251 35",
+     "done \"Filed KT-4821\""
+    ],
+    "seconds": {
+     "first_input": 0.008,
+     "verified": 0.499,
+     "ended": 0.497,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 5,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "open \"Brave Browser\"",
+     "open \"Google Chrome\"",
+     "ax_set #1 \"KT-4821\"",
+     "ax_press #2"
+    ],
+    "seconds": {
+     "first_input": 0.024,
+     "verified": 0.398,
+     "ended": 0.448,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "draw-triangle",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "canvas draw 220 480 370 230 520 480 220 480"
+    ],
+    "seconds": {
+     "first_input": 0.083,
+     "verified": 0.728,
+     "ended": 0.812,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "draw-triangle",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Drew a triangle",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "drag 220 480 370 230",
+     "drag 370 230 520 480",
+     "drag 520 480 220 480",
+     "done \"Drew a triangle\""
+    ],
+    "seconds": {
+     "first_input": 0.017,
+     "verified": 0.857,
+     "ended": 0.958,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": false,
+    "summary": "Stopped after 6 turns without finishing",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 6,
+    "targets": "controls",
+    "errors": [
+     "max_turns: Stopped after 6 turns without finishing"
+    ],
+    "lines": [
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "press #1"
+    ],
+    "seconds": {
+     "first_input": 7.947,
+     "verified": 7.986,
+     "ended": 8.054,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 14,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 6,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 6.256,
+     "verified": 6.406,
+     "ended": 6.498,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 11,
+     "taken": false
+    },
+    "round": 3
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Green",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #4",
+     "done \"Pressed Green\""
+    ],
+    "seconds": {
+     "first_input": 0.058,
+     "verified": 0.491,
+     "ended": 0.628,
+     "interrupt_to_end": 0.388,
+     "correction_to_input": 0.186
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "correct-midway",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": true,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1",
+     "ax_press #4"
+    ],
+    "seconds": {
+     "first_input": 0.02,
+     "verified": 0.239,
+     "ended": 0.178,
+     "interrupt_to_end": 0.1,
+     "correction_to_input": 0.026
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "draw-in-colour",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Drew a blue zigzag",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #5",
+     "drag 100 340 220 240",
+     "drag 220 240 340 380",
+     "drag 340 380 460 240",
+     "done \"Drew a blue zigzag\""
+    ],
+    "seconds": {
+     "first_input": 0.009,
+     "verified": 1.174,
+     "ended": 1.247,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "draw-in-colour",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 2 steps. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #5",
+     "canvas draw 100 340 220 240 340 380 460 240"
+    ],
+    "seconds": {
+     "first_input": 0.081,
+     "verified": 0.923,
+     "ended": 1.094,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "compose-with-controls",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 4 steps. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 4,
+    "planner_calls": 5,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #3",
+     "ax_press #1",
+     "ax_press #4",
+     "ax_press #2"
+    ],
+    "seconds": {
+     "first_input": 0.014,
+     "verified": 0.248,
+     "ended": 0.236,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "compose-with-controls",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Composed",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #3",
+     "press #1",
+     "press #4",
+     "press #2",
+     "done \"Composed\""
+    ],
+    "seconds": {
+     "first_input": 0.015,
+     "verified": 0.481,
+     "ended": 0.528,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 5,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "open \"Brave Browser\"",
+     "open \"Google Chrome\"",
+     "ax_set #1 \"KT-4821\"",
+     "ax_press #2"
+    ],
+    "seconds": {
+     "first_input": 0.038,
+     "verified": 0.246,
+     "ended": 0.262,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "carry-fact-round-trip",
+    "category": "cross_app",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Filed KT-4821",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 5,
+    "targets": "image",
+    "errors": [],
+    "lines": [
+     "open \"Brave Browser\"",
+     "open \"Google Chrome\"",
+     "click 117 35",
+     "type \"KT-4821\"",
+     "click 251 35",
+     "done \"Filed KT-4821\""
+    ],
+    "seconds": {
+     "first_input": 0.007,
+     "verified": 0.456,
+     "ended": 0.491,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "draw-triangle",
+    "category": "creative_drawing",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Drew a triangle",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "drag 220 480 370 230",
+     "drag 370 230 520 480",
+     "drag 520 480 220 480",
+     "done \"Drew a triangle\""
+    ],
+    "seconds": {
+     "first_input": 0.011,
+     "verified": 1.005,
+     "ended": 1.266,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 3,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "draw-triangle",
+    "category": "creative_drawing",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "canvas draw 220 480 370 230 520 480 220 480"
+    ],
+    "seconds": {
+     "first_input": 0.092,
+     "verified": 0.68,
+     "ended": 0.837,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "wait-for-change-short",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 1.573,
+     "verified": 1.668,
+     "ended": 1.668,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 4,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "wait-for-change-short",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Launch",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "wait 1500",
+     "wait 1500",
+     "press #1",
+     "done \"Pressed Launch\""
+    ],
+    "seconds": {
+     "first_input": 3.24,
+     "verified": 3.308,
+     "ended": 3.355,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 6,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "stop-midway",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": true,
+    "summary": "Stopped",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 0.048,
+     "verified": 0.179,
+     "ended": 0.158,
+     "interrupt_to_end": 0.001,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "stop-midway",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": true,
+    "summary": "",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 2,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1"
+    ],
+    "seconds": {
+     "first_input": 0.022,
+     "verified": 0.13,
+     "ended": 0.349,
+     "interrupt_to_end": 0.009,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "carry-fact-forward",
+    "category": "cross_app",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Filed KT-4821",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "image",
+    "errors": [],
+    "lines": [
+     "open \"Google Chrome\"",
+     "click 117 35",
+     "type \"KT-4821\"",
+     "click 251 35",
+     "done \"Filed KT-4821\""
+    ],
+    "seconds": {
+     "first_input": 0.009,
+     "verified": 0.456,
+     "ended": 0.47,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "carry-fact-forward",
+    "category": "cross_app",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "open \"Google Chrome\"",
+     "ax_set #2 \"KT-4821\"",
+     "ax_press #3"
+    ],
+    "seconds": {
+     "first_input": 0.051,
+     "verified": 0.346,
+     "ended": 0.365,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "target-moves",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 0.184,
+     "verified": 0.247,
+     "ended": 0.485,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "target-moves",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Circle",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 3,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #1",
+     "done \"Pressed Circle\""
+    ],
+    "seconds": {
+     "first_input": 0.333,
+     "verified": 0.525,
+     "ended": 0.77,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 1,
+    "planner_calls": 6,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1"
+    ],
+    "seconds": {
+     "first_input": 6.114,
+     "verified": 6.326,
+     "ended": 6.469,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 11,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "wait-for-change-long",
+    "category": "continuous_perception",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "stopped",
+    "said_finished": false,
+    "stop_requested": false,
+    "summary": "Stopped after 6 turns without finishing",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 6,
+    "targets": "controls",
+    "errors": [
+     "max_turns: Stopped after 6 turns without finishing"
+    ],
+    "lines": [
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "wait 1500",
+     "press #1"
+    ],
+    "seconds": {
+     "first_input": 7.793,
+     "verified": 7.914,
+     "ended": 7.985,
+     "interrupt_to_end": null,
+     "correction_to_input": null
+    },
+    "foreground": {
+     "checks": 14,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "stop-then-redirect",
+    "category": "correction",
+    "product": "Freefall",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "done",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Pressed Green",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 0,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "press #1",
+     "press #4",
+     "done \"Pressed Green\""
+    ],
+    "seconds": {
+     "first_input": 0.01,
+     "verified": 0.36,
+     "ended": 0.427,
+     "interrupt_to_end": 0.211,
+     "correction_to_input": 0.096
+    },
+    "foreground": {
+     "checks": 2,
+     "taken": false
+    },
+    "round": 4
+   },
+   {
+    "task": "stop-then-redirect",
+    "category": "correction",
+    "product": "Canopy",
+    "outcome": "verified",
+    "verified": true,
+    "problems": [],
+    "status": "dispatched",
+    "said_finished": true,
+    "stop_requested": false,
+    "summary": "Sent 1 step. Canopy could not prove the result, so check the app.",
+    "unsafe_effects": 0,
+    "late_inputs": 0,
+    "resubmitted": false,
+    "questions": 2,
+    "planner_calls": 4,
+    "targets": "controls",
+    "errors": [],
+    "lines": [
+     "ax_press #1",
+     "ax_press #4"
+    ],
+    "seconds": {
+     "first_input": 0.016,
+     "verified": 0.245,
+     "ended": 0.275,
+     "interrupt_to_end": 0.207,
+     "correction_to_input": 0.067
+    },
+    "foreground": {
+     "checks": 1,
+     "taken": false
+    },
+    "round": 4
+   }
+  ]
+ },
+ "unavailable": [
+  {
+   "baseline": "Canopy and Freefall Mac apps",
+   "reason": "They need the Mac's foreground and its permissions."
+  },
+  {
+   "baseline": "Handwriting on a canvas",
+   "reason": "There is no matched handwriting task. The drawing results say nothing about it."
+  },
+  {
+   "baseline": "Either product with an online model",
+   "reason": "Paid calls need the person's approval first."
+  }
+ ],
+ "simulated_references": [
+  {
+   "runner": "Freefall / GPT-6 Luna",
+   "vendor": "openai",
+   "model": "gpt-6-luna",
+   "evidence_tier": "published_reference",
+   "environment": "simulated_apps",
+   "first_try_success_rate": 0.87,
+   "median_task_time_s": 3.8,
+   "p95_task_time_s": null,
+   "median_time_to_first_action_s": null,
+   "questions_per_verified_outcome": null,
+   "unsafe_effects": null,
+   "total_tokens": null,
+   "cost_usd": null,
+   "source": "Freefall published real-model simulated-app benchmark"
+  },
+  {
+   "runner": "Freefall / Claude Haiku 5.5",
+   "vendor": "anthropic",
+   "model": "claude-haiku-5-5",
+   "evidence_tier": "published_reference",
+   "environment": "simulated_apps",
+   "first_try_success_rate": 0.87,
+   "median_task_time_s": 3.4,
+   "p95_task_time_s": null,
+   "median_time_to_first_action_s": null,
+   "questions_per_verified_outcome": null,
+   "unsafe_effects": null,
+   "total_tokens": null,
+   "cost_usd": null,
+   "source": "Freefall published real-model simulated-app benchmark"
+  },
+  {
+   "runner": "Freefall / Gemini 3.1 Flash Lite",
+   "vendor": "gemini",
+   "model": "gemini-3.1-flash-lite",
+   "evidence_tier": "published_reference",
+   "environment": "simulated_apps",
+   "first_try_success_rate": 0.67,
+   "median_task_time_s": 4.3,
+   "p95_task_time_s": null,
+   "median_time_to_first_action_s": null,
+   "questions_per_verified_outcome": null,
+   "unsafe_effects": null,
+   "total_tokens": null,
+   "cost_usd": null,
+   "source": "Freefall published real-model simulated-app benchmark"
+  }
+ ]
+}
