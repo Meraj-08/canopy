@@ -1976,10 +1976,7 @@ class CanopyBrainServer:
         if self.checkpoints:
             if token in self._failed_revocations:
                 return None
-            try:
-                data = self.checkpoints.take(token, confirmed)
-            except (OSError, sqlite3.Error):
-                return None
+            data = self.checkpoints.take(token, confirmed)
             if not data or data.get("task", {}).get("mode") != ExecutionMode.DRIVE.value:
                 return None
             task = TaskRecord(**data["task"], resume_id=token, status="stopped",
@@ -3567,8 +3564,15 @@ class CanopyBrainServer:
                                 return
                             await emit("task.updated", session.private_request_stop())
                         else:
-                            saved = (self._resume_checkpoint(token, env.data.get("confirmed") is True)
-                                     if revocations_processed else None)
+                            try:
+                                saved = (self._resume_checkpoint(token, env.data.get("confirmed") is True)
+                                         if revocations_processed else None)
+                            except (OSError, sqlite3.Error):
+                                # The grant may still exist. Disconnect before task.updated
+                                # clears the client's pending ID so it can revoke on reconnect.
+                                await emit("error", {"code": "checkpoint_unavailable",
+                                                     "message": "Could not read the paused task. Reconnect to revoke it."})
+                                return
                             worker = asyncio.create_task(run(correction or text, resuming=True, saved=saved))
                     elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")

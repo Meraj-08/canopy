@@ -2002,6 +2002,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         and safe == "AX new item editor focused" and cursor == prior_cursor
                         and cursor < len(task.steps) and NOTE_CREATION.fullmatch(task.steps[cursor]["request"])):
                     task.checkpoint_context = target_context(session.elements)
+                    if resuming:
+                        selection = target_context(session.elements, selection_only=True)
                 if cursor != prior_cursor:
                     redirected = (editor_before is not None and cursor == prior_cursor + 1
                                   and target_context(session.elements, include_values=False) != editor_before)

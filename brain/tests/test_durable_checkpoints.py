@@ -70,9 +70,47 @@ class DurableCheckpoints(unittest.IsolatedAsyncioTestCase):
         db = sqlite3.connect(self.db)
         self.addCleanup(db.close)
         db.execute("BEGIN IMMEDIATE")
-        self.assertIsNone(server._resume_checkpoint("id", True))
+        with self.assertRaises(sqlite3.OperationalError):
+            server._resume_checkpoint("id", True)
         db.rollback()
         self.assertEqual(self.store.take("id", True), {"ok": True})
+
+    async def test_busy_resume_keeps_id_until_reconnect_revokes_it(self):
+        paused = await segment(dict(db=str(self.db), words=["amber", "blue"], index=0,
+                                    token=None, ref=2, delay=0, disruption="pause"))
+        token = paused["token"]
+        client = Segment()
+        client.server_options = dict(checkpoint_db=self.db)
+        await client.asyncSetUp()
+        try:
+            db = sqlite3.connect(self.db)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                client.post("task.resume", resume_id=token, text="resume", confirmed=True)
+                error = (await client.read("error")).data
+                self.assertEqual(error["code"], "checkpoint_unavailable")
+                self.assertNotIn(token, str(error))
+                await asyncio.wait_for(client.handle, 1)
+                self.assertTrue(client.outgoing.empty())  # No task.started or terminal task.updated.
+                self.assertEqual(db.execute("SELECT count(*) FROM drive_pauses").fetchone()[0], 1)
+            finally:
+                db.close()
+        finally:
+            await client.close()
+
+        # DrivePause.stop queues the pending ID on disconnect. The next
+        # authenticated handshake must revoke it before accepting more work.
+        retry = Segment()
+        retry.server_options = client.server_options
+        retry.options = dict(retry.options, revoked_tasks=[token])
+        await retry.asyncSetUp()
+        try:
+            self.assertIsNone(self.store.take(token, True))
+            retry.post("task.resume", resume_id=token, text="resume", confirmed=True)
+            await retry.read("task.started")
+            await retry.status("blocked")
+        finally:
+            await retry.close()
 
     def test_revocation_and_bound(self):
         for i in range(17):
@@ -305,6 +343,34 @@ class RecoveryChanges(GeneralActFixture):
                 self.assertEqual([c["kind"] for c in self.commands],
                                  ["inspect", "inspect"] + ([] if changed else ["ax_set"]))
                 self.assertEqual(result["task"]["status"], "stale" if changed else "completed", result)
+
+    async def test_resumed_note_creation_tracks_new_selection_until_write(self):
+        for redirected in (False, True):
+            with self.subTest(redirected=redirected):
+                self.setUp()
+                self.s.active_app = "com.apple.Notes"
+                existing = button(2, "Existing", "AXRow", selected=True)
+                before = [button(1, "New Note"), existing]
+                editor = button(3, "Note", "AXTextArea", focused=True)
+                created = [button(4, "New Note", "AXRow", selected=True), editor]
+                after_wait = [existing, editor] if redirected else created
+                self.s.update_elements(before, window_id=41)
+                saved = self.saved()
+                saved[0].text = 'Make a note that says "Call Ravi"'
+                self.outcomes = [(verified(evidence), controls, self.s.active_app, 41)
+                                 for evidence, controls in (("Inspected", before),
+                                                            ("AX new item editor focused", created),
+                                                            ("Inspected", after_wait),
+                                                            ("AX selection replacement matched", created))]
+                self.s.router.stream_plan = AsyncMock(side_effect=[
+                    ("local:fixture", [line], 1) for line in
+                    ("ax_press #1", "wait 50", 'type "Call Ravi"', 'done "ok"', "complete")])
+                result = await self.s.resume_task(saved, "resume")
+                expected = ["inspect", "ax_press", "inspect"] + ([] if redirected else ["type"])
+                self.assertEqual([c["kind"] for c in self.commands], expected)
+                self.assertEqual(result["task"]["status"], "stale" if redirected else "completed", result)
+                if not redirected:
+                    self.assertEqual(self.commands[-1]["args"]["review"], "required")
 
     async def test_verified_new_note_editor_cannot_be_redirected_after_wait(self):
         self.s.active_app = "com.apple.Notes"
