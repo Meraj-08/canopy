@@ -1,0 +1,23 @@
+import CanopySpeech
+import Testing
+@testable import Canopy
+
+@MainActor
+struct WhisperSettingsTests {
+    @Test func explicitDownloadOnlyForTheChosenMissingModel() {
+        var state = SettingsContent(version: "", shortcuts: [], language: .india, whisperSize: "", keyCompanies: [])
+        state.permittedWhisper = [.base, .small]
+        state.whisperCopies = [.base]
+        guard case .prepareWhisper(.small, download: true)? = state.setupRequest(for: .small),
+              case .prepareWhisper(.base, download: false)? = state.setupRequest(for: .base)
+        else { Issue.record("Wrong model or download permission"); return }
+        #expect(state.setupRequest(for: .turbo) == nil)
+        state.activeWhisper = .base
+        #expect(state.setupRequest(for: .base) == nil)
+        state.whisperBusy = true
+        #expect(state.setupRequest(for: .small) == nil)
+        state.whisperBusy = false
+        state.canDownloadWhisper = false
+        #expect(state.setupRequest(for: .small) == nil)
+    }
+}

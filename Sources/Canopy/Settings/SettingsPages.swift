@@ -1,3 +1,4 @@
+import CanopySpeech
 import CanopyBrainClient
 import SwiftUI
 
@@ -125,11 +126,29 @@ extension SettingsScreen {
                     Text("Whisper (on this Mac)").tag(SettingsContent.Speech.whisper).disabled(!content.whisperInstalled)
                 }.labelsHidden().fixedSize()
             }
-            if !content.whisperInstalled {
+            if content.whisperBusy {
                 RowDivider()
-                SettingRow("Whisper", detail: "For Hindi, Hinglish and English") {
-                    if content.whisperBusy { Button("Cancel") { send(.cancelWhisper) }.accessibilityLabel("Cancel Whisper") }
-                    else { Button("Download Whisper (\(content.whisperSize))") { send(.downloadWhisper) }.disabled(!content.canDownloadWhisper) }
+                SettingRow("Preparing Whisper") {
+                    Button("Cancel") { send(.cancelWhisper) }.accessibilityLabel("Cancel Whisper")
+                }
+            } else if content.canDownloadWhisper {
+                RowDivider()
+                Text("Downloads come from Hugging Face. Canopy verifies and tests each model on this Mac before switching.")
+                    .font(.callout).foregroundStyle(.secondary)
+                ForEach(WhisperModel.allCases) { model in
+                    let size = model == .base ? content.whisperSize :
+                        ByteCountFormatter.string(fromByteCount: model.byteCount, countStyle: .file)
+                    SettingRow(model.title, detail: size) {
+                        if content.activeWhisper == model {
+                            Text("In use")
+                        } else if let request = content.setupRequest(for: model) {
+                            Button(content.whisperCopies.contains(model) ? "Verify and use" : "Download and use") {
+                                send(request)
+                            }.accessibilityLabel("Use " + model.title + " (" + size + ")")
+                        } else {
+                            Text("Blocked by launch settings")
+                        }
+                    }
                 }
             }
             RowDivider()

@@ -110,11 +110,13 @@ final class SettingsHost: ObservableObject {
         next.language = SettingsContent.Language(voice.selection.language)
         next.speech = switch voice.selection.provider { case .typing: .off; case .apple: .apple; case .whisper: .whisper }
         next.appleAvailable = voice.selection.language.onDevice
-        next.whisperInstalled = !voice.installed.isEmpty
+        next.whisperCopies = voice.installed
+        next.activeWhisper = voice.liveRoute() == nil ? nil : voice.selection.model
+        next.permittedWhisper = Set(WhisperModel.allCases.filter { voice.permitted(.whisper, model: $0) })
         next.whisperSize = ByteCountFormatter.string(fromByteCount: WhisperModel.base.byteCount, countStyle: .file)
         next.whisperBusy = voice.busy
         next.canDownloadWhisper = voice.helper != nil
-        next.voiceNote = voice.helper == nil && !next.whisperInstalled ? "This copy of Canopy came without the Whisper tool." : voice.status.isEmpty ? nil : voice.status
+        next.voiceNote = voice.helper == nil ? "This copy of Canopy came without the Whisper tool." : voice.status.isEmpty ? nil : voice.status
         if voice.showsMicrophoneChoice {
             next.microphones = voice.availableMicrophones.map {
                 SettingsContent.MicrophoneOption(id: $0.id, name: $0.name)
@@ -359,7 +361,8 @@ final class SettingsHost: ObservableObject {
         case .goOnline(let shown):
             if !session.confirmOnline(shown) { notice = "Your models changed, so nothing was turned on. Try again." }
             session.applyModelChangeWhenIdle()
-        case .downloadWhisper: session.voiceChoice.prepare(.base, download: true)
+        case let .prepareWhisper(model, download):
+            session.voiceChoice.prepare(model, download: download)
         case .cancelWhisper: session.voiceChoice.cancel()
         case .configureTools: sheet = .tools
         case .setObservation(let id, let allowed):
