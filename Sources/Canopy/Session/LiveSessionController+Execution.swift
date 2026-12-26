@@ -40,7 +40,7 @@ extension LiveSessionController {
         }
         let canShare = executor.actionFrameCheck(stream: stream)
         let updates = stream.observationUpdates()
-        watch.task = Task { [weak self, weak watch] in
+        watch.task = Task { [weak self, weak watch, conn] in
             guard await conn.supportsActionVision else { return }
             var probe = actionProbe
             var remaining = 4
