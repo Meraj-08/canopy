@@ -1,0 +1,263 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {active, probe} from "../extension/tab.mjs";
+
+const source = "https://library.example/docs/start";
+const destination = "https://library.example/docs/maps";
+const follow = {action: "follow", label: "Maps"};
+const read = {action: "read"};
+const scroll = {action: "scroll", label: "Maps"};
+
+// Synthetic DOM with identity, visibility, link resolution and readback.
+// Use the exact isolated-world function supplied to executeScript.
+function fixture(t) {
+  const win = {type: "normal", id: 3, focused: true, incognito: false};
+  const tab = {windowId: 3, id: 7, incognito: false, active: true, status: "complete", url: source};
+  const sent = [];
+  class Anchor {
+    href = destination;
+    innerText = "Maps";
+    childElementCount = 0;
+    localName = "a";
+    getAttribute(name) { if (name === "href") return this.href; }
+    hasAttribute() { return false; }
+    closest() { return null; }
+    checkVisibility() { return true; }
+    getBoundingClientRect() { return {left: 0, top: 0, right: 50, bottom: 50, width: 50, height: 50}; }
+    contains(el) { return this === el; }
+    scrollIntoView() { sent.push("scroll"); }
+    isConnected = true;
+  }
+  const node = new Anchor();
+  const nodes = [node];
+  const doc = {
+    title: "Library", designMode: "off", readyState: "complete", visibilityState: "visible",
+    contentType: "text/html", body: {innerText: "Library Maps"},
+    querySelectorAll: () => nodes, querySelector: () => null, elementFromPoint: () => nodes[0]
+  };
+  const location = {href: source, origin: new URL(source).origin, assign: url => sent.push(url)};
+  const browser = {top: null};
+  browser.top = browser;
+  Object.assign(globalThis, {
+    MutationObserver: class {
+      observe() {}
+      takeRecords() { return doc.changed ? [{}] : []; }
+      disconnect() {}
+    },
+    document: doc, window: browser, location, HTMLAnchorElement: Anchor, innerWidth: 200, innerHeight: 300
+  });
+  t.mock.timers.enable({apis: ["setTimeout"]});
+  t.after(() => {
+    for (const key of ["MutationObserver","window","document","location","HTMLAnchorElement","innerWidth","innerHeight","__canopyTabReview"])
+      delete globalThis[key];
+  });
+  let documentId = "30519c30-7536-4a81-bf10-510715c38d01";
+  let live = true;
+  const api = {
+    windows: {getCurrent: async () => win},
+    tabs: {query: async () => [tab]},
+    scripting: {executeScript: async ({target, world, func, args}) => {
+      assert.equal(target.tabId, tab.id);
+      assert.equal(world, "ISOLATED");
+      if (target.documentIds) assert.deepEqual(target.documentIds, [documentId]);
+      else assert.deepEqual(target.frameIds, [0]);
+      return [{frameId: 0, documentId, result: await func(...args)}];
+    }}
+  };
+  const initial = {window: 3, tab: 7, url: source};
+  function run(action, phase, bound = initial, deadline) {
+    return probe(api, action, bound, phase, "key", () => live, deadline);
+  }
+  return {win, tab, sent, node, nodes, doc, location, api, run, Anchor,
+    replace: () => { documentId = "aa73f370-03f4-463b-b2ed-384dcbd96920"; },
+    stop: () => { live = false; }};
+}
+
+test("only explicit activeTab, scripting and native messaging", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../extension/manifest.json", import.meta.url)));
+  assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "nativeMessaging"]);
+  assert.equal(manifest.incognito, "not_allowed");
+  for (const key of ["host_permissions", "content_scripts", "background", "externally_connectable"])
+    assert.equal(manifest[key], undefined);
+});
+
+test("only one focused, normal non-private tab with an exact HTTPS URL", async t => {
+  const f = fixture(t);
+  for (const [obj, changes] of [
+    [f.win, {focused: false, incognito: true, type: "popup", id: 8}],
+    [f.tab, {incognito: undefined, active: false, windowId: 10, pendingUrl: source, status: "loading"}]
+  ]) {
+    for (const [key, value] of Object.entries(changes)) {
+      const old = obj[key];
+      obj[key] = value;
+      await assert.rejects(active(f.api));
+      obj[key] = old;
+    }
+  }
+  for (const url of ["chrome://settings/", "http://host.example/", "https://127.0.0.1/",
+                     source + "?password=secret", "https://a:b@host.example/"]) {
+    f.tab.url = url;
+    await assert.rejects(active(f.api));
+  }
+});
+
+test("same-origin direct navigation consumes the exact target once without click", async t => {
+  const f = fixture(t);
+  const bound = await f.run(follow, "prepare");
+  assert.equal(bound.destination, destination);
+  assert.deepEqual(await f.run(follow, "approve", bound), bound);
+  assert.deepEqual(f.sent, []);
+  await f.run(follow, "dispatch", bound);
+  await assert.rejects(f.run(follow, "dispatch", bound));
+  assert.deepEqual(f.sent, [destination]);
+  f.replace();
+  f.tab.url = f.location.href = destination;
+  const landed = await f.run(follow, "landed", {window: 3, tab: 7, url: destination});
+  assert.notEqual(landed.document, bound.document);
+});
+
+for (const phase of ["approve", "dispatch"]) {
+  test("rejects identity, target, privacy and consent changes at " + phase, async t => {
+    for (const change of [
+      f => f.tab.id++, f => f.win.id = f.tab.windowId = 4, f => f.win.focused = false,
+      f => f.tab.incognito = true, f => f.win.incognito = true, f => f.replace(),
+      f => f.tab.url += "s", f => f.location.href += "s", f => f.doc.visibilityState = "hidden",
+      f => f.nodes.push(new f.Anchor()), f => f.nodes[0] = new f.Anchor(),
+      f => f.node.innerText = "Maps!", f => f.node.href += "s",
+      f => f.node.hasAttribute = name => name === "role", f => f.node.closest = () => ({}),
+      f => f.doc.querySelector = () => ({}), f => f.doc.title = "Verify you are human",
+      f => f.doc.body.innerText = "Password", f => f.stop()
+    ]) {
+      await t.test(change.toString(), async sub => {
+        const f = fixture(sub);
+        const bound = await f.run(follow, "prepare");
+        if (phase === "dispatch") await f.run(follow, "approve", bound);
+        change(f);
+        await assert.rejects(f.run(follow, phase, bound));
+        assert.deepEqual(f.sent, []);
+      });
+    }
+  });
+}
+
+test("no cross-site, non-document, ambiguous, hidden, framed or credential candidates", async t => {
+  const f = fixture(t);
+  for (const url of ["https://other.example/docs/next", "https://library.example:444/docs/next",
+                     "javascript:void(0)", destination + "?a=b", source, "https://library.example/delete"]) {
+    f.node.href = url;
+    await assert.rejects(f.run(follow, "prepare"));
+  }
+  f.node.href = destination;
+  f.node.checkVisibility = () => false;
+  await assert.rejects(f.run(follow, "prepare"));
+  f.doc.querySelector = selector => {
+    assert.match(selector, /input/);
+    assert.match(selector, /iframe/);
+    assert.match(selector, /form/);
+    return {};
+  };
+  await assert.rejects(f.run(read, "prepare"));
+});
+
+test("visible read returns display text only after dispatch, stale excerpt refused", async t => {
+  const f = fixture(t);
+  const bound = await f.run(read, "prepare");
+  assert.equal(JSON.stringify(bound).includes("Maps"), false);
+  await f.run(read, "approve", bound);
+  assert.equal(JSON.stringify(globalThis.__canopyTabReview).includes("Maps"), false);
+  f.doc.changed = true;
+  await assert.rejects(f.run(read, "dispatch", bound));
+  f.doc.changed = false;
+  f.nodes[0] = new f.Anchor();
+  await assert.rejects(f.run(read, "dispatch", bound));
+  f.nodes[0] = f.node;
+  f.node.innerText = "Delete everything";
+  await assert.rejects(f.run(read, "dispatch", bound));
+  const fresh = await f.run(read, "prepare");
+  await f.run(read, "approve", fresh);
+  assert.equal(await f.run(read, "dispatch", fresh), "Delete everything");
+  assert.deepEqual(f.sent, []);
+});
+
+test("scroll verifies heading and refuses expired or missing script acknowledgement", async t => {
+  const f = fixture(t);
+  const bound = await f.run(scroll, "prepare");
+  await f.run(scroll, "approve", bound);
+  await assert.rejects(f.run(scroll, "dispatch", bound, Date.now() - 1));
+  await f.run(scroll, "dispatch", bound);
+  assert.deepEqual(f.sent, ["scroll"]);
+  f.api.scripting.executeScript = async () => [{frameId: 0, documentId: bound.document, result: null}];
+  await assert.rejects(f.run(scroll, "dispatch", bound));
+});
+
+for (const mode of ["read", "navigate", "stop", "changed", "disconnect"]) {
+  test("popup handshake · " + mode, async t => {
+    const f = fixture(t);
+    const fields = {code: {value: "ABCDEFGH2345"}, approve: {hidden: true}};
+    f.doc.getElementById = id => fields[id] ??= {};
+    const messages = [];
+    let deliver, disconnect, disconnected = false;
+    const port = {
+      onMessage: {addListener: cb => { deliver = cb; }},
+      onDisconnect: {addListener: cb => { disconnect = cb; }},
+      postMessage(message) { messages.push(message); },
+      disconnect() { disconnected = true; }
+    };
+    f.api.runtime = {connectNative(name) {
+      assert.equal(name, "dev.canopy.tab");
+      return port;
+    }};
+    f.api.tabs.get = async () => {
+      f.tab.url = f.location.href = destination;
+      f.replace();
+      return f.tab;
+    };
+    globalThis.chrome = f.api;
+    t.after(() => { delete globalThis.chrome; });
+    async function flush(until = () => true) {
+      for (let turn = 0; turn < 1000; turn++) {
+        await new Promise(resolve => setImmediate(resolve));
+        if (until()) return;
+      }
+      assert.fail("popup did not finish");
+    }
+    await import("../extension/popup.mjs?" + mode);
+    fields.pair.onsubmit({preventDefault() {}});
+    await flush();
+    assert.deepEqual(messages[0], {phase: "pair", code: "ABCDEFGH2345", binding: {window: 3, tab: 7, url: source}});
+    deliver({phase: "inspect", request: mode === "read" ? read : follow});
+    await flush(() => messages.length === 2);
+    assert.equal(messages[1].phase, "prepare");
+    assert.equal(fields.approve.hidden, true);
+    deliver({phase: "review", ticket: "unique"});
+    await flush();
+    assert.equal(fields.approve.hidden, false);
+    assert.match(fields.review.textContent, /Window 3 · Tab 7/);
+    assert.ok(fields.review.textContent.includes(source));
+    if (mode !== "read") assert.ok(fields.review.textContent.includes(destination));
+    assert.deepEqual(f.sent, []);
+    fields.approve.onclick();
+    await flush(() => messages.length === 3);
+    assert.deepEqual(messages[2], {phase: "approve", binding: messages[1].binding, ticket: "unique"});
+    if (mode === "stop") fields.stop.onclick();
+    if (mode === "disconnect") disconnect();
+    if (mode === "changed") f.node.href += "x";
+    deliver({phase: "dispatch"});
+    await flush(() => disconnected || messages.length === 4);
+    if (mode === "navigate" || mode === "read") {
+      assert.equal(messages[3].phase, "result");
+      if (mode === "navigate") {
+        assert.deepEqual(f.sent, [destination]);
+        assert.equal(messages[3].binding.url, destination);
+      } else assert.equal(messages[3].excerpt, "Maps");
+      deliver({phase: "done"});
+      await flush();
+    } else {
+      assert.equal(messages.length, 3);
+      assert.deepEqual(f.sent, []);
+    }
+    assert.ok(disconnected);
+    assert.equal(fields.review.textContent, "");
+  });
+}

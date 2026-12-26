@@ -3,7 +3,7 @@ import SwiftUI
 
 @MainActor
 private final class BrowserTaskSelection: ObservableObject {
-    enum Pane { case video, navigation, forms }
+    enum Pane { case video, navigation, forms, chrome }
     @Published var pane = Pane.video
 }
 
@@ -36,11 +36,18 @@ struct BrowserTaskView: View {
                 Text("Video lookup").tag(BrowserTaskSelection.Pane.video)
                 Text("Navigate").tag(BrowserTaskSelection.Pane.navigation)
                 Text("Form").tag(BrowserTaskSelection.Pane.forms)
+                Text("Chrome tab").tag(BrowserTaskSelection.Pane.chrome)
             }.pickerStyle(.segmented).padding(.horizontal)
             if selection.pane == .video {
                 VideoLookupView()
             } else if !canUseBrowser {
                 Text("Browser actions require an idle, non-private Act session with pointer control enabled.").padding()
+            } else if selection.pane == .chrome {
+                let generation = session.generation
+                ChromeTabView(draft: session.draft.reviewingVoice
+                    ? .reviewedTranscript(session.draft.text) : .text(session.draft.text)) {
+                    session.generation == generation && canUseBrowser && selection.pane == .chrome
+                }.id(generation)
             } else if selection.pane == .navigation {
                 let generation = session.generation
                 BrowserWorkflowView(draft: session.draft.text, reviewedTranscript: session.draft.reviewingVoice) {

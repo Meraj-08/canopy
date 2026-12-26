@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Canopy tab",
+  "version": "1.0.0",
+  "minimum_chrome_version": "112",
+  "incognito": "not_allowed",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "action": { "default_popup": "popup.html" }
+}

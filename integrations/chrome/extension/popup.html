@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Canopy tab</title>
+<style>
+  body { width: 355px; margin: 18px; font: 14px/1.5 system-ui; color-scheme: light dark; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  input, button { padding: 6px; margin: 4px 2px; }
+</style>
+<strong>Canopy · One Chrome action</strong>
+<p id="status">Use a normal tab with public content. Enter the code from Browser lookup → Chrome tab.</p>
+<form id="pair">
+  <input id="code" aria-label="One-use code" type="password" maxlength="12" autocomplete="off" required>
+  <button>Review</button>
+</form>
+<pre id="review"></pre>
+<button id="approve" hidden>Approve once</button>
+<button id="stop">Stop</button>
+<script type="module" src="popup.mjs"></script>
