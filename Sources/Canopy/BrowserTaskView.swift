@@ -3,7 +3,8 @@ import SwiftUI
 
 @MainActor
 private final class BrowserTaskSelection: ObservableObject {
-    @Published var forms = false
+    enum Pane { case video, navigation, forms }
+    @Published var pane = Pane.video
 }
 
 /// Presented only from the workspace's explicit Browser lookup action.
@@ -15,14 +16,14 @@ struct BrowserTaskView: View {
     let busy: Bool
     @StateObject private var selection = BrowserTaskSelection()
 
-    private var canUseForms: Bool {
+    private var canUseBrowser: Bool {
         !isPrivate && !session.conversations.isPrivate && !busy && session.canRecord && !session.external && session.activeMode == .drive
             && session.preferences.effective.driveConsent && session.grant == nil
     }
 
     private func formPane(root: URL, generation: Int) -> BrowserFormView? {
         try? BrowserFormView(root: root) {
-            session.generation == generation && canUseForms
+            session.generation == generation && canUseBrowser
         }
     }
 
@@ -31,14 +32,20 @@ struct BrowserTaskView: View {
             Button("Done") { dismiss() }
                 .keyboardShortcut(.cancelAction)
                 .padding([.top, .trailing], 18)
-            Picker("Task", selection: $selection.forms) {
-                Text("Video lookup").tag(false)
-                Text("Form").tag(true)
+            Picker("Task", selection: $selection.pane) {
+                Text("Video lookup").tag(BrowserTaskSelection.Pane.video)
+                Text("Navigate").tag(BrowserTaskSelection.Pane.navigation)
+                Text("Form").tag(BrowserTaskSelection.Pane.forms)
             }.pickerStyle(.segmented).padding(.horizontal)
-            if !selection.forms {
+            if selection.pane == .video {
                 VideoLookupView()
-            } else if !canUseForms {
-                Text("Forms require an idle, non-private Act session with pointer control enabled.").padding()
+            } else if !canUseBrowser {
+                Text("Browser actions require an idle, non-private Act session with pointer control enabled.").padding()
+            } else if selection.pane == .navigation {
+                let generation = session.generation
+                BrowserWorkflowView(draft: session.draft.text, reviewedTranscript: session.draft.reviewingVoice) {
+                    session.generation == generation && canUseBrowser && selection.pane == .navigation
+                }.id(generation)
             } else if let root = LiveSessionController.locateRepoRoot(),
                       let pane = formPane(root: root, generation: session.generation) {
                 pane.id(session.generation)

@@ -76,7 +76,8 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var allowedMainFrame: URL?
     private var mainFramePermit = false
     private let scopedVideoLookup: Bool
-    private var scopedNavigation: Bool { scopedVideoLookup || target == .form }
+    private var scopedNavigation: Bool { snapshots != nil || scopedVideoLookup || target == .form }
+    private let snapshots: BrowserSnapshotLoader?
     private let loadRequest: (WKWebView, URLRequest) -> WKNavigation?
     private var readyWaiters: [(id: UUID, continuation: CheckedContinuation<PageReadyOutcome, Never>)] = []
     private var webObservations: [NSKeyValueObservation] = []
@@ -373,7 +374,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
               !rawHref.contains("/../"), !rawHref.contains("/./"),
               let destination = URL(string: rawHref, relativeTo: source)?.absoluteURL,
               destination.absoluteString == resolvedHref,
-              WebTarget.permitted(destination) else {
+              snapshots?.permits(destination) ?? WebTarget.permitted(destination) else {
             throw NamedLinkError.unsafe
         }
         if let allowedHosts, let host = destination.host?.lowercased(), !allowedHosts.contains(host) {
@@ -432,6 +433,10 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
         const target = leaves[0];
         target.scrollIntoView({ behavior: 'instant', block: 'center' });
+        const rect = target.getBoundingClientRect();
+        if (rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) {
+          throw new Error('Section outside viewport');
+        }
         const afterY = window.scrollY || 0;
         return JSON.stringify({ url: location.href, title: document.title || '', challenge: false, count: 1, matched: (target.innerText || '').trim(), beforeY, afterY });
         """#
@@ -649,6 +654,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         windowID: UInt32 = 0,
         isPrivateOrIncognito: Bool = false,
         scopedVideoLookup: Bool = false,
+        snapshots: BrowserSnapshotLoader? = nil,
         loadRequest: @escaping (WKWebView, URLRequest) -> WKNavigation? = { $0.load($1) }
     ) {
         self.target = target
@@ -658,18 +664,11 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         self.isPrivateOrIncognito = isPrivateOrIncognito
         self.scopedVideoLookup = scopedVideoLookup
         self.search = target.seed
+        self.snapshots = snapshots
         self.loadRequest = loadRequest
     }
 
-    func open(_ url: URL?) {
-        clearVideo()
-        guard let url, WebTarget.permitted(url),
-              !scopedVideoLookup || (target == .video &&
-                (url == WebTarget.video.destination(search) || VideoResult.watchURL(url.absoluteString) == url))
-        else {
-            error = "Use a valid search or HTTPS link."
-            return
-        }
+    func prepareView() -> WKWebView {
         let view: WKWebView
         if let page { view = page }
         else {
@@ -677,6 +676,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             configuration.websiteDataStore = .nonPersistent()
             configuration.mediaTypesRequiringUserActionForPlayback = .all
             configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+            if snapshots != nil { configuration.defaultWebpagePreferences.allowsContentJavaScript = false }
             view = WKWebView(frame: .zero, configuration: configuration)
             view.navigationDelegate = self
             view.uiDelegate = self
@@ -701,6 +701,19 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             ]
             page = view
         }
+        return view
+    }
+
+    func open(_ url: URL?) {
+        clearVideo()
+        guard let url, snapshots?.permits(url) ?? WebTarget.permitted(url),
+              !scopedVideoLookup || (target == .video &&
+                (url == WebTarget.video.destination(search) || VideoResult.watchURL(url.absoluteString) == url))
+        else {
+            error = "Use a valid search or HTTPS link."
+            return
+        }
+        let view = prepareView()
         invalidateEvidence()
         resolveReadyWaiters(.cancelled)
         loading = true
@@ -710,7 +723,11 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         navigationID = UUID()
         allowedMainFrame = url
         mainFramePermit = scopedNavigation
-        requested = loadRequest(view, URLRequest(url: url, timeoutInterval: 35))
+        if let snapshots {
+            requested = snapshots.render(url, in: view)
+        } else {
+            requested = loadRequest(view, URLRequest(url: url, timeoutInterval: 35))
+        }
         if requested == nil {
             relinquish()
             loading = false
@@ -902,6 +919,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard navigation === requested else { return }
+        if snapshots != nil { mainFramePermit = false }
         location = webView.url
         canGoBack = webView.canGoBack
     }
