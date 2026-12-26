@@ -242,13 +242,20 @@ enum GeneralAction {
         if case .abandoned(let reason) = delivery, !asked, !Task.isCancelled, authority.activeRevision == turn {
             return .dispatched(reason, changed: false)
         }
-        let deadline = ContinuousClock.now + timing.settle
+        let written = ContinuousClock.now
+        let deadline = written + timing.settle
         var changed = false
+        var response: Double?
         while !Task.isCancelled, authority.activeRevision == turn {
-            switch effect() {
+            let seen = effect()
+            if seen != .none, response == nil { response = (ContinuousClock.now - written) / .milliseconds(1) }
+            switch seen {
             case .verified(let proof):
                 guard authority.activeRevision == turn, !Task.isCancelled else { break }
-                return .success(proof)
+                var result = DesktopResult.success(proof)
+                result.appResponseMs = response
+                return result
+            // The first change can be only a highlight. Keep the full wait for the app's real result.
             case .changed: changed = true
             case .none: break
             }
@@ -264,7 +271,11 @@ enum GeneralAction {
             return .failure("The app did not confirm the input. Check the app before continuing.")
         }
         if requireVerification { return .failure("Could not verify the edit. Check the app before continuing.") }
-        if changed { return .dispatched(evidence + " The app changed. The result is not verified.", changed: true) }
+        if changed {
+            var result = DesktopResult.dispatched(evidence + " The app changed. The result is not verified.", changed: true)
+            result.appResponseMs = response
+            return result
+        }
         // Silence after a reversible input is harmless. Silence after a send,
         // or a deletion is not, so the task stops there.
         guard !asked else {

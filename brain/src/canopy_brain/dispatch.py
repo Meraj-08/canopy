@@ -118,6 +118,9 @@ class DesktopDispatch:
                 "retryable": certainty == DispatchCertainty.NOT_SENT and data.get("retryable") is True,
                 "dispatch_certainty": certainty,
             })
+        # Measured by the Mac on its own clock, from sending the input to first seeing a change.
+        seen = data.get("app_response_ms")
+        timing = {"app_response_ms": float(seen)} if type(seen) in (int, float) and 0 <= seen <= 60_000 else {}
         approval = {"approved": True} if general and (
             data.get("approved") is True or command.get("args", {}).get("review") == "required") else {}
         if certainty == DispatchCertainty.DISPATCHED:
@@ -127,7 +130,7 @@ class DesktopDispatch:
                 return {"ok": False, "status": "unverified", "reason": "Inconsistent desktop result",
                         "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
             return self._screen_feedback({
-                **approval, "ok": True, "status": "dispatched", "evidence": evidence,
+                **approval, **timing, "ok": True, "status": "dispatched", "evidence": evidence,
                 "change_observed": changed, "dispatch_certainty": DispatchCertainty.DISPATCHED,
             })
         if gesture and (certainty != DispatchCertainty.OBSERVED_EFFECT
@@ -150,7 +153,7 @@ class DesktopDispatch:
             return {"ok": False, "status": "unverified", "reason": "Missing desktop evidence",
                     "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         return self._screen_feedback({
-            **approval, "ok": True, "status": "verified", "evidence": evidence,
+            **approval, **timing, "ok": True, "status": "verified", "evidence": evidence,
             "dispatch_certainty": (DispatchCertainty.NOT_SENT if certainty == DispatchCertainty.NOT_SENT
                                    else DispatchCertainty.OBSERVED_EFFECT),
         })
