@@ -3957,6 +3957,15 @@ public final class DesktopActionExecutor {
             }, evidence: "Clicked the approved point once.")
     }
 
+    // worksBehind permits a menu route without activation. It says nothing
+    // about which app and window actually have focus when we check the risk.
+    func requestedViewIsForeground<Window: Equatable>(
+        mode: BrainExecutionMode, active: Bool, pid: pid_t, frontmost: pid_t?,
+        window: Window, focused: Window?
+    ) -> Bool {
+        generalActions && mode == .drive && active && frontmost == pid && focused == window
+    }
+
     private func menuGeneral(_ action: DesktopAction, in context: GeneralContext,
                              request: QuietMenu.RequestedView?) async -> DesktopResult {
         guard action.element == nil, let section = action.args.target, let item = action.args.value else {
@@ -3994,9 +4003,8 @@ public final class DesktopActionExecutor {
         }
         let label = command.rawLabel, identity = binding
         let view = request.flatMap { candidate in
-            generalActions && context.mode == .drive && !context.behind && !context.repeated &&
-                context.bundle == "com.apple.Preview" && parents.isEmpty && candidate.matches(action) &&
-                label == item ? candidate : nil
+            !context.repeated && context.bundle == "com.apple.Preview" && parents.isEmpty &&
+                candidate.matches(action) && label == item ? candidate : nil
         }
         func viewItem(_ view: QuietMenu.RequestedView, after: Bool) -> AXUIElement? {
             var owner: pid_t = 0
@@ -4011,10 +4019,18 @@ public final class DesktopActionExecutor {
                   owner == context.target.processIdentifier else { return nil }
             return entries[index]
         }
+        func viewInFront() -> Bool {
+            // AX may block. Recheck the active process after the window read.
+            let focused = context.root.element(kAXFocusedWindowAttribute)
+            return requestedViewIsForeground(
+                mode: context.mode, active: context.target.isActive, pid: context.target.processIdentifier,
+                frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                window: context.window, focused: focused)
+        }
         func currentView() -> QuietMenu.RequestedView? {
             guard let view, !hasSensitiveContent,
                   view.current(observation: binding, revision: context.authority.activeRevision),
-                  viewItem(view, after: false) == command else { return nil }
+                  viewItem(view, after: false) == command, viewInFront() else { return nil }
             return view
         }
         let inverse = AXPresentationPolicy.inverseMenu(section: section, item: label)
@@ -4082,7 +4098,7 @@ public final class DesktopActionExecutor {
             recheck: reviewed, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
             ready: { context.stillCurrent() && selectionMatches() }, requireVerification: !generalActions || quietView != nil,
             requestDeadline: quietView?.deadline,
-            grounded: { opening.grounded(context.groundedWindows()) },
+            grounded: { opening.grounded(context.groundedWindows()) && (quietView == nil || viewInFront()) },
             openedWindow: { context.openedWindow(opening) }, write: {
                 pressed = Date()
                 return command.pressOnce()

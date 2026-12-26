@@ -12,11 +12,18 @@ struct RoutineApprovalTests {
         return item
     }
 
+    private struct Focus {
+        var active = true
+        var frontmost: pid_t? = 42
+        var focused: Int? = 1
+    }
+
     // Use the real confirmation and dispatch boundary with disposable in-memory effects.
     private func replay(_ item: RiskControl, signed: Bool = true, clear: Bool = true,
                         allow: Bool = false, moved: Bool = false,
                         request: QuietMenu.RequestedView? = nil, flagged: Bool = false,
                         repeated: Bool = false, stop: Bool = false,
+                        worksBehind: Bool = false, focus: Focus = Focus(), afterReady: Focus? = nil,
                         deadline: ContinuousClock.Instant? = nil) async throws -> (questions: Int, writes: Int) {
         let gate = LiveExecutionAuthority(mode: .drive)
         let admitted = gate.admit(startMonitor: { { true } })
@@ -32,11 +39,18 @@ struct RoutineApprovalTests {
             ]]
         let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
         try #require(gate.beginCommand(revision: #require(gate.activeRevision), expiresAt: now + 60))
-        var live = item
+        let executor = DesktopActionExecutor(ownerToken: "fixture", authority: gate)
+        executor.generalActions = true
+        executor.worksBehind = worksBehind
+        var live = item, currentFocus = focus
+        func inFront() -> Bool {
+            executor.requestedViewIsForeground(mode: gate.mode, active: currentFocus.active, pid: 42,
+                                               frontmost: currentFocus.frontmost, window: 1, focused: currentFocus.focused)
+        }
         func risk() -> ActionRisk {
             GeneralAction.recheck(item, live) {
                 QuietMenu.risk($0, parents: $0.menuParents, appleSigned: signed, windowClear: clear, privateFolder: false,
-                               requestedView: request?.matches(action) == true ? request : nil)
+                               requestedView: request?.matches(action) == true && inFront() ? request : nil)
             }
         }
         var questions = 0, writes = 0
@@ -44,6 +58,7 @@ struct RoutineApprovalTests {
             confirm: { _ in questions += 1; return allow }, current: { true }, recheck: risk,
             ready: {
                 if stop { gate.revoke() }
+                if let afterReady { currentFocus = afterReady }
                 if moved { live.label = "Delete" }
                 return true
             }, requestDeadline: deadline, write: { writes += 1; return .delivered }, effect: { .verified("Fixture changed") }, evidence: "")
@@ -68,6 +83,23 @@ struct RoutineApprovalTests {
         pending.bind(request, grantID: grant)
         #expect(pending.take(grantID: grant)?.label == request.label)
         #expect(pending.take(grantID: grant) == nil)
+    }
+
+    @Test func typedDriveChecksPreviewFocusEvenWhenMenusCanWorkBehind() async throws {
+        #expect(FrontStep.need(.init(route: .menu)) == .none)
+        for label in ["Show Markup Toolbar", "Hide Markup Toolbar"] {
+            let item = menu("com.apple.Preview", "View", label)
+            let request = try #require(QuietMenu.RequestedView(label, observation: UUID(), revision: 1))
+            let front = try await replay(item, request: request, worksBehind: true)
+            #expect(front.questions == 0 && front.writes == 1)
+            for lost in [Focus(active: false), Focus(frontmost: 43), Focus(frontmost: nil),
+                         Focus(focused: 2), Focus(focused: nil)] {
+                let behind = try await replay(item, request: request, worksBehind: true, focus: lost)
+                #expect(behind.questions == 1 && behind.writes == 0)
+                let drift = try await replay(item, request: request, worksBehind: true, afterReady: lost)
+                #expect(drift.questions == 0 && drift.writes == 0)
+            }
+        }
     }
 
     @Test func requestedViewBudget() async throws {
