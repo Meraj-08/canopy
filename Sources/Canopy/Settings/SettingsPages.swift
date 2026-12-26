@@ -1,5 +1,16 @@
+import CanopySpeech
 import CanopyBrainClient
 import SwiftUI
+
+struct WhisperSetupLabel {
+    let action: String
+    let accessibility: String
+
+    init(model: WhisperModel, size: String, download: Bool) {
+        action = download ? "Download and use" : "Verify and use"
+        accessibility = action + " " + model.title + " (" + size + ")"
+    }
+}
 
 extension SettingsScreen {
     @ViewBuilder var general: some View {
@@ -125,11 +136,30 @@ extension SettingsScreen {
                     Text("Whisper (on this Mac)").tag(SettingsContent.Speech.whisper).disabled(!content.whisperInstalled)
                 }.labelsHidden().fixedSize()
             }
-            if !content.whisperInstalled {
+            if content.whisperBusy {
                 RowDivider()
-                SettingRow("Whisper", detail: "For Hindi, Hinglish and English") {
-                    if content.whisperBusy { Button("Cancel") { send(.cancelWhisper) }.accessibilityLabel("Cancel Whisper") }
-                    else { Button("Download Whisper (\(content.whisperSize))") { send(.downloadWhisper) }.disabled(!content.canDownloadWhisper) }
+                SettingRow("Preparing Whisper") {
+                    Button("Cancel") { send(.cancelWhisper) }.accessibilityLabel("Cancel Whisper")
+                }
+            } else if content.canDownloadWhisper {
+                RowDivider()
+                Text("Downloads come from Hugging Face. Canopy verifies and tests each model on this Mac before switching.")
+                    .font(.callout).foregroundStyle(.secondary)
+                ForEach(WhisperModel.allCases) { model in
+                    let size = model == .base ? content.whisperSize :
+                        ByteCountFormatter.string(fromByteCount: model.byteCount, countStyle: .file)
+                    SettingRow(model.title, detail: size) {
+                        if content.activeWhisper == model {
+                            Text("In use")
+                        } else if case let .prepareWhisper(selected, download)? = content.setupRequest(for: model) {
+                            let label = WhisperSetupLabel(model: selected, size: size, download: download)
+                            Button(label.action) {
+                                send(.prepareWhisper(selected, download: download))
+                            }.accessibilityLabel(label.accessibility)
+                        } else {
+                            Text("Blocked by launch settings")
+                        }
+                    }
                 }
             }
             RowDivider()

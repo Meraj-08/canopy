@@ -1,3 +1,4 @@
+import CanopySpeech
 import CanopyBrainClient
 import SwiftUI
 
@@ -72,7 +73,16 @@ struct SettingsContent {
     var steady = false
     var speech = Speech.off
     var appleAvailable = false
-    var whisperInstalled = false
+    var whisperCopies: Set<WhisperModel> = []
+    var whisperInstalled: Bool { !whisperCopies.isEmpty }
+    var activeWhisper: WhisperModel?
+    var permittedWhisper: Set<WhisperModel> = []
+
+    func setupRequest(for model: WhisperModel) -> SettingsRequest? {
+        guard canDownloadWhisper, !whisperBusy, activeWhisper != model,
+              permittedWhisper.contains(model) else { return nil }
+        return .prepareWhisper(model, download: !whisperCopies.contains(model))
+    }
     var holdToTalk = false
     struct MicrophoneOption: Identifiable, Equatable {
         let id: String
@@ -221,7 +231,7 @@ enum SettingsRequest {
     case addNote, editNote(String), clearNotes, clearKeys, removeKey(String), removePlan(String), signOut(ModelAccountCheck)
     case refresh, check(ModelRow), signIn(ModelRow), help(ModelRow), getOllama, stopPlan, chooseAnotherModel
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
-    case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), downloadWhisper, cancelWhisper, configureTools, previewReport, activity, restart
+    case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), prepareWhisper(WhisperModel, download: Bool), cancelWhisper, configureTools, previewReport, activity, restart
     case setObservation(UUID, Bool), revokeObservation(UUID)
     case openPermission(CanopyPermission), revokeScreenPermission, openHelp, checkUpdates, openRelease
 }
