@@ -1,6 +1,7 @@
 #if DEBUG
 import ApplicationServices
 @testable import CanopyBrainClient
+import CanopyOverlay
 import CoreVideo
 import CryptoKit
 import Foundation
@@ -257,6 +258,74 @@ struct ContinuousVisionSessionTests {
             #expect(!pump.isActive && fixture.session.visionPump == nil && fixture.session.frameProbe == nil)
             #expect(try fixture.pictures() == Array(fixture.shown.prefix(1)))
             #expect(try !fixture.log().contains { $0.type == "media.frame.meta" })
+        }
+    }
+
+    /// The controller answers such a step without executing it. The second look needs a real window.
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func pointerStepsDecidedFromAReplacedPictureAreSuperseded() async throws {
+        try await withFixture { fixture in
+            try await fixture.start()
+            let session = fixture.session
+            let seen = Int(try #require(session.frameProbe?.sequence))
+            func step(_ kind: String, frame: Int) throws -> DesktopAction {
+                try JSONDecoder().decode(DesktopAction.self, from: Data("""
+                {"cmd_id":"c1","kind":"\(kind)","args":{"canvas_op":"handwriting","x":5,"y":5,"dx":60,"dy":40,"value":"Hi"},
+                 "permit":{"permit_id":"p","session_id":"s","cmd_id":"c1","target_app":"com.example.app",
+                           "frame_seq":\(frame),"issued_at":0,"expires_at":0,"signature":""}}
+                """.utf8))
+            }
+            let pointerSteps = ["canvas", "visual_act", "cross_drag"]
+            for kind in pointerSteps { #expect(try !session.visualPlanSuperseded(step(kind, frame: seen))) }
+            // Changed, but the pump may not send it yet.
+            try await fixture.show(120)
+            for kind in pointerSteps { #expect(try session.visualPlanSuperseded(step(kind, frame: seen))) }
+            #expect(try !session.visualPlanSuperseded(step("canvas", frame: seen + 7)))
+            #expect(try !session.visualPlanSuperseded(step("inspect", frame: seen)))
+            // A correction is not a changed picture. Its own fence stops the step.
+            session.beginLiveCorrection(on: try #require(session.connection))
+            #expect(try !session.visualPlanSuperseded(step("canvas", frame: seen)))
+            #expect(session.authority?.lastWriteTimestamp == nil)
+        }
+    }
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
+          .timeLimit(.minutes(2)))
+    func aCorrectionEndsPicturesAndInk() async throws {
+        try await withFixture { fixture in
+            try await fixture.start()
+            let session = fixture.session
+            let pump = try #require(session.visionPump)
+            @MainActor func mark() {
+                session.annotationStore.add(ScreenAnnotation(id: "ink", kind: .pen, rect: CGRect(x: 0, y: 0, width: 9, height: 9),
+                                                             strokes: [[.zero, CGPoint(x: 1, y: 1)]]))
+            }
+            mark()
+            #expect(!session.annotationStore.items.isEmpty)
+            try await fixture.show(120)
+            try await fixture.until("the later picture is bound") { pump.acceptedCount == 1 }
+            #expect(session.annotationStore.items.isEmpty, "Ink from the old picture stayed")
+            let bound = session.frameProbe?.sequence
+
+            // A reply that crosses the start of a correction binds nothing.
+            session.correctionPhase = .draining
+            try await fixture.show(230)
+            try await fixture.until("the crossing picture is sent") { try fixture.pictures().count == 3 }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(pump.acceptedCount == 1 && session.frameProbe?.sequence == bound)
+            session.correctionPhase = .idle
+
+            mark()
+            #expect(session.handleLiveCorrection("Pause", mode: .drive) == .handled)
+            #expect(!pump.isActive && session.visionPump == nil && session.frameProbe == nil)
+            #expect(session.windowStream == nil && !fixture.stream.isStreaming)
+            #expect(session.annotationStore.items.isEmpty)
+            try await fixture.until("the pause is confirmed") { session.correctionPhase != .draining }
+            try await fixture.show(60)
+            try await Task.sleep(for: VisionFramePump.interval * 2)
+            #expect(try fixture.pictures() == Array(fixture.shown.prefix(3)))
+            #expect(session.authority?.lastWriteTimestamp == nil)
         }
     }
 

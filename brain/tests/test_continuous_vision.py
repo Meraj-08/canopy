@@ -197,6 +197,20 @@ class LaterFramesReachTheModel(VisionFixture):
         self.assertEqual(prompt["feedback"][-1]["status"], "superseded")
         self.assertIn("Decide again from the current image", prompt["feedback"][-1]["evidence"])
 
+    async def test_handwriting_is_decided_again_from_the_newest_picture(self):
+        old, new = ('canvas handwriting 80 100 380 240 "Hi"', 'canvas handwriting 90 110 390 250 "Hi"')
+        self.decide = lambda shown: new if shown[-1] == jpeg("moved") else old
+        self.release.clear()
+        await self.begin("Write Hi on the canvas")
+        await asyncio.wait_for(self.arrived.wait(), 3)
+        self.assertIsNone(await self.later(2, "moved", 1))
+        self.release.set()
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["args"], {"canvas_op": "handwriting", "x": 90, "y": 110, "dx": 390, "dy": 250,
+                                          "value": "Hi", "review": "required"})
+        self.assertEqual(action["permit"]["frame_seq"], 2)
+        self.assertEqual(len(self.bodies), 2)
+
     async def test_a_window_that_never_settles_stops_after_a_bounded_number_of_plans(self):
         self.decide = lambda shown: "ax_press #1"
 
@@ -408,6 +422,21 @@ class LaterFrameAdmission(VisionFixture):
         await self.settle(lambda: not self.session.planner_producers)
         self.assertEqual((len(self.session.vision), self.session.latest_frame_jpeg), (0, None))
         self.assertEqual(len(self.bodies), 1)
+
+    async def test_a_correction_pause_erases_pictures_and_refuses_later_ones(self):
+        self.decide = lambda shown: "wait 1500"
+        await self.begin()
+        await asyncio.wait_for(self.arrived.wait(), 3)
+        self.assertIsNone(await self.later(2, "second", 1))
+        self.assertEqual(len(self.session.vision), 2)
+        self.submit("task.pause")
+        await self.read("task.paused")
+        self.assertEqual((len(self.session.vision), self.session.latest_frame_jpeg), (0, None))
+        self.later_frame(3, "third", 2)
+        await self.settle(self.socket.inbox.empty)
+        await asyncio.sleep(0.05)
+        self.assertEqual((len(self.session.vision), self.session.latest_frame_jpeg), (0, None))
+        self.assertNotIn("media.frame.ack", [e.type for e in self.socket.sent._queue])
 
     async def test_pictures_stay_here_when_the_company_may_not_have_them(self):
         await self.connect()
