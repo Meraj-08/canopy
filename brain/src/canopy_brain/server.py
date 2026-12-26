@@ -2880,7 +2880,9 @@ class CanopyBrainServer:
             return None
 
         async def settled_correction(text: str, context: VoiceContext) -> bool:
-            if stroke_command is not None:
+            # While awaiting the first write, the Mac can pause after speech onset.
+            # Route that final through the ordinary paused correction checks below.
+            if stroke_command is not None and not correction_paused:
                 # Consume a late final even if the original action has finished. It must
                 # never become another desktop request or change a subsequent drawing.
                 if stroke_command != drawing_command():

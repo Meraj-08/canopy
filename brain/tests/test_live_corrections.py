@@ -134,6 +134,19 @@ class TestLiveCorrections(VoiceSessionFixture):
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
         self.assertEqual((await self.read("live.state")).data["state"], "stopped")
 
+    async def test_drawing_paused_before_first_write_delivers_final_as_correction(self):
+        await self.start_drawing()
+        self.feed(1, SPEECH)
+        self.assertEqual((await self.read("live.stroke")).data, {"cmd_id": "a", "seq": 1})
+        # The Mac is awaiting approval and has no stroke plan to revise yet.
+        self.submit("task.pause")
+        await self.read("task.pausing")
+        await self.read("task.paused")
+        self.stt.canned_text = "Canopy, actually draw a cat"
+        self.feed(2, bytes(26 * 960))
+        self.assertEqual((await self.read("live.correction")).data, {"text": self.stt.canned_text})
+        self.assertTrue(self.socket.sent.empty())
+
     async def test_late_handwriting_final_does_not_retarget_next_command(self):
         await self.start_drawing("handwriting")
         self.feed(1, SPEECH)
