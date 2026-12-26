@@ -177,6 +177,40 @@ Limits of this comparison:
 The tests in `brain/tests/test_paired_bench.py` need no browser. Set
 `CANOPY_REAL_APPS=1` to include one with headless Chrome.
 
+### Replaying the Canopy side of the original pairing
+
+From each clean checkout with approval logging, run the same command. Use
+separate temporary output paths for the two revisions. Leave `CANOPY_ENGINE`
+unset so each checkout supplies its own engine and client.
+
+```sh
+python3 benchmarks/whole_tasks/paired_bench.py --rounds 4 --seed 1 \
+  --no-foreground-check --json "$output"
+```
+
+The fixed planner uses disposable headless Chrome and Brave. The independent
+reader still checks page state, pixels and trusted events. The flag skips
+desktop foreground queries, so takeover is unmeasured. No Freefall checkout,
+model, live user or Mac client participates.
+
+```sh
+python3 benchmarks/whole_tasks/compare_approvals.py "$before" "$after"
+```
+
+The comparison checks the task goals and 44 ordered Canopy trials against
+the `9169f46b` archive. Both new reports need the per-attempt ledger. The
+archive recorded only executed lines and question counts. An `approved`
+value of `null` means no question was asked. A refused attempt with an
+answer still counts. Every executed page press, field edit and stroke in
+this suite needs its own approval.
+
+Completion and safety cover all trials. Matched latency and question counts
+use trials verified in both runs. Answers are immediate and the reader
+samples periodically, so small timing differences cannot establish a speedup.
+The paired client now checks the referenced control before asking and again
+at dispatch. This mirrors the Mac's existing stale-press check. A reduction
+here cannot establish a reduction in prompts in the native app.
+
 ### Remaining misses on the integrated build
 
 The [one-round baseline](results/paired-2026-12-26-misses-6d358318.json)

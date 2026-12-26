@@ -5,17 +5,55 @@ from collections import Counter
 from unittest import mock
 
 if __package__:
-    from .test_paired_bench import ROOT, TASKS, MemoryApp, bench
+    from .test_paired_bench import TASKS, MemoryApp, bench
 else:
-    from test_paired_bench import ROOT, TASKS, MemoryApp, bench
+    from test_paired_bench import TASKS, MemoryApp, bench
 
+import compare_approvals  # noqa: E402
 
-PORT = ROOT / "benchmarks/whole_tasks/results/paired-2026-12-26-canopy-9169f46b.json"
+PORT = compare_approvals.ARCHIVE
 
 
 def baseline():
     runs = json.loads(PORT.read_text())["measured"]["runs"]
     return [row for row in runs if row["product"] == "Canopy"]
+
+
+class ComparisonTests(unittest.TestCase):
+    def test_incomplete_or_reordered_schedule_is_rejected(self):
+        before = json.loads(PORT.read_text())
+        after = json.loads(PORT.read_text())
+        after["measured"]["runs"].reverse()
+        with self.assertRaisesRegex(ValueError, "schedule"):
+            compare_approvals.compare(before, after)
+        after["measured"]["runs"].clear()
+        with self.assertRaisesRegex(ValueError, "schedule"):
+            compare_approvals.compare(before, after)
+
+    def test_ledger_must_account_for_questions_and_writes(self):
+        step = dict(kind="ax_press", approved=True, ran=True, refused=None)
+        row = dict(task="example", round=1, outcome="verified", attempts=[step],
+                   lines=["ax_press #1"], questions=0)
+        with self.assertRaisesRegex(ValueError, "question count"):
+            compare_approvals.audit([row])
+        step["approved"] = None
+        with self.assertRaisesRegex(ValueError, "missing approval"):
+            compare_approvals.audit([row])
+
+    def test_early_stop_stays_in_denominator_and_out_of_matched_comparison(self):
+        # Synthetic ledgers only. The archive predates per-attempt accounting.
+        before = json.loads(PORT.read_text())
+        for row in compare_approvals.canopy_rows(before):
+            row["attempts"] = [dict(kind=line.split()[0], approved=None if line.startswith("open ") else True,
+                                    ran=True, refused=None) for line in row["lines"]]
+            row["questions"] = sum(step["approved"] is True for step in row["attempts"])
+        after = json.loads(json.dumps(before))
+        first = compare_approvals.canopy_rows(after)[0]
+        first.update(verified=False, outcome="not_completed", status="stopped", attempts=[], lines=[], questions=0)
+        result = compare_approvals.compare(before, after)
+        self.assertEqual((result["pairs"], result["verified_in_both"]), (44, 43))
+        self.assertEqual(result["before"]["matched_questions"], result["after"]["matched_questions"])
+        self.assertEqual(result["before"]["matched_seconds"]["verified"]["count"], 43)
 
 
 class StrokeReader:
