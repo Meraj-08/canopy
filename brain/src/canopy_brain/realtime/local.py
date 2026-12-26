@@ -125,9 +125,8 @@ async def serve(session, read, emit):
             finally:
                 pending.task_done()
 
-    number = 0
-    worker = asyncio.create_task(process())
-    try:
+    async def ingest():
+        number = 0
         while raw := await read():
             number += 1
             if len(raw) > 16384:
@@ -145,10 +144,22 @@ async def serve(session, read, emit):
         else:
             # EOF finishes a finite batch. Explicit Stop discards it.
             await pending.join()
+
+    worker = asyncio.create_task(process())
+    reader = asyncio.create_task(ingest())
+    try:
+        # A failed output stream can leave queued requests without a consumer.
+        done, _ = await asyncio.wait((worker, reader), return_when=asyncio.FIRST_COMPLETED)
+        if worker in done:
+            await worker
+        await reader
     finally:
+        reader.cancel()
         worker.cancel()
-        await session.stop()
-        await asyncio.gather(worker, return_exceptions=True)
+        try:
+            await session.stop()
+        finally:
+            await asyncio.gather(reader, worker, return_exceptions=True)
 
 
 if __name__ == "__main__":

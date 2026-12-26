@@ -86,6 +86,26 @@ class LocalTests(unittest.IsolatedAsyncioTestCase):
         await serve(session, read, AsyncMock())
         self.assertEqual([call.args[0] for call in session.ask.await_args_list], ["one", "two"])
 
+    async def test_broken_output_aborts_pending_batch_and_stops_session(self):
+        from canopy_brain.realtime.local import serve
+        for eof in (True, False):
+            with self.subTest(eof=eof):
+                session = AsyncMock()
+                incoming = asyncio.Queue()
+                for question in ("one", "two", "three"):
+                    incoming.put_nowait(('{"ask":"%s"}' % question).encode())
+                if eof:
+                    incoming.put_nowait(b"")
+
+                async def emit(record):
+                    if record["seq"] > 1:
+                        raise BrokenPipeError
+
+                with self.assertRaises(BrokenPipeError):
+                    await asyncio.wait_for(serve(session, incoming.get, emit), 2)
+                session.stop.assert_awaited_once_with()
+                self.assertEqual(session.ask.await_count, 2)
+
     async def test_interleaved_input_error_identifies_its_own_line(self):
         from canopy_brain.realtime.local import serve
         session = AsyncMock()
