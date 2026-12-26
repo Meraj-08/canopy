@@ -329,11 +329,12 @@ extension LiveSessionController {
         }
         let pump = VisionFramePump(source: .init(candidate: { [weak self] in
             guard let self, !self.stopIfSharingWithdrawn(), isCurrent(), let probe = self.frameProbe,
-                  stream.consentIsCurrent, stream.hasPixelConflict(with: probe) else { return .unchanged }
+                  stream.consentIsCurrent else { return .unchanged }
             var frame = stream.latest()
+            if frame != nil && !stream.hasPixelConflict(with: probe) { return .unchanged }
             // A window that changed once and went still has no fresh frame left to send.
             if frame == nil { frame = try? await stream.frame(since: 0) }
-            guard isCurrent() else { return .unchanged }
+            guard !Task.isCancelled, isCurrent(), stream.consentIsCurrent else { return .unchanged }
             guard let frame else { return .needsObservation }
             guard probe.isReplaced(by: frame) else { return .unchanged }
             guard executor.canReplaceVisualFrame(with: frame, stream: stream) else { return .needsObservation }
@@ -359,7 +360,7 @@ extension LiveSessionController {
             _ = await self.retireObservation(on: conn)
         }), cadence: .adaptive)
         visionPump = pump
-        pump.start(stream.observationUpdates())
+        pump.start(stream.observationUpdates(checkStillEvery: .seconds(2)))
     }
 
     /// Returns false when the Brain could not be told, which ends the session.

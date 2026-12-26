@@ -3,6 +3,7 @@
 import math
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -279,6 +280,9 @@ class TestVoiceCohorts(unittest.TestCase):
                             transcript_text=hyp if spk < 9 else ref + " uh",
                             intent_correct=True,
                             target_correct=True,
+                            evidence_class="real_speaker",
+                            consent_confirmed=True,
+                            evidence_validated=True,
                             voice_onset_to_recognition_ms=280.0,
                         )
                     )
@@ -295,10 +299,12 @@ class TestVoiceCohorts(unittest.TestCase):
         report = evaluate_voice_cohorts(self._build_passing_cohorts())
         self.assertEqual(report.status, "pass")
         self.assertEqual(report.unique_speaker_count, 10)
+        self.assertEqual(report.real_speaker_count, 10)
+        self.assertFalse(report.real_speakers_untested)
         self.assertEqual(report.missing_required_cohorts, [])
         self.assertEqual(report.total_ambiguous_executions, 0)
         self.assertGreater(report.cohorts["hi/noisy"].wer, 0.0)
-        self.assertEqual(report.cohorts["mixed/quiet"].intent_target_accuracy, 1.0)
+        self.assertEqual(report.cohorts["hinglish/quiet"].intent_target_accuracy, 1.0)
 
     def test_ambiguous_execution_and_spoken_reply_veto_voice_gate(self):
         rows = self._build_passing_cohorts()
@@ -341,6 +347,81 @@ class TestVoiceCohorts(unittest.TestCase):
         rows = [r for r in self._build_passing_cohorts() if r.speaker_id in {"speaker-0", "speaker-1"}]
         report = evaluate_voice_cohorts(rows)
         self.assertEqual(report.status, "insufficient_data")
+
+    def test_offline_transcripts_report_real_speakers_untested(self):
+        rows = [
+            replace(
+                row,
+                evidence_class="offline_transcript",
+                consent_confirmed=False,
+                evidence_validated=False,
+            )
+            for row in self._build_passing_cohorts()
+        ]
+        report = evaluate_voice_cohorts(rows)
+        self.assertEqual(report.status, "insufficient_data")
+        self.assertEqual(report.real_speaker_count, 0)
+        self.assertTrue(report.real_speakers_untested)
+        self.assertEqual(report.unqualified_sample_count, len(rows))
+        self.assertIn("real speakers untested", report.reasons)
+        self.assertEqual(report.cohorts["hinglish/noisy"].status, "insufficient_data")
+
+    def test_each_cohort_requires_ten_validated_real_speakers(self):
+        rows = [
+            replace(row, evidence_validated=False)
+            if row.language == "hi" and row.environment == "noisy" and row.speaker_id == "speaker-9"
+            else row
+            for row in self._build_passing_cohorts()
+        ]
+        default_report = evaluate_voice_cohorts(rows)
+        self.assertEqual(default_report.status, "pass")
+        report = evaluate_voice_cohorts(rows, min_speakers_per_cohort=10)
+        self.assertEqual(report.status, "insufficient_data")
+        self.assertEqual(report.cohorts["hi/noisy"].real_speaker_count, 9)
+        self.assertEqual(report.cohorts["hi/noisy"].status, "insufficient_data")
+
+    def test_offline_rows_cannot_rescue_failing_real_speaker_accuracy(self):
+        rows = self._build_passing_cohorts()
+        rows = [
+            replace(row, target_correct=False)
+            if row.language == "en" and row.environment == "quiet" and row.speaker_id == "speaker-0"
+            else row
+            for row in rows
+        ]
+        source = next(row for row in rows if row.language == "en" and row.environment == "quiet")
+        rows.extend(
+            replace(
+                source,
+                sample_id=f"offline-{index}",
+                speaker_id=f"fixture-{index}",
+                evidence_class="offline_transcript",
+                consent_confirmed=False,
+                evidence_validated=False,
+                intent_correct=True,
+                target_correct=True,
+            )
+            for index in range(10)
+        )
+        report = evaluate_voice_cohorts(rows)
+        cohort = report.cohorts["en/quiet"]
+        self.assertEqual(report.status, "fail")
+        self.assertEqual(cohort.sample_count, 20)
+        self.assertEqual(cohort.qualified_sample_count, 10)
+        self.assertEqual(cohort.intent_target_correct_count, 19)
+        self.assertEqual(cohort.qualified_intent_target_correct_count, 9)
+        self.assertEqual(cohort.intent_target_accuracy, 0.9)
+
+    def test_legacy_mixed_language_normalizes_to_hinglish(self):
+        rows = [row for row in self._build_passing_cohorts() if row.language != "mixed"]
+        rows.extend(
+            replace(row, language="hinglish")
+            for row in self._build_passing_cohorts()
+            if row.language == "mixed"
+        )
+        report = evaluate_voice_cohorts(rows)
+        self.assertEqual(report.status, "pass")
+        self.assertIn("hinglish/quiet", report.cohorts)
+        self.assertNotIn("mixed/quiet", report.cohorts)
 
 
 class TestPairedComparisons(unittest.TestCase):
@@ -558,12 +639,18 @@ class TestQualificationCLI(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         schema = json.loads(proc.stdout)
         self.assertEqual(schema["schema_version"], 1)
+        self.assertIsNone(schema["thresholds"]["voice_min_speakers_per_cohort"])
         self.assertIn("trials", schema)
         self.assertIn("comparisons", schema)
         self.assertIn("voice_trials", schema)
         report = evaluate_qualification_payload(schema)
         self.assertEqual(report.overall_status, "inconclusive")
+        self.assertIsNone(report.voice.min_speakers_per_cohort)
         self.assertEqual(report.comparisons["freefall"].verdict, "inconclusive")
+
+        schema["thresholds"]["voice_min_speakers_per_cohort"] = 2
+        configured = evaluate_qualification_payload(schema)
+        self.assertEqual(configured.voice.min_speakers_per_cohort, 2)
 
         # Missing input without --sample-schema returns exit code 2
         code_missing, _, err_missing = self._run_cli(["qualify"])

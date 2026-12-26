@@ -139,6 +139,13 @@ package final class VisionFramePump {
         return now < actionBoostUntil
     }
 
+    private func backOffIfIdle() {
+        // A queued wakeup can describe the frame we just bound. Keep the
+        // action boost through idle samples without undoing real backpressure.
+        guard !isActionBoosted() else { return }
+        currentInterval = scaled(currentInterval, by: cadence.idleFactor)
+    }
+
     package func start(_ updates: AsyncStream<ObservationWakeup>) {
         guard task == nil, !isActive else { return }
         isActive = true
@@ -151,7 +158,13 @@ package final class VisionFramePump {
             guard await self?.offer() == true else { return }
             for await update in updates {
                 // A moved or lost window belongs to the observation watch.
-                guard !Task.isCancelled, case .freshSnapshot = update else { break }
+                guard !Task.isCancelled else { return }
+                switch update {
+                case .freshSnapshot, .checkStill: break
+                case .layoutRecovered, .invalidated:
+                    self?.stop()
+                    return
+                }
                 guard await self?.offer() == true else { return }
             }
             self?.stop()
@@ -205,7 +218,7 @@ package final class VisionFramePump {
             switch candidate {
             case .unchanged:
                 unchangedCount += 1
-                currentInterval = scaled(currentInterval, by: cadence.idleFactor)
+                backOffIfIdle()
                 return true
             case .needsObservation: return await giveUp()
             case .expired:
@@ -231,7 +244,7 @@ package final class VisionFramePump {
                     nextSend = .now + currentInterval
                     return true
                 case .unchanged:
-                    currentInterval = scaled(currentInterval, by: cadence.idleFactor)
+                    backOffIfIdle()
                     nextSend = .now + currentInterval
                     return true
                 case .retry:

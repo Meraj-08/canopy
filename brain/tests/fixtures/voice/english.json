@@ -1,0 +1,64 @@
+{
+  "schema": "canopy.offline-voice-transcripts.v1",
+  "language": "en",
+  "evidence_class": "offline_transcript",
+  "real_speakers_tested": false,
+  "cases": [
+    {
+      "id": "en-command-open",
+      "category": "wake_command",
+      "condition": "clean",
+      "transcript": "Canopy, open Calculator.",
+      "context": {},
+      "expected": {"kind": "desktop_command", "language": "en", "reason": "desktop_command", "payload": "open Calculator."}
+    },
+    {
+      "id": "en-correction-date",
+      "category": "correction",
+      "condition": "clean",
+      "transcript": "Canopy, actually use Friday.",
+      "context": {"active_goal": true},
+      "expected": {"kind": "goal_correction", "language": "en", "reason": "date_correction", "payload": "Friday"}
+    },
+    {
+      "id": "en-stop-final",
+      "category": "stop",
+      "condition": "clean",
+      "transcript": "Stop now.",
+      "context": {},
+      "expected": {"kind": "urgent_stop", "language": "en", "reason": "urgent_stop", "payload": null}
+    },
+    {
+      "id": "en-stop-literal",
+      "category": "literal_stop",
+      "condition": "clean",
+      "transcript": "Canopy, type the word stop.",
+      "context": {"focused_editor": "fixture:editor"},
+      "expected": {"kind": "dictation", "language": "en", "reason": "explicit_dictation", "payload": "stop."}
+    },
+    {
+      "id": "en-ambiguous-target",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "Canopy, open it.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "en", "reason": "requires_written_confirmation", "payload": null}
+    },
+    {
+      "id": "en-conversational-stop-false-positive",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "She said stop.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "en", "reason": "voice_gate_closed", "payload": null}
+    },
+    {
+      "id": "en-noisy-command",
+      "category": "noisy_transcript",
+      "condition": "noisy",
+      "transcript": "Hey Canopy, [noise] open Notes.",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "en", "reason": "uncertain_transcript", "payload": null}
+    }
+  ]
+}
