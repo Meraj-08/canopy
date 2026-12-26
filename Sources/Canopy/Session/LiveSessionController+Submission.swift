@@ -21,7 +21,12 @@ extension LiveSessionController {
 
     func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
-                             requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false) -> Bool {
+                             requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false,
+                             routedTarget: DesktopTarget? = nil) -> Bool {
+        if let routedTarget {
+            guard mode == .background, notes == nil, requiredReviewTarget == nil, resuming == nil,
+                  backgroundDestinations.contains(where: { $0.target == routedTarget }) else { return false }
+        }
         let arrived = ResponseTiming.uptimeMs()
         guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -62,7 +67,7 @@ extension LiveSessionController {
         if micEnabled && (!isLiveStreaming || mode != activeMode || continuation) {
             emergencyStop(reason: "Switched to typed input")
         }
-        let target = foreground()
+        let target = routedTarget ?? foreground()
         if let requiredReviewTarget, target != requiredReviewTarget || !voiceDraftPrivacyAllowed {
             statusLine = "Voice suggestion expired. Type a new request."
             return false
@@ -172,7 +177,8 @@ extension LiveSessionController {
         progressConversation = conversations.selectedID
         progressPrivate = conversations.isPrivate
         start(trimmed, mode: mode, target: target, notes: notes, localReview: requiredReviewTarget != nil,
-              resumeID: continuation ? resumeID : nil, correction: correction, confirmedResume: confirmedResume)
+              resumeID: continuation ? resumeID : nil, correction: correction, confirmedResume: confirmedResume,
+              routed: routedTarget != nil)
         return true
     }
 
@@ -206,7 +212,7 @@ extension LiveSessionController {
 
     func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?,
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
-                       correction: String? = nil, confirmedResume: Bool = false) {
+                       correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false) {
         isRunning = true
         taskView.state = .looking
         statusLine = "Looking at your request…"
@@ -236,10 +242,20 @@ extension LiveSessionController {
 
                 guard !taskStarted else { return }
                 predicate = "entry.initial_observation"
-                try await observeTarget(on: conn, target: target)
+                if routed {
+                    guard mode == .background, activeMode == .background, !liveEnabled, !external,
+                          !conversations.isPrivate, target?.window != nil, takeoverDetector?.isMonitoring == true,
+                          takeoverDetector?.isArmed == true
+                    else { throw CancellationError() }
+                }
+                try await observeTarget(on: conn, target: target, routed: routed)
                 guard requestedGeneration == generation, currentTurn === requestedTurn, connection === conn, !taskStarted,
                       authority?.activeRevision == turn else { return }
-                guard hudVisible != false, boundTarget == target, target == nil || foreground() == target else {
+                let current = routed
+                    ? target.flatMap { backgroundWindow($0.pid) } == target &&
+                        executor?.diagnosticObservation(background: true) == target && !liveEnabled && !external
+                    : target == nil || foreground() == target
+                guard hudVisible != false, boundTarget == target, current else {
                     throw BrainProtocolError.invalidEnvelope("Target changed before submission")
                 }
                 if localReview && (!voiceDraftPrivacyAllowed || executor?.hasSensitiveContent != false) {
@@ -266,7 +282,7 @@ extension LiveSessionController {
                 } else {
                     try await appNotes.sendTask(
                         trimmed, on: conn,
-                        target: !localReview && !external && executor?.hasSensitiveContent == false
+                        target: !routed && !localReview && !external && executor?.hasSensitiveContent == false
                             ? target : nil,
                         revision: notesRevision, providers: connectedProviders, selection: notes,
                         onlineAllowed: { [weak self] in

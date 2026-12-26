@@ -212,6 +212,8 @@ extension LiveSessionController {
                 return approved
             }
         }
+        let actionTarget = executor.observedTarget
+        executor.actionPace = paceForTarget(actionTarget)
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
         let result: DesktopResult
@@ -269,6 +271,11 @@ extension LiveSessionController {
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate, revision != nil, gate?.activeRevision == revision,
               !Task.isCancelled else { return await reconcile() }
+        if localGoal, !external, !conversations.isPrivate, !executor.hasSensitiveContent,
+           let actionTarget, actionTarget == boundTarget, executor.observedTarget == actionTarget,
+           result.ok, result.verified, !result.partialChange, result.dispatchCertainty == .observedEffect {
+            appExperience.verified(action.kind, in: actionTarget)
+        }
         responseTiming.acted(kind: action.kind, verified: result.verified)
         recordPairedObservationStep(kind: action.kind, verified: result.verified,
                                     certainty: result.dispatchCertainty)
