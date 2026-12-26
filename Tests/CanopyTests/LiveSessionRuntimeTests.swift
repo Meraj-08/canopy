@@ -25,6 +25,7 @@ struct LiveSessionRuntimeTests {
         defer { defaults.removePersistentDomain(forName: domain) }
         let session = LiveSessionController(defaults: defaults, foreground: { nil })
         session.setHUDVisible(true)
+        session.enterPlanOnly()
         let request = "Open a blank TextEdit document. Find the departure time on the local travel page "
             + "and put it in that document. Wait for my correction before saving."
         session.draft.load(request)
@@ -35,6 +36,7 @@ struct LiveSessionRuntimeTests {
         try #require(session.submitDraft())
         await Task.yield()
         #expect(!session.isRunning && session.activeRequest == nil && session.connection == nil)
+        #expect(session.activeMode == .drive && session.chosenMode == .act)
         #expect(session.pendingApproval == nil && session.verifiedActions.isEmpty)
         let entry = try #require(session.conversations.selectedConversation?.entries.last)
         #expect(entry.status == .stopped && entry.reply == "Stopped")
