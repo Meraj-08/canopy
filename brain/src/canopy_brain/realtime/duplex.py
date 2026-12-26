@@ -115,6 +115,9 @@ class LoopbackSession:
                 for _ in range(2048):
                     event = await self._receive()
                     kind = event.get("type")
+                    if kind == "input_audio_buffer.speech_started":
+                        self._bridge.handle_server_event(event, event_generation=generation)
+                        raise InterruptedError("Local turn interrupted")
                     if kind == "response.created":
                         response = event["response"]
                         if response.get("metadata", {}).get("turn") == tag:

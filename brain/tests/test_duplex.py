@@ -28,11 +28,14 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
                         continue
                     response = dict(event["response"], id=str(len(self.events)))
                     await ws.send(json.dumps(dict(type="response.created", response=response)))
+                    if self.interrupt:
+                        await ws.send(json.dumps(dict(type="input_audio_buffer.speech_started")))
                     for kind, key in [("text", "stale"), ("audio", response["id"]), ("text", response["id"])]:
                         await ws.send(json.dumps(dict(type=f"response.{kind}.delta", response_id=key, delta="ok")))
                     response["status"] = "completed"
                     await ws.send(json.dumps(dict(type="response.done", response=response)))
 
+        self.interrupt = False
         self.block = False
         server = await self.enterAsyncContext(websockets.serve(handle, "127.0.0.1", 0))
         self.port = server.sockets[0].getsockname()[1]
@@ -73,3 +76,13 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
             async with LoopbackSession(server.sockets[0].getsockname()[1], "fixture"):
                 self.fail("redirect followed")
         self.assertEqual(self.connections, 0)
+
+    async def test_session_interruption_without_response_id_blocks_late_text(self):
+        self.interrupt = True
+        emit = AsyncMock()
+        async with LoopbackSession(self.port, "fixture") as session:
+            with self.assertRaises(InterruptedError):
+                await session.turn("one", emit)
+            with self.assertRaises(RuntimeError):
+                await session.turn("two", emit)
+        emit.assert_not_awaited()
