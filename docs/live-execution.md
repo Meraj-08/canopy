@@ -132,6 +132,47 @@ Use Canopy.app for live desktop checks and grant desktop permissions only to
 Canopy.app. The separate `--delivery-only` option opens a disposable TextEdit
 draft to check file delivery. It does not verify Accessibility input.
 
+### Installed app and local text planner
+
+Use Python 3.11+ to check an existing installation without launching Canopy,
+opening a window, requesting permissions or sending an inference request.
+
+```sh
+python3 -I -B scripts/installed-model.py preflight
+python3 -I -B scripts/installed-model.py preflight --planner ollama:qwen3:8b
+```
+
+The script looks in `~/Applications` then `/Applications`. Use `--app` for a
+specific trusted installation. The JSON report identifies a custom location
+separately. It checks the bundle identity, code signature, headless entry point,
+bundled Python, dependencies and brain trial module. Older installations without
+that entry point cannot run this trial. Use a build packaged with the staged
+brain and relocatable Python runtime as described in [packaging](packaging.md).
+
+Discovery only reads `GET /v1/models` on `127.0.0.1` at ports 11434 (Ollama),
+1234 (LM Studio) and 8000 (vLLM). Selecting a planner checks only that route.
+A ready result means the static checks passed and a candidate was advertised.
+Loopback alone cannot prove where inference happens. Only run with a trusted
+server, downloaded weights, cloud features disabled and no forwarding. Replace
+the example with the exact model ID served locally.
+
+```sh
+python3 -I -B scripts/installed-model.py run --planner ollama:qwen3:8b --confirm-local-only
+```
+
+The installed executable enters the trial before SwiftUI starts. Its bundled
+planner receives two fresh codes and must reverse their order in one text
+command. The parser extracts the text without dispatching any desktop action.
+The harness checks the result in its own temporary file and removes the
+workspace. A missing or mismatched stream model ID, incomplete turn, wrong
+value or timeout blocks the run. Exit 2 means blocked. Exit 0 means ready for
+preflight or passed for a run.
+
+A pass covers this one headless text task. Report the executable hash, signing
+class, location, planner and elapsed time with the result. An ad-hoc build
+cannot establish Developer ID release qualification. The check supplies no
+evidence for voice, screen capture, live session routing or native app control.
+
 ### Real microphone, window and configured-model check
 
 The production E2E harness is fail-closed and uses the bundled `Canopy.app` with

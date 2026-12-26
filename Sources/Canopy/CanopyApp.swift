@@ -3,7 +3,17 @@ import CanopyBrainClient
 import CanopySpeech
 import SwiftUI
 
+// Decide before constructing the SwiftUI delegate or starting any desktop services.
 @main
+enum CanopyEntry {
+    @MainActor static func main() {
+        if let status = InstalledModelTrial.launch(arguments: CommandLine.arguments, bundle: .main) {
+            exit(status)
+        }
+        CanopyApp.main()
+    }
+}
+
 struct CanopyApp: App {
     @NSApplicationDelegateAdaptor(CanopyAppDelegate.self) private var delegate
 
