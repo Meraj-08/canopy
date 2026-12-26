@@ -957,7 +957,7 @@ public final class DesktopActionExecutor {
         // Later checks compare controls with controls, so rows are kept apart.
         let controlsOnly = elements
         let reading = readScreen(selectedScan, root: layer.1 != .ambiguous ? layer.0 ?? win : nil,
-                                 judged: !found.hasUntraced, task: readTask, deadline: deadline,
+                                 judged: found.allowsScreenText, task: readTask, deadline: deadline,
                                  elements: &elements, reference: reference)
         // Without a scope there is no image of this window.
         if !requiresHuman, !hasSensitiveContent {
@@ -3884,11 +3884,7 @@ public final class DesktopActionExecutor {
         let found = AXWindowScan(scan, root: root, bundle: context.bundle, general: true, reader: budget.limiting(reader),
                                  label: { budget.available ? $0.rawLabel : "" }, withinBudget: { budget.available })
         guard budget.available else { return .failure(.incompleteScan) }
-        guard !found.blocked, !found.human else { return .failure(.protectedContent) }
-        // A node that was read but not judged may be a password field, so it stops the answer from counting.
-        guard found.status(listing: found.controls.count, layer: layer.1) == .complete else {
-            return .failure(.incompleteScan)
-        }
+        if let refusal = found.approvalRefusal(layer: layer.1) { return .failure(refusal) }
         // A row and a button with one name are different things, so each is compared with its own kind.
         let rows = wantsRows
             ? AXScreenReading(scan.nodes, complete: true, root: root, reader: reader, focused: focused,

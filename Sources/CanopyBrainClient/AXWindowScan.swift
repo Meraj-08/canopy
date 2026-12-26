@@ -194,6 +194,16 @@ struct AXWindowScan<Node: Hashable> {
         }
     }
 
+    /// Rows and text may leave this scan only when every node in it was judged.
+    var allowsScreenText: Bool { !hasUntraced && !blocked && !human }
+
+    /// Why an answer cannot count for this window. The scan is taken again right
+    /// before the question and right after it.
+    func approvalRefusal(layer: AXScanStatus) -> TargetRefusal? {
+        guard !blocked, !human else { return .protectedContent }
+        return status(listing: controls.count, layer: layer) == .complete ? nil : .incompleteScan
+    }
+
     /// The node's parents up to `root`. Nil if they are too many, repeat or end
     /// elsewhere. Paths already read in this pass are reused, so each parent is
     /// read once, which leaves time for the nodes themselves.

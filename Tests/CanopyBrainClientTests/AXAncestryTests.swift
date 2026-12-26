@@ -100,6 +100,91 @@ struct AXAncestryTests {
         #expect(!allows(scan(window)))
     }
 
+    /// A list with one row, some text and a button, all of it readable.
+    private func inbox() -> Window {
+        var window = Window()
+        let row = window.add("AXRow", to: window.add("AXTable"))
+        window.add("AXStaticText", "Quarterly report", to: window.add("AXCell", to: row))
+        window.add("AXStaticText", "Balance 300")
+        window.add("AXButton", "Send")
+        return window
+    }
+
+    @Test func aControlThatCannotBeTracedHidesScreenText() {
+        let whole = inbox()
+        #expect(scan(whole).allowsScreenText)
+        for role in ["AXSecureTextField", "AXTextField", "AXButton", "AXGroup"] {
+            // Listed by the window, but its own parent is missing or is itself.
+            for parent in [nil, whole.roles.count] as [Int?] {
+                var window = whole
+                let lost = window.add(role, "Next")
+                window.parents[lost] = parent
+                let found = scan(window)
+                // Nothing looks private. Only the missing trace gives it away.
+                #expect(!found.blocked && !found.human && !found.allowsScreenText, "\(role) \(String(describing: parent))")
+            }
+        }
+        // The field itself is fine, but its container is lost.
+        var window = whole
+        let group = window.add("AXGroup")
+        window.add("AXSecureTextField", to: group)
+        window.parents[group] = nil
+        #expect(!scan(window).allowsScreenText)
+        // A field that was judged private hides text too.
+        var secure = whole
+        secure.add("AXSecureTextField")
+        #expect(!scan(secure).allowsScreenText)
+    }
+
+    @Test func aLongListWithEveryNodeTracedMayStillBeRead() {
+        var window = inbox()
+        window.fill(to: 450)
+        let found = scan(window)
+        // Too long to act in, but nothing in it went unjudged.
+        #expect(found.status == .truncated && found.allowsScreenText)
+        #expect(found.approvalRefusal(layer: .complete) == .incompleteScan)
+    }
+
+    @Test func anApprovalDoesNotCountWhenARescanCannotTraceAControl() async throws {
+        func answer(_ first: Window, _ second: Window) async throws -> (DesktopResult, [String]) {
+            var log: [String] = []
+            let gate = LiveExecutionAuthority(mode: .background)
+            try #require(gate.admit(detector: nil))
+            let revision = try #require(gate.activeRevision), expires = Date().timeIntervalSince1970 + 60
+            try #require(gate.beginCommand(revision: revision, expiresAt: expires))
+            let wire: [String: Any] = ["cmd_id": "c1", "kind": "ax_press", "element": 1, "args": [String: String](), "permit": [
+                "permit_id": "p", "session_id": "s", "cmd_id": "c1", "target_app": "a.b", "frame_seq": 0,
+                "issued_at": 0.0, "expires_at": expires, "signature": "x"]]
+            let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+            let result = await GeneralAction.perform(
+                action, authority: gate, risk: .ask("Sending"),
+                confirm: { _ in log.append("asked"); return true },
+                identity: .init(before: { scan(first).approvalRefusal(layer: .complete) },
+                                after: { scan(second).approvalRefusal(layer: .complete) }),
+                current: { true }, recheck: { .ask("Sending") },
+                write: { log.append("sent"); return .delivered }, effect: { .verified("done") }, evidence: "")
+            return (result, log)
+        }
+        let whole = inbox()
+        let good = try await answer(whole, whole)
+        #expect(good.1 == ["asked", "sent"] && good.0.verified)
+        for role in ["AXSecureTextField", "AXButton", "AXRow"] {
+            var window = whole
+            window.parents[window.add(role, "Next")] = nil
+            // It appears while the question is open. The user said yes, and nothing is sent.
+            let late = try await answer(whole, window)
+            #expect(late.1 == ["asked"] && !late.0.ok, "\(role)")
+            #expect(late.0.message.contains(TargetRefusal.incompleteScan.message))
+            // It was there before, so nobody is asked.
+            let early = try await answer(window, window)
+            #expect(early.1.isEmpty && !early.0.ok, "\(role)")
+        }
+        var secure = whole
+        secure.add("AXSecureTextField")
+        #expect(scan(secure).approvalRefusal(layer: .complete) == .protectedContent)
+        #expect(scan(whole).approvalRefusal(layer: .truncated) == .incompleteScan)
+    }
+
     @Test func parentsThatRepeatOrEndElsewhereStopInput() {
         var window = Window()
         let a = window.add("AXGroup"), b = window.add("AXGroup", to: a)
