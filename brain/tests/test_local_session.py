@@ -1,0 +1,54 @@
+import asyncio
+import unittest
+from unittest.mock import AsyncMock
+
+import httpx
+
+from canopy_brain.realtime.local import LocalSession
+
+
+class LocalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_history_switch_and_fallback(self):
+        requests = []
+
+        def handle(request):
+            requests.append(request)
+            if request.url.port == 11434:
+                return httpx.Response(503)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n')
+
+        session = LocalSession(["ollama:a", "vllm:b"], transport=httpx.MockTransport(handle))
+        self.addAsyncCleanup(session.stop)
+        emit = AsyncMock()
+        await session.ask("first turn", emit)
+        emit.assert_awaited_once_with(dict(provider="vllm:b", text="hello", executable=False))
+        client = session._router.adapters[1]._client
+        self.assertIsNotNone(client)
+        await session.ask("continue", emit)
+        self.assertIs(client, session._router.adapters[1]._client)
+        self.assertIn(b"first turn", requests[-1].content)
+        with self.assertRaises(ValueError):
+            await session.select(["openai:test"])
+        await session.select(["lmstudio:c"])
+        self.assertTrue(client.is_closed)
+        await session.ask("fresh", emit)
+        self.assertNotIn(b"first turn", requests[-1].content)
+        self.assertEqual(requests[-1].url.port, 1234)
+
+    async def test_stop_revokes_pending_turn(self):
+        started = asyncio.Event()
+
+        async def handle(request):
+            started.set()
+            await asyncio.Event().wait()
+
+        session = LocalSession(["ollama:a"], transport=httpx.MockTransport(handle))
+        task = asyncio.create_task(session.ask("question", AsyncMock()))
+        await asyncio.wait_for(started.wait(), 2)
+        with self.assertRaises(RuntimeError):
+            await session.select(["vllm:b"])
+        await session.stop()
+        self.assertTrue(task.cancelled())
+        with self.assertRaises(RuntimeError):
+            await session.ask("later", AsyncMock())
