@@ -19,6 +19,11 @@ MAX_FRAMES = 3
 MAX_FRAME_BYTES = 1024 * 1024
 MAX_HISTORY_BYTES = 2 * 1024 * 1024
 MIN_INTERVAL_S = 0.5
+BASE_INTERVAL_S = 1.0
+MAX_INTERVAL_S = 4.0
+ACTION_BOOST_WINDOW_S = 2.0
+BACKPRESSURE_FACTOR = 1.5
+IDLE_GROWTH_FACTOR = 1.5
 # The Mac refuses pictures older than 1.5 s. Allow for the send itself.
 MAX_AGE_S = 2.5
 MAX_CLOCK_LEAD_S = 0.25
@@ -83,6 +88,14 @@ class VisualMemory:
         self._frames: deque[VisualFrame] = deque()
         self._scope: tuple | None = None
         self._accepted_at = -math.inf
+        self.current_interval_s = MIN_INTERVAL_S
+        self._unchanged_streak = 0
+        self._backpressure_streak = 0
+        self._action_boost_until = -math.inf
+        self.accepted_count = 0
+        self.unchanged_suppressed = 0
+        self.action_boosts = 0
+        self.backpressure_events = 0
 
     def __len__(self) -> int:
         return len(self._frames)
@@ -96,9 +109,47 @@ class VisualMemory:
     def retained_bytes(self) -> int:
         return sum(len(f.jpeg) for f in self._frames)
 
+    def _reset_cadence(self) -> None:
+        self.current_interval_s = MIN_INTERVAL_S
+        self._unchanged_streak = 0
+        self._backpressure_streak = 0
+        self._action_boost_until = -math.inf
+
     def clear(self) -> None:
         self._frames.clear()
         self._scope = None
+        self._accepted_at = -math.inf
+        self._reset_cadence()
+
+    def effective_min_interval(self, now: float) -> float:
+        """Bounded minimum spacing between accepted later frames."""
+        if MIN_INTERVAL_S <= 0:
+            return 0.0
+        if now < self._action_boost_until:
+            return MIN_INTERVAL_S
+        return max(MIN_INTERVAL_S, min(MAX_INTERVAL_S, self.current_interval_s))
+
+    def note_action(self, now: float) -> None:
+        """Shorten cadence briefly after a desktop action so its visual response arrives promptly."""
+        if not self.enabled:
+            return
+        self._action_boost_until = now + ACTION_BOOST_WINDOW_S
+        self._unchanged_streak = 0
+        self._backpressure_streak = 0
+        self.current_interval_s = MIN_INTERVAL_S
+        self.action_boosts += 1
+
+    def metrics(self) -> dict[str, object]:
+        return {
+            "accepted": self.accepted_count,
+            "unchanged_suppressed": self.unchanged_suppressed,
+            "dropped": dict(self.dropped),
+            "current_interval_s": round(self.current_interval_s, 4),
+            "action_boosts": self.action_boosts,
+            "backpressure_events": self.backpressure_events,
+            "unchanged_streak": self._unchanged_streak,
+            "backpressure_streak": self._backpressure_streak,
+        }
 
     def forget_earlier(self) -> None:
         """A task starts with one picture and leaves at most one behind."""
@@ -116,12 +167,26 @@ class VisualMemory:
         if (seq <= latest_seq or not math.isfinite(ts) or ts <= newest
                 or not -MAX_CLOCK_LEAD_S <= wall - ts <= MAX_AGE_S):
             return "stale_frame"
-        if now - self._accepted_at < MIN_INTERVAL_S:
+        if self._frames and self._frames[-1].jpeg == jpeg:
+            return "unchanged_frame"
+        if now - self._accepted_at < self.effective_min_interval(now):
             return "rate_limited"
         return None
 
     def drop(self, reason: str) -> str:
         self.dropped[reason] = self.dropped.get(reason, 0) + 1
+        if reason == "unchanged_frame":
+            self.unchanged_suppressed += 1
+            self._unchanged_streak += 1
+            if MIN_INTERVAL_S > 0:
+                base = max(MIN_INTERVAL_S, self.current_interval_s)
+                self.current_interval_s = min(MAX_INTERVAL_S, base * IDLE_GROWTH_FACTOR)
+        elif reason in ("rate_limited", "action_pending"):
+            self.backpressure_events += 1
+            self._backpressure_streak += 1
+            if MIN_INTERVAL_S > 0 and (reason == "action_pending" or self._backpressure_streak >= 2):
+                base = max(MIN_INTERVAL_S, self.current_interval_s)
+                self.current_interval_s = min(MAX_INTERVAL_S, base * BACKPRESSURE_FACTOR)
         return reason
 
     def remember(self, *, seq: int, ts: float, jpeg: bytes, scope: tuple, now: float, later: bool,
@@ -137,9 +202,17 @@ class VisualMemory:
                                        directives=self._frames[-1].directives or directives)
         else:
             self._frames.append(VisualFrame(seq, ts, jpeg, directives=directives))
+            self._unchanged_streak = 0
+            self._backpressure_streak = 0
+            if later:
+                self.current_interval_s = (
+                    MIN_INTERVAL_S if now < self._action_boost_until
+                    else max(MIN_INTERVAL_S, min(BASE_INTERVAL_S, self.current_interval_s / IDLE_GROWTH_FACTOR))
+                )
         while len(self._frames) > 1 and (len(self._frames) > MAX_FRAMES or self.retained_bytes > MAX_HISTORY_BYTES):
             self._frames.popleft()
         self._accepted_at = now
+        self.accepted_count += 1
         if later:
             self.revision += 1
             self.changed.set()

@@ -357,7 +357,7 @@ extension LiveSessionController {
             guard let self, isCurrent() else { return }
             self.refreshNeedsPicture = true
             _ = await self.retireObservation(on: conn)
-        }))
+        }), cadence: .adaptive)
         visionPump = pump
         pump.start(stream.observationUpdates())
     }
