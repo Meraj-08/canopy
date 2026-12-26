@@ -126,7 +126,7 @@ Verified step numbers are complete. Never replay sent or verified actions. Dispa
 means accepted without proof. Skipped steps lack proof. Check fresh controls.
 Drive: open "App" by name even if running, never focus to switch apps. For explicit
 blank document creation open TextEdit then new_document, await verified creation
-before type. Use ax_set for whole-field assignments. Preserve exact text. In quotes \\n starts a new line, \\\\ is a backslash. Commands:
+before type. Use ax_set for whole-field assignments. For insertion, focus the named field and use type. Preserve exact text. In quotes \\n starts a new line, \\\\ is a backslash. Commands:
 ax_press #N, focus #N, type "text", ax_set #N "text", press cmd+f, press return
 (may submit), menu "File" "New Folder", menu "Format" "Font > Bold", select #N "Large", drag #N 75 (zoom/size),
 scroll 640 400 0 -420, inspect "App", verify "label", wait 500 (50-1500 ms, up
@@ -337,9 +337,11 @@ _PLANNER_FEEDBACK_FIELDS = frozenset({
 })
 SUPERSEDED = "No input sent. The window image changed after that decision. Decide again from the current image."
 PRESS_MISMATCH = "No input sent. Use the next requested control in order, or say why it is unavailable."
+NO_MORE_EDITS = "No input sent. All requested field edits already ran. Do not repeat them."
+INSERT_MISMATCH = "No input sent. Focus the intended field and use type to insert the exact requested text."
 FIELD_MISMATCH = "No input sent. Use ax_set with the exact requested field and value from the current controls."
 _FIXED_PLANNER_EVIDENCE = (
-    PRESS_MISMATCH, FIELD_MISMATCH,
+    PRESS_MISMATCH, FIELD_MISMATCH, INSERT_MISMATCH, NO_MORE_EDITS,
     "No input sent. That was not a command. Send one command line only.",
     "Layout changed. Use only current controls.",
     "No input sent. First use new_document in TextEdit.",
@@ -1016,7 +1018,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     history, results, receipts = [], [], []
     task.steps = task_steps(goal)
     assignments, exhaustive = field_assignments(goal)
-    assignment_index = 0
+    named_fields = {edit.field for edit in assignments if edit.field is not None}
     presses = explicit_presses(goal)
     cursor = stalled = 0
     allow_advance = not resuming and unconditional_sequence(goal, task.steps)
@@ -1038,6 +1040,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             cursor += 1
             receipts.append(row)
             history.append(dict(action=row["action"], status="verified", after=row["after"]))
+    assignment_index = sum(edit.clause < cursor for edit in assignments)
     used = None
     inference = 0.0
     rejected = waits = turns = reminders = replans = 0
@@ -1605,10 +1608,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     value = cmd.args.get("value", cmd.args.get("text"))
                     # Bind both halves of each explicit pair without treating
                     # other clauses (e.g. a search prerequisite) as assignments.
-                    checking_assignment = exhaustive or any(label == field or value == text for field, text in assignments)
-                    if checking_assignment and (cmd.kind != K.AX_SET or assignment_index >= len(assignments)
-                                                or (label, value) != assignments[assignment_index]):
-                        mismatch = FIELD_MISMATCH
+                    checking_assignment = exhaustive or label in named_fields or any(
+                        value == edit.value for edit in assignments)
+                    if checking_assignment:
+                        expected = assignments[assignment_index] if assignment_index < len(assignments) else None
+                        if expected is None:
+                            mismatch = NO_MORE_EDITS
+                        else:
+                            target_matches = (label == expected.field if expected.field is not None
+                                              else label is not None and label not in named_fields)
+                            if cmd.kind != expected.kind or value != expected.value or not target_matches:
+                                mismatch = INSERT_MISMATCH if expected.kind == K.TYPE else FIELD_MISMATCH
                 effect = input_identity(app, binding.window_id, cmd, control, session.elements)
                 if repeats(effect, prior_inputs):
                     return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")

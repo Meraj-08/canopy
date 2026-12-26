@@ -111,6 +111,55 @@ class AutonomousPlanningTests(GeneralActFixture):
         self.assertFalse((await verify_goal(self.s, goal, [insertion], {}))[0])
         self.s.router.stream_plan.assert_not_awaited()
 
+    async def test_insert_requires_focused_target_and_selection_replacement(self):
+        fields = [button(1, "Memo", "AXTextField", focused=True, value_preview="Old text")]
+        self.s.update_elements(fields)
+        goal = 'Insert "X" into "Memo"'
+        task = await self.run_goal(
+            ['ax_set #1 "X"', 'type "X"', 'done "checked"', "complete"],
+            [(verified("AX selection replacement matched"), fields)], goal)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["type"])
+        self.assertIn("use type", self.prompts[1]["feedback"][-1]["evidence"])
+        row = self.prompts[-1]["receipts"][0]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        for invalid in (dict(row, action="ax_set", evidence="AX field value matched"),
+                        dict(row, evidence="AX field value matched"), dict(row, control_literal_ids=[])):
+            self.assertFalse((await verify_goal(self.s, goal, [invalid], {}))[0])
+        self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_insertion_into_another_focused_field_is_blocked(self):
+        self.s.update_elements([button(1, "Memo", "AXTextField"),
+                                button(2, "Search", "AXTextField", focused=True)])
+        task = await self.run_goal(['type "X"'] * 3, [], 'Insert "X" into "Memo"')
+        self.assertEqual(task["status"], "blocked")
+        self.assertFalse(self.commands)
+
+    def test_command_like_text_inside_dictation_stays_literal(self):
+        text = '"Paris then set ‘City’ to ‘Paris’"'
+        instant = self.s.local_command("Type " + text)
+        self.assertEqual([cmd.args["text"] for cmd in instant.commands], [text])
+
+    async def test_same_literal_in_separate_dictation_and_assignment(self):
+        fields = [button(1, "Search", "AXTextField", focused=True), button(2, "City", "AXTextField"),
+                  button(3, "Country", "AXTextField")]
+        self.s.update_elements(fields)
+        goal = 'Type "Paris" then set "City" to "Paris"'
+        task = await self.run_goal(
+            ['ax_set #2 "Paris"', 'type "Paris"', 'ax_set #3 "Paris"', 'ax_set #2 "Paris"',
+             'done "checked"', "complete"],
+            [(verified("AX selection replacement matched"), fields),
+             (verified("AX field value matched"), fields)], goal)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["type", "ax_set"])
+        self.assertEqual(self.commands[-1]["element"], 2)
+        search, city = self.prompts[-1]["receipts"]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        for rows in ([city], [city, search], [search, city, city], [search, dict(city, control_literal_ids=[])],
+                     [dict(search, control_literal_ids=city["control_literal_ids"]), city]):
+            self.assertFalse((await verify_goal(self.s, goal, rows, {}))[0])
+        self.s.router.stream_plan.assert_not_awaited()
+
     async def test_search_prerequisite_skipped_but_conflicting_writes_veto_completion(self):
         fields = [button(1, "Search", "AXTextField", focused=True), button(2, "City", "AXTextField"),
                   button(3, "Team", "AXTextField")]

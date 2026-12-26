@@ -606,39 +606,49 @@ def explicit_presses(goal: str) -> list[str]:
     return names
 
 
-def _field_pair(part: str) -> tuple[int, int] | None:
-    """Return destination and value indices for explicit, quoted assignments."""
-    match = re.fullmatch(r"(?:type|enter|write|put|insert) \ufffc([0-9]{1,8})\ufffc (?:in|into) (?:the )?\ufffc([0-9]{1,8})\ufffc(?: field)?", part)
-    if match:
-        return int(match[2]), int(match[1])
-    match = re.fullmatch(r"(?:fill|set) (?:the )?\ufffc([0-9]{1,8})\ufffc(?: field)? (?:with|to) \ufffc([0-9]{1,8})\ufffc", part)
-    if match:
-        return int(match[1]), int(match[2])
-    return None
+@dataclass(frozen=True, slots=True)
+class FieldEdit:
+    clause: int
+    kind: K
+    field_id: int | None
+    value_id: int
+    field: str | None
+    value: str
 
 
-def field_assignments(goal: str) -> tuple[list[tuple[str, str]], bool]:
-    """Recognize binding pairs and whether they exhaust the requested edits."""
+_LITERAL_ID = r"\ufffc([0-9]{1,8})\ufffc"
+
+
+def field_assignments(goal: str) -> tuple[list[FieldEdit], bool]:
+    """Bind ordered field edits, including standalone dictation in a mixed request."""
     if "\ufffc" in goal:
         return [], False
     values = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
-    assignments = []
+    edits = []
     exhaustive = True
-    for part in _clauses(goal):
-        if pair := _field_pair(part.lower()):
-            assignments.append((values[pair[0]], values[pair[1]]))
-        elif part and not re.match(r"^(?:leave .+ (?:alone|untouched|unchanged)$|do not |don't |without )", part, re.I):
-            exhaustive = False
-    return assignments, exhaustive
+    for index, part in enumerate(_clauses(goal)):
+        part = part.lower()
+        if match := re.fullmatch(
+            rf"(type|enter|write|put|insert) {_LITERAL_ID} (?:in|into) (?:the )?{_LITERAL_ID}(?: field)?", part
+        ):
+            kind = K.TYPE if match[1] in ("insert", "type") else K.AX_SET
+            field, value = int(match[3]), int(match[2])
+        elif match := re.fullmatch(rf"(?:fill|set) (?:the )?{_LITERAL_ID}(?: field)? (?:with|to) {_LITERAL_ID}", part):
+            kind, field, value = K.AX_SET, int(match[1]), int(match[2])
+        elif match := re.fullmatch(rf"(?:type|insert) {_LITERAL_ID}", part):
+            kind, field, value = K.TYPE, None, int(match[1])
+        else:
+            if part and not re.match(r"^(?:leave .+ (?:alone|untouched|unchanged)$|do not |don't |without )", part):
+                exhaustive = False
+            continue
+        edits.append(FieldEdit(index, kind, field, value, values[field] if field is not None else None, values[value]))
+    # Ordinary dictation without a named field keeps its existing handling.
+    return (edits if any(edit.field is not None for edit in edits) else []), exhaustive
 
 
 def _matches_parameters(index: int, part: str, row: dict) -> bool:
     action = row["action"]
     if action in _WRITES:
-        if pair := _field_pair(part):
-            return (action == "ax_set" and pair[0] in row.get("control_literal_ids", ())
-                    and pair[1] in row.get("matching_literal_ids", ())
-                    and row.get("evidence") == _DOCUMENT_EVIDENCE[action])
         literals = re.findall(r"\ufffc(\d{1,8})\ufffc", part)
         if literals:
             return int(literals[-1]) in row.get("matching_literal_ids", [])
@@ -724,16 +734,16 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
     # Mirror dispatch: an unrelated search edit may precede a form fill.
     # Any write touching a requested field or value must be accounted for,
     # even if it came before navigation or after the last assignment.
-    pairs = [pair for clause in clauses if (pair := _field_pair(clause.lower()))]
-    fields = {field for field, _ in pairs}
-    values = {value for _, value in pairs}
-    _, exhaustive = field_assignments(goal)
+    edits, exhaustive = field_assignments(goal)
+    by_clause = {edit.clause: edit for edit in edits}
+    fields = {edit.field_id for edit in edits if edit.field_id is not None}
+    values = {edit.value_id for edit in edits}
 
     def assignment_write(row):
         return (exhaustive or not fields.isdisjoint(row.get("control_literal_ids", ()))
                 or not values.isdisjoint(row.get("matching_literal_ids", ())))
 
-    if pairs and sum(1 for r in receipts if r["action"] in _WRITES and assignment_write(r)) != len(pairs):
+    if edits and sum(1 for r in receipts if r["action"] in _WRITES and assignment_write(r)) != len(edits):
         return False
 
     remaining = iter(receipts)
@@ -782,7 +792,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             if hit is None or index >= len(steps) or not advance_step(steps, hit, index):
                 return False
             continue
-        assignment = _field_pair(part)
+        assignment = by_clause.get(index)
         if assignment or re.match(r"^(?:type|insert|enter|write|append|replace|fill|edit|लिखो|likho)(?: |$)", part):
             # An unquoted app name can itself be the dictated text.
             destination = _WRITE_TARGET.search(part)
@@ -856,12 +866,20 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
                     (scope is None or r["after"] == scope)), None)
         if row is None:
             return False
+        if assignment:
+            targets = row.get("control_literal_ids", ())
+            target_matches = (assignment.field_id in targets if assignment.field_id is not None
+                              else fields.isdisjoint(targets) and index in row.get("matched_steps", ()))
+            if (row["action"] != assignment.kind.value or not target_matches
+                    or assignment.value_id not in row.get("matching_literal_ids", ())
+                    or row.get("evidence") != _DOCUMENT_EVIDENCE[assignment.kind.value]):
+                return False
         if document_id and row["action"] in _WRITES:
             if (insertion is None or index != insertion[0] or row["after"] != "com.apple.TextEdit"
                     or not _verified_document_receipt(row, document_id)
                     or row.get("exact_document_literal") is not True):
                 return False
-        elif not _matches_parameters(index, part, row):
+        elif not assignment and not _matches_parameters(index, part, row):
             return False
         if row["action"] in _LAYOUT:
             placements[row["after"]] = (row["action"], row.get("position"))
