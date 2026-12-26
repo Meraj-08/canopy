@@ -126,6 +126,8 @@ struct SettingsContent {
     /// Only offered for the user's own OpenAI API model with window pictures on.
     var liveViewOffered = false
     var liveView = false
+    var localPlannerOffered = false
+    var localPlanner = false
     var plannerCompanies: [String] = []
     var checker: String?
     var codexMessage: String?

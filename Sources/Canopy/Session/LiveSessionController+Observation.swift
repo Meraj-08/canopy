@@ -142,7 +142,7 @@ extension LiveSessionController {
         }
 
         func captureIsCurrent() -> Bool {
-            connection === conn && screenCaptureEnabled && !Task.isCancelled &&
+            connection === conn && !stopIfLocalPlannerWithdrawn() && screenCaptureEnabled && !Task.isCancelled &&
                 (mediaRequirement == .imageRequired ? picturesAllowed : textAllowed) &&
                 gate.activeRevision == turn && mediaID == mediaGeneration &&
                 observationID == observationGeneration && (pinnedBackground || foreground() == observed)
@@ -202,7 +202,22 @@ extension LiveSessionController {
                 }
             }
             let releasedWindowText = windowText
-            let sent = sharesText ? releasingSelections() : observation
+            let candidate = sharesText ? releasingSelections() : observation
+            let sent: DesktopObservation
+            if localPlannerConnected {
+                guard connection === conn, gate.activeRevision == turn, observationID == observationGeneration,
+                      !stopIfLocalPlannerWithdrawn(), foreground() == observed,
+                      let checked = executor.localPlannerAXObservation(candidate, target: observed,
+                                                                       windowShared: sharesWindow) else {
+                    if connection === conn && observationID == observationGeneration {
+                        emergencyStop(reason: "Pip couldn’t verify the front window for local planning.", interrupted: true)
+                    }
+                    throw CancellationError()
+                }
+                sent = checked
+            } else {
+                sent = candidate
+            }
             let axBinding = executor.currentCaptureBinding
             var verifiedAfterSend = true
             if let voiceQuery {
@@ -232,8 +247,8 @@ extension LiveSessionController {
                     hints = appExperience.hints.matching(scope)
                 }
                 try await conn.sendAXElements(
-                    observation.elements,
-                    activeApp: observation.bundleID,
+                    sent.elements,
+                    activeApp: sent.bundleID,
                     after: actionID,
                     guidanceRevision: revision,
                     binding: axBinding,

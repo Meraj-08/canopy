@@ -354,3 +354,34 @@ extension VerifiedTarget {
                           fullNames: fullNames, surface: surface)
     }
 }
+
+extension DesktopActionExecutor {
+    package func localPlannerAXObservation(_ observation: DesktopObservation, target: DesktopTarget,
+                                           windowShared: Bool) -> DesktopObservation? {
+        localPlannerAXObservation(observation, target: target, windowShared: windowShared,
+                                  resolving: VerifiedTarget.resolve, minimized: { $0.bool(kAXMinimizedAttribute) })
+    }
+
+    func localPlannerAXObservation(_ observation: DesktopObservation, target: DesktopTarget, windowShared: Bool,
+                                   resolving: (WindowCaptureScope) -> WindowCaptureScope?,
+                                   minimized: (AXUIElement) -> Bool?) -> DesktopObservation? {
+        guard observation.bundleID == target.bundle, mediaRequirement == .axSufficient,
+              currentCaptureBinding.isActionable, !hasSensitiveContent else { return nil }
+        guard let scope = boundScope else {
+            // Open can start without a window, and a verified minimize can leave none.
+            // Never carry controls or screen text over from a minimized window.
+            guard !windowShared else { return nil }
+            if let window = target.window, minimized(window) != true { return nil }
+            return DesktopObservation(bundleID: target.bundle, elements: [], scanStatus: AXScanStatus.unavailable.rawValue)
+        }
+
+        // AX gives us bounds but no window number. Resolve only a unique match
+        // for this fresh observation, without taking a picture or reviving a held grant.
+        guard target.window != nil, scope.pid == target.pid, scope.bundle == target.bundle,
+              let display = scope.display, display.id > 0, let resolved = resolving(scope), resolved.windowID > 0,
+              resolved.pid == scope.pid, resolved.bundle == scope.bundle, resolved.bounds == scope.bounds,
+              resolved.display == display, scope.windowID == 0 || resolved.windowID == scope.windowID else { return nil }
+        if scope != resolved { bindObservationScope(resolved) }
+        return observation
+    }
+}
