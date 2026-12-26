@@ -633,9 +633,9 @@ struct ContinuousVisionSessionTests {
             line = "wait"
             if "action_in_progress" not in request.content.decode():
                 line = replies.pop(0) if replies else "wait 1500"
-            events = [{"choices": [{"delta": {"content": line + "\n"}}]}, {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            events = [{"choices": [{"delta": {"content": line + "\\n"}}]}, {"choices": [{"delta": {}, "finish_reason": "stop"}]},
                       {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 1}}]
-            return httpx.Response(200, content="".join("data: " + json.dumps(e) + "\n\n" for e in events).encode() + b"data: [DONE]\n\n")
+            return httpx.Response(200, content="".join("data: " + json.dumps(e) + "\\n\\n" for e in events).encode() + b"data: [DONE]\\n\\n")
 
         async def model(request):
             parts = json.loads(request.content)["messages"][0]["content"]
