@@ -99,13 +99,18 @@ def _reference(history: deque[_Exchange], question: str, current: tuple[str, ...
             break
         if not row.labels or not _REFERENCE.search(question):
             return None
-        mentions = _mentions(row.question, row.labels) or _mentions(row.answer, row.labels)
+        mentions = _mentions(row.question, row.labels)
+        if not mentions and row.followup:
+            # A reply may name a neighboring control while describing the user's target.
+            question = row.question
+            continue
+        mentions = mentions or _mentions(row.answer, row.labels)
         if len(mentions) > 1:
             return None
-        if mentions or (len(row.labels) == 1 and not row.followup):
+        if mentions or len(row.labels) == 1:
             name = mentions[0] if mentions else row.labels[0]
             break
-        question = row.question
+        return None
     else:
         return None
     for names in surfaces:

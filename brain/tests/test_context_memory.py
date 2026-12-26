@@ -56,6 +56,25 @@ class ContextMemoryTests(unittest.TestCase):
         self.ask(labels=("Save", "Save"))
         self.assertNotIn("possible_label", self.memory.begin(SCOPE, "The first?", labels=NAMES).context)
 
+    def test_chained_ordinal_keeps_its_target_despite_neighboring_answer_labels(self):
+        self.ask("Which buttons are here?", "Three buttons.")
+        self.now = 30
+        turn = self.memory.begin(SCOPE, "Where is the second one?", labels=NAMES)
+        self.assertEqual(json.loads(turn.context)["possible_label"], "Save")
+        self.memory.complete(turn, "Next to Open.")
+        followup = self.memory.begin(SCOPE, "What does it do?", labels=NAMES)
+        self.assertEqual(json.loads(followup.context)["possible_label"], "Save")
+        self.memory.complete(followup, "It sits beside Close.")
+        again = self.memory.begin(SCOPE, "Where is that?", labels=("Close", "Open", "Save"))
+        self.assertEqual(json.loads(again.context)["possible_label"], "Save")
+        self.now = 120
+        self.assertNotIn("possible_label", self.memory.begin(SCOPE, "Where is it?", labels=NAMES).context)
+
+    def test_answer_can_identify_a_control_for_a_new_question(self):
+        self.ask("Which button writes the document?", "Save.")
+        turn = self.memory.begin(SCOPE, "Where is it?", labels=NAMES)
+        self.assertEqual(json.loads(turn.context)["possible_label"], "Save")
+
     def test_chained_references_stop_at_gaps_and_expiry(self):
         self.ask()
         self.now = 30
