@@ -14,7 +14,11 @@ struct CorrectionDrainTests {
         session.taskStarted = true
         session.isRunning = true
         session.correctionPhase = .draining
-        session.pendingCorrection = "Instead, use Saturday"
+        session.pendingCorrection = "Instead, use Friday"
+        session.awaitingCorrection = true
+        let handling = session.handleLiveCorrection("Instead, use Saturday", mode: .drive)
+        #expect(handling == .handled)
+        #expect(!session.awaitingCorrection)
         let id = UUID()
         let raw = #"{"type":"task.progress","data":{"id":"\#(id)","steps":[{"request":"First","condition":"","state":"verified","done":true}]}}"#
         await session.handleServerEvent(try #require(BrainServerEvent.parse(jsonString: raw)))

@@ -60,6 +60,8 @@ extension LiveSessionController {
                     stageLiveCorrectionDraft(correction, replace: replaceDraft)
                     return .reviewDraft
                 }
+                // Queued progress can only acknowledge the previously submitted revision.
+                awaitingCorrection = false
                 pendingCorrection = correction
             }
             if !spoken {
