@@ -226,6 +226,8 @@ extension LiveSessionController {
             defer { watch?.stop() }
             result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
         }
+        guard connection === conn, generation == actionGeneration, currentTurn === conversation,
+              authority === gate else { return }
         guard correctionPhase == .idle else {
             conversation?.record(id: action.id, kind: action.kind, verified: result.verified,
                                  certainty: result.dispatchCertainty)
@@ -305,6 +307,9 @@ extension LiveSessionController {
                 editReviews.document.created(entry: entry, verified: executor.editDestination)
             }
             try await conn.sendActionResult(id: action.id, result: result)
+            guard connection === conn, generation == actionGeneration, currentTurn === conversation,
+                  authority === gate, gate?.activeRevision == revision,
+                  correctionPhase == .idle, !Task.isCancelled else { return }
             startContinuousVision(on: conn)
             if ["reviewed_click", "reviewed_drag", "cross_drag", "visual_act", "canvas"].contains(action.kind),
                result.dispatchCertainty == .possiblySent, connection === conn {

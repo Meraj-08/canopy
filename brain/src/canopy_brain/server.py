@@ -2394,7 +2394,7 @@ class CanopyBrainServer:
                             spoken = {k: v for k, v in (("speech_start_ns", speech_start_ns),
                                                         ("preliminary_receipts", preliminary_receipts), ("early", early)) if v}
                             outcome = await session.run_task(text, **spoken)
-                    if asyncio.current_task().cancelling():
+                    if asyncio.current_task().cancelling() or correction_paused:
                         return
                     if task_events:
                         for marker in session.guide_markers(outcome, observation, revision):
@@ -2579,12 +2579,12 @@ class CanopyBrainServer:
                                  speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
                     )
 
-        def cancel_worker() -> asyncio.Task | None:
+        def cancel_worker(*, drain_result: bool = False) -> asyncio.Task | None:
             if not worker or worker.done():
                 return None
             if session.pending_effect:
                 session.pending_effect = replace(session.pending_effect, interrupted=True)
-            if not worker.cancelling():
+            if not drain_result and not worker.cancelling():
                 worker.cancel()
             if session.review:
                 session.review.invalidate()
@@ -2597,6 +2597,7 @@ class CanopyBrainServer:
         # Resumption uses a new socket with a fresh observation and new permits.
         correction_paused = False
         pause_job: asyncio.Task | None = None
+        unsent = asyncio.Event()
 
         def pause_for_correction() -> asyncio.Task | None:
             nonlocal correction_paused, accept_screen, screen_binding, pause_job, early_step
@@ -2611,14 +2612,40 @@ class CanopyBrainServer:
             if idle_switch and not idle_switch.done():
                 idle_switch.cancel()
             task = next(reversed(session.tasks.values()), None)
-            pending = cancel_worker()
+            # A command-tagged result may already be in the dispatch future
+            # while its worker is waiting for the next event-loop turn.
+            dispatch = session.desktop.pending if isinstance(session.desktop, DesktopDispatch) else None
+            effect = session.pending_effect
+            drain = bool(task and task.resumable and task.steps and session.on_progress
+                         and dispatch and effect and dispatch[0] == effect.command_id
+                         and dispatch[1].done() and not dispatch[1].cancelled())
+            pending = cancel_worker(drain_result=drain)
 
             async def settle_pause() -> None:
                 await emit("task.pausing", {})
+                if pending and drain:
+                    await asyncio.wait([pending], timeout=0.35)
+                    if not pending.done():
+                        pending.cancel()
                 if pending:
                     await asyncio.shield(asyncio.gather(pending, return_exceptions=True))
                 if session.stopped:
                     return
+                # The ordered native reader can prove a queued command never
+                # crossed the write boundary. Never infer this from cancellation,
+                # a late action.result, or a timeout on an older client.
+                effect = session.pending_effect
+                if (pending and task and task.resumable and task.steps and effect
+                        and effect.interrupted and session.on_progress and session.mode == ExecutionMode.DRIVE):
+                    try:
+                        async with asyncio.timeout(0.35):
+                            await unsent.wait()
+                    except TimeoutError:
+                        pass
+                    if session.stopped:
+                        return
+                    if unsent.is_set() and session.pending_effect is effect:
+                        session.pending_effect = None
                 token = None
                 if (pending and task and task.status == "stopped" and task.resumable
                         and task.checkpoint_target and task.steps and session.on_progress
@@ -3095,6 +3122,14 @@ class CanopyBrainServer:
                 # Live planning always requires a command-tagged snapshot, even
                 # when the client did not subscribe to task lifecycle events.
                 bind_observation = session.tracked_observations
+                if env.type == "task.unsent":
+                    effect = session.pending_effect
+                    if (correction_paused and self.owner_token and env.session == session.session_id
+                            and pause_job and not pause_job.done() and effect and effect.interrupted
+                            and not effect.snapshot_matched and not effect.confirmed
+                            and env.data == {"cmd_id": effect.command_id}):
+                        unsent.set()
+                    continue
                 if correction_paused and env.type not in ("task.dismiss", "live.stop", "budget.recorded", "budget.refused"):
                     continue
                 if env.type == "task.pause":

@@ -1018,6 +1018,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 completed.add((row.get("after"), fp, ()))
             if eff := row.get("effect_identity"):
                 extra_prior.append(eff)
+                task.verified_inputs.append(eff)
             if row.get("action") == "open" and row.get("app_before") != row.get("after"):
                 activation_revision += 1
             history.append(dict(
@@ -1191,7 +1192,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     "admission_ns": turn_admission_ns,
                     **({"speech_start_ns": speech_start_ns} if speech_start_ns is not None and turns == 1 else {}),
                 }
-                if session.stopped:
+                if session.stopped or task.status == "stopped":
                     return finish("stopped", "Stopped")
                 if reason := user_handoff(session, goal):
                     return finish("handoff", reason)
@@ -1616,8 +1617,6 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 previous_refs = set(session.elements)
                 pending_dispatch = not cmd.is_read_only
                 previously_safe = task.resumable
-                if pending_dispatch:
-                    task.resumable = False
                 if general and (repeated or changed_again):
                     session.stream_guard.release(cmd)
                 step_started = asyncio.get_running_loop().time()
@@ -1643,6 +1642,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES | MANIPULATION_IMAGE_STEPS else None,
                     repeated=repeated and not benign_next_round,
                 )
+                # While awaiting review or execution, pending_effect fences any
+                # possible write. After delivery, keep the checkpoint closed
+                # until a verified receipt advances the contiguous prefix.
+                if pending_dispatch and result.get("dispatch_certainty") != DispatchCertainty.NOT_SENT:
+                    task.resumable = False
                 if general and result["ok"] and ((repeated and not benign_next_round) or result.get("approved") is True):
                     asked_inputs.add(key)
                     if name is not None:
@@ -1822,6 +1826,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stopped", "Stopped")
                     if session._subscription_snapshot() != observation:
                         return finish("stale", "Target changed while reporting progress")
+                if task.status == "stopped":
+                    # A pause may drain a result that was delivered before the
+                    # fence. Its progress is valid, its continuation is not.
+                    raise asyncio.CancelledError
                 if result["ok"] and not accepted:
                     if (not sent and cursor == len(task.steps) and not challenge_visible(session.elements)
                             and layout_complete(goal, receipts, session.active_app)):

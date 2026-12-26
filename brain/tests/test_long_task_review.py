@@ -254,6 +254,100 @@ class DismissalReview(ReviewFixture):
         await self.status("blocked")  # No action.execute, even for inspection.
         self.session.router.stream_plan.assert_not_awaited()
 
+    async def pending_second_edit(self, *, pause_with_result=False):
+        self.observe_target()
+        self.session.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ['type "Prefix"'], 1),
+            ("local:fixture", ['type "Friday"'], 1),
+        ])
+        self.post("input.text.append", text='first type "Prefix" then type "Friday"')
+        await self.read("task.started")
+        token = (await self.read("task.progress")).data["id"]
+        first = (await self.read("action.execute")).data
+        self.post("ax.elements", **self.target, cmd_id=first["cmd_id"])
+        self.post("action.result", cmd_id=first["cmd_id"], **verified("AX selection replacement matched"))
+        if pause_with_result:
+            self.post("task.pause")
+            events = [await asyncio.wait_for(self.outgoing.get(), 0.5) for _ in range(2)]
+            self.assertCountEqual([e.type for e in events], ["task.pausing", "task.progress"])
+            progress = next(e for e in events if e.type == "task.progress")
+        else:
+            progress = await self.read("task.progress")
+        self.assertEqual([s["done"] for s in progress.data["steps"]], [True, False])
+        if pause_with_result:
+            return token, None
+        second = (await self.read("action.execute")).data
+        start = asyncio.get_running_loop().time()
+        self.post("task.pause")
+        await self.read("task.pausing")
+        self.assertLess(asyncio.get_running_loop().time() - start, 0.5)
+        return token, second["cmd_id"]
+
+    async def resume_second_edit(self, proposal):
+        token, command = await self.pending_second_edit()
+        self.post("task.unsent", cmd_id=command)
+        self.assertEqual((await self.read("task.paused")).data, {"resume_id": token, "uncertain": False})
+        self.post("action.result", cmd_id=command, **verified("Late result"))
+        await self.reconnect("revised")
+        self.target["scope_id"] = "22222222-2222-2222-2222-222222222222"
+        self.post("ax.elements", **self.target)
+        self.session.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", [proposal], 1),
+            ("local:fixture", ['say "Check the draft"'], 1),
+        ])
+        self.post("task.resume", resume_id=token, text="resume", correction="Actually, use Saturday")
+        await self.read("task.started")
+        inspect = (await self.read("action.execute")).data
+        self.assertEqual(inspect["kind"], "inspect")
+        self.post("ax.elements", **self.target, cmd_id=inspect["cmd_id"])
+        self.post("action.result", cmd_id=inspect["cmd_id"], **verified("Inspected"))
+        progress = (await self.read("task.progress")).data
+        self.assertNotEqual(progress["id"], token)
+        self.assertEqual([(s["request"], s["done"]) for s in progress["steps"]],
+                         [('type "Prefix"', True), ('type "Saturday"', False)])
+
+    async def test_correction_after_verified_edit_resumes_only_unsent_suffix(self):
+        await self.resume_second_edit('type "Saturday"')
+        edit = (await self.read("action.execute")).data
+        self.assertEqual((edit["kind"], edit["args"]["text"]), ("type", "Saturday"))
+        self.post("ax.elements", **self.target, cmd_id=edit["cmd_id"])
+        self.post("action.result", cmd_id=edit["cmd_id"], **verified("AX selection replacement matched"))
+        progress = (await self.read("task.progress")).data
+        self.assertEqual([s["done"] for s in progress["steps"]], [True, True])
+        await self.read("task.updated")
+
+    async def test_revised_plan_cannot_repeat_verified_edit_with_another_verb(self):
+        await self.resume_second_edit('ax_set #1 "Prefix"')
+        outcome = (await self.read("task.updated")).data["task"]
+        self.assertIn("already verified", outcome["summary"])
+
+    async def test_pause_queued_with_verified_result_keeps_progress_before_next_dispatch(self):
+        token, _ = await self.pending_second_edit(pause_with_result=True)
+        self.assertEqual((await self.read("task.paused")).data, {"resume_id": token, "uncertain": False})
+        self.assertEqual(len(self.server.paused[token][1][0].verified_inputs), 1)
+        self.assertEqual(self.session.router.stream_plan.await_count, 1)
+
+    async def test_stop_preempts_native_reconciliation(self):
+        token, command = await self.pending_second_edit()
+        start = asyncio.get_running_loop().time()
+        self.post("task.dismiss")
+        await self.status("stopped")
+        self.assertLess(asyncio.get_running_loop().time() - start, 0.1)
+        self.post("task.unsent", cmd_id=command)
+        await self.close()
+        self.assertNotIn(token, self.server.paused)
+
+    async def test_partial_or_stale_completion_cannot_release_write(self):
+        token, command = await self.pending_second_edit()
+        self.post("task.unsent", cmd_id="stale")
+        self.post("task.unsent", cmd_id=command, partial_change=True)
+        self.post("action.result", cmd_id=command, **verified("Stale completion"))
+        self.assertEqual((await self.read("task.paused")).data, {"resume_id": None, "uncertain": True})
+        self.post("task.unsent", cmd_id=command)
+        await self.close()
+        self.assertNotIn(token, self.server.paused)
+        self.assertIsNotNone(self.session.pending_effect)
+
     async def test_live_pause_resumes_revised_goal_on_fresh_socket(self):
         self.observe_target()
 

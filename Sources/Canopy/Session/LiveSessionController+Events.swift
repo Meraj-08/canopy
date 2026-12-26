@@ -52,6 +52,10 @@ extension LiveSessionController {
         }
         if correctionPhase != .idle {
             switch event {
+            // The reader fences writes before this ordered consumer catches
+            // up. Keep earlier progress, but never switch tasks during drain.
+            case .taskProgress(let id, _) where correctionPhase == .draining &&
+                (progressID == nil || progressID == id): break
             case .voiceStopped, .liveState, .voiceUnavailable, .disconnected, .budgetUpdate,
                  .voiceFeedback, .liveTranscript, .privacyRedacted: break
             default: return
