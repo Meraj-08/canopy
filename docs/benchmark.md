@@ -81,7 +81,10 @@ Canopy records **8 monotonic boundaries** on a single `clock_origin` (default `b
 | `commit_ms` | `local_authorization -> native_commit` | Emitted on dispatch |
 | `observed_effect_ms` | `native_commit -> observed_effect` | Emitted on observed effect |
 | `visible_response_ms` | `observed_effect -> visible_response` | Emitted |
-| `transport_ms` / `app_response_ms` | Legacy wire / raw app response columns | **Not yet emitted** (`None`; never faked as `0.0`) |
+| `transport_ms` | Opening the connection, if needed, and sending the request. Read from the HTTP client's own socket events. Part of `first_output_ms` | Emitted for API-key and local model calls. `None` for plan routes and local commands |
+| `app_response_ms` | From sending the input to the first look that shows a change, on the Mac's own clock. Looks are 40 to 80 ms apart, so it can read that much high. Part of `observed_effect_ms` | Emitted for presses, typing, shortcuts, menus and scrolling when the Mac reports it. `None` for opening apps, window moves and older clients. **No value from a real app has been recorded yet** |
+
+Neither of the last two may be added to a total, because each lies inside another span.
 
 ### Milestones from `admission`
 

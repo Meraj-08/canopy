@@ -412,6 +412,7 @@ class BrainSession:
         self.stopped = True
         for producer in self.planner_producers:
             producer.cancel()
+        self.router.close_connections()
         self.mic_authorized = False
         self.screen_authorized = False
         self.window_shared = False
@@ -807,6 +808,7 @@ class BrainSession:
             route=route,
             clock_origin=DEFAULT_CLOCK_ORIGIN,
         )
+        trace.transport_ms = ctx.get("transport_ms")
         trace.mark("admission", monotonic_ns=int(ctx.get("admission_ns", admission_ns)))
         if (speech_ns := ctx.get("speech_start_ns")) is not None:
             trace.mark("speech_start", monotonic_ns=int(speech_ns))
@@ -1178,6 +1180,7 @@ class BrainSession:
                 self.pending_effect = None
             raise
         delivery_unknown = result.pop("_delivery_unknown", False)
+        trace.app_response_ms = result.pop("app_response_ms", None)
         certainty = result.get("dispatch_certainty")
         if certainty != "not_sent":
             trace.mark("native_commit", monotonic_ns=dispatch_ns)
@@ -2801,6 +2804,7 @@ class CanopyBrainServer:
             session.vision.clear()
             session.latest_frame_jpeg = None
             session.latest_frame_seq = 0
+            jobs.update(session.router.close_connections())
             live_stop = reason in ("live.stop", "voice_stop")
             if session.pending_effect and live_stop:
                 written_reply = "Stopped. An action may have reached the desktop. Check it before repeating."

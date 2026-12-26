@@ -7,6 +7,7 @@ This document describes what leaves your Mac for each Canopy feature. Canopy has
 - **App-to-helper communication stays on this Mac:** Canopy communicates with its local helper process strictly over loopback on this Mac, authenticated with a temporary per-launch session key.
 - **Keep everything on this Mac:** When this setting is on, Canopy blocks all non-loopback hosts and rejects redirects away from this Mac.
 - **Approved online hosts:** Canopy allows connections only to the API hosts for OpenAI, Anthropic, Google Gemini, and OpenRouter.
+- **Model connections:** During a task Canopy can keep one connection to the online model you chose open between steps. It is used only for that session, company and key, keeps no cookies, and carries nothing while idle. It closes on Stop, when the session ends, when you change the model or key, and after 20 seconds without use. Canopy does not open it before a request needs a model.
 - **No off-device telemetry:** Timing, Activity, and readiness records stay on your Mac. Each Activity record stores only the task's finish time (whole seconds) and timing/outcome details in Application Support, shown only in Activity details, with no task text or screen content, and is removed when you clear history. The readiness file stores only status fields and excludes prompts, goals, screen text, paths, endpoints, app identifiers, credentials, audio, and images.
 
 ## What leaves your Mac, by feature

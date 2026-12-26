@@ -19,6 +19,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, AsyncIterator
 
 import httpx
@@ -650,6 +651,10 @@ _MAX_OUTPUT_TOKENS = 512
 _MAX_OUTPUT_CHARS = 4 * _MAX_OUTPUT_TOKENS
 _MAX_LINES = 128
 _CLOSE_TIMEOUT_S = 1.0
+# Long enough for the next step, and shorter than the idle limits servers commonly use.
+_KEEP_OPEN_S = 20.0
+# A finished reply must be read to its end before the connection can be used again.
+_DRAIN_S = 0.1
 
 
 async def _sse_data(response: httpx.Response) -> AsyncGenerator[str, None]:
@@ -693,6 +698,10 @@ async def _sse_data(response: httpx.Response) -> AsyncGenerator[str, None]:
         raise ValueError("Incomplete planner event")
 
 
+# The event loop keeps only weak references to tasks.
+_CLOSING: set[asyncio.Task] = set()
+
+
 @asynccontextmanager
 async def _http_stream():
     """Give response and client cleanup their own deadline, including after Stop."""
@@ -706,6 +715,69 @@ async def _http_stream():
 
 class _SSEAdapter(BaseAdapter):
     done_marker: str | None = None
+    # One open connection to this adapter's one recipient. Never shared with another
+    # session, provider, address or key, and closed on Stop, model change or sign-out.
+    _client: httpx.AsyncClient | None = None
+    _client_for: tuple | None = None
+    _client_users = 0
+    _client_expiry: asyncio.TimerHandle | None = None
+
+    def _new_client(self) -> httpx.AsyncClient:
+        # A reused client must stay as anonymous as a new one, so it keeps no cookies.
+        return httpx.AsyncClient(
+            timeout=45.0, follow_redirects=False, transport=self.transport, trust_env=False,
+            cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+            limits=httpx.Limits(max_keepalive_connections=1, keepalive_expiry=_KEEP_OPEN_S),
+        )
+
+    @property
+    def _keeps_connection(self) -> bool:
+        # Local servers gain nothing, and a user's own server may drop idle connections at any time.
+        return self.spec.vendor not in LOCAL_VENDORS and self.spec.vendor != "compatible"
+
+    def _borrow_client(self, owner: tuple) -> httpx.AsyncClient:
+        if self._client_expiry:
+            self._client_expiry.cancel()
+            self._client_expiry = None
+        if self._client is None:
+            self._client, self._client_for, self._client_users = self._new_client(), owner, 0
+        self._client_users += 1
+        return self._client
+
+    def _return_client(self, client: httpx.AsyncClient, failed: bool) -> None:
+        if client is not self._client:
+            return
+        self._client_users -= 1
+        if failed:
+            self.close_connection()
+        elif not self._client_users:
+            self._client_expiry = asyncio.get_running_loop().call_later(_KEEP_OPEN_S, self.close_connection)
+
+    def close_connection(self) -> asyncio.Task | None:
+        """Take the connection out of use now. The returned task finishes closing it."""
+        client, owner = self._client, self._client_for
+        self._client = self._client_for = None
+        if self._client_expiry:
+            self._client_expiry.cancel()
+            self._client_expiry = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        if client is None or owner[0] is not loop:
+            return None
+
+        async def close() -> None:
+            try:
+                async with asyncio.timeout(_CLOSE_TIMEOUT_S):
+                    await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass  # Already out of use. A broken socket has nothing left to protect.
+
+        task = loop.create_task(close())
+        _CLOSING.add(task)
+        task.add_done_callback(_CLOSING.discard)
+        return task
 
     def _request(self, prompt: str, system: str, frame_jpeg: bytes | None) -> tuple[dict, dict]:
         raise NotImplementedError
@@ -727,8 +799,13 @@ class _SSEAdapter(BaseAdapter):
         on_fragment: Callable[[str], None] | None = None,
         on_usage: Callable[[int, int, int, int], None] | None = None,
         before_send: Callable[[], None] | None = None,
+        on_sent: Callable[[float, bool], None] | None = None,
+        on_complete: Callable[[], None] | None = None,
     ) -> AsyncGenerator[str, None]:
         url = self.endpoint_url()
+        owner = asyncio.get_running_loop(), self.transport, url, self.api_key()
+        if self._client_for != owner:
+            self.close_connection()
         self._validate_destination(url)
         headers, payload = self._request(prompt, system, frame_jpeg)
         headers["Accept-Encoding"] = "identity"
@@ -737,12 +814,25 @@ class _SSEAdapter(BaseAdapter):
         usage: dict = {}
         waiting_for_usage = False
         async with _http_stream() as stack:
-            client = await stack.enter_async_context(httpx.AsyncClient(
-                timeout=45.0, follow_redirects=False, transport=self.transport, trust_env=False,
-            ))
+            keep = self._keeps_connection
+            if keep:
+                client = self._borrow_client(owner)
+                stack.push(lambda kind, *_: self._return_client(client, kind is not None))
+            else:
+                client = await stack.enter_async_context(self._new_client())
             if before_send:
                 before_send()
-            resp = await stack.enter_async_context(client.stream("POST", url, headers=headers, json=payload))
+            opened = False
+            sending_ns = time.monotonic_ns()
+
+            async def trace(event: str, _info: dict) -> None:
+                nonlocal opened
+                opened = opened or event == "connection.connect_tcp.started"
+                if event.endswith(".send_request_body.complete") and on_sent:
+                    on_sent((time.monotonic_ns() - sending_ns) / 1e6, not opened)
+
+            resp = await stack.enter_async_context(client.stream(
+                "POST", url, headers=headers, json=payload, extensions={"trace": trace}))
             self._check_redirect(url, resp)
             resp.raise_for_status()
             if resp.headers.get("content-encoding", "identity").lower() != "identity":
@@ -776,22 +866,41 @@ class _SSEAdapter(BaseAdapter):
                                 _check_no_nested_tool_line(line)
                                 yield line.strip()
                     if done:
+                        if on_complete:
+                            on_complete()
                         if payload.get("stream_options", {}).get("include_usage") is True:
                             waiting_for_usage = True
+                            # The provider has confirmed the end of the text. Only its token
+                            # count is still to come, and the last command need not wait for it.
+                            # An error after this point still stops the plan before its next step.
+                            line, tail = tail.strip(), ""
+                            if line:
+                                _check_no_nested_tool_line(line)
+                                yield line
                         else:
                             break
                 else:
                     raise ValueError("Planner disconnected before completion")
-        inputs, outputs = usage.get("input"), usage.get("output")
-        read, creation = usage.get("read", 0), usage.get("creation", 0)
-        if (on_usage and type(inputs) is int and inputs > 0
-                and type(outputs) is int and outputs > 0
-                and type(read) is int and type(creation) is int
-                and min(read, creation) >= 0 and read + creation <= inputs):
-            on_usage(inputs, outputs, read, creation)
-        if tail.strip():
-            _check_no_nested_tool_line(tail)
-            yield tail.strip()
+                inputs, outputs = usage.get("input"), usage.get("output")
+                read, creation = usage.get("read", 0), usage.get("creation", 0)
+                if (on_usage and type(inputs) is int and inputs > 0
+                        and type(outputs) is int and outputs > 0
+                        and type(read) is int and type(creation) is int
+                        and min(read, creation) >= 0 and read + creation <= inputs):
+                    on_usage(inputs, outputs, read, creation)
+                if not keep:
+                    await stack.aclose()
+                if tail.strip():
+                    _check_no_nested_tool_line(tail)
+                    yield tail.strip()
+                if keep:
+                    # The step above is already on its way. Nothing read here is used.
+                    try:
+                        async with asyncio.timeout(_DRAIN_S):
+                            async for _ in events:
+                                pass
+                    except Exception:  # noqa: BLE001
+                        pass  # Closing an unfinished reply drops its connection.
 
 
 class OpenAICompatibleAdapter(_SSEAdapter):
@@ -1157,6 +1266,7 @@ class ModelRouter:
 
     def select_subscription(self, specs: list[ProviderSpec], *, managed_billing: bool = False) -> None:
         self.has_subscription = validate_subscription_chain(specs)
+        self.close_connections()
         self.budget.subscription_plan = self.has_subscription
         self.budget.provider_managed_plan = managed_billing
         self.specs = specs
@@ -1167,6 +1277,11 @@ class ModelRouter:
         self.subscription_provider_billing = specs[0].vendor if managed_billing else None
         if self._task_route.get() is not None:
             self._task_route.set(0)
+
+    def close_connections(self) -> list[asyncio.Task]:
+        """No open model connection outlives Stop, sign-out or a change of model."""
+        return [task for adapter in self.adapters if isinstance(adapter, _SSEAdapter)
+                and (task := adapter.close_connection())]
 
     @contextmanager
     def task_scope(self, notes_company: str | None = None):
@@ -1396,6 +1511,9 @@ class ModelRouter:
                 "first_output_ns": None,
                 "first_line_ns": None,
                 "completed_ns": None,
+                "transport_ms": None,
+                "connection_reused": None,
+                "reply_complete": False,
                 "ok": False,
                 "error": None,
             }
@@ -1450,6 +1568,12 @@ class ModelRouter:
                 nonlocal usage
                 usage = inputs, outputs, read, creation
 
+            def sent(elapsed_ms: float, reused: bool) -> None:
+                timing.update(transport_ms=elapsed_ms, connection_reused=reused)
+
+            def complete() -> None:
+                timing["reply_complete"] = True
+
             def account() -> None:
                 if usage is not None:
                     self.budget.settle(res, *usage)
@@ -1475,7 +1599,8 @@ class ModelRouter:
                 elif is_sse:
                     source = adapter.stream_lines(
                         prompt=text, system=system, frame_jpeg=frame_jpeg,
-                        before_send=before_prompt, on_fragment=fragment, on_usage=record_usage,
+                        before_send=before_prompt, on_fragment=fragment, on_usage=record_usage, on_sent=sent,
+                        on_complete=complete,
                     )
                 else:
                     before_prompt()
