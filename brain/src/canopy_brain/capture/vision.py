@@ -9,6 +9,7 @@ what changed and what it already decided.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -87,6 +88,7 @@ class VisualMemory:
         self.changed = asyncio.Event()
         self._frames: deque[VisualFrame] = deque()
         self._scope: tuple | None = None
+        self._action_watermark: tuple[int, float, bytes] | None = None
         self._accepted_at = -math.inf
         self.current_interval_s = MIN_INTERVAL_S
         self._unchanged_streak = 0
@@ -118,6 +120,7 @@ class VisualMemory:
     def clear(self) -> None:
         self._frames.clear()
         self._scope = None
+        self._action_watermark = None
         self._accepted_at = -math.inf
         self._reset_cadence()
 
@@ -158,8 +161,30 @@ class VisualMemory:
         if self._frames:
             self._frames[0] = replace(self._frames[0], decision="")
 
+    def restrict_to(self, scope: tuple | None) -> None:
+        if self._scope != scope:
+            self.clear()
+
+    def note_action_frame(self, seq: int, ts: float, jpeg: bytes) -> None:
+        # Fence delayed pictures across the receipt without making temporary
+        # action feedback a target or retaining its pixels in the planner.
+        self._action_watermark = seq, ts, hashlib.sha256(jpeg).digest()
+
+    def ordered_snapshot(self, *, seq: int, ts: float, jpeg: bytes) -> bool:
+        """A refresh may reuse the same cached still, but cannot rewind the window."""
+        if not math.isfinite(ts) or seq <= 0 or len(jpeg) > MAX_FRAME_BYTES:
+            return False
+        if self._action_watermark:
+            last_seq, last_ts, digest = self._action_watermark
+            return ((seq > last_seq and ts > last_ts)
+                    or (seq == last_seq and ts == last_ts and hashlib.sha256(jpeg).digest() == digest))
+        if not self._frames:
+            return True
+        old = self._frames[-1]
+        return (seq > old.seq and ts > old.ts) or (seq == old.seq and ts == old.ts and jpeg == old.jpeg)
+
     def refusal(self, *, seq: int, ts: float, jpeg: bytes, latest_seq: int,
-                wall: float, now: float) -> str | None:
+                wall: float, now: float, during_action: bool = False) -> str | None:
         """Why a later picture cannot replace the current one."""
         if not jpeg.startswith(b"\xff\xd8") or len(jpeg) > MAX_FRAME_BYTES:
             return "bad_frame"
@@ -167,6 +192,10 @@ class VisualMemory:
         if (seq <= latest_seq or not math.isfinite(ts) or ts <= newest
                 or not -MAX_CLOCK_LEAD_S <= wall - ts <= MAX_AGE_S):
             return "stale_frame"
+        # ActionVision compares against the most recent in-flight change and
+        # paces its own mailbox. Returning to the signed picture is a change.
+        if during_action:
+            return None
         if self._frames and self._frames[-1].jpeg == jpeg:
             return "unchanged_frame"
         if now - self._accepted_at < self.effective_min_interval(now):
@@ -211,6 +240,7 @@ class VisualMemory:
                 )
         while len(self._frames) > 1 and (len(self._frames) > MAX_FRAMES or self.retained_bytes > MAX_HISTORY_BYTES):
             self._frames.popleft()
+        self._action_watermark = None
         self._accepted_at = now
         self.accepted_count += 1
         if later:
@@ -223,9 +253,9 @@ class VisualMemory:
             if frame.seq == seq:
                 self._frames[index] = replace(frame, decision=decision)
 
-    def comparison(self, frame) -> FrameSequence:
+    def comparison(self, frame, previous: VisualFrame | None = None) -> FrameSequence:
         """A temporary before/after pair. Neither the permit nor the observation advances."""
-        return FrameSequence(VisualFrame(frame.seq, frame.ts, frame.payload), (self._frames[-1],))
+        return FrameSequence(VisualFrame(frame.seq, frame.ts, frame.payload), (previous or self._frames[-1],))
 
     def sequence(self, current: bytes | None) -> bytes | None:
         """The current picture with its history, if this memory belongs to it."""

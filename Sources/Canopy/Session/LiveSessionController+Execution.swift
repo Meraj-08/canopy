@@ -39,21 +39,30 @@ extension LiveSessionController {
                 stream.owns(actionProbe) && stream.consentIsCurrent && !self.stopIfSharingWithdrawn()
         }
         let canShare = executor.actionFrameCheck(stream: stream)
-        let updates = stream.observationUpdates()
+        let updates = stream.observationUpdates(checkStillEvery: VisionFramePump.interval)
         watch.task = Task { [weak self, weak watch, conn] in
             guard await conn.supportsActionVision else { return }
             var probe = actionProbe
             var remaining = 4
             for await update in updates {
-                guard !Task.isCancelled, case .freshSnapshot = update else { return }
-                guard let write = gate.lastWriteTimestamp, write != previousWrite, valid(),
-                      let frame = stream.latest(), frame.timestamp >= write, probe.isReplaced(by: frame),
-                      canShare(frame), stream.isCurrent(frame)
-                else { continue }
+                guard !Task.isCancelled else { return }
+                switch update {
+                case .layoutRecovered, .invalidated: return
+                case .freshSnapshot, .checkStill: break
+                }
+                guard let write = gate.lastWriteTimestamp, write != previousWrite, valid() else { continue }
+                var candidate = stream.latest(since: write)
+                if candidate == nil, case .checkStill = update {
+                    candidate = try? await stream.awaitFreshFrame(since: write, timeout: .zero)
+                }
+                guard !Task.isCancelled, valid(), gate.lastWriteTimestamp == write,
+                      let frame = candidate, frame.timestamp >= write, probe.isReplaced(by: frame),
+                      canShare(frame), stream.isCurrent(frame) else { continue }
                 probe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
                 watch?.sequence = frame.seq
                 watch?.pause = { [weak self, probe] command, seq in
-                    guard command == action.id, probe.sequence == seq, valid(), stream.allowsPlan(probe)
+                    guard command == action.id, probe.sequence == seq, gate.lastWriteTimestamp == write,
+                          valid(), stream.allowsPlan(probe)
                     else { return }
                     self?.emergencyStop(reason: "The window changed during the action. Check it before continuing.",
                                         interrupted: true)
@@ -74,7 +83,8 @@ extension LiveSessionController {
                             return true
                         },
                         authorized: { [weak watch] in
-                            watch?.sequence == frame.seq && valid() && stream.isCurrent(frame)
+                            watch?.sequence == frame.seq && gate.lastWriteTimestamp == write &&
+                                valid() && stream.isCurrent(frame)
                         })
                     remaining -= 1
                     if remaining == 0 { return }
@@ -212,6 +222,8 @@ extension LiveSessionController {
                 return approved
             }
         }
+        let actionTarget = executor.observedTarget
+        executor.actionPace = paceForTarget(actionTarget)
         let previousWrite = authority?.lastWriteTimestamp
         pipWatch.beforeCommand(action.kind, destination: executor.observedTarget)
         let result: DesktopResult
@@ -271,6 +283,11 @@ extension LiveSessionController {
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate, revision != nil, gate?.activeRevision == revision,
               !Task.isCancelled else { return await reconcile() }
+        if localGoal, !external, !conversations.isPrivate, !executor.hasSensitiveContent,
+           let actionTarget, actionTarget == boundTarget, executor.observedTarget == actionTarget,
+           result.ok, result.verified, !result.partialChange, result.dispatchCertainty == .observedEffect {
+            appExperience.verified(action.kind, in: actionTarget)
+        }
         responseTiming.acted(kind: action.kind, verified: result.verified)
         recordPairedObservationStep(kind: action.kind, verified: result.verified,
                                     certainty: result.dispatchCertainty)
@@ -311,6 +328,7 @@ extension LiveSessionController {
                   authority === gate, gate?.activeRevision == revision,
                   correctionPhase == .idle, !Task.isCancelled else { return }
             startContinuousVision(on: conn)
+            visionPump?.noteActionCompleted()
             if ["reviewed_click", "reviewed_drag", "cross_drag", "visual_act", "canvas"].contains(action.kind),
                result.dispatchCertainty == .possiblySent, connection === conn {
                 emergencyStop(reason: "Visual effect uncertain. Check the window before continuing.", interrupted: true)

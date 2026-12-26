@@ -12,11 +12,10 @@ struct OnboardingTaskPage: View {
 
     var body: some View {
         OnboardingPage(look: look, title: title, text: text) {
-            if !task.hasAccessibility {
-                MessageCard("Pip can’t see your apps yet", message: "Allow Accessibility so Pip can click and type.",
-                            tone: .caution) {
-                    Button("Fix this") { send(.fixAccessibility) }.buttonStyle(.canopySecondary)
-                }
+            if !task.hasAccessibility && !task.isRunning {
+                MessageCard("Pip needs Accessibility",
+                            message: "Allow Canopy in System Settings, then return here and press Start. Your task won’t run automatically.",
+                            tone: .caution)
             } else {
                 switch task.phase {
                 case .choosing: choices
@@ -120,7 +119,7 @@ struct OnboardingTaskPage: View {
 
     private var heading: (title: String, text: String, look: MascotExpression) {
         let start = (title: OnboardingStep.firstTask.title, text: "This runs on your Mac, in your own apps.")
-        guard task.hasAccessibility else { return (start.title, start.text, .blocked) }
+        guard task.hasAccessibility || task.isRunning else { return (start.title, start.text, .blocked) }
         switch task.phase {
         case .choosing: return (start.title, start.text, .idle)
         case .askingPointer: return ("One question first", "You decide this once. You can change it in Settings.", .waitingApproval)

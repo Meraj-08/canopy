@@ -98,6 +98,7 @@ public struct FreshObservationMetrics: Sendable, Equatable {
 }
 
 package enum ObservationWakeup: Sendable, Equatable {
+    case checkStill
     case freshSnapshot(CapturedObservationFrame, layoutChanged: Bool)
     case layoutRecovered(scope: WindowCaptureScope, generation: UInt64, layoutRevision: UInt64)
     case invalidated(reason: CaptureInvalidationReason, generation: UInt64)
@@ -600,7 +601,7 @@ package final class WindowFrameStream {
     }
     #endif
 
-    package func observationUpdates() -> AsyncStream<ObservationWakeup> {
+    package func observationUpdates(checkStillEvery interval: Duration? = nil) -> AsyncStream<ObservationWakeup> {
         let id = UUID()
         return AsyncStream(bufferingPolicy: .bufferingNewest(4)) { continuation in
             if closed {
@@ -608,7 +609,19 @@ package final class WindowFrameStream {
                 return
             }
             wakeupContinuations[id] = continuation
+            // A quiet stream may never publish again. Wake only this subscriber,
+            // without retaining a picture or capturing anything on the timer.
+            let timer = interval.map { delay in
+                Task { @MainActor [weak self] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: max(.milliseconds(500), delay)) } catch { return }
+                        guard let sink = self?.wakeupContinuations[id] else { return }
+                        sink.yield(.checkStill)
+                    }
+                }
+            }
             continuation.onTermination = { [weak self] _ in
+                timer?.cancel()
                 Task { @MainActor [weak self] in
                     self?.wakeupContinuations.removeValue(forKey: id)
                 }

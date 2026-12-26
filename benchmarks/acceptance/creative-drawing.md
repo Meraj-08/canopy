@@ -72,3 +72,34 @@ record `blocked` and do not request or change permission.
 
 Use numbered filenames such as `real-a-step1-before.png`, `real-a-step2-after.png`, and
 `real-b-step3-stop-quiescence.png`; use a separate `simulation-` prefix for deterministic fixtures.
+
+## Background case C · Blender native document
+
+This separate application API case exercises the Python workflow runner. It does
+not use the desktop input slot, the signed menu app, speech, a planner or the
+foreground procedures in cases A and B. Use a trusted macOS Blender 4.5 build
+with background and offline modes. From the repository root with the project
+virtual environment active and Blender installed in /Applications, run
+
+```sh
+PYTHONPATH="$PWD/brain/src" python -m canopy_brain.creative
+```
+
+For a verified build mounted elsewhere, call `run_creative(executable)` with
+the absolute `Path` to the bundle's Contents/MacOS/Blender binary. The adapter
+accepts no document path. It uses a private directory in /private/tmp for
+the profile and all files, then removes it on exit.
+
+Each step runs a fresh background process with factory startup and embedded
+document scripts disabled. Draw a seven-point open ridge, double the bevel
+depth from 0.05 to 0.10 and move the summit from (0, 2) to (2, 3), then correct
+it to (0, 3) while preserving the thicker stroke. Save each revision separately.
+The last process only reopens the corrected file. Pass requires all four
+records to succeed, including readback of every vertex and the bevel depth,
+and matching SHA-256 values for the correction and reopen records. Record the
+Blender version, source revision and outcome. A missing binary is blocked.
+A failed step ends the run without retry. This checks document structure,
+not rendered appearance, UI delivery or interruption behavior.
+
+Run `PYTHONPATH="$PWD/brain/src" python -m unittest brain/tests/test_creative.py`
+for the simulated process and failure cases only.

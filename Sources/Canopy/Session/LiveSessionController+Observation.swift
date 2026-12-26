@@ -22,7 +22,7 @@ extension LiveSessionController {
 
     func observeTarget(on conn: BrainConnection, target: DesktopTarget?, allowWindowChange: Bool = false,
                                after actionID: String? = nil, voiceQuery: String? = nil,
-                               capture: Bool = true, frameSince: Double = 0) async throws {
+                               capture: Bool = true, frameSince: Double = 0, routed: Bool = false) async throws {
         guard hudVisible != false, connection === conn, let executor,
               let gate = conn.authority, let turn = gate.activeRevision else { throw CancellationError() }
         guard !stopIfSharingWithdrawn() else { throw CancellationError() }
@@ -35,7 +35,12 @@ extension LiveSessionController {
         let observationID = observationGeneration
         let mediaID = mediaGeneration
         overlayController.clearGuidance()
-        let pinnedBackground = worksBehind && actionID != nil
+        if routed {
+            guard activeMode == .background, !external, !liveEnabled, !conversations.isPrivate,
+                  actionID == nil, voiceQuery == nil, !allowWindowChange, let target, target.window != nil,
+                  appExperience.routes.contains(where: { $0.target == target }) else { throw CancellationError() }
+        }
+        let pinnedBackground = worksBehind && (actionID != nil || routed)
         // The window can be shared without pictures, when the company may only get text.
         let sharesWindow = screenCaptureEnabled && capture
         let mediaRequirement: MediaRequirement = sharesWindow && picturesAllowed ? .imageRequired : .axSufficient
@@ -62,7 +67,7 @@ extension LiveSessionController {
                   mediaID == mediaGeneration else { throw CancellationError() }
         }
         // A lesson points at known controls and has no use for the rest of the window.
-        executor.readsText = lesson == nil && readsScreenText(sharesWindow: sharesWindow)
+        executor.readsText = !routed && lesson == nil && readsScreenText(sharesWindow: sharesWindow)
         // Taken before the read, as the gate requires.
         let readTask = readGate.task
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
@@ -89,6 +94,11 @@ extension LiveSessionController {
             return
         }
         guard gate.activeRevision == turn else { throw CancellationError() }
+        if routed {
+            guard observed == target, !executor.hasSensitiveContent else {
+                throw BrainProtocolError.invalidEnvelope("Background window unavailable")
+            }
+        }
         boundTarget = observed
         // From here the user can work in other apps. Reaching into this one takes over.
         if worksBehind { takeoverDetector?.watch(.app(observed.pid)) }
@@ -329,11 +339,12 @@ extension LiveSessionController {
         }
         let pump = VisionFramePump(source: .init(candidate: { [weak self] in
             guard let self, !self.stopIfSharingWithdrawn(), isCurrent(), let probe = self.frameProbe,
-                  stream.consentIsCurrent, stream.hasPixelConflict(with: probe) else { return .unchanged }
+                  stream.consentIsCurrent else { return .unchanged }
             var frame = stream.latest()
+            if frame != nil && !stream.hasPixelConflict(with: probe) { return .unchanged }
             // A window that changed once and went still has no fresh frame left to send.
             if frame == nil { frame = try? await stream.frame(since: 0) }
-            guard isCurrent() else { return .unchanged }
+            guard !Task.isCancelled, isCurrent(), stream.consentIsCurrent else { return .unchanged }
             guard let frame else { return .needsObservation }
             guard probe.isReplaced(by: frame) else { return .unchanged }
             guard executor.canReplaceVisualFrame(with: frame, stream: stream) else { return .needsObservation }
@@ -359,7 +370,7 @@ extension LiveSessionController {
             _ = await self.retireObservation(on: conn)
         }), cadence: .adaptive)
         visionPump = pump
-        pump.start(stream.observationUpdates())
+        pump.start(stream.observationUpdates(checkStillEvery: .seconds(2)))
     }
 
     /// Returns false when the Brain could not be told, which ends the session.

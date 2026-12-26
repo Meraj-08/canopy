@@ -34,7 +34,7 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
                        MAX_INK_TEXT, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
-from .goal_check import APP_NAMES, normalize_app, receipt
+from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt
 from .guardrails import PromptInjectionGuard
 from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
 from .instant import InstantMatch, direct_request, match_instant_command, only_refuses_open
@@ -734,6 +734,8 @@ class BrainSession:
         if (not self.screen_authorized or self.omission_reason or self.scope_revoked or self.capture_held
                 or self.media_requirement != MediaRequirement.IMAGE_REQUIRED):
             self.vision.clear()
+        else:
+            self.vision.restrict_to(self._vision_scope())
 
     def guide_markers(self, outcome: dict[str, Any], observation: int, revision: str | None):
         """Return only approved Guide previews anchored to the original AX snapshot."""
@@ -790,6 +792,9 @@ class BrainSession:
                 or not frame.payload
             ):
                 return {"kind": "frame_dropped"}
+            scope = self._vision_scope()
+            if scope and not self.vision.ordered_snapshot(seq=frame.seq, ts=frame.ts, jpeg=frame.payload):
+                return {"kind": "frame_dropped"}
             if self.live.state == LiveState.STOPPED:
                 return {"kind": "frame_dropped"}
             if self.live.state != LiveState.IDLE:
@@ -800,7 +805,7 @@ class BrainSession:
             self.frame_observation = self.observation_id
             self.latest_frame_seq = frame.seq
             self.latest_frame_jpeg = frame.payload
-            if scope := self._vision_scope():
+            if scope:
                 self.vision.remember(seq=frame.seq, ts=frame.ts, jpeg=frame.payload, scope=scope,
                                      now=time.monotonic(), later=False, directives=observed_directives(self)[0])
             return {"kind": "screen_frame", "seq": frame.seq, "bytes": len(frame.payload)}
@@ -809,9 +814,10 @@ class BrainSession:
     def _vision_scope(self) -> tuple | None:
         """The one shared window that pictures may be compared across."""
         if not (self.vision.enabled and self.active_app and self.scope_id and self.visual_binding_complete
-                and self.screen_authorized):
+                and self.screen_authorized and self.window_shared):
             return None
-        return self.active_app, self.scope_id, self.observed_window_id, self.bound_display_id
+        return (self.active_app, self.scope_id, self.observed_window_id, self.bound_display_id,
+                self.sharing.pictures)
 
     def ingest_later_frame(self, frame: BinaryFrame, meta: dict[str, Any]) -> str | None:
         """Replace the picture of the current observation. Returns why it was refused, or None.
@@ -842,7 +848,8 @@ class BrainSession:
             elif self.pending_effect or self.review or (pending and not pending[1].done()):
                 return "action_pending"
             return self.vision.refusal(seq=frame.seq, ts=frame.ts, jpeg=frame.payload,
-                                       latest_seq=self.latest_frame_seq, wall=time.time(), now=time.monotonic())
+                                       latest_seq=self.latest_frame_seq, wall=time.time(), now=time.monotonic(),
+                                       during_action="cmd_id" in meta)
 
         if refused := reason():
             return self.vision.drop(refused)
@@ -1264,8 +1271,9 @@ class BrainSession:
         watch = None
         if (mutation and task and self.action_vision_enabled and self.vision and self.latest_frame_jpeg
                 and self.frame_observation == revision and isinstance(self.desktop, DesktopDispatch)
+                and self.router.specs and provider_name == self.router.specs[0].full_name
                 and self.mode == ExecutionMode.DRIVE):
-            watch = self.action_vision = ActionVision(self, cmd_id, cmd.kind.value)
+            watch = self.action_vision = ActionVision(self, cmd_id, cmd.kind.value, task)
         try:
             result = await self.desktop.execute(command, permit.to_dict())
         except asyncio.CancelledError:
@@ -1547,6 +1555,12 @@ class BrainSession:
 
     def local_command(self, text: str) -> InstantMatch | None:
         """What this request means without a model, on the current observation."""
+        # A quoted first edit with a named field in the request needs the
+        # planner's ordered target checks. Keep other dictation literal.
+        if self.general_act and re.match(r"^type\s", text.strip(), re.I):
+            edits, _ = field_assignments(text)
+            if edits and edits[0].clause == 0:
+                return None
         return match_instant_command(
             text, last_app=self.last_app,
             elements=self.elements if self.scan_status == "complete" else None,

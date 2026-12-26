@@ -2181,6 +2181,20 @@ public final class DesktopActionExecutor {
                 }
             }
         }
+        let observedDocument = surface?.document
+        let groundedWindows = { [self] () -> [AXUIElement]? in
+            guard let observedDocument, app == target, self.window == window,
+                  !target.isTerminated, fromBehind || target.isActive else { return nil }
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(window, &owner) == .success else { return nil }
+            let windows = root.read(kAXWindowsAttribute) as? [AXUIElement]
+            guard GeneralAction.matchesWindow(window, windows: windows,
+                focused: root.element(kAXFocusedWindowAttribute), main: root.element(kAXMainWindowAttribute),
+                behind: fromBehind && !target.isActive, owner: owner, pid: target.processIdentifier,
+                document: window.documentReference, observedDocument: observedDocument) else { return nil }
+            return windows
+        }
+        let grounded = { groundedWindows() != nil }
         let sameWindow = { [self] in
             (!generalActions || generalConsent?() == true) &&
                 authority.isActive && !Task.isCancelled && !target.isTerminated && (fromBehind || target.isActive)
@@ -2188,8 +2202,9 @@ public final class DesktopActionExecutor {
                 && (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)) == window
         }
         let stillCurrent = { [self] in sameWindow() && bindingMatches(root: root, window: window) }
-        let controls = AXPresentationControls(window: window, authority: authority, stillCurrent: stillCurrent,
-                                              readbackCurrent: sameWindow) { [self] menu in
+        let controls = AXPresentationControls(window: window, authority: authority,
+                                              stillCurrent: { stillCurrent() && grounded() },
+                                              readbackCurrent: { sameWindow() && grounded() }) { [self] menu in
             let layer = transientLayer(root: root, window: window)
             return layer.1 == .complete && layer.0 == menu
         }
@@ -2203,6 +2218,7 @@ public final class DesktopActionExecutor {
         }
         let context = GeneralContext(target: target, bundle: bundle, root: root, window: window, mode: mode, behind: fromBehind,
                                      authority: authority, repeated: repeated, stillCurrent: stillCurrent, sameWindow: sameWindow,
+                                     groundedWindows: groundedWindows,
                                      sameFocus: { [self] in
                                          sameWindow() && scopeMatches(root: root, window: window) &&
                                              root.element(kAXFocusedUIElementAttribute) == focused
@@ -2284,11 +2300,11 @@ public final class DesktopActionExecutor {
                       QuietFocus.risk(RiskControl(el, chain: chain, window: window, bundle: bundle),
                                       appleSigned: isAppleSigned(target, bundle: bundle),
                                       windowClear: windowIsClear(window)) == .run,
-                      el.editable, stillCurrent()
+                      el.editable, stillCurrent(), context.owns(el), grounded()
                 else { return .refused("Cannot focus element") }
                 guard el.set(kAXFocusedAttribute, kCFBooleanTrue, authority: authority) else { return .failure("Focus change unverified") }
                 return await verify("AX focus matched") {
-                    sameWindow() && root.element(kAXFocusedUIElementAttribute) == el
+                    sameWindow() && root.element(kAXFocusedUIElementAttribute) == el && context.owns(el) && grounded()
                 }
             }
             let bars = handles.filter { _, element in
@@ -2305,7 +2321,7 @@ public final class DesktopActionExecutor {
                 stillCurrent() && bar.element(kAXWindowAttribute) == window &&
                     path(bar, through: activeLayer ?? window) == chain && !bar.sensitive &&
                     bar.bool(kAXEnabledAttribute) != false &&
-                    bar.string(kAXOrientationAttribute) == kAXVerticalOrientationValue
+                    bar.string(kAXOrientationAttribute) == kAXVerticalOrientationValue && grounded()
             }, read: {
                 (bar.read(kAXValueAttribute) as? NSNumber)?.doubleValue
             }, write: {
@@ -2492,6 +2508,26 @@ public final class DesktopActionExecutor {
         let repeated: Bool
         let stillCurrent: () -> Bool
         let sameWindow: () -> Bool
+        let groundedWindows: () -> [AXUIElement]?
+        func grounded() -> Bool { groundedWindows() != nil }
+
+        @MainActor func owns(_ control: AXUIElement) -> Bool {
+            var owner: pid_t = 0
+            return AXUIElementGetPid(control, &owner) == .success && owner == target.processIdentifier &&
+                control.element(kAXWindowAttribute) == window
+        }
+
+        /// Known document-creation commands may move focus. A missing AX
+        /// attribute alone is never evidence that a new window appeared.
+        @MainActor func openedWindow(_ opening: GeneralAction.WindowOpening<AXUIElement>) -> Bool {
+            guard opening.before != nil, !target.isTerminated, target.isActive,
+                  let next = root.element(kAXFocusedWindowAttribute),
+                  let now = root.read(kAXWindowsAttribute) as? [AXUIElement], opening.opened(next, in: now)
+            else { return false }
+            var owner: pid_t = 0
+            return AXUIElementGetPid(next, &owner) == .success && owner == target.processIdentifier
+        }
+
         // Intermediate identity checks. Dispatch and the final write both scan all layers.
         let sameFocus: () -> Bool
     }
@@ -2942,16 +2978,16 @@ public final class DesktopActionExecutor {
                 return "AX page URL matched"
             }
             if createsEditor, let next = context.root.element(kAXFocusedUIElementAttribute),
-               next != previousFocus, next.editable, next.editorText?.isEmpty == true {
+               context.owns(next), next != previousFocus, next.editable, next.editorText?.isEmpty == true {
                 return "AX new item editor focused"
             }
             if opensNoteRow, let next = context.root.element(kAXFocusedUIElementAttribute),
-               next.string(kAXRoleAttribute) == kAXTextAreaRole,
+               context.owns(next), next.string(kAXRoleAttribute) == kAXTextAreaRole,
                let firstLine = next.editorText?.split(separator: "\n", omittingEmptySubsequences: false).first,
                String(firstLine) == label {
                 return "AX selection opened matching note"
             }
-            guard control.string(kAXRoleAttribute) == role else { return nil }
+            guard context.owns(control), control.string(kAXRoleAttribute) == role else { return nil }
             if let inverse { return control.rawLabel == inverse ? "AX button title changed to its inverse" : nil }
             guard control.rawLabel == label else { return nil }
             if field {
@@ -2979,7 +3015,7 @@ public final class DesktopActionExecutor {
                                   detail: windowDetail(window), place: twin?.place,
                                   mark: visibleMark, controlName: label, link: seen, in: context),
             identity: approvalIdentity(snapshot.ref, name: label, in: context),
-            current: { sameTwins && unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
+            current: { sameTwins && context.owns(control) && unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: {
                 let fresh = risk()
                 return listCovered && fresh == stepRisk ? .run : fresh
@@ -2988,7 +3024,8 @@ public final class DesktopActionExecutor {
                 // After any approval and right before the last check and the press.
                 sameTwins = sameLabelUnchanged(snapshot.ref, bundle: context.bundle, window: window)
             },
-            ready: context.stillCurrent, requireVerification: !generalActions, write: {
+            ready: context.stillCurrent, requireVerification: !generalActions,
+            grounded: context.grounded, write: {
                 guard field else { return control.pressOnce() }
                 return AXUIElementSetAttributeValue(control, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
                     ? .delivered : .unknown
@@ -3120,7 +3157,8 @@ public final class DesktopActionExecutor {
             }, recheck: {
                 let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
-            }, ready: { ready() && selectionMatches() }, requireVerification: true, write: {
+            }, ready: { ready() && selectionMatches() }, requireVerification: true,
+            grounded: { context.owns(field) && context.grounded() }, write: {
                 guard AXUIElementSetAttributeValue(field, attribute as CFString, text as CFString) == .success
                 else { return .unknown }
                 if line == nil { recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision, in: context) }
@@ -3235,6 +3273,16 @@ public final class DesktopActionExecutor {
               made.field == focused, windowIsClear(context.window), folder(shownIn: context.window) == made.folder.parent,
               isAppleSigned(context.target, bundle: "com.apple.finder") else { return false }
         return made.folder.canCommit(made.field.editorText)
+    }
+
+    private func trackWindow(_ opening: GeneralAction.WindowOpening<AXUIElement>, result: DesktopResult,
+                             context: GeneralContext) async {
+        guard generalActions, result.dispatchCertainty == .dispatched, let before = opening.before else { return }
+        switch opening.command {
+        case .textEdit: await recordNewTextEditDocument(before: before, context: context)
+        case .mail: await recordNewMailDraft(before: before, context: context)
+        case .finder, nil: break
+        }
     }
 
     private func recordNewTextEditDocument(before: [AXUIElement], context: GeneralContext) async {
@@ -3612,8 +3660,7 @@ public final class DesktopActionExecutor {
         let listCovered = !context.repeated && consumeListGrant(action: action, target: context.target,
                                                                 bundle: context.bundle, window: window,
                                                                 control: field, currentText: field?.editorText, risk: stepRisk)
-        let beforeMailWindows = menuItem.map { $0.menuParents.isEmpty && QuietMenu.isNewMailMessage($0) } == true
-            ? (context.root.read(kAXWindowsAttribute) as? [AXUIElement]) : nil
+        var opening = GeneralAction.WindowOpening<AXUIElement>(menuItem)
         var before: AXChangeProbe?
         let result = await GeneralAction.perform(action, authority: context.authority,
             risk: listCovered ? .run : stepRisk, repeated: context.repeated,
@@ -3624,6 +3671,7 @@ public final class DesktopActionExecutor {
             current: {
                 selectionMatches() &&
                 context.sameFocus() && observationCurrent(identity) && (context.behind || context.target.isActive) &&
+                    (field.map { context.owns($0) } ?? true) &&
                     (!editorKey || (field?.string(kAXRoleAttribute) == roleAtStart && field?.selectedRange == selection)) &&
                     (!editsText || (editDestination == destination && editorIdentity() == original))
             },
@@ -3634,14 +3682,16 @@ public final class DesktopActionExecutor {
                 let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
-            ready: { context.stillCurrent() && selectionMatches() }, write: {
+            ready: { context.stillCurrent() && selectionMatches() },
+            grounded: { opening.grounded(context.groundedWindows()) },
+            openedWindow: { context.openedWindow(opening) }, write: {
                 if let command { return command.pressOnce() }
                 // Always release the key, even if Stop arrives in between.
                 for event in events { event.postToPid(context.target.processIdentifier) }
                 return .delivered
             }, effect: {
                 if naming, madeFolder?.folder.isNamed == true { return .verified("The new folder has its name") }
-                if let expectedNewline, let field, let now = field.editorText,
+                if let expectedNewline, let field, context.owns(field), let now = field.editorText,
                    now.utf8.elementsEqual(expectedNewline.utf8) {
                     return .verified("AX newline insertion matched")
                 }
@@ -3664,7 +3714,7 @@ public final class DesktopActionExecutor {
                            Self.hasControl(in: window, role: kAXTextFieldRole, label: committedLabel) {
                             return .verified("AX renamed item matched")
                         }
-                        if !editsText, let next = context.root.element(kAXFocusedUIElementAttribute),
+                        if !editsText, let next = context.root.element(kAXFocusedUIElementAttribute), context.owns(next),
                            next.string(kAXRoleAttribute) == kAXTextFieldRole, next.editable {
                             return .verified("AX rename editor focused")
                         }
@@ -3690,9 +3740,7 @@ public final class DesktopActionExecutor {
             approvedActionID = action.id
             settleListGrant(result)
         }
-        if generalActions, result.dispatchCertainty == .dispatched, let beforeMailWindows {
-            await recordNewMailDraft(before: beforeMailWindows, context: context)
-        }
+        await trackWindow(opening, result: result, context: context)
         return result
     }
 
@@ -3754,7 +3802,8 @@ public final class DesktopActionExecutor {
                     AXTreeCrawler.frameAttribute(window) == bound.scope.bounds && hitTarget() == target &&
                     stream.matches(bound)
             }, recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
-            ready: context.stillCurrent, write: {
+            ready: context.stillCurrent,
+            grounded: context.grounded, write: {
                 guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
                                          mouseCursorPosition: point, mouseButton: .left),
                       let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
@@ -3851,12 +3900,9 @@ public final class DesktopActionExecutor {
         }
         func reviewed() -> ActionRisk { boundSelection.review(risk()) }
         let parent = parentTitles.isEmpty && QuietMenu.isNewFolder(seen) ? folder(shownIn: context.window) : nil
-        let beforeWindows = parentTitles.isEmpty && QuietMenu.isNewTextEditDocument(seen)
-            ? (context.root.read(kAXWindowsAttribute) as? [AXUIElement]) : nil
-        let beforeMailWindows = parentTitles.isEmpty && QuietMenu.isNewMailMessage(seen)
-            ? (context.root.read(kAXWindowsAttribute) as? [AXUIElement]) : nil
+        var opening = GeneralAction.WindowOpening<AXUIElement>(parents.isEmpty ? seen : nil)
         let known = Array(handles.values)
-        let initialMark = command.string(kAXMenuItemMarkCharAttribute)
+        let initialMark = command.read(kAXMenuItemMarkCharAttribute) as? String
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
         var before: AXChangeProbe?, pressed = Date()
         let result = await GeneralAction.perform(action, authority: context.authority, risk: reviewed(), repeated: context.repeated,
@@ -3871,7 +3917,9 @@ public final class DesktopActionExecutor {
                 return now.command == command && now.parents == parents && command.rawLabel == label
             },
             recheck: reviewed, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
-            ready: { context.stillCurrent() && selectionMatches() }, requireVerification: !generalActions, write: {
+            ready: { context.stillCurrent() && selectionMatches() }, requireVerification: !generalActions,
+            grounded: { opening.grounded(context.groundedWindows()) },
+            openedWindow: { context.openedWindow(opening) }, write: {
                 pressed = Date()
                 return command.pressOnce()
             }, effect: {
@@ -3879,17 +3927,18 @@ public final class DesktopActionExecutor {
                    AXPresentationControls.child(menu, role: kAXMenuItemRole, title: inverse) != nil {
                     return .verified("AX menu changed to its inverse")
                 }
-                if command.string(kAXMenuItemMarkCharAttribute) != initialMark {
+                if let initialMark, let mark = command.read(kAXMenuItemMarkCharAttribute) as? String,
+                   mark != initialMark, find()?.command == command {
                     return .verified("AX menu checkmark changed")
                 }
                 if section == "File", label == "New Folder",
                    let next = context.root.element(kAXFocusedUIElementAttribute),
-                   next != previousFocus, next.string(kAXRoleAttribute) == kAXTextFieldRole, next.editable {
+                   context.owns(next), next != previousFocus, next.string(kAXRoleAttribute) == kAXTextFieldRole, next.editable {
                     return .verified("AX new folder editor focused")
                 }
                 if section == "Go", label.hasPrefix("Go to Page"),
                    let next = context.root.element(kAXFocusedUIElementAttribute),
-                   next != previousFocus, next.string(kAXRoleAttribute) == kAXTextFieldRole,
+                   context.owns(next), next != previousFocus, next.string(kAXRoleAttribute) == kAXTextFieldRole,
                    ActionRisk.normalized(next.rawLabel) == "page" {
                     return .verified("AX page dialog focused")
                 }
@@ -3899,12 +3948,7 @@ public final class DesktopActionExecutor {
         if generalActions, result.dispatchCertainty == .dispatched || result.verified, let parent {
             await recordNewFolder(in: parent, since: pressed, known: known, context: context)
         }
-        if generalActions, result.dispatchCertainty == .dispatched, let beforeWindows {
-            await recordNewTextEditDocument(before: beforeWindows, context: context)
-        }
-        if generalActions, result.dispatchCertainty == .dispatched, let beforeMailWindows {
-            await recordNewMailDraft(before: beforeMailWindows, context: context)
-        }
+        await trackWindow(opening, result: result, context: context)
         return result
     }
 
@@ -4095,7 +4139,8 @@ public final class DesktopActionExecutor {
                       row.bool(kAXEnabledAttribute) != false, currentName(row, role: kAXRowRole) == name,
                       let frame = AXTreeCrawler.frameAttribute(row) else { return false }
                 return snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height]
-            }, recheck: { decision }, ready: context.stillCurrent, write: {
+            }, recheck: { decision }, ready: context.stillCurrent,
+            grounded: { context.owns(row) && context.owns(list) && context.grounded() }, write: {
                 AXUIElementSetAttributeValue(list, kAXSelectedRowsAttribute as CFString, [row] as CFArray) == .success
                     ? .delivered : .unknown
             }, effect: { [self] in
@@ -4110,7 +4155,7 @@ public final class DesktopActionExecutor {
     }
 
     private func controlsMenuCurrent(_ context: GeneralContext, menu: AXUIElement) -> Bool {
-        guard scopeMatches(root: context.root, window: context.window) else { return false }
+        guard context.grounded(), scopeMatches(root: context.root, window: context.window) else { return false }
         let layer = transientLayer(root: context.root, window: context.window)
         return layer.1 == .complete && layer.0 == menu
     }
@@ -4148,7 +4193,8 @@ public final class DesktopActionExecutor {
             confirm: ask, identity: approvalIdentity(snapshot.ref, name: label, in: context),
             current: { unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: control) },
-            ready: context.stillCurrent, requireVerification: !generalActions, write: { [self] in
+            ready: context.stillCurrent, requireVerification: !generalActions,
+            grounded: { context.owns(control) && context.grounded() }, write: { [self] in
                 @MainActor func close(_ menu: AXUIElement, _ reason: String) -> GeneralAction.Delivery {
                     guard !Task.isCancelled, controlsMenuCurrent(context, menu: menu),
                           let permit = action.permit, permit.expiresAt > Date().timeIntervalSince1970,
@@ -4188,7 +4234,7 @@ public final class DesktopActionExecutor {
                     let closed = close(found.menu, "Opened and closed the menu. You did not approve the choice.")
                     guard case .abandoned = closed, await ask(reason) else { return closed }
                     guard !Task.isCancelled, context.target.isActive, observationCurrent(identity),
-                          context.stillCurrent(), GeneralAction.same(seen, facts()),
+                          context.stillCurrent(), context.grounded(), GeneralAction.same(seen, facts()),
                           unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context),
                           let permit = action.permit,
                           permit.expiresAt > Date().timeIntervalSince1970, context.authority.commitWrite() else {
@@ -4207,7 +4253,7 @@ public final class DesktopActionExecutor {
                       let fresh = readOption(found.menu), fresh.option == option, fresh.risk == found.risk,
                       context.target.isActive, control.element(kAXWindowAttribute) == window, control.rawLabel == label,
                       observationCurrent(identity), !Task.isCancelled,
-                      (context.root.element(kAXFocusedWindowAttribute) ?? context.root.element(kAXMainWindowAttribute)) == window,
+                      context.grounded(),
                       let permit = action.permit, permit.expiresAt > Date().timeIntervalSince1970,
                       context.authority.commitWrite() else {
                     return close(found.menu, "Opened and closed the menu. The choice needs another look.")

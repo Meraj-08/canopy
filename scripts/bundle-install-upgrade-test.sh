@@ -33,7 +33,7 @@ Runs repeatable offline checks in a private temporary folder for:
 Options:
   --with-swift-probe   Run the compiled Swift persistence probe even when on battery power.
   --with-swift-tests   Run the Swift persistence probe and focused Swift tests (OnboardingStateTests,
-                       ConversationStoreTests, BrainProcessReadinessTests) via /tmp/canopy-spec/swift-slot.
+                       ConversationStoreTests, BrainProcessReadinessTests) serially under the shared lock.
 USAGE
             exit 0
             ;;
@@ -77,6 +77,35 @@ assert_fail() {
         echo "[PASS] $label"
         PASS=$((PASS + 1))
     fi
+}
+
+swift_locked() {
+    local cwd="$1"
+    shift
+    "$BRAIN_PY" - "$cwd" "$@" <<'PY'
+import fcntl
+import subprocess
+import sys
+
+cwd, command = sys.argv[1], sys.argv[2:]
+commands = [[]]
+for arg in command:
+    if arg == "--canopy-next-command--":
+        commands.append([])
+    else:
+        commands[-1].append(arg)
+if any(not item for item in commands):
+    raise SystemExit("empty command in locked Swift build")
+with open("/tmp/canopy-wave-swift.lock", "a+b") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        for item in commands:
+            result = subprocess.run(item, cwd=cwd)
+            if result.returncode:
+                raise SystemExit(result.returncode)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+PY
 }
 
 find_python_with_deps() {
@@ -394,7 +423,7 @@ assert perms["accessibility"] is True
 assert perms["screen_recording"] is True
 ' "$UPG_DOC_JSON"
 
-# 3b. Exercise the app'\''s actual Swift persistence and launch-decision code against clean and upgraded stores.
+# 3b. Exercise the app'\''s actual Swift persistence, first-task, and launch-decision code.
 RUN_SWIFT_PROBE=1
 if pmset -g batt 2>/dev/null | grep -q "Battery Power" && [[ "$WITH_SWIFT_PROBE" -eq 0 ]]; then
     RUN_SWIFT_PROBE=0
@@ -482,6 +511,24 @@ struct PersistenceProbe {
             guard conversationStore.storageError == nil, conversationStore.conversations.isEmpty else {
                 fail("clean install history should be empty without errors (storageError=\(conversationStore.storageError ?? "nil"))")
             }
+            guard let turn = ConversationTurn(store: conversationStore, requestID: UUID(),
+                                               goal: "Create the first verified task",
+                                               target: "TextEdit", mode: .background) else {
+                fail("clean install could not admit its first task")
+            }
+            turn.record(id: "first-task", kind: "set_value", verified: true, certainty: .observedEffect)
+            turn.receiveReply("Done.")
+            turn.finish(.completed, summary: "Done.")
+            conversationStore.close()
+            let reopened = ConversationStore(fileURL: historyURL, archive: cleanArchive)
+            guard reopened.storageError == nil,
+                  let first = reopened.conversations.first?.entries.first,
+                  first.goal == "Create the first verified task",
+                  first.status == .completed,
+                  first.reply == "Done.",
+                  first.steps.first?.verification == .verified else {
+                fail("clean install did not persist and reopen its first successful task")
+            }
         case "upgraded":
             guard !shouldPresent else { fail("upgraded install must not reopen onboarding") }
             guard case .state(let state) = loadedOnboarding else {
@@ -514,26 +561,27 @@ SWIFT
     while IFS= read -r f; do
         CLIENT_SRCS+=("$f")
     done < <(find "$REPO_ROOT/Sources/CanopyBrainClient" -name '*.swift' | sort)
-    assert_ok "compile CanopyEngine module for Swift persistence probe" \
-        swiftc -swift-version 6 -package-name Canopy -parse-as-library -whole-module-optimization \
+    assert_ok "compile serial Swift persistence and first-task probe" \
+        swift_locked "$REPO_ROOT" swiftc -swift-version 6 -package-name Canopy -parse-as-library -whole-module-optimization \
         -emit-module -emit-object -module-name CanopyEngine \
         "$REPO_ROOT"/Sources/CanopyEngine/*.swift \
         -emit-module-path "$TMP_ROOT/CanopyEngine.swiftmodule" \
-        -o "$TMP_ROOT/CanopyEngine.o"
-    assert_ok "compile CanopyBrainClient module for Swift persistence probe" \
+        -o "$TMP_ROOT/CanopyEngine.o" \
+        --canopy-next-command-- \
         swiftc -swift-version 6 -package-name Canopy -parse-as-library -whole-module-optimization \
         -emit-module -emit-object -module-name CanopyBrainClient \
         "${CLIENT_SRCS[@]}" -emit-module-path "$TMP_ROOT/CanopyBrainClient.swiftmodule" \
-        -o "$TMP_ROOT/CanopyBrainClient.o"
-    assert_ok "compile Swift persistence probe from app sources" \
+        -o "$TMP_ROOT/CanopyBrainClient.o" \
+        --canopy-next-command-- \
         swiftc -swift-version 6 -package-name Canopy -parse-as-library \
         -I "$TMP_ROOT" "$TMP_ROOT/CanopyEngine.o" "$TMP_ROOT/CanopyBrainClient.o" \
         "$REPO_ROOT/Sources/Canopy/Onboarding/OnboardingState.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationHistoryFile.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationStore.swift" \
+        "$REPO_ROOT/Sources/Canopy/ConversationTurn.swift" \
         "$PROBE_SRC" -o "$PROBE_BIN"
     PROBE_PREFIX="canopy.install.upgrade.probe.$$"
-    assert_ok "app persistence code opens onboarding and starts empty on clean install" \
+    assert_ok "clean install opens onboarding, starts empty, and persists its first verified task" \
         env HOME="$TMP_HOME" CANOPY_PROBE_SUITE_PREFIX="$PROBE_PREFIX" "$PROBE_BIN" clean "$TMP_ROOT/nonexistent.plist" "$TMP_ROOT/no-history/Conversations/history.json"
     assert_ok "app persistence code loads upgraded settings, keeps onboarding closed, and reads saved history" \
         env HOME="$TMP_HOME" CANOPY_PROBE_SUITE_PREFIX="$PROBE_PREFIX" "$PROBE_BIN" upgraded "$PREFS_PLIST" "$HISTORY_FILE"
@@ -689,12 +737,10 @@ assert "Without internet" in d["offline_guidance"]
 ' "$UPG_DOC_JSON"
 
 if [[ "$WITH_SWIFT_TESTS" -eq 1 ]]; then
-    if [[ -x /tmp/canopy-spec/swift-slot ]]; then
-        echo "Running focused Swift onboarding/history/readiness tests via /tmp/canopy-spec/swift-slot..."
-        /tmp/canopy-spec/swift-slot swift test --filter "OnboardingStateTests|ConversationStoreTests|BrainProcessReadinessTests"
-    else
-        echo "Skipping --with-swift-tests: /tmp/canopy-spec/swift-slot not found."
-    fi
+    SWIFT_SCRATCH="$TMP_ROOT/swift-build"
+    echo "Running focused Swift onboarding/history/readiness tests serially under the shared advisory lock..."
+    swift_locked "$REPO_ROOT" swift test -j 1 --scratch-path "$SWIFT_SCRATCH" \
+        --filter "OnboardingStateTests|ConversationStoreTests|BrainProcessReadinessTests"
 fi
 
 echo "Install & upgrade offline tests: $PASS passed, $FAIL failed"
