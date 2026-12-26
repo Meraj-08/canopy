@@ -33,11 +33,11 @@ final class ScriptedChecks: ModelChecking, @unchecked Sendable {
     var localOnly: [Bool] { lock.withLock { _localOnly } }
     var budgets: [Double] { lock.withLock { _budgets } }
 
-    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?) async throws -> ModelFindings {
+    func look(askAbout plan: ModelAccountCheck?, saved: PlannerModelSelection?, server: CompatibleServer?) async throws -> ModelFindings {
         if let plan { lock.withLock { _asked.append("account " + plan.rawValue) } }
         return findings
     }
-    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double) async throws -> Double {
+    func reply(from model: PlannerModelSelection, localOnly: Bool, remainingUSD: Double, server: CompatibleServer?) async throws -> Double {
         lock.withLock { _asked.append(model.providerSpec); _localOnly.append(localOnly); _budgets.append(remainingUSD) }
         // Simulate a reply that arrives despite cancellation.
         await withCheckedContinuation { continuation in
@@ -126,14 +126,14 @@ final class TestMac {
 
     private weak var previousStore: ConversationStore?
 
-    func launch(signature: String = "one") -> Run {
+    func launch(signature: String = "one", hostedSetupEnabled: Bool = false) -> Run {
         let preferences = Preferences(defaults: UserDefaults(suiteName: suite)!, modelExists: RetiredModels.exists)
         previousStore?.close()
         let directory = folder.appendingPathComponent("Conversations")
         let conversations = ConversationStore(fileURL: directory.appendingPathComponent("history.json"))
         previousStore = conversations
         let session = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: conversations, preferences: preferences)
-        let connections = ModelConnections(session: session, checks: checks)
+        let connections = ModelConnections(session: session, checks: checks, hostedSetupEnabled: hostedSetupEnabled)
         let permissions = PermissionWatcher(history: PermissionGrantHistory(defaults: defaults, signature: signature), read: { [unowned self] in
             PermissionSnapshot(screenRecording: granted.contains(.screenRecording), accessibility: granted.contains(.accessibility),
                                microphone: granted.contains(.microphone), inputMonitoring: granted.contains(.inputMonitoring))
@@ -255,14 +255,99 @@ struct StartupTests {
     }
 
     @Test(arguments: [false, true])
-    func hostedRoutesAwaitingLaunchApprovalHaveNoSetupRow(keyStored: Bool) {
-        let code = keyStored ? "key_unverified" : "key_missing"
-        let hosted = ["deepseek-api", "compatible-api"].map { route in
-            ScriptedChecks.connection(#"{"route_id":"\#(route)","name":"Hosted","recipient":"DeepSeek","local":false,"key_stored":\#(keyStored),"usable":false,"code":"\#(code)","detail":"Check key","models":["chat"]}"#)
+    func hostedSetupIsHiddenByDefault(keyStored: Bool) async throws {
+        try await mac { mac in
+            let run = mac.launch()
+            let server = try #require(CompatibleServer(baseURL: "http://127.0.0.1:9010/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let code = keyStored ? "key_unverified" : "key_missing"
+            let hosted = [HostedModel.deepSeekFlash, .compatible(server)].map { model in
+                ScriptedChecks.connection(#"{"route_id":"\#(model.selection.routeID)-api","name":"Hosted","recipient":"\#(model.recipient)","local":false,"key_stored":\#(keyStored),"usable":false,"code":"\#(code)","detail":"Check key","models":["\#(model.selection.modelID)"]}"#)
+            }
+            let findings = ModelFindings(connections: hosted + [ScriptedChecks.claude])
+            #expect(ModelConnections.entries(from: findings, server: server).map(\.id) == ["anthropic-api"])
+            #expect(ModelConnections.entries(from: findings, server: server, hostedSetupEnabled: true).count == 3)
+            mac.checks.findings = findings
+            await run.connections.look().value
+            run.settings.refresh()
+            #expect(run.connections.entries.map(\.id) == ["anthropic-api"])
+            #expect(KeySheet.companies(for: run.connections) == ["OpenAI", "Anthropic", "Google"])
+            #expect(run.settings.content.keyCompanies == KeySheet.standardCompanies)
         }
-        let findings = ModelFindings(connections: hosted + [ScriptedChecks.claude])
-        let entries = ModelConnections.entries(from: findings)
-        #expect(entries.map(\.id) == ["anthropic-api"])
+    }
+
+    @Test(arguments: [false, true])
+    func exactHostedRecipientPrecedesUseAndNoBackupCanRun(custom: Bool) async throws {
+        try await mac { mac in
+            let run = mac.launch(hostedSetupEnabled: true)
+            let intro = try #require(run.introduction)
+            let server = try #require(CompatibleServer(baseURL: "http://127.0.0.1:9010/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let hosted: HostedModel = custom ? .compatible(server) : .deepSeekFlash
+            let model = hosted.selection
+            let company = custom ? "http://127.0.0.1:9010/v1/chat/completions" : "DeepSeek"
+            if custom {
+                try #require(run.connections.saveServer(server, key: "fixture"))
+            } else {
+                intro.saveKey("DeepSeek", "fixture")
+            }
+            let row = ScriptedChecks.connection(#"{"route_id":"\#(model.routeID)-api","name":"Hosted","recipient":"\#(company)","local":false,"key_stored":true,"usable":false,"code":"key_unverified","detail":"Saved","models":["\#(model.modelID)"]}"#)
+            mac.checks.findings = ModelFindings(connections: [row, ScriptedChecks.openAI])
+            await run.connections.look().value
+            let entry = try #require(run.connections.entries.first { $0.selection == model })
+            run.settings.refresh()
+            #expect(run.settings.content.canChoose(entry.row))
+            #expect(run.settings.content.creditNotices[entry.id]?.contains(company) == true)
+            intro.send(.choose(entry.id))
+            #expect(intro.screen.models.askingChoice?.company == company)
+            #expect(intro.screen.models.askingChoice?.charge?.contains(company) == true)
+            #expect(mac.checks.asked.isEmpty && run.session.hostedApproval == nil)
+            #expect(run.connections.use(entry.id, agreed: false) == nil)
+            run.settings.send(.use(entry.row, shareText: false, creditNotice: "outdated"))
+            #expect(!run.connections.isChecking)
+            if custom {
+                intro.send(.cancelUse)
+                run.settings.send(.use(entry.row, shareText: false, creditNotice: entry.charge))
+            } else {
+                intro.send(.use(entry.id, sendNamesAndText: false))
+            }
+            try #require(await until { !run.connections.isChecking })
+            #expect(run.connections.entry(entry.id)?.row.state == .working)
+            let approval = try #require(run.session.hostedApproval)
+            #expect(approval.approvedModel(for: run.session.preferences.effective, chain: model.providerSpec,
+                                           secrets: run.session.keychain) == hosted)
+            #expect(run.connections.use("openai:gpt-6-luna", agreed: true, as: .backup) == nil)
+            #expect(run.session.plannerFallback == nil && mac.checks.asked == [model.providerSpec])
+            run.settings.saveKey(company, "replacement")
+            run.settings.refresh()
+            #expect(run.session.hostedApproval == nil && run.settings.content.needsHostedApproval)
+            #expect(run.connections.entry(entry.id)?.row.state == .keySaved)
+        }
+    }
+
+    @Test func hostedKeysStayWithTheirRecipient() async throws {
+        try await mac { mac in
+            let run = mac.launch(hostedSetupEnabled: true)
+            let server = try #require(CompatibleServer(baseURL: "http://127.0.0.1:9010/v1", model: "chat",
+                                                       inputPerMillion: 1, outputPerMillion: 2))
+            let other = try #require(CompatibleServer(baseURL: "http://127.0.0.1:9011/v1", model: "chat",
+                                                      inputPerMillion: 1, outputPerMillion: 2))
+            run.settings.saveKey("DeepSeek", "first")
+            #expect(try run.session.keychain.getSecret(for: "DEEPSEEK_API_KEY") == "first")
+            #expect(run.connections.saveServer(server, key: "second"))
+            #expect(!run.connections.saveServer(other, key: "wrong"))
+            #expect(try run.session.keychain.getSecret(for: server.keychainAccount) == "second")
+            #expect(try run.session.keychain.getSecret(for: other.keychainAccount) == nil)
+            #expect(run.connections.savedKeys.contains(server.recipient))
+            #expect(run.connections.removeKey(for: server.recipient))
+            #expect(run.connections.server == nil)
+            #expect(try run.session.keychain.getSecret(for: server.keychainAccount) == nil)
+            #expect(run.connections.saveServer(other, key: "third"))
+            run.settings.send(.clearKeys)
+            #expect(try run.session.keychain.getSecret(for: other.keychainAccount) == nil)
+            #expect(try run.session.keychain.getSecret(for: "DEEPSEEK_API_KEY") == nil)
+            #expect(mac.checks.asked.isEmpty)
+        }
     }
 
     @Test func onlineModelIsSavedOnlyAfterUseAndARealAnswer() async throws {
@@ -1389,6 +1474,7 @@ struct StartupPictureTests {
         try RenderSupport.pictures("sheet-about", of: AboutSheet(content: .current(bundle: Bundle(for: CanopyAppDelegate.self))))
         try RenderSupport.pictures("sheet-unreadable", of: UnreadableSettings {})
         try RenderSupport.pictures("sheet-key", of: KeySheet(company: nil) { _, _ in })
+        try RenderSupport.pictures("sheet-compatible-server", of: CompatibleServerForm { _, _ in false })
         try RenderSupport.pictures("sheet-key-google", of: KeySheet(company: "Google") { _, _ in })
         let notes = AppNotes(storage: InMemorySecretStore()), store = ConversationStore(inMemory: true)
         try RenderSupport.pictures("sheet-notes-empty", of: AppNotesSettings(notes: notes, conversations: store))

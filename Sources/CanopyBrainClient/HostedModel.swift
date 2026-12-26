@@ -68,6 +68,13 @@ public enum HostedModel: Equatable, Sendable {
     case deepSeekFlash, deepSeekPro
     case compatible(CompatibleServer)
 
+    public init?(selection: PlannerModelSelection, server: CompatibleServer?) {
+        if selection == Self.deepSeekFlash.selection { self = .deepSeekFlash }
+        else if selection == Self.deepSeekPro.selection { self = .deepSeekPro }
+        else if let server, server.priceKnown, selection == server.selection { self = .compatible(server) }
+        else { return nil }
+    }
+
     public var selection: PlannerModelSelection {
         switch self {
         case .deepSeekFlash: .init(routeID: "deepseek", modelID: "deepseek-flash")
@@ -161,5 +168,32 @@ extension BrainProcessManager {
             throw HostedModelError.keyRequired
         }
         environment[approved.selection.routeID == "compatible" ? custom : deepseek] = key
+    }
+}
+
+/// Created for one Use action. Keep in memory only after that exact model answers.
+public struct HostedLaunchApproval: Sendable {
+    public let model: HostedModel
+    private let revision: UUID
+
+    public init?(model: HostedModel, secrets: any SecretStoring) {
+        guard let revision = secrets.keyRevision(for: model.keychainAccount) else { return nil }
+        self.model = model
+        self.revision = revision
+    }
+
+    public func isCurrent(in secrets: any SecretStoring) -> Bool {
+        secrets.keyRevision(for: model.keychainAccount) == revision
+    }
+
+    public func approvedModel(for record: Preferences.Record, chain: String,
+                              secrets: any SecretStoring) -> HostedModel? {
+        let routes = record.plannerRoutes
+        guard !record.localOnly, routes.confirmed, routes.preferred == model.selection,
+              routes.providers == [chain], routes.fallback == nil, routes.paired.isEmpty,
+              chain == model.selection.providerSpec,
+              HostedModel(selection: model.selection, server: record.compatibleServer) == model,
+              isCurrent(in: secrets) else { return nil }
+        return model
     }
 }

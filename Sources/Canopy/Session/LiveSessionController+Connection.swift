@@ -167,6 +167,10 @@ extension LiveSessionController {
             if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
             throw BrainProtocolError.invalidEnvelope(refusal)
         }
+        if let model = preferredPlannerModel, Self.isHosted(model), !plannerLocalOnly,
+           hostedApproval?.approvedModel(for: preferences.effective, chain: model.providerSpec, secrets: keychain) == nil {
+            throw BrainProtocolError.invalidEnvelope("Choose Use in Model settings to confirm this model again.")
+        }
         if let routeRefusal { throw BrainProtocolError.invalidEnvelope(routeRefusal) }
         if !grantsStillCurrent {
             if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
@@ -328,7 +332,8 @@ extension LiveSessionController {
             let runningPlan = await processManager.requestedPlan
             if needsManagedLaunch(running: brainAlreadyRunning, active: runningPlan, requested: plan) {
                 try Task.checkCancellation()
-                try await processManager.start(plan: plan, secrets: keychain)
+                let approved = hostedApproval?.approvedModel(for: preferences.effective, chain: providerChain, secrets: keychain)
+                try await processManager.start(plan: plan, secrets: keychain, approvedHostedModel: approved)
                 try Task.checkCancellation()
                 requiresFreshSetupPlan = false
             }

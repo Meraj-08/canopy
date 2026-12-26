@@ -4,9 +4,11 @@ import Foundation
 /// Saving what the user picked on the introduction and Settings screens.
 extension LiveSessionController {
     /// Call only after the user pressed Use for this exact model and it answered.
-    func saveChosenModel(_ model: PlannerModelSelection) -> Bool {
+    func saveChosenModel(_ model: PlannerModelSelection, approval: HostedLaunchApproval? = nil) -> Bool {
+        let hosted = HostedModel(selection: model, server: preferences.effective.compatibleServer)
+        guard hosted == approval?.model, !Self.isHosted(model) || approval?.isCurrent(in: keychain) == true else { return false }
         let local = ModelIdentity.isLocal(model), plan = ModelIdentity.isPlan(model)
-        guard local || ModelIdentity(model).isKnown, !plan || isSupportedSubscriptionModel(model) else { return false }
+        guard local || hosted != nil || ModelIdentity(model).isKnown, !plan || isSupportedSubscriptionModel(model) else { return false }
         let change: (inout Preferences.Record) -> Void = {
             let wasLocalOnly = $0.localOnly
             if !local { $0.localOnly = false }
@@ -22,6 +24,7 @@ extension LiveSessionController {
             if let backup, unnamed || !Self.canBackUp(model, with: backup) { $0.plannerFallback = nil }
         }
         guard save(change, agreeing: model), preferredPlannerModel == model else { return false }
+        hostedApproval = approval
         requiresFreshSetupPlan = true
         return true
     }
@@ -45,7 +48,10 @@ extension LiveSessionController {
         change(&wanted)
         // Check first, so a refusal changes nothing.
         if !wanted.localOnly {
-            let seen = Set(before + [model.flatMap { ModelIdentity($0).company }].compactMap { $0 })
+            let recipient = model.flatMap {
+                HostedModel(selection: $0, server: wanted.compatibleServer)?.recipient ?? ModelIdentity($0).company
+            }
+            let seen = Set(before + [recipient].compactMap { $0 })
             guard let companies = wanted.plannerRoutes.companies, Set(companies).isSubset(of: seen) else { return false }
         }
         guard preferences.update(change) else { return false }
@@ -57,9 +63,13 @@ extension LiveSessionController {
         } && !preferences.effective.localOnly
     }
 
+    static func isHosted(_ model: PlannerModelSelection) -> Bool {
+        model.routeID == "deepseek" || model.routeID == "compatible"
+    }
+
     /// Never from this Mac to an online company, and never from a plan to a paid key.
     static func canBackUp(_ main: PlannerModelSelection, with backup: PlannerModelSelection) -> Bool {
-        guard main != backup else { return false }
+        guard main != backup, !isHosted(main), !isHosted(backup) else { return false }
         if ModelIdentity.isLocal(backup) { return true }
         if ModelIdentity.isLocal(main) { return false }
         return ModelIdentity.isPlan(main) == ModelIdentity.isPlan(backup)
@@ -69,6 +79,7 @@ extension LiveSessionController {
         let main = preferredPlannerModel.map(matches) == true
         let backup = plannerFallback.map(matches) == true
         guard main || backup else { return }
+        if main { hostedApproval = nil }
         preferences.update {
             if main {
                 $0.preferredPlannerModel = nil

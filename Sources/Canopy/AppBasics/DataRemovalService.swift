@@ -157,7 +157,7 @@ struct DataRemovalStore: Sendable {
         notesStore: any SecretStoring,
         notesAccount: String = "app-notes-v1",
         apiKeysStore: any SecretStoring,
-        apiKeyAccounts: [String] = BrainProcessManager.knownKeyEnvVars
+        apiKeyAccounts: [String] = BrainProcessManager.knownKeyEnvVars + [ModelReplyAccount.deepseek.rawValue]
     ) {
         self.anchorDirectory = anchorDirectory
         self.conversationsDirectory = conversationsDirectory
@@ -573,11 +573,17 @@ final class DataRemovalService: ObservableObject {
         }
     }
 
+    // The user may configure a server after the removal service was created.
+    var compatibleServer: () -> CompatibleServer? = { nil }
+
     private func deleteAPIKeyItems() throws -> Int {
         var removed = 0
-        for account in store.apiKeyAccounts {
+        var accounts = store.apiKeyAccounts
+        if let server = compatibleServer() { accounts.append(server.keychainAccount) }
+        let configured = Set(store.apiKeysStore.configuredAccounts(accounts))
+        for account in accounts {
             do {
-                let existed = try store.apiKeysStore.getSecret(for: account) != nil
+                let existed = configured.contains(account)
                 try store.apiKeysStore.deleteSecret(for: account)
                 if existed { removed += 1 }
             } catch {
