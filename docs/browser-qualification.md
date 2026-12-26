@@ -53,6 +53,46 @@ The form pane uses a disposable WebKit view with one main-frame GET permit. A pa
 
 `DOMFormPlannerTests` runs the production grammar and bridge against CSP-restricted WebKit documents, including refusal, cancellation, replacement, and failed readback. Run `swift test -j 1 --filter DOMForm` and `PYTHONPATH=brain/src python3 -m unittest discover -s brain/tests -p 'test_browser*.py'` locally. The ordinary Act path for Safari and Chrome remains on Accessibility, where a window is now read in full up to 1,200 nodes (it was 400) if its app answers in time. A larger or slower window lists its form controls but stays `truncated`, which blocks input, and so does one with more than 160 controls. A control nested more than 64 levels deep, or whose parents cannot be traced to the window, also makes the scan `truncated`. The limit has not been timed against real apps yet. `DOMFormTests` and `test_browser_forms.py` cover this with local fixtures only.
 
+## Chrome tab from the workspace
+
+**Browser lookup… → Chrome tab** is an opt-in local route for an already open Chrome tab on macOS. It requires an idle, non-private Act session with pointer control enabled and a separately installed Canopy tab extension and native host. The normal Act command path and the isolated Navigate pane are unchanged. No planner, conversation history, remote service, clipboard or capture is needed for the tab exchange. Content already in the workspace draft remains subject to the workspace's own handling.
+
+1. Enter one instruction in the pane or use the workspace draft, including a reviewed transcript. Choose **Pair with Chrome** or **Pair using workspace draft**.
+2. In the intended normal Chrome window and tab, open **Canopy tab** from the toolbar. Type the 12-character code from Canopy and choose **Review**. Only enter it in the extension popup. The code authorizes local inspection of this tab for one request and expires 90 seconds after pairing starts.
+3. Check the window number, tab number, exact address, requested action and any destination in Chrome's popup. **Approve once** permits one immediate attempt. Return to Canopy for the verified result. Close the popup, choose **Stop**, or use **Stop and clear** in Canopy to cancel. Closing or switching the pane discards the exchange. A session stop, private mode, loss of consent or a busy session invalidates the next app authorization. Stop cannot undo an action already sent. On missing acknowledgement, check Chrome yourself. There is no automatic retry or fallback.
+
+Supported English examples use straight quotes and case-sensitive visible labels with whitespace collapsed.
+
+- `please read this page in Chrome` returns a local, filtered excerpt from up to 30 visible plain headings, paragraphs and list items. The app displays up to 1,500 characters as untrusted text. Page text cannot supply another instruction.
+- `scroll to "Schedule"` scrolls one uniquely named plain heading into view and checks visibility.
+- `follow link "Getting started"` or `open the link "Getting started"` resolves one visible, unique plain anchor and navigates the current document directly to its reviewed same-origin HTTPS URL. Only root-relative or absolute paths under `/docs/`, `/help/`, `/guide/`, `/guides/`, `/learn/` and `/wiki/` are accepted. No page click or synthetic key is sent. Readback requires a new top-level document at that exact address in the same tab and window.
+
+This route targets simple public HTML. It refuses ambiguous or replaced targets, hidden tabs, incognito, challenges and detected credential pages. It excludes nonstandard ports, numeric hosts, IDNs, user info, queries, fragments, escapes, dots in paths, frames, detected shadow roots and custom elements, form controls, editable content, and large or changing pages. It does not sign in, search, fill or submit forms, click buttons, download intentionally, approve transactions, switch profiles or tabs, open arbitrary addresses, or drive Safari. Existing Safari/Chrome Accessibility reading and generic Act controls do not expose the same affirmative incognito state and browser-issued tab and document IDs. The Chrome route never substitutes them.
+
+Use public, trusted sites only. An ordinary tab can still be signed in, and URL and text checks cannot establish that content is public or identify every secret. The extension inspects the document locally for sensitive surfaces and matches before approval. The URL and proposed destination go to Canopy for policy checks. A read excerpt is returned only after approval. Chrome can use existing site cookies. Pages may observe scrolling, intercept or redirect navigation, initiate downloads or cause server-side effects. The adapter checks the resulting address and cannot prevent those site behaviors. Chrome's window check and document dispatch are separate API calls. The extension rechecks active/focused normal window, exact tab, URL and document, then checks the target synchronously in an isolated world. This narrows the race without making these calls atomic. No browser was exercised during offline qualification.
+
+### Installation contract
+
+The repository supplies the MV3 extension directory [integrations/chrome/extension](../integrations/chrome/extension) and the Python 3 [native messaging host](../integrations/chrome/native_host.py). They are not bundled, registered or installed by Canopy. Distribution requires an approved extension install through the user's normal Chrome distribution channel. Use Chrome 112 or later and the assigned extension ID. There is no store listing in this repository. The extension requests only `activeTab`, `scripting` and `nativeMessaging`. It has no background worker or blanket site grants. Leave Chrome security settings, remote debugging, private access and profile flags unchanged.
+
+For an authorized installation, place the host executable in a trusted, stable location. Ensure its shebang resolves to a trusted Python 3 interpreter in Chrome's environment, using an absolute interpreter path if necessary. Register the following manifest as `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.canopy.tab.json` for that user. Substitute the actual absolute executable path and exact installed extension ID. Never use a wildcard origin.
+
+```json
+{
+  "name": "dev.canopy.tab",
+  "description": "Canopy one-tab relay",
+  "path": "/absolute/path/to/native_host.py",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://EXTENSION_ID/"]
+}
+```
+
+Chrome launches the relay for one popup. A one-use code selects an ephemeral Unix socket in the user's home directory. Only the same OS user can connect and the app accepts one client. Trust the local user account, native host and extension installation. There is no network listener, saved pairing, profile enumeration or daemon. Removing this host registration and the extension disconnects the integration.
+
+### Offline checks
+
+Run `node --test integrations/chrome/tests/tab.test.mjs` with Node 22+ and `swift test -j 1 --filter ChromeTabTests` with Python 3 available. The Node tests use synthetic extension API, popup and DOM fixtures. The Swift tests cover policy, state transitions and a disposable socket round trip with the real relay and a synthetic messaging client. These tests do not validate Chrome installation, live browser permissions, actual site behavior or a signed release.
+
 ## Act (Safari / Chrome-family) vs Canopy Browser Pane
 
 | Action | Safari & Chrome via Act | Test proving Act | Canopy pane (`BrowserPage`) / `BrowserWorkflow` | Test proving pane/workflow |
