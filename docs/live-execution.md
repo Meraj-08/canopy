@@ -145,7 +145,7 @@ exists.
 First build locally and run the non-capturing preflight:
 
 ```sh
-CANOPY_SWIFT_JOBS=1 ./scripts/bundle.sh
+./scripts/bundle.sh
 python3 scripts/production-e2e.py preflight \
   --workspace /tmp/canopy-production-e2e-preflight
 ```

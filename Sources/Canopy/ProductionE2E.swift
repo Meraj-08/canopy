@@ -92,6 +92,44 @@ struct ProductionE2EEvidence: Codable, Equatable {
             screenDriver == "screen-capture-kit" && realMicrophoneStarted && realScreenFrameCaptured &&
             disposableTokenObserved && configuredPlannerObserved && modelTurnObserved && fixtureSignals.isEmpty
     }
+
+    mutating func observeRuntime(
+        microphoneActive: Bool,
+        microphoneDriver observedMicrophoneDriver: String,
+        screenFrameAvailable: Bool,
+        screenDriver observedScreenDriver: String?,
+        detectedFixtureSignals: [String]
+    ) {
+        var signals = Set(fixtureSignals + detectedFixtureSignals)
+        if microphoneActive {
+            if observedMicrophoneDriver == AudioCaptureStreamer.DriverProvenance.avAudioEngine.rawValue {
+                microphoneDriver = observedMicrophoneDriver
+                realMicrophoneStarted = true
+            } else if !["unknown", "not-started"].contains(observedMicrophoneDriver) {
+                microphoneDriver = observedMicrophoneDriver
+                signals.insert("microphone-driver:\(observedMicrophoneDriver)")
+            }
+        }
+        if screenFrameAvailable, let observedScreenDriver {
+            if observedScreenDriver == "screen-capture-kit" {
+                screenDriver = observedScreenDriver
+                realScreenFrameCaptured = true
+            } else if !["unknown", "not-started"].contains(observedScreenDriver) {
+                screenDriver = observedScreenDriver
+                signals.insert("screen-driver:\(observedScreenDriver)")
+            }
+        }
+        fixtureSignals = signals.sorted()
+        if !fixtureSignals.isEmpty {
+            provenance = "fixture"
+        } else if realMicrophoneStarted && realScreenFrameCaptured &&
+                    microphoneDriver == AudioCaptureStreamer.DriverProvenance.avAudioEngine.rawValue &&
+                    screenDriver == "screen-capture-kit" {
+            provenance = "production-real"
+        } else {
+            provenance = "unknown"
+        }
+    }
 }
 
 @MainActor
@@ -128,8 +166,6 @@ final class ProductionE2ERunner {
             session.setLiveVoiceAndScreen(true)
             let deadline = ContinuousClock.now.advanced(by: .seconds(configuration.timeoutSeconds))
             while ContinuousClock.now < deadline {
-                evidence.realMicrophoneStarted = evidence.realMicrophoneStarted || session.isLiveStreaming
-                evidence.realScreenFrameCaptured = evidence.realScreenFrameCaptured || session.frameProbe != nil
                 updateRuntimeProvenance(&evidence)
                 evidence.disposableTokenObserved = evidence.disposableTokenObserved ||
                     session.lastGoalText.range(of: configuration.disposableToken, options: .caseInsensitive) != nil
@@ -240,25 +276,13 @@ final class ProductionE2ERunner {
     }
 
     private func updateRuntimeProvenance(_ evidence: inout ProductionE2EEvidence) {
-        evidence.microphoneDriver = session.audio.driverProvenance.rawValue
-        evidence.screenDriver = session.windowStream?.driverProvenance ?? "unknown"
-        var signals = detectedFixtureSignals(planner: session.preferredPlannerModel)
-        if evidence.realMicrophoneStarted,
-           evidence.microphoneDriver != AudioCaptureStreamer.DriverProvenance.avAudioEngine.rawValue {
-            signals.append("microphone-driver:\(evidence.microphoneDriver)")
-        }
-        if evidence.realScreenFrameCaptured, evidence.screenDriver != "screen-capture-kit" {
-            signals.append("screen-driver:\(evidence.screenDriver)")
-        }
-        evidence.fixtureSignals = Array(Set(signals)).sorted()
-        if !evidence.fixtureSignals.isEmpty {
-            evidence.provenance = "fixture"
-        } else if evidence.microphoneDriver == AudioCaptureStreamer.DriverProvenance.avAudioEngine.rawValue,
-                  evidence.screenDriver == "screen-capture-kit" {
-            evidence.provenance = "production-real"
-        } else {
-            evidence.provenance = "unknown"
-        }
+        evidence.observeRuntime(
+            microphoneActive: session.isLiveStreaming,
+            microphoneDriver: session.audio.driverProvenance.rawValue,
+            screenFrameAvailable: session.frameProbe != nil,
+            screenDriver: session.windowStream?.driverProvenance,
+            detectedFixtureSignals: detectedFixtureSignals(planner: session.preferredPlannerModel)
+        )
     }
 
     private func write(_ evidence: ProductionE2EEvidence) throws {

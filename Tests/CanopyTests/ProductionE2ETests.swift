@@ -61,6 +61,66 @@ struct ProductionE2ETests {
         }
     }
 
+    @Test func observedProductionDriversSurviveTeardown() {
+        var evidence = pendingEvidence()
+        evidence.observeRuntime(
+            microphoneActive: true, microphoneDriver: "av-audio-engine",
+            screenFrameAvailable: true, screenDriver: "screen-capture-kit",
+            detectedFixtureSignals: []
+        )
+        #expect(evidence.realMicrophoneStarted)
+        #expect(evidence.realScreenFrameCaptured)
+        #expect(evidence.provenance == "production-real")
+
+        evidence.observeRuntime(
+            microphoneActive: false, microphoneDriver: "unknown",
+            screenFrameAvailable: false, screenDriver: nil,
+            detectedFixtureSignals: []
+        )
+        #expect(evidence.microphoneDriver == "av-audio-engine")
+        #expect(evidence.screenDriver == "screen-capture-kit")
+        #expect(evidence.provenance == "production-real")
+    }
+
+    @Test func streamingFlagWithoutRealDriverDoesNotProveMicrophoneStart() {
+        var evidence = pendingEvidence()
+        evidence.observeRuntime(
+            microphoneActive: true, microphoneDriver: "unknown",
+            screenFrameAvailable: false, screenDriver: nil,
+            detectedFixtureSignals: []
+        )
+        #expect(!evidence.realMicrophoneStarted)
+        #expect(evidence.provenance == "unknown")
+
+        evidence.observeRuntime(
+            microphoneActive: true, microphoneDriver: "offline-submitted",
+            screenFrameAvailable: false, screenDriver: nil,
+            detectedFixtureSignals: []
+        )
+        #expect(!evidence.realMicrophoneStarted)
+        #expect(evidence.fixtureSignals == ["microphone-driver:offline-submitted"])
+        #expect(evidence.provenance == "fixture")
+
+        evidence.observeRuntime(
+            microphoneActive: true, microphoneDriver: "av-audio-engine",
+            screenFrameAvailable: true, screenDriver: "screen-capture-kit",
+            detectedFixtureSignals: []
+        )
+        #expect(evidence.fixtureSignals == ["microphone-driver:offline-submitted"])
+        #expect(evidence.provenance == "fixture")
+    }
+
+    private func pendingEvidence() -> ProductionE2EEvidence {
+        var evidence = completeEvidence()
+        evidence.outcome = .blocked
+        evidence.provenance = "unknown"
+        evidence.microphoneDriver = "not-started"
+        evidence.screenDriver = "not-started"
+        evidence.realMicrophoneStarted = false
+        evidence.realScreenFrameCaptured = false
+        return evidence
+    }
+
     private func completeEvidence() -> ProductionE2EEvidence {
         ProductionE2EEvidence(
             runID: UUID(), outcome: .passed, provenance: "production-real", blocker: nil,
