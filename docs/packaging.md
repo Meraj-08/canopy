@@ -309,9 +309,13 @@ Without these secrets, the workflow builds an honestly labeled ad-hoc DMG and sk
 
 The temporary signing keychain and notarization profile are deleted in an `always()` cleanup step.
 
-### One-line installer (`install.sh`)
+### Installer and update recovery
 
-`install.sh` at the repository root downloads only from `https://github.com/Meraj-08/canopy/releases`, verifies `SHA256SUMS` before installing, requires no `sudo` (defaulting to `~/Applications`), refuses to replace a running Canopy app or `canopy_brain` process silently, keeps all settings/history/Keychain items, and exits with a clear message when no published release exists.
+The notarized release path signs the final DMG as `dev.canopy.Canopy.dmg` before notarizing, stapling and computing the published checksum. Release owners must publish the public team ID independently for [first installs](setup.md#install-once-a-release-is-published). Keep the Developer ID team, bundle ID and designated requirement stable. Increase both the semantic version and numeric workflow build number. Development and pre-notary images do not qualify.
+
+`bundle.sh` places `install.sh` in Resources and records its SHA-256 in the signed Info.plist. Opted-in installations pass the authenticated script and exact tag to a clean shell after normal quit. The installer rechecks GitHub metadata, the checksum and the Developer ID of the disk image before mounting read-only. It checks the staged app signature, identity, version, build and Gatekeeper assessment and checks again for running processes before the atomic swap. A filesystem without atomic exchange support fails closed.
+
+If verification after replacement fails, the installer swaps the prior bundle back. A failed rollback or uncatchable interruption can leave a hidden `.canopy-stage.*` folder beside the app. Preserve it and verify both copies before restoring the prior verified app to the original path while Canopy is closed. A leftover empty `.canopy-install.lock` directory can be removed once no installer is running. Rollback covers the install transaction only. A later launch failure or permission prompt needs independent investigation.
 
 Run its offline integration tests against a local loopback fake release server:
 

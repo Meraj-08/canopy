@@ -241,6 +241,7 @@ jobs:
         env:
           HAS_SIGNING: ${{ steps.meta.outputs.has_signing }}
           HAS_NOTARY: ${{ steps.meta.outputs.has_notary }}
+          APPLE_DEVELOPER_ID_APPLICATION: ${{ secrets.APPLE_DEVELOPER_ID_APPLICATION }}
           SIGN_MODE: ${{ steps.meta.outputs.sign_mode }}
           VERSION: ${{ steps.meta.outputs.version }}
           ARCH: ${{ steps.meta.outputs.arch }}
@@ -273,6 +274,8 @@ jobs:
               --output "$dmg_out" \
               --mode release \
               --json
+            codesign --sign "$APPLE_DEVELOPER_ID_APPLICATION" --timestamp --identifier dev.canopy.Canopy.dmg "$dmg_out"
+            codesign --verify --strict "$dmg_out"
             xcrun notarytool submit "$dmg_out" --keychain-profile "$profile_name" --wait
             xcrun stapler staple "$dmg_out"
             xcrun stapler validate "$dmg_out"

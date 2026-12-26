@@ -26,20 +26,22 @@
 
 There is no published Canopy release yet. Today, use [Build and verify from source](#build-and-verify-from-source). The installer exits without changing your Mac until a release is available.
 
-After a release appears on [GitHub Releases](https://github.com/Meraj-08/canopy/releases), this command installs the Apple silicon (`arm64`) build on **macOS 14+** without `sudo` or developer tools. Intel (`x86_64`) users should build from source unless that release includes an Intel DMG.
+For the first **signed and notarized** Apple silicon release on macOS 14+, use a trusted checkout and the public Canopy Developer ID team ID obtained independently from the release owner. See [installation and updates](docs/setup.md#install-once-a-release-is-published). Intel users should build from source until an Intel DMG is available.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Meraj-08/canopy/main/install.sh | bash
+bash install.sh --team-id "${CANOPY_TEAM_ID:?Set the trusted public Canopy team ID}"
 ```
 
 The installer:
 
 - Downloads only from `github.com/Meraj-08/canopy/releases`.
 - Verifies `SHA256SUMS`, the app bundle ID, its strict code signature, and its signing identity before replacing anything.
-- Requires release-named DMGs to use a Developer ID Application identity. When replacing an existing Developer ID installation, it refuses an upgrade whose designated requirement differs. An ad-hoc development build can be replaced by a Developer ID release with a warning; macOS may ask for permissions again.
+- Authenticates the DMG before mounting and checks the staged app with macOS. Upgrades require the same Developer ID team and designated requirement, a newer version and a higher build number.
 - Installs into `~/Applications/Canopy.app` by default (pass `--install-dir <dir>` for another writable folder; never uses `sudo`).
 - Refuses to replace a running Canopy app or `canopy_brain` process silently.
 - Keeps existing settings, conversation history, and login Keychain items.
+
+**Install updates automatically** is off by default in **Settings > General**. Enable it to check GitHub on launch or activation at most once a day and install stable updates after you quit. Local-only mode pauses updates.
 
 Release workflows also generate an SPDX JSON SBOM and a GitHub build provenance attestation alongside the DMG and `SHA256SUMS`.
 

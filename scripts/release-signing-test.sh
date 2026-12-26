@@ -50,6 +50,10 @@ touch "$CANOPY_APP/Contents/MacOS/whisper-cli"
 PATH="$STUB_BIN:/usr/bin:/bin" /bin/bash -eu <<BASH
 SIGN_IDENTITY="Developer ID Application: Test Team (TEAM123)"
 REPO_ROOT="$REPO_ROOT"
+$(sed -n '/^stage_update_installer() {/,/^}/p' "$REPO_ROOT/scripts/bundle.sh")
+plutil -create xml1 "$CANOPY_APP/Contents/Info.plist"
+stage_update_installer "$CANOPY_APP"
+cmp "$REPO_ROOT/install.sh" "$CANOPY_APP/Contents/Resources/install.sh"
 $(sed -n '/^sign_path() {/,/^}/p' "$REPO_ROOT/scripts/bundle.sh")
 $(sed -n '/^sign_nested_runtime_binaries() {/,/^}/p' "$REPO_ROOT/scripts/bundle.sh")
 $(sed -n '/^sign_nested_bundle_libraries() {/,/^}/p' "$REPO_ROOT/scripts/bundle.sh")
@@ -69,6 +73,11 @@ xcrun stapler staple "$CANOPY_APP"
 xcrun stapler validate "$CANOPY_APP"
 security delete-keychain "$TMP_WORK/stub.keychain-db"
 BASH
+
+recorded="$(plutil -extract CanopyInstallerSHA256 raw -o - "$CANOPY_APP/Contents/Info.plist")"
+expected="$(shasum -a 256 "$REPO_ROOT/install.sh" | awk '{print $1}')"
+[[ "$recorded" == "$expected" ]]
+echo "PASS: bundled updater matches the digest recorded before signing"
 
 # Verify order and arguments:
 # 1. Nested binaries signed BEFORE Canopy.app, with --options runtime --timestamp, NO --entitlements.
@@ -98,4 +107,24 @@ assert notary[1].startswith("xcrun stapler staple ")
 assert notary[2].startswith("xcrun stapler validate ")
 assert any(l.startswith("security delete-keychain ") for l in lines)
 print("PASS: Developer ID signing order, entitlements placement, and notary sequence verified under /bin/bash -eu")
+PY
+
+# The installer must be able to authenticate an image before mounting it.
+# Inspect the actual workflow without reading credentials or running any step.
+/usr/bin/python3 - "$REPO_ROOT/.github/workflows/release.yml" <<'PY'
+from pathlib import Path
+import sys
+
+workflow = Path(sys.argv[1]).read_text()
+offset = 0
+for step in (
+    'codesign --sign "$APPLE_DEVELOPER_ID_APPLICATION" --timestamp --identifier dev.canopy.Canopy.dmg "$dmg_out"',
+    'codesign --verify --strict "$dmg_out"',
+    'xcrun notarytool submit "$dmg_out"',
+    'xcrun stapler staple "$dmg_out"',
+    'xcrun stapler validate "$dmg_out"',
+    'shasum -a 256 "$DMG_NAME" "$SBOM_NAME" > SHA256SUMS',
+):
+    offset = workflow.index(step, offset) + len(step)
+print("PASS: final DMG signed before notarization, stapling and checksums")
 PY

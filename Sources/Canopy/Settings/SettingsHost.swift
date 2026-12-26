@@ -158,9 +158,25 @@ final class SettingsHost: ObservableObject {
         next.canChangeAppHints = canChangeAppHints
         next.hasAppHints = !session.appExperience.hints.entries.isEmpty
         next.notes = session.appNotes.library.map { [$0.name] } ?? []
-        next.updateNote = Self.words(updates.state)
+        next.automaticUpdates = updates.automaticUpdates
+        next.canInstallUpdates = updates.canInstall
+        next.installNotice = updates.installNotice
         next.checkingUpdate = updates.state == .checking
-        if case .updateAvailable = updates.state { next.updateReady = true } else { next.updateReady = false }
+        next.updateReady = updates.freshRelease != nil
+        next.updateNote = Self.words(updates.state)
+        if session.plannerLocalOnly {
+            next.updateNote = "Updates are paused while everything stays on this Mac."
+        } else if case .updateAvailable = updates.state, !next.updateReady {
+            next.updateNote = "The last update check has expired. Check again for the latest version."
+        } else if let release = updates.releaseForQuit {
+            next.updateNote = "Canopy will try to install \(release.version.displayString) when you quit."
+        } else if updates.automaticUpdates {
+            if let release = updates.freshRelease, !release.hasInstallerAssets {
+                next.updateNote = "Version \(release.version.displayString) has no automatic download for this Mac."
+            } else if updates.state == .idle {
+                next.updateNote = "Automatic updates are on."
+            }
+        }
         readModels(into: &next, saved: saved)
         next.readSharing(session.sharingChoices, planners: session.sharingPlannerCompanies, checker: session.checkerCompany)
         next.liveViewOffered = session.liveViewOffered
@@ -253,6 +269,10 @@ final class SettingsHost: ObservableObject {
             notice = next.liveView ? "Canopy couldn’t save this. Live view stays off."
                 : "Canopy couldn’t save this. Live view is off until you quit. Try again before restarting."
         }
+        if next.automaticUpdates != old.automaticUpdates {
+            updates.setAutomaticUpdates(next.automaticUpdates)
+            if next.automaticUpdates { Task { await updates.checkAutomaticallyIfDue() } }
+        }
         if next.learnAppHints != old.learnAppHints && canChangeAppHints {
             session.appExperience.hints.enabled = next.learnAppHints
         }
@@ -337,6 +357,7 @@ final class SettingsHost: ObservableObject {
         case .source: actions.openURL(UpdateCheckService.repositoryWebURL)
         case .checkUpdates: Task { await updates.checkForUpdates() }
         case .openRelease: updates.openReleasePage()
+        case .dismissInstallNotice: updates.dismissInstallNotice()
         case .history: actions.history()
         case .forgetAppHints:
             if canChangeAppHints { session.appExperience.hints.clear() }
@@ -374,7 +395,7 @@ final class SettingsHost: ObservableObject {
                 notice = "Canopy can’t tell which company your saved model uses. Choose another model on the Model page."
                 return
             }
-            if on { connections.cancelOnlineChecks() }
+            if on { connections.cancelOnlineChecks(); updates.invalidateCheck() }
             save { $0.localOnly = on }
         case .goOnline(let shown):
             if !session.confirmOnline(shown) { notice = "Your models changed, so nothing was turned on. Try again." }

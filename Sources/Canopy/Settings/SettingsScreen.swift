@@ -152,9 +152,12 @@ struct SettingsContent {
     var voiceNote: String?
     var whisperBusy = false
     var canDownloadWhisper = true
+    var installNotice: String?
     var updateNote = ""
     var checkingUpdate = false
     var updateReady = false
+    var automaticUpdates = false
+    var canInstallUpdates = false
     /// Only show switches when the host has loaded the effective choices.
     var sharingSwitches = false
 
@@ -240,7 +243,7 @@ enum SettingsRequest {
     case use(ModelRow, shareText: Bool, creditNotice: String?), alternative(ModelRow?)
     case localOnly(Bool), goOnline(LiveSessionController.OnlineConfirmation), prepareWhisper(WhisperModel, download: Bool), cancelWhisper, configureTools, previewReport, activity, restart
     case setObservation(UUID, Bool), revokeObservation(UUID)
-    case openPermission(CanopyPermission), revokeScreenPermission, openHelp, checkUpdates, openRelease
+    case openPermission(CanopyPermission), revokeScreenPermission, openHelp, checkUpdates, openRelease, dismissInstallNotice
 }
 
 struct SettingsScreen: View {

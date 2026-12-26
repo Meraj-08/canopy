@@ -1,6 +1,6 @@
 # Canopy Privacy
 
-This document describes what leaves your Mac for each Canopy feature. Canopy has no accounts, no analytics or telemetry server, and no background update checks.
+This document describes what leaves your Mac for each Canopy feature. Canopy has no accounts, no analytics or telemetry server, and no background update checks by default.
 
 ## Local-only enforcement and network boundaries
 
@@ -28,7 +28,7 @@ This document describes what leaves your Mac for each Canopy feature. Canopy has
 | **Voice typing: Whisper** | **No** | None | Records up to 30 seconds locally to a temporary audio file and transcribes on this Mac using `whisper-cli`. |
 | **Whisper model download** | **Only when you choose to download a model** | Hugging Face (`huggingface.co`, pinned `ggerganov/whisper.cpp` models) | Downloads verified GGML model weights without cookies or credentials and checks exact size and SHA-256. No audio or user data is sent. |
 | **Open at login** | **No** | None | Uses macOS login-item management locally only when you toggle it. |
-| **Check for updates** | **Only when you click Check for updates** | GitHub Releases (`api.github.com` and `github.com/Meraj-08/canopy/releases`) | Sends a cookie-free request with only a fixed generic app name (`Canopy-UpdateCheck`). No macOS version, hardware info, locale, install ID, or usage data is sent. Never downloads or installs binaries. |
+| **Updates** | Manual checks or opt-in checks on launch or activation at most daily. Local-only mode pauses updates. | GitHub Releases (`api.github.com`, `github.com`, `release-assets.githubusercontent.com`) | Cookie-free release lookup with a fixed app name. Opting in allows download on quit. Asset requests reveal the selected release and CPU architecture. No install ID, task data or credentials are sent. macOS may check Apple trust services when assessing signatures. |
 | **Activity details** | **No** | None | Stores each task's finish time (whole seconds) locally in Application Support, shown only in Activity details, with no task text or screen content. Clearing history removes it with the record. |
 | **Copy a problem report (Advanced)** | **No** | None (clipboard / local view only) | Allowlist-only status fields. Explicitly excludes tasks, goals, screen content, paths, endpoints, app identifiers, credentials, audio, and images. |
 | **External AI tools / Claude Code (Advanced)** | **Off by default; local socket only** | Local Unix socket on this Mac | Exposes paired Canopy tools to your own local Claude Code installation only when you enable it. Canopy never passes its Keychain API keys to Claude Code. An agent you allow to observe can read its current task's steps and results. It can read up to 12 control names from one window only after you share that named window in the command panel. The agent may pass what it reads to its own online model. |
