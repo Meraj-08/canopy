@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from canopy_brain.providers import ProviderSpec
 from canopy_brain.protocol import AXElement, ExecutionMode
-from canopy_brain.recovery import run_live_plan
+from canopy_brain.recovery import MAX_WAITS, run_live_plan
 from canopy_brain.server import BrainSession, TaskRecord
 
 
@@ -61,10 +61,29 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
             event.close()
             raise TimeoutError
         with patch("canopy_brain.recovery.asyncio.wait_for", side_effect=expire) as wait:
-            result = await self.exercise("wait 1500", "wait 1500", "wait 50")
-        self.assertEqual([a.args[1] for a in wait.await_args_list], [1.5, 1.5])
-        self.assertEqual(len(self.actions), 2)
-        self.assertEqual(result["task"]["status"], "blocked")
+            result = await self.exercise(*["wait 1500"] * MAX_WAITS, "wait 50")
+        self.assertEqual([a.args[1] for a in wait.await_args_list], [1.5] * MAX_WAITS)
+        self.assertEqual([a["kind"] for a in self.actions], ["inspect"] * MAX_WAITS)
+        self.assertEqual((result["task"]["status"], result["task"]["summary"]), ("blocked", "Wait limit exceeded"))
+        self.assertEqual(result["task"]["commands_verified"], 0)
+
+    async def test_a_change_that_takes_several_waits_is_still_acted_on(self):
+        async def later(command, permit):
+            self.actions.append(command)
+            self.session.update_elements([control(9, "Ready") if len(self.actions) >= 8 else control(8)])
+            return dict(ok=True, status="verified", evidence="AX refreshed")
+        self.session.desktop.execute.side_effect = later
+        result = await self.exercise(*["wait 50"] * 8, "focus #9", 'say "Focused"')
+        self.assertEqual([a["kind"] for a in self.actions], ["inspect"] * 8 + ["focus"])
+        self.assertEqual(result["task"]["commands_verified"], 1)
+
+    async def test_waiting_does_not_hide_a_stuck_planner(self):
+        # Replies that are not waits still count, however many waits come between them.
+        plans = [step for _ in range(8) for step in ("wait 50", "focus #99")]
+        result = await self.exercise(*plans)
+        self.assertEqual(result["task"]["status"], "stale")
+        self.assertLess(len(self.prompts), 8)
+        self.assertEqual({a["kind"] for a in self.actions}, {"inspect"})
 
     async def test_wait_is_never_a_receipt(self):
         result = await self.exercise("wait 50", "done success")
