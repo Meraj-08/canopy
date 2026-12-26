@@ -13,7 +13,8 @@ struct SavedModel: Equatable {
 struct SettingsContent {
     /// What takes control back from Pip. Keep in step with `HumanTakeoverDetector`.
     /// When pointer movement takes over again: "Move the mouse or press a key to take over."
-    static let takeoverText = "Click, scroll or press a key to take over."
+    static let takeoverText = "Click, scroll or type in the app Pip is using. You can keep working in other apps. "
+        + "When a step needs the app in front, any click, key or big pointer move takes over."
     enum Access: Equatable { case missing, waiting(String), allowed, limited, reopen, lost }
     enum Discovery { case looking, failed, results([ModelRow]) }
     enum Speed: String, CaseIterable {

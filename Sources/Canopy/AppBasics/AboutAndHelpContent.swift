@@ -206,10 +206,11 @@ struct AboutAndHelpContent: Equatable, Sendable {
         HelpTopic(
             id: "stop",
             title: "Stop Pip at any time",
-            summary: "Press Escape twice, click Stop, or click, scroll, or press a key to take over.",
+            summary: "Press Escape twice, click Stop, or use the app Pip is working in.",
             details: [
                 "Pressing Escape twice stops the active task immediately.",
-                "A click, a scroll, or a key press takes over; slow pointer movement does not."
+                "Click, scroll or type in the app Pip is using to take over. You can keep working in other apps.",
+                "Some steps need the app in front. Pip tells you and waits for you to pause. During such a step, any click, scroll, key or big pointer move takes over."
             ]
         ),
         HelpTopic(

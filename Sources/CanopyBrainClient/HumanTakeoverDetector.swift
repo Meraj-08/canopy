@@ -16,6 +16,8 @@ public struct TakeoverEvent: Sendable, Equatable {
     public let timestampMs: UInt64
     public let displacementPx: Double
     public let detail: String
+    /// The user reached into the app Pip was working in from behind.
+    package var inTargetApp = false
 
     public init(kind: Kind, timestampMs: UInt64, displacementPx: Double = 0, detail: String = "") {
         self.kind = kind
@@ -102,6 +104,11 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             return hypot(movement.dx, movement.dy)
         }
 
+        var scope = TakeoverScope.everything
+        var lastInputMs: UInt64?
+        // A press that began outside the target. It can only touch it by being dropped there.
+        var pressElsewhere = false
+
         weak var authority: LiveExecutionAuthority?
         var reviewWindow: Int64?
         var reviewID: UUID?
@@ -131,6 +138,7 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
 
     private let lock = OSAllocatedUnfairLock<State>(initialState: State(config: HumanTakeoverConfig()))
     private let onTakeover: @Sendable (TakeoverEvent) -> Void
+    private let probe: TouchProbe
 
     private let monitor = OSAllocatedUnfairLock<Monitor?>(initialState: nil)
     package var reviewPending: Bool { lock.withLock { $0.reviewing } }
@@ -228,11 +236,17 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         monitor.withLock { $0 }?.healthy == true
     }
 
-    public init(
+    public convenience init(
         config: HumanTakeoverConfig = HumanTakeoverConfig(),
         onTakeover: @escaping @Sendable (TakeoverEvent) -> Void
     ) {
+        self.init(config: config, probe: .live, onTakeover: onTakeover)
+    }
+
+    init(config: HumanTakeoverConfig = HumanTakeoverConfig(), probe: TouchProbe,
+         onTakeover: @escaping @Sendable (TakeoverEvent) -> Void) {
         self.onTakeover = onTakeover
+        self.probe = probe
         lock.withLock { $0.config = config }
     }
 
@@ -240,7 +254,12 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     public convenience init(revoking authority: LiveExecutionAuthority,
                             config: HumanTakeoverConfig = HumanTakeoverConfig(),
                             onTakeover: @escaping @Sendable (TakeoverEvent) -> Void = { _ in }) {
-        self.init(config: config) { [weak authority] event in
+        self.init(revoking: authority, config: config, probe: .live, onTakeover: onTakeover)
+    }
+
+    convenience init(revoking authority: LiveExecutionAuthority, config: HumanTakeoverConfig = HumanTakeoverConfig(),
+                     probe: TouchProbe, onTakeover: @escaping @Sendable (TakeoverEvent) -> Void = { _ in }) {
+        self.init(config: config, probe: probe) { [weak authority] event in
             authority?.revoke()
             onTakeover(event)
         }
@@ -258,6 +277,48 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
             state.lastCursorPoint = initialCursor
             state.resetMotion()
             state.lastEscapeAtMs = 0
+            state.scope = .everything
+            state.lastInputMs = nil
+            state.pressElsewhere = false
+        }
+    }
+
+    package var scope: TakeoverScope { lock.withLock { $0.scope } }
+
+    /// Set after a window is bound. Input elsewhere no longer ends Pip's turn.
+    package func watch(_ scope: TakeoverScope) {
+        lock.withLock {
+            guard $0.scope != scope else { return }
+            $0.scope = scope
+            $0.pressElsewhere = false
+            $0.resetMotion()
+        }
+    }
+
+    /// A step needs the app in front. Hand the keyboard over only during a pause
+    /// in the user's own input (and not while a mouse button is held elsewhere).
+    /// From here on any input takes over again.
+    package func claimInput(quietMs: UInt64, nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()) -> Bool {
+        lock.withLock { state in
+            guard state.armed, !state.reviewing, !state.pressElsewhere else { return false }
+            if let last = state.lastInputMs, nowMs < last || nowMs - last < quietMs { return false }
+            state.scope = .everything
+            state.pressElsewhere = false
+            state.resetMotion()
+            return true
+        }
+    }
+
+    /// The scope this input was judged harmless under. The probe can take
+    /// milliseconds, so the caller must still find that same scope afterwards.
+    private func harmless(tag: Int64, reaches: (pid_t) -> Bool) -> TakeoverScope? {
+        let scope = lock.withLock { state in
+            state.observesInput && tag != state.config.injectedEventMagicTag ? state.scope : .everything
+        }
+        switch scope {
+        case .everything: return nil
+        case .nothing: return scope
+        case .app(let pid): return reaches(pid) ? nil : scope
         }
     }
 
@@ -301,13 +362,19 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     @discardableResult
     private func observeMotion(to point: CGPoint, userDataTag: Int64, eventMs: UInt64,
                                deliveredMs: UInt64) -> TakeoverEvent? {
+        let spared = lock.withLock { state in
+            state.observesInput && userDataTag != state.config.injectedEventMagicTag && state.scope != .everything
+                ? state.scope : nil
+        }
         let triggered: TakeoverEvent? = lock.withLock { state in
             defer { state.lastCursorPoint = point }
             guard state.observesInput, userDataTag != state.config.injectedEventMagicTag else { return nil }
+            state.lastInputMs = max(state.lastInputMs ?? 0, deliveredMs)
             if state.reviewing {
                 state.reviewMovement = max(state.reviewMovement ?? 0, deliveredMs)
                 return nil
             }
+            if let spared, state.scope == spared { return nil }
             guard let previous = state.lastCursorPoint else { return nil }
             let dx = Double(point.x - previous.x)
             let dy = Double(point.y - previous.y)
@@ -349,24 +416,42 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         observePointerAction(at: point, reviewTarget: nil, userDataTag: userDataTag, nowMs: nowMs)
     }
 
-    private func observePointerAction(at point: CGPoint, reviewTarget: Int64?,
-                                      userDataTag: Int64, nowMs: UInt64) -> TakeoverEvent? {
+    private func observePointerAction(at point: CGPoint, reviewTarget: Int64?, isUp: Bool = false,
+                                      isDrag: Bool = false, userDataTag: Int64, nowMs: UInt64) -> TakeoverEvent? {
+        let spared = harmless(tag: userDataTag) { probe.pointer(at: point, reaches: $0) }
         let triggered: TakeoverEvent? = lock.withLock { state in
             if userDataTag == state.config.injectedEventMagicTag {
                 state.lastCursorPoint = point
                 return nil
             }
+            state.lastInputMs = max(state.lastInputMs ?? 0, nowMs)
             guard state.observesInput else { return nil }
+            if isUp {
+                let dragging = state.pressElsewhere
+                state.pressElsewhere = false
+                guard dragging, spared == nil else {
+                    state.lastCursorPoint = point
+                    return nil
+                }
+            } else if let spared, state.scope == spared {
+                if !isDrag { state.pressElsewhere = true }
+                state.lastCursorPoint = point
+                return nil
+            } else if isDrag, !state.pressElsewhere, spared != nil {
+                state.lastCursorPoint = point
+                return nil
+            }
             if let reviewTarget, state.reviewWindow == reviewTarget {
                 state.lastCursorPoint = point
                 return nil
             }
-            let event = TakeoverEvent(
+            var event = TakeoverEvent(
                 kind: .mouseClick,
                 timestampMs: nowMs,
                 displacementPx: 0,
                 detail: String(format: "Physical mouse click at (%.0f, %.0f)", point.x, point.y)
             )
+            event.inTargetApp = state.scope != .everything
             state.armed = false
             state.totalTakeovers += 1
             state.recentEvents.append(event)
@@ -386,13 +471,16 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
     @discardableResult
     public func observeKeyDown(
         keyCode: UInt16,
+        flags: CGEventFlags = [],
         userDataTag: Int64 = 0,
         nowMs: UInt64 = HumanTakeoverDetector.monotonicMs()
     ) -> TakeoverEvent? {
+        let spared = harmless(tag: userDataTag) { probe.key(keyCode, flags: flags, reaches: $0) }
         let triggered: TakeoverEvent? = lock.withLock { state in
             if userDataTag == state.config.injectedEventMagicTag {
                 return nil
             }
+            state.lastInputMs = max(state.lastInputMs ?? 0, nowMs)
             // Virtual keyCode 53 = Escape on macOS
             if keyCode == 53 {
                 let delta = nowMs >= state.lastEscapeAtMs ? (nowMs - state.lastEscapeAtMs) : UInt64.max
@@ -413,11 +501,13 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
                 }
             }
             guard state.observesInput else { return nil }
-            let event = TakeoverEvent(
+            if let spared, state.scope == spared { return nil }
+            var event = TakeoverEvent(
                 kind: .keyPress,
                 timestampMs: nowMs,
                 detail: "Physical keyboard input (keyCode=\(keyCode)) during Drive mode"
             )
+            event.inTargetApp = state.scope != .everything
             state.armed = false
             state.totalTakeovers += 1
             state.recentEvents.append(event)
@@ -498,15 +588,18 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
              .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             let panelInteraction = type == .leftMouseDown || type == .scrollWheel || type == .leftMouseDragged
+            let isDrag = type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged
             var target: Int64?
             if panelInteraction, lock.withLock({ $0.reviewWindow != nil && tag != $0.config.injectedEventMagicTag }) {
                 let window = event.getIntegerValueField(.mouseEventWindowUnderMousePointer)
                 target = window > 0 ? window : (hitTest ?? windowAt)(event.location)
             }
-            _ = observePointerAction(at: event.location, reviewTarget: target, userDataTag: tag, nowMs: Self.monotonicMs())
+            _ = observePointerAction(at: event.location, reviewTarget: target, isDrag: isDrag, userDataTag: tag, nowMs: Self.monotonicMs())
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            _ = observePointerAction(at: event.location, reviewTarget: nil, isUp: true, userDataTag: tag, nowMs: Self.monotonicMs())
         case .keyDown:
             observeKeyDown(keyCode: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
-                           userDataTag: tag)
+                           flags: event.flags, userDataTag: tag)
         default:
             break
         }
@@ -553,7 +646,8 @@ public final class HumanTakeoverDetector: @unchecked Sendable {
 
         func run() {
             let types: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-                                        .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown]
+                                        .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                                        .leftMouseUp, .rightMouseUp, .otherMouseUp, .scrollWheel, .keyDown]
             let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
             let callback: CGEventTapCallBack = { _, type, event, context in
                 if let context {

@@ -163,6 +163,17 @@ public final class DesktopActionExecutor {
     var isolatedManipulation: ManipulationBoundary?
     private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
+    /// The document this task made, for as long as every step in it could be read back.
+    private var madeDocument: (pid: pid_t, window: AXUIElement, field: AXUIElement)?
+    private var madeFolder: (pid: pid_t, window: AXUIElement, field: AXUIElement, folder: MadeFolder)?
+    /// The compose window this task made with File > New Message in Mail.
+    private var madeMailDraft: (pid: pid_t, window: AXUIElement)?
+    /// Active one-time grant for a visible list of 2..5 steps (Section 7) or Finder rename (Section 2).
+    private var activeListGrant: StepListGrant?
+    private var activeListTaskID = UUID()
+    private var signedByApple: (pid: pid_t, launched: Date?, bundle: String, valid: Bool)?
+    /// In-memory restore snapshots for silent plain-text replacements in TextEdit.
+    package let textEditRestore = TextEditRestoreStore()
     private var approvedEdits: (revision: UInt64, keys: Set<ApprovedEditEntry>) = (0, [])
     private var approvedSaves: (revision: UInt64, keys: Set<ApprovedSaveEntry>) = (0, [])
 
@@ -1321,7 +1332,27 @@ public final class DesktopActionExecutor {
 
     public func resetVisualHold() { visualHold = false }
 
-    package func clearNewDocumentBinding() { createdDocument = nil }
+    package func clearNewDocumentBinding() {
+        createdDocument = nil
+        madeDocument = nil
+        madeFolder = nil
+        madeMailDraft = nil
+        _ = activeListGrant?.void(reason: "Task changed.")
+        activeListGrant = nil
+        activeListTaskID = UUID()
+    }
+
+    func installStepListGrant(_ steps: [StepListGrant.ExpectedStep]) -> StepListGrant {
+        let grant = StepListGrant(taskID: activeListTaskID, steps: steps)
+        activeListGrant = grant
+        return grant
+    }
+
+    @discardableResult
+    func voidStepListGrant(reason: String) -> String? {
+        defer { activeListGrant = nil }
+        return activeListGrant?.void(reason: reason)
+    }
 
     /// Read-only, coalesced invalidation while a proposal or review is outstanding.
     /// The synchronous dispatch check still runs if the polling interval misses a change.
@@ -1332,7 +1363,7 @@ public final class DesktopActionExecutor {
         let refs = handles.keys.sorted()
         let sample = refs.isEmpty ? [] : (0..<min(8, refs.count)).map { refs[(sampleOffset + $0) % refs.count] }
         sampleOffset = refs.isEmpty ? 0 : (sampleOffset + sample.count) % refs.count
-        let changed = (mode != .background && !app.isActive) || !bindingMatches(root: root, window: window)
+        let changed = (mode != .background && !worksBehind && !app.isActive) || !bindingMatches(root: root, window: window)
             || sample.contains { ref in
                 guard let el = handles[ref], let snapshot = snapshots[ref] else { return true }
                 // Status text is identified by AXValue and status ancestry.
@@ -1458,6 +1489,12 @@ public final class DesktopActionExecutor {
     }
 
     package var generalActions = false
+    /// Drive works in the bound window without needing it in front. Every other
+    /// check stays the same: risk, approval, identity, permit and evidence.
+    package var worksBehind = false
+    /// Waits for a pause in the user's own input, then makes any input a takeover.
+    /// False means Pip did not get a turn. Nothing was sent.
+    package var takeTurn: (@MainActor (FrontStep) async -> Bool)?
 
     /// The session's gate for text and pictures already read during this task.
     /// Connecting is what lets the gate release window text at all.
@@ -1709,9 +1746,10 @@ public final class DesktopActionExecutor {
             let name = ref.flatMap { snapshots[$0] }.map {
                 ExecutionBroker.ControlName(role: $0.role, label: $0.label)
             }
-            repeated = broker.mayHaveRun(action, sourceBundle: sourceBundle, target: input, name: name)
+            let selection = window.flatMap { currentSelection(in: $0)?.repeatKey }
+            repeated = broker.mayHaveRun(action, sourceBundle: sourceBundle, target: input, name: name, selection: selection)
             askAboutTwin = try broker.consumeDesktopAction(grant, action: action, sessionID: sessionID, sourceBundle: sourceBundle,
-                                            target: input, name: name, asking: repeated, general: generalActions) { old in
+                                            target: input, name: name, selection: selection, asking: repeated, general: generalActions) { old in
                 guard self.inputTargets.controls.indices.contains(old) else { return false }
                 return self.handles.contains { ref, handle in
                     handle == self.inputTargets.controls[old] && self.snapshots[ref]?.role == name?.role &&
@@ -1796,8 +1834,28 @@ public final class DesktopActionExecutor {
         guard !generalActions || (mode == .drive && generalConsent?() == true && confirmAction != nil) else {
             return .refused("Pip can’t type or click without local Drive approval.")
         }
-        guard let target = app, let observedTarget, target.bundleIdentifier == bundle,
-              mode == .background || (target.isActive && observedTarget == DesktopTarget.foreground())
+        guard let target = app, let observedTarget, target.bundleIdentifier == bundle
+        else { return .refused("Application no longer targeted") }
+        var behind = mode == .background || worksBehind
+        if worksBehind {
+            let need = frontNeed(action, route: route, target: target, bundle: bundle, asksAgain: repeated || askAboutTwin)
+            if need != .none {
+                if let window {
+                    let root = AXUIElementCreateApplication(target.processIdentifier)
+                    AXUIElementSetMessagingTimeout(root, 0.04)
+                    guard !invalidated, bindingMatches(root: root, window: window) else {
+                        return .refused("Observed layout changed", refresh: layerStatus == .complete)
+                    }
+                }
+                let name = target.localizedName ?? "The app"
+                guard await comeForward(need, target: target, observed: observedTarget, name: name, authority: authority) else {
+                    return .refused(FrontStep.refusal(name, opening: need == .turn))
+                }
+                behind = need == .turn
+            }
+        }
+        let fromBehind = behind
+        guard fromBehind || (target.isActive && observedTarget == DesktopTarget.foreground())
         else { return .refused("Application no longer targeted") }
         if lease != nil || (action.id.hasPrefix("review-") && action.kind != "lesson_press") ||
             // General sessions classify text natively and ask in place instead.
@@ -1867,10 +1925,12 @@ public final class DesktopActionExecutor {
             }
             if result.verified, let window = self.window, let focused {
                 self.createdDocument = (window, focused)
+                self.madeDocument = (target.processIdentifier, window, focused)
             }
             return result
         }
         if action.kind == "verify", action.args.expect == bundle {
+            if worksBehind, !target.isActive, !target.isTerminated { return .inspection("The app Pip is working in is still open") }
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
                 return .failure("Expected application is not frontmost")
             }
@@ -1950,7 +2010,7 @@ public final class DesktopActionExecutor {
         }
         let sameWindow = { [self] in
             (!generalActions || generalConsent?() == true) &&
-                authority.isActive && !Task.isCancelled && !target.isTerminated && (mode == .background || target.isActive)
+                authority.isActive && !Task.isCancelled && !target.isTerminated && (fromBehind || target.isActive)
                 && app == target && self.window == window && documentMatches(window)
                 && (root.element(kAXFocusedWindowAttribute) ?? root.element(kAXMainWindowAttribute)) == window
         }
@@ -1968,12 +2028,14 @@ public final class DesktopActionExecutor {
            !scanAllows(action) {
             return .refused("AX subtree incomplete", refresh: true)
         }
-        let context = GeneralContext(target: target, bundle: bundle, root: root, window: window, mode: mode,
+        let context = GeneralContext(target: target, bundle: bundle, root: root, window: window, mode: mode, behind: fromBehind,
                                      authority: authority, repeated: repeated, stillCurrent: stillCurrent, sameWindow: sameWindow,
                                      sameFocus: { [self] in
                                          sameWindow() && scopeMatches(root: root, window: window) &&
                                              root.element(kAXFocusedUIElementAttribute) == focused
                                      })
+        // Only typing its name and Return may follow a new folder.
+        if route != .text, route != .shortcut { madeFolder = nil }
         switch route {
         case .manipulation:
             return await performManipulation(action, in: context, repeated: repeated)
@@ -1998,6 +2060,9 @@ public final class DesktopActionExecutor {
                 return await controls.shortcut(keys, field: field, root: root, pace: actionPace, sleep: paceSleep)
             }
             guard generalActions else { return .refused("This client cannot send keystrokes.") }
+            if !repeated, let field = focused, returnIsText(action, target: target, bundle: bundle, window: window) {
+                return await textGeneral(action, field: field, lease: nil, line: "\n", in: context)
+            }
             return await shortcutGeneral(action, in: context)
         case .text:
             guard lease == nil || !repeated else { return .refused("This text may already have been typed.") }
@@ -2005,7 +2070,13 @@ public final class DesktopActionExecutor {
             guard let field = action.kind == "type" ? focused : referenced else {
                 return .refused("Text needs a focused, ordinary field", refresh: true)
             }
-            return await textGeneral(action, field: field, lease: lease, in: context)
+            let result = await textGeneral(action, field: field, lease: lease, in: context)
+            // An edit that cannot be read back ends the run of silent steps.
+            if !result.verified, result.dispatchCertainty != .notSent { madeDocument = nil }
+            if madeFolder?.field == field, result.verified {
+                madeFolder?.folder.typed = field.editorText
+            } else if result.dispatchCertainty != .notSent { madeFolder = nil }
+            return result
         case .choice:
             guard let ref = action.element, let control = referenced, let snapshot = snapshots[ref] else {
                 return .refused("Use an observed control")
@@ -2034,7 +2105,9 @@ public final class DesktopActionExecutor {
             }
             if action.kind == "focus" {
                 guard let el = referenced, let ref = action.element, let chain = ancestry[ref],
-                      ActionRisk.focus(RiskControl(el, chain: chain, window: window, bundle: bundle)) == .run,
+                      QuietFocus.risk(RiskControl(el, chain: chain, window: window, bundle: bundle),
+                                      appleSigned: isAppleSigned(target, bundle: bundle),
+                                      windowClear: windowIsClear(window)) == .run,
                       el.editable, stillCurrent()
                 else { return .refused("Cannot focus element") }
                 guard el.set(kAXFocusedAttribute, kCFBooleanTrue, authority: authority) else { return .failure("Focus change unverified") }
@@ -2237,12 +2310,98 @@ public final class DesktopActionExecutor {
         let bundle: String
         let root, window: AXUIElement
         let mode: BrainExecutionMode
+        /// The window may be behind another app. Nothing here may rely on focus or the pointer.
+        let behind: Bool
         let authority: LiveExecutionAuthority
         let repeated: Bool
         let stillCurrent: () -> Bool
         let sameWindow: () -> Bool
         // Intermediate identity checks. Dispatch and the final write both scan all layers.
         let sameFocus: () -> Bool
+    }
+
+    /// What a step needs before it can run in a window that may be behind.
+    private func frontNeed(_ action: DesktopAction, route: ActionRisk.Route, target: NSRunningApplication,
+                           bundle: String, asksAgain: Bool) -> FrontStep.Need {
+        var facts = FrontStep.Facts(route: route)
+        guard let window else { return FrontStep.need(facts) }
+        switch route {
+        case .shortcut:
+            let root = AXUIElementCreateApplication(target.processIdentifier)
+            AXUIElementSetMessagingTimeout(root, 0.04)
+            guard let raw = action.args.keys, let keys = ActionRisk.canonicalKeys(raw) else { break }
+            if let field = focused, let text = field.editorText, let range = field.selectedRange, isObservedEditor(field),
+               AXPresentationPolicy.selection(keys: raw, value: text, current: range) != nil {
+                facts.hasQuietRoute = true
+            } else if !asksAgain, returnIsText(action, target: target, bundle: bundle, window: window) {
+                facts.hasQuietRoute = true
+            } else {
+                facts.hasQuietRoute = shortcutMenuMatch(keys, root: root, window: window, bundle: bundle) != nil
+            }
+        case .button:
+            guard let ref = action.element, let control = handles[ref], let snapshot = snapshots[ref],
+                  let chain = ancestry[ref] else { break }
+            facts.opensMenu = [kAXPopUpButtonRole, kAXMenuButtonRole].contains(snapshot.role)
+            let controlFacts = RiskControl(control, chain: chain, window: window, bundle: bundle)
+            let risk = QuietMenu.buttonRisk(controlFacts, among: snapshot.sameLabel,
+                                            appleSigned: isAppleSigned(target, bundle: bundle),
+                                            windowClear: windowIsClear(window),
+                                            windowTitle: window.string(kAXTitleAttribute))
+            facts.needsOutline = (asksAgain || action.args.review != nil || action.args.hasRepeat || snapshot.sameLabel != nil)
+                && (asksAgain || action.args.review != nil || (action.args.repeat_index?.number ?? 1) != 1 || risk.asks)
+            facts.isVisible = facts.needsOutline ? isVisible(control, pid: target.processIdentifier) : true
+        default: break
+        }
+        return FrontStep.need(facts)
+    }
+
+    /// Center and all four inset corners must show this app so a partially
+    /// covered control never paints an outline over the front app.
+    private func isVisible(_ control: AXUIElement, pid: pid_t) -> Bool {
+        guard let frame = AXTreeCrawler.frameAttribute(control) else { return false }
+        return isVisible(frame: frame, pid: pid)
+    }
+
+    private func isVisible(frame: CGRect, pid: pid_t) -> Bool {
+        guard !frame.isEmpty else { return false }
+        let dx = min(2, frame.width / 4), dy = min(2, frame.height / 4)
+        let points = [
+            CGPoint(x: frame.midX, y: frame.midY),
+            CGPoint(x: frame.minX + dx, y: frame.minY + dy),
+            CGPoint(x: frame.maxX - dx, y: frame.minY + dy),
+            CGPoint(x: frame.minX + dx, y: frame.maxY - dy),
+            CGPoint(x: frame.maxX - dx, y: frame.maxY - dy)
+        ]
+        let system = AXUIElementCreateSystemWide()
+        for point in points {
+            var found: AXUIElement?
+            var owner: pid_t = 0
+            guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &found) == .success,
+                  let found, AXUIElementGetPid(found, &owner) == .success, owner == pid else { return false }
+        }
+        return true
+    }
+
+    /// Existing Drive approval covers this. It never interrupts the user's typing.
+    private func comeForward(_ need: FrontStep.Need, target: NSRunningApplication, observed: DesktopTarget,
+                             name: String, authority: LiveExecutionAuthority) async -> Bool {
+        guard let takeTurn, generalConsent?() == true, let revision = authority.activeRevision else { return false }
+        let inFront = { target.isActive && observed == DesktopTarget.foreground() }
+        guard await takeTurn(FrontStep(app: name, opening: need == .turn, inFront: { target.isActive })),
+              generalConsent?() == true, authority.activeRevision == revision, !Task.isCancelled else { return false }
+        guard need == .front, !inFront() else { return true }
+        guard authority.consume({ true }) else { return false }
+        let root = AXUIElementCreateApplication(target.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.25)
+        if AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue) != .success {
+            target.activate()
+        }
+        let deadline = ContinuousClock.now + .seconds(1)
+        while !Task.isCancelled, authority.activeRevision == revision, .now < deadline {
+            if inFront() { return true }
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        return false
     }
 
     private func windowDetail(_ window: AXUIElement, control: RiskControl? = nil) -> String {
@@ -2541,9 +2700,41 @@ public final class DesktopActionExecutor {
         }
         func facts() -> RiskControl { RiskControl(control, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
+        func saveFacts() -> QuietSave.Facts? {
+            guard generalActions, context.bundle == "com.apple.TextEdit", seen.surface == .dialog,
+                  seen.role == "AXButton", label == "Save", let sheet = activeLayer,
+                  let made = madeDocument, made.pid == context.target.processIdentifier, made.window == window else {
+                return nil
+            }
+            var docRef: CFTypeRef?
+            let docStatus = AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &docRef)
+            let neverSaved = NewDocumentPolicy.unsaved(result: docStatus, path: docRef as? String)
+            let hasReplace = handles.values.contains {
+                $0.string(kAXRoleAttribute) == kAXButtonRole &&
+                    ActionRisk.normalized($0.rawLabel) == "replace"
+            }
+            let nameField = handles.values.first {
+                $0.string(kAXRoleAttribute) == kAXTextFieldRole &&
+                    ["save as", "save as:", "name", "name:"].contains(ActionRisk.normalized($0.rawLabel))
+            }
+            let sheetDoc = sheet.string(kAXDocumentAttribute)
+            let folderURL: URL? = sheetDoc.isEmpty ? nil : (sheetDoc.hasPrefix("/") ? URL(fileURLWithPath: sheetDoc) : URL(string: sheetDoc))
+            return QuietSave.Facts(
+                bundle: context.bundle,
+                appleSigned: isAppleSigned(context.target, bundle: context.bundle),
+                madeByTask: true, documentWasNeverSaved: neverSaved,
+                isNativeSavePanel: ["AXSheet", "AXDialog"].contains(sheet.string(kAXRoleAttribute)),
+                hasReplaceAlert: hasReplace, buttonLabel: label,
+                folder: folderURL, fileName: nameField?.editorText, panelExtension: nil
+            )
+        }
         func risk() -> ActionRisk {
-            let decision = gated(GeneralAction.recheck(seen, facts()) {
-                generalActions ? .drivePress($0, among: twin) : .press($0, among: twin)
+            let decision = gated(GeneralAction.recheck(seen, facts()) { item in
+                if let sf = saveFacts(), QuietSave.risk(sf) == .run { return .run }
+                return generalActions
+                    ? QuietMenu.buttonRisk(item, among: twin, appleSigned: isAppleSigned(context.target, bundle: context.bundle),
+                                           windowClear: windowIsClear(window), windowTitle: window.string(kAXTitleAttribute))
+                    : .press(item, among: twin)
             }, .press, on: seen, chain: chain)
             if askAboutTwin { return decision.raised(to: .ask("You declined another control with this name.")) }
             return prompt.needsReview ? decision.raised(to: .ask("Check the highlighted control before pressing.")) : decision
@@ -2600,13 +2791,22 @@ public final class DesktopActionExecutor {
             }
             return nil
         }
-        return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+        let rawMark = prompt.mark ?? AXTreeCrawler.frameAttribute(control)
+        let visibleMark = rawMark.flatMap { !context.behind || isVisible(frame: $0, pid: context.target.processIdentifier) ? $0 : nil }
+        let stepRisk = risk()
+        let listCovered = consumeListGrant(action: action, target: context.target, bundle: context.bundle,
+                                           window: window, control: control, currentText: nil, risk: stepRisk)
+        let result = await GeneralAction.perform(action, authority: context.authority,
+            risk: listCovered ? .run : stepRisk, repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(label, limit: .max) + "?",
                                   detail: windowDetail(window), place: twin?.place,
-                                  mark: prompt.mark ?? AXTreeCrawler.frameAttribute(control), controlName: label, link: seen, in: context),
+                                  mark: visibleMark, controlName: label, link: seen, in: context),
             current: { sameTwins && unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
-            recheck: risk, prepare: {
+            recheck: {
+                let fresh = risk()
+                return listCovered && fresh == stepRisk ? .run : fresh
+            }, prepare: {
                 before = AXChangeProbe(root: context.root, target: control)
                 // After any approval and right before the last check and the press.
                 sameTwins = sameLabelUnchanged(snapshot.ref, bundle: context.bundle, window: window)
@@ -2620,15 +2820,20 @@ public final class DesktopActionExecutor {
                 return before.map { AXChangeProbe(root: context.root, target: control).differs(from: $0) } == true
                     ? .changed : .none
             }, evidence: "Pressed the control once.")
+        if listCovered {
+            approvedActionID = action.id
+            settleListGrant(result)
+        }
+        return result
     }
 
-    private func textGeneral(_ action: DesktopAction, field: AXUIElement, lease: EditLease?,
+    private func textGeneral(_ action: DesktopAction, field: AXUIElement, lease: EditLease?, line: String? = nil,
                              in context: GeneralContext) async -> DesktopResult {
-        let window = context.window, identity = binding, inserting = action.kind == "type"
+        let window = context.window, identity = binding, inserting = line != nil || action.kind == "type"
         guard let ref = handles.first(where: { $0.value == field })?.key, let snapshot = snapshots[ref],
               let chain = ancestry[ref], !inserting || isObservedEditor(field),
               field.element(kAXWindowAttribute) == window,
-              let text = inserting ? action.args.text : action.args.value,
+              let text = line ?? (inserting ? action.args.text : action.args.value),
               let prior = field.editorText else {
             return .refused("A readable, ordinary text field is required", refresh: true)
         }
@@ -2671,18 +2876,22 @@ public final class DesktopActionExecutor {
         func facts() -> RiskControl { RiskControl(field, chain: chain, window: window, bundle: context.bundle) }
         let seen = facts()
         let approvedDest = isApprovedEdit(revision: revision, bundle: context.bundle, window: window, field: field, facts: seen)
+        let replacedCount = before?.count ?? 0
         func risk() -> ActionRisk {
             let decision = GeneralAction.recheck(seen, facts()) {
                 generalActions ? GeneralAction.reviewedText(text, into: $0, replaces: replaces,
                                                             approvedDestination: approvedDest,
-                                                            createdBlankDocument: createdBlank)
+                                                            createdBlankDocument: createdBlank,
+                                                            quiet: quietEdit(field, text: text, target: context.target,
+                                                                             bundle: context.bundle, window: window,
+                                                                             replacedCharacters: replacedCount))
                     : .text(text, into: $0, replaces: replaces)
             }
             // A lease is the user's own answer to these exact words in this exact field.
             return lease == nil ? gated(decision, .type, on: seen, chain: chain) : decision
         }
         func ready() -> Bool {
-            if generalActions && (createdDocument != nil || action.args.expect == "new_document") {
+            if generalActions && line == nil && (createdDocument != nil || action.args.expect == "new_document") {
                 guard action.args.expect == "new_document", createdDocument?.window == window,
                       createdDocument?.field == field,
                       NewDocumentAction.blankDocument(window, field: field, root: context.root,
@@ -2701,27 +2910,41 @@ public final class DesktopActionExecutor {
                 field.selectedRange == selection && field.editorText?.utf8.elementsEqual(prior.utf8) == true &&
                 (lease.map { .now < $0.expires } ?? true)
         }
+        let boundSelection = currentSelection(in: window)
+        func selectionMatches() -> Bool {
+            boundSelection == nil || boundSelection?.matches(currentSelection(in: window)) == true
+        }
+        let stepRisk = risk()
+        let listCovered = !context.repeated && lease == nil &&
+            consumeListGrant(action: action, target: context.target, bundle: context.bundle,
+                             window: window, control: field, currentText: prior, risk: stepRisk)
         var didAsk = false
         let baseConfirm = confirmation(action, title: (replaces ? "Replace text in " : "Type in ") +
                                        ActionConfirmation.quoted(label, limit: .max) + "?",
-                                       detail: ActionConfirmation.detail(window: title), text: text, controlName: label, before: before, in: context)
+                                       detail: ActionConfirmation.detail(window: title), place: boundSelection?.summary,
+                                       text: text, controlName: label, before: before, in: context)
         let confirm: ((String) async -> Bool)? = baseConfirm.map { ask in { reason in
             didAsk = true
             return await ask(reason)
         } }
-        let result = await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+        let result = await GeneralAction.perform(action, authority: context.authority,
+            risk: listCovered ? .run : stepRisk, repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
             confirm: confirm,
             current: {
                 // Contents and selection are compared last: they are what the edit was planned against.
+                selectionMatches() &&
                 editDestination == destination &&
                 unchanged(field, snapshot, label: label, chain: chain, identity: identity, in: context) &&
                     field.accepts(attribute) && field.selectedRange == selection &&
                     field.editorText?.utf8.elementsEqual(prior.utf8) == true && editDestination == destination
-            }, recheck: risk, ready: ready, requireVerification: true, write: {
+            }, recheck: {
+                let fresh = risk()
+                return listCovered && fresh == stepRisk ? .run : fresh
+            }, ready: { ready() && selectionMatches() }, requireVerification: true, write: {
                 guard AXUIElementSetAttributeValue(field, attribute as CFString, text as CFString) == .success
                 else { return .unknown }
-                recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision, in: context)
+                if line == nil { recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision, in: context) }
                 return .delivered
             }, effect: {
                 guard let now = field.editorText else { return .none }
@@ -2730,10 +2953,257 @@ public final class DesktopActionExecutor {
                 }
                 return now.utf8.elementsEqual(prior.utf8) ? .none : .changed
             }, evidence: "Typed in the field once.")
+        if listCovered {
+            approvedActionID = action.id
+            settleListGrant(result)
+        }
+        if result.verified, replaces, context.bundle == "com.apple.TextEdit" {
+            textEditRestore.record(documentName: title, oldText: prior, writtenText: expected,
+                                   read: { field.editorText },
+                                   write: { AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, $0 as CFString) == .success })
+        }
         if result.ok, result.verified, didAsk {
             recordApprovedEdit(revision: revision, bundle: context.bundle, window: window, field: field, facts: seen)
         }
         return result
+    }
+
+    /// Read again before every input. A document can be saved or shared at any time.
+    private func quietEdit(_ field: AXUIElement, text: String, target: NSRunningApplication, bundle: String, window: AXUIElement,
+                           replacedCharacters: Int = 0) -> QuietEdit {
+        var facts = QuietEdit()
+        guard ["com.apple.TextEdit", "com.apple.finder", "com.apple.mail"].contains(bundle) else { return facts }
+        facts.appleSigned = isAppleSigned(target, bundle: bundle)
+        facts.windowClear = windowIsClear(window)
+        facts.replacedCharacters = replacedCharacters
+        facts.restoreAvailable = true
+        if bundle == "com.apple.finder" {
+            if let made = madeFolder, made.pid == target.processIdentifier, made.window == window, made.field == field,
+               field.editorText == made.folder.name, folder(shownIn: window) == made.folder.parent,
+               made.folder.canBeNamed(text) { facts.place = .newFolderName }
+            return facts
+        }
+        if bundle == "com.apple.mail" {
+            if let draft = madeMailDraft, draft.pid == target.processIdentifier, draft.window == window {
+                facts.place = .newMailDraft(mailRecipients(in: window))
+            }
+            return facts
+        }
+        var document: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &document)
+        if NewDocumentPolicy.unsaved(result: status, path: document as? String) {
+            if let made = madeDocument, made.pid == target.processIdentifier,
+               made.window == window, made.field == field {
+                facts.place = .madeByTask
+                facts.isPlainText = isPlainTextEditWindow(window)
+            }
+        } else if status == .success, let ext = PrivatePlace.privateDocumentExtension(document as? String) {
+            facts.place = ext == "txt" ? .privatePlainText : .privateFile
+            facts.isPlainText = ext == "txt"
+        }
+        return facts
+    }
+
+    /// Rich TextEdit windows expose a formatting ruler or font/style popups.
+    private func isPlainTextEditWindow(_ window: AXUIElement) -> Bool {
+        let richLabels: Set<String> = ["font", "font family", "font size", "styles", "spacing", "lists", "alignment"]
+        return !handles.values.contains { el in
+            guard el.element(kAXWindowAttribute) == window else { return false }
+            let role = el.string(kAXRoleAttribute)
+            if role == "AXRuler" { return true }
+            return role == kAXPopUpButtonRole && richLabels.contains(ActionRisk.normalized(el.rawLabel))
+        }
+    }
+
+    /// Return in a document that may be typed in is one more line of text. Adding
+    /// it as text can be read back exactly, and no key reaches another control.
+    private func returnIsText(_ action: DesktopAction, target: NSRunningApplication, bundle: String, window: AXUIElement) -> Bool {
+        guard generalActions, action.args.review == nil, action.element == nil, let raw = action.args.keys,
+              ActionRisk.canonicalKeys(raw) == "return", let field = focused, isObservedEditor(field),
+              let range = field.selectedRange, range.length == 0, let chain = path(field, through: window) else { return false }
+        return quietEdit(field, text: "\n", target: target, bundle: bundle, window: window)
+            .allows("\n", into: RiskControl(field, chain: chain, window: window, bundle: bundle), replaces: false)
+    }
+
+    private func windowIsClear(_ window: AXUIElement) -> Bool {
+        activeLayer == nil && scanStatus == .complete && layerStatus == .complete && !hasSecureControl
+            && window.string(kAXSubroleAttribute) == kAXStandardWindowSubrole && window.bool(kAXModalAttribute) == false
+    }
+
+    private func folder(shownIn window: AXUIElement) -> URL? {
+        let reference = window.string(kAXDocumentAttribute)
+        guard !reference.isEmpty,
+              let url = reference.hasPrefix("/") ? URL(fileURLWithPath: reference) : URL(string: reference),
+              url.isFileURL, ["", "localhost"].contains(url.host?.lowercased() ?? "") else { return nil }
+        let folder = url.resolvingSymlinksInPath().standardizedFileURL
+        return PrivatePlace.isPrivate(PrivatePlace.facts(folder)) ? folder : nil
+    }
+
+    private func recordNewFolder(in parent: URL, since start: Date, known: [AXUIElement], context: GeneralContext) async {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while context.authority.isActive, !Task.isCancelled, .now < deadline {
+            if let field = context.root.element(kAXFocusedUIElementAttribute), !known.contains(field), field.editable,
+               field.string(kAXRoleAttribute) == kAXTextFieldRole, field.element(kAXWindowAttribute) == context.window,
+               let name = field.editorText, folder(shownIn: context.window) == parent,
+               let made = MadeFolder(parent: parent, name: name, since: start) {
+                madeFolder = (context.target.processIdentifier, context.window, field, made)
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    private func returnNamesFolder(in context: GeneralContext) -> Bool {
+        guard let made = madeFolder, made.pid == context.target.processIdentifier, made.window == context.window,
+              made.field == focused, windowIsClear(context.window), folder(shownIn: context.window) == made.folder.parent,
+              isAppleSigned(context.target, bundle: "com.apple.finder") else { return false }
+        return made.folder.canCommit(made.field.editorText)
+    }
+
+    private func recordNewTextEditDocument(before: [AXUIElement], context: GeneralContext) async {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while context.authority.isActive, !Task.isCancelled, .now < deadline {
+            if let now = context.root.read(kAXWindowsAttribute) as? [AXUIElement] {
+                let added = now.filter { !before.contains($0) }
+                if added.count == 1, let win = added.first,
+                   let field = context.root.element(kAXFocusedUIElementAttribute),
+                   NewDocumentAction.blankDocument(win, field: field, root: context.root,
+                                                   pid: context.target.processIdentifier) {
+                    madeDocument = (context.target.processIdentifier, win, field)
+                    return
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    private func mailRecipients(in window: AXUIElement) -> QuietMail.Recipients {
+        var found = QuietMail.Recipients()
+        for element in handles.values where element.element(kAXWindowAttribute) == window && !element.sensitive {
+            let role = element.string(kAXRoleAttribute)
+            guard [kAXTextFieldRole, kAXComboBoxRole].contains(role) else { continue }
+            let key = ActionRisk.normalized(element.rawLabel)
+            if key == "to" || key == "to:" { found.to = element.editorText }
+            else if key == "cc" || key == "cc:" { found.cc = element.editorText }
+            else if key == "bcc" || key == "bcc:" { found.bcc = element.editorText }
+        }
+        return found
+    }
+
+    private func isMadeMailDraft(target: NSRunningApplication, window: AXUIElement) -> Bool {
+        madeMailDraft?.pid == target.processIdentifier && madeMailDraft?.window == window
+    }
+
+    private func recordNewMailDraft(before: [AXUIElement], context: GeneralContext) async {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while context.authority.isActive, !Task.isCancelled, .now < deadline {
+            if let now = context.root.read(kAXWindowsAttribute) as? [AXUIElement],
+               let focusedWin = context.root.element(kAXFocusedWindowAttribute) ?? context.root.element(kAXMainWindowAttribute) {
+                let added = now.filter { !before.contains($0) }
+                if added.count == 1, added[0] == focusedWin {
+                    let fields = mailDraftFields(in: focusedWin)
+                    if QuietMail.captureNewWindow(before: before, after: now, focused: focusedWin,
+                                                  recipients: fields.recipients,
+                                                  initialSubject: fields.subject) != nil {
+                        madeMailDraft = (context.target.processIdentifier, focusedWin)
+                    }
+                    return
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    private func mailDraftFields(in window: AXUIElement) -> (recipients: QuietMail.Recipients, subject: String?) {
+        var recipients = QuietMail.Recipients()
+        var subject: String?
+        let deadline = ContinuousClock.now + .milliseconds(150)
+        var queue = [window], offset = 0
+        while offset < queue.count, offset < 256, ContinuousClock.now < deadline {
+            let node = queue[offset]; offset += 1
+            if node.sensitive { continue }
+            let role = node.string(kAXRoleAttribute)
+            if [kAXTextFieldRole, kAXComboBoxRole].contains(role) {
+                let key = ActionRisk.normalized(node.rawLabel)
+                if key == "to" || key == "to:" { recipients.to = node.editorText }
+                else if key == "cc" || key == "cc:" { recipients.cc = node.editorText }
+                else if key == "bcc" || key == "bcc:" { recipients.bcc = node.editorText }
+                else if key == "subject" || key == "subject:" { subject = node.editorText }
+            }
+            if let kids = node.read(kAXChildrenAttribute) as? [AXUIElement] {
+                queue.append(contentsOf: kids.prefix(max(0, 256 - queue.count)))
+            }
+        }
+        return (recipients, subject)
+    }
+
+    /// Reads the currently selected rows in an observed list/outline/table so
+    /// subsequent menu, shortcut, Return or text steps stay bound to them.
+    private func currentSelection(in window: AXUIElement) -> SelectionBinding<AXUIElement>? {
+        let containers = handles.values.filter { el in
+            let role = el.string(kAXRoleAttribute)
+            return [kAXOutlineRole, kAXTableRole, kAXListRole].contains(role) &&
+                el.element(kAXWindowAttribute) == window && !el.sensitive
+        }
+        for container in containers {
+            let selected = (container.read(kAXSelectedRowsAttribute) as? [AXUIElement])
+                ?? (container.read(kAXSelectedChildrenAttribute) as? [AXUIElement])
+                ?? []
+            guard !selected.isEmpty else { continue }
+            var items: [SelectionBinding<AXUIElement>.Item] = []
+            for row in selected.prefix(16) {
+                guard !row.sensitive else { return nil }
+                items.append(.init(handle: row, name: row.rawLabel))
+            }
+            return SelectionBinding(container: container, items: items)
+        }
+        return nil
+    }
+
+    private func consumeListGrant(action: DesktopAction, target: NSRunningApplication, bundle: String,
+                                  window: AXUIElement, control: AXUIElement?, currentText: String?,
+                                  risk: ActionRisk) -> Bool {
+        guard let grant = activeListGrant, !grant.isFinished else { return false }
+        let state = StepListApproval.StateSnapshot(
+            pid: target.processIdentifier, bundle: bundle,
+            windowID: boundScope.map { Int($0.windowID) },
+            document: window.documentReference,
+            selection: currentSelection(in: window)?.repeatKey ?? [],
+            controlRole: control?.string(kAXRoleAttribute),
+            controlName: control?.rawLabel,
+            currentText: currentText
+        )
+        let isNewEmptyFocused = control != nil && control == focused && currentText == ""
+        let check = grant.consumeStep(
+            taskID: activeListTaskID, kind: action.kind,
+            text: action.args.text ?? action.args.value,
+            keys: action.args.keys.flatMap(ActionRisk.canonicalKeys),
+            currentState: state, currentRisk: risk,
+            newFieldIsSingleEmptyFocused: isNewEmptyFocused,
+            authorityActive: authority?.isActive == true
+        )
+        switch check {
+        case .approved:
+            return true
+        case .voided:
+            activeListGrant = nil
+            return false
+        }
+    }
+
+    private func settleListGrant(_ result: DesktopResult) {
+        guard let grant = activeListGrant else { return }
+        if grant.recordOutcome(verified: result.verified, certainty: result.dispatchCertainty) != nil || grant.isFinished {
+            activeListGrant = nil
+        }
+    }
+
+    private func isAppleSigned(_ target: NSRunningApplication, bundle: String) -> Bool {
+        if let known = signedByApple, known.pid == target.processIdentifier, known.launched == target.launchDate,
+           known.bundle == bundle { return known.valid }
+        let valid = AppleSignature.matches(pid: target.processIdentifier, bundle: bundle)
+        signedByApple = (target.processIdentifier, target.launchDate, bundle, valid)
+        return valid
     }
 
     /// Lets a stopped edit prove what it did. It can never resume the task.
@@ -2744,7 +3214,7 @@ public final class DesktopActionExecutor {
         interruptedEdit = InterruptedEdit(action: action, revision: revision, scope: scopeID,
                                           editor: editor) { [weak self] in
             guard let self, self.app == target, !target.isTerminated,
-                  context.mode == .background || target.isActive,
+                  context.behind || target.isActive,
                   self.window == window, self.handles[ref] == field,
                   self.activeLayer == nil, self.scanStatus == .complete,
                   !self.requiresHuman, !self.visualHold, self.guidanceFrame(ref: ref) != nil,
@@ -2809,16 +3279,75 @@ public final class DesktopActionExecutor {
         return facts
     }
 
+    private func shortcutMenuMatch(_ keys: String, root: AXUIElement, window: AXUIElement,
+                                   bundle: String) -> (facts: RiskControl, command: AXUIElement)? {
+        guard let chord = ActionRisk.menuKey(keys),
+              let bar = root.element(kAXMenuBarAttribute),
+              let headings = bar.read(kAXChildrenAttribute) as? [AXUIElement], headings.count <= 32 else { return nil }
+        let deadline = ContinuousClock.now + .milliseconds(350)
+        var remaining = 512
+        var menus: [(title: String, menu: AXUIElement)] = []
+        for heading in headings {
+            guard heading.string(kAXRoleAttribute) == kAXMenuBarItemRole,
+                  let below = heading.read(kAXChildrenAttribute) as? [AXUIElement], below.count == 1 else { return nil }
+            menus.append((heading.rawLabel, below[0]))
+        }
+        func read(_ item: AXUIElement) -> MenuPath.Entry<AXUIElement>? {
+            guard remaining > 0, ContinuousClock.now < deadline else { return nil }
+            remaining -= 1
+            let role = item.string(kAXRoleAttribute)
+            guard role == kAXMenuRole || role == kAXMenuItemRole else { return nil }
+            var entry = MenuPath.Entry<AXUIElement>()
+            var children: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &children)
+            if status == .success, let nodes = children as? [AXUIElement], nodes.count <= remaining {
+                entry.children = nodes
+            } else if role == kAXMenuRole || ![AXError.noValue, .attributeUnsupported].contains(status) {
+                return nil
+            }
+            guard role == kAXMenuItemRole else { return entry }
+            entry.title = entry.children.isEmpty ? "" : item.rawLabel
+            var value: CFTypeRef?
+            let keyStatus = AXUIElementCopyAttributeValue(item, kAXMenuItemCmdCharAttribute as CFString, &value)
+            if keyStatus == .noValue || keyStatus == .attributeUnsupported { return entry }
+            guard keyStatus == .success, let key = value as? String else { return nil }
+            guard key.lowercased() == chord.key || (keys == "shift+cmd+=" && key == "+") else { return entry }
+            guard let modifiers = item.read(kAXMenuItemCmdModifiersAttribute) as? NSNumber else { return nil }
+            guard modifiers.intValue == chord.modifiers else { return entry }
+            guard item.bool(kAXEnabledAttribute) == true, !item.sensitive, item.supports(kAXPressAction) else { return nil }
+            entry.title = item.rawLabel
+            entry.matches = true
+            return entry
+        }
+        guard let found = MenuPath.only(below: menus, read: read) else { return nil }
+        var facts = RiskControl(found.item, chain: [found.item], window: window, bundle: bundle)
+        facts.menuBar = found.heading
+        facts.menuParents = found.parents
+        facts.surface = .menu
+        return (facts, found.item)
+    }
+
     private func shortcutGeneral(_ action: DesktopAction, in context: GeneralContext) async -> DesktopResult {
         guard context.mode == .drive else { return .refused("Shortcuts need Drive mode") }
         guard action.element == nil, let raw = action.args.keys, let keys = ActionRisk.canonicalKeys(raw) else {
             return .refused("Unknown shortcut.", refresh: true)
         }
         let window = context.window, identity = binding, field = focused
-        guard let events = KeyDelivery.events(keys) else {
+        func find() -> (facts: RiskControl, command: AXUIElement)? {
+            shortcutMenuMatch(keys, root: context.root, window: window, bundle: context.bundle)
+        }
+        let match = find()
+        let menuItem = match?.facts ?? shortcutItem(keys, in: context)
+        // Press the matching native menu item directly instead of sending keys so a web
+        // page cannot catch it and focus cannot move in between (and background works).
+        let command = match?.command
+        guard !context.behind || command != nil else {
+            return .refused("The shortcut changed. Nothing was sent.", refresh: true)
+        }
+        let events = command == nil ? KeyDelivery.events(keys) : []
+        guard let events else {
             return .refused("This shortcut does not match the current keyboard layout.", refresh: true)
         }
-        let menuItem = shortcutItem(keys, in: context)
         let editorKey = ActionRisk.editsWithKey(keys)
         let roleAtStart = editorKey ? field?.string(kAXRoleAttribute) : nil
         let editsText = [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(roleAtStart ?? "")
@@ -2837,7 +3366,8 @@ public final class DesktopActionExecutor {
             let owner = activeLayer ?? window
             let layer = RiskControl(owner, chain: [owner], window: window, bundle: context.bundle)
             let role = activeLayer?.string(kAXRoleAttribute)
-            guard field.map({ !$0.sensitive }) ?? true, !IsSecureEventInputEnabled() else {
+            // Secure input belongs to whichever app is in front. It matters only when keys are sent.
+            guard field.map({ !$0.sensitive }) ?? true, command != nil || !IsSecureEventInputEnabled() else {
                 return .refuse("Canopy does not type into secure fields.")
             }
             let editor = field.flatMap { field -> RiskControl? in
@@ -2846,6 +3376,14 @@ public final class DesktopActionExecutor {
             }
             if editsText && (editor?.role != roleAtStart || original == nil || destination == nil) {
                 return .refuse("Canopy cannot verify the document and selection.")
+            }
+            if keys == "return", returnNamesFolder(in: context) { return .run }
+            if let menuItem, command != nil {
+                let quiet = QuietMenu.risk(menuItem, parents: menuItem.menuParents,
+                                           appleSigned: isAppleSigned(context.target, bundle: context.bundle),
+                                           windowClear: windowIsClear(window),
+                                           privateFolder: QuietMenu.isNewFolder(menuItem) && folder(shownIn: window) != nil)
+                if quiet == .run { return .run }
             }
             // A web view can expose a button role but intercept Tab itself.
             let nativeFocus = ActionRisk.tabMovesFocus(roleAtStart) &&
@@ -2857,7 +3395,11 @@ public final class DesktopActionExecutor {
                 approvedDestination: approvedDest)
             return gated(decision, .keys(keys), on: editor, chain: field.flatMap { path($0, through: owner) } ?? [])
         }
-        guard CGPreflightPostEventAccess() else { return .refused("Accessibility permission is needed for shortcuts") }
+        let naming = keys == "return" && returnNamesFolder(in: context)
+        defer { madeFolder = nil }
+        guard command != nil || CGPreflightPostEventAccess() else {
+            return .refused("Accessibility permission is needed for shortcuts")
+        }
         let textAtStart = editsText ? field?.editorText : nil
         let expectedNewline = (keys == "return" && editsText) ? {
             guard let sel = original?.selection, let textAtStart else { return nil as String? }
@@ -2872,25 +3414,43 @@ public final class DesktopActionExecutor {
         let previewPageBefore = (keys == "return" && context.bundle.lowercased() == "com.apple.preview" &&
                                  ActionRisk.normalized(fieldLabelAtStart) == "page")
             ? Self.previewPageNumber(in: window) : nil
+        let boundSelection = currentSelection(in: window)
+        func selectionMatches() -> Bool {
+            boundSelection == nil || boundSelection?.matches(currentSelection(in: window)) == true
+        }
+        let stepRisk = risk()
+        let listCovered = !context.repeated && consumeListGrant(action: action, target: context.target,
+                                                                bundle: context.bundle, window: window,
+                                                                control: field, currentText: field?.editorText, risk: stepRisk)
+        let beforeMailWindows = menuItem.map { $0.menuParents.isEmpty && QuietMenu.isNewMailMessage($0) } == true
+            ? (context.root.read(kAXWindowsAttribute) as? [AXUIElement]) : nil
         var before: AXChangeProbe?
-        return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+        let result = await GeneralAction.perform(action, authority: context.authority,
+            risk: listCovered ? .run : stepRisk, repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys, limit: .max) + "?",
-                                  detail: windowDetail(window) + (menuItem.map { ($0.menuParents + [$0.label]).map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined() } ?? ""), in: context),
+                                  detail: windowDetail(window) + (menuItem.map { ($0.menuParents + [$0.label]).map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined() } ?? ""),
+                                  place: boundSelection?.summary, in: context),
             current: {
-                context.sameFocus() && observationCurrent(identity) && context.target.isActive &&
+                selectionMatches() &&
+                context.sameFocus() && observationCurrent(identity) && (context.behind || context.target.isActive) &&
                     (!editorKey || (field?.string(kAXRoleAttribute) == roleAtStart && field?.selectedRange == selection)) &&
                     (!editsText || (editDestination == destination && editorIdentity() == original))
             },
             recheck: {
-                guard shortcutItem(keys, in: context) == menuItem else { return .refuse("The shortcut changed.") }
-                return risk()
+                let now = find()
+                guard now?.facts == menuItem || (now == nil && shortcutItem(keys, in: context) == menuItem),
+                      now?.command == match?.command else { return .refuse("The shortcut changed.") }
+                let fresh = risk()
+                return listCovered && fresh == stepRisk ? .run : fresh
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
-            ready: context.stillCurrent, write: {
+            ready: { context.stillCurrent() && selectionMatches() }, write: {
+                if let command { return command.pressOnce() }
                 // Always release the key, even if Stop arrives in between.
                 for event in events { event.postToPid(context.target.processIdentifier) }
                 return .delivered
             }, effect: {
+                if naming, madeFolder?.folder.isNamed == true { return .verified("The new folder has its name") }
                 if let expectedNewline, let field, let now = field.editorText,
                    now.utf8.elementsEqual(expectedNewline.utf8) {
                     return .verified("AX newline insertion matched")
@@ -2935,7 +3495,15 @@ public final class DesktopActionExecutor {
                     }
                 }
                 return before.map { AXChangeProbe(root: context.root, target: field).differs(from: $0) } == true ? .changed : .none
-            }, evidence: "Pressed the shortcut once.")
+            }, evidence: command == nil ? "Pressed the shortcut once." : "Chose the matching menu item once.")
+        if listCovered {
+            approvedActionID = action.id
+            settleListGrant(result)
+        }
+        if generalActions, result.dispatchCertainty == .dispatched, let beforeMailWindows {
+            await recordNewMailDraft(before: beforeMailWindows, context: context)
+        }
+        return result
     }
 
     /// A fallback for apps that publish no control at a visible target. What is
@@ -3065,27 +3633,57 @@ public final class DesktopActionExecutor {
             return control
         }
         let seen = facts()
+        let parentTitles = parents.map(\.rawLabel).filter { !$0.isEmpty }
         func risk() -> ActionRisk {
             // Found in this app's own menu bar, which no page can draw.
-            gated(GeneralAction.recheck(seen, facts()) {
-                MenuPath.risk($0, parents: parents.map(\.rawLabel).filter { !$0.isEmpty })
+            gated(GeneralAction.recheck(seen, facts()) { item in
+                let signed = isAppleSigned(context.target, bundle: context.bundle)
+                let clear = windowIsClear(context.window)
+                if parentTitles.isEmpty,
+                   QuietMail.allowsSave(item, madeByTask: isMadeMailDraft(target: context.target, window: context.window),
+                                        appleSigned: signed, windowClear: clear,
+                                        recipients: mailRecipients(in: context.window)) {
+                    return .run
+                }
+                return QuietMenu.risk(item, parents: parentTitles, appleSigned: signed,
+                                      windowClear: clear,
+                                      privateFolder: QuietMenu.isNewFolder(item) && folder(shownIn: context.window) != nil)
             }, .press, on: seen, chain: [command, menu] + parents.reversed() + [heading, context.root])
         }
+        let isMailSave = parentTitles.isEmpty && QuietMail.allowsSave(
+            seen, madeByTask: isMadeMailDraft(target: context.target, window: context.window),
+            appleSigned: isAppleSigned(context.target, bundle: context.bundle),
+            windowClear: windowIsClear(context.window),
+            recipients: mailRecipients(in: context.window))
+        let boundSelection = currentSelection(in: context.window)
+        func selectionMatches() -> Bool {
+            boundSelection == nil || boundSelection?.matches(currentSelection(in: context.window)) == true
+        }
+        let parent = parentTitles.isEmpty && QuietMenu.isNewFolder(seen) ? folder(shownIn: context.window) : nil
+        let beforeWindows = parentTitles.isEmpty && QuietMenu.isNewTextEditDocument(seen)
+            ? (context.root.read(kAXWindowsAttribute) as? [AXUIElement]) : nil
+        let beforeMailWindows = parentTitles.isEmpty && QuietMenu.isNewMailMessage(seen)
+            ? (context.root.read(kAXWindowsAttribute) as? [AXUIElement]) : nil
+        let known = Array(handles.values)
         let initialMark = command.string(kAXMenuItemMarkCharAttribute)
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
-        var before: AXChangeProbe?
-        return await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
+        var before: AXChangeProbe?, pressed = Date()
+        let result = await GeneralAction.perform(action, authority: context.authority, risk: risk(), repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Choose " + ActionConfirmation.quoted(label, limit: .max) + " in the " +
                                   ActionConfirmation.quoted(section, limit: .max) + " menu?",
-                                  detail: windowDetail(context.window) + parents.map(\.rawLabel).filter { !$0.isEmpty }
-                                      .map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined(), in: context),
+                                  detail: windowDetail(context.window) + parentTitles
+                                      .map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined(),
+                                  place: boundSelection?.summary, in: context),
             current: {
-                guard context.sameFocus(), observationCurrent(identity), let now = find() else { return false }
+                guard selectionMatches(), context.sameFocus(), observationCurrent(identity), let now = find() else { return false }
                 return now.command == command && now.parents == parents && command.rawLabel == label
             },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
-            ready: context.stillCurrent, requireVerification: !generalActions, write: { command.pressOnce() }, effect: {
+            ready: { context.stillCurrent() && selectionMatches() }, requireVerification: !generalActions, write: {
+                pressed = Date()
+                return command.pressOnce()
+            }, effect: {
                 if let inverse, find() == nil,
                    AXPresentationControls.child(menu, role: kAXMenuItemRole, title: inverse) != nil {
                     return .verified("AX menu changed to its inverse")
@@ -3106,7 +3704,17 @@ public final class DesktopActionExecutor {
                 }
                 return before.map { AXChangeProbe(root: context.root, target: nil).differs(from: $0) } == true
                     ? .changed : .none
-            }, evidence: "Chose the menu item once.")
+            }, evidence: isMailSave ? QuietMail.savedReceipt : "Chose the menu item once.")
+        if generalActions, result.dispatchCertainty == .dispatched || result.verified, let parent {
+            await recordNewFolder(in: parent, since: pressed, known: known, context: context)
+        }
+        if generalActions, result.dispatchCertainty == .dispatched, let beforeWindows {
+            await recordNewTextEditDocument(before: beforeWindows, context: context)
+        }
+        if generalActions, result.dispatchCertainty == .dispatched, let beforeMailWindows {
+            await recordNewMailDraft(before: beforeMailWindows, context: context)
+        }
+        return result
     }
 
     private static func webArea(in window: AXUIElement) -> AXUIElement? {

@@ -22,7 +22,7 @@ struct OnboardingTaskPage: View {
                 case .choosing: choices
                 case .askingPointer:
                     MessageCard("Let Pip use your pointer and keyboard?",
-                                message: "Pip will switch apps, click and type. Move the mouse or press a key to take over.",
+                                message: "Pip will switch apps, click and type. Click or type in the app it’s using to take over.",
                                 symbol: "cursorarrow.motionlines") {
                         Button("Allow") { send(.allowPointer) }.buttonStyle(.canopyPrimary)
                         Button("Not now") { send(.declinePointer) }.buttonStyle(.canopySecondary)
@@ -103,7 +103,7 @@ struct OnboardingTaskPage: View {
         .padding(Theme.Space.l)
         .canopyCard()
         if task.isRunning {
-            Text("Press Esc twice to stop. Move the mouse to take over.")
+            Text("Press Esc twice to stop. Click the app to take over.")
                 .font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
                 .padding(.horizontal, 2)
         }

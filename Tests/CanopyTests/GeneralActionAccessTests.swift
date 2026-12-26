@@ -105,6 +105,34 @@ struct GeneralActionAccessTests {
         #expect(card.warnings.contains(ApprovalCard.othersMaySee))
     }
 
+    @Test func nativeCardMapsStepListsAndRenames() throws {
+        let listReq = ActionConfirmation(
+            app: "Reminders", title: "Do these 2 steps?", detail: "Errands",
+            reason: "Others may see this text as soon as it is typed.",
+            steps: [
+                .init(action: .press("New Reminder"), app: "Reminders", window: "Errands"),
+                .init(action: .type("Buy soap", into: "Title", isFromRequest: true, isPrivate: false),
+                      app: "Reminders", window: "Errands")
+            ]
+        )
+        let listCard = try #require(ApprovalCard.native(listReq))
+        if case .steps(let list) = listCard.situation {
+            #expect(list.steps.count == 2)
+        } else {
+            Issue.record("Expected steps card")
+        }
+        #expect(listCard.warnings.contains(ApprovalCard.othersMaySee))
+
+        let renameReq = ActionConfirmation(
+            app: "Finder", title: "Rename “plan.txt” to “trip.txt”?", detail: "Work",
+            reason: "This renames an existing file.",
+            renameFrom: "plan.txt", renameTo: "trip.txt"
+        )
+        let renameCard = try #require(ApprovalCard.native(renameReq))
+        #expect(renameCard.situation == .rename(from: "plan.txt", to: "trip.txt"))
+        #expect(renameCard.title == "Rename “plan.txt” to “trip.txt”?")
+    }
+
     @Test(arguments: [true, false])
     func mediaFirstDriveKeepsGeneralSessionAndSharedWindow(screenFirst: Bool) throws {
         let domain = "MediaOrder." + UUID().uuidString

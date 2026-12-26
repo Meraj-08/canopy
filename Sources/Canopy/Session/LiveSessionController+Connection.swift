@@ -248,23 +248,31 @@ extension LiveSessionController {
         let takeoverConfig = HumanTakeoverConfig(pointerTolerance: PointerTolerance(
             storedValue: defaults.object(forKey: PointerTolerance.defaultsKey)
         ))
-        let detector = mode == .drive ? HumanTakeoverDetector(revoking: gate, config: takeoverConfig) { [weak self, weak gate] event in
+        var detector = mode == .drive || mode == .background ? HumanTakeoverDetector(revoking: gate, config: takeoverConfig) { [weak self, weak gate] event in
             guard let gate else { return }
             Task { @MainActor in
                 guard let self, self.authority === gate else { return }
                 self.emergencyStop(reason: event.kind == .monitorUnavailable
-                    ? "Drive stopped because input monitoring failed" : "Drive stopped by human input",
+                    ? "Pip stopped because it could no longer notice your own clicks and keys."
+                    : event.inTargetApp ? "Pip stopped because you used the app it was working in."
+                    : event.kind == .doubleEscape ? "Stopped (Esc×2)" : "Drive stopped by human input",
                     takeover: event.kind != .monitorUnavailable)
                 if event.kind != .monitorUnavailable { self.responseTiming.takenOver(inputMs: event.timestampMs) }
             }
         } : nil
         detector?.arm(initialCursor: CGEvent(source: nil)?.location)
+        if mode == .background { detector?.watch(.nothing) }
         guard gate.admit(detector: detector) else {
             detector?.stopLiveMonitor()
             throw BrainProtocolError.invalidEnvelope("Drive requires an active input monitor. Check Input Monitoring permission.")
         }
+        if mode == .background, detector?.isMonitoring != true {
+            detector?.stopLiveMonitor()
+            detector = nil
+        }
+        let watching = detector
         authority = gate
-        takeoverDetector = detector
+        takeoverDetector = watching
         defer {
             if authority === gate && connection == nil {
                 gate.revoke()
@@ -378,6 +386,7 @@ extension LiveSessionController {
             native.generalActions = DesktopActionExecutor.allowsGeneralActions(
                 requested: general && generalAccess(localOwner: localOwner).sessionAllowed, granted: granted,
                 paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
+            native.worksBehind = native.generalActions && !negotiation.mediaFirst
             // A partial echo may already have enabled the general planner.
             // Never install a narrow executor on that session.
             if negotiation.retryLimited(requested: general, admitted: native.generalActions) {

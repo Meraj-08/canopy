@@ -217,6 +217,8 @@ extension LiveSessionController {
                 try await ensureConnected(mode: mode)
                 guard requestedGeneration == generation, currentTurn === requestedTurn, let conn = connection,
                       let turn = authority?.activeRevision else { return }
+                // A reused session still watches the last task's app.
+                if worksBehind { takeoverDetector?.watch(target.map { .app($0.pid) } ?? .nothing) }
                 if localReview {
                     let verifiedLocal = await conn.routeHandshake?.localOnly == true
                     guard verifiedLocal, voiceDraftPrivacyAllowed, connection === conn,

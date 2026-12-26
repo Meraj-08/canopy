@@ -206,6 +206,10 @@ struct PanelContent<Approval: View>: View {
             Text("Not saved").font(.canopyCallout).foregroundStyle(.canopyTextSecondary)
                 .accessibilityLabel("Not saved")
         }
+        if task.isRunning, task.state != .asking, let notice = task.notice {
+            Text(notice).font(.canopyBody).foregroundStyle(.canopyText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
         if task.state == .asking {
             StepRow("Waiting for your answer", mark: .working)
             if isCompact {

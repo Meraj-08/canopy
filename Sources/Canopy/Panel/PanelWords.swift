@@ -239,7 +239,7 @@ extension PanelMessage {
 /// The words around the field.
 enum PanelCopy {
     /// One sentence for taking over. Session work that changes how a stop feels edits only this.
-    static let takeover = "Move the mouse to take over"
+    static let takeover = "Click or type in the app to take over"
     static let typePasswordsYourself = "You type passwords yourself."
 
     /// "OpenAI", "OpenAI or Anthropic", "OpenAI, Anthropic or xAI".
