@@ -6,33 +6,59 @@
   "cases": [
     {
       "id": "hi-command-open",
+      "category": "wake_command",
+      "condition": "clean",
       "transcript": "कैनोपी, नोट्स खोलो।",
       "context": {},
       "expected": {"kind": "desktop_command", "language": "hi", "reason": "desktop_command", "payload": "नोट्स खोलो।"}
     },
     {
       "id": "hi-correction-date",
+      "category": "correction",
+      "condition": "clean",
       "transcript": "कैनोपी, शुक्रवार का कर दो।",
       "context": {"active_goal": true},
       "expected": {"kind": "goal_correction", "language": "hi", "reason": "date_correction", "payload": "Friday"}
     },
     {
       "id": "hi-stop-final",
+      "category": "stop",
+      "condition": "clean",
       "transcript": "रुको।",
       "context": {},
       "expected": {"kind": "urgent_stop", "language": "hi", "reason": "urgent_stop", "payload": null}
     },
     {
       "id": "hi-stop-literal",
+      "category": "literal_stop",
+      "condition": "clean",
       "transcript": "कैनोपी, लिखो रुको।",
       "context": {"focused_editor": "fixture:editor"},
       "expected": {"kind": "dictation", "language": "hi", "reason": "explicit_dictation", "payload": "रुको।"}
     },
     {
       "id": "hi-code-switch-command",
+      "category": "code_switching",
+      "condition": "clean",
       "transcript": "कैनोपी, Chrome खोलो।",
       "context": {},
       "expected": {"kind": "desktop_command", "language": "hi", "reason": "desktop_command", "payload": "Chrome खोलो।"}
+    },
+    {
+      "id": "hi-conversational-stop-false-positive",
+      "category": "false_positive",
+      "condition": "clean",
+      "transcript": "उसने कहा रुको।",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hi", "reason": "voice_gate_closed", "payload": null}
+    },
+    {
+      "id": "hi-noisy-command",
+      "category": "noisy_transcript",
+      "condition": "noisy",
+      "transcript": "कैनोपी, [noise] नोट्स खोलो।",
+      "context": {},
+      "expected": {"kind": "written_confirmation", "language": "hi", "reason": "uncertain_transcript", "payload": null}
     }
   ]
 }

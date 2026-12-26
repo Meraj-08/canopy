@@ -24,6 +24,22 @@ def load_fixture(language: str) -> dict:
 
 
 class VoiceLanguageQualificationTests(unittest.TestCase):
+    def test_standalone_corpus_requires_independent_language_acceptance_coverage(self):
+        corpus = load_fixture("corpus")
+        self.assertEqual(corpus["schema"], "canopy.offline-language-acceptance.v1")
+        self.assertEqual(corpus["evidence_class"], "offline_transcript")
+        self.assertFalse(corpus["real_speakers_tested"])
+        self.assertEqual(corpus["required_languages"], ["en", "hi", "hinglish"])
+        required = set(corpus["required_categories_per_language"])
+        observed_languages = []
+        for fixture_name in corpus["fixtures"]:
+            fixture = json.loads((FIXTURES / fixture_name).read_text(encoding="utf-8"))
+            observed_languages.append(fixture["language"])
+            categories = {case["category"] for case in fixture["cases"]}
+            self.assertTrue(required <= categories, fixture_name)
+            self.assertEqual({case["condition"] for case in fixture["cases"]}, {"clean", "noisy"})
+        self.assertEqual(observed_languages, corpus["required_languages"])
+
     def test_independent_language_fixtures_use_only_offline_transcripts(self):
         identifiers: set[str] = set()
         for language in ("english", "hindi", "hinglish"):
@@ -48,6 +64,18 @@ class VoiceLanguageQualificationTests(unittest.TestCase):
                     self.assertEqual(intent.language, expected["language"])
                     self.assertEqual(intent.reason, expected["reason"])
                     self.assertEqual(intent.payload, expected["payload"])
+
+    def test_noise_and_conversational_stop_never_route_to_execution(self):
+        for fixture_name in ("english", "hindi", "hinglish"):
+            fixture = load_fixture(fixture_name)
+            for case in fixture["cases"]:
+                if case["category"] not in {"noisy_transcript", "false_positive"}:
+                    continue
+                with self.subTest(case=case["id"]):
+                    context = VoiceContext(evidence=CLEAR_EVIDENCE, **case["context"])
+                    intent = classify_utterance(case["transcript"], context)
+                    self.assertEqual(intent.kind.value, "written_confirmation")
+                    self.assertIsNone(intent.payload)
 
     def test_offline_language_rows_can_regress_but_cannot_qualify_speakers(self):
         rows = []
