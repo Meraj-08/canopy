@@ -11,6 +11,20 @@ struct GeneralActionTests {
         var answer = true
         var current = true
         var ready = true
+        var windows = [1, 2]
+        var focused: Int? = 1
+        var main: Int? = 1
+        var behind = false
+        var owner: pid_t? = 42
+        var document = "fixture"
+        var opening = GeneralAction.WindowOpening<Int>(nil)
+        var onEffect: () -> Void = {}
+        @MainActor func grounded() -> Bool {
+            let valid = GeneralAction.matchesWindow(1, windows: windows, focused: focused, main: main,
+                                        behind: behind, owner: owner, pid: 42,
+                                        document: document, observedDocument: "fixture")
+            return opening.grounded(valid ? windows : nil)
+        }
         var requireVerification = false
         var risk = ActionRisk.run
         var effect = GeneralAction.Effect.none
@@ -37,19 +51,113 @@ struct GeneralActionTests {
         return gate
     }
 
-    private func run(_ app: App, review: String? = nil, expires: Double = 60, approvals: Bool = true,
+    private func run(_ app: App, kind: String = "ax_press", review: String? = nil, expires: Double = 60, approvals: Bool = true,
                      gate: LiveExecutionAuthority? = nil) async throws -> DesktopResult {
         let gate = try gate ?? self.gate()
-        let action = try action(review: review, expires: expires)
+        let action = try action(kind: kind, review: review, expires: expires)
         let revision = try #require(gate.activeRevision)
         try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
         let result = await GeneralAction.perform(action, authority: gate, risk: app.risk,
             confirm: approvals ? { app.asked.append($0); app.onAsk(); return app.answer } : nil,
             current: { app.current }, recheck: { app.risk },
             ready: { app.onReady(); return app.ready }, requireVerification: app.requireVerification,
-            write: { app.writes += 1; app.onWrite(); return app.delivery }, effect: { app.effect },
+            grounded: app.grounded, openedWindow: {
+                guard let focused = app.focused else { return false }
+                return app.opening.opened(focused, in: app.windows)
+            },
+            write: { app.writes += 1; app.onWrite(); return app.delivery },
+            effect: { app.onEffect(); return app.effect },
             evidence: "Pressed.", timing: .init(settle: .milliseconds(60), interval: .milliseconds(10)))
         return gate.endCommand(result)
+    }
+
+    @Test func staleOrAmbiguousWindowAfterApprovalNeverWrites() async throws {
+        let changes: [(App) -> Void] = [
+            { $0.windows = [2] }, { $0.windows = [1, 1] }, { $0.windows = [] },
+            { $0.focused = 2 }, { $0.main = 2 }, { $0.focused = nil },
+            { $0.behind = true; $0.focused = nil },
+            { $0.owner = 99 }, { $0.owner = nil }, { $0.document = "replacement" }
+        ]
+        for change in changes {
+            let app = App()
+            app.risk = .ask("Review fixture")
+            app.onReady = { [unowned app] in change(app) }
+            let result = try await run(app)
+            #expect(app.asked.count == 1 && app.writes == 0)
+            #expect(result.dispatchCertainty == .notSent && !result.retryable)
+        }
+    }
+
+    @Test func soleBackgroundMainWindowCanProveItsOwnEffect() async throws {
+        let app = App()
+        app.behind = true
+        app.windows = [1]
+        app.focused = nil
+        app.effect = .verified("Fixture matched")
+        let result = try await run(app)
+        #expect(app.writes == 1 && result.verified)
+    }
+
+    @Test(arguments: [false, true])
+    func matchingEffectAcrossWindowSwitchIsUncertain(duringRead: Bool) async throws {
+        let app = App()
+        app.effect = .verified("Fixture matched")
+        var reads = 0
+        app.onWrite = { [unowned app] in if !duringRead { app.focused = 2 } }
+        app.onEffect = { [unowned app] in reads += 1; app.focused = 2 }
+        let result = try await run(app)
+        #expect(reads == (duringRead ? 1 : 0))
+        #expect(app.writes == 1 && !result.ok && !result.verified && !result.retryable)
+        #expect(result.dispatchCertainty == .possiblySent && result.evidence.isEmpty)
+    }
+
+    private func fileItem(_ bundle: String, _ label: String) -> RiskControl {
+        var item = RiskControl(role: "AXMenuItem", label: label, bundle: bundle, surface: .menu)
+        item.menuBar = "File"
+        return item
+    }
+
+    @Test func onlyExactTopLevelWindowCommandsQualify() {
+        #expect(GeneralAction.WindowCommand(fileItem("com.apple.TextEdit", "New")) == .textEdit)
+        #expect(GeneralAction.WindowCommand(fileItem("com.apple.mail", "New Message")) == .mail)
+        #expect(GeneralAction.WindowCommand(fileItem("com.apple.finder", "New Finder Window")) == .finder)
+        #expect(GeneralAction.WindowCommand(fileItem("com.apple.finder", "New Tab")) == nil)
+        #expect(GeneralAction.WindowCommand(fileItem("com.example", "New")) == nil)
+        var nested = fileItem("com.apple.TextEdit", "New")
+        nested.menuParents = ["Templates"]
+        #expect(GeneralAction.WindowCommand(nested) == nil)
+    }
+
+    @Test(arguments: ["press", "menu"])
+    func windowAddedWhileAskingIsAlreadyInBaseline(kind: String) async throws {
+        let app = App()
+        app.opening = .init(fileItem("com.apple.TextEdit", "New"))
+        app.risk = .ask("Review fixture")
+        app.onAsk = { [unowned app] in app.windows.append(3) }
+        app.onReady = { [unowned app] in app.windows.append(4) }
+        app.onWrite = { [unowned app] in app.focused = 3 }
+        let result = try await run(app, kind: kind)
+        #expect(app.opening.before == [1, 2, 3, 4])
+        #expect(app.writes == 1 && result.dispatchCertainty == .possiblySent && !result.retryable)
+    }
+
+    @Test func ambiguousAdditionsCannotEstablishANewWindow() {
+        var opening = GeneralAction.WindowOpening<Int>(fileItem("com.apple.mail", "New Message"))
+        let initial = opening.grounded([1])
+        let readback = opening.grounded([1, 2])
+        #expect(initial && readback)
+        #expect(opening.before == [1])
+        #expect(!opening.opened(2, in: [1, 2, 3]))
+    }
+
+    @Test(arguments: ["press", "menu"])
+    func expectedNewWindowOnlyReportsDispatch(kind: String) async throws {
+        let app = App()
+        app.opening = .init(fileItem("com.apple.finder", "New Finder Window"))
+        app.onWrite = { [unowned app] in app.windows.append(3); app.focused = 3 }
+        app.effect = .verified("Unrelated editor")
+        let result = try await run(app, kind: kind)
+        #expect(app.writes == 1 && !result.verified && result.dispatchCertainty == .dispatched)
     }
 
     @Test func stopDuringPressIdentityScanDoesNotAskOrRetry() async throws {

@@ -64,6 +64,52 @@ package struct ActionConfirmation: Equatable, Sendable {
 /// One input with a native risk decision. The only repetition here is reading.
 @MainActor
 enum GeneralAction {
+    /// A window title or a matching bundle cannot disambiguate two documents.
+    /// Only an inactive app may lack focus, and then its sole window must be main.
+    static func matchesWindow<Window: Equatable>(
+        _ expected: Window, windows: [Window]?, focused: Window?, main: Window?,
+        behind: Bool, owner: pid_t?, pid: pid_t, document: String, observedDocument: String
+    ) -> Bool {
+        guard owner == pid, document.utf8.elementsEqual(observedDocument.utf8),
+              let windows, windows.filter({ $0 == expected }).count == 1,
+              main == nil || main == expected else { return false }
+        if let focused { return focused == expected }
+        return behind && windows.count == 1 && main == expected
+    }
+
+    enum WindowCommand {
+        case textEdit, mail, finder
+
+        init?(_ item: RiskControl?) {
+            guard let item, item.surface == .menu, item.role == "AXMenuItem",
+                  item.menuParents.isEmpty, item.menuBar == "File" else { return nil }
+            if QuietMenu.isNewTextEditDocument(item) { self = .textEdit }
+            else if QuietMenu.isNewMailMessage(item) { self = .mail }
+            else if item.bundle == "com.apple.finder", item.label == "New Finder Window" { self = .finder }
+            else { return nil }
+        }
+    }
+
+    struct WindowOpening<Window: Equatable> {
+        let command: WindowCommand?
+        private(set) var before: [Window]?
+
+        init(_ item: RiskControl?) { command = WindowCommand(item) }
+
+        /// perform first calls grounded at the final pre-write check. Freeze
+        /// that membership snapshot across every subsequent readback.
+        mutating func grounded(_ windows: [Window]?) -> Bool {
+            guard let windows else { return false }
+            if command != nil, before == nil { before = windows }
+            return true
+        }
+
+        func opened(_ focused: Window, in windows: [Window]) -> Bool {
+            guard let before else { return false }
+            return windows.filter { !before.contains($0) } == [focused]
+        }
+    }
+
     enum Delivery: Equatable {
         case delivered
         /// The app may or may not have received the input.
@@ -175,6 +221,7 @@ enum GeneralAction {
                         confirm: ((String) async -> Bool)?, identity: Identity? = nil,
                         current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
                         ready: () -> Bool = { true }, requireVerification: Bool = false,
+                        grounded: () -> Bool = { true }, openedWindow: () -> Bool = { false },
                         write: () async -> Delivery, effect: () -> Effect,
                         evidence: String, timing: Timing = .init()) async -> DesktopResult {
         guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite, current() else {
@@ -243,7 +290,7 @@ enum GeneralAction {
         }
         // The layer scan can take hundreds of milliseconds. Re-read the risk
         // and check focus, label and hit target after it, immediately before commit.
-        guard ready(), recheck() == risk, current() else {
+        guard ready(), recheck() == risk, current(), grounded() else {
             return .refused("The window changed before the action. Nothing was sent.", refresh: !asked)
         }
         guard let permit = action.permit, permit.cmdID == action.id,
@@ -258,7 +305,15 @@ enum GeneralAction {
         var changed = false
         var response: Double?
         while !Task.isCancelled, authority.activeRevision == turn {
-            let seen = effect()
+            // AX reads can block while the user switches documents. Never use
+            // evidence spanning a lost binding, even if focus comes back later.
+            let seen = grounded() ? effect() : nil
+            guard let seen, grounded() else {
+                if delivery == .delivered, !requireVerification, openedWindow() {
+                    return .dispatched(evidence + " Window changed. The result is not verified.", changed: true)
+                }
+                return .failure("The target window changed after input. Check the app before continuing.")
+            }
             if seen != .none, response == nil { response = (ContinuousClock.now - written) / .milliseconds(1) }
             switch seen {
             case .verified(let proof):
