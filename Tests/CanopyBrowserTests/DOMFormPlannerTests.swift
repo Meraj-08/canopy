@@ -156,6 +156,37 @@ struct DOMFormPlannerTests {
         #expect(try await state(page).contains("|0|"))
     }
 
+    @Test(arguments: ["action", "method"])
+    func shadowedFormDestination(_ attribute: String) async throws {
+        let page = try await open("""
+        <script>
+          c.form.insertAdjacentHTML('beforeend', '<input name=action><input name=method>');
+          window.changeTarget = () => c.form.setAttribute('\(attribute)', '\(attribute == "action" ? "/changed" : "post")');
+        </script>
+        """)
+        defer { page.reset() }
+        let view = try #require(page.page)
+        let shadowed = try await view.evaluateJavaScript(
+            "c.form.action instanceof HTMLInputElement && c.form.method instanceof HTMLInputElement")
+        try #require(shadowed as? Bool == true)
+        try await refuse(page, "submit the form")
+        let planner = try planner
+        let request = #"fill "City" with "Pune""#
+        await #expect(throws: DOMFormError.changed) {
+            _ = try await planner.execute(request, on: page, expectedURL: url) { _ in
+                _ = try? await view.evaluateJavaScript("changeTarget();0")
+                return true
+            }
+        }
+        #expect(try await state(page) == "original|false|Japan|0|")
+
+        _ = try await view.evaluateJavaScript("c.form.removeAttribute('\(attribute)');c.onchange=changeTarget;0")
+        await #expect(throws: DOMFormError.unverified([1])) {
+            _ = try await planner.execute(request, on: page, expectedURL: url) { _ in true }
+        }
+        #expect(try await state(page) == "Pune|false|Japan|1|")
+    }
+
     @Test func revokedAuthorizationPreventsDispatch() async throws {
         let page = try await open()
         defer { page.reset() }

@@ -76,10 +76,14 @@ extension BrowserPage {
       if (!set) return '';
       return clean(set.getAttribute('aria-label')) || textOf(set.querySelector(':scope > legend'));
     };
+    // Named controls can shadow form.action and form.method even in an isolated world.
+    const actionOf = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'action').get;
+    const methodOf = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'method').get;
     // Compare edits and option destinations inside the isolated world. Never export values.
     const identity = e => JSON.stringify([kindOf(e), labelOf(e), groupOf(e), e.type, e.name, e.id,
       e.getAttribute('autocomplete'), e.placeholder, e.title, e.getAttribute('aria-description'),
-      e.required, e.getAttribute('aria-required'), locked(e), e.form?.action, e.form?.method,
+      e.required, e.getAttribute('aria-required'), locked(e),
+      e.form ? [actionOf.call(e.form), methodOf.call(e.form)] : null,
       e instanceof HTMLSelectElement ? Array.from(e.options, o => [o.label, o.value, o.matches(':disabled')]) : null]);
     const state = e => JSON.stringify([e.value, e.checked, e.selectedIndex]);
     const previous = globalThis.canopyForm;
