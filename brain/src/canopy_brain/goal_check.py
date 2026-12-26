@@ -1358,13 +1358,19 @@ def advance_step(steps: list[dict], row: dict, index: int, *, edit: FieldEdit | 
             matched = (row["action"] in _WRITES and row["evidence"] == _DOCUMENT_EVIDENCE[row["action"]]
                        and index in row.get("matched_steps", ()))
         else:
-            matched = (row["action"] in ("ax_press", "click") and index in row.get("matched_steps", ())
-                       and row["evidence"] in {"AX tab selected", "AX section collapsed", "AX section expanded",
-                                               "AX control changed from 0 to 1", "AX control changed from 1 to 0",
-                                               "AX button title changed to its inverse",
-                                               "AX new item editor focused",
-                                               "AX selection opened matching note",
-                                               "AX page URL matched"})
+            # Native field presses verify the exact focused control. A tab
+            # request needs selection even if a field shares its label.
+            if part.casefold().startswith("select tab "):
+                effect = row["evidence"] == "AX tab selected"
+            else:
+                effect = row["evidence"] in {
+                    "AX focus matched", "AX tab selected", "AX section collapsed", "AX section expanded",
+                    "AX control changed from 0 to 1", "AX control changed from 1 to 0",
+                    "AX button title changed to its inverse", "AX new item editor focused",
+                    "AX selection opened matching note", "AX page URL matched",
+                }
+            matched = (effect and row["action"] in ("ax_press", "click")
+                       and index in row.get("matched_steps", ()))
     elif re.fullmatch(rf"(?:maximize|minimize) ({_APP})", part, re.I):
         matched = part.casefold() == f"{row['action']} {app}".casefold()
     elif match := re.fullmatch(rf"(?:move|place|snap) ({_APP}|it) (?:to (?:the )?)?(left|right|center)", part, re.I):

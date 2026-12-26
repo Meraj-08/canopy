@@ -50,6 +50,28 @@ class AutonomousPlanningTests(GeneralActFixture):
             self.assertIsNone(gap.clause)
         self.assertFalse(self.commands)
 
+    async def test_field_click_and_press_advance_on_exact_native_focus(self):
+        search = button(1, "Search", "AXTextField")
+        city = button(2, "City", "AXTextField")
+        self.s.update_elements([search, city])
+        task = await self.run_goal(
+            ["click #1", "ax_press #2", 'done "checked"', "complete"],
+            [(verified("AX focus matched"), [button(1, "Search", "AXTextField", focused=True), city]),
+             (verified("AX focus matched"), [search, button(2, "City", "AXTextField", focused=True)])],
+            'Click "Search" then press "City"')
+        self.assertEqual(self.prompts[1]["verified_goal_steps_1_based"], [1])
+        self.assertEqual(self.prompts[2]["verified_goal_steps_1_based"], [1, 2])
+        self.assertEqual(task["status"], "completed", task)
+
+    async def test_field_focus_cannot_verify_tab_or_unmatched_press(self):
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        for action in ("click", "ax_press"):
+            row = dict(action=action, before=self.s.active_app, after=self.s.active_app,
+                       evidence="AX focus matched", matched_steps=[0])
+            self.assertFalse((await verify_goal(self.s, 'Select tab "Search"', [row], {}))[0])
+            self.assertFalse((await verify_goal(self.s, 'Click "Search"', [dict(row, matched_steps=[])], {}))[0])
+        self.s.router.stream_plan.assert_not_awaited()
+
     async def test_wrong_control_fails_before_reviewer(self):
         self.s.update_elements([button(7, "Birch", "AXTab")])
         task = await self.run_goal(["ax_press #7"] * 3, [], 'Select tab "Larch"')
