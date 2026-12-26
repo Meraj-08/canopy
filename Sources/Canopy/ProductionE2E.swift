@@ -93,6 +93,15 @@ struct ProductionE2EEvidence: Codable, Equatable {
             disposableTokenObserved && configuredPlannerObserved && modelTurnObserved && fixtureSignals.isEmpty
     }
 
+    static func completedModelTurn(usedModel: Bool, state: TaskState, blocker: Blocker?) -> Bool {
+        guard usedModel, blocker == nil, case .ended(let end) = state else { return false }
+        switch end {
+        case .reply, .checked: return true
+        case .sentNotChecked, .partly, .mayHaveChanged, .notPossible, .question,
+             .stopped, .takenOver, .paused, .needsWholeRequest: return false
+        }
+    }
+
     mutating func observeRuntime(
         microphoneActive: Bool,
         microphoneDriver observedMicrophoneDriver: String,
@@ -174,8 +183,12 @@ final class ProductionE2ERunner {
                 evidence.disposableTokenObserved = evidence.disposableTokenObserved ||
                     session.lastGoalText.range(of: configuration.disposableToken, options: .caseInsensitive) != nil
                 evidence.configuredPlannerObserved = evidence.configuredPlannerObserved || !session.connectedProviders.isEmpty
-                if evidence.disposableTokenObserved, session.taskView.usedModel,
-                   case .ended = session.taskState {
+                if evidence.disposableTokenObserved,
+                   ProductionE2EEvidence.completedModelTurn(
+                       usedModel: session.taskView.usedModel,
+                       state: session.taskState,
+                       blocker: session.blocker
+                   ) {
                     evidence.modelTurnObserved = true
                 }
                 if evidence.realMicrophoneStarted && evidence.realScreenFrameCaptured && evidence.disposableTokenObserved &&

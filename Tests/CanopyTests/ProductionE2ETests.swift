@@ -1,3 +1,4 @@
+import CanopyBrainClient
 import Foundation
 import Testing
 @testable import Canopy
@@ -126,6 +127,38 @@ struct ProductionE2ETests {
         )
         #expect(evidence.fixtureSignals == ["microphone-driver:offline-submitted"])
         #expect(evidence.provenance == "fixture")
+    }
+
+    @Test func modelTurnRequiresSuccessfulUnblockedCompletion() {
+        #expect(ProductionE2EEvidence.completedModelTurn(
+            usedModel: true, state: .ended(.reply("Done")), blocker: nil
+        ))
+        #expect(ProductionE2EEvidence.completedModelTurn(
+            usedModel: true, state: .ended(.checked("Verified")), blocker: nil
+        ))
+
+        let failures: [(TaskState, Blocker?)] = [
+            (.ended(.reply("No model")), .noModel),
+            (.ended(.reply("Retired")), .modelRetired("Retired model")),
+            (.ended(.stopped), nil),
+            (.ended(.notPossible("Could not complete")), nil),
+            (.ended(.mayHaveChanged), nil),
+            (.ended(.partly), nil),
+            (.ended(.sentNotChecked), nil),
+            (.ended(.question("Which one?")), nil),
+            (.ended(.takenOver), nil),
+            (.ended(.paused(until: Date(timeIntervalSince1970: 1))), nil),
+            (.ended(.needsWholeRequest(pending: "finish this")), nil),
+            (.working, nil),
+        ]
+        for (state, blocker) in failures {
+            #expect(!ProductionE2EEvidence.completedModelTurn(
+                usedModel: true, state: state, blocker: blocker
+            ))
+        }
+        #expect(!ProductionE2EEvidence.completedModelTurn(
+            usedModel: false, state: .ended(.reply("Done")), blocker: nil
+        ))
     }
 
     private func pendingEvidence() -> ProductionE2EEvidence {
