@@ -133,7 +133,7 @@ struct LiveViewSessionTests {
 
     @Test func itIsOfferedOnlyForAnOpenAIModelThatMayGetPictures() throws {
         try withSession(running: false) { session in
-            func choose(_ chain: String, online: Bool = true) {
+            @MainActor func choose(_ chain: String, online: Bool = true) {
                 #expect(session.preferences.update { $0.localOnly = true; $0.providerChain = chain })
                 if online { #expect(session.preferences.update { $0.localOnly = false }) }
             }
