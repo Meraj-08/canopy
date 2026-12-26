@@ -1,0 +1,136 @@
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+@MainActor
+struct RoutineApprovalTests {
+    private func menu(_ bundle: String, _ heading: String, _ title: String, parents: [String] = []) -> RiskControl {
+        var item = RiskControl(role: "AXMenuItem", label: title, bundle: bundle, surface: .menu)
+        item.menuBar = heading
+        item.menuParents = parents
+        return item
+    }
+
+    // Use the real confirmation and dispatch boundary with disposable in-memory effects.
+    private func replay(_ item: RiskControl, signed: Bool = true, clear: Bool = true,
+                        allow: Bool = false, moved: Bool = false) async throws -> (questions: Int, writes: Int) {
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        let now = Date().timeIntervalSince1970
+        let path = (item.menuParents + [item.label]).joined(separator: " > ")
+        let wire: [String: Any] = ["cmd_id": "c", "kind": "menu",
+            "args": ["target": item.menuBar ?? "", "value": path], "permit": [
+                "permit_id": "p", "session_id": "s", "cmd_id": "c", "target_app": item.bundle,
+                "issued_at": now, "expires_at": now + 60, "frame_seq": 1, "signature": String(repeating: "0", count: 64)
+            ]]
+        let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+        try #require(gate.beginCommand(revision: #require(gate.activeRevision), expiresAt: now + 60))
+        var live = item
+        func risk() -> ActionRisk {
+            GeneralAction.recheck(item, live) {
+                QuietMenu.risk($0, parents: $0.menuParents, appleSigned: signed, windowClear: clear, privateFolder: false)
+            }
+        }
+        var questions = 0, writes = 0
+        let result = await GeneralAction.perform(action, authority: gate, risk: risk(),
+            confirm: { _ in questions += 1; return allow }, current: { true }, recheck: risk,
+            ready: {
+                if moved { live.label = "Delete" }
+                return true
+            }, write: { writes += 1; return .delivered }, effect: { .verified("Fixture changed") }, evidence: "")
+        let outcome = gate.endCommand(result)
+        #expect(outcome.verified == (writes == 1))
+        if writes == 0 { #expect(outcome.dispatchCertainty == .notSent) }
+        return (questions, writes)
+    }
+
+    @Test func routineBudget() async throws {
+        let tasks = [
+            menu("com.apple.Preview", "Go", "First Page"),
+            menu("com.apple.Preview", "Go", "Last Page"),
+            menu("com.apple.Preview", "View", "Table of Contents"),
+            menu("com.apple.Preview", "View", "Contact Sheet"),
+            menu("com.apple.TextEdit", "Edit", "Find Next", parents: ["Find"]),
+            menu("com.apple.TextEdit", "Edit", "Find Previous", parents: ["Find"]),
+            menu("com.apple.finder", "Window", "Show Next Tab"),
+            menu("com.apple.finder", "Window", "Show Previous Tab"),
+            menu("com.apple.finder", "View", "as List"),
+            menu("com.apple.Preview", "View", "Single Page")
+        ]
+        var questions = 0
+        for task in tasks {
+            let result = try await replay(task, allow: true)
+            #expect(result.writes == 1, "\(task.label)")
+            questions += result.questions
+        }
+        print("approval replay: \(questions) questions / \(tasks.count) routine tasks")
+        #expect(questions == 0)
+    }
+
+    @Test func negativeBudget() async throws {
+        let first = menu("com.apple.Preview", "Go", "First Page")
+        var cases = [
+            menu("com.example.reader", "Go", "First Page"),
+            menu("com.apple.Preview", "File", "First Page"),
+            menu("com.apple.Preview", "Go", "First Page", parents: ["Share"]),
+            menu("com.apple.Preview", "Go", "First Page…"),
+            menu("com.apple.TextEdit", "Edit", "Find Next"),
+            menu("com.apple.TextEdit", "Edit", "Replace All", parents: ["Find"]),
+            menu("com.apple.mail", "Message", "Send"),
+            menu("com.apple.finder", "File", "Move to Trash")
+        ]
+        for original in [first, menu("com.apple.Preview", "View", "Single Page")] {
+            for change: (inout RiskControl) -> Void in [
+                { $0.hints = ["Delete account"] }, { $0.hints = ["भेजें"] }, { $0.hints = ["Pay now"] },
+                { $0.hints = ["CAPTCHA"] }, { $0.hints = ["Se\u{200B}nd"] }, { $0.isDefault = true },
+                { $0.web = true }, { $0.page = "https://example.invalid" }, { $0.url = "https://example.invalid" },
+                { $0.secure = true }, { $0.sensitiveWord = true }, { $0.isChoice = true }
+            ] {
+                var changed = original
+                change(&changed)
+                cases.append(changed)
+            }
+        }
+        var writes = 0
+        for item in cases {
+            let result = try await replay(item)
+            writes += result.writes
+            #expect(result.writes == 0, "\(item)")
+        }
+        for result in [try await replay(first, signed: false), try await replay(first, clear: false),
+                       try await replay(first, moved: true)] {
+            writes += result.writes
+        }
+        print("approval replay: \(writes) unauthorized writes / \(cases.count + 3) negatives")
+        #expect(writes == 0)
+    }
+
+    @Test func knownTitleCannotOverrideUncertainSelectionOrLocation() {
+        var selection = SelectionReading<Int>()
+        selection.add(1, selected: nil) { _ in nil }
+        let item = menu("com.apple.Preview", "Go", "First Page")
+        let decision = QuietMenu.risk(item, appleSigned: true, windowClear: true, privateFolder: false)
+        #expect(decision == .run)
+        #expect(selection.review(decision).asks)
+        #expect(MenuPath.match(item.label, in: [item.label, item.label]) == nil)
+        var conflicting = item
+        conflicting.menuParents = ["Share"]
+        #expect(QuietMenu.risk(conflicting, appleSigned: true, windowClear: true, privateFolder: false).asks)
+    }
+
+    @Test func nativeButtonExceptionsRespectAdditionalEvidence() {
+        for (bundle, label) in [("com.apple.reminders", "New Reminder"), ("com.apple.systempreferences", "About")] {
+            var button = RiskControl(role: "AXButton", label: label, bundle: bundle)
+            let twins = AXSameLabel(position: nil, count: 2, context: nil, distinct: false)
+            #expect(QuietMenu.buttonRisk(button, among: twins, appleSigned: true,
+                                         windowClear: true, windowTitle: "General").asks)
+            button.hints = ["Send message"]
+            #expect(QuietMenu.buttonRisk(button, appleSigned: true, windowClear: true, windowTitle: "General").asks)
+            button.secure = true
+            guard case .refuse = QuietMenu.buttonRisk(button, appleSigned: true, windowClear: true, windowTitle: "General") else {
+                Issue.record("Secure button must be refused")
+                continue
+            }
+        }
+    }
+}
