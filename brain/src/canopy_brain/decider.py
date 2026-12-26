@@ -17,7 +17,7 @@ import httpx
 from .commands import CommandKind
 from .decision_adapters import DecisionConfig, Question, RiskChoice, ask
 from .egress import EgressPolicy
-from .guardrails import PrivacyShieldScrubber, normalize_obfuscated_text
+from .guardrails import PrivacyShieldScrubber, PromptInjectionGuard, normalize_obfuscated_text
 from .multilingual import correction_date, is_urgent_stop
 from .providers import BudgetExceededError, BudgetGuard, SharingOffError
 from .risk_words import HighRiskTextMatcher, matches_action_or_shell_risk
@@ -122,6 +122,8 @@ def _projection(kind: DecisionKind, context: dict, privacy: PrivacyShield) -> st
 
     if privacy.scrub_area("\n".join(fields.values()))[1]:
         raise ValueError("Private decision input")
+    if PromptInjectionGuard().scan_fragments(list(fields.values()))[0]:
+        raise ValueError("Input poses as instructions")  # Answered with caution, never asked.
     for text in fields.values():
         if len(text) > 1024 or not text.isprintable():
             raise ValueError("Unbounded or non-text input")

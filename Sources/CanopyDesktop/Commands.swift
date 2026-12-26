@@ -53,6 +53,7 @@ public enum MacApp: String, CaseIterable, Sendable {
         case .chrome: "com.google.Chrome"
         case .calendar: "com.apple.iCal"
         case .finder: "com.apple.finder"
+        case .mail: "com.apple.mail"
         case .clock: "com.apple.clock"
         case .music: "com.apple.Music"
         case .numbers: "com.apple.iWork.Numbers"
