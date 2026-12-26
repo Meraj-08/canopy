@@ -45,7 +45,7 @@ class AgentClient:
     async def observe(self, task: UUID, view="task"):
         return await self._server._dispatch_tool("canopy_observe", dict(task_id=str(task), view=view))
 
-    async def run(self, run_id: UUID, goals, verify, *, timeout=900):
+    async def run(self, run_id: UUID, goals, verify, *, timeout=900, observe_view=None, on_observation=None):
         """Sequential goals with a single deadline, idempotent submissions and no auto-approval."""
         if self._busy:
             raise RuntimeError("Already running")
@@ -56,22 +56,58 @@ class AgentClient:
         goals = tuple(goals)
         if any(not isinstance(g, str) or not g.strip() for g in goals):
             raise ValueError("Invalid goal")
+        if observe_view is not None and (observe_view not in ("task", "window") or not callable(on_observation)):
+            raise ValueError("Invalid observation request")
         self._busy = True
         self.current = None
         completed = []
         try:
-            async with asyncio.timeout(timeout):
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout
+            async with asyncio.timeout_at(deadline):
                 for index, text in enumerate(goals):
                     self.current = await self._call("run_task", text=text, request_id=f"{run_id}:{index}")
+                    observed = False
                     while self.current.status in {"admitted", "dispatching"}:
+                        if observe_view and not observed and self.current.status == "dispatching":
+                            observation = await self.observe(self.current.task, observe_view)
+                            on_observation(observation)
+                            observed = True
                         await asyncio.sleep(0.5)
                         self.current = await self.status(self.current.task)
                     if self.current.status != "finished" or await verify(index, self.current) is not True:
                         raise RuntimeError("Destination verification required")
+                    if loop.time() >= deadline:
+                        raise TimeoutError
                     completed.append(self.current)
             return tuple(completed)
         finally:
             self._busy = False
+
+
+async def terminal_line(prompt):
+    """Read a canonical terminal line without leaving a blocked thread on timeout."""
+    import os
+    import sys
+
+    print(prompt, end="", flush=True)
+    loop = asyncio.get_running_loop()
+    fd = sys.stdin.fileno()
+    ready = loop.create_future()
+
+    def readable():
+        if not ready.done():
+            ready.set_result(None)
+
+    loop.add_reader(fd, readable)
+    try:
+        await ready
+        raw = os.read(fd, 16385)
+        if not raw.endswith(b"\n") or len(raw) > 16384:
+            raise EOFError
+        return raw[:-1].decode()
+    finally:
+        loop.remove_reader(fd)
 
 
 async def command(client, args):
@@ -82,21 +118,22 @@ async def command(client, args):
     if args.operation == "run":
         if not sys.stdin.isatty():
             raise PermissionError("Run requires an interactive verifier")
-        goals = json.loads(input("Goals as a JSON array: "))
+        goals = json.loads(await terminal_line("Goals as a JSON array: "))
 
         async def verify(index, receipt):
             print(f"Goal {index+1} finished ({receipt.task}). Inspect its destination.")
-            return input("Type verified to confirm the result: ") == "verified"
+            return await terminal_line("Type verified to confirm the result: ") == "verified"
 
         try:
-            receipts = await client.run(args.id, goals, verify)
+            receipts = await client.run(
+                args.id, goals, verify, observe_view=args.view,
+                on_observation=lambda data: print(json.dumps({"untrusted_observation": data}), flush=True),
+            )
         except (TimeoutError, asyncio.CancelledError):
             if client.current:
                 print(f"Check native task {client.current.task} before retrying.", file=sys.stderr)
             raise
         return {"verified": len(receipts)}
-    if args.operation == "observe":
-        return await client.observe(args.id, args.view)
     receipt = await (client.status(args.id) if args.operation == "status" else client.stop(args.id))
     return {"task_id": str(receipt.task), "status": receipt.status}
 
@@ -107,10 +144,12 @@ def main():
     import os
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=["run", "status", "observe", "stop"])
+    parser.add_argument("operation", choices=["run", "status", "stop"])
     parser.add_argument("id", type=UUID, help="Stable run UUID for run, otherwise native task UUID")
-    parser.add_argument("--view", choices=["task", "window"], default="task")
+    parser.add_argument("--view", choices=["task", "window"], help="Observe once per dispatching task during run")
     args = parser.parse_args()
+    if args.view and args.operation != "run":
+        parser.error("--view requires run")
     token = os.environ.get("CANOPY_MCP_TOKEN")
     if not token:
         parser.error("Pair with Canopy before requesting a task")

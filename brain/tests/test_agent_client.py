@@ -47,15 +47,55 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         from canopy_brain.agent_client import command
 
         client = AgentClient(token="fixture")
-        args = Namespace(operation="run", id=uuid4())
+        args = Namespace(operation="run", id=uuid4(), view=None)
         owner = client._server._read_owner = AsyncMock(return_value=dict(task_id=str(uuid4()), status="finished"))
         with patch("sys.stdin.isatty", return_value=False):
             with self.assertRaises(PermissionError):
                 await command(client, args)
         owner.assert_not_awaited()
         with patch("sys.stdin.isatty", return_value=True), patch("builtins.print"), patch(
-            "builtins.input", side_effect=['["Arrange", "Edit"]', "no"]
+            "canopy_brain.agent_client.terminal_line", side_effect=['["Arrange", "Edit"]', "no"]
         ):
             with self.assertRaises(RuntimeError):
                 await command(client, args)
         self.assertEqual(owner.await_count, 1)
+
+    async def test_same_process_observation_during_dispatch(self):
+        from unittest.mock import patch
+        client = AgentClient(token="fixture")
+        task = uuid4()
+        owner = client._server._read_owner = AsyncMock(side_effect=[
+            dict(task_id=str(task), status="dispatching"),
+            dict(task_id=str(task), observation_version=1, steps=[], result=None),
+            dict(task_id=str(task), status="finished")])
+        received = []
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            await client.run(uuid4(), ["Edit"], AsyncMock(return_value=True),
+                             observe_view="task", on_observation=received.append)
+        self.assertTrue(received[0]["untrusted"])
+        self.assertEqual([c.args[0]["operation"] for c in owner.await_args_list],
+                         ["submit", "observe_task", "status"])
+
+    async def test_verification_cannot_overrun_deadline(self):
+        import time
+        client = AgentClient(token="fixture")
+        client._server._read_owner = AsyncMock(return_value=dict(task_id=str(uuid4()), status="finished"))
+
+        async def late(*args):
+            time.sleep(0.03)
+            return True
+
+        with self.assertRaises(TimeoutError):
+            await client.run(uuid4(), ["Edit"], late, timeout=0.01)
+
+    async def test_input_wait_can_be_cancelled(self):
+        import asyncio
+        import os
+        from unittest.mock import patch
+        from canopy_brain.agent_client import terminal_line
+
+        read, write = os.pipe()
+        with os.fdopen(read) as stream, os.fdopen(write, "w"), patch("sys.stdin", stream), patch("builtins.print"):
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(terminal_line("verify"), 0.02)
+            self.assertFalse(asyncio.get_running_loop().remove_reader(read))
