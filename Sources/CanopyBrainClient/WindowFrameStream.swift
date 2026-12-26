@@ -420,12 +420,21 @@ final class WindowFrameCache: Sendable {
 
     /// Compare both the published frame and the latest observed sample under
     /// one lock. An AX hit test can outlast a frame or race JPEG compression.
-    func matches(_ selection: VisualFrameBinding, now: Double) -> Bool {
+    func matches(_ selection: VisualFrameBinding, now: Double, exactRevision: Bool = false) -> Bool {
         state.withLock {
             guard !$0.stopped, generation == selection.captureGeneration,
                   layoutRevision == selection.layoutRevision, scope == selection.scope,
                   let latest = $0.latest, latest.timestamp >= selection.timestamp,
                   latest.timestamp <= now, now - latest.timestamp <= Self.maxAge else { return false }
+            // Pointing events belong to one publication, even when two samples look identical.
+            // A live cache may start at generation zero. Match it directly under this lock.
+            if exactRevision {
+                guard selection.hasScopedImage, selection.seq != 0, selection.seq == latest.seq,
+                      selection.timestamp == latest.timestamp, selection.imageSizePx == latest.imageSizePx,
+                      latest.display == scope.display, latest.sample.count == 256,
+                      latest.imageSizePx.width.isFinite, latest.imageSizePx.height.isFinite,
+                      latest.imageSizePx.width > 0, latest.imageSizePx.height > 0 else { return false }
+            }
             return latest.sample == selection.sample && $0.observedSample == selection.sample
         }
     }
@@ -1011,11 +1020,11 @@ package final class WindowFrameStream {
         return now.timestamp > selection.timestamp && now.sample != selection.sample
     }
 
-    func matches(_ selection: VisualFrameBinding) -> Bool {
+    func matches(_ selection: VisualFrameBinding, exactRevision: Bool = false) -> Bool {
         guard consentIsCurrent, !closed, pinned == selection.scope,
               generation == selection.captureGeneration, layoutRevision == selection.layoutRevision,
               let cache = output?.cache else { return false }
-        return cache.matches(selection, now: Date().timeIntervalSince1970)
+        return cache.matches(selection, now: Date().timeIntervalSince1970, exactRevision: exactRevision)
     }
 
     package func inspectObservedPixels(_ probe: inout WindowPlanProbe,
