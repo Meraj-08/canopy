@@ -80,12 +80,24 @@ private final class DynamicLoopbackSite: @unchecked Sendable {
             let payload: [String: Any] = ["query": query, "items": items]
             let json = (try? JSONSerialization.data(withJSONObject: payload))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-            return ("200 OK", "application/json", json, 70)
+            // Keep the empty, zero-height results region busy past the DOM quiet period.
+            return ("200 OK", "application/json", json, 450)
         }
 
         switch path {
         case "/":
             return ("200 OK", "text/html", Self.hubHTML, 0)
+        case "/missing":
+            return ("404 Not Found", "text/html", "Missing", 0)
+        case "/fragments":
+            return ("200 OK", "text/html", """
+                <button type="button" onclick="history.pushState(null, '', '#details')">Details</button>
+                <button type="button" onclick="history.pushState(null, '', '#timeline')">Timeline</button>
+                """, 0)
+        case "/static-search":
+            return ("200 OK", "text/html", """
+                <form action="/"><input type="search" name="s"><button type="submit">Search</button></form>
+                """, 0)
         case "/alerts":
             return ("200 OK", "text/html", Self.hubHTML, 0)
         case "/route/metro-express":
@@ -210,6 +222,7 @@ private final class DynamicLoopbackSite: @unchecked Sendable {
 
     <section id="panel-filters" class="hidden">
       <h2>Filter Preferences</h2>
+      <div><h3>Original city</h3>Bengaluru · Standard</div>
       <form id="pref-form" onsubmit="window.submitted = true; document.title='SUBMITTED'; return false">
         <fieldset>
           <legend>Preferences</legend>
@@ -345,6 +358,68 @@ struct BrowserControllerIntegrationTests {
             .deletingLastPathComponent()
     }
 
+    @Test func approvedOpenRecoversAfterHTTPFailure() async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+
+        await #expect(throws: BrowserControllerError.self) {
+            _ = try await controller.open(base.appendingPathComponent("missing"), authorized: { true }) { _ in true }
+        }
+        #expect(site.paths.contains("/missing"))
+        let retry = try await controller.open(base, authorized: { true }) { _ in true }
+        #expect(retry.observation.title == "Transit Hub")
+    }
+
+    @Test func fragmentHistorySupportsObservationAndApprovedBack() async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+
+        let opened = try await controller.open(base.appendingPathComponent("fragments"), authorized: { true }) { _ in true }
+        for label in ["Details", "Timeline"] {
+            let click = try await controller.clickControl(named: label, authorized: { true }) { _ in true }
+            #expect(click.readback.urlChanged)
+            #expect(controller.view.url?.fragment == label.lowercased())
+            #expect(click.observation.origin == opened.observation.origin)
+        }
+        let back = try await controller.goBack(authorized: { true }) { review in
+            review.destinationURL?.fragment == "details"
+        }
+        #expect(back.observation.origin == opened.observation.origin)
+        #expect(controller.view.url?.fragment == "details")
+        _ = try await controller.observe(authorized: { true })
+    }
+
+    @Test func searchWithoutResultsUpdateIsUnverified() async throws {
+        let site = try DynamicLoopbackSite()
+        defer { site.stop() }
+        let base = try await site.start()
+        let window = makeWindow()
+        let controller = BrowserController(fixtureOrigin: base)
+        defer { controller.stop(); window.contentView = nil }
+        window.contentView = controller.view
+
+        _ = try await controller.open(base.appendingPathComponent("static-search"), authorized: { true }) { _ in true }
+        do {
+            _ = try await controller.search("metro", authorized: { true }) { _ in true }
+            Issue.record("Typing alone must not report a successful search")
+        } catch BrowserControllerError.unverified(let reason) {
+            #expect(reason.contains("no results update"))
+        }
+        let typed = try await controller.view.evaluateJavaScript("document.querySelector('input').value") as? String
+        #expect(typed == "metro")
+        #expect(!site.paths.contains(where: { $0.hasPrefix("/?s=") }))
+    }
+
     @Test func productionURLPolicyRejectsLoopbackAndRiskyURLs() throws {
         let controller = BrowserController(requireWindow: false)
         defer { controller.stop() }
@@ -416,6 +491,16 @@ struct BrowserControllerIntegrationTests {
         // Verify serialized observation never leaks typed input values.
         let encodedObs = String(decoding: try JSONEncoder().encode(formRead.observation), as: UTF8.self)
         #expect(!encodedObs.contains("Bengaluru"))
+
+        // Both a named section and the nearest container of a standalone heading can echo the field.
+        for name in ["Filter Preferences", "Original city"] {
+            let read = try await controller.readSection(name, authorized: { true })
+            let excerpt = try #require(read.readback.excerpt)
+            #expect(excerpt.contains("Standard"))
+            #expect(!excerpt.contains("Bengaluru"))
+            #expect(!read.summary.contains("Bengaluru"))
+            #expect(!read.readback.summary.contains("Bengaluru"))
+        }
 
         // 5. Fill dynamically revealed form fields and confirm computed live readback without submission.
         let filledCity = try await run(.text(#"fill "City" with "Pune""#))
@@ -805,6 +890,10 @@ struct BrowserControllerIntegrationTests {
                 if !observation.fields.contains(where: { $0.label == "City" }) {
                     return .action(.clickControl(label: "Filters", group: nil), revisionToken: observation.revisionToken)
                 }
+                if !history.contains(where: { $0.action == .readSection("Filter Preferences") }) {
+                    return .action(.readSection("Filter Preferences"), revisionToken: observation.revisionToken)
+                }
+                #expect(history.allSatisfy { !$0.summary.contains("Bengaluru") })
                 if !history.contains(where: { if case .fillField(let l, _) = $0.action { l == "City" } else { false } }) {
                     return .action(.fillField(label: "City", value: "Mysuru"), revisionToken: observation.revisionToken)
                 }
@@ -828,7 +917,7 @@ struct BrowserControllerIntegrationTests {
         }
 
         #expect(outcome.status == .completed("Updated filters to Mysuru Express."))
-        #expect(outcome.steps.count == 3)
+        #expect(outcome.steps.count == 4)
         #expect(approvalCount == 3)
         #expect(outcome.finalObservation?.liveRegions.contains { $0.text.contains("Mysuru · Express · Standard") } == true)
 

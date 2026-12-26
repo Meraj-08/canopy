@@ -143,8 +143,8 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         BrowserControlPolicy.permits(url, fixtureOrigin: fixtureOrigin, allowFragment: allowFragment)
     }
 
-    private func normalizedOrigin(of url: URL) -> String? {
-        BrowserControlPolicy.originString(of: url, fixtureOrigin: fixtureOrigin)
+    private func normalizedOrigin(of url: URL, allowFragment: Bool = false) -> String? {
+        BrowserControlPolicy.originString(of: url, fixtureOrigin: fixtureOrigin, allowFragment: allowFragment)
     }
 
     // MARK: - Core Guards
@@ -175,10 +175,8 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         guard !loading, !view.isLoading else {
             throw BrowserControllerError.stale("Page is still loading.")
         }
-        guard lastLoadError == nil else {
-            throw BrowserControllerError.unavailable(lastLoadError ?? "The page failed to load.")
-        }
         if expectLoaded {
+            if let lastLoadError { throw BrowserControllerError.unavailable(lastLoadError) }
             guard let url = view.url, let current = currentURL, url == current,
                   let originURL = boundOriginURL else {
                 throw BrowserControllerError.stale("No loaded page matches the bound browser session.")
@@ -588,6 +586,9 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
                 || after.liveRegions != before.liveRegions
                 || after.textSummary != before.textSummary
                 || after.links != before.links
+            guard domChanged else {
+                throw BrowserControllerError.unverified("The query was typed, but no results update was observed.")
+            }
             let liveSummary = after.liveRegions.map(\.text).filter { !$0.isEmpty }.joined(separator: " · ")
             let summaryText = liveSummary.isEmpty
                 ? "Searched “\(query)” on \(after.origin)\(after.path)."
@@ -784,8 +785,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
             throw BrowserControllerError.invalidRequest("There is no previous page in browser history.")
         }
         let destination = backItem.url
-        guard permits(destination, allowFragment: true),
-              let origin = normalizedOrigin(of: destination),
+        guard let origin = normalizedOrigin(of: destination, allowFragment: true),
               let boundOriginURL,
               BrowserControlPolicy.sameOrigin(destination, boundOriginURL) else {
             throw BrowserControllerError.unsafeURL(destination.absoluteString)
@@ -968,7 +968,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
         let json = try await evalController(
             Self.readSectionScript,
-            arguments: ["needle": needle, "address": sourceURL.absoluteString]
+            arguments: ["needle": needle, "address": sourceURL.absoluteString, "token": obs.revisionToken]
         )
         guard let reply = try? JSONDecoder().decode(SectionReadReply.self, from: Data(json.utf8)),
               URL(string: reply.url) == sourceURL else {
@@ -1309,7 +1309,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         try validateActiveState(authorized: authorized, expectLoaded: true, expectedURL: url, expectedNavID: navID)
         guard let raw = try? JSONDecoder().decode(RawObservation.self, from: Data(json.utf8)),
               URL(string: raw.url) == url,
-              let origin = normalizedOrigin(of: url) else {
+              let origin = normalizedOrigin(of: url, allowFragment: true) else {
             throw BrowserControllerError.stale("Page state changed during observation.")
         }
         if raw.hasMetaRefresh {
@@ -1828,8 +1828,8 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
 
     private static let domSupportJS = #"""
     const parentOf = e => e.parentElement || (e.getRootNode() instanceof ShadowRoot ? e.getRootNode().host : null);
-    const visible = e => {
-      if (!e || !Array.from(e.getClientRects()).some(r => r.width > 0 && r.height > 0)) return false;
+    const rendered = e => {
+      if (!e || !e.getClientRects().length) return false;
       for (let node = e; node; node = parentOf(node)) {
         if (node.matches && node.matches('[hidden],[inert],[aria-hidden="true"]')) return false;
         const style = getComputedStyle(node);
@@ -1837,6 +1837,9 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       }
       return true;
     };
+    const visible = e => rendered(e) && Array.from(e.getClientRects()).some(r => r.width > 0 && r.height > 0);
+    // An empty results container may have zero height until its asynchronous request finishes.
+    const pageBusy = () => Array.from(document.querySelectorAll('[aria-busy="true"]')).some(rendered);
     const clean = s => (s || '').replace(/\s+/g, ' ').trim();
     const locked = e => e.matches(':disabled') || !!e.readOnly
       || e.getAttribute('aria-disabled') === 'true'
@@ -1916,7 +1919,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       const start = performance.now();
       await nextFrameOrTimeout();
       while (performance.now() - start < timeoutMs) {
-        const busy = Array.from(document.querySelectorAll('[aria-busy="true"]')).some(visible);
+        const busy = pageBusy();
         const quietFor = performance.now() - lastMutation;
         if (!busy && quietFor >= quietMs) break;
         await new Promise(r => setTimeout(r, 30));
@@ -2040,6 +2043,13 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       && previous.controls.length === listedControls.length
       && listedControls.every((e, i) => e === previous.controls[i] && previous.matchesControl(e, i));
 
+    const redact = text => {
+      if (scanned.overflow || privateValues.size > fieldLimit) return '';
+      for (const value of privateValues) {
+        if (value) text = text.replaceAll(value, '[redacted]');
+      }
+      return text;
+    };
     globalThis.canopyController = {
       token,
       fields: listedFields,
@@ -2047,7 +2057,8 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       matchesField,
       matchesControl,
       unchangedFields,
-      scanAll
+      scanAll,
+      redact
     };
 
     const outFields = listedFields.map(e => {
@@ -2100,13 +2111,6 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       resolvedHref: (e.href || '').slice(0, 4096)
     })).filter(l => l.label.length > 0);
 
-    const redact = text => {
-      if (scanned.overflow || privateValues.size > fieldLimit) return '';
-      for (const value of privateValues) {
-        if (value) text = text.replaceAll(value, '[redacted]');
-      }
-      return text;
-    };
     const textSummary = (!challenge && !credentials && document.body)
       ? redact(textWithoutInputs(document.body)).slice(0, 4000)
       : '';
@@ -2162,7 +2166,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     const start = performance.now();
     await nextFrameOrTimeout();
     while (performance.now() - start < settleTimeoutMs) {
-      const busy = Array.from(document.querySelectorAll('[aria-busy="true"]')).some(visible);
+      const busy = pageBusy();
       if (!busy && performance.now() - lastMutation >= quietMs) break;
       await new Promise(r => setTimeout(r, 30));
     }
@@ -2290,7 +2294,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     const start = performance.now();
     await nextFrameOrTimeout();
     while (performance.now() - start < settleTimeoutMs) {
-      const busy = Array.from(document.querySelectorAll('[aria-busy="true"]')).some(visible);
+      const busy = pageBusy();
       if (!busy && performance.now() - lastMutation >= quietMs) break;
       await new Promise(r => setTimeout(r, 30));
     }
@@ -2420,6 +2424,11 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     if (challenge || location.href !== address) {
       return JSON.stringify({ url: location.href, challenge, count: 0, text: '' });
     }
+    // Reuse the observation's private values and include any fields changed since then.
+    const ctrl = globalThis.canopyController;
+    if (!ctrl || ctrl.token !== token || ctrl.scanAll().overflow) {
+      return JSON.stringify({ url: location.href, challenge: false, count: 0, text: '' });
+    }
     const regions = Array.from(document.querySelectorAll('section,article,[role="region"],[role="status"],[role="alert"],[aria-live],dl'))
       .filter(visible);
     const matched = [];
@@ -2443,7 +2452,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       url: location.href,
       challenge: false,
       count: matched.length,
-      text: matched.length === 1 ? matched[0].slice(0, 3000) : ''
+      text: matched.length === 1 ? ctrl.redact(matched[0]).slice(0, 3000) : ''
     });
     """#
 }

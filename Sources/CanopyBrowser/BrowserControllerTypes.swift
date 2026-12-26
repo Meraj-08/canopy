@@ -396,8 +396,8 @@ enum BrowserControlPolicy {
         "bhejo", "bhejiye", "hatao", "kharido", "khareedo", "bhugtan", "bhugtaan"
     ]
 
-    static func originString(of url: URL, fixtureOrigin: URL?) -> String? {
-        guard permits(url, fixtureOrigin: fixtureOrigin),
+    static func originString(of url: URL, fixtureOrigin: URL?, allowFragment: Bool = false) -> String? {
+        guard permits(url, fixtureOrigin: fixtureOrigin, allowFragment: allowFragment),
               let scheme = url.scheme?.lowercased(),
               let host = url.host?.lowercased() else { return nil }
         if let port = url.port {
