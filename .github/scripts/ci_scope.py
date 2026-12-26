@@ -38,8 +38,9 @@ RULES = (
     (".github/scripts/*", ()),  # Tested by the "Choose checks" job itself.
     (".github/*.md", ()),
     ("protocol/*", ("python", "rust", "macos")),
-    # Swift tests read these three files directly.
+    # Swift tests read these four files directly.
     ("brain/src/canopy_brain/egress/catalog.py", ("python", "macos")),
+    ("brain/src/canopy_brain/screen_reading.py", ("python", "macos")),
     ("brain/tests/fixtures/target-lookalikes.json", ("python", "macos")),
     ("brain/pyproject.toml", ("python", "macos")),
     ("brain/*", ("python", BRIDGE)),
