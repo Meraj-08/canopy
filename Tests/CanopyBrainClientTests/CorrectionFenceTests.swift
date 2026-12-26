@@ -55,6 +55,48 @@ struct CorrectionFenceTests {
         #expect(gate.stopTimingSnapshot().postStopWrites == 0)
     }
 
+    enum ForegroundOutcome: CaseIterable { case ax, fallback, pauseDuringRead, pauseAfterRead }
+
+    @Test(arguments: ForegroundOutcome.allCases)
+    @MainActor func verifiedForegroundAllowsShortcutUnlessPaused(_ outcome: ForegroundOutcome) async throws {
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        let now = Date().timeIntervalSince1970
+        let permit: [String: Any] = [
+            "permit_id": "p", "session_id": "s", "cmd_id": "shortcut", "target_app": "com.example.app",
+            "issued_at": now, "expires_at": now + 30, "frame_seq": 0, "signature": String(repeating: "0", count: 64)
+        ]
+        let wire: [String: Any] = ["cmd_id": "shortcut", "kind": "press", "args": ["keys": "cmd+f"], "permit": permit]
+        let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+        gate.received(.execute(action))
+        let revision = try #require(gate.activeRevision)
+        try #require(gate.beginCommand(revision: revision, expiresAt: now + 30))
+        var focused = false
+        let attempted = DesktopActionExecutor.requestForeground(authority: gate, setFrontmost: {
+            focused = outcome != .fallback
+            return focused
+        }, activate: { focused = true })
+        try #require(attempted && focused)
+        let confirmed = await DesktopActionExecutor.confirmForeground(authority: gate, revision: revision) {
+            if outcome == .pauseDuringRead { gate.received(.taskPausing) }
+            return focused
+        }
+        #expect(confirmed == (outcome != .pauseDuringRead))
+        #expect(gate.hasUnresolvedWrite == (outcome == .pauseDuringRead))
+        if outcome == .pauseAfterRead { gate.received(.taskPausing) }
+
+        var writes = 0
+        let result = await GeneralAction.perform(action, authority: gate, risk: .run,
+            confirm: nil, current: { focused }, recheck: { .run },
+            write: { writes += 1; return .delivered }, effect: { .verified("Find opened") }, evidence: "Shortcut")
+        let settled = gate.endCommand(result)
+        let uninterrupted = outcome == .ax || outcome == .fallback
+        #expect(writes == (uninterrupted ? 1 : 0))
+        #expect(settled.verified == uninterrupted)
+        if uninterrupted { gate.received(.taskPausing) }
+        #expect(gate.takeUnsentCorrectionCommand() == nil)
+    }
+
     @Test func stopWinsOverQueuedCorrection() throws {
         let gate = LiveExecutionAuthority(mode: .drive)
         try #require(gate.admit { { true } })

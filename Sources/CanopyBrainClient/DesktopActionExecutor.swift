@@ -2618,9 +2618,14 @@ public final class DesktopActionExecutor {
         guard Self.requestForeground(authority: authority, setFrontmost: {
             AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success
         }, activate: { _ = target.activate() }) else { return false }
+        return await Self.confirmForeground(authority: authority, revision: revision, inFront: inFront)
+    }
+
+    static func confirmForeground(authority: LiveExecutionAuthority, revision: UInt64,
+                                  inFront: () -> Bool) async -> Bool {
         let deadline = ContinuousClock.now + .seconds(1)
         while !Task.isCancelled, authority.activeRevision == revision, .now < deadline {
-            if inFront() { return true }
+            if inFront() { return authority.settleForeground(revision: revision) }
             try? await Task.sleep(for: .milliseconds(40))
         }
         return false

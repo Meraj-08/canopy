@@ -298,6 +298,19 @@ public final class LiveExecutionAuthority: Sendable {
         }
     }
 
+    /// A confirmed focus change permits the next part of this command.
+    /// Keep the commit history and never restore its no-write receipt.
+    func settleForeground(revision: UInt64) -> Bool {
+        checkMonitor()
+        return state.withLock {
+            guard $0.inputAllowed, $0.revision == revision, !Task.isCancelled,
+                  let command = $0.command, command.revision == revision, command.committed,
+                  command.expiresAt > Date().timeIntervalSince1970, $0.unresolved else { return false }
+            $0.unresolved = false
+            return true
+        }
+    }
+
     func verified() {
         state.withLock {
             if !$0.revoked && $0.interruptions == 0 { $0.unresolved = false }
