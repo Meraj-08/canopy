@@ -10,6 +10,15 @@ import SwiftUI
 
 extension LiveSessionController {
     func handleServerEvent(_ event: BrainServerEvent) async {
+        if localPlannerConnected {
+            guard !stopIfLocalPlannerWithdrawn() else { return }
+            if case .budgetReservation = event {
+                return emergencyStop(reason: "Local planning can’t authorize a paid request.")
+            }
+            if case .plannerModelActive(let model) = event, !connectedProviders.contains(model.providerSpec) {
+                return emergencyStop(reason: "The active model changed unexpectedly.")
+            }
+        }
         // The helper waits for this acknowledgement before sending any paid prompt.
         // Record first, so even a Stop during the send retains the full liability.
         if case .budgetReservation(let id, let amount) = event {

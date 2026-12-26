@@ -67,6 +67,16 @@ public final class Preferences: ObservableObject {
         public var sharing: SharingChoices?
         /// The user lets one hosted live view watch while Pip acts. Missing means off.
         public var liveView: Bool?
+        /// Separate from hosted Live View. Older records have no grant.
+        public var localPlannerConsent: Bool?
+
+        public var supportsLocalPlanner: Bool {
+            guard integration == BrainIntegrationMode.canopyUsesPlanner.rawValue,
+                  needsRouteSelection != true, !plannerRoutes.personal.isEmpty else { return false }
+            // Check even dormant routes, before local-only filtering or backup selection.
+            let chain = providerChain.isEmpty ? [] : providerChain.components(separatedBy: ",")
+            return PlannerRoutes.supportsLocalPlanner(chain + [preferredPlannerModel, plannerFallback].compactMap { $0 })
+        }
         public init() {}
     }
 
@@ -83,6 +93,13 @@ public final class Preferences: ObservableObject {
         public static func local(_ spec: String) -> Bool {
             guard let model = PlannerModelSelection(providerSpec: spec) else { return false }
             return ["ollama", "lmstudio", "vllm"].contains(model.routeID)
+        }
+
+        static func supportsLocalPlanner(_ providers: [String]) -> Bool {
+            !providers.isEmpty && providers.allSatisfy { spec in
+                guard local(spec), let model = PlannerModelSelection(providerSpec: spec) else { return false }
+                return model.providerSpec == spec && !model.modelID.lowercased().contains("cloud")
+            }
         }
 
         public func route(pairedRequest: Bool, useFallback: Bool = true) -> [String] {

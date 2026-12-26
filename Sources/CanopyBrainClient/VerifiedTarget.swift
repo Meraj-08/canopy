@@ -354,3 +354,21 @@ extension VerifiedTarget {
                           fullNames: fullNames, surface: surface)
     }
 }
+
+extension DesktopActionExecutor {
+    /// AX gives us bounds but no window number. Resolve only a unique match for
+    /// this fresh observation, without taking a picture or reviving a held grant.
+    package func bindLocalPlannerWindow() -> Bool {
+        bindLocalPlannerWindow(resolving: VerifiedTarget.resolve)
+    }
+
+    func bindLocalPlannerWindow(resolving: (WindowCaptureScope) -> WindowCaptureScope?) -> Bool {
+        guard mediaRequirement == .axSufficient, currentCaptureBinding.isActionable,
+              !hasSensitiveContent, let scope = boundScope, let display = scope.display, display.id > 0,
+              let resolved = resolving(scope), resolved.windowID > 0,
+              resolved.pid == scope.pid, resolved.bundle == scope.bundle, resolved.bounds == scope.bounds,
+              resolved.display == display, scope.windowID == 0 || resolved.windowID == scope.windowID else { return false }
+        if scope != resolved { bindObservationScope(resolved) }
+        return true
+    }
+}

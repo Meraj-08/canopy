@@ -449,6 +449,8 @@ final class LiveSessionController: ObservableObject {
     let preferences: Preferences
     var sharingGate = SharingGate()
     var liveViewUse = LiveViewUse()
+    var localPlannerWithdrawn = false
+    var localPlannerConnected = false
     var hasPlannerModel: Bool {
         preferredPlannerModel != nil || !preferences.effective.providerChain.isEmpty
     }
@@ -521,7 +523,7 @@ final class LiveSessionController: ObservableObject {
 
     func canStart(_ mode: BrainExecutionMode, target: DesktopTarget?) -> Bool {
         guard hudVisible != false else { return false }
-        if let routeRefusal { statusLine = routeRefusal; return false }
+        if let refusal = localPlannerRefusal(for: mode) ?? routeRefusal { statusLine = refusal; return false }
         if mode == .drive && !preferences.effective.driveConsent {
             statusLine = "Pip needs your OK to use your pointer and keyboard."
             if !external { taskView = TaskView(blocker: .needsPointer) }
@@ -752,6 +754,9 @@ final class LiveSessionController: ObservableObject {
         preferenceObserver = store.$value.dropFirst().sink { [weak self] next in
             guard let self else { return }
             let old = self.preferences.value
+            if self.localPlannerSettingsChanged(from: old, to: next) {
+                self.plannerPrivacyChanged()
+            }
             if next.maxSpendUSD < old.maxSpendUSD {
                 self.lowerLimit(to: next.maxSpendUSD)
             } else if (old.confirmations && !next.confirmations) || (!old.localOnly && next.localOnly) || (old.driveConsent && !next.driveConsent) ||

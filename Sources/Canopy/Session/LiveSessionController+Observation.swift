@@ -142,7 +142,7 @@ extension LiveSessionController {
         }
 
         func captureIsCurrent() -> Bool {
-            connection === conn && screenCaptureEnabled && !Task.isCancelled &&
+            connection === conn && !stopIfLocalPlannerWithdrawn() && screenCaptureEnabled && !Task.isCancelled &&
                 (mediaRequirement == .imageRequired ? picturesAllowed : textAllowed) &&
                 gate.activeRevision == turn && mediaID == mediaGeneration &&
                 observationID == observationGeneration && (pinnedBackground || foreground() == observed)
@@ -203,6 +203,16 @@ extension LiveSessionController {
             }
             let releasedWindowText = windowText
             let sent = sharesText ? releasingSelections() : observation
+            if localPlannerConnected {
+                guard connection === conn, gate.activeRevision == turn, observationID == observationGeneration,
+                      !stopIfLocalPlannerWithdrawn(), foreground() == observed,
+                      executor.bindLocalPlannerWindow() else {
+                    if connection === conn && observationID == observationGeneration {
+                        emergencyStop(reason: "Pip couldn’t verify the front window for local planning.", interrupted: true)
+                    }
+                    throw CancellationError()
+                }
+            }
             let axBinding = executor.currentCaptureBinding
             var verifiedAfterSend = true
             if let voiceQuery {

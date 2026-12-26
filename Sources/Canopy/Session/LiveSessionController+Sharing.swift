@@ -122,10 +122,13 @@ extension LiveSessionController {
     /// Catches a choice that something else turned off in the saved settings.
     /// An observation that is about to be sent carries the current choices, so it needs no refresh.
     func stopIfSharingWithdrawn(refresh: Bool = false) -> Bool {
-        sharingTurnedOff(sharingGate.newlyLost(saved: savedSharing).companies, refresh: refresh)
+        stopIfLocalPlannerWithdrawn() || sharingTurnedOff(sharingGate.newlyLost(saved: savedSharing).companies, refresh: refresh)
     }
 
-    func sharingForBrain() -> SharingChoices { sharingGate.give(saved: savedSharing) }
+    func sharingForBrain() -> SharingChoices {
+        // A local planner has no company recipients, even if other models have saved grants.
+        localPlannerConnected ? SharingChoices() : sharingGate.give(saved: savedSharing)
+    }
 
     /// Keep this observation's exact permissions across the socket suspension.
     /// Another eligible recipient cannot authorize a withdrawn company's text.
