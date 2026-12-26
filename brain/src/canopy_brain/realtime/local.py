@@ -98,8 +98,32 @@ async def main():
     async def emit(record):
         print(json.dumps(record), flush=True)
 
+    async def read():
+        return await asyncio.to_thread(sys.stdin.buffer.readline, 16385)
+
+    await serve(session, read, emit)
+
+
+async def serve(session, read, emit):
+    pending = asyncio.Queue(maxsize=16)
+
+    async def process():
+        while True:
+            request = await pending.get()
+            try:
+                if "select" in request:
+                    await session.select(request["select"])
+                else:
+                    await session.ask(request["ask"], emit)
+                await emit({"done": True})
+            except Exception as exc:
+                await emit({"error": type(exc).__name__})
+            finally:
+                pending.task_done()
+
+    worker = asyncio.create_task(process())
     try:
-        while raw := await asyncio.to_thread(sys.stdin.buffer.readline, 16385):
+        while raw := await read():
             if len(raw) > 16384:
                 await emit({"error": "oversize"})
                 break
@@ -109,15 +133,16 @@ async def main():
                     raise ValueError
                 if request.get("stop") is True:
                     break
-                if "select" in request:
-                    await session.select(request["select"])
-                else:
-                    await session.ask(request["ask"], emit)
-                await emit({"done": True})
-            except Exception as exc:
+                pending.put_nowait(request)
+            except (ValueError, RecursionError, asyncio.QueueFull) as exc:
                 await emit({"error": type(exc).__name__})
+        else:
+            # EOF finishes a finite batch. Explicit Stop discards it.
+            await pending.join()
     finally:
+        worker.cancel()
         await session.stop()
+        await asyncio.gather(worker, return_exceptions=True)
 
 
 if __name__ == "__main__":

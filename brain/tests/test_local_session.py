@@ -52,3 +52,36 @@ class LocalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(task.cancelled())
         with self.assertRaises(RuntimeError):
             await session.ask("later", AsyncMock())
+
+    async def test_cli_stop_interrupts_blocked_stream_and_discards_queue(self):
+        from canopy_brain.realtime.local import serve
+        started, cancelled = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def handle(request):
+            calls.append(request)
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        session = LocalSession(["ollama:a"], transport=httpx.MockTransport(handle))
+        incoming = asyncio.Queue()
+        emit = AsyncMock()
+        incoming.put_nowait(b'{"ask":"slow"}')
+        task = asyncio.create_task(serve(session, incoming.get, emit))
+        await asyncio.wait_for(started.wait(), 2)
+        incoming.put_nowait(b'{"ask":"later"}')
+        incoming.put_nowait(b'{"stop":true}')
+        await asyncio.wait_for(task, 2)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(len(calls), 1)
+        emit.assert_not_awaited()
+
+    async def test_eof_drains_ordered_requests(self):
+        from canopy_brain.realtime.local import serve
+        session = AsyncMock()
+        read = AsyncMock(side_effect=[b'{"ask":"one"}', b'{"ask":"two"}', b''])
+        await serve(session, read, AsyncMock())
+        self.assertEqual([call.args[0] for call in session.ask.await_args_list], ["one", "two"])
