@@ -460,7 +460,7 @@ struct BrowserControllerIntegrationTests {
         defer { controller.stop(); window.contentView = nil }
         window.contentView = controller.view
         _ = try await controller.open(base.appendingPathComponent("idle-search"), authorized: { true }) { _ in true }
-        func approve(_ review: BrowserActionReview) async -> Bool {
+        let approve: @MainActor @Sendable (BrowserActionReview) async -> Bool = { _ in
             do {
                 _ = try await controller.view.evaluateJavaScript("document.getElementById('status').textContent = 'Ready'")
                 return true
