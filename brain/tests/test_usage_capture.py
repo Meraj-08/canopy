@@ -193,3 +193,34 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.budget.report(), captured.budget.report())
         self.assertEqual(session.budget.calls, 1)
         self.assertGreater(session.budget.reserved_tokens, 0)
+
+    async def test_export_strips_free_text_before_hashing_and_preserves_grouping(self):
+        session = fixture(lambda _: reply(cached_tokens=2, cache_write_tokens=1))
+        await session.run_task(QUESTION)
+        for sample in session.telemetry.samples:
+            for field in ("command", "cmd_id", "provider", "mode", "route", "goal_id",
+                          "failed_reason", "clock_origin"):
+                setattr(sample, field, "private fixture")
+            sample.external_intervals_ms["private fixture"] = {"detail": "private fixture"}
+            sample.boundaries_ns["private fixture"] = 123
+            sample.anomalies.append("private fixture")
+        with TemporaryDirectory() as tmp:
+            trace, usage = Path(tmp) / "trace.jsonl", Path(tmp) / "usage.json"
+            session.telemetry.export(trace, usage, source="fixture")
+            for path in (trace, usage):
+                self.assertNotIn("private fixture", path.read_text())
+                self.assertNotIn(session.telemetry.samples[0].attempt_id, path.read_text())
+            data = json.loads(usage.read_bytes())
+            self.assertEqual(data["trace_sha256"], hashlib.sha256(trace.read_bytes()).hexdigest())
+            rows = [json.loads(line) for line in trace.read_text().splitlines()]
+            self.assertEqual(rows[0]["goal_id"], rows[1]["goal_id"])
+            self.assertEqual(len(data["attempts"]), 2)
+            self.assertEqual(set(data["attempts"]), {row["attempt_id"] for row in rows})
+            self.assertIn("admission", rows[0]["boundaries_ns"])
+
+    async def test_hosted_bridge_omits_mixed_inventory_even_on_planner_fallback(self):
+        session = fixture(lambda _: reply(cached_tokens=0, cache_write_tokens=0))
+        session.live_bridge = object()
+        await session.run_task(QUESTION)
+        self.assertEqual(len(session.telemetry.samples), 2)
+        self.assertEqual(self.export(session), [])

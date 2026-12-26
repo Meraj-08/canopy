@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from .telemetry import TelemetryRecorder
+from .telemetry import BOUNDARY_NAMES, TelemetryRecorder
 
 
 @dataclass
@@ -34,8 +34,9 @@ class UsageRecorder(TelemetryRecorder):
         self._plans: list[PlanUsage] = []
 
     def begin(self, session, attempt_id: str | None = None) -> PlanUsage:
-        # Separate decision providers do not pass through the planner transport.
-        plan = PlanUsage(complete=session.decider.backend == "local")
+        # Hosted turns and decision providers can make calls outside the planner.
+        plan = PlanUsage(complete=session.decider.backend == "local"
+                         and getattr(session, "live_bridge", None) is None)
         self._plans.append(plan)
         if attempt_id:
             plan.attempts.append(attempt_id)
@@ -48,6 +49,26 @@ class UsageRecorder(TelemetryRecorder):
         if (source not in ("fixture", "real") or not ids or len(ids) != len(self.samples)
                 or not all(isinstance(key, str) and key for key in ids)):
             raise ValueError("Expected a labeled trace with unique attempt IDs")
+        # Preserve equality for grouping and mixed-clock checks without exporting
+        # arbitrary identifiers, commands, diagnostics or external interval details.
+        aliases = {}
+
+        def alias(value):
+            if not value:
+                return None
+            return aliases.setdefault(value, str(len(aliases) + 1))
+
+        rows = []
+        for sample in self.samples:
+            if type(sample.ok) is not bool:
+                raise ValueError("Missing attempt outcome")
+            rows.append(dict(
+                cmd_id=alias(sample.cmd_id), command="redacted", mode="redacted",
+                provider="redacted", ok=sample.ok, goal_id=alias(sample.goal_id),
+                attempt_id=alias(sample.attempt_id), clock_origin=alias(sample.clock_origin),
+                boundaries_ns={name: sample.boundaries_ns[name] for name in BOUNDARY_NAMES
+                               if type(sample.boundaries_ns.get(name)) is int},
+            ))
         attempts = {}
         for plan in self._plans:
             if not plan.complete or plan.pending or not plan.calls:
@@ -55,13 +76,14 @@ class UsageRecorder(TelemetryRecorder):
             calls = plan.calls
             for key in plan.attempts:
                 if key in ids:
-                    if key in attempts:
+                    attempt = alias(key)
+                    if attempt in attempts:
                         raise ValueError("Ambiguous planner attempt")
-                    attempts[key] = calls
+                    attempts[attempt] = calls
                     # Later commands in the same batch used this one reply.
                     calls = []
-        payload = b"".join((json.dumps(asdict(sample), separators=(",", ":")) + "\n").encode()
-                           for sample in self.samples)
+        payload = b"".join((json.dumps(row, separators=(",", ":")) + "\n").encode()
+                           for row in rows)
         evidence = dict(trace_sha256=hashlib.sha256(payload).hexdigest(), source=source,
                         basis="provider_reported", attempts=attempts)
         with trace.open("xb") as stream:
