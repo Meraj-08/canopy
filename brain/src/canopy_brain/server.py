@@ -1483,6 +1483,9 @@ class BrainSession:
                 or getattr(self, "scoped_background", False) or not self.safety.drive_consent):
             return blocked()
         task, route, usage, old_session, app, window, *notes = saved
+        # A new foreground connection cannot promote an old background request.
+        if task.mode != ExecutionMode.DRIVE.value:
+            return blocked()
         # Without a record of who used the app notes, the task may only continue on this Mac.
         notes_company = notes[0] if notes else THIS_MAC
         if self.privacy.scrub_request(task.text)[1] or any(
@@ -1984,7 +1987,7 @@ class CanopyBrainServer:
                 data = self.checkpoints.take(token, confirmed)
             except (OSError, sqlite3.Error):
                 return None
-            if not data:
+            if not data or data.get("task", {}).get("mode") != ExecutionMode.DRIVE.value:
                 return None
             task = TaskRecord(**data["task"], resume_id=token, status="stopped",
                               restored_effects=data["effects"])
@@ -2014,7 +2017,7 @@ class CanopyBrainServer:
 
     def _pause(self, session: BrainSession, task: TaskRecord) -> bool:
         if (session.mode != ExecutionMode.DRIVE or getattr(session, "scoped_background", False)
-                or session.pending_effect or not task.resumable):
+                or task.mode != ExecutionMode.DRIVE.value or session.pending_effect or not task.resumable):
             return False
         if self.checkpoints:
             _, route, budget, old_session, app, window, notes = session.checkpoint(task)

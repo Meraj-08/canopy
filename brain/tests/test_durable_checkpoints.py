@@ -112,7 +112,8 @@ class RecoveryChanges(GeneralActFixture):
 
     def saved(self):
         task = TaskRecord("old", 'first type "blue" then type "green"',
-                          checkpoint_target=(self.s.active_app, 41), checkpoint_context=target_context(self.s.elements))
+                          mode="drive", checkpoint_target=(self.s.active_app, 41),
+                          checkpoint_context=target_context(self.s.elements))
         return task, self.s.route_digest(), self.s.budget.__class__(max_calls=4, calls=1), "previous", self.s.active_app, 41, None
 
     async def test_background_queue_cannot_save_or_resume_drive_work(self):
@@ -126,6 +127,56 @@ class RecoveryChanges(GeneralActFixture):
                 self.assertFalse(server.paused)
                 self.assertEqual((await self.s.resume_task(saved, "resume"))["task"]["status"], "blocked")
                 self.assertFalse(self.commands)
+
+    @durable
+    async def test_background_origin_cannot_be_promoted_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = dict(owner_token=OWNER, checkpoint_db=Path(directory) / "resume.sqlite")
+            server = CanopyBrainServer(**options)
+            saved = self.saved()
+            task = saved[0]
+            task.steps = [dict(done=False)]
+            task.mode = "background"
+            self.s.mode = ExecutionMode.BACKGROUND
+            self.s.scoped_background = True
+            self.assertFalse(server._pause(self.s, task))
+            self.assertIsNone(CanopyBrainServer(**options)._resume_checkpoint(task.resume_id, True))
+
+            # Foreground takeover drops the queue marker. The original mode still applies.
+            self.setUp()
+            self.s.router.stream_plan = AsyncMock()
+            self.assertFalse(server._pause(self.s, task))
+            self.assertEqual((await self.s.resume_task(saved, "resume"))["task"]["status"], "blocked")
+            self.s.router.stream_plan.assert_not_awaited()
+            self.assertFalse(self.commands)
+
+            # Simulate an older writer that allowed a background record to reach disk.
+            task.mode = "drive"
+            self.assertTrue(server._pause(self.s, task))
+            payload = server.checkpoints.take(task.resume_id, True)
+            payload["task"]["mode"] = "background"
+            server.checkpoints.save(task.resume_id, payload)
+            restarted = CanopyBrainServer(**options)
+            self.assertIsNone(restarted._resume_checkpoint(task.resume_id, True))
+            self.assertIsNone(restarted.checkpoints.take(task.resume_id, True))
+
+    @durable
+    async def test_drive_resume_after_restart_still_inspects_before_edit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            options = dict(owner_token=OWNER, checkpoint_db=Path(directory) / "resume.sqlite")
+            task = self.saved()[0]
+            task.steps = [dict(done=False)]
+            self.assertTrue(CanopyBrainServer(**options)._pause(self.s, task))
+            self.setUp()
+            saved = CanopyBrainServer(**options)._resume_checkpoint(task.resume_id, False)
+            self.outcomes = [(verified(evidence), [self.editor], self.s.active_app, 41)
+                             for evidence in ("Inspected", "AX selection replacement matched")]
+            self.s.router.stream_plan = AsyncMock(side_effect=[
+                ("local:fixture", ['type "blue"'], 1), ("local:fixture", ['say "Check the draft"'], 1)])
+            result = await self.s.resume_task(saved, "resume")
+            self.assertTrue(result["task"]["steps"][0]["done"])
+            self.assertEqual([c["kind"] for c in self.commands], ["inspect", "type"])
+            self.assertEqual(self.commands[-1]["args"]["review"], "required")
 
     @durable
     async def test_session_only_state_is_absent_even_from_decrypted_payload(self):
