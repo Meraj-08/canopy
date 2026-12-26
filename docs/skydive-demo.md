@@ -46,6 +46,12 @@ Keep them outside the baseline counts and the timed sheet.
   action. The writer gate was revoked before the receipt and the press count stayed
   at one after release. The 2.456 s and 2.681 s durations cover entire tests.
   Interruption latency and the final destination state remain unmeasured.
+- **Creative drawing, `7473f005`.** The owner reported 2 new Swift acceptance
+  tests, 9 existing manipulation tests and 92 targeted Python tests passing.
+  Simulated input verified stroke coordinates, release on mid-stroke stop,
+  absence of late drags and a fresh correction. No installed-app observations
+  accompanied these results. A separate drawing run cannot establish Meet capture,
+  Photoshop layer state or spoken Hindi edits in the timed walkthrough.
 
 Before integration, rerun on one combined revision. Check that action-bound
 `media.frame.meta` and pause events preserve identity and freshness through cadence
