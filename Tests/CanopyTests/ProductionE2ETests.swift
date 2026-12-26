@@ -80,6 +80,15 @@ struct ProductionE2ETests {
         #expect(evidence.microphoneDriver == "av-audio-engine")
         #expect(evidence.screenDriver == "screen-capture-kit")
         #expect(evidence.provenance == "production-real")
+
+        evidence.observeRuntime(
+            microphoneActive: false, microphoneDriver: "unknown",
+            screenFrameAvailable: true, screenDriver: "injected-window-facts",
+            detectedFixtureSignals: []
+        )
+        #expect(evidence.screenDriver == "screen-capture-kit")
+        #expect(evidence.fixtureSignals == ["screen-driver:injected-window-facts"])
+        #expect(evidence.provenance == "fixture")
     }
 
     @Test func streamingFlagWithoutRealDriverDoesNotProveMicrophoneStart() {
@@ -90,6 +99,15 @@ struct ProductionE2ETests {
             detectedFixtureSignals: []
         )
         #expect(!evidence.realMicrophoneStarted)
+        #expect(evidence.provenance == "unknown")
+
+        evidence.observeRuntime(
+            microphoneActive: false, microphoneDriver: "unknown",
+            screenFrameAvailable: false, screenDriver: nil,
+            detectedFixtureSignals: []
+        )
+        #expect(!evidence.realMicrophoneStarted)
+        #expect(evidence.microphoneDriver == "not-started")
         #expect(evidence.provenance == "unknown")
 
         evidence.observeRuntime(

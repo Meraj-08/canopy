@@ -106,7 +106,9 @@ struct ProductionE2EEvidence: Codable, Equatable {
                 microphoneDriver = observedMicrophoneDriver
                 realMicrophoneStarted = true
             } else if !["unknown", "not-started"].contains(observedMicrophoneDriver) {
-                microphoneDriver = observedMicrophoneDriver
+                if microphoneDriver != AudioCaptureStreamer.DriverProvenance.avAudioEngine.rawValue {
+                    microphoneDriver = observedMicrophoneDriver
+                }
                 signals.insert("microphone-driver:\(observedMicrophoneDriver)")
             }
         }
@@ -115,7 +117,9 @@ struct ProductionE2EEvidence: Codable, Equatable {
                 screenDriver = observedScreenDriver
                 realScreenFrameCaptured = true
             } else if !["unknown", "not-started"].contains(observedScreenDriver) {
-                screenDriver = observedScreenDriver
+                if screenDriver != "screen-capture-kit" {
+                    screenDriver = observedScreenDriver
+                }
                 signals.insert("screen-driver:\(observedScreenDriver)")
             }
         }
