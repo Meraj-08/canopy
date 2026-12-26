@@ -143,7 +143,11 @@ private final class DynamicLoopbackSite: @unchecked Sendable {
                 """, 0)
         case "/static-search":
             return ("200 OK", "text/html", """
-                <form action="/"><input type="search" name="s" oninput="this.classList.toggle('typed')"><button type="submit">Search</button></form>
+                <script>window.submits = 0; window.clicks = 0;</script>
+                <form action="/" onsubmit="window.submits++; return false" onclick="window.clicks++">
+                  <input type="search" name="s" oninput="this.classList.toggle('typed')">
+                  <button type="submit">Search</button>
+                </form>
                 """, 0)
         case "/alerts":
             return ("200 OK", "text/html", Self.hubHTML, 0)
@@ -498,7 +502,17 @@ struct BrowserControllerIntegrationTests {
         #expect(typed == (phase == "approval" ? "" : "metro"))
     }
 
-    @Test func searchWithoutResultsUpdateIsUnverified() async throws {
+    @Test(arguments: [
+        #"<button type="submit">Search</button>"#,
+        #"<button type="submit" role="button">Search</button>"#,
+        #"<button role="button">Search</button>"#,
+        #"<button type="invalid" role="button">Search</button>"#,
+        #"<button><span role="button">Search</span></button>"#,
+        #"<label role="button" for="go">Search</label><button hidden id="go">Go</button>"#,
+        #"<input type="submit" role="button" value="Search">"#,
+        #"<input type="image" role="button" aria-label="Search" width="80" height="30">"#
+    ])
+    func searchWithoutResultsUpdateIsUnverified(submitter: String) async throws {
         let site = try DynamicLoopbackSite()
         defer { site.stop() }
         let base = try await site.start()
@@ -508,6 +522,9 @@ struct BrowserControllerIntegrationTests {
         window.contentView = controller.view
 
         _ = try await controller.open(base.appendingPathComponent("static-search"), authorized: { true }) { _ in true }
+        _ = try await controller.view.evaluateJavaScript("document.querySelector('button').outerHTML = '\(submitter)'")
+        let observation = try await controller.observe(authorized: { true })
+        #expect(observation.controls.allSatisfy { $0.gate == .risky })
         do {
             _ = try await controller.search("metro", authorized: { true }) { _ in true }
             Issue.record("Typing alone must not report a successful search")
@@ -516,6 +533,10 @@ struct BrowserControllerIntegrationTests {
         }
         let typed = try await controller.view.evaluateJavaScript("document.querySelector('input').value") as? String
         #expect(typed == "metro")
+        let clicks = try await controller.view.evaluateJavaScript("window.clicks") as? Int
+        let submits = try await controller.view.evaluateJavaScript("window.submits") as? Int
+        #expect(clicks == 0)
+        #expect(submits == 0)
         #expect(!site.paths.contains(where: { $0.hasPrefix("/?s=") }))
     }
 

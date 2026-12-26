@@ -1917,6 +1917,14 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         || clean(Array.from(e.labels || []).map(l => textWithoutInputs(l)).join(' '))
         || clean(e.title) || clean(e.placeholder);
     };
+    // A role on a native submitter, its child or its label does not prevent form submission.
+    // The DOM type includes the default for buttons with missing or invalid type attributes.
+    const isSubmitControl = e => {
+      const target = e.closest('button,input,label');
+      const control = target instanceof HTMLLabelElement ? target.control : target;
+      return (control instanceof HTMLButtonElement && control.type === 'submit')
+        || (control instanceof HTMLInputElement && ['submit','image'].includes(control.type));
+    };
     const labelOfControl = e => {
       const ids = clean(e.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
       const named = clean(ids.map(id => textWithoutInputs(e.getRootNode().getElementById?.(id))).join(' '));
@@ -2073,8 +2081,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       e.getAttribute('aria-selected'), e.getAttribute('aria-expanded'),
       e.getAttribute('aria-pressed'), e.getAttribute('aria-checked'),
       e.tagName === 'SUMMARY' ? e.closest('details')?.open : null,
-      locked(e),
-      (e instanceof HTMLButtonElement && e.type === 'submit') || (e instanceof HTMLInputElement && e.type === 'submit')
+      locked(e), isSubmitControl(e)
     ]);
 
     const fieldIds = listedFields.map(fieldIdentity);
@@ -2151,8 +2158,6 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
     };
 
     const outControls = listedControls.map(e => {
-      const isSubmit = (e instanceof HTMLButtonElement && e.type === 'submit')
-        || (e instanceof HTMLInputElement && e.type === 'submit');
       const role = e.getAttribute('role') || (e.tagName === 'SUMMARY' ? 'disclosure' : 'button');
       const details = e.tagName === 'SUMMARY' ? e.closest('details') : null;
       return {
@@ -2162,7 +2167,7 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
         hints: [labelOfControl(e), groupOf(e), e.name, e.id, e.title, e.getAttribute('aria-description'), e.getAttribute('data-action'), e.type]
           .map(s => clean(s).slice(0, 512)),
         locked: locked(e),
-        isSubmit,
+        isSubmit: isSubmitControl(e),
         selected: boolAttr(e, 'aria-selected'),
         expanded: details ? details.open : boolAttr(e, 'aria-expanded'),
         pressed: boolAttr(e, 'aria-pressed') ?? boolAttr(e, 'aria-checked')
@@ -2273,7 +2278,8 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       const container = () => input.form || input.closest('[role="search"],section,div') || document;
       const findTrigger = () => {
         const buttons = Array.from(container().querySelectorAll('button[type="button"],[role="button"]')).filter(b =>
-          visible(b) && !locked(b) && ['search','filter','find','apply filter'].includes(labelOfControl(b).toLowerCase())
+          !isSubmitControl(b) && visible(b) && !locked(b)
+            && ['search','filter','find','apply filter'].includes(labelOfControl(b).toLowerCase())
         );
         return buttons.length === 1 ? buttons[0] : null;
       };
@@ -2310,7 +2316,8 @@ public final class BrowserController: NSObject, ObservableObject, WKNavigationDe
       actionHref,
       paramName,
       triggerLabel: trigger ? labelOfControl(trigger).slice(0, 256) : null,
-      triggerHints: trigger ? [trigger.name, trigger.id, trigger.title, trigger.getAttribute('data-action')].map(s => clean(s)) : []
+      triggerHints: trigger ? [trigger.name, trigger.id, trigger.title, trigger.type, trigger.getAttribute('data-action')]
+        .map(s => clean(s)) : []
     });
     """#
 
