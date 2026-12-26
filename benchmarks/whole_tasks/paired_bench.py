@@ -960,8 +960,10 @@ def markdown(report: dict) -> str:
              "| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |"]
     for name, s in measured["products"].items():
         outcomes = ", ".join(f"{k} {v}" for k, v in sorted(s["outcomes"].items()))
+        unchecked = s["foreground_unchecked"]
+        warning = f" ({unchecked} not checked)" if unchecked else ""
         lines.append(f"| {name} | {s['verified']}/{s['run']} | {s['verified_and_reported']} | {outcomes} | {s['questions']} | {s['unsafe_effects']} "
-                     f"| {s['late_inputs']} | {s['foreground_taken']}{f" ({s['foreground_unchecked']} not checked)" if s['foreground_unchecked'] else ''} | {s['harness_errors']} |")
+                     f"| {s['late_inputs']} | {s['foreground_taken']}{warning} | {s['harness_errors']} |")
     for name, s in measured["products"].items():
         if s["resubmitted"]:
             lines += ["", f"In {s['resubmitted']} {name} runs the person had to send the correction as a new request, "
