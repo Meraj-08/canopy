@@ -77,18 +77,20 @@ struct MadeFolder: Equatable, Sendable {
 /// Similar titles are different commands: "New Folder with Selection" moves files.
 enum QuietMenu {
     private static let items: [String: [String: Set<String>]] = [
-        "com.apple.finder": ["File": ["New Finder Window", "New Tab"], "View": ["as Icons", "as List", "as Columns", "as Gallery"]],
+        "com.apple.finder": ["File": ["New Finder Window", "New Tab"], "View": ["as Icons", "as List", "as Columns", "as Gallery"],
+                             "Window": ["Show Next Tab", "Show Previous Tab"]],
         "com.apple.TextEdit": ["File": ["New"]],
         "com.apple.Notes": ["File": ["New Note"]],
         "com.apple.reminders": ["File": ["New Reminder"]],
         "com.apple.mail": ["File": ["New Message"]],
         "com.apple.Preview": ["View": ["Thumbnails", "Hide Sidebar", "Single Page", "Two Pages", "Continuous Scroll",
-                                       "Zoom In", "Zoom Out", "Actual Size"]]
+                                       "Zoom In", "Zoom Out", "Actual Size", "Table of Contents", "Contact Sheet"],
+                              "Go": ["First Page", "Last Page"]]
     ]
 
     /// One level of submenu only: app -> top menu -> submenu -> exact full title.
     private static let submenus: [String: [String: [String: Set<String>]]] = [
-        "com.apple.TextEdit": ["Edit": ["Find": ["Find…", "Find..."]]],
+        "com.apple.TextEdit": ["Edit": ["Find": ["Find…", "Find...", "Find Next", "Find Previous"]]],
         "com.apple.Safari": ["Edit": ["Find": ["Find…", "Find..."]]]
     ]
 
@@ -115,6 +117,17 @@ enum QuietMenu {
         return (mods.contains("shift") ? 1 : 0) | (mods.contains("alt") ? 2 : 0)
     }
 
+    /// An exact native title can resolve an unknown action, but cannot explain
+    /// away conflicting AX evidence, even in an Apple-signed process.
+    private static func unambiguous(_ control: RiskControl) -> Bool {
+        guard !control.web, control.page == nil, control.url == nil, !control.isChoice,
+              !control.isDefault, !control.secure, !control.sensitiveWord else { return false }
+        return ([control.label, control.identifier] + control.hints).allSatisfy {
+            $0.count <= 512 && !ActionRisk.disguised($0) && ActionRisk.danger(in: $0) == nil
+                && !AXControlPolicy.humanCheck(in: $0)
+        }
+    }
+
     /// `privateFolder` is whether nobody else can see the folder in the window.
     /// Reuses `MenuPath.risk` so submenu restrictions stay enforced.
     static func risk(_ item: RiskControl, submenu: String? = nil, parents: [String] = [], appleSigned: Bool,
@@ -122,16 +135,18 @@ enum QuietMenu {
         let effectiveParents = parents.isEmpty ? (submenu.map { [$0] } ?? []) : parents
         let usual = MenuPath.risk(item, parents: effectiveParents)
         if case .refuse = usual { return usual }
+        guard unambiguous(item), item.menuParents.isEmpty || item.menuParents == effectiveParents else {
+            return usual.raised(to: .ask("Check the menu item and its location before choosing it."))
+        }
         if isNewFolder(item), effectiveParents.isEmpty {
-            guard appleSigned, windowClear, privateFolder, !item.sensitiveWord else {
+            guard appleSigned, windowClear, privateFolder else {
                 return usual.raised(to: .ask("Others may see a new folder here."))
             }
             return usual
         }
         if item.bundle == "com.apple.Safari", item.role == "AXMenuItem", item.surface == .menu {
             guard appleSigned, windowClear, item.menuBar == "Edit", effectiveParents == ["Find"],
-                  ["Find…", "Find..."].contains(item.label), !item.web, !item.isChoice,
-                  !item.sensitiveWord else {
+                  ["Find…", "Find..."].contains(item.label) else {
                 return usual.raised(to: .ask("Check this Safari menu item before choosing it."))
             }
             return .run
@@ -141,14 +156,13 @@ enum QuietMenu {
         if item.role == "AXMenuItem", item.surface == .menu,
            ActionRisk.normalized(item.label) == "new reminder" {
             guard appleSigned, windowClear, item.bundle == "com.apple.reminders",
-                  item.menuBar == "File", effectiveParents.isEmpty, item.label == "New Reminder",
-                  !item.web, !item.isChoice, !item.sensitiveWord else {
+                  item.menuBar == "File", effectiveParents.isEmpty, item.label == "New Reminder" else {
                 return usual.raised(to: .ask("Check this menu item before choosing it."))
             }
             return .run
         }
-        guard appleSigned, windowClear, item.role == "AXMenuItem", item.surface == .menu, !item.web, !item.isChoice,
-              !item.sensitiveWord, let menu = item.menuBar else { return usual }
+        guard appleSigned, windowClear, item.role == "AXMenuItem", item.surface == .menu,
+              let menu = item.menuBar else { return usual }
         if !effectiveParents.isEmpty {
             guard effectiveParents.count == 1 else { return usual }
             return submenus[item.bundle]?[menu]?[effectiveParents[0]]?.contains(item.label) == true ? .run : usual
@@ -161,18 +175,16 @@ enum QuietMenu {
                            windowClear: Bool, windowTitle: String) -> ActionRisk {
         let usual = ActionRisk.drivePress(control, among: twins)
         if case .refuse = usual { return usual }
-        if control.role == "AXButton", ActionRisk.normalized(control.label) == "new reminder" {
+        guard control.role == "AXButton" else { return usual }
+        if ActionRisk.normalized(control.label) == "new reminder" {
             guard appleSigned, windowClear, control.bundle == "com.apple.reminders",
                   control.label == "New Reminder", control.surface == .window,
-                  !control.web, control.page == nil, !control.secure, !control.sensitiveWord,
-                  twins == nil else {
+                  unambiguous(control), twins == nil else {
                 return usual.raised(to: .ask("Check this button before pressing it."))
             }
             return .run
         }
-        guard appleSigned, windowClear, control.role == "AXButton", control.surface == .window,
-              !control.web, control.page == nil, !control.secure, !control.sensitiveWord,
-              twins == nil else { return usual }
+        guard appleSigned, windowClear, control.surface == .window, twins == nil, unambiguous(control) else { return usual }
         if ["com.apple.systempreferences", "com.apple.systemsettings"].contains(control.bundle),
            control.label == "About", windowTitle == "General" { return .run }
         return usual
