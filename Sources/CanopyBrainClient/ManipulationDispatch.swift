@@ -242,13 +242,13 @@ enum ManipulationDispatch {
                     return hit.canvas == bounds && !hit.namedControl
                 }
                 var writingTime = 0.0
-                if case .drawStrokes(let strokes, _, _) = gesture {
-                    writingTime = Double(strokes.reduce(0) { $0 + CanvasStrokePlanner.streamingWaypoints($1).count })
+                if let strokes = gesture.drawingStrokes {
+                    writingTime = Double(strokes.reduce(0) { $0 + $1.count })
                         * secondsPerWaypoint
                 }
                 // The permit covers the whole drawing. Never start words it cannot finish.
                 func timeAllows() -> Bool { Date().timeIntervalSince1970 + writingTime < permit.expiresAt }
-                let tooLong = "This is too much handwriting for one approval. Use a shorter phrase."
+                let tooLong = "This drawing needs more time than one approval allows. Try a shorter path or phrase."
                 guard timeAllows() else { return .refused(tooLong) }
                 for (index, point) in points.enumerated() {
                     // Hit tests are slow. Let Stop and takeover run between them.
@@ -261,7 +261,7 @@ enum ManipulationDispatch {
                     expired = !timeAllows()
                     return !expired
                 }
-                let drawn = await os.driver.performCanvas(request, authority: authority, displays: displays,
+                let drawn = await os.driver.performCanvas(request, commandID: action.id, authority: authority, displays: displays,
                     verifyTarget: {
                         ready() && points.first.map(onCanvas) == true && points.last.map(onCanvas) == true
                             ? source.identity : nil

@@ -83,6 +83,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case liveCorrection(String)
     case liveReply(LiveReply)
     case liveView(LiveViewReport)
+    case strokeTranscript(command: String, sequence: UInt32, final: String?)
     case voiceOut(pcm16: Data, seq: UInt32)
     case observationHeld(generation: UInt64, reason: String)
     case actionPause(command: String, seq: UInt32)
@@ -303,6 +304,15 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "realtime.live.state":
             guard expectedSession != nil else { return nil }
             return LiveViewReport(wire: data).map { .liveView($0) }
+        case "live.stroke":
+            guard expectedSession != nil, let command = data["cmd_id"] as? String,
+                  !command.isEmpty, command.utf8.count <= 128,
+                  let raw = data["seq"] as? NSNumber, CFGetTypeID(raw) != CFBooleanGetTypeID(),
+                  let sequence = UInt32(exactly: raw), sequence > 0 else { return nil }
+            if data.count == 2 { return .strokeTranscript(command: command, sequence: sequence, final: nil) }
+            guard data.count == 3, let text = data["text"] as? String,
+                  !text.isEmpty, text.utf8.count <= 200 else { return nil }
+            return .strokeTranscript(command: command, sequence: sequence, final: text)
         case "live.transcript":
             guard let isFinal = data["final"] as? Bool else { return nil }
             if isFinal {
@@ -670,8 +680,11 @@ public actor BrainConnection {
 
     /// Streams decoded text & binary server events until the WebSocket disconnects.
     /// `immediate` receives what a live view needs during a native action, which the ordered consumer waits for.
-    public func eventStream(onPause: (@Sendable () async -> Void)? = nil,
-                            immediate: (@Sendable (BrainServerEvent) async -> Void)? = nil) -> AsyncStream<BrainServerEvent> {
+    public func eventStream(
+        onPause: (@Sendable () async -> Void)? = nil,
+        immediate: (@Sendable (BrainServerEvent) async -> Void)? = nil,
+        onStroke: (@MainActor @Sendable (String, UInt32, String?) -> Void)? = nil
+    ) -> AsyncStream<BrainServerEvent> {
         AsyncStream { continuation in
             self.receiveLoopTask?.cancel()
             guard let ws = self.task else {
@@ -700,6 +713,11 @@ public actor BrainConnection {
                                     }
                                 }
                                 switch event {
+                                case .strokeTranscript(let command, let sequence, let final):
+                                    if case .listening = voiceGate, authority?.isActive == true {
+                                        await onStroke?(command, sequence, final)
+                                    }
+                                    continue
                                 case .actionPause:
                                     _ = await actionFeedback?(event)
                                     continue
@@ -1016,7 +1034,7 @@ public actor BrainConnection {
     }
 
     public func setLive(_ enabled: Bool, route: VoiceRoute? = nil, reviewDraft: Bool = false,
-                        liveCorrections: Bool = false) async throws {
+                        liveCorrections: Bool = false, strokeRevisions: Bool = false) async throws {
         guard !enabled || !voiceRefreshUnavailable else {
             throw BrainProtocolError.invalidEnvelope("Update Canopy Brain to confirm the voice route before listening")
         }
@@ -1029,7 +1047,10 @@ public actor BrainConnection {
         }
         voiceGate = .pending(route)
         var data: [String: Any] = ["language_hint": route.language, "voice_route": route.wire]
-        if liveCorrections { data["live_corrections"] = true }
+        if liveCorrections {
+            data["live_corrections"] = true
+            if strokeRevisions { data["stroke_revisions"] = true }
+        }
         if reviewDraft && route.language == "en" && routeHandshake?.localOnly == true {
             data["review_draft"] = true
         }

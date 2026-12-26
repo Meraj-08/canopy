@@ -55,7 +55,8 @@ extension LiveSessionController {
                 let verifiedLocal = await conn.routeHandshake?.localOnly == true
                 guard current == generation, currentMedia == mediaGeneration, connection === conn else { return }
                 let reviewDraft = !joiningTask && verifiedLocal && prepareVoiceDraftRecovery(route: route, target: boundTarget)
-                try await conn.setLive(true, route: route, reviewDraft: reviewDraft, liveCorrections: true)
+                try await conn.setLive(true, route: route, reviewDraft: reviewDraft,
+                                       liveCorrections: true, strokeRevisions: activeMode == .drive)
             } catch {
                 guard current == generation, currentMedia == mediaGeneration else { return }
                 emergencyStop(reason: "Microphone unavailable. Check Voice settings or keep typing.")

@@ -41,6 +41,7 @@ class DesktopDispatch:
         self.send = send
         self.timeout = timeout
         self.pending: tuple[str, asyncio.Future] | None = None
+        self.drawing_command: str | None = None
         self.general = False
         self._privacy = PrivacyShield()
 
@@ -76,6 +77,8 @@ class DesktopDispatch:
             raise RuntimeError("dispatch already in flight")
         result = asyncio.get_running_loop().create_future()
         self.pending = command["cmd_id"], result
+        if command["kind"] == "canvas" and command["args"].get("canvas_op") in ("draw", "handwriting"):
+            self.drawing_command = command["cmd_id"]
         event = Envelope("action.execute", {**command, "permit": permit}, session=self.session_id)
         try:
             gesture = command["kind"] in REVIEWED_GESTURES
@@ -93,6 +96,7 @@ class DesktopDispatch:
                     "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT, "_delivery_unknown": True}
         finally:
             self.pending = None
+            self.drawing_command = None
 
         certainty = data.get("dispatch_certainty")
         evidence = data.get("evidence")

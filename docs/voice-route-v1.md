@@ -78,6 +78,28 @@ while recognition is busy.
 A replacement request gets a fresh correlated observation. A challenge pauses
 execution. Review binds one decision to one editor, payload and target.
 
+## Revising a drawing in Drive
+
+A client that can handle in-flight changes sets both `live_corrections` and
+`stroke_revisions` to true in `live.start`. During a pending `canvas` draw or
+handwriting command, the helper sends a `live.stroke` event with `cmd_id` and
+a positive, increasing utterance `seq` when speech starts. The Mac records the
+current drawing revision and keeps drawing. Ordinary `live.transcript` events
+remain display-only.
+
+For an addressed final that passes the existing speech and privacy checks,
+the helper sends `live.stroke` with the same fields plus `text` (up to 200
+UTF-8 bytes). The socket reader delivers it while the action is running.
+The Mac requires a matching session, command, utterance and unchanged
+revision. An utterance that outlasts its drawing expires.
+
+“Canopy, a little higher” and “Canopy, make it smaller” shift or scale only
+the undrawn path. The pen lifts before repositioning. Up to eight geometric
+changes can fit within the canvas and the original permit. “Canopy, pen up”
+ends the drawing and “Canopy, skip the rest” finishes the current stroke.
+Stop still interrupts the task. Other addressed changes use the ordinary
+correction controls. Older clients retain the pause-on-speech behavior.
+
 ## Interrupted edits
 
 The ordinary command-tagged AX snapshot and verified `action.result` can

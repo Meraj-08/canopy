@@ -696,6 +696,7 @@ public final class LiveCGEventDriver {
     /// strictly inside verified canvas bounds with per-step authority checks and full held-input release on Stop.
     public func performCanvas(
         _ request: CanvasRequest,
+        commandID: String? = nil,
         authority: LiveExecutionAuthority,
         displays: [WindowDisplay]? = nil,
         hasSensitiveContent: Bool = false,
@@ -742,24 +743,24 @@ public final class LiveCGEventDriver {
         if let err = verifyLive() { return .refused(err) }
 
         switch request.operation {
-        case .drawStrokes(let strokes, let modifiers, let speed):
+        case .drawStrokes(_, let modifiers, let speed), .dragDraw(_, let modifiers, let speed):
             guard !request.requireVerification || verifyReadback != nil else {
                 return .refused(.unsafeOperation("Canvas drawing requires an independent readback."))
             }
-            var steps = 0
-            for points in strokes {
-                let result = await executeCanvasPolylineDrag(
-                    points: CanvasStrokePlanner.streamingWaypoints(points), button: "left",
-                    modifiers: modifiers, holdSpace: false,
-                    speed: speed, requireVerification: false, label: "Canvas stroke",
-                    authority: authority, verifyLive: verifyLive, verifyPoint: verifyPoint, verifyReadback: nil
-                )
-                steps += result.stepsExecuted
-                if let error = result.error {
-                    if steps == 0, result.dispatchCertainty == .notSent { return result }
-                    return .interrupted(error, stepsExecuted: steps, releasedInputs: result.releasedHeldInputs)
-                }
+            guard let strokes = request.operation.drawingStrokes, authority.strokePlan == nil else {
+                return .refused(.unsafeOperation("Another drawing is still in progress."))
             }
+            let plan = ActiveStrokePlan(strokes: strokes, safeRect: request.surface.safeRect, commandID: commandID)
+            authority.strokePlan = plan
+            defer {
+                plan.finish()
+                authority.strokePlan = nil
+            }
+            let drawn = await executeRevisableStrokes(
+                plan, modifiers: modifiers, speed: speed, authority: authority,
+                verifyLive: verifyLive, verifyPoint: verifyPoint)
+            guard drawn.ok else { return drawn }
+            let steps = drawn.stepsExecuted
             guard !Task.isCancelled, authority.isActive else {
                 return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: 0)
             }
@@ -769,21 +770,6 @@ public final class LiveCGEventDriver {
             return finalizeCanvasOutcome(
                 .dispatched("Canvas drawing dispatched", steps: steps),
                 requireVerification: request.requireVerification, verifyReadback: verifyReadback
-            )
-
-        case .dragDraw(let points, let modifiers, let speed):
-            return await executeCanvasPolylineDrag(
-                points: points,
-                button: "left",
-                modifiers: modifiers,
-                holdSpace: false,
-                speed: speed,
-                requireVerification: request.requireVerification,
-                label: "Canvas drag-draw",
-                authority: authority,
-                verifyLive: verifyLive,
-                verifyPoint: verifyPoint,
-                verifyReadback: verifyReadback
             )
 
         case .pan(let start, let end, let mode, let speed):
@@ -894,6 +880,82 @@ public final class LiveCGEventDriver {
                                     stepsExecuted: outcome.stepsExecuted, releasedInputs: 0)
             }
             return outcome
+        }
+    }
+
+    /// Posts an `ActiveStrokePlan` one pen event at a time. Spoken or typed revisions applied to the
+    /// plan between events change only ink that has not been posted. Every event re-checks Stop,
+    /// takeover, the live target, the canvas hit test and the write fence; any failure releases
+    /// every held input before returning.
+    private func executeRevisableStrokes(
+        _ plan: ActiveStrokePlan,
+        modifiers: [String],
+        speed: CursorSpeedPreset,
+        authority: LiveExecutionAuthority,
+        verifyLive: () -> NativeInputError?,
+        verifyPoint: (CGPoint) -> Bool
+    ) async -> NativeInputOutcome {
+        guard let parsedMods = MacKeyMapper.parseModifiers(modifiers) else {
+            return .refused(.unsupportedControl("Unsupported canvas modifier keys."))
+        }
+        let flagsRaw = parsedMods.flags.rawValue
+        var steps = 0
+        var wrote = false
+        func fail(_ error: NativeInputError) -> NativeInputOutcome {
+            plan.finish()
+            let released = releaseAllHeldInputs()
+            guard wrote else { return .refused(error) }
+            return .interrupted(error, stepsExecuted: steps, releasedInputs: released)
+        }
+        func live(_ point: CGPoint) -> NativeInputError? {
+            guard !Task.isCancelled, authority.isActive, verifyPoint(point) else { return .authorityRevoked }
+            return verifyLive()
+        }
+        while true {
+            let step = plan.next
+            switch step {
+            case .done:
+                guard wrote else { return .refused(.unsafeOperation("Drawing stopped before the first mark.")) }
+                return .dispatched("Canvas drawing sent across \(steps) steps", steps: steps)
+            case .penDown(let start):
+                let revision = plan.revision
+                let current = transport.currentCursorLocation() ?? start
+                for pt in Self.interpolatePoints(from: current, to: start, speed: speed) where approachTarget {
+                    if plan.revision != revision { break }
+                    guard !Task.isCancelled, authority.isActive else { return fail(.authorityRevoked) }
+                    if let error = verifyLive() { return fail(error) }
+                    transport.post(.mouseMoved(point: pt, tag: magicTag))
+                    if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
+                }
+                if plan.revision != revision { continue }
+                if let error = live(start) { return fail(error) }
+                for mod in parsedMods.canonical {
+                    guard authority.commitWrite() else { return fail(.authorityRevoked) }
+                    wrote = true
+                    pressModifiers([mod], flags: parsedMods.flags)
+                }
+                guard authority.commitWrite() else { return fail(.authorityRevoked) }
+                wrote = true
+                plan.advance(step)
+                tracker.mouseDown("left")
+                postMouseDown(button: "left", point: start, clickState: 1, flagsRaw: flagsRaw)
+                steps += 1
+            case .drag(let point):
+                if let error = live(point) { return fail(error) }
+                guard authority.commitWrite() else { return fail(.authorityRevoked) }
+                plan.advance(step)
+                postMouseDragged(button: "left", point: point, flagsRaw: flagsRaw)
+                steps += 1
+                if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
+            case .penUp(let end):
+                if let error = live(end) { return fail(error) }
+                guard authority.commitWrite() else { return fail(.authorityRevoked) }
+                plan.advance(step)
+                postMouseUp(button: "left", point: end, clickState: 1, flagsRaw: flagsRaw)
+                tracker.mouseUp("left")
+                if !parsedMods.canonical.isEmpty { releaseModifiers(parsedMods.canonical) }
+                steps += 1
+            }
         }
     }
 

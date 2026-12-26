@@ -34,6 +34,7 @@ extension LiveSessionController {
     var admitsLiveCorrections: Bool { !external && lesson == nil && lessonResume == nil }
 
     func correctionControlAvailable(_ text: String) -> Bool {
+        if admitsInFlightStrokeRevision, StrokeRevisionParser.parse(text) != nil { return true }
         guard isRunning || pausedTask != nil || correctionPhase != .idle,
               let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) else {
             return false
@@ -44,6 +45,9 @@ extension LiveSessionController {
 
     func handleLiveCorrection(_ text: String, mode: BrainExecutionMode,
                               spoken: Bool = false) -> LiveCorrectionHandling {
+        if !spoken, !SpokenInterrupt.matches(text), let handled = handleTypedStrokeRevision(text, mode: mode) {
+            return handled
+        }
         guard mode == activeMode, correctionControlAvailable(text),
               let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) else {
             return .unrecognized
@@ -155,7 +159,10 @@ extension LiveSessionController {
         let unresolved = uncertain || authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
         guard !unresolved, !external, activeMode == .drive, currentTurn?.usedAppNotes != true,
               let resumeID, progressID == resumeID, showsTaskSteps else {
-            guard isLiveStreaming, !correctionFromText else {
+            // A stroke transcript can deliver the replacement before the pause settles.
+            // A previously submitted correction awaiting acceptance belongs to the old turn.
+            let receivedReplacement = pendingCorrection != nil && !awaitingCorrection
+            guard isLiveStreaming, !correctionFromText, !receivedReplacement else {
                 let message = unresolved ? "Paused." : "Paused. No safe checkpoint is available. Start a new request."
                 let staged = pendingCorrection
                 emergencyStop(reason: message, interrupted: true, unresolvedEffect: unresolved)
