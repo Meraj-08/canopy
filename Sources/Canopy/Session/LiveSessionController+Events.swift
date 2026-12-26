@@ -269,6 +269,10 @@ extension LiveSessionController {
                 emergencyStop(reason: "Desktop action target unavailable or changed")
                 return
             }
+            if localPlannerConnected, executor?.currentCaptureBinding.windowID == nil,
+               !action.supportsWindowlessTarget(boundTarget) {
+                return emergencyStop(reason: "Pip needs a verified window for this action.")
+            }
             editReviews.invalidate()
             reviewPanel.dismiss()
             let execution = Task { @MainActor in await executeServerAction(action) }

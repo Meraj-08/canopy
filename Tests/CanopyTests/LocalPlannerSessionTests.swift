@@ -38,6 +38,22 @@ struct LocalPlannerSessionTests {
         return gate
     }
 
+    @Test func identityOnlyObservationAllowsOpenButNeverWindowInput() throws {
+        let app = try #require(DesktopTarget(pid: 42, bundle: "com.apple.TextEdit", window: nil))
+        func allowed(_ kind: String, element: Int? = nil, expect: String = "") throws -> Bool {
+            let json = #"{"cmd_id":"fixture","kind":"\#(kind)","args":{"expect":"\#(expect)"},"element":\#(element.map(String.init) ?? "null")}"#
+            return try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8)).supportsWindowlessTarget(app)
+        }
+        #expect(try allowed("open"))
+        #expect(try allowed("new_document"))
+        #expect(try allowed("verify", expect: app.bundle))
+        #expect(try !allowed("verify", expect: "com.example.other"))
+        #expect(try !allowed("open", element: 1))
+        for kind in ["click", "ax_set", "press", "type", "minimize", "move_window"] {
+            #expect(try !allowed(kind))
+        }
+    }
+
     @Test func separateExplicitGrantPersistsAndDoesNotEnableSharing() async throws {
         try await withSession { session in
             #expect(session.localPlannerOffered && !session.localPlannerChosen)

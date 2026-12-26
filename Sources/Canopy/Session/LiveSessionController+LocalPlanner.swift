@@ -71,3 +71,17 @@ extension LiveSessionController {
             old.providerManagedPlannerModel != next.providerManagedPlannerModel
     }
 }
+
+extension DesktopAction {
+    /// A minimized AX handle can outlive the last visible window. Never use
+    /// its controls for a subsequent command, even with a new permit.
+    func supportsWindowlessTarget(_ target: DesktopTarget?) -> Bool {
+        guard let target, element == nil else { return false }
+        switch kind {
+        case "open": return true
+        case "verify": return args.expect == target.bundle
+        case "new_document": return target.window == nil && target.bundle == "com.apple.TextEdit"
+        default: return false
+        }
+    }
+}
