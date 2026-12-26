@@ -8,24 +8,6 @@ import Foundation
 import os
 import SwiftUI
 
-/// One negotiation per connection attempt. A retry must only request the
-/// basic action set, even if the missing native condition recovers.
-struct GeneralActionNegotiation {
-    let mediaFirst: Bool
-    private(set) var limited: Bool
-
-    init(mediaFirst: Bool = false, limited: Bool = false) {
-        self.mediaFirst = mediaFirst
-        self.limited = limited
-    }
-
-    mutating func retryLimited(requested: Bool, admitted: Bool) -> Bool {
-        guard requested, !admitted, !limited else { return false }
-        limited = true
-        return true
-    }
-}
-
 struct GeneralActionAccess {
     var drive, consent, localOwner, localTurn, localPlanner, unpaired: Bool
     var monitor, risk, approvals, outsideLesson, outsideWatch: Bool
@@ -156,7 +138,7 @@ extension LiveSessionController {
     /// Media is enabled synchronously, before its startup task is scheduled.
     /// A typed turn can arrive before that task runs or while the helper starts.
     func initialNegotiation() -> GeneralActionNegotiation {
-        GeneralActionNegotiation(mediaFirst: !external && (liveEnabled || currentTurn == nil))
+        GeneralActionNegotiation(external: external, liveEnabled: liveEnabled, hasTurn: currentTurn != nil)
     }
 
     func ensureConnected(mode: BrainExecutionMode) async throws {
@@ -401,11 +383,9 @@ extension LiveSessionController {
             native.actionPace = preferences.effective.actionPace
             setAgentCursorVisible(mode == .drive && preferences.effective.agentCursorVisible)
             applyAgentCursorPace(preferences.effective.actionPace)
-            native.startedWithoutTask = negotiation.mediaFirst
-            native.generalActions = DesktopActionExecutor.allowsGeneralActions(
+            negotiation.configure(native,
                 requested: general && generalAccess(localOwner: localOwner).sessionAllowed, granted: granted,
                 paired: external || goalPort?.hasActivePairs == true, integration: integrationMode)
-            native.worksBehind = native.generalActions && !negotiation.mediaFirst
             // A partial echo may already have enabled the general planner.
             // Never install a narrow executor on that session.
             if negotiation.retryLimited(requested: general, admitted: native.generalActions) {

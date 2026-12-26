@@ -2,6 +2,36 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+/// One negotiation per connection attempt. A retry must only request the
+/// basic action set, even if the missing native condition recovers.
+package struct GeneralActionNegotiation {
+    package let mediaFirst: Bool
+    package private(set) var limited: Bool
+
+    package init(mediaFirst: Bool = false, limited: Bool = false) {
+        self.mediaFirst = mediaFirst
+        self.limited = limited
+    }
+
+    package init(external: Bool, liveEnabled: Bool, hasTurn: Bool) {
+        self.init(mediaFirst: !external && (liveEnabled || !hasTurn))
+    }
+
+    @MainActor package func configure(_ executor: DesktopActionExecutor, requested: Bool, granted: Bool,
+                                      paired: Bool, integration: BrainIntegrationMode) {
+        executor.startedWithoutTask = mediaFirst
+        executor.generalActions = DesktopActionExecutor.allowsGeneralActions(
+            requested: requested, granted: granted, paired: paired, integration: integration)
+        executor.worksBehind = executor.generalActions && !mediaFirst
+    }
+
+    package mutating func retryLimited(requested: Bool, admitted: Bool) -> Bool {
+        guard requested, !admitted, !limited else { return false }
+        limited = true
+        return true
+    }
+}
+
 /// What the user is asked before one risky input. Built only from facts the
 /// Mac reports. The planner's reasoning is never shown as a reason to agree.
 package struct ActionConfirmation: Equatable, Sendable {

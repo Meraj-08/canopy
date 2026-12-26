@@ -12,7 +12,8 @@ struct RoutineApprovalTests {
         return item
     }
 
-    private struct Focus {
+    private struct ViewState {
+        var consent = true
         var active = true
         var frontmost: pid_t? = 42
         var focused: Int? = 1
@@ -23,7 +24,7 @@ struct RoutineApprovalTests {
                         allow: Bool = false, moved: Bool = false,
                         request: QuietMenu.RequestedView? = nil, flagged: Bool = false,
                         repeated: Bool = false, stop: Bool = false,
-                        worksBehind: Bool = false, focus: Focus = Focus(), afterReady: Focus? = nil,
+                        liveEnabled: Bool = false, focus: ViewState = ViewState(), afterReady: ViewState? = nil,
                         deadline: ContinuousClock.Instant? = nil) async throws -> (questions: Int, writes: Int) {
         let gate = LiveExecutionAuthority(mode: .drive)
         let admitted = gate.admit(startMonitor: { { true } })
@@ -40,9 +41,21 @@ struct RoutineApprovalTests {
         let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
         try #require(gate.beginCommand(revision: #require(gate.activeRevision), expiresAt: now + 60))
         let executor = DesktopActionExecutor(ownerToken: "fixture", authority: gate)
-        executor.generalActions = true
-        executor.worksBehind = worksBehind
+        let negotiation = GeneralActionNegotiation(external: false, liveEnabled: liveEnabled, hasTurn: true)
+        negotiation.configure(executor, requested: true, granted: true, paired: false, integration: .canopyUsesPlanner)
+        try #require(executor.generalActions && executor.worksBehind == !liveEnabled)
+        let route = try #require(ActionRisk.route(action, bundle: item.bundle, general: executor.generalActions))
+        try #require(route == .menu && FrontStep.need(.init(route: route)) == .none)
+
         var live = item, currentFocus = focus
+        executor.generalConsent = { currentFocus.consent }
+        executor.confirmAction = { _, _ in allow }
+        let grant = UUID()
+        var pending = QuietMenu.PendingView()
+        pending.bind(request, grantID: grant)
+        let view = executor.requestedMenuView(pending.take(grantID: grant), for: action, bundle: item.bundle,
+                                              repeated: repeated, topLevel: item.menuParents.isEmpty, label: item.label)
+        #expect(pending.take(grantID: grant) == nil)
         func inFront() -> Bool {
             executor.requestedViewIsForeground(mode: gate.mode, active: currentFocus.active, pid: 42,
                                                frontmost: currentFocus.frontmost, window: 1, focused: currentFocus.focused)
@@ -50,12 +63,13 @@ struct RoutineApprovalTests {
         func risk() -> ActionRisk {
             GeneralAction.recheck(item, live) {
                 QuietMenu.risk($0, parents: $0.menuParents, appleSigned: signed, windowClear: clear, privateFolder: false,
-                               requestedView: request?.matches(action) == true && inFront() ? request : nil)
+                               requestedView: inFront() ? view : nil)
             }
         }
         var questions = 0, writes = 0
         let result = await GeneralAction.perform(action, authority: gate, risk: risk(), repeated: repeated,
-            confirm: { _ in questions += 1; return allow }, current: { true }, recheck: risk,
+            confirm: { _ in questions += 1; return allow },
+            current: { executor.generalConsent?() == true }, recheck: risk,
             ready: {
                 if stop { gate.revoke() }
                 if let afterReady { currentFocus = afterReady }
@@ -86,20 +100,38 @@ struct RoutineApprovalTests {
     }
 
     @Test func typedDriveChecksPreviewFocusEvenWhenMenusCanWorkBehind() async throws {
-        #expect(FrontStep.need(.init(route: .menu)) == .none)
         for label in ["Show Markup Toolbar", "Hide Markup Toolbar"] {
             let item = menu("com.apple.Preview", "View", label)
             let request = try #require(QuietMenu.RequestedView(label, observation: UUID(), revision: 1))
-            let front = try await replay(item, request: request, worksBehind: true)
+            let front = try await replay(item, request: request, liveEnabled: false)
             #expect(front.questions == 0 && front.writes == 1)
-            for lost in [Focus(active: false), Focus(frontmost: 43), Focus(frontmost: nil),
-                         Focus(focused: 2), Focus(focused: nil)] {
-                let behind = try await replay(item, request: request, worksBehind: true, focus: lost)
+            let withdrawn = try await replay(item, allow: true, request: request, afterReady: ViewState(consent: false))
+            #expect(withdrawn.questions == 0 && withdrawn.writes == 0)
+            for lost in [ViewState(active: false), ViewState(frontmost: 43), ViewState(frontmost: nil),
+                         ViewState(focused: 2), ViewState(focused: nil)] {
+                let behind = try await replay(item, request: request, liveEnabled: false, focus: lost)
                 #expect(behind.questions == 1 && behind.writes == 0)
-                let drift = try await replay(item, request: request, worksBehind: true, afterReady: lost)
+                let drift = try await replay(item, request: request, liveEnabled: false, afterReady: lost)
                 #expect(drift.questions == 0 && drift.writes == 0)
             }
         }
+    }
+
+    @Test func requestedViewRequiresDriveConsentAndAvailableReview() {
+        let executor = DesktopActionExecutor(ownerToken: "fixture")
+        let negotiation = GeneralActionNegotiation(external: false, liveEnabled: false, hasTurn: true)
+        negotiation.configure(executor, requested: true, granted: true, paired: false, integration: .canopyUsesPlanner)
+        #expect(!negotiation.mediaFirst && executor.worksBehind)
+        func eligible(_ mode: BrainExecutionMode) -> Bool {
+            executor.requestedViewIsForeground(mode: mode, active: true, pid: 42, frontmost: 42, window: 1, focused: 1)
+        }
+        executor.generalConsent = { true }
+        #expect(!eligible(.drive))
+        executor.confirmAction = { _, _ in false }
+        #expect(eligible(.drive))
+        #expect(!eligible(.background))
+        executor.generalConsent = { false }
+        #expect(!eligible(.drive))
     }
 
     @Test func requestedViewBudget() async throws {

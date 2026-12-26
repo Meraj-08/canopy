@@ -3957,13 +3957,21 @@ public final class DesktopActionExecutor {
             }, evidence: "Clicked the approved point once.")
     }
 
+    func requestedMenuView(_ request: QuietMenu.RequestedView?, for action: DesktopAction,
+                           bundle: String, repeated: Bool, topLevel: Bool, label: String) -> QuietMenu.RequestedView? {
+        guard let request, !repeated, bundle == "com.apple.Preview", topLevel,
+              request.matches(action), label == request.label else { return nil }
+        return request
+    }
+
     // worksBehind permits a menu route without activation. It says nothing
     // about which app and window actually have focus when we check the risk.
     func requestedViewIsForeground<Window: Equatable>(
         mode: BrainExecutionMode, active: Bool, pid: pid_t, frontmost: pid_t?,
         window: Window, focused: Window?
     ) -> Bool {
-        generalActions && mode == .drive && active && frontmost == pid && focused == window
+        generalActions && mode == .drive && active && frontmost == pid && focused == window &&
+            generalConsent?() == true && confirmAction != nil
     }
 
     private func menuGeneral(_ action: DesktopAction, in context: GeneralContext,
@@ -4002,10 +4010,8 @@ public final class DesktopActionExecutor {
             return .refused("That item opens another menu. Name the item inside it, such as \"Font > Bold\".", refresh: true)
         }
         let label = command.rawLabel, identity = binding
-        let view = request.flatMap { candidate in
-            !context.repeated && context.bundle == "com.apple.Preview" && parents.isEmpty &&
-                candidate.matches(action) && label == item ? candidate : nil
-        }
+        let view = requestedMenuView(request, for: action, bundle: context.bundle, repeated: context.repeated,
+                                     topLevel: parents.isEmpty, label: label)
         func viewItem(_ view: QuietMenu.RequestedView, after: Bool) -> AXUIElement? {
             var owner: pid_t = 0
             guard let bar = context.root.element(kAXMenuBarAttribute),
