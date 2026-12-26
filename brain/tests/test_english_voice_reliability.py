@@ -12,11 +12,23 @@ SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "score-english-voice-
 SPEC = importlib.util.spec_from_file_location("english_reliability_scorer", SCRIPT)
 SCORER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SCORER)
+E2E_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "production-e2e.py"
+E2E_SPEC = importlib.util.spec_from_file_location("production_e2e", E2E_SCRIPT)
+E2E = importlib.util.module_from_spec(E2E_SPEC)
+E2E_SPEC.loader.exec_module(E2E)
 
 CLEAR = VoiceContext(evidence=VoiceEvidence(0.99, 0.08, 0.01))
 
 
 class EnglishReliabilityTests(unittest.TestCase):
+    def test_production_e2e_phrase_is_a_single_admitted_read_only_command(self):
+        token = "Canopy0123456789"
+        phrase = E2E.spoken_phrase(token)
+        self.assertEqual(phrase, f"Canopy show the visible disposable window token {token}")
+        intent = classify_utterance(phrase, CLEAR)
+        self.assertEqual(intent.kind, VoiceIntentKind.DESKTOP_COMMAND)
+        self.assertEqual(intent.payload, f"show the visible disposable window token {token}")
+
     def test_conversational_takeover_cannot_stop_a_partial_or_longer_sentence(self):
         for words in ("I will take it from here", "Let me take it from here", "Stop voice capture"):
             with self.subTest(words=words):

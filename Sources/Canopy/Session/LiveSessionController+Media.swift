@@ -78,6 +78,8 @@ extension LiveSessionController {
         WindowFrameStream(target: target, authorized: { [weak self] in
             guard let self, self.screenCaptureEnabled, self.hudVisible != false,
                   self.authority?.isActive == true else { return false }
+            if let required = self.productionE2ETargetDocument,
+               !target.matchesDocument(required) { return false }
             return self.worksBehind || self.foreground() == target
         }, lostConsent: { [weak self] in
             self?.emergencyStop(reason: "Shared window changed or became unavailable", interrupted: true)

@@ -48,6 +48,10 @@ struct ProductionE2ETests {
         try run.uuidString.lowercased().write(
             to: root.appending(path: ".canopy-production-e2e"), atomically: true, encoding: .utf8
         )
+        #expect(throws: ProductionE2EError.self) { try config.validate() }
+        try "Disposable target".write(
+            to: root.appending(path: "target.txt"), atomically: true, encoding: .utf8
+        )
         try config.validate()
 
         let symlinkedRoot = URL(fileURLWithPath: "/tmp").appending(path: root.lastPathComponent)

@@ -17,6 +17,7 @@ struct ProductionE2EConfiguration: Codable, Equatable {
 
     var workspaceURL: URL { URL(fileURLWithPath: workspace, isDirectory: true).standardizedFileURL }
     var evidenceURL: URL { URL(fileURLWithPath: evidencePath).standardizedFileURL }
+    var targetURL: URL { workspaceURL.appending(path: "target.txt").standardizedFileURL }
 
     func validate(fileManager: FileManager = .default) throws {
         guard schemaVersion == Self.schema else { throw ProductionE2EError.invalidConfiguration("unsupported schema") }
@@ -38,6 +39,9 @@ struct ProductionE2EConfiguration: Codable, Equatable {
         guard fileManager.isReadableFile(atPath: marker.path),
               markerValue.flatMap(UUID.init(uuidString:)) == runID else {
             throw ProductionE2EError.invalidConfiguration("isolated workspace marker is missing or mismatched")
+        }
+        guard fileManager.isReadableFile(atPath: targetURL.path) else {
+            throw ProductionE2EError.invalidConfiguration("isolated target document is missing or unreadable")
         }
         if !preflightOnly && !operatorPresent {
             throw ProductionE2EError.invalidConfiguration("a real microphone run requires an operator-present assertion")
@@ -234,7 +238,14 @@ final class ProductionE2ERunner {
             session.productionE2EObserver = { [weak self] event in
                 self?.turnTracker.observe(event)
             }
-            defer { session.productionE2EObserver = nil }
+            session.productionE2ETargetDocument = configuration.targetURL.resolvingSymlinksInPath()
+            defer {
+                session.productionE2EObserver = nil
+                session.productionE2ETargetDocument = nil
+            }
+            guard session.foreground()?.matchesDocument(configuration.targetURL) == true else {
+                throw ProductionE2EError.invalidConfiguration("the isolated target document changed before capture")
+            }
             session.setLiveVoiceAndScreen(true)
             let deadline = ContinuousClock.now.advanced(by: .seconds(configuration.timeoutSeconds))
             while ContinuousClock.now < deadline {
@@ -295,8 +306,9 @@ final class ProductionE2ERunner {
         if !permission.accessibility { blockers.append("Canopy.app accessibility permission is not already granted") }
         if !permission.inputMonitoring { blockers.append("Canopy.app input-monitoring permission is not already granted") }
         if session.voiceChoice.liveRoute() == nil { blockers.append("no verified local speech model is configured") }
-        if target?.bundle != configuration.expectedTargetBundle || target?.window == nil {
-            blockers.append("the isolated target window is not foreground and accessible")
+        if target?.bundle != configuration.expectedTargetBundle || target?.window == nil ||
+            target?.matchesDocument(configuration.targetURL) != true {
+            blockers.append("the isolated target document is not foreground and accessible")
         }
         if !local { blockers.append("configured planner is not a locally provable no-cost route") }
         if !blockers.isEmpty { throw ProductionE2EError.invalidConfiguration(blockers.joined(separator: "; ")) }

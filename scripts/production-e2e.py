@@ -25,6 +25,10 @@ APP_STARTUP_ALLOWANCE_SECONDS = 15
 LOCAL_PLANNER_ROUTES = frozenset({"ollama", "lmstudio", "vllm"})
 
 
+def spoken_phrase(token: str) -> str:
+    return f"Canopy show the visible disposable window token {token}"
+
+
 def running_pids(name: str) -> set[int]:
     result = subprocess.run(["pgrep", "-x", name], text=True, capture_output=True)
     if result.returncode not in (0, 1):
@@ -167,7 +171,7 @@ def execute(args: argparse.Namespace, *, preflight: bool) -> int:
             raise RuntimeError("could not identify the isolated TextEdit process")
         if not preflight:
             print("When Canopy shows Listening, speak exactly this disposable phrase:", flush=True)
-            print(f"Canopy describe the visible disposable window and include {token}", flush=True)
+            print(spoken_phrase(token), flush=True)
         try:
             process = subprocess.run(
                 [str(binary), "--canopy-production-e2e", str(config)],

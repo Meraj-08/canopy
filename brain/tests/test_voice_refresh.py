@@ -241,4 +241,4 @@ class TestProductionE2EVoiceEvidence(VoiceSessionFixture):
         await self.listen()
         self.feed(1)
         query = await self.read("ax.query")
-        self.assertEqual(query.data["admitted_request"], self.stt.canned_text)
+        self.assertEqual(query.data["admitted_request"], "नीचे स्क्रॉल करो")
