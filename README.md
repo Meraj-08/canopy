@@ -36,7 +36,7 @@ The installer:
 
 - Downloads only from `github.com/Meraj-08/canopy/releases`.
 - Verifies `SHA256SUMS`, the app bundle ID, its strict code signature, and its signing identity before replacing anything.
-- Requires release-named DMGs to use a Developer ID Application identity and refuses an upgrade when its designated requirement differs from the installed app.
+- Requires release-named DMGs to use a Developer ID Application identity. When replacing an existing Developer ID installation, it refuses an upgrade whose designated requirement differs. An ad-hoc development build can be replaced by a Developer ID release with a warning; macOS may ask for permissions again.
 - Installs into `~/Applications/Canopy.app` by default (pass `--install-dir <dir>` for another writable folder; never uses `sudo`).
 - Refuses to replace a running Canopy app or `canopy_brain` process silently.
 - Keeps existing settings, conversation history, and login Keychain items.
@@ -147,7 +147,7 @@ Voice typing always shows editable text before you send it, and replies remain w
 
 - **Apple Speech** runs on this Mac in reviewed mode. Choose it in Settings, then grant Microphone and Speech Recognition when asked.
 - **Local Whisper** supports Base (148 MB), Small (488 MB), and Large v3 Turbo (1.6 GB). Download buttons appear only in a build that includes the signed `whisper-cli` helper and its test audio. Downloads come from Hugging Face; Canopy pins the model size and SHA-256, tests it locally, and sends no audio with the download request. The default developer bundle does not include the helper.
-- **Hold to talk and review** is optional. Enable it under **Shortcut**, hold the active shortcut for 350 ms, speak after **Listening**, then release and review the draft. It does not submit or approve a task. [Hold-to-talk setup](docs/hold-to-talk.md)
+- **Hold to talk and review** is optional. First use voice input to choose Apple Speech or Whisper and grant its requested permissions; the shortcut cannot request them. Enable the option under **Shortcut**, tap the shortcut to open the Assistant if it is hidden, and wait until the Assistant is idle. Then hold the active shortcut for 350 ms, speak after **Listening**, release, and review the draft. It does not submit or approve a task. [Hold-to-talk setup](docs/hold-to-talk.md)
 
 Voice is still **Early**. In 120 synthetic English fixture clips, 12 commands matched, 10 were safely blocked, 79 were route errors, and 19 remained unverified ([fixture details](docs/voice-english-subset.md)). These are component results, not microphone accuracy. Real-speaker English, Hindi, and Hinglish recognition and latency remain unverified. [Voice qualification](docs/voice-qualification.md) · [Whisper setup](docs/whisper-model.md)
 
