@@ -100,6 +100,38 @@ struct AXSelectionTests {
         }
     }
 
+    @Test(arguments: [
+        "e\u{301}", // Decomposed é
+        "\u{915}\u{94D}\u{937}\u{93F}", // Hindi क्षि
+        "\u{1112}\u{1161}\u{11AB}", // Decomposed 한
+        "\u{1F469}\u{200D}\u{1F4BB}" // Joined emoji
+    ])
+    func longTextFitsWhatTheBrainAccepts(character: String) throws {
+        #expect(character.count == 1)
+        let name = String(repeating: character, count: 96)
+        #expect(name.count == 96 && name.unicodeScalars.count > AXSelection.scalarLimit)
+        let selected = row(0, name, "24 KB")
+        let found = try #require(read(container("AXTable", kAXSelectedRowsAttribute, [selected], select: [selected], title: name)).first)
+        let kept = AXSelection.scalarLimit / character.unicodeScalars.count
+        // Whole characters are dropped, and the other text on the row is kept.
+        let expected = String(repeating: character, count: kept)
+        #expect(found.label.unicodeScalars.elementsEqual(expected.unicodeScalars))
+        #expect(found.items[0].text.count == 2 && found.items[0].text[1] == "24 KB")
+        #expect(found.items[0].text[0].unicodeScalars.elementsEqual(expected.unicodeScalars))
+    }
+
+    @Test func ordinaryLongTextIsStillClippedByCharacters() throws {
+        let selected = row(0, String(repeating: "a", count: 200))
+        let found = try #require(read(container("AXTable", kAXSelectedRowsAttribute, [selected], select: [selected])).first)
+        #expect(found.items[0].text == [String(repeating: "a", count: 96)])
+    }
+
+    @Test func aSecretPastTheClipIsStillJudged() throws {
+        let hidden = row(0, String(repeating: "e\u{301}", count: 90) + " sk-ant-api03-" + String(repeating: "a1B2", count: 12))
+        let found = try #require(read(container("AXTable", kAXSelectedRowsAttribute, [], select: [hidden])).first)
+        #expect(found.items == [.init(kind: "row", position: 1, text: [], withheld: true)])
+    }
+
     @Test func protectedWindowsReportNothing() {
         let selected = row(0, "Invoice.pdf")
         func table() -> Node { container("AXTable", kAXSelectedRowsAttribute, [selected], select: [selected]) }

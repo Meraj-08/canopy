@@ -40,6 +40,8 @@ extension AXSelection {
     static let itemLimit = 8
     private static let candidateLimit = 16
     private static let textLimit = 6
+    /// The longest text `Selection.from_wire` in `protocol.py` accepts.
+    static let scalarLimit = 160
     private static let nodeLimit = 32
 
     static func attributes(for role: String) -> [(name: String, kind: String)] {
@@ -111,7 +113,11 @@ extension AXSelection {
         texts.allSatisfy { WindowCaptureScope.allowsText($0) } && WindowCaptureScope.allowsObservationText(texts)
     }
 
+    /// Whole characters only. The Brain counts code points and drops every
+    /// selection if one text is too long, and a character can hold several.
     private static func clip(_ text: String) -> String {
-        String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(96))
+        var line = String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(96))
+        while line.unicodeScalars.count > scalarLimit { line.removeLast() }
+        return line
     }
 }
