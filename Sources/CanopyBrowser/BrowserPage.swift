@@ -77,7 +77,7 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var mainFramePermit = false
     private let scopedVideoLookup: Bool
     private var scopedNavigation: Bool { snapshots != nil || scopedVideoLookup || target == .form }
-    private let snapshots: BrowserSnapshotLoader?
+    private var snapshots: BrowserSnapshotLoader?
     private let loadRequest: (WKWebView, URLRequest) -> WKNavigation?
     private var readyWaiters: [(id: UUID, continuation: CheckedContinuation<PageReadyOutcome, Never>)] = []
     private var webObservations: [NSKeyValueObservation] = []
@@ -654,7 +654,6 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         windowID: UInt32 = 0,
         isPrivateOrIncognito: Bool = false,
         scopedVideoLookup: Bool = false,
-        snapshots: BrowserSnapshotLoader? = nil,
         loadRequest: @escaping (WKWebView, URLRequest) -> WKNavigation? = { $0.load($1) }
     ) {
         self.target = target
@@ -664,8 +663,14 @@ final class BrowserPage: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         self.isPrivateOrIncognito = isPrivateOrIncognito
         self.scopedVideoLookup = scopedVideoLookup
         self.search = target.seed
-        self.snapshots = snapshots
         self.loadRequest = loadRequest
+    }
+
+    // Keep snapshot setup out of the default arguments synthesized for
+    // Board.pages. Swift 6.1.2 crashes lowering that stored-property closure.
+    convenience init(snapshots: BrowserSnapshotLoader) {
+        self.init(.form)
+        self.snapshots = snapshots
     }
 
     func prepareView() -> WKWebView {

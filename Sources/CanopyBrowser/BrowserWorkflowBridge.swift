@@ -66,7 +66,7 @@ final class BrowserWorkflowBridge {
 
     init(fixtureOrigin: URL? = nil) {
         loader = BrowserSnapshotLoader(fixtureOrigin: fixtureOrigin)
-        page = BrowserPage(.form, snapshots: loader)
+        page = BrowserPage(snapshots: loader)
         view = page.prepareView()
     }
 
