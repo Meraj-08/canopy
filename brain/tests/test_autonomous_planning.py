@@ -8,7 +8,7 @@ import uuid
 from unittest.mock import AsyncMock
 
 from canopy_brain.protocol import AXElement, Envelope
-from canopy_brain.goal_check import ReviewGap, verify_goal
+from canopy_brain.goal_check import ReviewGap, explicit_presses, field_assignments, task_steps, verify_goal
 
 if __package__:
     from .test_general_act import GeneralActFixture, button, refused, verified
@@ -94,6 +94,48 @@ class AutonomousPlanningTests(GeneralActFixture):
         self.assertEqual(task["status"], "completed")
         self.assertEqual([c["element"] for c in self.commands], [1])
         self.assertEqual(self.prompts[1]["feedback"][-1]["status"], "incomplete")
+
+    async def test_assignment_replans_insertion_and_rejects_partial_receipt(self):
+        fields = [button(1, "Ledger", "AXTextField", focused=True, value_preview="Old")]
+        self.s.update_elements(fields)
+        goal = 'Set "Ledger" to "Willow"'
+        task = await self.run_goal(
+            ['type "Willow"', 'ax_set #1 "Willow"', 'done "checked"', "complete"],
+            [(verified("AX field value matched"), fields)], goal)
+        self.assertEqual(task["status"], "completed")
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["ax_set"])
+        self.assertIn("ax_set", self.prompts[1]["feedback"][-1]["evidence"])
+        insertion = dict(self.prompts[-1]["receipts"][0], action="type",
+                         evidence="AX selection replacement matched")
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        self.assertFalse((await verify_goal(self.s, goal, [insertion], {}))[0])
+        self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_search_prerequisite_skipped_but_conflicting_writes_veto_completion(self):
+        fields = [button(1, "Search", "AXTextField", focused=True), button(2, "City", "AXTextField"),
+                  button(3, "Team", "AXTextField")]
+        self.s.update_elements(fields)
+        goal = 'Find "Ada" then set "City" to "Paris" then fill "Team" with "West"'
+        task = await self.run_goal(
+            ['type "Ada"', 'ax_set #2 "Paris"', 'ax_set #3 "West"', 'done "checked"', "complete"],
+            [(verified("AX selection replacement matched"), fields),
+             (verified("AX field value matched"), fields), (verified("AX field value matched"), fields)], goal)
+        self.assertEqual(task["status"], "completed", task)
+        search, city, team = self.prompts[-1]["receipts"]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 0))
+        for rows in ([search, team, city], [search, dict(city, matching_literal_ids=[]), city, team],
+                     [search, city, team, dict(city, control_literal_ids=[])], [search, team]):
+            self.assertFalse((await verify_goal(self.s, goal, rows, {}))[0])
+        self.s.router.stream_plan.assert_not_awaited()
+
+    def test_digit_adjacent_literals_preserve_suffix_and_cannot_alias_indices(self):
+        for digit in ("0", "2", "123456789"):
+            edit = f'Set "City" to "Paris"{digit}'
+            press = f'Click "Tab"{digit}'
+            self.assertEqual(field_assignments(edit)[0], [])
+            self.assertEqual(explicit_presses(press), [])
+            for goal in (edit, press):
+                self.assertEqual(task_steps(goal)[0]["request"], goal)
 
     async def test_wrong_destination_readback_vetoes_exact_value(self):
         row = dict(action="ax_set", before=self.s.active_app, after=self.s.active_app,

@@ -126,7 +126,7 @@ Verified step numbers are complete. Never replay sent or verified actions. Dispa
 means accepted without proof. Skipped steps lack proof. Check fresh controls.
 Drive: open "App" by name even if running, never focus to switch apps. For explicit
 blank document creation open TextEdit then new_document, await verified creation
-before type. Preserve exact text. In quotes \\n starts a new line, \\\\ is a backslash. Commands:
+before type. Use ax_set for whole-field assignments. Preserve exact text. In quotes \\n starts a new line, \\\\ is a backslash. Commands:
 ax_press #N, focus #N, type "text", ax_set #N "text", press cmd+f, press return
 (may submit), menu "File" "New Folder", menu "Format" "Font > Bold", select #N "Large", drag #N 75 (zoom/size),
 scroll 640 400 0 -420, inspect "App", verify "label", wait 500 (50-1500 ms, up
@@ -337,7 +337,7 @@ _PLANNER_FEEDBACK_FIELDS = frozenset({
 })
 SUPERSEDED = "No input sent. The window image changed after that decision. Decide again from the current image."
 PRESS_MISMATCH = "No input sent. Use the next requested control in order, or say why it is unavailable."
-FIELD_MISMATCH = "No input sent. Match the requested field and value exactly using the current controls."
+FIELD_MISMATCH = "No input sent. Use ax_set with the exact requested field and value from the current controls."
 _FIXED_PLANNER_EVIDENCE = (
     PRESS_MISMATCH, FIELD_MISMATCH,
     "No input sent. That was not a command. Send one command line only.",
@@ -1606,7 +1606,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     # Bind both halves of each explicit pair without treating
                     # other clauses (e.g. a search prerequisite) as assignments.
                     checking_assignment = exhaustive or any(label == field or value == text for field, text in assignments)
-                    if checking_assignment and (assignment_index >= len(assignments)
+                    if checking_assignment and (cmd.kind != K.AX_SET or assignment_index >= len(assignments)
                                                 or (label, value) != assignments[assignment_index]):
                         mismatch = FIELD_MISMATCH
                 effect = input_identity(app, binding.window_id, cmd, control, session.elements)

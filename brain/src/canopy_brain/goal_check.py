@@ -515,7 +515,7 @@ _QUANTITIES = {"both": 2, "two": 2, "three": 3, "four": 4, "2": 2, "3": 3, "4": 
 
 def _masked_goal(goal: str) -> str:
     ids = count()
-    masked = _QUOTED.sub(lambda _: f"\ufffc{next(ids)}", goal)
+    masked = _QUOTED.sub(lambda _: f"\ufffc{next(ids)}\ufffc", goal)
     return " ".join(masked.split()).rstrip(".!?।")
 
 
@@ -569,7 +569,7 @@ def document_insertion(goal: str) -> tuple[int, str] | None:
         if _APPS[target[1]] != "com.apple.TextEdit" or target.end() != len(value):
             return None
         value = value[:target.start()]
-    if literal := re.fullmatch(r"\ufffc(\d+)", value):
+    if literal := re.fullmatch(r"\ufffc(\d+)\ufffc", value):
         return index, list(_QUOTED.finditer(goal))[int(literal[1])][0][1:-1]
     # An unquoted conjunction may be part of the literal. Require quotes
     # whenever a following clause could hide part of the requested text.
@@ -589,7 +589,7 @@ def _verified_document_receipt(row: dict, document_id: str | None) -> bool:
 _FILE_MOVE = re.compile(r"(?:move|drag|put|drop) .+ (?:to|into|in|onto) ")
 
 
-_QUOTED_PRESS = re.compile(r"(?:press|click|select tab) \ufffc([0-9]{1,8})", re.I)
+_QUOTED_PRESS = re.compile(r"(?:press|click|select tab) \ufffc([0-9]{1,8})\ufffc", re.I)
 
 
 def explicit_presses(goal: str) -> list[str]:
@@ -608,10 +608,10 @@ def explicit_presses(goal: str) -> list[str]:
 
 def _field_pair(part: str) -> tuple[int, int] | None:
     """Return destination and value indices for explicit, quoted assignments."""
-    match = re.fullmatch(r"(?:type|enter|write|put|insert) \ufffc([0-9]{1,8}) (?:in|into) (?:the )?\ufffc([0-9]{1,8})(?: field)?", part)
+    match = re.fullmatch(r"(?:type|enter|write|put|insert) \ufffc([0-9]{1,8})\ufffc (?:in|into) (?:the )?\ufffc([0-9]{1,8})\ufffc(?: field)?", part)
     if match:
         return int(match[2]), int(match[1])
-    match = re.fullmatch(r"(?:fill|set) (?:the )?\ufffc([0-9]{1,8})(?: field)? (?:with|to) \ufffc([0-9]{1,8})", part)
+    match = re.fullmatch(r"(?:fill|set) (?:the )?\ufffc([0-9]{1,8})\ufffc(?: field)? (?:with|to) \ufffc([0-9]{1,8})\ufffc", part)
     if match:
         return int(match[1]), int(match[2])
     return None
@@ -636,10 +636,10 @@ def _matches_parameters(index: int, part: str, row: dict) -> bool:
     action = row["action"]
     if action in _WRITES:
         if pair := _field_pair(part):
-            return (pair[0] in row.get("control_literal_ids", ())
+            return (action == "ax_set" and pair[0] in row.get("control_literal_ids", ())
                     and pair[1] in row.get("matching_literal_ids", ())
                     and row.get("evidence") == _DOCUMENT_EVIDENCE[action])
-        literals = re.findall(r"\ufffc(\d{1,8})", part)
+        literals = re.findall(r"\ufffc(\d{1,8})\ufffc", part)
         if literals:
             return int(literals[-1]) in row.get("matching_literal_ids", [])
         if _DICTATION.fullmatch(part) and not _WRITE_TARGET.search(part):
@@ -694,7 +694,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
     Unrecognized clauses still need independent review. This check never grants
     completion or expands what the planner can execute.
     """
-    if not goal.strip() or not receipts or not final_app:
+    if not goal.strip() or "\ufffc" in goal or not receipts or not final_app:
         return False
     previous = receipts[0].get("before")
     for row in receipts:
@@ -720,6 +720,21 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             return False
         if once and len(opened) != len(set(opened)):
             return False
+
+    # Mirror dispatch: an unrelated search edit may precede a form fill.
+    # Any write touching a requested field or value must be accounted for,
+    # even if it came before navigation or after the last assignment.
+    pairs = [pair for clause in clauses if (pair := _field_pair(clause.lower()))]
+    fields = {field for field, _ in pairs}
+    values = {value for _, value in pairs}
+    _, exhaustive = field_assignments(goal)
+
+    def assignment_write(row):
+        return (exhaustive or not fields.isdisjoint(row.get("control_literal_ids", ()))
+                or not values.isdisjoint(row.get("matching_literal_ids", ())))
+
+    if pairs and sum(1 for r in receipts if r["action"] in _WRITES and assignment_write(r)) != len(pairs):
+        return False
 
     remaining = iter(receipts)
     quoted = [match[0][1:-1] for match in _QUOTED.finditer(goal)]
@@ -767,7 +782,8 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
             if hit is None or index >= len(steps) or not advance_step(steps, hit, index):
                 return False
             continue
-        if _field_pair(part) or re.match(r"^(?:type|insert|enter|write|append|replace|fill|edit|लिखो|likho)(?: |$)", part):
+        assignment = _field_pair(part)
+        if assignment or re.match(r"^(?:type|insert|enter|write|append|replace|fill|edit|लिखो|likho)(?: |$)", part):
             # An unquoted app name can itself be the dictated text.
             destination = _WRITE_TARGET.search(part)
             target = _APPS[destination[1]] if destination else None
@@ -805,7 +821,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         elif (_FILE_MOVE.match(part) and not _POSITION.search(part)
               and any(r["action"] == "reviewed_drag" and r.get("moved") for r in receipts)):
             # Names are compared with the words of this clause, quoted or not.
-            words = re.sub(r"\ufffc(\d{1,8})", lambda m: quoted[int(m[1])], part).casefold()
+            words = re.sub(r"\ufffc(\d{1,8})\ufffc", lambda m: quoted[int(m[1])], part).casefold()
             row = next((r for r in remaining if r.get("moved") and all(
                 re.search(rf"(?<!\w){re.escape(r[key].casefold())}(?!\w)", words) for key in ("target", "effect"))), None)
             if row is None or words.rfind(row["target"].casefold()) > words.rfind(row["effect"].casefold()):
@@ -835,6 +851,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         if target:
             scope = target
         row = next((r for r in remaining if r["action"] in actions and
+                    (not assignment or assignment_write(r)) and
                     not (r["action"] == "reviewed_drag" and r.get("selection")) and
                     (scope is None or r["after"] == scope)), None)
         if row is None:
@@ -1250,7 +1267,7 @@ def task_steps(goal: str) -> list[dict]:
     for part in parts:
         if not part:
             continue
-        request = re.sub(r"\ufffc(\d+)", lambda m: quotes[int(m[1])] if int(m[1]) < len(quotes) else m[0], part)
+        request = re.sub(r"\ufffc(\d+)\ufffc", lambda m: quotes[int(m[1])] if int(m[1]) < len(quotes) else m[0], part)
         if name := requested_app(request):
             condition = f"{name} verified frontmost"
         elif _NEW_DOCUMENT.match(part) and allows_textedit_creation(request):
