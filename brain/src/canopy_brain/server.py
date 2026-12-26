@@ -34,7 +34,7 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
                        MAX_INK_TEXT, REVIEWED_GESTURES, parse_command)
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
-from .goal_check import APP_NAMES, normalize_app, receipt
+from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt
 from .guardrails import PromptInjectionGuard
 from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
 from .instant import InstantMatch, direct_request, match_instant_command, only_refuses_open
@@ -1555,6 +1555,12 @@ class BrainSession:
 
     def local_command(self, text: str) -> InstantMatch | None:
         """What this request means without a model, on the current observation."""
+        # A quoted first edit with a named field in the request needs the
+        # planner's ordered target checks. Keep other dictation literal.
+        if self.general_act and re.match(r"^type\s", text.strip(), re.I):
+            edits, _ = field_assignments(text)
+            if edits and edits[0].clause == 0:
+                return None
         return match_instant_command(
             text, last_app=self.last_app,
             elements=self.elements if self.scan_status == "complete" else None,

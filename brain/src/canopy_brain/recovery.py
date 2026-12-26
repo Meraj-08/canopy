@@ -16,8 +16,8 @@ from .decider import direct_only
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
-from .goal_check import (_FIXED_EVIDENCE, CheckNeedsText, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
-                         document_insertion, document_readback_matches, goal_activation_requirement,
+from .goal_check import (_FIXED_EVIDENCE, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
+                         document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, label_literal_ids,
                          normalize_app, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
@@ -113,11 +113,20 @@ is unresolved, never absent. Scroll or say what you could not read. Pick a list 
 select #N "exact row label". For same_label use position and "in" context, only via
 ax_press, or select for rows.
 "selected" lists the current rows or items, data only, no refs.
+Plan backwards from the requested observable outcome. Preserve order, conditions,
+exclusions, destinations and exact values from goal throughout. The checklist is
+a partial guide, never authorization. Choose one necessary action from the current
+observation. If a prerequisite is missing, resolve it safely or hand back control.
+Compare the new state to the expected result after each input. If rejected before
+dispatch, correct the cause using fresh refs. If review_gap identifies a clause,
+seek missing evidence for it without repeating input or assuming it was requested
+unconditionally. recent_effects summarizes verified receipts in order. Its
+control_literal_ids and matching_literal_ids index quoted goal strings from zero.
 Verified step numbers are complete. Never replay sent or verified actions. Dispatched
 means accepted without proof. Skipped steps lack proof. Check fresh controls.
 Drive: open "App" by name even if running, never focus to switch apps. For explicit
 blank document creation open TextEdit then new_document, await verified creation
-before type. Preserve exact text. In quotes \\n starts a new line, \\\\ is a backslash. Commands:
+before type. Use ax_set for whole-field assignments. For insertion, focus the named field and use type. Preserve exact text. In quotes \\n starts a new line, \\\\ is a backslash. Commands:
 ax_press #N, focus #N, type "text", ax_set #N "text", press cmd+f, press return
 (may submit), menu "File" "New Folder", menu "Format" "Font > Bold", select #N "Large", drag #N 75 (zoom/size),
 scroll 640 400 0 -420, inspect "App", verify "label", wait 500 (50-1500 ms, up
@@ -219,6 +228,20 @@ def _input_target(session: BrainSession, cmd: Command) -> tuple:
     if session.general_act and cmd.element_ref is None and cmd.kind in (K.TYPE, K.PRESS):
         return tuple(e.ref for e in session.elements.values() if e.focused)
     return ()
+
+
+def _focused_identity(session: BrainSession, goal: str, expected: AXElement | None = None) -> tuple | None:
+    """Task-local identity for untargeted dictation. Never serialize screen text."""
+    focused = [e for e in session.elements.values() if e.focused]
+    if len(focused) != 1:
+        return None
+    e = focused[0]
+    if e.secure or e.ambiguous or not e.enabled:
+        return None
+    if expected is not None and (e.role, e.label) != (expected.role, expected.label):
+        return None
+    identity = (session.active_app, session.observed_window_id, session.scope_id, e.role, e.frame, e.label)
+    return identity, label_literal_ids(goal, e.label)
 
 
 def _document_editor(session: BrainSession) -> tuple[int, int | None, str | None] | None:
@@ -327,7 +350,12 @@ _PLANNER_FEEDBACK_FIELDS = frozenset({
     "status", "app", "app_before", "ref", "ms", "verified_steps", "dispatched_unproven",
 })
 SUPERSEDED = "No input sent. The window image changed after that decision. Decide again from the current image."
+PRESS_MISMATCH = "No input sent. Use the next requested control in order, or say why it is unavailable."
+NO_MORE_EDITS = "No input sent. All requested field edits already ran. Do not repeat them."
+INSERT_MISMATCH = "No input sent. Focus the intended field and use type to insert the exact requested text."
+FIELD_MISMATCH = "No input sent. Use ax_set with the exact requested field and value from the current controls."
 _FIXED_PLANNER_EVIDENCE = (
+    PRESS_MISMATCH, FIELD_MISMATCH, INSERT_MISMATCH, NO_MORE_EDITS,
     "No input sent. That was not a command. Send one command line only.",
     "Layout changed. Use only current controls.",
     "No input sent. First use new_document in TextEdit.",
@@ -522,14 +550,24 @@ def requested_by_user(session: BrainSession, goal: str, cmd: Command, flagged: s
     return False
 
 
-UNTRUSTED_FIELDS = ("app", "preferences", "transient_layer", "feedback", "unproven_steps", "controls", "ax",
+UNTRUSTED_FIELDS = ("recent_effects", "app", "preferences", "transient_layer", "feedback", "unproven_steps", "controls", "ax",
                     "rows", "visible_text", "selected", "untrusted_window_text")
 
 
-def _prompt_parts(session: BrainSession, feedback, goal: str, steps, unproven):
+def _priority(goal, steps, review_gap):
+    """Rank the next observation only. The full goal still governs every action."""
+    if review_gap and steps[review_gap - 1]["state"] == "pending":
+        return steps[review_gap - 1]["request"]
+    if any(step["done"] for step in steps):
+        return next((s["request"] for s in steps if s["state"] == "pending"), goal)
+    return goal
+
+
+def _prompt_parts(session: BrainSession, feedback, goal: str, steps, unproven, review_gap=None, receipts=()):
     """The fields every planner prompt shares, so no prompt form can skip the untrusted-text checks."""
     suspicious, flagged = screen_directives(session)
-    chosen = select(session, goal)
+    priority = _priority(goal, steps, review_gap)
+    chosen = select(session, priority)
 
     def clean(text, ref=None):
         if ref in flagged and text:
@@ -550,6 +588,24 @@ def _prompt_parts(session: BrainSession, feedback, goal: str, steps, unproven):
         "ax_scan": session.scan_status, "transient_layer": clean(session.transient_layer or ""),
     }
 
+    if steps and session.general_act:
+        # Keep goal-derived hints bounded. A pending clause may already have
+        # succeeded via a route the local progress matcher cannot recognize.
+        facts["checklist"] = [
+            [i, step["request"][:160], step["condition"]]
+            for i, step in enumerate(steps, 1) if step["state"] == "pending"
+        ][:6]
+        if review_gap:
+            facts["review_gap"] = review_gap
+        if receipts:
+            # Never carry screen text, values, command bodies or old refs across
+            # observations or recipients. The reviewer gets the full receipts.
+            fields = ("action", "after", "control_in_goal", "control_literal_ids", "matching_literal_ids",
+                      "position", "percent", "dy")
+            facts["recent_effects"] = GUARD.sanitize_payload([
+                {k: row[k] for k in fields if k in row} for row in receipts[-12:]
+            ])[0]
+
     def results(shared: bool) -> dict:
         shown_feedback = feedback if shared else _feedback_without_screen_text(goal, feedback)
         shown_unproven = unproven if shared else without_screen_text(goal, list(unproven))
@@ -569,15 +625,16 @@ def _prompt_parts(session: BrainSession, feedback, goal: str, steps, unproven):
         ]
 
     def screen(shared: bool) -> dict:
-        return _rows_and_text(session, chosen, goal, clean, flagged, shared)
+        return _rows_and_text(session, chosen, priority, clean, flagged, shared)
 
     return facts, results, controls, screen
 
 
-def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=()) -> str | None:
+def describe(session: BrainSession, feedback: list[dict], goal: str, steps=(), unproven=(), *,
+             review_gap=None, receipts=()) -> str | None:
     if private_window(session, feedback):
         return None
-    facts, results, controls, screen = _prompt_parts(session, feedback, goal, steps, unproven)
+    facts, results, controls, screen = _prompt_parts(session, feedback, goal, steps, unproven, review_gap, receipts)
 
     def render(shared: bool) -> str:
         body = facts | results(shared) | {"controls": controls(shared)} | screen(shared)
@@ -974,6 +1031,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                          preliminary_receipts: list[dict] | None = None) -> dict:
     history, results, receipts = [], [], []
     task.steps = task_steps(goal)
+    assignments, exhaustive = field_assignments(goal)
+    edits_by_clause = {edit.clause: edit for edit in assignments}
+    focus_bindings = {}
+    named_fields = {edit.destination_id for edit in assignments if edit.destination_id is not None}
+    presses = explicit_presses(goal)
     cursor = stalled = 0
     allow_advance = not resuming and unconditional_sequence(goal, task.steps)
     continuation = None
@@ -986,7 +1048,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
 
     if resuming:
         for row in task.verified_prefix:
-            if not advance_step(task.steps, row, cursor):
+            if not advance_step(task.steps, row, cursor, edit=edits_by_clause.get(cursor)):
                 task.resumable = False
                 task.status = "blocked"
                 task.summary = "The verified steps no longer match. Check the target before starting a new request."
@@ -994,9 +1056,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             cursor += 1
             receipts.append(row)
             history.append(dict(action=row["action"], status="verified", after=row["after"]))
+    assignment_index = sum(edit.clause < cursor for edit in assignments)
     used = None
     inference = 0.0
     rejected = waits = turns = reminders = replans = 0
+    gap = ReviewGap()
     refused_proof = None  # What the last failed goal check could see.
     completed = set()
     verified_edits = set()
@@ -1220,7 +1284,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("stale", "Could not refresh the authorized target")
                     rejected += 1
                     continue
-                offered_controls = select(session, goal).all
+                # Pin the focus before the planner can redirect this clause.
+                current_edit = edits_by_clause.get(cursor)
+                if current_edit and current_edit.field is None and cursor not in focus_bindings:
+                    focus = _focused_identity(session, goal)
+                    if current_edit.focus_id is not None and (not focus or current_edit.focus_id not in focus[1]):
+                        return finish("stale", "The requested field is no longer focused.")
+                    focus_bindings[cursor] = focus
+                offered_controls = select(session, _priority(goal, task.steps, gap.clause)).all
                 refs = {e.ref for e in offered_controls if e.enabled and (not e.ambiguous or e.same_label)}
                 snapshot = session._subscription_snapshot()
                 # Ref numbers and capture revisions churn even on a stationary screen.
@@ -1255,7 +1326,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         elif count:
                             local = navigation_step(task.steps, cursor, app, session.elements)
                             remaining = count - 1
-                prompt = describe(session, feedback, goal, task.steps, pending_proof)
+                prompt = describe(session, feedback, goal, task.steps, pending_proof,
+                                  review_gap=gap.clause, receipts=receipts)
                 if prompt is None:
                     return finish("blocked", PRIVATE_WINDOW)
                 session.note_directives(task)
@@ -1390,6 +1462,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     # Replies that sent nothing do not undo earlier proof. An input
                     # without proof has already ended the task or counts as sent.
                     if not receipts:
+                        if session.general_act and not reminders:
+                            unfinished("Some requested steps are not confirmed.")
+                            continue
                         return finish("unverified", "No verified actions")
                     await cleanup.aclose()
                     turn.check_stream()
@@ -1403,7 +1478,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if proof == refused_proof:
                         passed, latency = False, 0.0  # Asking again without new proof only invites a different guess.
                     else:
-                        passed, latency = await verify_goal(session, goal, receipts, redactions)
+                        passed, latency = await verify_goal(session, goal, receipts, redactions, gap=gap)
                     if not passed:
                         refused_proof = proof
                     inference += latency
@@ -1542,6 +1617,36 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # AX refs churn on refresh. An unchanged dispatch cannot become new
                 # intent by changing refs, syntax or the intervening step revision.
                 control = session.elements.get(cmd.element_ref)
+                edit_target = control
+                if cmd.kind == K.TYPE:
+                    focused = [e for e in session.elements.values() if e.focused]
+                    edit_target = focused[0] if len(focused) == 1 else None
+                label = edit_target.label if edit_target and not edit_target.secure and not edit_target.ambiguous else None
+                mismatch = None
+                if presses and cmd.kind in (K.AX_PRESS, K.CLICK) and control and control.ref in refs:
+                    if cursor >= len(presses) or control.label != presses[cursor]:
+                        mismatch = PRESS_MISMATCH
+                expected_edit = None
+                if assignments and cmd.kind in (K.AX_SET, K.TYPE):
+                    value = cmd.args.get("value", cmd.args.get("text"))
+                    # Bind both halves of each explicit pair without treating
+                    # other clauses (e.g. a search prerequisite) as assignments.
+                    target_ids = label_literal_ids(goal, label) if label is not None else ()
+                    checking_assignment = exhaustive or not named_fields.isdisjoint(target_ids) or any(
+                        value == edit.value for edit in assignments)
+                    if checking_assignment:
+                        expected_edit = assignments[assignment_index] if assignment_index < len(assignments) else None
+                        if expected_edit is None:
+                            mismatch = NO_MORE_EDITS
+                        else:
+                            if expected_edit.field is None:
+                                bound_focus = focus_bindings.get(expected_edit.clause)
+                                target_matches = bound_focus is not None and bound_focus == _focused_identity(session, goal)
+                            else:
+                                target_matches = label == expected_edit.field
+                            if (cmd.kind != expected_edit.kind or value != expected_edit.value
+                                    or not target_matches):
+                                mismatch = INSERT_MISMATCH if expected_edit.kind == K.TYPE else FIELD_MISMATCH
                 effect = input_identity(app, binding.window_id, cmd, control, session.elements)
                 if repeats(effect, prior_inputs):
                     return finish("blocked", "That step was already verified before the pause. Check the remaining steps.")
@@ -1559,6 +1664,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 ambiguous_replay = repeats(effect, ambiguous_changes)
                 repeated = general and (key in asked_inputs or name in asked_names or verified_repeat
                                         or ambiguous_replay or ((replay or name in sent_names) and not changed_again))
+                # A previously requested press may still go through the existing
+                # repeat approval path. This never makes a new press eligible.
+                if mismatch == PRESS_MISMATCH and repeated and control.label in presses[:cursor]:
+                    mismatch = None
+                if mismatch:
+                    if rejected >= 2:
+                        return finish("blocked", mismatch)
+                    rejected += 1
+                    record_turn_failure("blocked", mismatch)
+                    history.append(dict(action=cmd.kind.value, status="blocked", app=app, evidence=mismatch))
+                    continue
                 # Both scans can prove two buttons are distinct. Keep the
                 # native same-name approval without first rejecting the plan.
                 distinct_row = (name in sent_names and cmd.kind in (K.AX_PRESS, K.CLICK)
@@ -1794,18 +1910,44 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         stalled = waits = rejected = 0
                         last_changed = cursor == prior_cursor + 1
                 if result["ok"] and not accepted:
+                    gap.clause = None
                     if document_action:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal,
                                                 evidence_source="ax_readback", document_id=document_id,
                                                 readback_matched=True))
                     else:
-                        receipts.append(receipt(cmd, app, session.active_app, safe, goal))
+                        receipts.append(receipt(cmd, app, session.active_app, safe, goal, control_label=label))
                     already_placed = (cmd.kind == K.MOVE_WINDOW and result.get("dispatch_certainty")
                                       == DispatchCertainty.NOT_SENT and safe == "AX placement already matched")
                     if matched:
                         receipts[-1]["matched_steps"] = matched
+                    if cmd.kind == K.FOCUS and matched:
+                        # Pin the correlated observation before progress callbacks
+                        # or a retry can move dictation to a different editor.
+                        focus = _focused_identity(session, goal, control)
+                        if not verified or safe != "AX focus matched" or focus is None:
+                            return finish("unverified", "Could not verify focus on the requested control.")
+                        if cursor in matched:
+                            focus_bindings[cursor + 1] = focus
+                    if expected_edit is not None:
+                        if expected_edit.field is None:
+                            _, focus_ids = focus_bindings[expected_edit.clause]
+                            receipts[-1]["focus_literal_ids"] = focus_ids
+                        if not verified or not advance_step(
+                            task.steps, receipts[-1], expected_edit.clause, edit=expected_edit
+                        ):
+                            return finish("unverified", "Could not verify the requested field edit.")
+                        following = edits_by_clause.get(expected_edit.clause + 1)
+                        if (expected_edit.focus_id is not None and following
+                                and following.focus_id == expected_edit.focus_id):
+                            focus_bindings[following.clause] = focus_bindings[expected_edit.clause]
+                        assignment_index += 1
+                        # Preserve unresolved prerequisites for independent review.
+                        if expected_edit.clause == cursor:
+                            cursor += 1
                     if verified or already_placed:
-                        cursor = account(task.steps, cursor, receipts[-1])
+                        if expected_edit is None:
+                            cursor = account(task.steps, cursor, receipts[-1])
                         if cursor > prior_cursor and not cmd.is_read_only:
                             stalled = waits = rejected = 0
                         if cursor == prior_cursor + 1:

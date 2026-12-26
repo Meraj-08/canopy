@@ -43,6 +43,9 @@ extension LiveSessionController {
         }
         nativeExecution?.cancel()
         authority?.revoke()
+        if takeover, !external, !conversations.isPrivate, let boundTarget {
+            appExperience.takeover(in: boundTarget.bundle)
+        }
         let cursorDismissReason: AgentCursorLifecycle.DismissReason = takeover
             ? .takeover
             : (reason.contains("Esc") ? .doubleEscape : .stopped)

@@ -329,10 +329,10 @@ private struct ConversationWorkspace: View {
             .background(WorkspaceColors.canvas(scheme))
     }
 
-    private func submitGoal() {
+    private func submitGoal(destination: UUID? = nil) {
         guard session.canSubmitDraft, !capturing, draft.pendingTranscript == nil,
               draft.readyToSubmit(isPrivate: store.isPrivate) else { return }
-        if session.submitDraft() {
+        if session.submitDraft(destination: destination) {
             presentation.voiceOpen = false
             jumpToEntry(session.activeEntryID)
         } else if session.taskView.blocker != nil {
@@ -458,7 +458,7 @@ private struct WorkspaceComposer: View {
     @ObservedObject var presentation: WorkspacePresentation
     var focused: FocusState<Bool>.Binding
     var openSettings: () -> Void
-    var submitGoal: () -> Void
+    var submitGoal: (UUID?) -> Void
     var openPip: () -> Void
 
     @AppStorage("canopy.integrationMode") private var integrationMode = BrainIntegrationMode.canopyUsesPlanner.rawValue
@@ -598,6 +598,15 @@ private struct WorkspaceComposer: View {
             if integrationMode == BrainIntegrationMode.canopyUsesPlanner.rawValue {
                 Button("Planner model…", systemImage: "cpu") { presentation.sheet = .model }
             }
+            if !session.backgroundDestinations.isEmpty {
+                Menu("Run draft in background") {
+                    ForEach(session.backgroundDestinations) { route in
+                        Button(route.target.bundle + " · " + route.capabilities.sorted().joined(separator: ", ")) {
+                            submitGoal(route.id)
+                        }
+                    }
+                }.disabled(!session.canSubmitDraft || capturing)
+            }
             if session.canRequestUndo {
                 Button("Request undo", systemImage: "arrow.uturn.backward", action: session.requestUndo)
             }
@@ -637,8 +646,8 @@ private struct WorkspaceComposer: View {
         .fixedSize()
         .accessibilityLabel("Mode")
         .accessibilityValue(session.chosenMode.title)
-        .help(session.chosenMode == .guide ? "Pip shows you. It never clicks or types." : "Focus the intended window and open the command panel there.")
-        .disabled(session.isRunning || session.liveEnabled || capturing)
+        .help(session.isRunning ? "Changing mode stops this task." : session.chosenMode == .guide ? "Pip shows you. It never clicks or types." : "Focus the intended window and open the command panel there.")
+        .disabled(!session.canSwitchWorkspaceMode || capturing)
     }
 
     @ViewBuilder private var primaryAction: some View {
@@ -647,7 +656,7 @@ private struct WorkspaceComposer: View {
         if submitsControl || (!activity && !capturing) {
             let enabled = session.canSubmitDraft && draft.pendingTranscript == nil
             let title = submitsControl ? "Submit task control" : "Start"
-            Button(action: submitGoal) { actionCircle("arrow.up", enabled: enabled) }
+            Button(action: { submitGoal(nil) }) { actionCircle("arrow.up", enabled: enabled) }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!enabled)

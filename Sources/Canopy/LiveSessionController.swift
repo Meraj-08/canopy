@@ -49,6 +49,8 @@ final class LiveSessionController: ObservableObject {
         return foreground()
     }
 
+    var backgroundWindow: @MainActor (pid_t) -> DesktopTarget? = DesktopTarget.backgroundWindow
+    @Published var appExperience = AppExperience()
     let draft = GoalDraft()
     let conversations: ConversationStore
     let appNotes: AppNotes
@@ -149,13 +151,24 @@ final class LiveSessionController: ObservableObject {
     }
 
     @discardableResult
-    func submitDraft() -> Bool {
+    func submitDraft(destination: UUID? = nil) -> Bool {
         guard canSubmitDraft, admitRequest(draft.text) else { return false }
+        if let destination {
+            guard let route = backgroundDestinations.first(where: { $0.id == destination }),
+                  backgroundWindow(route.target.pid) == route.target else {
+                draft.notice = "Window changed. Focus the intended window and try again."
+                return false
+            }
+        }
         if reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text) {
             guard canBeginTyped() else { return false }
             if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         }
-        if voiceDraftReview.stage == .editing {
+        if let destination {
+            guard let route = backgroundDestinations.first(where: { $0.id == destination }),
+                  submitCommand(draft.text, mode: .background, notes: nil, routedTarget: route.target)
+            else { return false }
+        } else if voiceDraftReview.stage == .editing {
             guard let command = VoiceDraftCommand(draft: draft.text),
                   let binding = currentVoiceDraftBinding(recheckPrivacy: true),
                   voiceDraftReview.isCurrent(now: .now) else {
@@ -230,6 +243,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        appExperience = AppExperience()
         progressID = nil
         discardPausedTask()
         progressConversation = nil
@@ -571,7 +585,7 @@ final class LiveSessionController: ObservableObject {
             agentCursor.dismiss(.stopped)
             return
         }
-        applyAgentCursorPace(effective.actionPace)
+        applyAgentCursorPace(paceForTarget(boundTarget))
         guard let point = Self.agentCursorPoint(for: action) else { return }
         agentCursor.show(
             axPoint: point,
@@ -804,6 +818,10 @@ final class LiveSessionController: ObservableObject {
     /// The user's own choice in a mode control. Only this is remembered.
     func chooseMode(_ mode: PipMode, openPip: () -> Void) {
         if mode == .watch {
+            if isRunning || liveEnabled || nativeActionPending || grant != nil {
+                emergencyStop(reason: "Stopped to switch to Watch")
+            }
+            invalidateGuidance()
             pipWatch.prepare(pipWatchTarget())
             return openPip()
         }
