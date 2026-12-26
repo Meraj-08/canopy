@@ -73,7 +73,8 @@ class ProductionE2EHarnessTests(unittest.TestCase):
                 "schemaVersion": 1, "runID": config["runID"], "outcome": "passed",
                 "provenance": "production-real", "blocker": None, "fixtureSignals": [],
                 "appBundleID": "dev.canopy.Canopy", "appExecutable": "Canopy",
-                "targetBundle": config["expectedTargetBundle"], "plannerModel": "ollama:qwen3:8b",
+                "targetBundle": config["expectedTargetBundle"], "plannerRoute": "ollama",
+                "plannerModel": "ollama:qwen3:8b",
                 "plannerIsLocalNoCost": True,
                 "microphonePermission": True, "screenPermission": True,
                 "accessibilityPermission": True, "inputMonitoringPermission": True,
@@ -94,6 +95,19 @@ class ProductionE2EHarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "real E2E evidence incomplete"):
                 harness.validate_evidence(path, config_path=config_path, require_live=True)
 
+    def test_planner_identity_must_match_supported_local_route(self):
+        harness = load_script()
+        valid = {"plannerRoute": "ollama", "plannerModel": "ollama:qwen3:8b"}
+        harness.validate_planner_identity(valid)
+        for changed in (
+            {"plannerRoute": "ollama", "plannerModel": "openai:gpt-4.1"},
+            {"plannerRoute": "openai", "plannerModel": "openai:gpt-4.1"},
+            {"plannerRoute": "ollama", "plannerModel": "ollama:"},
+            {"plannerRoute": "ollama", "plannerModel": "qwen3:8b"},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                harness.validate_planner_identity(changed)
+
     def test_evidence_is_bound_to_context_permissions_and_real_drivers(self):
         harness = load_script()
         with tempfile.TemporaryDirectory() as folder:
@@ -105,7 +119,8 @@ class ProductionE2EHarnessTests(unittest.TestCase):
                 "schemaVersion": 1, "runID": config["runID"], "outcome": "passed",
                 "provenance": "production-real", "blocker": None, "fixtureSignals": [],
                 "appBundleID": "dev.canopy.Canopy", "appExecutable": "Canopy",
-                "targetBundle": config["expectedTargetBundle"], "plannerModel": "ollama:qwen3:8b",
+                "targetBundle": config["expectedTargetBundle"], "plannerRoute": "ollama",
+                "plannerModel": "ollama:qwen3:8b",
                 "plannerIsLocalNoCost": True,
                 "microphonePermission": True, "screenPermission": True,
                 "accessibilityPermission": True, "inputMonitoringPermission": True,

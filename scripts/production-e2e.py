@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MARKER = ".canopy-production-e2e"
 EXPECTED_BUNDLE = "com.apple.TextEdit"
 APP_STARTUP_ALLOWANCE_SECONDS = 15
+LOCAL_PLANNER_ROUTES = frozenset({"ollama", "lmstudio", "vllm"})
 
 
 def running_pids(name: str) -> set[int]:
@@ -82,6 +83,18 @@ def load_expected_context(config_path: Path, evidence_path: Path) -> dict:
     return config
 
 
+def validate_planner_identity(evidence: dict) -> None:
+    route = evidence.get("plannerRoute")
+    spec = evidence.get("plannerModel")
+    if not isinstance(route, str) or route not in LOCAL_PLANNER_ROUTES:
+        raise RuntimeError("live evidence does not identify a supported local planner route")
+    if not isinstance(spec, str) or ":" not in spec:
+        raise RuntimeError("live evidence does not identify the actual planner model")
+    actual_route, model = spec.split(":", 1)
+    if actual_route != route or not model:
+        raise RuntimeError("actual planner model does not match the supported local route")
+
+
 def validate_evidence(path: Path, *, config_path: Path, require_live: bool) -> dict:
     config = load_expected_context(config_path, path)
     if bool(config.get("preflightOnly")) != (not require_live):
@@ -107,8 +120,7 @@ def validate_evidence(path: Path, *, config_path: Path, require_live: bool) -> d
     if denied:
         raise RuntimeError(f"required production permission missing: {', '.join(denied)}")
     if require_live:
-        if not isinstance(evidence.get("plannerModel"), str) or not evidence["plannerModel"]:
-            raise RuntimeError("live evidence does not identify the actual planner model")
+        validate_planner_identity(evidence)
         required = (
             "plannerIsLocalNoCost", "operatorPresent", "realMicrophoneStarted",
             "realScreenFrameCaptured", "disposableTokenObserved",

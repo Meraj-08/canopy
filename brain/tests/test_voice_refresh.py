@@ -20,6 +20,7 @@ class TestVoiceRefresh(VoiceSessionFixture):
         self.assertEqual(query.data["purpose"], "voice")
         self.assertEqual(query.session, self.sid)
         self.assertEqual(len(query.data["request_id"]), 32)
+        self.assertNotIn("admitted_request", query.data)
         return query.data["request_id"]
 
     def screen(self, seq, image):
@@ -228,3 +229,16 @@ class TestBackgroundVoiceRefresh(VoiceSessionFixture):
         else:
             from test_voice_session import CLIP
         return CLIP
+
+
+class TestProductionE2EVoiceEvidence(VoiceSessionFixture):
+    options = {"mode": "drive", "drive_consent": True,
+               "capabilities": ["task.started", "voice.observe", "production.e2e.evidence.v1"]}
+
+    async def test_admitted_request_is_available_only_after_e2e_negotiation(self):
+        self.assertIn("production.e2e.evidence.v1", self.created.data["capabilities"])
+        self.submit("ax.elements", active_app="com.apple.TextEdit", elements=[])
+        await self.listen()
+        self.feed(1)
+        query = await self.read("ax.query")
+        self.assertEqual(query.data["admitted_request"], self.stt.canned_text)

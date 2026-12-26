@@ -148,15 +148,15 @@ struct ProductionE2EEvidence: Codable, Equatable {
 }
 
 enum ProductionE2ERuntimeEvent {
-    case admittedVoice(requestID: String, text: String?)
-    case plannerActive(PlannerModelSelection)
-    case taskEnded(successfulModelTurn: Bool)
+    case admittedVoice(turnID: UUID, text: String?)
+    case plannerActive(turnID: UUID, model: PlannerModelSelection)
+    case taskEnded(turnID: UUID, successfulModelTurn: Bool)
 }
 
 struct ProductionE2ETurnTracker {
     let disposableToken: String
     var expectedPlanner: PlannerModelSelection?
-    private(set) var requestID: String?
+    private(set) var pendingTurnID: UUID?
     private(set) var disposableTokenObserved = false
     private(set) var actualPlanner: PlannerModelSelection?
     private(set) var configuredPlannerObserved = false
@@ -164,20 +164,28 @@ struct ProductionE2ETurnTracker {
 
     mutating func observe(_ event: ProductionE2ERuntimeEvent) {
         switch event {
-        case .admittedVoice(let requestID, let text):
-            self.requestID = requestID
+        case .admittedVoice(let turnID, let text):
+            pendingTurnID = turnID
             disposableTokenObserved = text?.range(of: disposableToken, options: .caseInsensitive) != nil
             actualPlanner = nil
             configuredPlannerObserved = false
             modelTurnObserved = false
-        case .plannerActive(let planner):
-            guard requestID != nil, disposableTokenObserved else { return }
+        case .plannerActive(let turnID, let planner):
+            guard turnID == pendingTurnID, disposableTokenObserved else { return }
             actualPlanner = planner
             configuredPlannerObserved = planner == expectedPlanner
-        case .taskEnded(let successfulModelTurn):
-            guard requestID != nil, disposableTokenObserved, configuredPlannerObserved,
-                  actualPlanner == expectedPlanner, successfulModelTurn else { return }
-            modelTurnObserved = true
+        case .taskEnded(let turnID, let successfulModelTurn):
+            guard turnID == pendingTurnID else { return }
+            pendingTurnID = nil
+            if disposableTokenObserved, configuredPlannerObserved,
+               actualPlanner == expectedPlanner, successfulModelTurn {
+                modelTurnObserved = true
+            } else {
+                disposableTokenObserved = false
+                actualPlanner = nil
+                configuredPlannerObserved = false
+                modelTurnObserved = false
+            }
         }
     }
 }

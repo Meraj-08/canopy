@@ -190,10 +190,9 @@ public enum BrainServerEvent: Sendable, Equatable {
                   let id = data["request_id"] as? String, id.utf8.count == 32,
                   id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
             else { return .error("Invalid voice observation request") }
-            let admittedText = data["admitted_request"] as? String
-            guard data["admitted_request"] == nil ||
-                    (admittedText?.isEmpty == false && (admittedText?.utf8.count ?? 0) <= 4_000)
-            else { return .error("Invalid voice observation request") }
+            let admittedText = (data["admitted_request"] as? String).flatMap {
+                (1...2_048).contains($0.count) ? $0 : nil
+            }
             return .voiceObservation(requestID: id, admittedText: admittedText)
 
         case "confirm.request":
@@ -437,6 +436,7 @@ public actor BrainConnection {
         confirmations: Bool = true,
         reportTaskStarts: Bool = false,
         refreshVoice: Bool = false,
+        productionE2EEvidence: Bool = false,
         lessons: Bool = false,
         visualReview: Bool = false,
         generalActions: Bool = false,
@@ -483,6 +483,12 @@ public actor BrainConnection {
                 "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.switch"
             ] + (lessons ? ["lesson.v1"] : []) + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe", "voice.route.v1"] : [])
         ]
+        if productionE2EEvidence, reportTaskStarts, refreshVoice,
+           BrainProcessManager.isValidOwnerToken(ownerToken), BrainProcessManager.isLoopbackHost(url.host ?? ""),
+           var features = payload["capabilities"] as? [String] {
+            features.append("production.e2e.evidence.v1")
+            payload["capabilities"] = features
+        }
         if reportTaskStarts, ownerToken?.isEmpty == false,
            var features = payload["capabilities"] as? [String] {
             features.append("app.notes.v1")
