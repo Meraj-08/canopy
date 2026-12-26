@@ -45,7 +45,7 @@ struct DOMFormPlanner {
         let (action, name, value) = try plan(request)
         guard authorized(), page.target == .form, let bound = page.tabIdentity, bound.url == expectedURL,
               let navigation = page.navigationID else { throw DOMFormError.changed }
-        func current() -> Bool {
+        @MainActor func current() -> Bool {
             guard let tab = page.tabIdentity, tab.url == expectedURL, navigation == page.navigationID,
                   authorized(), !Task.isCancelled else { return false }
             return BrowserTargetResolver.revalidate(bound: bound, currentCandidates: [tab],
@@ -77,7 +77,7 @@ struct DOMFormPlanner {
         case .read: throw DOMFormError.invalidEntry(0)
         }
         let after = try await page.fillForm(snapshot, entries: [.init(field: field.id, value: wanted)],
-                                            authorized: current) { review in
+                                            authorized: { current() }) { review in
             guard current(), await approve(review) else { return false }
             return current()
         }
