@@ -32,6 +32,8 @@ struct AXNodeReader<Node: Hashable> {
     let children: (Node, Int) -> (nodes: [Node], status: AXScanStatus)
     /// The node takes typed text, whatever its role claims. True if unknown.
     let acceptsText: (Node) -> Bool
+    /// Selected children under one attribute, up to a limit. Nil if unreadable.
+    var selected: (Node, String, Int) -> AXSelectedNodes<Node>? = { _, _, _ in nil }
 
     func role(_ node: Node) -> String { text(node, kAXRoleAttribute) }
 
@@ -119,6 +121,10 @@ struct AXWindowScan<Node: Hashable> {
     /// In tree order, ending at a human check.
     private(set) var findings: [Finding] = []
     private(set) var controls: [Node] = []
+    /// From each node up to the root, as read in this pass.
+    private(set) var chains: [Node: [Node]] = [:]
+    /// Tables, lists and outlines, which may hold a selection.
+    private(set) var collections: [Node] = []
     /// Controls that carry a sensitive word but take no text.
     private(set) var worded: Set<Node> = []
     private(set) var groups: [String: Group] = [:]
@@ -131,7 +137,6 @@ struct AXWindowScan<Node: Hashable> {
          label: (Node) -> String, withinBudget: () -> Bool = { true }) {
         status = traversal.status
         guard let root else { return }
-        var chains: [Node: [Node]] = [:]
         var visible: [Node] = []
         for node in traversal.nodes {
             guard let chain = Self.path(node, through: root, known: chains, reader: reader) else { continue }
@@ -160,6 +165,7 @@ struct AXWindowScan<Node: Hashable> {
                 human = true
                 findings.append(.human(node))
             }
+            if AXFormRank.collections.contains(role) { collections.append(node) }
             guard AXTreeCrawler.interactiveRoles.contains(role) || ["AXScrollArea", "AXScrollBar"].contains(role) else {
                 if !human { findings.append(.other(node)) }
                 continue
@@ -184,12 +190,20 @@ struct AXWindowScan<Node: Hashable> {
         if controls.contains(where: { !WindowCaptureScope.allowsText(label($0), words: !worded.contains($0)) }) {
             blocked = true
         }
-        let texts = visible.filter { reader.role($0) == kAXStaticTextRole }
+        // Texts under each node, in tree order. Only same-named controls need them.
+        var texts: [Node: [Node]] = [:]
+        if general, names.contains(where: { $0.value.count > 1 }) {
+            for text in visible where reader.role(text) == kAXStaticTextRole {
+                for ancestor in chains[text] ?? [] { texts[ancestor, default: []].append(text) }
+            }
+        }
         for (name, nodes) in names where nodes.count > 1 {
+            var holders: [Node: Int] = [:]
+            for node in nodes { for ancestor in chains[node] ?? [] { holders[ancestor, default: 0] += 1 } }
             groups[name] = Group(complete: status == .complete, members: nodes.map { node in
                 .init(node: node, role: reader.role(node), frame: reader.frame(node),
                       context: general && withinBudget()
-                        ? Self.context(node, named: name, among: nodes, chains: chains, texts: texts, reader: reader) : nil)
+                        ? Self.context(node, named: name, holders: holders, chains: chains, texts: texts, reader: reader) : nil)
             })
         }
     }
@@ -229,6 +243,13 @@ struct AXWindowScan<Node: Hashable> {
         return status == .complete && listed < controls.count ? .truncated : status
     }
 
+    /// What is selected in the window's tables and lists, under the same rule as
+    /// rows and text. Nothing is reported if any node went unjudged.
+    func selections(reader: AXNodeReader<Node>, withinBudget: () -> Bool) -> [AXSelection] {
+        guard allowsScreenText, privateWindow == nil else { return [] }
+        return AXSelection.read(in: collections, reader: reader, withinBudget: withinBudget)
+    }
+
     /// Read the window again, for the check right before a press.
     static func again(_ root: Node, bundle: String, limit: Int, reader: AXNodeReader<Node>, label: (Node) -> String,
                       withinBudget: () -> Bool = { true }) -> Self {
@@ -243,8 +264,8 @@ struct AXWindowScan<Node: Hashable> {
 
     /// The nearest usable name on a row, section or form that holds this
     /// control and none of the others that share its label.
-    private static func context(_ node: Node, named name: String, among nodes: [Node], chains: [Node: [Node]],
-                                texts: [Node], reader: AXNodeReader<Node>) -> String? {
+    private static func context(_ node: Node, named name: String, holders: [Node: Int], chains: [Node: [Node]],
+                                texts: [Node: [Node]], reader: AXNodeReader<Node>) -> String? {
         func usable(_ text: String) -> String? {
             let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             guard !line.isEmpty, line.count <= 512, ActionRisk.normalized(line) != ActionRisk.normalized(name),
@@ -253,9 +274,9 @@ struct AXWindowScan<Node: Hashable> {
             return line.prefix(80, scalars: AXScreenReadingLimits.contextScalars)
         }
         for ancestor in (chains[node] ?? []).dropFirst() {
-            guard !nodes.contains(where: { $0 != node && chains[$0]?.contains(ancestor) == true }) else { return nil }
+            guard holders[ancestor] == 1 else { return nil }
             if let title = usable(reader.rawLabel(ancestor)) { return title }
-            for text in texts where chains[text]?.contains(ancestor) == true && chains[text]?.contains(node) != true {
+            for text in texts[ancestor] ?? [] where chains[text]?.contains(node) != true {
                 let value = reader.text(text, kAXValueAttribute)
                 if let found = usable(value.isEmpty ? reader.rawLabel(text) : value) { return found }
             }

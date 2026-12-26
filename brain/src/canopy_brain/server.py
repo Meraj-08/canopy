@@ -36,7 +36,7 @@ from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, normalize_app, receipt
 from .guardrails import PromptInjectionGuard
 from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
-from .instant import direct_request, match_instant_command, only_refuses_open
+from .instant import InstantMatch, direct_request, match_instant_command, only_refuses_open
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop, split_wake_prefix
 from .live import LiveConfig, LiveSession, LiveState
@@ -58,6 +58,7 @@ from .protocol import (
     MediaKind,
     MediaRequirement,
     SameLabel,
+    Selection,
     decode_media_frame,
     verify_owner_proof,
 )
@@ -238,12 +239,14 @@ class BrainSession:
         self.elements: dict[int, AXElement] = {}
         self.window_text: str | None = None
         self.screen_text: screen_reading.ScreenText | None = None
-        # Text or rows posing as instructions were dropped from this observation. An image may still show them.
+        # Text, rows or a selection posing as instructions were dropped from this observation.
+        # An image may still show them.
         self.window_text_withheld = False
         self.observation_id = 0
         self.observation_invalidated = asyncio.Event()
         self.scope_id: str | None = None
         self.scan_status: str | None = None
+        self.selections: tuple[Selection, ...] = ()
         self.transient_layer: str | None = None
         self.guidance_revision: str | None = None
         self.frame_observation = -1
@@ -455,6 +458,7 @@ class BrainSession:
     def invalidate_observation(self) -> None:
         self.window_text = None
         self.screen_text = None
+        self.selections = ()
         self.scroll_memory = ScrollFollowupMemory()
         self.observation_invalidated.set()
         self.guidance_revision = None
@@ -489,6 +493,32 @@ class BrainSession:
             return
         self.window_text = text
 
+    def receive_selections(self, data: dict[str, Any]) -> None:
+        """Accept selected rows and items only from a current, shared window."""
+        self.selections = ()
+        if (not self.general_act or data.get("screen_authorized") is not True or data.get("window_shared") is not True
+                or not self.screen_authorized or not self.window_shared
+                or data.get("capture_held") or data.get("scope_revoked")
+                or self.capture_held or self.scope_revoked or self.observation_invalidated.is_set()
+                or self.has_secure_control() or private_window(self)
+                or self.scan_status not in ("complete", "truncated") or not self.scope_id):
+            return
+        selections = Selection.list_from_wire(data.get("selections"))
+        if data.get("selections") and not selections:
+            # Refused unread, so nothing is known about what it says. A picture may still show it.
+            self.window_text_withheld = True
+            return
+        texts = [text for selection in selections for text in selection.texts()]
+        # The Mac already withheld private rows. Anything found here means it
+        # missed one, possibly split across cells, so none of it is used.
+        if PromptInjectionGuard().scan_fragments(texts)[0]:
+            self.window_text_withheld = True
+            return
+        if (any(self.privacy.scrub_label(text)[1] for text in texts)
+                or texts and self.privacy.scrub_area("\n".join(texts))[1]):
+            return
+        self.selections = selections
+
     def has_secure_control(self) -> bool:
         return any(el.secure for el in self.elements.values())
 
@@ -502,6 +532,7 @@ class BrainSession:
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
+        self.selections = ()
         self.capture_held = True
         self.capture_hold_reason = reason
         self.capture_generation = max(self.capture_generation + 1, int(new_generation or 0))
@@ -527,6 +558,7 @@ class BrainSession:
         self.window_text = None
         self.screen_text = None
         self.vision.clear()
+        self.selections = ()
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
@@ -624,6 +656,7 @@ class BrainSession:
         self.window_text_withheld = False
         self.window_text = None
         self.screen_text = None
+        self.selections = ()
 
         if clear_hold and self.capture_held:
             self.capture_held = False
@@ -1477,10 +1510,23 @@ class BrainSession:
         return dict(task=dict(status="blocked", resumable=False, summary=PrivacyShield.REQUEST_BLOCKED),
                     results=[])
 
+    def local_command(self, text: str) -> InstantMatch | None:
+        """What this request means without a model, on the current observation."""
+        return match_instant_command(
+            text, last_app=self.last_app,
+            elements=self.elements if self.scan_status == "complete" else None,
+            followup=self.scroll_memory.receipt,
+            followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
+                                                   self._scroll_target(), time.monotonic(), self.scope_id),
+        )
+
     async def run_task(self, text: str, *, routine_param: str = "",
                        speech_start_ns: int | None = None,
-                       preliminary_receipts: list[dict] | None = None) -> dict[str, Any]:
-        """Run an end-to-end user request through instant, routine, and planner paths."""
+                       preliminary_receipts: list[dict] | None = None, early: bool = False) -> dict[str, Any]:
+        """Run an end-to-end user request through instant, routine, and planner paths.
+
+        `early` marks words heard before the user finished. They may only run as a local command.
+        """
         try:
             with self.router.task_scope():
                 return await self._run_task(
@@ -1488,13 +1534,14 @@ class BrainSession:
                     routine_param=routine_param,
                     speech_start_ns=speech_start_ns,
                     preliminary_receipts=preliminary_receipts,
+                    early=early,
                 )
         finally:
             self.vision.forget_earlier()
 
     async def _run_task(self, text: str, *, routine_param: str,
                         speech_start_ns: int | None = None,
-                        preliminary_receipts: list[dict] | None = None) -> dict[str, Any]:
+                        preliminary_receipts: list[dict] | None = None, early: bool = False) -> dict[str, Any]:
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
         scrubbed_text, redactions = self.privacy.scrub_request(text)
@@ -1508,15 +1555,12 @@ class BrainSession:
         instant = routine = None
         # A reviewed preview explicitly asks the planner to consider the selected notes.
         if notes is None or not notes.reviewed:
-            instant = match_instant_command(
-                scrubbed_text, last_app=self.last_app,
-                elements=self.elements if self.scan_status == "complete" else None,
-                followup=self.scroll_memory.receipt,
-                followup_context=ScrollFollowupContext(self.session_id, self.mode.value,
-                                                       self._scroll_target(), time.monotonic(), self.scope_id),
-            )
+            instant = self.local_command(scrubbed_text)
             if instant is None:
                 routine = self.routines.get(scrubbed_text)
+        if early and instant is None:
+            return dict(task=dict(status="blocked", resumable=False, summary="Waiting for the rest of the request."),
+                        results=[])
         if routine:
             for template in (routine.request_template, *(step.text for step in routine.steps)):
                 if self.privacy.scrub_request(template.replace(PLACEHOLDER, routine_param))[1]:
@@ -2276,8 +2320,10 @@ class CanopyBrainServer:
 
         async def run(text: str | None, *, resuming=False, saved=None, app_notes: AppNotes | None = None,
                       app_notes_rejected=False, speech_start_ns: int | None = None,
-                      preliminary_receipts: list[dict] | None = None) -> None:
+                      preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             nonlocal last_active_model
+            if early and session.local_command(text) is None:
+                return  # The fresh window no longer fits. Say nothing and wait for the whole request.
             # Each new task starts at the primary on both ends of this connection.
             last_active_model = None
             if task_events:
@@ -2301,7 +2347,7 @@ class CanopyBrainServer:
                     else:
                         with task_app_notes(app_notes):
                             spoken = {k: v for k, v in (("speech_start_ns", speech_start_ns),
-                                                        ("preliminary_receipts", preliminary_receipts)) if v}
+                                                        ("preliminary_receipts", preliminary_receipts), ("early", early)) if v}
                             outcome = await session.run_task(text, **spoken)
                     if asyncio.current_task().cancelling():
                         return
@@ -2430,7 +2476,7 @@ class CanopyBrainServer:
 
         async def run_speech(text: str, dictation_context: VoiceContext | None = None,
                              *, speech_ns: int | None = None,
-                             preliminary_receipts: list[dict] | None = None) -> None:
+                             preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             # An early scan never stands in for this one. The Mac reports window changes only
             # while a task runs, so nothing would say that the scan had gone stale.
             valid = await observe_target(editor=dictation_context is not None)
@@ -2452,13 +2498,13 @@ class CanopyBrainServer:
                         "No fresh voice target. Check the intended app and repeat the request."}})
             elif voice and session.mic_authorized and not session.stopped:
                 if dictation_context is None:
-                    await run(text, speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts)
+                    await run(text, speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
                 else:
                     await run_dictation(text, dictation_context)
 
         async def start(text: str, *, speech: bool = False, app_notes: AppNotes | None = None,
                         app_notes_rejected=False, speech_ns: int | None = None,
-                        preliminary_receipts: list[dict] | None = None) -> None:
+                        preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             nonlocal worker
             # A correction can arrive while a caller waits for an early step to settle.
             if speech and (not session.mic_authorized or correction_paused):
@@ -2481,10 +2527,10 @@ class CanopyBrainServer:
                     worker = asyncio.create_task(run_lesson(intent or "check", "voice" if speech else "typed", text))
                 else:
                     worker = asyncio.create_task(
-                        run_speech(text, speech_ns=speech_ns, preliminary_receipts=preliminary_receipts)
+                        run_speech(text, speech_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
                         if speech and refresh_voice
                         else run(text, app_notes=app_notes, app_notes_rejected=app_notes_rejected,
-                                 speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts)
+                                 speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
                     )
 
         def cancel_worker() -> asyncio.Task | None:
@@ -2597,9 +2643,11 @@ class CanopyBrainServer:
                     or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
                     or (worker and not worker.done())):
                 return False
+            if session.decider.backend != "local":
+                return False  # The risk check would ask an online model before the user has finished.
             before = worker, set(session.tasks)
             before_app = session.active_app
-            await start(text, speech=True, speech_ns=speech_start_ns)
+            await start(text, speech=True, speech_ns=speech_start_ns, early=True)
             if worker is before[0]:
                 return False
             early_step = (worker, before[1], None, before_app, speech_start_ns)
@@ -2655,10 +2703,12 @@ class CanopyBrainServer:
                 )
                 return True
 
+            if session.decider.backend != "local":
+                return False  # The risk check would ask an online model before the user has finished.
             before = worker, set(session.tasks)
             before_app = session.active_app
             cmd_text = action.spoken_command or action.command.raw
-            await start(cmd_text, speech=True, speech_ns=speech_start_ns)
+            await start(cmd_text, speech=True, speech_ns=speech_start_ns, early=True)
             if worker is before[0]:
                 return False
             early_step = (worker, before[1], action, before_app, speech_start_ns)
@@ -3272,6 +3322,7 @@ class CanopyBrainServer:
                     # First, because a code in the rows must not cost the window its other text.
                     screen_reading.receive(session, env.data.get("screen_text"))
                     session.receive_window_text(env.data)
+                    session.receive_selections(env.data)
                     screen_binding = None
                     if (isinstance(observed, str) and observed.strip() and observed == session.active_app
                             and session.scope_id and type(win_id) is int and win_id > 0

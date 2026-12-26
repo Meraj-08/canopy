@@ -28,7 +28,8 @@ struct QuietEdit: Equatable, Sendable {
     var isPlainText = false
     /// Number of existing characters that would be replaced (must be <= 2048).
     var replacedCharacters = 0
-    /// Section 4 requires a working in-memory Restore before silent replace runs.
+    /// Whether the user can get replaced text back. Stays false until Canopy shows a Restore
+    /// that outlives the executor, so replacing text always asks.
     var restoreAvailable = false
 
     func allows(_ text: String, into field: RiskControl, replaces: Bool) -> Bool {

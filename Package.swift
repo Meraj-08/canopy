@@ -7,7 +7,7 @@ let package = Package(
     targets: [
         .target(name: "CanopyEngine"),
         .testTarget(name: "CanopyEngineTests", dependencies: ["CanopyEngine"]),
-        .target(name: "CanopyBrowser"),
+        .target(name: "CanopyBrowser", dependencies: ["CanopyBrainClient"]),
         .testTarget(name: "CanopyBrowserTests", dependencies: ["CanopyBrowser"]),
         .target(name: "CanopyDesktop", dependencies: ["CanopyBrainClient"]),
         .testTarget(name: "CanopyDesktopTests", dependencies: ["CanopyDesktop"]),

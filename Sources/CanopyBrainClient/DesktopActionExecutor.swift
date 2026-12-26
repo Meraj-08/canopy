@@ -123,16 +123,28 @@ public struct DesktopObservation: Sendable {
     public let layer: String?
     /// Visible text and how complete it is. Off unless the user shares text.
     public let reading: ScreenReading
+    /// Set only in general sessions. Untrusted text, never an input target.
+    public let selections: [AXSelection]
 
     init(bundleID: String, elements: [AXElementSnapshot], scopeID: UUID = UUID(),
          scanStatus: String = AXScanStatus.complete.rawValue, layer: String? = nil,
-         reading: ScreenReading = .off) {
+         reading: ScreenReading = .off, selections: [AXSelection] = []) {
         self.bundleID = bundleID
         self.elements = elements
         self.scopeID = scopeID
         self.scanStatus = scanStatus
         self.layer = layer
         self.reading = reading
+        self.selections = selections
+    }
+
+    package func selecting(_ selections: [AXSelection]) -> Self {
+        Self(bundleID: bundleID, elements: elements, scopeID: scopeID, scanStatus: scanStatus,
+             layer: layer, reading: reading, selections: selections)
+    }
+
+    package var selectionText: String {
+        selections.flatMap { [$0.label] + $0.items.flatMap(\.text) }.joined(separator: "\n")
     }
 
     var focusedEditor: AXElementSnapshot? {
@@ -818,10 +830,24 @@ public final class DesktopActionExecutor {
         let current = readSurface(root: root, window: win, pid: target.processIdentifier)
         surface = current
         if previousScope != current { scopeID = UUID() }
-        let deadline = ContinuousClock.now + .milliseconds(generalActions ? 700 : 450)
+        let started = ContinuousClock.now
+        let deadline = started + .milliseconds(generalActions ? 700 : 450)
+        // Looking for more form controls must leave time to check their names.
+        let discovery = started + .milliseconds(generalActions ? 400 : 160)
+        let growth = started + .milliseconds(300)
+        let cache = AXReadCache.window()
         let scanLimit = generalActions ? Self.generalScanLimit : 160
-        let scan = AXTraversal.scan([win], limit: scanLimit, withinBudget: { .now < deadline }, children: children)
-        let layer = transientLayer(root: root, window: win, observed: scan, deadline: deadline)
+        func readTree(_ node: AXUIElement) -> AXTraversal<AXUIElement> {
+            // Fetch each node here, so the time it takes counts against growth.
+            AXTraversal.scanForForms(node, limit: scanLimit, base: Self.generalScanBase, withinBudget: { .now < deadline },
+                                     withinGrowth: { .now < growth }, withinDiscovery: { .now < discovery },
+                                     role: { cache.string($0, kAXRoleAttribute) }, children: { node, limit in
+                                         _ = cache.fact(node, kAXRoleAttribute)
+                                         return self.children(node, limit: limit)
+                                     })
+        }
+        let scan = readTree(win)
+        let layer = transientLayer(root: root, window: win, observed: scan, deadline: deadline, cache: cache)
         activeLayer = layer.0
         if let activeLayer {
             layerPath = path(activeLayer, through: win)
@@ -830,8 +856,7 @@ public final class DesktopActionExecutor {
         layerStatus = layer.1
         let selectedScan: AXTraversal<AXUIElement>
         if let active = layer.0, scan.nodes.first != active {
-            selectedScan = AXTraversal.scan([active], limit: scanLimit, withinBudget: { .now < deadline },
-                                            children: children)
+            selectedScan = readTree(active)
         } else {
             selectedScan = scan
         }
@@ -847,7 +872,9 @@ public final class DesktopActionExecutor {
         let budget = AXReadBudget(deadline: generalActions ? deadline : nil)
         for element in scan.nodes {
             guard budget.available else { return unavailableScan() }
-            if let selected = tabSelection(element, role: element.string(kAXRoleAttribute)) {
+            let role = cache.string(element, kAXRoleAttribute)
+            guard role == "AXTab" || cache.string(element, kAXSubroleAttribute) == "AXTabButton" else { continue }
+            if let selected = tabSelection(element, role: role) {
                 selectedTabs[element] = selected
             }
         }
@@ -855,8 +882,9 @@ public final class DesktopActionExecutor {
             previousTabs[tab].map { $0 != selected } == true
         }) { scopeID = UUID() }
         let found = AXWindowScan(selectedScan, root: layer.1 != .ambiguous ? layer.0 ?? win : nil, bundle: bundle,
-                                 general: generalActions, reader: budget.limiting(reader),
-                                 label: { budget.available ? self.label($0) : "" }, withinBudget: { .now < deadline })
+                                 general: generalActions, reader: budget.limiting(reader(cache)),
+                                 label: { budget.available ? self.displayLabel(cache.rawLabel($0)) : "" },
+                                 withinBudget: { .now < deadline })
         guard budget.available else { return unavailableScan() }
         if let withheld = found.privateWindow {
             hasSecureControl = true
@@ -866,7 +894,8 @@ public final class DesktopActionExecutor {
         }
         // The Brain reads at most this many. Names are still compared across all.
         let allControls = found.controls
-        let controls = Array(allControls.prefix(Self.generalControlLimit))
+        let controls = AXFormRank.choose(allControls, limit: Self.generalControlLimit, focused: focused,
+                                         role: { cache.string($0, kAXRoleAttribute) })
         hasSensitiveWord = !found.worded.isEmpty
         let status = found.status(listing: controls.count, layer: layer.1)
         scanStatus = status
@@ -890,7 +919,7 @@ public final class DesktopActionExecutor {
                 continue
             case .human(let node), .other(let node), .control(let node): element = node
             }
-            let role = element.string(kAXRoleAttribute)
+            let role = cache.string(element, kAXRoleAttribute)
             if case .human = finding {
                 requiresHuman = true
                 hasSecureControl = true
@@ -915,8 +944,8 @@ public final class DesktopActionExecutor {
                 elements.append(marker)
             }
             if controls.contains(element) {
-                let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
-                let raw = element.rawLabel
+                let frame = cache.frame(element) ?? .zero
+                let raw = cache.rawLabel(element)
                 guard !generalActions || raw.isEmpty || WindowCaptureScope.allowsText(raw, words: !found.worded.contains(element))
                 else { return unavailableScan() }
                 let name = displayLabel(raw)
@@ -926,7 +955,7 @@ public final class DesktopActionExecutor {
                 var snapshot = AXElementSnapshot(
                     ref: ref, role: role, label: name,
                     frame: [frame.minX, frame.minY, frame.width, frame.height],
-                    enabled: element.bool(kAXEnabledAttribute) != false, focused: element == focused,
+                    enabled: cache.bool(element, kAXEnabledAttribute) != false, focused: element == focused,
                     ambiguous: group != nil
                 )
                 if generalActions, let group {
@@ -934,12 +963,12 @@ public final class DesktopActionExecutor {
                     sameLabel[ref] = group
                 }
                 handles[ref] = element
-                ancestry[ref] = path(element, through: layer.0 ?? win)
+                ancestry[ref] = found.chains[element]
                 snapshots[ref] = snapshot
                 if !name.isEmpty {
                     presentationStates[ref] = AXPresentationControls.state(element, role: role)
                 }
-                let radioTab = role == kAXRadioButtonRole && element.string(kAXSubroleAttribute) == "AXTabButton"
+                let radioTab = role == kAXRadioButtonRole && cache.string(element, kAXSubroleAttribute) == "AXTabButton"
                 if role == kAXCheckBoxRole || (role == kAXRadioButtonRole && !radioTab) {
                     states[ref] = element.binaryState
                 }
@@ -947,7 +976,7 @@ public final class DesktopActionExecutor {
                 elements.append(Self.shapeWireSnapshot(
                     snapshot,
                     role: role,
-                    subrole: element.string(kAXSubroleAttribute),
+                    subrole: cache.string(element, kAXSubroleAttribute),
                     presentationState: presentationStates[ref]
                 ))
             }
@@ -957,7 +986,7 @@ public final class DesktopActionExecutor {
         // Later checks compare controls with controls, so rows are kept apart.
         let controlsOnly = elements
         let reading = readScreen(selectedScan, root: layer.1 != .ambiguous ? layer.0 ?? win : nil,
-                                 judged: found.allowsScreenText, task: readTask, deadline: deadline,
+                                 judged: found.allowsScreenText, task: readTask, deadline: deadline, reader: reader(cache),
                                  elements: &elements, reference: reference)
         // Without a scope there is no image of this window.
         if !requiresHuman, !hasSensitiveContent {
@@ -976,9 +1005,17 @@ public final class DesktopActionExecutor {
                   let resolved = VerifiedTarget.adaptiveAXScope(scope) {
             boundScope = resolved
         }
+        // Optional detail with its own short allowance. It never costs the observation.
+        let selections: [AXSelection]
+        if generalActions, !visualHold, !requiresHuman, !hasSensitiveContent {
+            let allowance = min(deadline, .now + .milliseconds(120))
+            selections = found.selections(reader: reader(cache), withinBudget: { .now < allowance && !Task.isCancelled })
+        } else {
+            selections = []
+        }
         let observation = DesktopObservation(bundleID: bundle, elements: visualHold ? [] : elements, scopeID: scopeID,
                                              scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole,
-                                             reading: visualHold ? .off : reading)
+                                             reading: visualHold ? .off : reading, selections: selections)
         if !visualHold {
             lastObservation = DesktopObservation(bundleID: bundle, elements: controlsOnly, scopeID: scopeID,
                                                  scanStatus: status.rawValue, layer: layerRole)
@@ -1123,9 +1160,10 @@ public final class DesktopActionExecutor {
         let scan = AXTraversal.scan([rootNode], limit: scanLimit, withinBudget: { .now < deadline }, children: children)
         guard scan.status == .complete else { return nil }
         let budget = AXReadBudget(deadline: generalActions ? deadline : nil)
+        let cache = AXReadCache.window()
         let found = AXWindowScan(scan, root: rootNode, bundle: bundle,
-                                 general: generalActions, reader: budget.limiting(reader),
-                                 label: { budget.available ? self.label($0) : "" },
+                                 general: generalActions, reader: budget.limiting(reader(cache)),
+                                 label: { budget.available ? self.displayLabel(cache.rawLabel($0)) : "" },
                                  withinBudget: { .now < deadline })
         guard budget.available else { return nil }
         let roleLayer = activeLayer.map { $0.string(kAXRoleAttribute) }
@@ -1140,12 +1178,12 @@ public final class DesktopActionExecutor {
             layerRole: roleLayer,
             general: generalActions,
             controlLimit: Self.generalControlLimit,
-            roleOf: { $0.string(kAXRoleAttribute) },
-            subroleOf: { $0.string(kAXSubroleAttribute) },
-            rawLabelOf: { $0.rawLabel },
+            roleOf: { cache.string($0, kAXRoleAttribute) },
+            subroleOf: { cache.string($0, kAXSubroleAttribute) },
+            rawLabelOf: { cache.rawLabel($0) },
             displayLabelOf: { self.displayLabel($0) },
-            frameOf: { AXTreeCrawler.frameAttribute($0) ?? .zero },
-            enabledOf: { $0.bool(kAXEnabledAttribute) != false },
+            frameOf: { cache.frame($0) ?? .zero },
+            enabledOf: { cache.bool($0, kAXEnabledAttribute) != false },
             focusedOf: { $0 == self.focused },
             presentationStateOf: { AXPresentationControls.state($0, role: $1) },
             referenceFor: { element, role, name in
@@ -1159,7 +1197,7 @@ public final class DesktopActionExecutor {
                     ref = nextLocalRef
                     nextLocalRef += 1
                 }
-                ancestries[ref] = self.path(element, through: rootNode)
+                ancestries[ref] = found.chains[element]
                 return ref
             },
             recordUnshaped: { snapshot in
@@ -1188,18 +1226,31 @@ public final class DesktopActionExecutor {
         return (nodes, count > limit ? .truncated : .complete)
     }
 
-    private var reader: AXNodeReader<AXUIElement> {
-        .init(text: { $0.string($1) }, frame: { AXTreeCrawler.frameAttribute($0) },
-              parent: {
-                  AXUIElementSetMessagingTimeout($0, 0.04)
-                  return $0.element(kAXParentAttribute)
-              }, children: children, acceptsText: { $0.acceptsText })
+    private func reader(_ cache: AXReadCache<AXUIElement>) -> AXNodeReader<AXUIElement> {
+        .init(text: { cache.string($0, $1) }, frame: { cache.frame($0) },
+              parent: { cache.element($0, kAXParentAttribute) }, children: children, acceptsText: { $0.acceptsText },
+              selected: { Self.selected($0, attribute: $1, limit: $2) })
+    }
+
+    private static func selected(_ element: AXUIElement, attribute: String, limit: Int) -> AXSelectedNodes<AXUIElement>? {
+        AXUIElementSetMessagingTimeout(element, 0.04)
+        var count: CFIndex = 0
+        guard AXUIElementGetAttributeValueCount(element, attribute as CFString, &count) == .success else { return nil }
+        guard count > 0, limit > 0 else { return .init(entries: [], count: max(0, count)) }
+        var values: CFArray?
+        guard AXUIElementCopyAttributeValues(element, attribute as CFString, 0, min(limit, count), &values) == .success,
+              let nodes = values as? [AXUIElement], nodes.count == min(limit, count) else { return nil }
+        return .init(entries: nodes.map { node in
+            AXUIElementSetMessagingTimeout(node, 0.04)
+            return .init(node: node, index: (node.read(kAXIndexAttribute) as? NSNumber)?.intValue)
+        }, count: count)
     }
 
     /// Adds rows to the listed elements and returns the visible text. Nothing is
     /// read unless the user shares text, and all of it goes through the read gate.
     private func readScreen(_ scan: AXTraversal<AXUIElement>, root: AXUIElement?, judged: Bool,
                             task: ReadContentGate.TaskToken?, deadline: ContinuousClock.Instant,
+                            reader: AXNodeReader<AXUIElement>,
                             elements: inout [AXElementSnapshot],
                             reference: (AXUIElement, String, String) -> Int) -> ScreenReading {
         guard readsText, let root, let task, let readGate, readGate.isConnected(to: self) else { return .off }
@@ -1248,7 +1299,7 @@ public final class DesktopActionExecutor {
     /// What the control is called now. A row has no title, so its text is read again.
     private func currentName(_ element: AXUIElement, role: String) -> String {
         guard role == kAXRowRole else { return element.rawLabel }
-        return AXScreenReading.name(of: element, focused: focused, reader: reader) ?? ""
+        return AXScreenReading.name(of: element, focused: focused, reader: reader(.window())) ?? ""
     }
 
     /// Look at the window again and require the same controls with the same
@@ -1258,8 +1309,9 @@ public final class DesktopActionExecutor {
         let deadline = ContinuousClock.now + .milliseconds(700)
         let root = activeLayer ?? window
         let budget = AXReadBudget(deadline: deadline)
+        let cache = AXReadCache.window()
         let scan = AXWindowScan.again(root, bundle: bundle, limit: Self.generalScanLimit,
-            reader: budget.limiting(reader), label: { budget.available ? self.label($0) : "" },
+            reader: budget.limiting(reader(cache)), label: { budget.available ? self.displayLabel(cache.rawLabel($0)) : "" },
             withinBudget: { budget.available })
         return budget.available && scan.keeps(before, named: name)
     }
@@ -1290,12 +1342,22 @@ public final class DesktopActionExecutor {
 
     private func transientLayer(root: AXUIElement, window: AXUIElement,
                                 observed: AXTraversal<AXUIElement>? = nil,
-                                deadline: ContinuousClock.Instant? = nil) -> (AXUIElement?, AXScanStatus) {
+                                deadline: ContinuousClock.Instant? = nil,
+                                cache: AXReadCache<AXUIElement>? = nil) -> (AXUIElement?, AXScanStatus) {
+        let cache = cache ?? .window()
         let deadline = deadline ?? ContinuousClock.now + .milliseconds(generalActions ? 700 : 450)
         // Optional attributes may be absent. AX failures (including messaging
         // timeouts) must never be taken as evidence that a layer is absent.
         var failed = false
         func read(_ node: AXUIElement, _ key: String) -> CFTypeRef? {
+            // The app element and focus are always read live.
+            if node != root {
+                switch cache.fact(node, key) {
+                case .value(let value): return value
+                case .absent: return nil
+                case nil: break
+                }
+            }
             var value: CFTypeRef?
             switch AXUIElementCopyAttributeValue(node, key as CFString, &value) {
             case .success: return value
@@ -1329,7 +1391,7 @@ public final class DesktopActionExecutor {
                 return transient
             }, visible: { node in
                 if (read(node, "AXHidden") as? NSNumber)?.boolValue == true { return false }
-                guard let frame = AXTreeCrawler.frameAttribute(node) else { failed = true; return false }
+                guard let frame = cache.frame(node) else { failed = true; return false }
                 return !frame.isEmpty
             }, contains: { self.path($1, through: $0) != nil })
         return failed ? (nil, .unavailable) : result
@@ -1625,7 +1687,10 @@ public final class DesktopActionExecutor {
     }()
     /// Asks the user about one risky input. Absent means approvals are off.
     package var confirmAction: (@MainActor (ActionConfirmation, @escaping @MainActor () -> Bool) async -> Bool)?
-    private static let generalScanLimit = 400
+    /// Every node up to here is read as before, within the time allowed.
+    private static let generalScanBase = 400
+    /// A window past this is never complete, however fast its app answers.
+    private static let generalScanLimit = 1_200
     private static let generalControlLimit = 160
     /// Set when the user shares text with a model that may get this window.
     package var readsText = false
@@ -3069,7 +3134,6 @@ public final class DesktopActionExecutor {
         facts.appleSigned = isAppleSigned(target, bundle: bundle)
         facts.windowClear = windowIsClear(window)
         facts.replacedCharacters = replacedCharacters
-        facts.restoreAvailable = true
         if bundle == "com.apple.finder" {
             if let made = madeFolder, made.pid == target.processIdentifier, made.window == window, made.field == field,
                field.editorText == made.folder.name, folder(shownIn: window) == made.folder.parent,
@@ -3877,12 +3941,14 @@ public final class DesktopActionExecutor {
         let deadline = ContinuousClock.now + .milliseconds(700)
         let budget = AXReadBudget(deadline: deadline), root = activeLayer ?? context.window
         let scan = AXTraversal.scan([root], limit: Self.generalScanLimit, withinBudget: { budget.available }, children: children)
+        // One cache for this look only. The look after the answer makes its own.
+        let cache = AXReadCache.window(), reader = reader(cache)
         let layer = transientLayer(root: context.root, window: context.window, observed: activeLayer == nil ? scan : nil,
-                                   deadline: deadline)
+                                   deadline: deadline, cache: cache)
         guard layer.1 == .complete else { return .failure(.incompleteScan) }
         guard layer.0 == activeLayer else { return .failure(.windowChanged) }
         let found = AXWindowScan(scan, root: root, bundle: context.bundle, general: true, reader: budget.limiting(reader),
-                                 label: { budget.available ? $0.rawLabel : "" }, withinBudget: { budget.available })
+                                 label: { budget.available ? cache.rawLabel($0) : "" }, withinBudget: { budget.available })
         guard budget.available else { return .failure(.incompleteScan) }
         if let refusal = found.approvalRefusal(layer: layer.1) { return .failure(refusal) }
         // A row and a button with one name are different things, so each is compared with its own kind.
@@ -4220,7 +4286,8 @@ struct AXReadBudget {
                      frame: { available ? reader.frame($0) : nil },
                      parent: { available ? reader.parent($0) : nil },
                      children: { available ? reader.children($0, $1) : ([], .unavailable) },
-                     acceptsText: { !available || reader.acceptsText($0) })
+                     acceptsText: { !available || reader.acceptsText($0) },
+                     selected: { available ? reader.selected($0, $1, $2) : nil })
     }
 }
 

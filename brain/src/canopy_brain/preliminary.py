@@ -1,8 +1,8 @@
 """Safe, reversible preliminary action extraction, stabilization, and idempotent handoff.
 
 Allows Canopy to begin strictly safe, reversible preliminary steps (focusing/opening
-a named app, scrolling or toggling a read-only view, focusing an observed search
-field, or pre-scanning the target window) from stabilized partial speech while
+a named app, scrolling or toggling a read-only view, or pre-scanning the target
+window) from stabilized partial speech while
 enforcing strict safety invariants:
 - Never execute irreversible, destructive, text-modifying, or approval-requiring
   actions from partial speech.
@@ -41,7 +41,6 @@ class PreliminaryKind(str, Enum):
     OPEN_APP = "open_app"
     SCROLL = "scroll"
     VIEW_NAV = "view_nav"
-    FOCUS = "focus"
     PRE_SCAN = "pre_scan"
 
 
@@ -96,10 +95,6 @@ _OPEN_EN_RE = re.compile(
 )
 _OPEN_HI_RE = re.compile(
     r"^(?:कृपया\s+)?(.+?)\s+(?:खोलो|खोल\s+दो|चालू\s+करो|kholo|khol\s+do|chalu\s+karo|open\s+karo)$",
-    re.IGNORECASE,
-)
-_FOCUS_RE = re.compile(
-    r"^(?:please\s+)?(?:focus|go\s+to|select)\s+(?:the\s+)?([a-zA-Z0-9 ]+?)(?:\s+(?:bar|field|box))?$",
     re.IGNORECASE,
 )
 _READ_ONLY_LOOKUP_RE = re.compile(
@@ -487,43 +482,14 @@ def extract_preliminary_action(
                 delimited=delimited,
             )
 
-    # 4. Focus observed non-secure field
-    if elements and (m_focus := _FOCUS_RE.fullmatch(leading)):
-        field_name = m_focus.group(1).strip().casefold()
-        if not matches_confirm_label(field_name):
-            matches = [
-                el for el in elements.values()
-                if el.enabled and not el.secure and not el.ambiguous
-                and el.role in {"AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"}
-                and el.label and el.label.strip().casefold() == field_name
-            ]
-            if len(matches) == 1:
-                target_el = matches[0]
-                cmd = parse_command(f"focus #{target_el.ref}")
-                assert cmd is not None
-                return PreliminaryAssessment(
-                    PreliminaryStatus.READY,
-                    PreliminaryAction(
-                        kind=PreliminaryKind.FOCUS,
-                        intent="focus",
-                        command=cmd,
-                        target_app=active_app,
-                        opposite_command=None,
-                        clause=leading,
-                        dedupe_key=("focus", target_el.label.casefold()),
-                        language=lang,
-                        read_only=False,
-                    ),
-                    reason="safe_observed_focus",
-                    language=lang,
-                    delimited=delimited,
-                )
+    # Focusing a field has no local command, so it waits for the final request. Started from a
+    # partial, it would need a planner before the user has finished speaking.
 
-    # 5. Refuse irreversible / destructive / text-modifying / approval-requiring intents
+    # 4. Refuse irreversible / destructive / text-modifying / approval-requiring intents
     if refuse_reason := _is_unsafe_partial_intent(leading, clean_full):
         return PreliminaryAssessment(PreliminaryStatus.REFUSED, reason=refuse_reason, language=lang)
 
-    # 6. Pre-scan target window for read-only general requests
+    # 5. Pre-scan target window for read-only general requests
     if (allow_prescan and active_app and not _is_protected_app(active_app)
             and _READ_ONLY_LOOKUP_RE.search(leading) and len(leading.split()) >= 2):
         cmd = parse_command(f"inspect {shlex.quote(active_app)}")

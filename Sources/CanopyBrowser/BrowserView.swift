@@ -228,5 +228,11 @@ extension BrowserView {
         return board.page(target)
     }
 
+    /// The pane that still shows this exact tab, if the user has not left it.
+    static func page(for tab: BrowserTabIdentity) -> BrowserPage? {
+        let board = Board.shared
+        return board.pages.first { $0.tabID == tab.tabID && board.selection == $0.target }
+    }
+
     static func isSelected(_ target: WebTarget) -> Bool { Board.shared.selection == target }
 }
