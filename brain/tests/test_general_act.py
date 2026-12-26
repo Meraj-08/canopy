@@ -216,6 +216,14 @@ class GeneralPlanTests(GeneralActFixture):
         await self.run_goal(["ax_press #1"] * 3, [(sent(changed=False), changed), (refused(), changed)])
         self.assertEqual([c["args"].get("review") for c in self.commands], [None, "required"])
 
+    async def test_press_in_an_app_that_has_not_reacted_yet_is_never_silently_repeated(self):
+        # A small change at once, such as a focus ring, while the real result is still to come.
+        old = [button(2, focused=True)]
+        task = await self.run_goal(["ax_press #1"] + ["ax_press #2"] * 2, [(sent(), old)], goal="Go to the next page")
+        self.assertEqual(len(self.commands), 1)
+        self.assertIn("already ran", self.prompts[-1]["feedback"][-1]["evidence"])
+        self.assertEqual((task["status"], task["commands_verified"]), ("dispatched", 0))
+
     async def test_unproven_press_stays_blocked_after_an_observed_change(self):
         same = [button()]
         task = await self.run_goal(["ax_press #1"] * 3 + ['done "ok"'],
