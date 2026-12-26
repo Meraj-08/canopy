@@ -60,6 +60,30 @@ class PerformanceReportTests(unittest.TestCase):
         if not status:
             return json.loads(result.stdout)
 
+    def test_paired_harness_errors_excluded_from_measurements(self):
+        error = dict(product="Canopy", outcome="harness_error", verified=False,
+                     task="failed", round=1, problems=["private"])
+        runs = [error, dict(error, product="Freefall")]
+        data = dict(schema="canopy.paired_real_apps.v1", evidence_tier="real_apps_scripted_planner",
+                    measured=dict(runs=runs))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "paired.json"
+            path.write_text(json.dumps(data))
+            empty = self.cli("paired", path)
+            self.assertEqual((empty["attempts"], empty["harness_errors"]), (0, 1))
+            self.assertIsNone(empty["usage"]["total_tokens"])
+            self.assertIsNone(empty["usage"]["estimated_total_usd"])
+            self.assertIsNone(empty["latency"]["verified"]["p50_ms"])
+
+            runs.append(dict(product="Canopy", outcome="verified", verified=True,
+                             task="completed", round=1, seconds=dict(verified=0.25)))
+            path.write_text(json.dumps(data))
+            result = self.cli("paired", path)
+            self.assertEqual((result["attempts"], result["verified"], result["harness_errors"]), (1, 1, 1))
+            self.assertEqual(result["usage"]["missing_attempts"], 1)
+            self.assertEqual(result["latency"]["verified"],
+                             dict(sample_count=1, missing_count=0, p50_ms=250, p95_ms=250))
+
     def test_existing_evidence(self):
         fixture = self.cli("fixture", FIXTURES / "valid_run.jsonl")
         self.assertEqual(fixture["passed_steps"], 3)

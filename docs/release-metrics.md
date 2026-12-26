@@ -85,7 +85,9 @@ python3 -B scripts/performance_report.py --source real run.jsonl --usage usage.j
   and admission (speech start where applicable). Acknowledgement alone does
   not establish correctness.
 - Paired mode reads only measured Canopy runs and preserves the scripted or
-  local-model planner tier. Attempts count tasks per round. Verification is
+  local-model planner tier. Attempts count tasks per round. Canopy harness
+  errors are counted separately in `harness_errors` and excluded from
+  attempts, timing and usage coverage. Verification is
   the harness verdict. First input is a dispatch. Missing counts include
   inapplicable events such as corrections on uninterrupted runs.
 - Latencies are nearest-rank p50/p95 milliseconds over measured samples.

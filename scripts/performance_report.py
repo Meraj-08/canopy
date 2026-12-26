@@ -69,7 +69,7 @@ def usage_report(ids, source, usage, rates):
                 cost += sum(counts[field] * Decimal(rate) for field, rate in prices.items())
         complete += known - before == len(calls)
 
-    full = complete == len(ids)
+    full = bool(ids) and complete == len(ids)
     usd = format(cost / 1_000_000, "f")
     return dict(complete_attempts=complete, missing_attempts=len(ids) - complete,
                 explicit_no_call_attempts=no_calls, reported_calls=known,
@@ -84,8 +84,9 @@ def paired(data):
     tier = data["evidence_tier"]
     require(data["schema"] == "canopy.paired_real_apps.v1")
     require(tier in ("real_apps_scripted_planner", "real_apps_local_model"))
-    rows = [r for r in data["measured"]["runs"] if r["product"] == "Canopy"]
-    require(rows and all(type(r["verified"]) is bool for r in rows))
+    canopy = [r for r in data["measured"]["runs"] if r["product"] == "Canopy"]
+    rows = [r for r in canopy if r["outcome"] != "harness_error"]
+    require(canopy and all(type(r["verified"]) is bool for r in rows))
     metrics = {}
     for name in ("first_input", "verified", "ended", "interrupt_to_end", "correction_to_input"):
         values = []
@@ -98,7 +99,8 @@ def paired(data):
                              p50_ms=percentile(values, 50), p95_ms=percentile(values, 95))
     ids = [f"{r['round']}:{r['task']}" for r in rows]
     require(len(ids) == len(set(ids)))
-    return tier, ids, dict(verified=sum(r["verified"] for r in rows), latency=metrics)
+    return tier, ids, dict(harness_errors=len(canopy) - len(rows),
+                           verified=sum(r["verified"] for r in rows), latency=metrics)
 
 
 def report(args):
