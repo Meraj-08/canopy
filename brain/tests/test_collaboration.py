@@ -111,3 +111,37 @@ class StudioTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(sqlite3.OperationalError):
             await self.host.draw(self.steps("a"))
         doc.interrupt.assert_called_once()
+
+
+class EditorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_interrupt_revise_preview_commit_and_undo(self):
+        import json
+        from canopy_brain.vector_editor import edit
+        inputs, outputs = asyncio.Queue(), asyncio.Queue()
+        task = asyncio.create_task(edit(inputs.get, outputs.put_nowait))
+
+        async def send(**event):
+            inputs.put_nowait(json.dumps(event))
+            return await asyncio.wait_for(outputs.get(), 2)
+
+        try:
+            initial = await asyncio.wait_for(outputs.get(), 2)
+            stroke = dict(document="1", revision=initial["documents"]["1"]["revision"],
+                          points=[[10, 10], [100, 100]])
+            await send(mode="drive")
+            inputs.put_nowait(json.dumps(dict(**stroke, confirm=True)))
+            interrupted = await send(mode="guide")
+            self.assertIn("error", interrupted)
+            await asyncio.wait_for(outputs.get(), 2)
+            preview = await send(**stroke)
+            self.assertEqual(preview["documents"], initial["documents"])
+            self.assertTrue(preview["preview"])
+            await send(mode="background")
+            result = await send(**stroke, confirm=True)
+            self.assertIn("polyline", result["documents"]["1"]["svg"])
+            self.assertEqual(result["capabilities"], ["edit_content"])
+            undone = await send(undo=True, confirm=True)
+            self.assertNotIn("polyline", undone["documents"]["1"]["svg"])
+        finally:
+            inputs.put_nowait('{"stop":true}')
+            await task
