@@ -47,6 +47,53 @@ struct QuietReplaceSaveTests {
         }
     }
 
+    /// Restore is not on screen yet, and its saved text goes away with the session.
+    /// So replacing text asks, even in a plain document the task made itself.
+    @Test(arguments: ["ax_set", "type"]) func replacingTextAsksWhileThereIsNoRestore(kind: String) async throws {
+        // `ax_set` replaces the whole field and `type` the selected words.
+        let old = kind == "ax_set" ? "red blue red" : "blue"
+        let quiet = QuietEdit(place: .madeByTask, appleSigned: true, windowClear: true, isPlainText: true,
+                              replacedCharacters: old.count)
+        let risk = GeneralAction.reviewedText("green", into: textEditField, replaces: true, approvedDestination: true,
+                                              createdBlankDocument: true, quiet: quiet)
+        #expect(risk.asks)
+        #expect(GeneralAction.reviewedText("green", into: textEditField, replaces: false, quiet: quiet) == .run)
+
+        let wire: [String: Any] = ["cmd_id": "edit", "kind": kind, "element": 1,
+                                   "args": [kind == "type" ? "text" : "value": "green"], "permit": [
+            "permit_id": "p", "session_id": "s", "cmd_id": "edit", "target_app": "com.apple.TextEdit", "frame_seq": 0,
+            "issued_at": Date().timeIntervalSince1970, "expires_at": Date().timeIntervalSince1970 + 60,
+            "signature": String(repeating: "0", count: 64)
+        ]]
+        let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+        for answer in [nil, false, true] as [Bool?] {
+            let gate = LiveExecutionAuthority(mode: .background)
+            try #require(gate.admit(detector: nil))
+            try #require(gate.beginCommand(revision: #require(gate.activeRevision), expiresAt: Date().timeIntervalSince1970 + 60))
+            var asked = 0, writes = 0
+            var confirm: ((String) async -> Bool)?
+            if let answer { confirm = { _ in asked += 1; return answer } }
+            let result = await GeneralAction.perform(action, authority: gate, risk: risk, confirm: confirm,
+                current: { true }, recheck: { risk }, requireVerification: true,
+                write: { writes += 1; return .delivered }, effect: { writes > 0 ? .verified("Matched") : .none }, evidence: "")
+            #expect(gate.endCommand(result).ok == (answer == true))
+            #expect(asked == (answer == nil ? 0 : 1) && writes == (answer == true ? 1 : 0))
+        }
+    }
+
+    /// The executor must not claim a Restore. Change this together with a Restore the user can reach.
+    @Test func nothingClaimsARestoreTheUserCannotReach() throws {
+        #expect(!QuietEdit().restoreAvailable)
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../Sources").standardizedFileURL
+        let files = try #require(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+        #expect(files.count > 50)
+        for file in files {
+            let code = try String(contentsOf: file, encoding: .utf8)
+            #expect(!code.contains(/restoreAvailable\s*[=:]\s*true/), "\(file.lastPathComponent)")
+        }
+    }
+
     @Test func restoreRestoresOnlyExactWrittenTextAndOffersCopyIfChanged() {
         let store = TextEditRestoreStore()
         var buffer = "red green red"

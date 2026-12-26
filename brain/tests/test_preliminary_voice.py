@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import struct
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -77,7 +79,7 @@ class TestPreliminaryExtractionAndSafety(unittest.TestCase):
                 self.assertEqual(res.action.intent, intent)
                 self.assertEqual(res.action.command.raw, raw)
 
-    def test_focus_and_prescan_preliminary_actions(self) -> None:
+    def test_focus_waits_and_prescan_is_offered(self) -> None:
         elements = {
             1: AXElement(1, "AXTextField", "Search", (10, 10, 200, 30), enabled=True, focused=False, secure=False),
             2: AXElement(2, "AXTextField", "Password", (10, 50, 200, 30), enabled=True, focused=False, secure=True),
@@ -88,10 +90,9 @@ class TestPreliminaryExtractionAndSafety(unittest.TestCase):
             active_app="com.apple.Safari",
             elements=elements,
         )
-        self.assertEqual(focus.status, PreliminaryStatus.READY)
-        assert focus.action is not None
-        self.assertEqual(focus.action.kind, PreliminaryKind.FOCUS)
-        self.assertEqual(focus.action.command.raw, "focus #1")
+        # Focusing has no local command, so a partial would need a planner. It waits for the whole request.
+        self.assertNotEqual(focus.status, PreliminaryStatus.READY)
+        self.assertIsNone(focus.action)
 
         # Focusing a secure field or password label is strictly refused.
         refused_focus = extract_preliminary_action(
@@ -515,6 +516,52 @@ class TestPreliminaryServerAndPlannerDedupe(VoiceSessionFixture):
         while not self.socket.sent.empty():
             events.append(self.socket.sent.get_nowait())
         return events
+
+    async def test_pause_before_typing_never_starts_a_planner(self):
+        """The user stops for a moment in "focus Search and type mysuru"."""
+        self.session.active_app = "com.apple.Safari"
+        self.session.update_elements([AXElement(1, "AXTextField", "Search", (0, 0, 200, 30))])
+        plan = self.session.router.stream_plan = AsyncMock()
+        await self.ready("Canopy, focus Search and", "Canopy, focus Search and type mysuru")
+        self.feed(1, SPEECH + PAUSE)
+        self.assertEqual(await self.drain(), [])  # No scan, task, model call or no-model message.
+        self.assertEqual(self.stt.calls, 1)
+        self.feed(2, SPEECH + QUIET * 26)
+        # The whole sentence has two commands, which speech already answers without a model.
+        self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+        plan.assert_not_awaited()
+        self.assertFalse(self.session.tasks)
+
+    async def test_early_words_never_reach_a_planner_or_routine(self):
+        """Whatever a partial suggests, the server runs it only as a local command on the fresh window."""
+        await self.ready("Canopy, open Safari")
+        plan = self.session.router.stream_plan = AsyncMock()
+        self.session.routines.get = Mock(side_effect=AssertionError("early words must not start a routine"))
+        opened = extract_preliminary_action("Canopy, open Safari", mode=ExecutionMode.DRIVE).action
+        for raw in ("focus #1", "show the sidebar", "tidy my desktop"):
+            for starts in (lambda: self.voice.on_preliminary(replace(opened, spoken_command=raw)),
+                           lambda: self.voice.on_early(raw)):
+                with self.subTest(raw=raw):
+                    self.assertTrue(await starts())
+                    query = await self.read("ax.query")
+                    self.submit("ax.result", request_id=query.data["request_id"], active_app="com.apple.TextEdit",
+                                scan_status="complete", elements=[])
+                    self.assertEqual(await self.drain(), [])
+                    self.assertFalse(await self.voice.on_preliminary_settled())  # So the final words still run.
+        # The task runner refuses too, if the window changes after the first check.
+        self.session.routines.get = Mock(return_value=None)
+        outcome = await self.session.run_task("focus #1", early=True)
+        self.assertEqual(outcome["task"]["status"], "blocked")
+        plan.assert_not_awaited()
+        self.assertFalse(self.session.tasks)
+
+    async def test_early_words_start_nothing_when_the_risk_check_is_online(self):
+        await self.ready("Canopy, open Safari")
+        action = extract_preliminary_action("Canopy, open Safari", mode=ExecutionMode.DRIVE).action
+        self.session.decider.backend = "openai"
+        self.assertFalse(await self.voice.on_preliminary(action))
+        self.assertFalse(await self.voice.on_early("open Safari"))
+        self.assertEqual(await self.drain(), [])
 
     async def test_failed_early_open_does_not_swallow_the_final_request(self):
         await self.ready("Canopy, open Safari")

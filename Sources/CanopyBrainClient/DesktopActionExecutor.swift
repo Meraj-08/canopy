@@ -3069,7 +3069,6 @@ public final class DesktopActionExecutor {
         facts.appleSigned = isAppleSigned(target, bundle: bundle)
         facts.windowClear = windowIsClear(window)
         facts.replacedCharacters = replacedCharacters
-        facts.restoreAvailable = true
         if bundle == "com.apple.finder" {
             if let made = madeFolder, made.pid == target.processIdentifier, made.window == window, made.field == field,
                field.editorText == made.folder.name, folder(shownIn: window) == made.folder.parent,
