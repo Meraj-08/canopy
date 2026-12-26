@@ -86,3 +86,16 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await session.turn("two", emit)
         emit.assert_not_awaited()
+
+    async def test_two_cli_turns_share_one_socket(self):
+        import sys
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "canopy_brain.realtime.duplex", str(self.port), "fixture", "--frames",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(proc.communicate(
+            b'{"text":"one","jpeg":"YWJj"}\n{"text":"two"}\n'), 5)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(self.connections, 1)
+        self.assertEqual([json.loads(line) for line in out.splitlines()],
+                         [{"text": "ok", "executable": False}, {"done": True}] * 2)
+        self.assertEqual(self.events[1]["item"]["content"][0]["type"], "input_image")

@@ -147,3 +147,45 @@ class LoopbackSession:
             raise
         finally:
             self._busy = False
+
+
+async def conversation(args):
+    """Read one authorized turn per JSON line. Ctrl-C cancels an in-flight request."""
+    import base64
+    import sys
+
+    async def emit(delta):
+        print(json.dumps({"text": delta, "executable": False}), flush=True)
+
+    async with LoopbackSession(args.port, args.model, allow_frames=args.frames, allow_pcm=args.pcm) as session:
+        limit = 6_000_000
+        while raw := await asyncio.to_thread(sys.stdin.buffer.readline, limit + 1):
+            if len(raw) > limit:
+                raise ValueError("Oversize turn")
+            request = json.loads(raw)
+            if not isinstance(request, dict) or not request.keys() <= {"text", "jpeg", "pcm"}:
+                raise ValueError("Invalid turn")
+            await session.turn(request.get("text"), emit,
+                               jpeg=base64.b64decode(request.get("jpeg", ""), validate=True),
+                               pcm=base64.b64decode(request.get("pcm", ""), validate=True))
+            del raw, request
+            print(json.dumps({"done": True}), flush=True)
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("port", type=int)
+    parser.add_argument("model")
+    parser.add_argument("--frames", action="store_true", help="Allow base64 JPEG input in jpeg")
+    parser.add_argument("--pcm", action="store_true", help="Allow base64 mono PCM16 at 24 kHz in pcm")
+    args = parser.parse_args()
+    try:
+        asyncio.run(conversation(args))
+    except Exception as error:
+        parser.exit(1, f"Realtime session closed ({type(error).__name__}).\n")
+
+
+if __name__ == "__main__":
+    main()
