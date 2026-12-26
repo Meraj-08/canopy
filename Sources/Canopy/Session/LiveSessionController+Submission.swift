@@ -16,13 +16,14 @@ extension LiveSessionController {
             requestLessonHandoff()
             return lessonHandoffRequested
         }
-        return submitCommand(text, mode: mode, notes: nil)
+        return submitCommand(text, mode: mode, notes: nil,
+                             typed: !draft.reviewingVoice && draft.pendingTranscript == nil && draft.text == text)
     }
 
     func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false,
-                             routedTarget: DesktopTarget? = nil) -> Bool {
+                             routedTarget: DesktopTarget? = nil, typed: Bool = false) -> Bool {
         if let routedTarget {
             guard mode == .background, notes == nil, requiredReviewTarget == nil, resuming == nil,
                   backgroundDestinations.contains(where: { $0.target == routedTarget }) else { return false }
@@ -184,7 +185,7 @@ extension LiveSessionController {
         progressPrivate = conversations.isPrivate
         start(trimmed, mode: mode, target: target, notes: notes, localReview: requiredReviewTarget != nil,
               resumeID: continuation ? resumeID : nil, correction: correction, confirmedResume: confirmedResume,
-              routed: routedTarget != nil)
+              routed: routedTarget != nil, typed: typed)
         return true
     }
 
@@ -218,7 +219,8 @@ extension LiveSessionController {
 
     func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?,
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
-                       correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false) {
+                       correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false,
+                       typed: Bool = false) {
         isRunning = true
         taskView.state = .looking
         statusLine = "Looking at your request…"
@@ -288,6 +290,10 @@ extension LiveSessionController {
                 if let resumeID {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else {
+                    if typed, mode == .drive, !external, !liveEnabled, !micEnabled, !localReview,
+                       !conversations.isPrivate, notes == nil, correction == nil, let target {
+                        executor?.bindRequestedView(trimmed, target: target)
+                    }
                     try await appNotes.sendTask(
                         trimmed, on: conn,
                         target: !routed && !localReview && !external && executor?.hasSensitiveContent == false

@@ -22,7 +22,7 @@ sys.path[:0] = [p for p in (str(ROOT / "brain/src"), str(ROOT / "benchmarks/whol
 import live_bench  # noqa: E402
 import paired_bench as bench  # noqa: E402
 from real_apps import BRAVE, CHROME, Browser, RealWorld, Unavailable, front_pid  # noqa: E402
-from world import Control, Refused  # noqa: E402
+from world import Control, LocalPalette, Refused  # noqa: E402
 
 TASKS = {task.id: task for task in bench.TASKS}
 
@@ -30,7 +30,7 @@ TASKS = {task.id: task for task in bench.TASKS}
 class MemoryApp(RealWorld):
     """The studio, desk, orders and signal pages as plain data."""
 
-    def __init__(self, task: bench.Task):
+    def __init__(self, task: bench.Task, *, qualified=False):
         with mock.patch.dict("real_apps.APPS"):
             super().__init__({}, task.front)
         self.tabs = {bundle: self for bundle in task.pages}
@@ -40,17 +40,51 @@ class MemoryApp(RealWorld):
                       for b, html in task.pages.items()}
         if "Reference" in self.names.get(CHROME, ()):
             self.pages[CHROME]["fields"]["Reference"] = ""
-        self.ink, self.left, self.view, self.covered = "black", 20, (900, 640), False
+        # Stable local operation IDs, independent of AX labels.
+        self.studio = task.pages.get(CHROME) is bench.STUDIO
+        self._palette = LocalPalette()
+        self.local_palette = self._palette if qualified and self.studio else None
+        self.left, self.view, self.covered = 20, (900, 640), False
         self.strokes = []
+        self.generation = 0
+        self.choice = None
+
+    @property
+    def ink(self):
+        return self._palette.ink
+
+    def observe(self):
+        self.generation += 1
+        return super().observe()
+
+    def risk(self, command):
+        risk = super().risk(command)
+        self.choice = self.local_palette.take(self, command) if self.local_palette else None
+        return "run" if risk == "ask" and self.choice else risk
+
+    def apply(self, command):
+        choice, self.choice = self.choice, None
+        if not choice:
+            return super().apply(command)
+        name, recheck = choice
+        recheck(command)
+        effect = super().apply(command)
+        if self.ink != name.lower():
+            raise RuntimeError("Local palette change was not verified")
+        effect.verified = True
+        effect.evidence = "Local palette selection matched"
+        return effect
 
     def scan(self):
         page = self.pages[self.front]
-        return [(Control(name, "AXTextField" if name in page["fields"] else "AXButton", name,
+        slots = {2: "ink-1", 3: "ink-2", 4: "ink-3"} if self.studio and self.front == CHROME else {}
+        return [(Control(slots.get(i, name), "AXTextField" if name in page["fields"] else "AXButton", name,
                          facts={"value": page["fields"].get(name, "")}), [self.left + 80 * i, 16, 70, 34])
                 for i, name in enumerate(self.names[self.front])]
 
     def press(self, ref):
-        name, page = self.current(ref)[0].label, self.pages[self.front]
+        control = self.current(ref)[0]
+        name, page = control.label, self.pages[self.front]
         page["trusted"].append(["press", name])
         if name in ("Circle", "Square"):
             page["items"].append(f"{self.ink} {name.lower()}")
@@ -59,7 +93,7 @@ class MemoryApp(RealWorld):
         elif name == "Launch":
             page["items"].append(name)
         else:
-            self.ink = name.lower()
+            self._palette.ink = self._palette.slots[control.key].lower()
         return True
 
     def write(self, ref, text, replace):

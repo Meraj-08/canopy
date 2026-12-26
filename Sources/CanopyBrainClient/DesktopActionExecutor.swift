@@ -1575,7 +1575,18 @@ public final class DesktopActionExecutor {
 
     public func resetVisualHold() { visualHold = false }
 
+    private var requestedView: QuietMenu.RequestedView?
+
+    package func bindRequestedView(_ request: String, target: DesktopTarget) {
+        requestedView = nil
+        guard generalActions, authority?.mode == .drive, let revision = authority?.activeRevision,
+              target.bundle == "com.apple.Preview", diagnosticObservation(background: false) == target,
+              observationCurrent(binding), !hasSensitiveContent else { return }
+        requestedView = QuietMenu.RequestedView(request, observation: binding, revision: revision)
+    }
+
     package func clearNewDocumentBinding() {
+        requestedView = nil
         createdDocument = nil
         madeDocument = nil
         madeFolder = nil
@@ -1976,6 +1987,9 @@ public final class DesktopActionExecutor {
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                         grant: ExecutionBroker.Grant? = nil) async -> DesktopResult {
+        // Consume even on refusal, another action, Stop or an invalid permit.
+        let view = requestedView
+        requestedView = nil
         guard let authority, authority.mode == mode, let revision = authority.activeRevision else {
             clearReview()
             return .refused("Execution revoked")
@@ -2010,7 +2024,8 @@ public final class DesktopActionExecutor {
         } catch { return authority.endCommand(.refused("Missing or spent native grant")) }
         approvedActionID = nil
         manipulationDestination = nil
-        let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated, askAboutTwin: askAboutTwin, authority: authority)
+        let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated,
+                                        askAboutTwin: askAboutTwin, authority: authority, requestedView: view)
         var result = authority.endCommand(dispatched)
         result.approved = approvedActionID == action.id
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
@@ -2035,7 +2050,8 @@ public final class DesktopActionExecutor {
     }
 
     private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode, repeated: Bool,
-                          askAboutTwin: Bool, authority: LiveExecutionAuthority) async -> DesktopResult {
+                          askAboutTwin: Bool, authority: LiveExecutionAuthority,
+                          requestedView: QuietMenu.RequestedView?) async -> DesktopResult {
         let approval = approvedLesson
         approvedLesson = nil
         preparedLesson = nil
@@ -2334,7 +2350,7 @@ public final class DesktopActionExecutor {
                 return .refused("This client can only press a verified presentation control.")
             }
             return await pressGeneral(action, control: control, snapshot: snapshot, askAboutTwin: askAboutTwin, in: context)
-        case .menu: return await menuGeneral(action, in: context)
+        case .menu: return await menuGeneral(action, in: context, request: requestedView)
         case .pixel: return await pixelGeneral(action, in: context)
         case .shortcut:
             // Caret and selection keys keep their exact, silent AX route.
@@ -3936,7 +3952,8 @@ public final class DesktopActionExecutor {
             }, evidence: "Clicked the approved point once.")
     }
 
-    private func menuGeneral(_ action: DesktopAction, in context: GeneralContext) async -> DesktopResult {
+    private func menuGeneral(_ action: DesktopAction, in context: GeneralContext,
+                             request: QuietMenu.RequestedView?) async -> DesktopResult {
         guard action.element == nil, let section = action.args.target, let item = action.args.value else {
             return .refused("A named menu and item are required")
         }
@@ -3971,6 +3988,30 @@ public final class DesktopActionExecutor {
             return .refused("That item opens another menu. Name the item inside it, such as \"Font > Bold\".", refresh: true)
         }
         let label = command.rawLabel, identity = binding
+        let view = request.flatMap { candidate in
+            generalActions && context.mode == .drive && !context.behind && !context.repeated &&
+                context.bundle == "com.apple.Preview" && parents.isEmpty && candidate.matches(action) &&
+                label == item ? candidate : nil
+        }
+        func viewItem(_ view: QuietMenu.RequestedView, after: Bool) -> AXUIElement? {
+            var owner: pid_t = 0
+            guard let bar = context.root.element(kAXMenuBarAttribute),
+                  AXPresentationControls.child(bar, role: kAXMenuBarItemRole, title: "View") == heading,
+                  AXPresentationControls.child(heading, role: kAXMenuRole) == menu,
+                  let entries = menu.read(kAXChildrenAttribute) as? [AXUIElement], entries.count <= 128,
+                  let index = view.uniqueIndex(in: entries.map(\.rawLabel), after: after),
+                  entries[index].string(kAXRoleAttribute) == kAXMenuItemRole,
+                  entries[index].string(kAXTitleAttribute) == (after ? view.inverse : view.label),
+                  AXUIElementGetPid(entries[index], &owner) == .success,
+                  owner == context.target.processIdentifier else { return nil }
+            return entries[index]
+        }
+        func currentView() -> QuietMenu.RequestedView? {
+            guard let view, !hasSensitiveContent,
+                  view.current(observation: binding, revision: context.authority.activeRevision),
+                  viewItem(view, after: false) == command else { return nil }
+            return view
+        }
         let inverse = AXPresentationPolicy.inverseMenu(section: section, item: label)
         if !generalActions {
             guard let inverse, label == item, !AXPresentationControls.hasTitle(menu, inverse) else {
@@ -3999,7 +4040,8 @@ public final class DesktopActionExecutor {
                 }
                 return QuietMenu.risk(item, parents: parentTitles, appleSigned: signed,
                                       windowClear: clear,
-                                      privateFolder: QuietMenu.isNewFolder(item) && folder(shownIn: context.window) != nil)
+                                      privateFolder: QuietMenu.isNewFolder(item) && folder(shownIn: context.window) != nil,
+                                      requestedView: currentView())
             }, .press, on: seen, chain: [command, menu] + parents.reversed() + [heading, context.root])
         }
         let isMailSave = parentTitles.isEmpty && QuietMail.allowsSave(
@@ -4018,7 +4060,9 @@ public final class DesktopActionExecutor {
         let initialMark = command.read(kAXMenuItemMarkCharAttribute) as? String
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
         var before: AXChangeProbe?, pressed = Date()
-        let result = await GeneralAction.perform(action, authority: context.authority, risk: reviewed(), repeated: context.repeated,
+        let decision = reviewed()
+        let quietView = decision == .run ? view : nil
+        let result = await GeneralAction.perform(action, authority: context.authority, risk: decision, repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Choose " + ActionConfirmation.quoted(label, limit: .max) + " in the " +
                                   ActionConfirmation.quoted(section, limit: .max) + " menu?",
@@ -4027,15 +4071,21 @@ public final class DesktopActionExecutor {
                                   place: boundSelection.summary, in: context),
             current: {
                 guard selectionMatches(), context.sameFocus(), observationCurrent(identity), let now = find() else { return false }
+                if quietView != nil && (now.heading != heading || now.menu != menu) { return false }
                 return now.command == command && now.parents == parents && command.rawLabel == label
             },
             recheck: reviewed, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
-            ready: { context.stillCurrent() && selectionMatches() }, requireVerification: !generalActions,
+            ready: { context.stillCurrent() && selectionMatches() }, requireVerification: !generalActions || quietView != nil,
+            requestDeadline: quietView?.deadline,
             grounded: { opening.grounded(context.groundedWindows()) },
             openedWindow: { context.openedWindow(opening) }, write: {
                 pressed = Date()
                 return command.pressOnce()
             }, effect: {
+                if let view = quietView {
+                    guard viewItem(view, after: true) != nil else { return .none }
+                    return .verified("AX markup toolbar menu changed to its inverse")
+                }
                 if let inverse, find() == nil,
                    AXPresentationControls.child(menu, role: kAXMenuItemRole, title: inverse) != nil {
                     return .verified("AX menu changed to its inverse")

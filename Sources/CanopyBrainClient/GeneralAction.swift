@@ -221,6 +221,7 @@ enum GeneralAction {
                         confirm: ((String) async -> Bool)?, identity: Identity? = nil,
                         current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
                         ready: () -> Bool = { true }, requireVerification: Bool = false,
+                        requestDeadline: ContinuousClock.Instant? = nil,
                         grounded: () -> Bool = { true }, openedWindow: () -> Bool = { false },
                         write: () async -> Delivery, effect: () -> Effect,
                         evidence: String, timing: Timing = .init()) async -> DesktopResult {
@@ -300,6 +301,7 @@ enum GeneralAction {
         }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
+              requestDeadline.map({ .now < $0 }) ?? true,
               authority.commitWrite() else { return .refused("Action expired or stopped") }
         let delivery = await write()
         if case .abandoned(let reason) = delivery, !asked, !Task.isCancelled, authority.activeRevision == turn {

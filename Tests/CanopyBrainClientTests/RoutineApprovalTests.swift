@@ -14,13 +14,19 @@ struct RoutineApprovalTests {
 
     // Use the real confirmation and dispatch boundary with disposable in-memory effects.
     private func replay(_ item: RiskControl, signed: Bool = true, clear: Bool = true,
-                        allow: Bool = false, moved: Bool = false) async throws -> (questions: Int, writes: Int) {
-        let gate = LiveExecutionAuthority(mode: .background)
-        try #require(gate.admit(detector: nil))
+                        allow: Bool = false, moved: Bool = false,
+                        request: QuietMenu.RequestedView? = nil, flagged: Bool = false,
+                        repeated: Bool = false, stop: Bool = false,
+                        deadline: ContinuousClock.Instant? = nil) async throws -> (questions: Int, writes: Int) {
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let admitted = gate.admit(startMonitor: { { true } })
+        try #require(admitted)
         let now = Date().timeIntervalSince1970
         let path = (item.menuParents + [item.label]).joined(separator: " > ")
+        var args = ["target": item.menuBar ?? "", "value": path]
+        if flagged { args["review"] = "required" }
         let wire: [String: Any] = ["cmd_id": "c", "kind": "menu",
-            "args": ["target": item.menuBar ?? "", "value": path], "permit": [
+            "args": args, "permit": [
                 "permit_id": "p", "session_id": "s", "cmd_id": "c", "target_app": item.bundle,
                 "issued_at": now, "expires_at": now + 60, "frame_seq": 1, "signature": String(repeating: "0", count: 64)
             ]]
@@ -29,20 +35,79 @@ struct RoutineApprovalTests {
         var live = item
         func risk() -> ActionRisk {
             GeneralAction.recheck(item, live) {
-                QuietMenu.risk($0, parents: $0.menuParents, appleSigned: signed, windowClear: clear, privateFolder: false)
+                QuietMenu.risk($0, parents: $0.menuParents, appleSigned: signed, windowClear: clear, privateFolder: false,
+                               requestedView: request?.matches(action) == true ? request : nil)
             }
         }
         var questions = 0, writes = 0
-        let result = await GeneralAction.perform(action, authority: gate, risk: risk(),
+        let result = await GeneralAction.perform(action, authority: gate, risk: risk(), repeated: repeated,
             confirm: { _ in questions += 1; return allow }, current: { true }, recheck: risk,
             ready: {
+                if stop { gate.revoke() }
                 if moved { live.label = "Delete" }
                 return true
-            }, write: { writes += 1; return .delivered }, effect: { .verified("Fixture changed") }, evidence: "")
+            }, requestDeadline: deadline, write: { writes += 1; return .delivered }, effect: { .verified("Fixture changed") }, evidence: "")
         let outcome = gate.endCommand(result)
         #expect(outcome.verified == (writes == 1))
         if writes == 0 { #expect(outcome.dispatchCertainty == .notSent) }
         return (questions, writes)
+    }
+
+    @Test func requestedViewBudget() async throws {
+        let observation = UUID(), now = ContinuousClock.now
+        for direction in ["Show", "Hide"] {
+            let label = direction + " Markup Toolbar"
+            let item = menu("com.apple.Preview", "View", label)
+            let request = try #require(QuietMenu.RequestedView(label + " in Preview", observation: observation,
+                                                               revision: 1, now: now))
+            #expect(request.uniqueIndex(in: ["Zoom", label], after: false) == 1)
+            #expect(request.uniqueIndex(in: [request.inverse], after: true) == 0)
+            for titles in [[], [label, label], [label, request.inverse], [label, label + "…"], [label, label.lowercased()]] {
+                #expect(request.uniqueIndex(in: titles, after: false) == nil)
+                #expect(request.uniqueIndex(in: titles, after: true) == nil)
+            }
+            #expect(request.current(observation: observation, revision: 1))
+            #expect(!request.current(observation: UUID(), revision: 1))
+            #expect(!request.current(observation: observation, revision: 2))
+            #expect(!request.current(observation: observation, revision: nil))
+            #expect(!request.current(observation: observation, revision: 1, now: now + .seconds(30)))
+            let before = try await replay(item, allow: true)
+            let after = try await replay(item, request: request)
+            #expect(before.questions == 1 && before.writes == 1)
+            #expect(after.questions == 0 && after.writes == 1)
+            let expired = try #require(QuietMenu.RequestedView(label, observation: observation, revision: 1,
+                                                              now: now - .seconds(30)))
+            for rejected in [try await replay(item, request: expired),
+                             try await replay(item, request: request, flagged: true),
+                             try await replay(item, request: request, repeated: true),
+                             try await replay(item, request: request, stop: true),
+                             try await replay(item, request: request, deadline: now),
+                             try await replay(item, signed: false, request: request),
+                             try await replay(item, clear: false, request: request),
+                             try await replay(item, moved: true, request: request)] {
+                #expect(rejected.writes == 0)
+            }
+            var negatives = [menu("com.apple.Preview", "View", request.inverse),
+                             menu("com.apple.Preview", "View", label, parents: ["Share"]),
+                             menu("com.apple.Preview", "File", label), menu("com.example.reader", "View", label)]
+            for change: (inout RiskControl) -> Void in [
+                { $0.web = true }, { $0.url = "https://example.invalid" }, { $0.isDefault = true },
+                { $0.secure = true }, { $0.sensitiveWord = true }, { $0.hints = ["Send"] },
+                { $0.identifier = "Delete" }, { $0.hints = ["Password"] }, { $0.hints = ["Pay now"] }
+            ] {
+                var other = item
+                change(&other)
+                negatives.append(other)
+            }
+            for other in negatives {
+                let rejected = try await replay(other, request: request)
+                #expect(rejected.writes == 0, "\(other)")
+            }
+        }
+        for text in ["", "Show or hide markup toolbar", "Don't show markup toolbar", "Show markup toolbar?",
+                     "Show markup toolbar then delete", "The page says Show Markup Toolbar", "Show mark\u{200B}up toolbar"] {
+            #expect(QuietMenu.RequestedView(text, observation: observation, revision: 1) == nil)
+        }
     }
 
     @Test func routineBudget() async throws {
