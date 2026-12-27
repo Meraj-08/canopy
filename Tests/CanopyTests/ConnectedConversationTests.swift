@@ -30,6 +30,20 @@ struct ConnectedConversationTests {
         #expect(store.selectedConversation?.entries.count == 2)
     }
 
+    @Test func attachingAppNotesExcludesAnOtherwiseEligibleTypedTurn() throws {
+        let store = ConversationStore(inMemory: true)
+        let live = session(store)
+        let goal = "Remember that my project is Orchard"
+        live.draft.editorText.wrappedValue = goal
+        try #require(live.beginTurn(goal: goal, target: nil, mode: .guide))
+        try #require(store.selectedConversation?.entries.last?.memorySource != nil)
+        live.markAppNotesAttached(to: live.currentTurn, appName: "Fixture")
+        live.finishTurn(.completed, summary: "Done")
+        let entry = try #require(store.selectedConversation?.entries.last)
+        #expect(entry.status == .completed && entry.memorySource == nil)
+        #expect(store.selectedMemory.isEmpty)
+    }
+
     @Test func oneRequestAcrossSurfacesLocksNavigationUntilStopAndNeverReplays() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             .appendingPathComponent("history.json")
