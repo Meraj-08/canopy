@@ -800,9 +800,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         named = _NAMED.search(part)
         target = _APPS[named[0]] if named else None
         if (target or scope or receipts[0]["before"]) == mail.APP:
-            request = re.match(r"^(?:in mail )?(archive|search|read)\b", part)
-            if request:
-                op = request[1]
+            if op := mail.requested_operation(part):
                 keep = mail.requested_keep(_masked_goal(goal)) if op == "archive" else None
                 if not any(r["action"] == "mail" and r["after"] == mail.APP and
                            mail.proof_matches(op, r["evidence"], keep) for r in remaining):

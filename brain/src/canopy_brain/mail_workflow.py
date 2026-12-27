@@ -14,8 +14,11 @@ _PROOF = {
     "favorite": "Mail favorite verified",
 }
 FIXED_PROOF = "(?:" + "|".join(_PROOF.values()) + ")"
-_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
-_KEEP = re.compile(r"\b(?:newest|latest|most recent)\s+([0-9]+|[a-z]+)\b", re.I)
+_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
+_KEEP = re.compile(
+    r"\b(?:newest|latest|most recent)\s+([0-9]+|[a-z]+)\b|"
+    rf"\b([0-9]+|{'|'.join(_WORDS)})\s+(?:newest|latest|most recent)\b", re.I
+)
 
 
 def proof_matches(operation: str, evidence: str, keep: int | None = None) -> bool:
@@ -28,10 +31,23 @@ def requested_keep(goal: str) -> int | None:
     counts = _KEEP.findall(goal.casefold())
     if not counts:
         return None
-    token = counts[-1]
+    first, last = counts[-1]
+    token = first or last
     if token.isdecimal() and len(token) <= 4:
         return int(token)
     return _WORDS.index(token) if token in _WORDS else -1
+
+
+def matches_scope(masked_goal: str, literals: list[str], args: dict) -> bool:
+    """Bind a quoted search or archive scope to the actual user literals."""
+    literal = r"\ufffc([0-9]{1,8})\ufffc"
+    scopes = re.findall(rf"{literal} in {literal} of account {literal}", masked_goal, re.I)
+    if not scopes:
+        return True
+    if len(scopes) != 1 or any(int(i) >= len(literals) for i in scopes[0]):
+        return False
+    requested = tuple(literals[int(i)] for i in scopes[0])
+    return requested == (args["text"], args["value"], args["target"])
 
 
 def archive_scope(args: dict) -> tuple:
@@ -39,4 +55,19 @@ def archive_scope(args: dict) -> tuple:
 
 
 def requires_mail(goal: str) -> bool:
-    return bool(re.search(r"\b(?:archive|smart mailbox|categor(?:y|ies)|search)\b", goal, re.I))
+    return bool(re.search(r"\b(?:archive|smart mailbox|categor(?:y|ies)|search|read|find|favorites)\b", goal, re.I))
+
+
+def requested_operation(clause: str) -> str | None:
+    """Use masked goal clauses, so search terms cannot grant a write."""
+    clause = re.sub(r"^(?:in (?:apple )?mail |(?:can|could|would) you (?:please )?)", "", clause.lower())
+    if match := re.match(r"(archive|search|find|read)\b", clause):
+        return "search" if match[1] == "find" else match[1]
+    if re.match(r"(?:add|favorite)\b.*\bfavorites?\b", clause):
+        return "favorite"
+    if re.match(r"(?:open|show|select|switch to)\b", clause):
+        if re.search(r"\bsmart mailbox\b", clause):
+            return "smart"
+        if re.search(r"\bcategor(?:y|ies)\b", clause):
+            return "category"
+    return None

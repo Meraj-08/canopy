@@ -68,6 +68,47 @@ class MailTests(GeneralActFixture):
             self.assertEqual(task["status"], "blocked")
             self.assertEqual(self.commands, [])
 
+    async def test_search_terms_do_not_authorize_changes(self):
+        for goal, line in [
+            ('Search for "archive" in Mail', f"mail archive {SCOPE} 0"),
+            ("Do not archive messages in Mail", f"mail prepare {SCOPE} 0"),
+            ("Archive failed PR messages, keep the five newest", f"mail prepare {SCOPE} 0"),
+            ("Archive failed PR messages, keep 5 most recent", f"mail archive {SCOPE} 1"),
+            ("Read selected headers in Mail", "press delete"),
+            ("Open the Builds Smart Mailbox", 'mail favorite "Smart Mailboxes" Builds Builds'),
+        ]:
+            self.setUp()
+            task = await self.run_goal([line], [], goal)
+            self.assertEqual(task["status"], "blocked", task)
+            self.assertEqual(self.commands, [])
+
+    async def test_management_needs_distinct_readback(self):
+        for goal, line, proof in [
+            ("Switch to the Primary category in Mail", "mail category Work Inbox Primary", "Mail category verified"),
+            ("Open the Builds Smart Mailbox", "mail smart Work Inbox Builds", "Mail Smart Mailbox verified"),
+            ("Add the Builds Smart Mailbox to Favorites", 'mail favorite "Smart Mailboxes" Builds Builds',
+             "Mail favorite verified"),
+        ]:
+            self.setUp()
+            task = await self.run_goal([line, "done finished", "complete"], [(reviewed(proof), [button(2)])], goal)
+            self.assertEqual(task["status"], "completed", task)
+            self.assertFalse(_evidence_covers_goal(goal, [
+                dict(action="mail", before=MAIL, after=MAIL, evidence="Mail search matched 1")
+            ], MAIL))
+
+    async def test_canonical_draft_scope_cannot_be_substituted(self):
+        scope = '"failed PR" in "Inbox" of account "Work"'
+        for other in ['Personal Inbox "failed PR"', 'Work Other "failed PR"', 'Work Inbox PR']:
+            for goal, cmd in [
+                (f"In Mail, search for {scope}", f"mail search {other}"),
+                (f"In Mail, archive messages matching {scope}, keeping the newest 5", f"mail prepare {other} 5"),
+                (f"Archive messages matching {scope} while keeping the newest 5", f"mail archive {other} 5"),
+            ]:
+                self.setUp()
+                task = await self.run_goal([cmd], [], goal)
+                self.assertEqual(task["status"], "blocked", task)
+                self.assertEqual(self.commands, [])
+
     async def test_wrong_count_or_scope_after_selection(self):
         goal = "Archive failed PR messages in Mail, keeping the latest five."
         task = await self.run_goal([f"mail archive {SCOPE} 0"], [], goal)

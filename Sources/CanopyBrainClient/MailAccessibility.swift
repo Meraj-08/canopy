@@ -76,7 +76,8 @@ struct MailAccessibility {
         return nil
     }
 
-    private func messages(_ list: AXUIElement, budget: AXReadBudget) -> [Workflow.Message]? {
+    private func messages(_ list: AXUIElement, selectedOnly: Set<AXUIElement>?,
+                          dates: Bool, budget: AXReadBudget) -> [Workflow.Message]? {
         guard let rows = rows(list),
               let columns = list.read(kAXColumnsAttribute) as? [AXUIElement], columns.count <= 32 else { return nil }
         guard columns.enumerated().allSatisfy({ index, column in
@@ -89,9 +90,9 @@ struct MailAccessibility {
             return matches.count == 1 ? matches.first : nil
         }
         guard let subject = column("Subject") else { return nil }
-        let sender = column("From"), received = column("Date Received")
+        let sender = column("From"), received = dates ? column("Date Received") : nil
         var messages: [Workflow.Message] = []
-        for row in rows {
+        for row in rows where selectedOnly?.contains(row) ?? true {
             guard budget.available, row.element(kAXParentAttribute) == list, !row.sensitive,
                   row.string(kAXRoleAttribute) == kAXRowRole,
                   let cells = row.read(kAXChildrenAttribute) as? [AXUIElement],
@@ -111,11 +112,6 @@ struct MailAccessibility {
                 guard let from = value(sender)?.read(kAXValueAttribute) as? String else { return nil }
                 header += "\n" + from
             }
-            guard header.utf8.count <= 1024, !header.contains("…"),
-                  !ScreenSecrets.blocksLabel(header, words: true),
-                  !AXControlPolicy.humanCheck(in: header) else { return nil }
-            let checked = PromptInjectionFilter().scanAndQuarantine(header)
-            guard !checked.detected, checked.sanitizedText == header else { return nil }
             messages.append(.init(row: row, header: header, received: received.flatMap(value).flatMap(date)))
         }
         return messages
@@ -125,8 +121,8 @@ struct MailAccessibility {
         let budget = AXReadBudget(deadline: .now + .milliseconds(700))
         let sidebarMatches = containers.filter {
             $0.string(kAXRoleAttribute) == kAXOutlineRole && native($0) &&
-                QuietRowSelection.container(bundle: "com.apple.mail", label: $0.rawLabel,
-                                            identifier: $0.string(kAXIdentifierAttribute)) == .sidebar
+                ($0.rawLabel == "Mailboxes" || QuietRowSelection.container(bundle: "com.apple.mail", label: $0.rawLabel,
+                                            identifier: $0.string(kAXIdentifierAttribute)) == .sidebar)
         }
         let lists = containers.filter {
             [kAXTableRole, kAXOutlineRole].contains($0.string(kAXRoleAttribute)) && native($0) &&
@@ -182,9 +178,19 @@ struct MailAccessibility {
             target = button
             categorySelected = state == 1
         default:
-            guard account != "Smart Mailboxes", let rows = messages(list, budget: budget) else { return nil }
+            guard account == request.account, mailbox == request.mailbox, account != "Smart Mailboxes" else {
+                return nil
+            }
+            var selectedOnly: Set<AXUIElement>?
+            if request.operation == .read {
+                guard let selected = list.read(kAXSelectedRowsAttribute) as? [AXUIElement],
+                      (1...SelectionReading<AXUIElement>.limit).contains(selected.count) else { return nil }
+                selectedOnly = Set(selected)
+            }
+            let archive = request.operation == .prepare || request.operation == .archive
+            guard let rows = messages(list, selectedOnly: selectedOnly, dates: archive, budget: budget) else { return nil }
             contents = rows
-            if request.operation == .prepare || request.operation == .archive {
+            if archive {
                 guard !["Archive", "Trash", "Junk", "Drafts", "Outbox"].contains(mailbox),
                       conversationsOff() else { return nil }
                 if request.operation == .prepare {
@@ -201,6 +207,10 @@ struct MailAccessibility {
         guard budget.available else { return nil }
         let reading = selection()
         guard budget.available else { return nil }
+        if request.operation == .read {
+            guard let binding = reading.bindings.first(where: { $0.container == list }),
+                  Set(binding.items.map(\.handle)) == Set(contents.map(\.row)) else { return nil }
+        }
         // Switching views doesn't need to read any subject or sender.
         if [.category, .smart, .favorite].contains(request.operation) {
             contents = reading.bindings.first { $0.container == list }?.items.map {

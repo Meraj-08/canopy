@@ -11,7 +11,7 @@ struct MailRequest {
 
     init?(_ action: DesktopAction) {
         let args = action.args
-        guard action.kind == "mail", action.element == nil, !args.hasRepeat,
+        guard action.kind == "mail", action.element == nil, !args.hasRepeat, args.review == "required",
               args.keys == nil, args.app == nil, args.position == nil, args.button == nil,
               args.expect == nil, args.x == nil, args.y == nil, args.dx == nil, args.dy == nil, args.ms == nil,
               args.modifiers == nil, args.dest_app == nil, args.display == nil, args.dest_display == nil,
@@ -46,6 +46,14 @@ struct MailWorkflow<Handle: Hashable> {
         let row: Handle
         let header: String
         let received: Date?
+
+        var safeHeader: Bool {
+            guard !header.isEmpty, header.utf8.count <= 1024, !header.contains("…"),
+                  !ScreenSecrets.blocksLabel(header, words: true),
+                  !AXControlPolicy.humanCheck(in: header) else { return false }
+            let checked = PromptInjectionFilter().scanAndQuarantine(header)
+            return !checked.detected && checked.sanitizedText == header
+        }
     }
 
     struct Snapshot: Equatable {
@@ -96,9 +104,13 @@ struct MailWorkflow<Handle: Hashable> {
               let selected = before.selected else {
             return .refused("Unsupported Mail scope. Show one account and a complete, readable message list.")
         }
-        let matches = before.messages.filter { message in
-            (request.operation != .read || selected.contains(message.row)) &&
-                message.header.range(of: request.query, options: .caseInsensitive) != nil
+        var matches: [Message] = []
+        if [.read, .search, .prepare, .archive].contains(request.operation) {
+            let scoped = request.operation == .read ? before.messages.filter { selected.contains($0.row) } : before.messages
+            guard scoped.allSatisfy(\.safeHeader) else {
+                return .refused("Mail headers are incomplete or sensitive.")
+            }
+            matches = scoped.filter { $0.header.range(of: request.query, options: .caseInsensitive) != nil }
         }
         let scope = [request.account, request.mailbox, request.query].map { ActionConfirmation.quoted($0) }
         let detail = "Account \(scope[0]) · Mailbox \(scope[1])"

@@ -85,6 +85,41 @@ Before a menu command, shortcut or text edit that depends on the selection, Pip 
 
 When you approve a press, a choice or an edit on a named control, Canopy reads the window again right before the question and again after your answer. It stops if the control, its neighbours, its window or display changed, or if another name looks the same. If the plan used a picture, a new picture is needed too.
 
+## Mail in Drive
+
+“Open Mail” launches Apple Mail. For message work, show a single account’s
+mailbox in the foreground with text sharing, general actions and approvals
+enabled. For example, ask “In Mail, search for "failed PR" in "Inbox" of
+account "Work"” or “In Mail, archive messages matching "failed PR" in "Inbox"
+of account "Work", keeping the newest 5”.
+
+* Search matches a literal substring, ignoring case, in the current message
+  list’s Subject and optional From columns. Read restricts results to selected
+  rows. The local review shows up to 16 matching header previews. The action
+  result carries a count. Normal observation and text-sharing controls still apply.
+* An archive plan lists the scope, number of matches, newest count and row
+  positions. Selection may mark messages as read. Selection and Archive each
+  require one approval and a fresh check of the entire selection. Mail must
+  expose received dates with times, ungrouped messages and a focused list.
+  A tie at the cutoff, incomplete list, changed rows or extra selection stops
+  the action. Limits are 128 rows and 16 moves. A keep count of zero means all
+  matches. A new request cannot reuse an approval.
+* Verification requires two matching observations of every remaining row
+  and a newly enabled archive-specific Undo entry. Disappearance alone cannot
+  prove archive. This checks the current view, without confirming server sync
+  or the destination folder. Check Mail manually after an uncertain result.
+* Supported organization actions switch a category, open an existing named
+  Smart Mailbox or add the selected Smart Mailbox to an expanded Favorites
+  section. Each needs a unique target and matching readback. A Smart Mailbox
+  can span accounts. It cannot be used as an archive source.
+
+The adapter requires a complete English Accessibility layout with recognizable
+native controls. Unsupported paths include other layouts, hidden or combined
+accounts, message bodies, attachments, provider-wide search, creating or editing
+Smart Mailbox rules, removing favorites, sending and deleting. No scripted or
+keyboard fallback is used. Tests use synthetic handles and messages. Actual Mail
+layouts and behavior remain unverified.
+
 ## What counts as success
 
 1. The client and brain authenticate using a per-launch owner token. Only one task runs per connection. A second request receives a busy error.

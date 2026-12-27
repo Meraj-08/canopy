@@ -17,7 +17,7 @@ from .decider import direct_only
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
-from .goal_check import (_FIXED_EVIDENCE, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
+from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, label_literal_ids,
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
@@ -1110,6 +1110,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                          preliminary_receipts: list[dict] | None = None) -> dict:
     history, results, receipts = [], [], []
     prepared_mail = None
+    mail_goal = _masked_goal(goal)
+    mail_requests = {mail.requested_operation(part) for part in _clauses(goal)}
     task.steps = task_steps(goal)
     assignments, exhaustive = field_assignments(goal)
     edits_by_clause = {edit.clause: edit for edit in assignments}
@@ -1665,10 +1667,18 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("blocked", "Visual targeting needs the current window image")
                 if (app == mail.APP and cmd.kind not in {K.MAIL, K.WAIT, K.INSPECT, K.VERIFY, K.OPEN}
                         and (any(r["action"] == "mail" for r in receipts)
-                             or mail.requires_mail(goal))):
+                             or mail.requires_mail(mail_goal))):
                     return finish("blocked", "Use scoped Mail actions only. No substitute input was sent.")
+                if cmd.kind == K.MAIL:
+                    operation = cmd.args["operation"]
+                    if operation in {"read", "search", "prepare", "archive"} and not mail.matches_scope(
+                            mail_goal, [m[0][1:-1] for m in _QUOTED.finditer(goal)], cmd.args):
+                        return finish("blocked", "The account, mailbox or query differs from the requested Mail scope.")
+                    required = "archive" if operation == "prepare" else operation
+                    if required not in {"read", "search"} and required not in mail_requests:
+                        return finish("blocked", "This Mail change needs an explicit request.")
                 if cmd.kind == K.MAIL and cmd.args["operation"] in {"prepare", "archive"}:
-                    keep = mail.requested_keep(goal)
+                    keep = mail.requested_keep(mail_goal)
                     if keep is not None and keep != cmd.args["count"]:
                         return finish("blocked", "The Mail plan does not preserve the requested newest messages.")
                     if (cmd.args["operation"] == "archive" and prepared_mail is not None
