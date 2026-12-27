@@ -237,10 +237,7 @@ extension LiveSessionController {
     }
 
     static func isMidTaskCorrection(_ text: String) -> Bool {
-        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return false }
-        let pattern = #"^(?:(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s*,\s*\S|(?:actually|instead)\s+(?:use|make|draw|change|move|open|select|replace|skip)\s+\S|(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)\s+.+(?:कर\s*दो|करो|वाला|वाली|kar\s*do|karo|wala|wali|instead)\s*[.!।]?$)"#
-        return lower.range(of: pattern, options: .regularExpression) != nil
+        CommandIntentParser.isMidTaskCorrection(text)
     }
 
     static func isNewTextEditSubmission(_ goal: String) -> Bool {

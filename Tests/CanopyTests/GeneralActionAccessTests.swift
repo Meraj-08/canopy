@@ -249,10 +249,16 @@ struct GeneralActionAccessTests {
             "Nahin, Monday kar do",
             "दरअसल, शुक्रवार वाला कर दो",
             "नहीं, शुक्रवार कर दो",
+            "use the other document",
+            "दूसरा डॉक्यूमेंट यूज़ करो",
+            "dusra document use karo",
+            "wait use the other document",
         ] {
             #expect(LiveSessionController.isMidTaskCorrection(text), "Expected correction: \(text)")
         }
-        for text in ["", "Resume", "Open Safari", "Nahi", "Darasal aaj mausam accha hai"] {
+        for text in ["", "Resume", "Open Safari", "Nahi", "Darasal aaj mausam accha hai",
+                     "मत रुको", "mat ruko", "\"use the other document\"", "Wait for the download",
+                     "Safari थोड़ा ऊपर करो"] {
             #expect(!LiveSessionController.isMidTaskCorrection(text), "Did not expect correction: \(text)")
         }
     }

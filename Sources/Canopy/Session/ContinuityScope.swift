@@ -1,8 +1,11 @@
+import CanopyBrainClient
 import Foundation
 
 /// One local reference, usable only while the original observation is still the
 /// controller's last one. Only Intent can cross the session boundary.
 struct ContinuityScope {
+    private static let maxUTF8Length = 128
+
     enum Intent: String, CaseIterable {
         case summarize = "Summarize this window."
         case explain = "Explain this window."
@@ -15,14 +18,41 @@ struct ContinuityScope {
         init?(question: String) {
             switch ContinuityScope.words(question) {
             case "summarize this", "summarise this", "summarize this window", "summarise this window",
-                 "summarize this page", "summarize this document": self = .summarize
-            case "explain this", "explain this window", "what can i do here": self = .explain
-            case "where is search", "where is the search field", "show me search": self = .search
-            case "where are settings", "where are the settings", "where is settings": self = .settings
-            case "where is save", "where is the save button": self = .save
-            case "where is export", "where is the export button": self = .export
+                 "summarize this page", "summarize this document",
+                 "is window ko summarize karo", "ise summarize karo", "is page ko summarize karo",
+                 "is document ko summarize karo", "iska summary do", "is window ka summary do",
+                 "इस विंडो का सारांश दो", "इसका सारांश दो", "इस पेज का सारांश दो",
+                 "इस डॉक्यूमेंट का सारांश दो", "इसे संक्षेप में बताओ":
+                self = .summarize
+            case "explain this", "explain this window", "what can i do here",
+                 "ise explain karo", "is window ko explain karo", "ise samjhao", "is window ko samjhao",
+                 "yahan kya kar sakte hain",
+                 "इसे समझाओ", "इस विंडो को समझाओ", "यहाँ क्या कर सकते हैं",
+                 "मैं यहाँ क्या कर सकता हूँ", "मैं यहाँ क्या कर सकती हूँ":
+                self = .explain
+            case "where is search", "where is the search field", "show me search",
+                 "search kahan hai", "search kaha hai", "search dikhao",
+                 "सर्च कहाँ है", "खोज कहाँ है", "सर्च दिखाओ":
+                self = .search
+            case "where are settings", "where are the settings", "where is settings",
+                 "settings kahan hai", "settings kahan hain", "settings kaha hai",
+                 "सेटिंग्स कहाँ हैं", "सेटिंग्स कहाँ है", "सेटिंग कहाँ है":
+                self = .settings
+            case "where is save", "where is the save button",
+                 "save kahan hai", "save button kahan hai", "save kaha hai",
+                 "सेव कहाँ है", "सेव बटन कहाँ है":
+                self = .save
+            case "where is export", "where is the export button",
+                 "export kahan hai", "export button kahan hai", "export kaha hai",
+                 "एक्सपोर्ट कहाँ है", "एक्सपोर्ट बटन कहाँ है":
+                self = .export
             case "where are the failed pull request notifications", "where are the failed pr emails",
-                 "find failed pr emails", "find failed pr notifications": self = .failures
+                 "find failed pr emails", "find failed pr notifications",
+                 "failed pr emails kahan hain", "failed pr emails kahan hai",
+                 "failed pr notifications kahan hain", "failed pr emails dhundo",
+                 "फेल हुए पीआर ईमेल कहाँ हैं", "फेल्ड पीआर नोटिफिकेशन कहाँ हैं",
+                 "फेल हुए पुल रिक्वेस्ट नोटिफिकेशन कहाँ हैं":
+                self = .failures
             default: return nil
             }
         }
@@ -40,18 +70,15 @@ struct ContinuityScope {
     }
 
     private static func words(_ input: String) -> String {
-        guard input.utf8.count <= 128, input.utf8.allSatisfy({ (32...126).contains($0) }) else { return "" }
-        var text = input.lowercased().split(separator: " ").joined(separator: " ")
-        if let last = text.last, ".?!".contains(last) { text.removeLast() }
+        guard var text = CommandIntentParser.normalizeText(input, maxUTF8Length: maxUTF8Length,
+                                                           rejectEdgeNewlines: true) else { return "" }
+        while let last = text.last, ".?!।॥".contains(last) { text.removeLast() }
         return text
     }
 
     static func requested(_ text: String) -> Bool {
-        switch words(text) {
-        case "do the same here", "same here", "continue here", "do the same in this window",
-             "do the same in this app", "what about here": true
-        default: false
-        }
+        guard text.utf8.count <= maxUTF8Length, !text.contains("\n"), !text.contains("\r") else { return false }
+        return CommandIntentParser.parse(text) == .continueHere
     }
 
     private let intent: Intent
