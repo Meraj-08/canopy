@@ -80,15 +80,21 @@ extension LiveSessionController {
                   let decision = self.editReviews.resolve(ticket, allow: approved, generation: self.generation,
                                                          revision: gate.activeRevision) else { return }
             self.pendingApproval = nil
+            // emergencyStop finishes the pending step, so save the consumed decision first.
+            let recordRejection = {
+                decision.record(in: conversation, commandID: review.command.id, revalidated: false)
+            }
             guard self.backgroundStepIsCurrent(self.boundTarget) else {
+                recordRejection()
                 return self.emergencyStop(reason: "The queued document changed during review.")
             }
-            if approved && !self.checkEditDestination(executor) { return }
+            if approved && !self.checkEditDestination(executor, beforeStop: recordRejection) { return }
             let enabled = self.preferences.effective.confirmations
             let safe = self.windowStream?.consentIsCurrent ?? true
             let driveAllowed = self.activeMode != .drive || self.preferences.effective.driveConsent
             let fresh = decision == .approve && enabled && safe && driveAllowed
                 ? executor.approveReview(review, mode: self.activeMode) : nil
+            decision.record(in: conversation, commandID: review.command.id, revalidated: fresh != nil)
             if fresh == nil {
                 executor.clearReview()
                 switch decision {
@@ -96,7 +102,7 @@ extension LiveSessionController {
                 case .decline: self.noteTextEditFailure("review.declined")
                 case .expired: self.noteTextEditFailure("review.expired")
                 }
-                conversation?.record(id: review.command.id, kind: "Edit declined or target changed",
+                conversation?.record(id: review.command.id, kind: "edit",
                                      verified: false, certainty: .notSent)
             }
             let binding = executor.currentCaptureBinding

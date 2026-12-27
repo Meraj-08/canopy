@@ -3,6 +3,10 @@ import Foundation
 
 extension ApprovalCard {
     static func native(_ request: ActionConfirmation) -> Self? {
+        if request.mailPlan {
+            return Self(situation: .mail(step: request.title, plan: request.detail), app: request.app,
+                        mayHaveWorked: request.repeated, reasons: [request.reason])
+        }
         let situation: Situation
         if let from = request.renameFrom, let to = request.renameTo {
             situation = .rename(from: from, to: to)

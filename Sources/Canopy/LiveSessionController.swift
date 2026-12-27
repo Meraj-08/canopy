@@ -367,7 +367,10 @@ final class LiveSessionController: ObservableObject {
     /// Injected so tests never depend on this Mac's permissions.
     var accessibilityAllowed: () -> Bool = { true }
     var inputMonitoringAllowed: () -> Bool = { true }
-    @Published var micEnabled = false
+    var liveVoiceQueries = Set<String>()
+    @Published var micEnabled = false {
+        didSet { if !micEnabled { liveVoiceQueries.removeAll() } }
+    }
     @Published var screenCaptureEnabled = false
     var liveEnabled: Bool { micEnabled || screenCaptureEnabled }
     @Published var taskSteps: [TaskStep] = []
@@ -436,7 +439,9 @@ final class LiveSessionController: ObservableObject {
     var outsideTaskUSD: Double { hintReservationsUSD + replyReservationsUSD }
     // The helper reports a cap net of reservations at connection time.
     var connectionOffsetUSD = 0.0
-    var unreportedReservation = false
+    // The charge survives disconnect, but only its originating session can report it.
+    var unreportedReservationGeneration: Int?
+    var unreportedReservation: Bool { unreportedReservationGeneration != nil }
     var remainingAllowance: Double {
         max(0, min(maxUSD, preferences.effective.maxSpendUSD) - max(spentUSD, committedUSD) - outsideTaskUSD)
     }
@@ -761,6 +766,7 @@ final class LiveSessionController: ObservableObject {
          processManager: BrainProcessManager = BrainProcessManager(),
          brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765,
          conversations: ConversationStore? = nil, preferences: Preferences? = nil,
+         voiceChoice: VoiceChoice? = nil,
          appNotes: AppNotes? = nil,
          modelExists: @escaping (String) -> Bool = { _ in true }) {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
@@ -784,7 +790,7 @@ final class LiveSessionController: ObservableObject {
             : InMemorySecretStore())
         self.defaults = defaults
         self.claudeExternalAgent = ClaudeExternalAgentController(defaults: defaults)
-        voiceChoice = VoiceChoice(defaults: defaults)
+        self.voiceChoice = voiceChoice ?? VoiceChoice(defaults: defaults)
         self.foreground = foreground
         self.processManager = processManager
         self.brainRoot = brainRoot
@@ -815,7 +821,7 @@ final class LiveSessionController: ObservableObject {
             self.savedSharingWillChange(from: old.sharing, to: next.sharing)
             self.objectWillChange.send()
         }
-        voiceChoice.beforeChange = { [weak self] in
+        self.voiceChoice.beforeChange = { [weak self] in
             guard let self else { return }
             if self.micEnabled { self.emergencyStop(reason: "Voice selection changed") }
             if self.reviewedVoice.isActive { self.reviewedVoice.stop() }

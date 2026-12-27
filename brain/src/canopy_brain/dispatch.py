@@ -9,6 +9,7 @@ from typing import Any
 from websockets.exceptions import ConnectionClosed
 
 from .commands import GENERAL_STEPS, REVIEWED_GESTURES, drags_file
+from . import mail_workflow as mail
 from .protocol import Envelope
 from .safety import PrivacyShield
 
@@ -127,6 +128,15 @@ class DesktopDispatch:
         timing = {"app_response_ms": float(seen)} if type(seen) in (int, float) and 0 <= seen <= 60_000 else {}
         approval = {"approved": True} if general and (
             data.get("approved") is True or command.get("args", {}).get("review") == "required") else {}
+        if command["kind"] == "mail":
+            op = command["args"]["operation"]
+            keep = command["args"].get("count")
+            read = op in ("read", "search")
+            expected = DispatchCertainty.NOT_SENT if read else DispatchCertainty.OBSERVED_EFFECT
+            if (not general or data.get("approved") is not True or certainty != expected
+                    or not mail.proof_matches(op, evidence, keep)):
+                return {"ok": False, "status": "unverified", "reason": "Missing Mail review or readback",
+                        "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         if certainty == DispatchCertainty.DISPATCHED:
             changed = data.get("change_observed")
             if (not general or data.get("ok") is not True or data.get("verified") is not False
@@ -147,7 +157,7 @@ class DesktopDispatch:
             and evidence == "AX placement already matched"
         )
         verified_without_write = certainty == DispatchCertainty.NOT_SENT and (
-            command["kind"] in ("inspect", "verify") or satisfied_placement
+            command["kind"] in ("inspect", "verify", "mail") or satisfied_placement
         )
         if (data.get("ok") is not True or data.get("verified") is not True
                 or not isinstance(evidence, str) or not evidence.strip()
