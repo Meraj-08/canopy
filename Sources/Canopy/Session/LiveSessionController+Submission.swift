@@ -69,6 +69,18 @@ extension LiveSessionController {
         }
         guard hudVisible != false, correctionPhase == .idle, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }
+        let localReply = requiresLocalMemoryReply(trimmed)
+        if localReply {
+            guard !external, currentTurn == nil, pendingApproval == nil, pausedTask == nil,
+                  !unresolvedIntentPanel.isPresenting, draft.pendingTranscript == nil,
+                  !liveEnabled, !isLiveStreaming else { return false }
+        }
+        if notes == nil, resuming == nil, requiredReviewTarget == nil, routedTarget == nil,
+           (!continuation || localReply), !Self.isMidTaskCorrection(trimmed) {
+            if let handled = routeLocalMemoryQuery(trimmed, mode: mode, typed: typed) { return handled }
+        }
+        // No fallback to observation, routing, a model or execution for a local request.
+        guard !localReply else { return false }
         if micEnabled && (!isLiveStreaming || mode != activeMode || continuation) {
             emergencyStop(reason: "Switched to typed input")
         }
