@@ -3208,8 +3208,12 @@ class CanopyBrainServer:
                 # crossed the write boundary. Never infer this from cancellation,
                 # a late action.result, or a timeout on an older client.
                 effect = session.pending_effect
-                if (pending and task and task.resumable and task.steps and effect
-                        and effect.interrupted and session.on_progress and session.mode == ExecutionMode.DRIVE):
+                # Native paragraph pastes are instant commands without checkpoint steps.
+                # The same command-bound proof can retire their journal entry only.
+                if (pending and task and task.resumable and effect and effect.interrupted
+                        and (task.steps or (effect.kind == CommandKind.TYPE
+                                            and effect.command_id.startswith("paragraph-")))
+                        and session.on_progress and session.mode == ExecutionMode.DRIVE):
                     try:
                         async with asyncio.timeout(0.35):
                             await unsent.wait()

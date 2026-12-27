@@ -36,7 +36,7 @@ class ParagraphRouteTests(unittest.TestCase):
 
 class ParagraphProtocolTests(ReviewFixture):
     options = dict(mode="drive", drive_consent=True, confirmations=True,
-                   capabilities=["task.started", "capture.invalidation", "act.general.v1"])
+                   capabilities=["task.started", "task.progress", "capture.invalidation", "act.general.v1"])
 
     async def test_no_planner_fallback_for_internal_text(self):
         self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
@@ -195,3 +195,18 @@ class ParagraphProtocolTests(ReviewFixture):
                   dispatch_certainty="possibly_sent", evidence="Lost receipt")
         outcome = await self.read("task.updated")
         self.assertNotEqual(outcome.data["task"]["status"], "completed")
+
+    async def pause_paste(self, *, matching):
+        self.post("input.text.append", native_paragraph=True, text="type canopy-selection-" + "x" * 24)
+        await self.read("task.started")
+        action = (await self.read("action.execute")).data
+        self.post("task.pause")
+        await self.read("task.pausing")
+        self.post("task.unsent", cmd_id=action["cmd_id"] if matching else "paragraph-stale")
+        self.assertEqual((await self.read("task.paused")).data, {"resume_id": None, "uncertain": not matching})
+
+    async def test_unsent_paragraph_needs_no_checkpoint(self):
+        await self.pause_paste(matching=True)
+
+    async def test_stale_unsent_leaves_paragraph_uncertain(self):
+        await self.pause_paste(matching=False)
