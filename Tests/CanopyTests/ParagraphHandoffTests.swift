@@ -304,7 +304,7 @@ extension ParagraphHandoffTests {
         let step = try #require(ReviewedParagraphSelection(text: text, caret: caret))
         #expect(step.current == caret)
         #expect(!step.verified(expected))
-        step.didWrite()
+        #expect(step.write { $0 == expected } == .delivered)
         #expect(step.current == expected)
         #expect(step.verified(expected))
         #expect(step.matches(text))

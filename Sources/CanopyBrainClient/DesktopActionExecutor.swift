@@ -1687,10 +1687,10 @@ public final class DesktopActionExecutor {
     }
 
     private func isTransient(_ element: AXUIElement) -> Bool {
-        transientRole { element.read($0) } ?? true
+        Self.transientRole { element.read($0) } ?? true
     }
 
-    private func transientRole(read: (String) -> CFTypeRef?) -> Bool? {
+    static func transientRole(read: (String) -> CFTypeRef?) -> Bool? {
         guard let role = read(kAXRoleAttribute) as? String, !role.isEmpty else { return nil }
         let dialogs = ["AXDialog", "AXSystemDialog", "AXPopover", "AXApplicationDialog", "AXApplicationAlertDialog"]
         return role == "AXSheet" || role == "AXMenu" || dialogs.contains(role)
@@ -1742,7 +1742,7 @@ public final class DesktopActionExecutor {
             observed: observed, limit: generalActions ? Self.generalScanLimit : 160,
             withinBudget: { !failed && !Task.isCancelled && .now < deadline },
             children: children, isTransient: { node in
-                guard let transient = transientRole(read: { read(node, $0) }) else {
+                guard let transient = Self.transientRole(read: { read(node, $0) }) else {
                     failed = true
                     return false
                 }
@@ -2510,7 +2510,7 @@ public final class DesktopActionExecutor {
         if route == .newDocument {
             // A recognized standalone Open panel can supply its own New
             // Document button. A nested sheet or any other layer stays blocked.
-            guard (activeLayer == nil || activeLayer == window), mode == .drive,
+            guard AXActiveLayer.permitsCreation(layer: activeLayer, window: window), mode == .drive,
                   requiredDocument == nil, requiredPID == nil, action.element == nil,
                   bundle == "com.apple.TextEdit" else {
                 return .refused(NewDocumentPredicate.windowKind.message)
@@ -4218,11 +4218,8 @@ public final class DesktopActionExecutor {
         }
         let movement = paragraphSelection
         if let movement {
-            guard context.bundle == "com.apple.TextEdit", action.args.review == "required",
-                  raw == "option+shift+up", !context.repeated, command == nil, activeLayer == nil,
-                  let field, isObservedEditor(field), field.selectedRange == movement.current,
-                  movement.matches(field.editorText),
-                  field.accepts(kAXSelectedTextRangeAttribute) else {
+            guard command == nil, activeLayer == nil, !context.repeated, let field, isObservedEditor(field),
+                  movement.accepts(action, bundle: context.bundle, field: field) else {
                 return .refused("Check the TextEdit selection.")
             }
         }
@@ -4350,24 +4347,16 @@ public final class DesktopActionExecutor {
             },
             write: {
                 opening.freezeBeforeWrite()
-                if let movement {
-                    var range = CFRange(location: movement.expected.location, length: movement.expected.length)
-                    guard let field, let value = AXValueCreate(.cfRange, &range),
-                          AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value) == .success
-                    else { return .unknown }
-                    movement.didWrite()
-                    return .delivered
-                }
+                if let movement { return movement.write(to: field) }
                 if let command { return command.pressOnce() }
                 // Always release the key, even if Stop arrives in between.
                 for event in events { event.postToPid(context.target.processIdentifier) }
                 return .delivered
             }, effect: {
                 if let movement {
-                    guard let field, context.sameWindow(), context.owns(field),
-                          context.root.element(kAXFocusedUIElementAttribute) == field,
-                          movement.verified(field.selectedRange), movement.matches(field.editorText) else { return .none }
-                    return .verified("AX selection range matched without changing text")
+                    guard let field, context.sameWindow(), context.owns(field) else { return .none }
+                    return movement.readback(editor: field, focused: context.root.element(kAXFocusedUIElementAttribute),
+                                             range: field.selectedRange, text: field.editorText)
                 }
                 if naming, madeFolder?.folder.isNamed == true { return .verified("The new folder has its name") }
                 if let expectedNewline, let field, context.owns(field), let now = field.editorText,

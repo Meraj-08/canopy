@@ -1,6 +1,7 @@
+import json
 import unittest
 import uuid
-
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 from canopy_brain.instant import match_instant_command
@@ -9,6 +10,10 @@ if __package__:
     from .test_edit_review import APP, ReviewFixture
 else:
     from test_edit_review import APP, ReviewFixture
+
+
+# Produced and checked by ParagraphExecutorTests using GeneralAction and AXActiveLayer.
+EXECUTOR = json.loads((Path(__file__).parent / "fixtures/paragraph-executor.json").read_text())
 
 
 class ParagraphRouteTests(unittest.TestCase):
@@ -30,21 +35,38 @@ class ParagraphProtocolTests(ReviewFixture):
         await self.creation_sequence()
 
     async def test_standalone_open_panel_can_create(self):
-        await self.creation_sequence(open_layer="AXWindow")
+        await self.creation_sequence(open_layer=EXECUTOR["panel"])
+
+    async def test_panel_without_verified_open_stops_before_creation(self):
+        await self.creation_sequence(open_layer=EXECUTOR["panel"], unverified=True, stop_after="open")
 
     async def test_nested_sheet_stops_before_creation(self):
-        await self.creation_sequence(open_layer="AXSheet", stop_after="open")
+        await self.creation_sequence(open_layer=EXECUTOR["sheet"], stop_after="open")
 
     async def test_new_window_must_be_clean_before_typing(self):
-        await self.creation_sequence(created_layer="AXWindow", stop_after="new_document")
+        await self.creation_sequence(created_layer=EXECUTOR["panel"], stop_after="new_document")
 
-    async def creation_sequence(self, open_layer=None, created_layer=None, stop_after=None):
+    async def test_menu_stops_before_creation(self):
+        await self.creation_sequence(open_layer=EXECUTOR["menu"], stop_after="open")
+
+    async def test_secure_open_panel_stops_before_creation(self):
+        await self.creation_sequence(open_layer=EXECUTOR["panel"], secure=True, stop_after="open")
+
+    async def test_panel_in_wrong_app_stops_before_creation(self):
+        await self.creation_sequence(open_layer=EXECUTOR["panel"], app="com.apple.Notes", stop_after="open")
+
+    async def test_open_panel_requires_valid_scope(self):
+        await self.creation_sequence(open_layer=EXECUTOR["panel"], missing_scope=True, stop_after="open")
+
+    async def creation_sequence(self, open_layer=None, created_layer=None, stop_after=None,
+                                secure=False, app=APP, missing_scope=False, unverified=False):
         self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
         reference = "canopy-selection-" + "a" * 24
         self.post("ax.elements", active_app="com.apple.Notes", elements=[], scope_id=str(uuid.uuid4()), scan_status="complete")
         self.post("input.text.append", text="New TextEdit document with " + reference)
         await self.read("task.started")
         destination = str(uuid.uuid4())
+        opened = None if missing_scope else str(uuid.uuid4())
         for kind in ("open", "new_document", "type"):
             action = (await self.read("action.execute")).data
             self.assertEqual(action["kind"], kind)
@@ -52,12 +74,19 @@ class ParagraphProtocolTests(ReviewFixture):
             if kind == "type":
                 self.assertEqual(action["args"]["text"], reference)
                 self.assertEqual(action["args"].get("review"), "required", action["args"])
-            self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"],
-                      scope_id=str(uuid.uuid4()) if kind == "open" else destination, scan_status="complete",
+            self.post("ax.elements", active_app=app, elements=[dict(self.field, secure=secure)],
+                      cmd_id=action["cmd_id"], scope_id=opened if kind == "open" else destination, scan_status="complete",
                       transient_layer=open_layer if kind == "open" else created_layer)
-            self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX matched")
+            if kind == "open" and unverified:
+                self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=False,
+                          dispatch_certainty="dispatched", evidence="No readback")
+            else:
+                self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX matched")
             if kind == stop_after:
-                await self.status("stale")
+                task = (await self.read("task.updated")).data["task"]
+                self.assertEqual(task["status"], "unverified" if unverified else "stale")
+                self.assertEqual(task["commands_dispatched"], 1 if kind == "open" else 2)
+                self.assertIsNone(self.session.review)
                 return
         await self.status("completed")
         self.assertEqual((await self.read("budget.update")).data["calls"], 0)
@@ -73,7 +102,11 @@ class ParagraphProtocolTests(ReviewFixture):
                 self.assertEqual(action["kind"], step)
                 self.assertEqual(action["args"].get("review"), "required", action["args"])
                 self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
-                self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX matched")
+                if step == "press":
+                    self.assertEqual(action["args"]["keys"], "option+shift+up")
+                    self.post("action.result", cmd_id=action["cmd_id"], **EXECUTOR["press"])
+                else:
+                    self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX matched")
             self.assertEqual(action["args"]["value"], "Font > Bold")
             await self.status("completed")
             await self.read("budget.update")

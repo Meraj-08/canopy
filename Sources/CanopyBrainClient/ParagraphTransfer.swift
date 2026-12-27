@@ -255,9 +255,31 @@ package final class ReviewedParagraphSelection {
         expected = range
     }
 
-    func didWrite() {
+    func accepts(_ action: DesktopAction, bundle: String, field: AXUIElement) -> Bool {
+        bundle == "com.apple.TextEdit" && action.kind == "press" && action.args.review == "required"
+            && action.args.keys == "option+shift+up" && !written && field.selectedRange == current
+            && matches(field.editorText) && field.accepts(kAXSelectedTextRangeAttribute)
+    }
+
+    func write(to field: AXUIElement?) -> GeneralAction.Delivery {
+        write { expected in
+            var range = CFRange(location: expected.location, length: expected.length)
+            guard let field, field.selectedRange == current, matches(field.editorText),
+                  let value = AXValueCreate(.cfRange, &range) else { return false }
+            return AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value) == .success
+        }
+    }
+
+    func write(_ setRange: (NSRange) -> Bool) -> GeneralAction.Delivery {
+        guard !written, setRange(expected) else { return .unknown }
         current = expected
         written = true
+        return .delivered
+    }
+
+    func readback<Editor: Equatable>(editor: Editor, focused: Editor?, range: NSRange?, text: String?) -> GeneralAction.Effect {
+        guard editor == focused, verified(range), matches(text) else { return .none }
+        return .verified("AX selection range matched without changing text")
     }
 
     package func verified(_ range: NSRange?) -> Bool { written && range == expected }
