@@ -51,6 +51,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case sessionCreated(sessionID: String)
     case statusUpdate(String)
     case assistantText(String)
+    case assistantPartial(AssistantPartial)
     case instantReply(String)
     case drawElement(revision: UUID, ref: Int, kind: String)
     /// Handwriting or a freehand stroke anchored to an observed element.
@@ -149,6 +150,10 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "session.created":
             let sid = (data["session_id"] as? String) ?? (obj["session"] as? String) ?? "unknown"
             return .sessionCreated(sessionID: sid)
+
+        case "assistant.partial":
+            guard let expectedSession, !expectedSession.isEmpty else { return nil }
+            return AssistantPartial(wire: data).map(Self.assistantPartial)
 
         case "status", "task.status", "assistant.text":
             let msg = (data["text"] as? String) ?? (data["message"] as? String) ?? ""
@@ -389,6 +394,7 @@ public actor BrainConnection {
     public private(set) var routeHandshake: BrainRouteHandshake?
     public private(set) var supportsPlannerSwitch = false
     package private(set) var supportsAppNotes = false
+    private var supportsReplyStream = false
     package private(set) var supportsGeneralActions = false
     package private(set) var supportsActionVision = false
     package private(set) var supportsLiveView = false
@@ -540,6 +546,10 @@ public actor BrainConnection {
         if reportTaskStarts, ownerToken?.isEmpty == false,
            var features = payload["capabilities"] as? [String] {
             features.append("app.notes.v1")
+            if mode != .background, integrationMode != .externalAgentUsesCanopy,
+               BrainProcessManager.isValidOwnerToken(ownerToken), BrainProcessManager.isLoopbackHost(url.host ?? "") {
+                features.append(AssistantPartial.capability)
+            }
             payload["capabilities"] = features
         }
         if trackReservations, var features = payload["capabilities"] as? [String] {
@@ -728,6 +738,8 @@ public actor BrainConnection {
             supportsActionVision = supportsContinuousVision && capabilities.contains("vision.action.v1")
             supportsLiveView = live && supportsActionVision
             supportsPlannerSwitch = capabilities.contains("planner.model.switch")
+            supportsReplyStream = requested.contains(AssistantPartial.capability)
+                && capabilities.contains(AssistantPartial.capability)
             supportsAppNotes = ownerToken?.isEmpty == false && capabilities.contains("app.notes.v1")
             voiceRefreshUnavailable = !refreshVoice || !capabilities.contains("voice.observe") ||
                 !capabilities.contains("voice.route.v1")
@@ -772,6 +784,7 @@ public actor BrainConnection {
                         case .string(let text):
                             if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
                                 if case .sessionCreated = event { continue }
+                                if case .assistantPartial = event, !supportsReplyStream { continue }
                                 // The ordered event consumer is awaiting the native result.
                                 if supportsLiveView, let immediate {
                                     switch event {
@@ -878,8 +891,10 @@ public actor BrainConnection {
         try await sendEnvelope(type: "realtime.say", data: ["id": id, "text": text])
     }
 
-    public func sendTextRequest(_ text: String) async throws {
-        try await sendEnvelope(type: "input.text.append", data: ["text": text])
+    public func sendTextRequest(_ text: String, replyID: String? = nil) async throws {
+        var data = ["text": text]
+        if supportsReplyStream, let replyID { data["reply_id"] = replyID }
+        try await sendEnvelope(type: "input.text.append", data: data)
     }
 
     package func sendTextRequest(_ text: String, appNotesBundle: String, appNotes: [String],

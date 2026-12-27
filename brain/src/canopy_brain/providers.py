@@ -26,6 +26,7 @@ from typing import Any, AsyncIterator
 import httpx
 
 from .usage_capture import PlanUsage
+from .reply_stream import planner_preview
 from .capture.vision import captioned_images, earlier_frames
 from .compatible import CompatibleServer
 from .egress.catalog import DECISIONS_RATE, LIVE_RATE, MODEL_CATALOG, UNAVAILABLE
@@ -827,7 +828,7 @@ class _SSEAdapter(BaseAdapter):
         prompt: str,
         system: str = CANOPY_PLANNER_SYSTEM_PROMPT,
         frame_jpeg: bytes | None = None,
-        on_fragment: Callable[[str], None] | None = None,
+        on_fragment: Callable[[str], Awaitable[None]] | None = None,
         on_usage: Callable[[int, int, int, int], None] | None = None,
         capture: PlanUsage | None = None,
         before_send: Callable[[], None] | None = None,
@@ -916,7 +917,7 @@ class _SSEAdapter(BaseAdapter):
                             if delta:
                                 delta.encode("utf-8")  # reject escaped lone surrogates
                                 if on_fragment:
-                                    on_fragment(delta)
+                                    await on_fragment(delta)
                                 size += len(delta)
                                 if size > _MAX_OUTPUT_CHARS:
                                     raise ValueError("Planner output too large")
@@ -1677,7 +1678,7 @@ class ModelRouter:
 
             first_read: asyncio.Timeout | None = None
 
-            def fragment(text: str) -> None:
+            async def fragment(text: str) -> None:
                 nonlocal output_chars
                 if text and has_notes and self.notes_company is None:
                     self.notes_company = COMPANIES.get(adapter.spec.vendor, THIS_MAC)
@@ -1689,6 +1690,10 @@ class ModelRouter:
                 output_chars += len(text)
                 if output_chars > _MAX_OUTPUT_CHARS:
                     raise ValueError("Planner output too large")
+
+                if is_sse and role == "planner" and (preview := planner_preview()):
+                    check_turn()
+                    await preview.fragment(text)
 
             def record_usage(inputs: int, outputs: int, read: int, creation: int) -> None:
                 nonlocal usage
@@ -1720,7 +1725,7 @@ class ModelRouter:
                     if capture is not None:
                         capture.sent(name)
                         subscription_confirmed = True
-                    fragment(output)
+                    await fragment(output)
                     lines = [line.strip() for line in output.splitlines() if line.strip()]
                     if len(lines) > _MAX_LINES:
                         raise ValueError("Too many planner lines")
@@ -1757,7 +1762,7 @@ class ModelRouter:
                         if line is None:
                             break
                         if not (is_sse or is_subscription):
-                            fragment(line)
+                            await fragment(line)
                         count += 1
                         if count > _MAX_LINES or line.splitlines() != [line]:
                             raise ValueError("Invalid planner line")

@@ -295,7 +295,7 @@ extension LiveSessionController {
                         executor?.bindRequestedView(trimmed, target: target, grantID: grant.id)
                     }
                     try await appNotes.sendTask(
-                        trimmed, on: conn,
+                        trimmed, on: conn, replyID: replyTurn?.id,
                         target: !routed && !localReview && !external && executor?.hasSensitiveContent == false
                             ? target : nil,
                         revision: notesRevision, providers: connectedProviders, selection: notes,

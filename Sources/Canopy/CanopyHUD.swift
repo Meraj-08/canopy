@@ -84,6 +84,7 @@ struct CanopyHUD: View {
     private var compactActivity: Bool { !expanded && canStop && activity != nil }
     private var voiceAvailable: Bool { !liveSession.isRunning && !liveSession.liveEnabled }
     private var sessionStatus: String? {
+        if let reply = liveSession.streamingReply { return reply }
         if liveSession.companion.state == .stopped && phase == .reviewing {
             return liveSession.statusLine
         }
@@ -183,7 +184,9 @@ struct CanopyHUD: View {
                         composer
                         watchPanel.frame(maxWidth: .infinity, alignment: .leading)
                         if let sessionStatus {
-                            Text(sessionStatus)
+                            Text(verbatim: sessionStatus)
+                                .lineLimit(liveSession.streamingReply == nil ? nil : 5)
+                                .truncationMode(liveSession.streamingReply == nil ? .tail : .head)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -267,6 +270,7 @@ struct CanopyHUD: View {
             }
             if let sessionStatus {
                 detailPill(sessionStatus, icon: nil)
+                    .truncationMode(liveSession.streamingReply == nil ? .tail : .head)
             }
         }
     }
