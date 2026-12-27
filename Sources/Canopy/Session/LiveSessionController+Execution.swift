@@ -345,6 +345,11 @@ extension LiveSessionController {
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
                   correctionPhase == .idle, !Task.isCancelled else { return }
+            if localGoal, taskStarted, activeMode == .drive, lesson == nil, lessonResume == nil,
+               !conversations.isPrivate, !executor.hasSensitiveContent, !executor.captureHeld,
+               actionTarget == boundTarget, boundTarget?.window != nil, targetIsCurrent {
+                conversation?.recordVerifiedObservation(result, kind: action.kind)
+            }
             startContinuousVision(on: conn)
             visionPump?.noteActionCompleted()
             if ["reviewed_click", "reviewed_drag", "cross_drag", "visual_act", "canvas"].contains(action.kind),

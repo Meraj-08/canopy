@@ -258,6 +258,7 @@ final class LiveSessionController: ObservableObject {
     private func resetConversationContext() {
         historyQueryDay = nil
         localMemoryDisplay = nil
+        answerProvenance = AnswerProvenance()
         backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
         progressID = nil
@@ -289,6 +290,7 @@ final class LiveSessionController: ObservableObject {
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
         guard admitRequest(goal) else { return false }
+        answerProvenance = AnswerProvenance()
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         targetBundle = target?.bundle
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
@@ -667,6 +669,7 @@ final class LiveSessionController: ObservableObject {
     var observationWatch: Task<Void, Never>?
     @Published var nativeActionPending = false
     var handoffRunID = UUID()
+    var answerProvenance = AnswerProvenance()
     var handoffMode: BrainExecutionMode?
     var handoffTarget: String?
     var handoffSummary = ""
@@ -686,7 +689,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func markAppNotesAttached(to turn: ConversationTurn?, appName: String) {
-        turn?.useAppNotes(for: appName)
+        turn?.useAppNotes(for: appName, revision: appNotes.revision)
         handoffUsesAppNotes = true
         handoffSummary = ""
         verifiedActions = []

@@ -15,6 +15,8 @@ final class ConversationTurn {
     private var finished = false
     private var uncertainCommands = Set<String>()
     private(set) var hasVerifiedAction = false
+    private(set) var observationVerifiedAt: Date?
+    private(set) var appNotesUse: AnswerProvenance.AppNotesUse?
     var uncertain: Bool { !uncertainCommands.isEmpty }
     var usedAppNotes: Bool { appNotesName != nil }
 
@@ -33,13 +35,15 @@ final class ConversationTurn {
         writtenReply = text
     }
 
-    func useAppNotes(for appName: String) {
+    func useAppNotes(for appName: String, revision: UUID, at date: Date = .now) {
         appNotesName = appName
+        if !store.isPrivate { appNotesUse = .init(revision: revision, includedAt: date) }
         writtenReply = nil
     }
 
     func discardAppNotesMarker() {
         appNotesName = nil
+        appNotesUse = nil
     }
 
     func pending(id: String, review: Bool) {
@@ -64,6 +68,14 @@ final class ConversationTurn {
     func confirmInterruptedEdit(_ id: String) {
         guard liveVoice, !finished, uncertainCommands.remove(id) != nil else { return }
         record(id: id, kind: "edit", verified: true, certainty: .observedEffect)
+    }
+
+    /// Called after the current, scoped native result has been delivered.
+    func recordVerifiedObservation(_ result: DesktopResult, kind: String, at date: Date = .now) {
+        guard !finished, !store.isPrivate, result.ok, result.verified, !result.partialChange,
+              result.dispatchCertainty == .observedEffect ||
+                (kind == "verify" && result.dispatchCertainty == .notSent) else { return }
+        observationVerifiedAt = date
     }
 
     static func status(_ status: String) -> ConversationEntry.Status {

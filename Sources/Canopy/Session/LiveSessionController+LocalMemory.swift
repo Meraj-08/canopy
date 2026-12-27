@@ -6,7 +6,7 @@ extension LiveSessionController {
     /// Only terminal, local requests belong here. A staged action must go through
     /// normal desktop admission on its next, explicit submission.
     static func isLocalMemoryQuery(_ text: String) -> Bool {
-        HistoricalTaskQuery(text) != nil
+        AnswerProvenance.isQuestion(text) || HistoricalTaskQuery(text) != nil
     }
 
     func requiresLocalMemoryReply(_ text: String) -> Bool {
@@ -19,6 +19,7 @@ extension LiveSessionController {
     /// Ordered local handlers return nil to pass, true to consume or false to keep the draft.
     /// A local answer grants no task, observation, continuation or execution authority.
     func routeLocalMemoryQuery(_ text: String, mode: BrainExecutionMode, typed: Bool) -> Bool? {
+        if let handled = routeAnswerProvenance(text) { return handled }
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
         return nil
@@ -43,13 +44,17 @@ extension LiveSessionController {
             return true
         }
         historyQueryDay = day
-        showLocalMemoryReply(answer.message)
+        let records = answer.matches.map {
+            AnswerProvenance.Record(conversationID: $0.conversationID, entryID: $0.entryID, date: $0.createdAt)
+        }
+        showLocalMemoryReply(answer.message, sources: AnswerProvenance(records: records))
         return true
     }
 
     /// Display only. Saving another turn would preserve copies after source deletion
     /// and make the next history search find its own answer.
-    func showLocalMemoryReply(_ message: String) {
+    func showLocalMemoryReply(_ message: String, sources: AnswerProvenance = AnswerProvenance()) {
+        answerProvenance = conversations.isPrivate ? AnswerProvenance() : sources
         activeEntryID = nil
         targetBundle = nil
         taskView = TaskView(state: .ended(.reply(message)))
@@ -58,6 +63,7 @@ extension LiveSessionController {
         localMemoryDisplay = conversations.objectWillChange.first().sink { [weak self] _ in
             guard let self else { return }
             self.localMemoryDisplay = nil
+            self.answerProvenance = AnswerProvenance()
             if self.taskView.state == .ended(.reply(message)) { self.taskView = TaskView() }
             if self.statusLine == message { self.statusLine = "Ready" }
             if self.companion.statusText == message { self.companion.transition(to: .idle, text: "Ready") }
