@@ -783,6 +783,13 @@ public actor BrainConnection {
         Task { @MainActor in transportClosed() }
     }
 
+    /// Update both gates on the connection actor before buffering for the main actor.
+    func prepareForOrderedDelivery(_ event: BrainServerEvent) -> BrainServerEvent {
+        let checked = voiceGate.receive(event)
+        authority?.received(checked)
+        return checked
+    }
+
     /// Streams decoded text & binary server events until the WebSocket disconnects.
     /// `immediate` receives what a live view needs during a native action, which the ordered consumer waits for.
     public func eventStream(
@@ -832,8 +839,7 @@ public actor BrainConnection {
                                     if await actionFeedback?(event) == true { continue }
                                 default: break
                                 }
-                                let checked = voiceGate.receive(event)
-                                authority?.received(checked)
+                                let checked = prepareForOrderedDelivery(event)
                                 if case .taskPausing = checked {
                                     await onPause?()
                                     if let id = authority?.takeUnsentCorrectionCommand() {
@@ -1102,6 +1108,9 @@ public actor BrainConnection {
     }
 
     public func sendAudioPCM16(_ pcm: Data, seq: UInt32, timestamp: Double = Date().timeIntervalSince1970) async throws {
+        // The queued result owns teardown. A late callback must neither send PCM
+        // nor report a connection failure that would cancel result delivery.
+        guard voiceGate != .endingAtBudgetLimit else { return }
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
         guard case .listening = voiceGate, state == .connected, !Task.isCancelled,
               authority?.allowsLiveAudio == true else { throw CancellationError() }

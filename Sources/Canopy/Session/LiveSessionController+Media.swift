@@ -178,6 +178,16 @@ extension LiveSessionController {
         }
     }
 
+    func forwardCapturedAudio(_ pcm: Data, seq: UInt32, generation: Int, on conn: BrainConnection) async {
+        await Self.sendCapturedAudio(generation: generation, activeGeneration: {
+            self.connection === conn && self.isLiveStreaming ? self.mediaGeneration : nil
+        }, send: {
+            try await conn.sendAudioPCM16(pcm, seq: seq)
+        }, onFailure: {
+            self.emergencyStop(reason: "Voice connection lost.")
+        })
+    }
+
     // A missing speech provider must never leave the microphone running.
     func beginCapture(_ route: VoiceRoute) async throws {
         guard micEnabled, !isLiveStreaming, requestedVoice == route,
@@ -262,13 +272,7 @@ extension LiveSessionController {
                         }
                         self.companion.updateAudioLevel(rms)
                         self.overlayController.update(annotations: self.annotationStore.items, companion: self.companion)
-                        await Self.sendCapturedAudio(generation: current, activeGeneration: {
-                            self.connection === conn && self.isLiveStreaming ? self.mediaGeneration : nil
-                        }, send: {
-                            try await conn.sendAudioPCM16(pcm, seq: seq)
-                        }, onFailure: {
-                            self.emergencyStop(reason: "Voice connection lost.")
-                        })
+                        await self.forwardCapturedAudio(pcm, seq: seq, generation: current, on: conn)
                     }
                 }
             }

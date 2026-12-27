@@ -85,6 +85,14 @@ struct LiveConversationTests {
         }
     }
 
+    @Test func ordinaryVoiceStopDoesNotSuppressAudioFailure() async throws {
+        try await withRecording { session, conn in
+            _ = await conn.prepareForOrderedDelivery(.voiceStopped(message: "Stopped"))
+            await session.forwardCapturedAudio(Data([0, 0]), seq: 1, generation: session.mediaGeneration, on: conn)
+            #expect(session.connection == nil && !session.micEnabled)
+        }
+    }
+
     @Test(arguments: [true, false])
     func exactCapOnlyAppliesPreviewForCurrentReservation(matching: Bool) async throws {
         try await withRecording { session, conn in
@@ -98,9 +106,13 @@ struct LiveConversationTests {
                  "terminal_task":{"route":"planner","provider":"ollama:fixture","status":"preview","summary":"Test answer"}}}
                 """#))
             let gate = try #require(conn.authority)
-            gate.received(event)
+            let queued = await conn.prepareForOrderedDelivery(event)
             #expect(!gate.isActive && !gate.allowsLiveAudio)
-            await session.handleServerEvent(event)
+            // Simulate a callback while earlier Guide markers are still being consumed.
+            await session.forwardCapturedAudio(Data([0, 0]), seq: 1, generation: session.mediaGeneration, on: conn)
+            try #require(session.connection === conn && session.isRunning && session.isLiveStreaming)
+            #expect(session.unreportedReservation == matching)
+            await session.handleServerEvent(queued)
             #expect(!session.unreportedReservation && session.committedUSD == 1 && session.remainingAllowance == 0)
             #expect(session.blocker == .spendingLimit(Decimal(session.maxUSD)))
             #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)
