@@ -560,6 +560,9 @@ final class ModelConnections: ObservableObject {
 
     /// Stops the plan at once. Using it again shows the sheet again.
     func removePlan(_ company: String) {
+        if session.heldParagraph != nil || session.paragraph != nil {
+            session.emergencyStop(reason: "Plan removed in Settings")
+        }
         let used = [session.preferredPlannerModel, session.plannerFallback].compactMap { $0 }
             .contains { ModelIdentity.isPlan($0) && ModelIdentity($0).company == company }
         if let id = check?.row, entry(id)?.kind == .plan, entry(id)?.company == company { stopCheck() }

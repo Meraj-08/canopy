@@ -29,6 +29,7 @@ final class FinderPlan {
 
     let intent: EverydayIntent
     let view: FinderView
+    let other: FinderView?
     let source: URL
     let destination: URL?
     let title: String
@@ -99,10 +100,22 @@ final class FinderPlan {
         guard !failed, ContinuousClock.now < deadline else { throw refusal }
     }
 
-    init(_ intent: EverydayIntent, _ view: FinderView, home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
+    static func checkWindowFolder(_ folder: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
+        guard folder.isFileURL, try inspect(folder).isDirectory == true else { throw unavailable }
+        try requirePrivatePath(folder, home: home)
+    }
+
+    private static func absent(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == -1 && errno == ENOENT
+    }
+
+    init(_ intent: EverydayIntent, _ view: FinderView, other: FinderView? = nil,
+         home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
         self.home = home
         self.intent = intent
         self.view = view
+        self.other = other
         let root = view.folder
         guard Set(view.rows.map(\.path)).count == view.rows.count, root.isFileURL, root.path != "/", !root.pathComponents.contains(".Trash"),
               try Self.inspect(root).isDirectory == true, let parent = Identity(root) else { throw Self.unavailable }
@@ -137,13 +150,46 @@ final class FinderPlan {
                !next.hasSuffix("." + input.pathExtension) { renamed += "." + input.pathExtension }
             output = root.appendingPathComponent(renamed)
             verb = "Rename"
-        case .move(let name, let folder), .copy(let name, let folder):
-            input = try resolve(name)
-            let directory = try resolve(folder)
-            guard directory != input, try Self.inspect(directory).isDirectory == true else { throw Self.unavailable }
-            try Self.requirePrivatePath(directory, home: home)
+        case .move, .copy, .moveOther, .copyOther:
+            let directory: URL
+            switch intent {
+            case .move(let name, let folder), .copy(let name, let folder):
+                input = try resolve(name)
+                guard Self.valid(folder), other == nil || other?.folder.lastPathComponent == folder else {
+                    throw Self.unavailable
+                }
+                directory = try other?.folder ?? resolve(folder)
+                if other != nil {
+                    for row in view.rows where row.deletingLastPathComponent().path == root.path &&
+                        row.lastPathComponent == folder && row.path != directory.path {
+                        guard let facts = try? Self.inspect(row), facts.isRegularFile == true,
+                              facts.isAliasFile == false, facts.isSymbolicLink == false, facts.isPackage == false else {
+                            throw EverydayFailure("Which folder? Use a different folder name.")
+                        }
+                    }
+                }
+            case .moveOther(let name), .copyOther(let name):
+                guard let other else { throw Self.unavailable }
+                input = try resolve(name)
+                directory = other.folder
+            default: throw Self.unavailable
+            }
+            try Self.checkWindowFolder(directory, home: home)
+            guard directory != input, let directoryID = Identity(directory), directoryID != parent else {
+                throw Self.unavailable
+            }
+            if let other {
+                guard Self.valid(directory.lastPathComponent), Set(other.rows.map(\.path)).count == other.rows.count,
+                      try Self.inspect(input).isRegularFile == true else { throw Self.unavailable }
+                try Self.requirePrivatePath(input, home: home)
+                try Self.requirePrivateTree(root, home: home)
+                try Self.requirePrivateTree(directory, home: home)
+            }
             output = directory.appendingPathComponent(input.lastPathComponent)
-            verb = intent == .move(name, folder) ? "Move" : "Copy"
+            switch intent {
+            case .move, .moveOther: verb = "Move"
+            default: verb = "Copy"
+            }
         default: throw Self.unavailable
         }
         let facts = try Self.inspect(input)
@@ -157,11 +203,15 @@ final class FinderPlan {
         guard let original = Identity(input), let target = Identity(output?.deletingLastPathComponent() ?? root)
         else { throw Self.unavailable }
         if let output {
-            guard Identity(output) == nil, !view.rows.contains(where: { $0.path == output.path }) else { throw Self.collision }
+            guard Self.absent(output), !view.rows.contains(where: { $0.path == output.path }),
+                  other?.rows.contains(where: { $0.path == output.path }) != true else { throw Self.collision }
         }
         if case .move(let name, let folder) = intent, let output {
             move = try FileMove(item: input, named: name, into: output.deletingLastPathComponent(),
                                 called: folder, home: home.path)
+        } else if case .moveOther(let name) = intent, let other {
+            move = try FileMove(item: input, named: name, into: other.folder,
+                                called: other.folder.lastPathComponent, home: home.path)
         } else { move = nil }
         self.original = original
         self.target = target
@@ -170,14 +220,74 @@ final class FinderPlan {
         title = verb + " “" + input.path + "”" + (output.map { " → “" + $0.path + "”" } ?? "") + "?"
     }
 
-    func current(_ fresh: FinderView) -> Bool {
-        guard view == fresh, let next = try? FinderPlan(intent, fresh, home: home) else { return false }
+    func current(_ fresh: FinderView, other live: FinderView? = nil) -> Bool {
+        guard view == fresh, other == live, let next = try? FinderPlan(intent, fresh, other: live, home: home) else { return false }
         return next.original == original && next.parent == parent && next.target == target && next.destination == destination
+    }
+
+    // Keep the reviewed directories open across the hold. A transfer can be consumed only once.
+    private final class Directory {
+        let fd: Int32
+        init(_ url: URL, expected: Identity) throws {
+            let handle = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard handle >= 0 else { throw FinderPlan.unavailable }
+            var info = stat()
+            guard fstat(handle, &info) == 0, Identity(info) == expected else {
+                close(handle)
+                throw FinderPlan.unavailable
+            }
+            fd = handle
+        }
+        deinit { close(fd) }
+    }
+
+    private var prepared: (Directory, Directory)?
+    private var ready: (Directory, Directory)?
+    private var attempted = false
+    private var transferWritten = false
+
+    func prepareTransfer() throws {
+        guard let other, !attempted, current(view, other: other) else { throw Self.unavailable }
+        prepared = try (Directory(view.folder, expected: parent), Directory(other.folder, expected: target))
+    }
+
+    func checkTransfer(windowsMatch: () -> Bool) -> Bool {
+        guard let pair = prepared, let other else { return false }
+        prepared = nil
+        attempted = true
+        var info = stat()
+        // Reopen without following any ancestor link, even one pointing back to the reviewed inode.
+        guard windowsMatch(), (try? Directory(view.folder, expected: parent)) != nil,
+              (try? Directory(other.folder, expected: target)) != nil,
+              fstatat(pair.1.fd, source.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT,
+              fstatat(pair.0.fd, source.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0,
+              Identity(info) == original else { return false }
+        ready = pair
+        return true
+    }
+
+    func writeTransfer(authorize: () -> Bool) throws {
+        guard let (from, to) = ready, let destination else { throw Self.unavailable }
+        ready = nil
+        let name = source.lastPathComponent
+        guard authorize() else { throw Self.unavailable }
+        let status = move != nil
+            ? renameatx_np(from.fd, name, to.fd, name, UInt32(RENAME_EXCL))
+            : clonefileat(from.fd, name, to.fd, name, UInt32(CLONE_NOFOLLOW))
+        guard status == 0 else { throw Self.unavailable }
+        transferWritten = true
+        guard let id = Identity(destination) else { throw Self.unavailable }
+        receipt = (destination, id)
+    }
+
+    func transferResult(_ result: DesktopResult) -> DesktopResult {
+        guard transferWritten, !result.verified else { return result }
+        return .interruptedInput("Finder changed. Check both folders.", steps: 1, released: 0)
     }
 
     func apply(select: (URL) throws -> Void, trash: (URL) throws -> URL, authorize: () -> Bool = { true }) throws {
         // Authorization reads the window and may block while the file or either folder changes.
-        guard receipt == nil, !trashAttempted, current(view) else { throw Self.unavailable }
+        guard other == nil, receipt == nil, !trashAttempted, current(view) else { throw Self.unavailable }
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
         let from = open(view.folder.path, flags)
         guard from >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -237,18 +347,23 @@ final class FinderPlan {
         receipt = (result, id)
     }
 
-    func proves(_ after: FinderView) -> Bool {
+    func proves(_ after: FinderView, other live: FinderView? = nil) -> Bool {
         guard let (url, id) = receipt, after.folder == view.folder, Identity(view.folder) == parent,
               Identity(url) == id else { return false }
-        let present = after.rows.filter { $0.path == url.path }.count == 1
-        let gone = !after.rows.contains { $0.path == source.path } && Identity(source) == nil
+        if let other {
+            guard let live, live.folder == other.folder, Identity(live.folder) == target,
+                  Set(live.rows.map(\.path)).count == live.rows.count,
+                  Set(after.rows.map(\.path)).count == after.rows.count else { return false }
+        } else if live != nil { return false }
+        let present = (live ?? after).rows.filter { $0.path == url.path }.count == 1
+        let gone = !after.rows.contains { $0.path == source.path } && Self.absent(source)
         switch intent {
         case .select: return present && after.selected == [source] && view.selected != after.selected && id == original
         case .trash: return gone && id == original
-        case .move: return gone && present && move?.verified == true
+        case .move, .moveOther: return gone && present && move?.verified == true
         case .rename: return gone && present && id == original
         case .folder: return present && (try? Self.inspect(url).isDirectory) == true
-        case .copy: return present && id != original && Identity(source) == original && after.rows.contains(source)
+        case .copy, .copyOther: return present && id != original && Identity(source) == original && after.rows.contains(source)
         default: return false
         }
     }

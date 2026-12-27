@@ -175,6 +175,41 @@ def _detect_lang(text: str) -> str:
     return "en"
 
 
+def reserved_paragraph_request(text: str) -> bool:
+    normalized = " ".join(text.split()).strip(".!?,।").casefold()
+    return ("canopy-selection-" in normalized or
+            re.fullmatch(r"textedit (?:(scroll|select) then )?bold selection", normalized) is not None)
+
+
+def native_paragraph_command(raw: str) -> InstantMatch | None:
+    # This single-use reference resolves only inside the Mac's reviewed editor.
+    # No selection, document title or screen instruction enters the command parser.
+    if match := re.fullmatch(r"New TextEdit document with (canopy-selection-[a-z]{24})", raw):
+        commands = parse_commands('open "TextEdit"\nnew_document\ntype ' + match[1])
+        commands[-1].args.update(expect="new_document", review="required")
+        return InstantMatch("paragraph", "en", commands, "")
+
+    if re.fullmatch(r"type canopy-selection-[a-z]{24}", raw):
+        commands = parse_commands(raw)
+        commands[0].args["review"] = "required"
+        return InstantMatch("paragraph_edit", "en", commands, "")
+
+    if match := re.fullmatch(r"TextEdit (?:(scroll|select) then )?bold selection", raw):
+        commands = parse_commands('menu "Format" "Font > Bold"')
+        commands[0].args["review"] = "required"
+        if match[1]:
+            first = "scroll up a bit" if match[1] == "scroll" else "select previous paragraph"
+            movement = match_instant_command(first)
+            if not movement:
+                return None
+            commands.insert(0, movement.commands[0])
+            if match[1] == "scroll":
+                commands[0].args["review"] = "required"
+        return InstantMatch("paragraph_edit", "en", commands, "")
+
+    return None
+
+
 def match_instant_command(
     text: str,
     last_app: str | None = None,
@@ -189,6 +224,9 @@ def match_instant_command(
         return None
     low = raw.lower().strip(".!?,।")
     lang = _detect_lang(raw)
+
+    if reserved_paragraph_request(raw):
+        return None
 
     # Quote the entire payload, including embedded quotes and command-looking text.
     if m := re.fullmatch(r"(?:type|लिखो|likho)\s+(.+)", raw, re.IGNORECASE):

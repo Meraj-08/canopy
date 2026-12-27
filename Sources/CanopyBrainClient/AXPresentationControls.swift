@@ -64,6 +64,10 @@ extension AXTraversal where Node: Hashable {
 /// A selected transient owns the action surface. Multiple unrelated layers
 /// require a fresh observation before any target can be bound.
 enum AXActiveLayer {
+    static func permitsCreation<Node: Equatable>(layer: Node?, window: Node?) -> Bool {
+        layer == nil || layer == window
+    }
+
     static func select<Node: Equatable>(_ candidates: [Node], contains: (Node, Node) -> Bool) -> (Node?, AXScanStatus) {
         var distinct: [Node] = []
         for node in candidates where !distinct.contains(node) { distinct.append(node) }

@@ -106,6 +106,7 @@ final class ConversationStore: ObservableObject {
 
     /// Explicit navigation and privacy changes invalidate the controller's draft context.
     var onSelectionChange: (() -> Void)?
+    var beforePrivateMode: (() -> Void)?
     var canChangeSelection: () -> Bool = { true }
 
     private let file: ConversationHistoryFile?
@@ -403,7 +404,9 @@ final class ConversationStore: ObservableObject {
     }
 
     func setPrivate(_ enabled: Bool) {
-        guard enabled != isPrivate, canChangeSelection() else { return }
+        guard enabled != isPrivate else { return }
+        if enabled { beforePrivateMode?() }
+        guard canChangeSelection() else { return }
         if enabled {
             var next = saved
             if interruptRunning(in: &next) {

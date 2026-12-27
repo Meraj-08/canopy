@@ -140,7 +140,10 @@ extension LiveSessionController {
     func reserve(_ body: String, mode: BrainExecutionMode) -> Bool {
         guard !isRunning, !nativeActionPending, grant == nil else { taskView.blocker = .busy; statusLine = "Busy"; return false }
         if mode == .drive || mode == .background {
-            do { grant = try ExecutionBroker.local(body) }
+            do {
+                guard let localWriter else { throw ExecutionBroker.Failure.unavailable }
+                grant = try localWriter.local(body)
+            }
             catch ExecutionBroker.Failure.busy { taskView.blocker = .busy; statusLine = "Busy"; return false }
             catch { statusLine = "Read-only • writer unavailable"; return false }
         }
@@ -151,7 +154,7 @@ extension LiveSessionController {
         stopPairedObservationWindow()
         if let grant {
             goalPort?.cancelObservationReplies(task: grant.id)
-            ExecutionBroker.shared?.finish(grant, stopped: stopped)
+            localWriter?.finish(grant, stopped: stopped)
         }
         grant = nil
         pairedObservationSteps = []
