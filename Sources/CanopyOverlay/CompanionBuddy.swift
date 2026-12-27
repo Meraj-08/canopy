@@ -72,6 +72,8 @@ public struct CompanionModel: Sendable, Equatable {
 
     private var presentingWrittenReply: Bool { showingReply || showingVoiceFeedback }
 
+    package var conversationReply: String? { showingReply ? statusText : nil }
+
     package enum Outcome: Sendable {
         case finished, blocked, stopped, unverified
     }
