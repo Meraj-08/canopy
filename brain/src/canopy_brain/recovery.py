@@ -1176,8 +1176,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     history, results, receipts = [], [], []
     prepared_mail = None
     mail_goal = _masked_goal(goal)
-    mail_clauses = _clauses(goal)
-    live_mail = mail.live_request(goal) if session.active_app == mail.APP else None
+    mail_clauses, live_mail, mail_example = mail.route_goal(goal, session.active_app)
     task.steps = task_steps(goal)
     assignments, exhaustive = field_assignments(goal)
     edits_by_clause = {edit.clause: edit for edit in assignments}
@@ -1441,9 +1440,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     session.telemetry.begin(session, active_turn_ctx["attempt_id"])
                 if session.stopped or task.status == "stopped":
                     return finish("stopped", "Stopped")
-                if (not live_mail and session.active_app == mail.APP and not resuming
-                        and (example := mail.unclear_live_request(mail_goal))):
-                    return finish("blocked", example)
+                if mail_example and session.active_app == mail.APP and not resuming:
+                    return finish("blocked", mail_example)
                 if reason := user_handoff(session, goal):
                     return finish("handoff", reason)
                 if (browser := browser_request(goal)) and browser[0] == "copy":

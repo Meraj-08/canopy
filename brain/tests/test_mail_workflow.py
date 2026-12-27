@@ -214,10 +214,28 @@ class MailTests(GeneralActFixture):
             self.assertEqual(task["status"], "blocked", task)
             self.assertEqual(self.commands, [])
 
+    def test_qualified_organization_names(self):
+        for name in ("Archive", "Search", "Old", "Keep"):
+            for verb in ("open", "show", "select", "switch to", "add"):
+                for kind in ("category", "smart", "favorite"):
+                    if (verb == "add") != (kind == "favorite"):
+                        continue
+                    noun = {"category": "category", "smart": "Smart Mailbox",
+                            "favorite": "Smart Mailbox to Favorites"}[kind]
+                    for frame in ("In Mail, {}", "in Apple Mail {}", "{} in Mail", "open Mail then {}",
+                                  "मेल में, {}", "Mail mein {}", "मेल खोलो फिर {}", "Mail kholo phir {}"):
+                        goal = frame.format(f"{verb} the {name} {noun}")
+                        args = dict(operation=kind, text=name, target="Smart Mailboxes", value=name)
+                        with self.subTest(goal=goal):
+                            self.assertIsNone(mail.unclear_live_request(goal))
+                            self.assertTrue(mail.matches_organization(_clauses(goal), [], args))
+                            self.assertFalse(mail.matches_organization(_clauses(goal), [], dict(args, text="Other")))
+
     async def test_organization_names_are_data(self):
         for name in ("Archive", "Search", "Old", "Keep"):
             for template, line, proof in [
                 ("Switch to the {} category in Mail", "mail category Work Inbox {}", "Mail category verified"),
+                ("In Mail, open the {} Smart Mailbox", "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
                 ("Open the {} Smart Mailbox", "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
                 ("Open {} Smart Mailbox", "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
                 ('Open the "{}" Smart Mailbox', "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),

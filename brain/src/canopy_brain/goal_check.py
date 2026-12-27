@@ -507,6 +507,10 @@ _NEW_DOCUMENT = re.compile(
 
 _DICTATION = re.compile(r"(?:type|लिखो|likho) ([\w\-]+(?: [\w\-]+){0,12})", re.I)
 TASK_PREFIX = r"(?:please|first|next|then|finally|and|फिर|और|phir|aur)"
+_INLINE_APP = re.compile(
+    rf"^in (?:apple )?({_NAMED.pattern})(?: |$)| in (?:apple )?({_NAMED.pattern})$"
+    rf"|^({_NAMED.pattern}|मेल) (?:में|mein|me)(?: |$)", re.I)
+_CORRECTION_PREFIX = re.compile(rf"^(?:(?:actually|instead|{TASK_PREFIX})[,\s]+)+", re.I)
 _PREFIX = re.compile(rf"^(?:{TASK_PREFIX} )+", re.I)
 _WRITE_TARGET = re.compile(r"(?:^| )(?:in|into|to) (?:the )?(" + _NAMED.pattern + ")")
 _DOCUMENT_INSERT = re.compile(r"(?:type|insert|enter|write|append|लिखो|likho) (.+)", re.I)
@@ -522,7 +526,7 @@ def _masked_goal(goal: str) -> str:
 
 def _clauses(goal: str) -> list[str]:
     # Preserve case for literal comparison. Separators are case-insensitive.
-    if mail.live_request(goal):
+    if mail.parse_live_clause(goal):
         return [" ".join(goal.split()).rstrip(".!।")]
     parts: list[str] = []
     for clause in _SPLIT.split(_masked_goal(goal)):

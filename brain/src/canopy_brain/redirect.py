@@ -5,12 +5,11 @@ import re
 from dataclasses import dataclass
 
 from .commands import Command, CommandKind
-from .goal_check import TASK_PREFIX, _NAMED, _clauses, _masked_goal, _QUOTED, requested_app
+from .goal_check import _CORRECTION_PREFIX, _masked_goal, _QUOTED
 from . import mail_workflow as mail
 
 MAIL = "com.apple.mail"
 _NUMBERS = "one two three four five six seven eight nine ten eleven twelve".split()
-_CORRECTION_PREFIX = re.compile(rf"^(?:(?:actually|instead|{TASK_PREFIX})[,\s]+)+", re.I)
 _KEEP = re.compile(r"keep(?:ing)? (?:the )?(?:latest|newest|most recent) ", re.I)
 # task_steps splits the original comma-separated request into clauses. Match
 # the unfinished scope as a whole, never quoted dictation or a second action.
@@ -19,41 +18,18 @@ _ARCHIVE = re.compile(
     r'archive (?:all )?(?:messages|emails) matching "(?P<query>[^"]+)" '
     r'in "(?P<mailbox>[^"]+)" of account "(?P<account>[^"]+)"'
     r'(?: (?:then |while )?(?P<keep>keep(?:ing)? .+))?', re.I)
-_NEGATIVE = re.compile(
-    r"(?:^|(?<=[\s,;.!?।]))(?:no|nahi|nahin|नहीं|मत|mat|do not|not|never|don't|dont)(?=$|[\s,;.!?।]),?", re.I)
-
-
-_INLINE_APP = re.compile(
-    rf"^in (?:apple )?({_NAMED.pattern})(?: |$)| in (?:apple )?({_NAMED.pattern})$"
-    rf"|^({_NAMED.pattern}|मेल) (?:में|mein|me)(?: |$)", re.I)
 
 
 def mail_negation_refusal(goal: str, correction: str = "", *, active_app: str | None,
                           parked_archive: bool = False) -> str | None:
     """Check the complete request before a verified step can split off the cue."""
     masked = _masked_goal(goal)
-    leading = _NEGATIVE.match(_masked_goal(correction)) or _NEGATIVE.match(masked)
-    if not leading and not _NEGATIVE.search(masked):
+    leading = mail.NEGATIVE.match(_masked_goal(correction)) or mail.NEGATIVE.match(masked)
+    if not leading and not mail.NEGATIVE.search(masked):
         return None
-    destination = mail.Destination.MAIL if active_app == MAIL else mail.Destination.UNKNOWN
-    # Only the complete replacement can dispatch locally. In active Mail,
-    # its parser may bind “in Notes” to a mailbox in the current window.
-    if leading and destination is mail.Destination.MAIL and mail.live_request(masked):
-        return mail.scope_refusal(masked)
-    pending_cue = False
-    for clause in _clauses(masked):
-        # A comma can separate a standalone “no” from the clause it modifies.
-        negative = leading or pending_cue or _NEGATIVE.search(clause)
-        pending_cue = bool(_NEGATIVE.fullmatch(clause))
-        part = _CORRECTION_PREFIX.sub("", " ".join(_NEGATIVE.sub(" ", clause).split()))
-        if app := requested_app(part):
-            destination = mail.Destination.MAIL if app.casefold() == "mail" else mail.Destination.OTHER
-            continue
-        # Only a destination at the edge of the clause can change the app.
-        if target := _INLINE_APP.search(part):
-            app = target[1] or target[2] or target[3]
-            destination = mail.Destination.MAIL if app.casefold() in {"mail", "मेल"} else mail.Destination.OTHER
-        if negative and mail.is_mail_clause(part, destination=destination, parked_archive=parked_archive):
+    for clause in mail.walk_goal(masked, active_app=active_app, negative_replacement=bool(leading)):
+        if ((leading or clause.negative) and mail.is_mail_clause(
+                clause.affirmative, destination=clause.destination, parked_archive=parked_archive)):
             return mail.scope_refusal(masked)
     return None
 

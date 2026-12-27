@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 
@@ -131,6 +132,7 @@ def scope_refusal(masked: str, *, wrong_count: bool = False) -> str:
 
 _NAME = rf"(?:[a-z][a-z0-9-]{{0,95}}|{_LITERAL})"
 _VIEW = r"(?:open|show|select|switch to) (?:the )?"
+_ORG_PREFIX = re.compile(r"^(?:मेल|mail) (?:में|mein|me) ", re.I)
 _ORGANIZE = {
     "category": rf"{_VIEW}(?P<name>{_NAME}) category",
     "smart": rf"{_VIEW}(?P<name>{_NAME}) smart mailbox",
@@ -155,7 +157,7 @@ def requested_keep(goal: str) -> int | None:
     text = " ".join(goal.casefold().split()).rstrip(".!?।")
     if parsed := localized_request(text):
         return parsed[2] if parsed[0] == "archive" and (parsed[2] or explicit_all(text)) else None
-    if live := live_request(text):
+    if live := parse_live_clause(text):
         return live.keep if live.operation != "search" else None
     orders = re.findall(rf"\b{_ORDER}\b", text)
     if not orders or "rakho" in text:
@@ -187,7 +189,7 @@ def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
     if len(clauses) != 1:
         return False
     part = clauses[0]
-    if live_request(part):
+    if parse_live_clause(part):
         # Unquoted slots are constructed only by the local route.
         return False
     parsed = localized_request(part)
@@ -219,6 +221,7 @@ def organization_target(clause: str, operation: str) -> str | None:
     """Return the name or masked literal only for an exact organization request."""
     if operation not in _ORGANIZE:
         return None
+    clause = _ORG_PREFIX.sub("", clause)
     match = re.fullmatch(_PREFIX + _ORGANIZE[operation] + r"(?: in (?:apple )?mail)?", clause, re.I)
     return match["name"] if match else None
 
@@ -255,8 +258,42 @@ class Destination(Enum):
     UNKNOWN = "unknown"
 
 
+NEGATIVE = re.compile(
+    r"(?:^|(?<=[\s,;.!?।]))(?:no|nahi|nahin|नहीं|मत|mat|do not|not|never|don't|dont)(?=$|[\s,;.!?।]),?", re.I)
+
+
+@dataclass(frozen=True)
+class MailClause:
+    text: str
+    destination: Destination
+    negative: bool
+    affirmative: str  # Refusal checks only. Never use this to authorize a command.
+
+
+def walk_goal(goal: str, *, active_app: str | None = APP, negative_replacement: bool = False) -> Iterator[MailClause]:
+    # goal_check uses the single-clause grammar above to keep counts attached.
+    from .goal_check import _clauses, _CORRECTION_PREFIX, _INLINE_APP, requested_app
+
+    destination = Destination.MAIL if active_app == APP else Destination.UNKNOWN
+    # A trailing app name can also be a mailbox in a negated replacement.
+    # Keep the stricter refusal for this ambiguity without granting a positive command.
+    ambiguous = negative_replacement and active_app == APP and parse_live_clause(goal) is not None
+    pending_cue = False
+    for text in _clauses(goal):
+        negative = pending_cue or bool(NEGATIVE.search(text))
+        pending_cue = bool(NEGATIVE.fullmatch(text))
+        part = _CORRECTION_PREFIX.sub("", " ".join(NEGATIVE.sub(" ", text).split()))
+        app = "Mail" if part.casefold() == "मेल खोलो" else requested_app(part)
+        if app:
+            destination = Destination.MAIL if app.casefold() == "mail" else Destination.OTHER
+        elif target := _INLINE_APP.search(part):
+            name = target[1] or target[2] or target[3]
+            destination = Destination.MAIL if name.casefold() in {"mail", "मेल"} else Destination.OTHER
+        yield MailClause(text, Destination.MAIL if ambiguous else destination, negative, part)
+
+
 def _complete_mail_clause(clause: str) -> bool:
-    if live := live_request(clause):
+    if live := parse_live_clause(clause):
         return bool(live.account and live.mailbox)
     if localized_request(clause):
         return True
@@ -278,8 +315,8 @@ def is_mail_clause(clause: str, *, destination: Destination, parked_archive: boo
         return destination is Destination.MAIL
     if destination is Destination.MAIL:
         return bool(requested_operation(clause) or requires_mail(clause) or requested_keep(clause) is not None
-                    or live_count(clause) is not None)
-    if parked_archive and (live_count(clause) is not None or localized_correction(clause) is not None or _KEEP.fullmatch(clause)):
+                    or _parse_count(clause) is not None)
+    if parked_archive and (_parse_count(clause) is not None or localized_correction(clause) is not None or _KEEP.fullmatch(clause)):
         return True
     return bool(re.fullmatch(
         _PREFIX + r"archive (?:.* )?(?:messages|emails)(?: .*)?"
@@ -289,7 +326,7 @@ def is_mail_clause(clause: str, *, destination: Destination, parked_archive: boo
 
 def requested_operation(clause: str) -> str | None:
     """Use masked goal clauses, so search terms cannot grant a write."""
-    if live := live_request(clause):
+    if live := parse_live_clause(clause):
         return live.operation
     if parsed := localized_request(clause):
         return parsed[0]
@@ -297,6 +334,8 @@ def requested_operation(clause: str) -> str | None:
 
 
 def _english_operation(clause: str) -> str | None:
+    if _ORG_PREFIX.match(clause):
+        return next((op for op in _ORGANIZE if organization_target(clause, op)), None)
     clause = re.sub(_PREFIX, "", clause.lower())
     if match := re.match(r"(archive|search|find|read)\b", clause):
         return "search" if match[1] == "find" else match[1]
@@ -388,7 +427,20 @@ def _live_keep(language: str) -> str:
     return _LIVE[language].keep.format(n=rf"(?P<count>{_DIGITS}|{names})")
 
 
+def _single_mail_clause(clauses: list[MailClause]) -> bool:
+    return len(clauses) == 1 and clauses[0].destination is Destination.MAIL and not clauses[0].negative
+
+
 def live_count(change: str) -> int | None:
+    return _parse_count(change) if _single_mail_clause(list(walk_goal(change))) else None
+
+
+def live_request(goal: str) -> LiveRequest | None:
+    # Parse original syntax so splitting can never discard an unsupported word.
+    return parse_live_clause(goal) if _single_mail_clause(list(walk_goal(goal))) else None
+
+
+def _parse_count(change: str) -> int | None:
     for language in _LIVE:
         if match := re.fullmatch(_live_keep(language), change.strip().rstrip(".!।"), re.I):
             return _value(_WORDING[language], match["count"])
@@ -401,7 +453,7 @@ def _literal_words(value: str) -> bool:
             and all(c.isalpha() or c == " " or "\u0900" <= c <= "\u0963" for c in value))
 
 
-def live_request(goal: str) -> LiveRequest | None:
+def parse_live_clause(goal: str) -> LiveRequest | None:
     """Parse one unquoted request, without consulting the screen or a planner."""
     text = " ".join(goal.split()).rstrip(".!।")
     if len(text) > 420 or not text or any(c in text for c in '"“”‘’\ufffc'):
@@ -454,9 +506,31 @@ def live_request(goal: str) -> LiveRequest | None:
     return None
 
 
-def unclear_live_request(masked: str) -> str | None:
-    """Reject an unparsed unquoted Mail request before any model can reinterpret it."""
-    if "\ufffc" in masked or any(organization_target(masked, op) is not None for op in _ORGANIZE):
+def unclear_live_request(goal: str, *, active_app: str | None = APP) -> str | None:
+    return _unclear_clauses(walk_goal(goal, active_app=active_app))
+
+
+def route_goal(goal: str, active_app: str | None) -> tuple[list[str], LiveRequest | None, str | None]:
+    """Use the same destination snapshot for validation, local dispatch and fallback."""
+    clauses = list(walk_goal(goal, active_app=active_app))
+    live = parse_live_clause(goal) if active_app == APP and _single_mail_clause(clauses) else None
+    return [c.text for c in clauses], live, None if live else _unclear_clauses(iter(clauses))
+
+
+def _unclear_clauses(clauses: Iterator[MailClause]) -> str | None:
+    for clause in clauses:
+        text = clause.text
+        if any(organization_target(text, op) is not None for op in _ORGANIZE):
+            continue
+        if _complete_mail_clause(text) or parse_live_clause(text):
+            continue
+        if clause.destination is Destination.MAIL and (example := _unclear_example(text)):
+            return example
+    return None
+
+
+def _unclear_example(masked: str) -> str | None:
+    if "\ufffc" in masked:
         return None
     if re.search(r"आर्काइव|संग्रहित|खोजो|ढूँढो|ढूंढो|सर्च करो|सबसे नए|आखिरी", masked):
         return "फ़िल्टर साफ़ बताएं। जैसे — PR से मेल खाते संदेश आर्काइव करो, सबसे नए पाँच रखो।"
