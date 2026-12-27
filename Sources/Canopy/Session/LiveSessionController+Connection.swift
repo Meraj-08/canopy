@@ -93,8 +93,8 @@ extension LiveSessionController {
     }
 
     // Do not share conversation state, reviews or undo history between clients.
-    func detachSession() {
-        historyCheck = nil
+    func detachSession(preservingHistoryCheck: Bool = false) {
+        if !preservingHistoryCheck { historyCheck = nil }
         clearStreamingReply()
         // A capture cannot move to another connection, even between tasks.
         if micEnabled || isLiveStreaming {
@@ -115,10 +115,6 @@ extension LiveSessionController {
         connectionAttempt = nil
         generation += 1
         observationGeneration += 1
-        eventLoopTask?.cancel()
-        eventLoopTask = nil
-        let old = connection
-        connection = nil
         connectionHealth.reset()
         plannerSwitch.disconnect()
         localPlannerConnected = false
@@ -130,6 +126,17 @@ extension LiveSessionController {
         boundTarget = nil
         inputDriver.removeEscapeMonitors()
         connectionState = .disconnected
+        // A stopped queue can still settle its one notice on the originating socket.
+        // No executor or writer survives, and a new request must connect afresh.
+        if !preservingHistoryCheck { closeSessionSocket() }
+    }
+
+    private func closeSessionSocket() {
+        historyCheck = nil
+        eventLoopTask?.cancel()
+        eventLoopTask = nil
+        let old = connection
+        connection = nil
         Task { await old?.stopAndDisconnect() }
     }
 
@@ -159,6 +166,7 @@ extension LiveSessionController {
     }
 
     func ensureConnected(mode: BrainExecutionMode) async throws {
+        if historyCheck != nil && authority == nil { closeSessionSocket() }
         if let refusal = localPlannerRefusal(for: mode) {
             if connection != nil || connectionAttempt != nil { plannerPrivacyChanged() }
             throw BrainProtocolError.invalidEnvelope(refusal)
@@ -498,6 +506,10 @@ extension LiveSessionController {
         eventLoopTask = Task { @MainActor [weak self] in
             for await event in stream {
                 guard let self, self.connection === conn, !Task.isCancelled else { break }
+                if self.historyCheck != nil && self.authority == nil {
+                    if case .disconnected = event { self.closeSessionSocket() }
+                    continue
+                }
                 await self.handleServerEvent(event)
             }
         }

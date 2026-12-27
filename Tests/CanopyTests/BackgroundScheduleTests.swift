@@ -58,6 +58,30 @@ struct BackgroundScheduleTests {
         session.finishBackgroundStep(step.id, completed: completed)
     }
 
+    @Test func fencedQueueRetiresWriterButKeepsCheckUntilRelease() throws {
+        let a = try App(100001), b = try App(100002)
+        let session = session([a, b])
+        try queue("Type Blue sky", in: a, on: session)
+        try queue("Move left", in: b, on: session)
+        session.runBackgroundQueue()
+        let step = try #require(session.backgroundSchedule.current)
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let socket = BrainConnection(authority: gate)
+        session.authority = gate
+        session.connection = socket
+        let notice = HistoryCheck.check(UUID(), "Check the original window.")
+        session.receiveHistoryCheck(notice)
+        session.isRunning = false
+        session.finishBackgroundStep(step.id, completed: false)
+        #expect(session.backgroundSchedule.steps.isEmpty && b.goals.isEmpty)
+        #expect(!gate.isActive && session.authority == nil && session.executor == nil)
+        #expect(session.historyCheck == notice)
+        #expect(session.connection === socket)
+        session.receiveHistoryCheck(.result(true))
+        #expect(session.connection == nil && session.historyCheck == nil)
+        #expect(a.goals.count == 1 && b.goals.isEmpty)
+    }
+
     @Test func localQuestionsPreserveTheDraftAndQueueWithoutInspectingWindows() throws {
         let a = try App(100001), b = try App(100002)
         let session = session([a, b])

@@ -78,6 +78,15 @@ class LostReceipts(unittest.IsolatedAsyncioTestCase):
     async def attempt(self, line=TYPE, app=TEXT, reply=None):
         return await connect(self.brain, app, self.writes, reply).process_command(parse_command(line))
 
+    async def test_lost_mail_inspections_do_not_fence_archive(self):
+        for operation in ("read", "search"):
+            await self.attempt(f'mail {operation} Work Inbox "disposable message"', "com.apple.mail")
+            self.restart()
+            self.assertEqual(self.brain.journal.unresolved_count(), 0)
+        await self.attempt(ARCHIVE, "com.apple.mail")
+        self.assertEqual(len(self.writes), 3)
+        self.assertEqual(self.brain.journal.unresolved_count(), 1)
+
     async def test_disconnect_and_restart(self):
         for app, line in [(TEXT, TYPE), ("com.figma.Desktop", CANVAS), ("com.apple.mail", ARCHIVE)]:
             with self.subTest(line=line):

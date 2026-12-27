@@ -1469,11 +1469,12 @@ class BrainSession:
             and cmd.kind in (CommandKind.OPEN, CommandKind.SCROLL,
                              CommandKind.MOVE_WINDOW, CommandKind.MAXIMIZE)
         )
+        mail_inspection = cmd.kind == CommandKind.MAIL and cmd.args.get("operation") in ("read", "search")
         mutation = not cmd.is_read_only
         if mutation:
             editor = editor_for(self, cmd)
             journal_id = None
-            if self.journal:
+            if self.journal and not mail_inspection:
                 # Persist both boundaries before handing anything to the transport.
                 # An intent alone is also a fence after a hard crash.
                 window = self.observed_window_id

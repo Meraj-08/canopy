@@ -211,10 +211,10 @@ extension LiveSessionController {
     }
 
     func finishBackgroundStep(_ id: UUID, completed: Bool) {
-        let result = backgroundSchedule.finish(id, completed: completed)
+        let result = backgroundSchedule.finish(id, completed: completed && historyCheck == nil)
         guard result != .stale else { return }
         // Retire the old event stream before acquiring the next writer grant.
-        detachSession()
+        detachSession(preservingHistoryCheck: result == .stopped && historyCheck != nil)
         taskView.canUndo = false
         switch result {
         case .next: startBackgroundStep()
