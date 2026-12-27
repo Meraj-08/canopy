@@ -1,13 +1,22 @@
 import SwiftUI
 
 /// Pip's face uses the 60 × 45 point cloud as its coordinate system.
-package struct PipFace: View {
+package struct PipFace: Animatable {
     let expression: PipExpression
+    var micStrength: Double
     private let ink = Color(red: 0.22, green: 0.125, blue: 0.15)
-    package init(expression: PipExpression) {
+    package init(expression: PipExpression, micStrength: Double = 1) {
         self.expression = expression
+        self.micStrength = micStrength
     }
 
+    package var animatableData: Double {
+        get { micStrength }
+        set { micStrength = newValue }
+    }
+}
+
+extension PipFace: View {
     package var body: some View {
         Canvas { c, _ in
             let working = expression == .working
@@ -62,11 +71,11 @@ package struct PipFace: View {
             }
             if mic {
                 c.translateBy(x: 30, y: 26)
-                c.rotate(by: .degrees(8))
+                c.rotate(by: .degrees(8 * micStrength))
                 c.translateBy(x: -30, y: -26)
             }
-            let cx: Double = mic ? 29 : 30
-            let cy: Double = working ? 25.4 : (mic ? 24.1 : (reply ? 24.6 : 25.3))
+            let cx = mic ? 30 - micStrength : 30
+            let cy = working ? 25.4 : (mic ? 25.3 - 1.2 * micStrength : (reply ? 24.6 : 25.3))
             if working { line(28.5, 25, 31.5, 25, -1.9, 1.45, frame) }
             for side: Double in [-1, 1] {
                 let lx = cx + side * 7.25
@@ -103,8 +112,11 @@ package struct PipFace: View {
             case .neutral: break
             case .listening: doubleSmile(cx, 31, 3.85)
             case .micActivity:
-                oval(cx, 30.8, 3.25, 3.7, ink)
-                for j: Double in [-1, 0, 1] { line(15.5, 23 + j * 2.7, 12.5, 23 + j * 4.4, 0, 1.55, white) }
+                oval(cx, 30.8, 2.5 + 0.75 * micStrength, 1.6 + 2.1 * micStrength, ink)
+                for j: Double in [-1, 0, 1] {
+                    line(15.5, 23 + j * 2.7, 14 - 1.5 * micStrength, 23 + j * (2.7 + 1.7 * micStrength),
+                         0, 1.55, white.opacity(0.35 + 0.65 * micStrength))
+                }
             case .working: doubleSmile(cx, 33.05, 3.05)
             case .reply:
                 smile(cx, 30.1, 7.6, 4.85)

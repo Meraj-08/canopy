@@ -74,6 +74,41 @@ struct AnswerProvenanceSessionTests {
         #expect(session.statusLine == AnswerProvenance().explanation)
     }
 
+    @Test func capabilityReplyDoesNotInheritHistorySources() throws {
+        let history = ConversationStore(inMemory: true, now: { recordedAt })
+        let id = try #require(history.begin(goal: "Checked a fixture", target: "com.apple.mail", mode: "drive"))
+        history.finish(id, status: .completed)
+        let session = LiveSessionController(foreground: {
+            Issue.record("A local reply must not inspect the current app")
+            return nil
+        }, conversations: history)
+        session.activeMode = .drive
+        session.accessibilityAllowed = { false }
+        session.inputMonitoringAllowed = { false }
+        session.setHUDVisible(true)
+        session.historyQueryNow = { recordedAt.addingTimeInterval(86_400) }
+
+        session.draft.load("What did we do yesterday in Mail?")
+        try #require(session.submitDraft())
+        #expect(session.answerProvenance.records.map(\.entryID) == [id])
+
+        session.draft.load("Where are my memories saved?")
+        session.pendingApproval = "Fixture review"
+        #expect(!session.submitDraft())
+        #expect(session.answerProvenance.records.map(\.entryID) == [id])
+        session.pendingApproval = nil
+        try #require(session.submitDraft())
+        #expect(session.statusLine.contains("locally on this Mac"))
+        #expect(!session.statusLine.contains("Checked a fixture"))
+        #expect(session.historyQueryDay == nil && session.answerProvenance.records.isEmpty)
+
+        session.draft.load(sourceQuestion)
+        try #require(session.submitDraft())
+        #expect(session.statusLine == AnswerProvenance().explanation)
+        #expect(session.connection == nil && session.grant == nil)
+        #expect(history.selectedConversation?.entries.map(\.id) == [id])
+    }
+
     @Test(arguments: [false, true])
     func verifiedPlannerResultExplainsTheAppResultAndAppNotesWhenIncluded(_ includeNotes: Bool) async throws {
         let session = LiveSessionController(foreground: { nil })

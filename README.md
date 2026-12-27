@@ -130,6 +130,7 @@ Grant permissions to **Canopy.app** itself in **System Settings > Privacy & Secu
 - **Conversations:** `~/Library/Application Support/Canopy/Conversations/history.json` (directory `0700`, file `0600`).
 - **Run receipts:** `~/Library/Application Support/Canopy/RunHistory/receipts.json`.
 - **Readiness snapshot:** `~/Library/Application Support/Canopy/readiness.json` (allowlist-only status; no goals, keys, paths, or screen text).
+- **Optional window preferences** are off by default. In Settings → Privacy → Notes about apps → Add note, turn on suggestions for this chat. Type two matching Act requests such as “Move TextEdit left” with that app in front. Supported apps are TextEdit, Finder, Safari, Preview and Notes. Pip checks each left, right or center move locally. Return to the same sheet to review the proposed wording and choose **Save app note** or **Decline**. Switching chats, entering private mode, turning suggestions off or quitting clears the evidence. Saved notes are app-wide and can be edited or removed there. Saving grants no permissions and leaves note sharing unchanged.
 - **API keys & app notes:** stored in your macOS login Keychain; never written to plain-text files or logs.
 - **Preferences:** `~/Library/Preferences/dev.canopy.Canopy.plist`.
 

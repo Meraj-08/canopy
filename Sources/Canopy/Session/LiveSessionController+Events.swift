@@ -40,9 +40,11 @@ extension LiveSessionController {
             return
         }
         switch event {
+        case .assistantPartial(let partial): return receiveStreamingReply(partial)
         case .liveReply(let reply): return receiveLiveReply(reply)
         case .liveView(let report): return noteLiveView(report)
         case .taskPausing:
+            clearStreamingReply()
             preliminarySpeech.cancel(reason: "task_pausing")
             responseTiming.finishSpeechUtterance()
             if let conn = connection { beginLiveCorrection(on: conn) }
@@ -75,6 +77,7 @@ extension LiveSessionController {
         // Bind an accepted picture before the next event, which may be an action based on it.
         // The correction filter runs first, so a paused task never binds one.
         if case .visionFrame(let seq, let accepted, let reason) = event {
+            if accepted, streamingReply != nil { clearStreamingReply() }
             visionPump?.receive(seq: seq, accepted: accepted, reason: reason)
             return
         }
@@ -158,7 +161,9 @@ extension LiveSessionController {
         case .appNotesBypassed:
             guard isRunning, taskStarted else { return }
             markAppNotesBypassed()
+        case .assistantPartial: return // Consumed above.
         case .assistantText(let text):
+            clearStreamingReply()
             guard !stopIfNotesPreviewChanged() else { return }
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             answerProvenance = AnswerProvenance()
@@ -229,6 +234,7 @@ extension LiveSessionController {
                     try await conn.replyToVoiceQuery(requestID, observation: nil)
                     return
                 }
+                replyTurn = ReplyTurn(id: requestID)
                 isRunning = true
                 if let turnID = currentTurn?.entryID {
                     productionE2EObserver?(.admittedVoice(turnID: turnID, text: admittedText))
@@ -246,6 +252,7 @@ extension LiveSessionController {
             }
 
         case .review(let review):
+            clearStreamingReply()
             guard authority?.isActive == true, validateVisualPlan() else { return }
             guard taskStarted, boundTarget != nil, targetIsCurrent else {
                 noteTextEditFailure("review.original_target")
@@ -261,6 +268,7 @@ extension LiveSessionController {
             presentReview(review)
 
         case .execute(let action):
+            clearStreamingReply()
             guard takeoverDetector?.reviewPending != true else {
                 return emergencyStop(reason: "Pip stopped because an action arrived before approval was complete.")
             }
@@ -414,6 +422,7 @@ extension LiveSessionController {
             }
 
         case .privacyRedacted(let count):
+            if count > 0 { clearStreamingReply() }
             redactionCount += count
 
         case .voiceReady(let route):
@@ -440,6 +449,7 @@ extension LiveSessionController {
             emergencyStop(reason: "Unexpected live voice state.")
 
         case .observationHeld:
+            clearStreamingReply()
             revokeVoiceDraftRecovery()
             overlayController.clearGuidance()
             observationGeneration &+= 1
@@ -481,6 +491,7 @@ extension LiveSessionController {
             livePartialTranscript = text
 
         case .error:
+            clearStreamingReply()
             if backgroundSchedule.running { return emergencyStop(reason: "Background request failed. Queue stopped.") }
             livePartialTranscript = ""
             if awaitingCorrection {
