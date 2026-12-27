@@ -14,6 +14,7 @@ NOT_PROVEN = {
           "saved TextEdit content", "microphone delay"],
     "B": ["live microphone onset, ASR and delay", "panel and socket routing of corrections",
           "rendering and clicking the Swift history notice",
+          "typed Drive reviewUnresolvedDriveIntent and UnresolvedIntentPanel (read in source, not run)",
           "Freeform pointer delivery, rendering and Undo"],
     "C": ["live microphone onset, ASR and delay", "parked socket and resume UI",
           "Mail AX adapter, server sync and Undo"],
@@ -63,16 +64,23 @@ def cases():
             "document-changed", "lost-result")],
     ]:
         steps = ["plan", "approve", "stroke", "pixel readback", "replay fence"]
+        details = {}
         if name == "history-release":
             steps = ["plan", "approve", "partial stroke", "Stop", "history.check", "wrong token",
                      "valid token", "reused token", "new session", "native admission", "corrected line readback"]
         elif name in ("history-fallback", "history-fallback-gap"):
-            steps = ["plan", "approve", "partial stroke", "Stop", "disconnect", "native receipt review", "overlap refused on new session",
-                     "fresh history.check", "valid token", "third session", "native admission", "corrected line readback"]
+            joined = name == "history-fallback"
+            details["drawing"] = ("Corrected line joined at the existing endpoint" if joined
+                                  else "Separate line starting beyond the existing ink")
+            steps = ["plan", "approve", "partial stroke", "Stop", "disconnect",
+                     "native broker acknowledgment (typed Drive panel not run)",
+                     "overlap refused on new session", "fresh history.check", "valid token",
+                     "third session", "native admission",
+                     "joined line readback" if joined else "separate line readback"]
         elif name == "history-no-click":
             steps = ["plan", "approve", "partial stroke", "Stop", "history.check", "wrong token",
                      "new session without acknowledgement", "replay fence"]
-        yield dict(workflow="B", id=name, language=language, request=request, correction=correction, steps=steps)
+        yield dict(workflow="B", id=name, language=language, request=request, correction=correction, steps=steps, **details)
 
     for name, language, correction in [
         ("normal", "en", archive(5)),
