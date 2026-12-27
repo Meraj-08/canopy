@@ -191,7 +191,11 @@ final class LiveSessionController: ObservableObject {
             guard submitCommand(command.text, mode: activeMode, notes: nil, requiredReviewTarget: binding.target)
             else { return false }
         } else {
+            let previous = currentTurn
             guard sendCommand(draft.text, mode: activeMode) else { return false }
+            if isRunning, !external, !liveEnabled, let currentTurn, currentTurn !== previous {
+                appNotes.preferenceLearning.begin(draft: draft, turn: currentTurn, in: conversations)
+            }
         }
         clearSubmittedDraft()
         return true
@@ -284,6 +288,7 @@ final class LiveSessionController: ObservableObject {
         taskView = TaskView()
         statusLine = "Ready"
         companion.transition(to: .idle, text: statusLine)
+        appNotes.preferenceLearning.setEnabled(false, in: conversations)
     }
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
@@ -323,6 +328,7 @@ final class LiveSessionController: ObservableObject {
         }
         settleLiveAnswer()
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
+        if let currentTurn { appNotes.preferenceLearning.finish(currentTurn, in: conversations) }
         tracingTextEdit = false
         currentTurn = nil
         if notifyProductionE2E, let productionTurnID {
