@@ -95,14 +95,14 @@ struct CanopyHUD: View {
 
     private var canStop: Bool { capturingVoice || liveSession.isRunning || liveSession.liveEnabled }
     private var compactActivity: Bool { !expanded && canStop && activity != nil }
-    private var voiceAvailable: Bool { !liveSession.isRunning && !liveSession.liveEnabled }
+    private var voiceAvailable: Bool { liveSession.hudLocalVoiceAvailable }
     private var sessionStatus: String? {
         if let reply = liveSession.streamingReply { return reply }
         if liveSession.companion.state == .stopped && phase == .reviewing {
             return liveSession.statusLine
         }
         guard !phase.hidesSessionDetails else { return nil }
-        if voiceAvailable && (voice.activity == .blocked || voice.activity == .cancelled) { return nil }
+        if voice.activity.hidesHUDSessionDetails(localVoiceAvailable: voiceAvailable) { return nil }
         let status = liveSession.statusLine.trimmingCharacters(in: .whitespacesAndNewlines)
         if phase == .waiting && status == "Waiting for your review" { return nil }
         guard !status.isEmpty, status != "Ready",

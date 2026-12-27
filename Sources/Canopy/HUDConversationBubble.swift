@@ -1,5 +1,6 @@
 import CanopyBrainClient
 import CanopyOverlay
+import CanopySpeech
 import Foundation
 
 struct HUDConversationBubble: Equatable {
@@ -40,7 +41,8 @@ extension LiveSessionController {
         let isStreaming = streamingReply != nil
         guard hudVisible != false, !conversations.isPrivate, pipWatch.screen == nil,
               executor?.hasSensitiveContent != true,
-              !hudActivity().hidesConversationBubble(isStreaming: isStreaming),
+              !hudActivity().hidesConversationBubble(isStreaming: isStreaming, voice: reviewedVoice.activity,
+                                                     localVoiceAvailable: hudLocalVoiceAvailable),
               let id = activeEntryID, id != dismissed, id != hiddenConversationReplyID,
               companion.state != .stopped,
               let text = conversationBubbleText,

@@ -45,8 +45,9 @@ enum HUDActivity: CaseIterable {
         }
     }
 
-    func hidesConversationBubble(isStreaming: Bool) -> Bool {
-        !isStreaming && hidesSessionDetails
+    func hidesConversationBubble(isStreaming: Bool, voice: VoiceControlActivity,
+                                 localVoiceAvailable: Bool) -> Bool {
+        !isStreaming && (hidesSessionDetails || voice.hidesHUDSessionDetails(localVoiceAvailable: localVoiceAvailable))
     }
 
     var expression: PipExpression {
@@ -82,8 +83,15 @@ enum HUDActivity: CaseIterable {
     }
 }
 
+extension VoiceControlActivity {
+    func hidesHUDSessionDetails(localVoiceAvailable: Bool) -> Bool {
+        localVoiceAvailable && (self == .blocked || self == .cancelled)
+    }
+}
+
 extension LiveSessionController {
     var hudLiveMic: Bool { micEnabled && isLiveStreaming }
+    var hudLocalVoiceAvailable: Bool { !isRunning && !liveEnabled }
 
     func hudActivity(reduceMotion: Bool = false) -> HUDActivity {
         HUDActivity.resolve(companion: companion, running: isRunning,

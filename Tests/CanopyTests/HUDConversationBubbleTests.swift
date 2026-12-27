@@ -5,6 +5,7 @@ import Foundation
 import SwiftUI
 import Testing
 @testable import Canopy
+@testable import CanopySpeech
 
 @MainActor
 struct HUDConversationBubbleTests {
@@ -138,6 +139,28 @@ struct HUDConversationBubbleTests {
 
         session.draft.pendingTranscript = nil
         #expect(session.compactConversationBubble(dismissed: nil)?.id == preview.id)
+    }
+
+    @Test(arguments: [VoiceControlActivity.cancelled, .blocked])
+    func stoppedOrFailedLocalVoiceHidesThePreviousPreviewAndCue(voice: VoiceControlActivity) async throws {
+        let session = LiveSessionController(foreground: { nil })
+        let editor = HUDEditor()
+        let summary = "A finished example.\nA second line."
+        try await finishPreview(summary, on: session)
+        let preview = try #require(session.compactConversationBubble(dismissed: nil))
+
+        if voice == .cancelled {
+            session.reviewedVoice.stop()
+        } else {
+            session.reviewedVoice.cancel("Fixture recognition failed.", activity: .blocked)
+        }
+
+        #expect(session.reviewedVoice.activity == voice)
+        #expect(session.activeEntryID == preview.id && session.statusLine == summary)
+        #expect(session.compactConversationBubble(dismissed: nil) == nil)
+        let roomy = try render(session, editor: editor)
+        let tight = try render(session, editor: editor, maximumBubbleSize: nil)
+        #expect(roomy.height == tight.height)
     }
 
     @Test func previewRedactsSyntheticSecretsAndRejectsUnsafeOrOversizedInput() throws {
