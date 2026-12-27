@@ -109,8 +109,8 @@ final class ConversationStore: ObservableObject {
         guard !isPrivate, ownsHistory, loadState == .readable, failure == nil, !unsavedFinish,
               let conversation = selectedConversation else { return [] }
         do {
-            guard try recoveryArchive?.hasPendingClear() != true else { return [] }
-            _ = try taskRevision()
+            guard try recoveryArchive?.hasPendingClear() != true,
+                  try matchingRevision() != nil else { return [] }
         } catch { return [] }
         return conversation.entries.compactMap { ConversationMemory(conversationID: conversation.id, entry: $0) }
     }
@@ -165,10 +165,16 @@ final class ConversationStore: ObservableObject {
         Data(SHA256.hash(data: data ?? Data()))
     }
 
-    func taskRevision() throws -> Data {
+    // SwiftUI can read memory during rendering. Validate the file without
+    // publishing a storage error from a computed property.
+    private func matchingRevision() throws -> Data? {
         guard ownsHistory else { throw ReceiptArchive.Failure.busy }
         let actual = Self.revision(try file?.read())
-        guard file == nil || actual == loadedRevision else {
+        return file == nil || actual == loadedRevision ? actual : nil
+    }
+
+    func taskRevision() throws -> Data {
+        guard let actual = try matchingRevision() else {
             failure = .changed
             throw ReceiptArchive.Failure.busy
         }
