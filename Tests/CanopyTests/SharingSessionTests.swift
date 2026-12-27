@@ -321,6 +321,46 @@ struct SharingSessionTests {
         }
     }
 
+    @Test(.enabled(if: python != nil))
+    func switchedRequestRechecksChoiceAndAuthorityAtTheSocket() async throws {
+        try await withRecordedBrain { url, token, requests in
+            let gate = LiveExecutionAuthority(mode: .dryRun)
+            try #require(gate.admit(detector: nil))
+            let conn = BrainConnection(url: url, ownerToken: token, authority: gate)
+            let selected = PlannerModelSelection(routeID: "gemini", modelID: "gemini-3.5-flash-lite")
+            try await conn.connect(reportTaskStarts: true, localOnly: false,
+                                   expectedProviders: [selected.providerSpec])
+            let events = await conn.eventStream()
+            let wrong = PlannerModelSelection(routeID: "ollama", modelID: "old")
+            do {
+                try await conn.sendReviewedRequest("WrongRecipient", to: wrong) { true }
+                Issue.record("Sent to a different model")
+            } catch is CancellationError {}
+            do {
+                try await conn.sendReviewedRequest("Withdrawn", to: selected) { false }
+                Issue.record("Sent after withdrawal")
+            } catch is CancellationError {}
+            try await conn.sendAXElements([])
+            try await conn.sendReviewedRequest("Explain sorting", to: selected) { true }
+            for await event in events {
+                if case .taskUpdated = event.lifecycleEvent { break }
+            }
+            do {
+                try await conn.sendReviewedRequest("Stopped", to: selected) {
+                    gate.revoke()
+                    return true
+                }
+                Issue.record("Sent after the session ended")
+            } catch is CancellationError {}
+            await conn.stopAndDisconnect()
+            let sent = try String(contentsOf: requests, encoding: .utf8)
+            #expect(sent.contains("Explain sorting"))
+            for denied in ["WrongRecipient", "Withdrawn", "Stopped"] {
+                #expect(!sent.contains(denied))
+            }
+        }
+    }
+
     /// The real brain on this Mac. Requests to companies are only written to a file.
     private func withRecordedBrain(voice: Bool = false, _ body: (URL, String, URL) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

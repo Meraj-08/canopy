@@ -113,6 +113,20 @@ class WrittenReplies(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.body.closed)
         self.assertTrue(self.socket.sent.empty())
 
+    async def test_model_switch_retires_partial_before_requiring_reconnect(self):
+        finish = asyncio.Event()
+        await self.start(delta('say "A safe preview'), finish, delta(' ends here."'), DONE)
+        await self.partial(1, "A safe")
+        draft = self.session.reply_stream
+        self.submit("planner.model.switch", request_id=str(uuid.uuid4()), provider="openai:fixture")
+        self.assertEqual((await self.receive("error")).data["code"], "reconnect_required")
+        self.assertTrue(self.body.closed)
+        self.assertEqual((draft.closed, draft.raw, draft.shown), (True, "", ""))
+        self.assertIsNone(self.session.reply_stream)
+        finish.set()
+        await self.close()
+        self.assertTrue(self.socket.sent.empty())
+
     async def test_split_secret_withdraws_without_showing_value(self):
         await self.start(delta('answer "The heading is pass'), delta('word: sample '), delta('value"'), DONE)
         await self.partial(1, "The heading is")

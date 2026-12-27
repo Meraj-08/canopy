@@ -122,33 +122,14 @@ extension LiveSessionController {
         case .sessionCreated(let sid):
             statusLine = "Connected (\(sid.prefix(8)))"
 
-        case .plannerModelSwitch(let id, let status, let model, let code):
-            guard let pending = plannerSwitch.pending, pending.id == id else { return }
-            switch status {
-            case "applied":
-                guard model == pending.model else {
-                    plannerSwitch.finish(id: id, error: "Canopy Brain reported a different model.")
-                    return
-                }
-                plannerSwitch.finish(id: id)
-                recordConnectedProviders([pending.model, effectiveFallback(for: pending.model)].compactMap { $0?.providerSpec })
-                persistPlannerModel(pending.model, allowProviderManagedBilling: pendingProviderManagedBilling)
-            case "failed":
-                let message = switch code {
-                case "auth_required": "Sign in before switching to this model."
-                case "quota_exhausted": "The model’s included usage is exhausted."
-                case "privacy_blocked": "Your privacy settings block this model."
-                case "billing_unverified", "quota_unknown": "Included usage could not be verified."
-                case "unsupported": "Canopy Brain cannot switch to this model during a task."
-                case "cancelled": "The pending model switch was cancelled."
-                case "busy": "Canopy Brain is already switching models."
-                default: "Canopy Brain could not switch to this model."
-                }
-                plannerSwitch.finish(id: id, error: message)
-            default: break
-            }
+        case .plannerModelSwitch:
+            // Legacy acknowledgements have no authority over saved choices.
+            return
 
         case .plannerModelActive(let model):
+            guard connectedProviders.contains(model.providerSpec) else {
+                return emergencyStop(reason: "The active model changed unexpectedly.")
+            }
             plannerSwitch.confirmActive(model)
             recordActiveProvider(model.providerSpec)
             if let turnID = currentTurn?.entryID {
@@ -283,10 +264,14 @@ extension LiveSessionController {
             }
             editReviews.invalidate()
             reviewPanel.dismiss()
-            let execution = Task { @MainActor in await executeServerAction(action) }
+            let actionGeneration = generation
+            let execution = Task { @MainActor in
+                guard generation == actionGeneration, !Task.isCancelled else { return }
+                await executeServerAction(action)
+            }
             nativeExecution = execution
             await execution.value
-            nativeExecution = nil
+            if generation == actionGeneration { nativeExecution = nil }
 
         case .taskStarted(let mode, let target):
             guard hudVisible != false, isRunning, !taskStarted, mode == activeMode,

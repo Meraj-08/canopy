@@ -99,6 +99,62 @@ class SharingFixture(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(PICTURE in body, picture, vendor)
 
 
+class SwitchedRequests(SharingFixture):
+    async def turn(self, vendor, text, *, old=False):
+        token = "t" * 32
+        server = CanopyBrainServer(owner_token=token, providers=[parse_provider_spec(vendor + ":test")],
+                                   local_only=vendor == "ollama", transport=httpx.MockTransport(self.handle))
+        socket = Socket()
+        worker = asyncio.create_task(server.handle_connection(socket))
+        try:
+            socket.inbox.put_nowait(Envelope("session.create", {
+                "owner_nonce": vendor, "owner_proof": make_owner_proof(token, vendor),
+                "mode": "dry-run", "capabilities": ["task.started", "planner.model.active"],
+            }).to_json())
+            created = await asyncio.wait_for(socket.sent.get(), 2)
+            self.assertEqual(created.type, "session.created")
+            session = server.sessions[created.session]
+            if old:
+                session.memory_text = "HiddenMemo"
+                session.screen_authorized = True
+                session.sharing = choices(openai="text pictures")
+                session.update_elements([AXElement(1, "AXButton", "OldControl", (1, 2, 3, 4))])
+            socket.inbox.put_nowait(Envelope("input.text.append", {"text": text},
+                                             session=created.session).to_json())
+            events = []
+            while True:
+                event = await asyncio.wait_for(socket.sent.get(), 2)
+                self.assertEqual(event.session, created.session)
+                events.append(event.type)
+                if event.type == "task.updated":
+                    self.assertNotIn("action.execute", events)
+                    return event.data["task"]["status"]
+        finally:
+            socket.inbox.put_nowait(None)
+            await asyncio.wait_for(worker, 2)
+
+    async def test_fresh_plan_only_session_receives_just_reviewed_intent(self):
+        for source, destination in (("openai", "ollama"), ("ollama", "openai")):
+            with self.subTest(source=source):
+                self.requests.clear()
+                await self.turn(source, "Explain sorting", old=True)
+                self.assertIn(b"OldControl", self.requests[0][1])
+                await self.turn(destination, "Previous request (context only)\nExplain sorting\n\nFollow-up\nGive an example")
+                self.assertEqual([v for v, _ in self.requests], [source, destination])
+                body = self.requests[-1][1]
+                self.assertIn(b"Explain sorting", body)
+                self.assertIn(b"Give an example", body)
+                for hidden in (b"OldControl", b"HiddenMemo", b"image_url"):
+                    self.assertNotIn(hidden, body)
+
+    async def test_failed_new_model_does_not_retry_the_old_one(self):
+        await self.turn("ollama", "Explain sorting", old=True)
+        self.failing.add("openai")
+        status = await self.turn("openai", "Explain sorting")
+        self.assertNotIn(status, ("completed", "preview"))
+        self.assertEqual([v for v, _ in self.requests], ["ollama", "openai"])
+
+
 class RecordedRequests(SharingFixture):
     async def test_every_combination(self):
         for vendor, window, text, pictures, picture in itertools.product(
@@ -870,7 +926,7 @@ class SubscriptionRequests(SharingFixture):
         try:
             socket.inbox.put_nowait(Envelope("session.create", {
                 "owner_nonce": "test", "owner_proof": make_owner_proof(token, "test"),
-                "capabilities": ["task.started", "planner.model.switch"],
+                "capabilities": ["task.started", "planner.model.active"],
             }).to_json())
             created = await asyncio.wait_for(socket.sent.get(), 2)
             self.assertEqual(created.type, "session.created")

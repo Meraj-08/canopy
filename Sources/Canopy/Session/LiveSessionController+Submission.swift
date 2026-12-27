@@ -231,7 +231,11 @@ extension LiveSessionController {
     func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?,
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
                        correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false,
-                       typed: Bool = false) {
+                       typed: Bool = false, modelReview: ModelSwitchReview? = nil) {
+        if typed, notes == nil, !localReview, resumeID == nil, !routed, !liveEnabled,
+           !backgroundSchedule.running, lessonResume == nil {
+            recordModelIntent(goal: trimmed)
+        }
         isRunning = true
         taskView.state = .looking
         statusLine = "Looking at your request…"
@@ -298,7 +302,13 @@ extension LiveSessionController {
                 }
                 statusLine = "Sent"
                 predicate = "entry.send_request"
-                if let resumeID {
+                if let modelReview {
+                    try await conn.sendReviewedRequest(trimmed, to: modelReview.offer.model) { [weak self] in
+                        guard let self else { return false }
+                        return self.connection === conn && self.authority?.activeRevision == turn
+                            && self.currentTurn === requestedTurn && self.maySendModelReview(modelReview)
+                    }
+                } else if let resumeID {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else {
                     if typed, mode == .drive, !external, !liveEnabled, !micEnabled, !localReview,

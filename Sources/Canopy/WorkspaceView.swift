@@ -489,6 +489,9 @@ private struct WorkspaceComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if session.modelSwitchOffer != nil {
+                ModelSwitchReviewView(session: session)
+            }
             if let transcript = draft.pendingTranscript {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Review transcript").font(.headline)

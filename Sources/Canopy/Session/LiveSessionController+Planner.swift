@@ -37,9 +37,11 @@ extension LiveSessionController {
     }
 
     var canSelectPlannerModel: Bool {
-        guard !preferences.unreadable, plannerSwitch.pending == nil, !external else { return false }
+        guard !preferences.unreadable, plannerSwitch.pending == nil, !external, !nativeActionPending,
+              pendingApproval == nil, !reviewedVoice.isActive, !micEnabled, !isLiveStreaming, !backgroundSchedule.running,
+              correctionPhase == .idle, interruptedEdit == nil else { return false }
         return Self.plannerSelectionAllowed(idle: !isRunning && !liveEnabled,
-                                            switchAvailable: taskStarted && plannerSwitchSupported,
+                                            switchAvailable: isRunning || screenCaptureEnabled,
                                             lesson: lesson, resuming: lessonResume)
     }
 
@@ -54,7 +56,7 @@ extension LiveSessionController {
         if let provider = PlannerModelCatalog.provider(for: model.routeID) {
             return canSelectPlannerModel && provider.canSignIn
         }
-        return canSelectPlannerModel && !isRunning
+        return canSelectPlannerModel && ModelIdentity(model).isKnown
     }
 
     func isSelectedPlannerModel(_ model: PlannerModelSelection) -> Bool {
@@ -70,8 +72,9 @@ extension LiveSessionController {
     var routeRefusal: String? {
         let routes = plannerRoutes
         let selected = routes.route(pairedRequest: external)
+        let onlinePrimary = selected.first.map { !Preferences.PlannerRoutes.local($0) } ?? false
         if !routes.confirmed && selected.contains(where: { !Preferences.PlannerRoutes.local($0) }),
-           external || !plannerLocalOnly {
+           external || !plannerLocalOnly || onlinePrimary {
             return "Confirm the online companies in Settings before using this model."
         }
         return nil
@@ -158,44 +161,29 @@ extension LiveSessionController {
             plannerSelectionError = "Enable subscription planner access in Settings before choosing this model."
             return
         }
-        guard isRunning else {
-            persistPlannerModel(model, allowProviderManagedBilling: allowProviderManagedBilling)
-            if connection != nil { detachSession() }
-            return
-        }
-        guard let model, let conn = connection else { return }
-        var proposed = preferences.effective
-        proposed.preferredPlannerModel = model.providerSpec
-        guard let companies = proposed.plannerRoutes.companies,
-              Set(companies).isSubset(of: plannerRoutes.companies ?? []) else {
-            plannerSelectionError = "Stop this task and confirm the new company in Settings first."
-            return
-        }
-        guard let request = plannerSwitch.begin(model) else { return }
-        pendingProviderManagedBilling = allowProviderManagedBilling
-        Task {
-            guard connection === conn else { return }
-            do {
-                try await conn.switchPlannerModel(request, fallback: effectiveFallback(for: model),
-                                                  allowSubscriptionCloud: plannerCloudConsent,
-                                                  allowProviderManagedBilling: allowProviderManagedBilling)
-            } catch {
-                guard connection === conn else { return }
-                plannerSwitch.finish(id: request.id, error: "Could not send the model switch request.")
-            }
-        }
+        let changed = model != preferredPlannerModel
+        if !changed && (isRunning || liveEnabled) { return }
+        if changed { retireModelSession() }
+        guard persistPlannerModel(model, allowProviderManagedBilling: allowProviderManagedBilling) else { return }
+        if changed, let model { offerModelIntent(to: model) }
+        if !changed, connection != nil, !isRunning { detachSession() }
     }
 
-    func persistPlannerModel(_ model: PlannerModelSelection?, allowProviderManagedBilling: Bool = false) {
+    func persistPlannerModel(_ model: PlannerModelSelection?, allowProviderManagedBilling: Bool = false) -> Bool {
         guard preferences.update({
+            if $0.preferredPlannerModel != model?.providerSpec {
+                $0.plannerFallback = nil
+                $0.localPlannerConsent = nil
+            }
             $0.preferredPlannerModel = model?.providerSpec
             $0.providerManagedPlannerModel = allowProviderManagedBilling ? model?.providerSpec : nil
             $0.retiredModel = nil
             $0.savedRouteDigest = nil
-        }) else {
+        }), preferredPlannerModel == model else {
             plannerSelectionError = "Pip couldn’t save your model choice."
-            return
+            return false
         }
+        return true
     }
 
     func isSubscriptionModel(_ model: PlannerModelSelection) -> Bool {

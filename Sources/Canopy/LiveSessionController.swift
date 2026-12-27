@@ -287,6 +287,8 @@ final class LiveSessionController: ObservableObject {
         beginHandoffProgress(goal: "", mode: activeMode)
         targetBundle = nil
         activeEntryID = nil
+        modelIntentID = nil
+        modelSwitchOffer = nil
         taskView = TaskView()
         statusLine = "Ready"
         companion.transition(to: .idle, text: statusLine)
@@ -304,6 +306,8 @@ final class LiveSessionController: ObservableObject {
                                        target: targetBundle, mode: mode, liveVoice: liveVoice,
                                        transientReply: transientReply, typed: typed)
         activeEntryID = currentTurn?.entryID
+        modelIntentID = nil
+        modelSwitchOffer = nil
         guard currentTurn != nil else {
             taskView.state = .ended(.notPossible("Pip couldn’t start this request."))
             statusLine = conversations.storageError ?? "Couldn’t start this request. Check chat storage or try private mode."
@@ -335,6 +339,7 @@ final class LiveSessionController: ObservableObject {
             endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
         }
         settleLiveAnswer()
+        if currentTurn?.usedAppNotes == true || unresolved { modelIntentID = nil }
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
         if let currentTurn { appNotes.preferenceLearning.finish(currentTurn, in: conversations) }
         tracingTextEdit = false
@@ -490,7 +495,8 @@ final class LiveSessionController: ObservableObject {
     @Published var plannerSwitch = PlannerSwitchState()
     @Published var plannerSelectionError: String?
     @Published var plannerCatalogStatus: String?
-    var plannerSwitchSupported = false
+    var modelIntentID: UUID?
+    @Published var modelSwitchOffer: ModelSwitchOffer?
 
     let reviewPanel = EditReviewPanel()
     private final class TemporarySettings {
@@ -844,11 +850,9 @@ final class LiveSessionController: ObservableObject {
         }
     }
 
-    // A live model switch can leave a child on a different provider even when
-    // its original launch arguments match. Recreate it only on the next request.
+    // A changed selection requires a fresh helper even if the user switches
+    // back before the next request and the original arguments match.
     var requiresFreshSetupPlan = false
-
-    var pendingProviderManagedBilling = false
 
     var grant: ExecutionBroker.Grant?
     var external = false
