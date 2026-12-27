@@ -61,16 +61,22 @@ struct AnswerProvenanceSessionTests {
         #expect(session.statusLine == AnswerProvenance().explanation)
     }
 
-    @Test func verifiedNativeReplyExplainsTheAppResultAndAppNotesWhenIncluded() async throws {
+    @Test(arguments: [false, true])
+    func verifiedPlannerResultExplainsTheAppResultAndAppNotesWhenIncluded(_ includeNotes: Bool) async throws {
         let session = LiveSessionController(foreground: { nil })
         try #require(session.beginTurn(goal: "Check the fixture", target: nil, mode: .drive))
         session.isRunning = true
         session.taskStarted = true
-        session.markAppNotesAttached(to: session.currentTurn, appName: "Fixture")
-        session.currentTurn?.recordVerifiedObservation(.inspection("Synthetic evidence"), kind: "verify", at: recordedAt)
-        await session.handleServerEvent(.instantReply("The result was checked."))
+        if includeNotes { session.markAppNotesAttached(to: session.currentTurn, appName: "Fixture") }
+        let native = DesktopResult.inspection("Synthetic evidence")
+        session.currentTurn?.record(id: "check", kind: "verify", verified: native.verified,
+                                    certainty: native.dispatchCertainty)
+        session.recordActionProgress(id: "check", kind: "verify", verified: native.verified,
+                                     certainty: native.dispatchCertainty, evidence: native.evidence, message: native.message)
+        session.currentTurn?.recordVerifiedObservation(native, kind: "verify", at: recordedAt)
+        await session.handleServerEvent(.plannerResult(status: "completed", summary: "The result was checked."))
         try #require(session.submitCommand(sourceQuestion, mode: .drive, notes: nil))
-        #expect(session.statusLine.contains("included your saved app notes"))
+        #expect(session.statusLine.contains("included your saved app notes") == includeNotes)
         #expect(session.statusLine.contains("verified a result in the app"))
         #expect(!session.statusLine.contains("Synthetic evidence"))
         #expect(session.connection == nil && session.grant == nil)
