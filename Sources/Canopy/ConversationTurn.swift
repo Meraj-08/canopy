@@ -19,10 +19,10 @@ final class ConversationTurn {
     var usedAppNotes: Bool { appNotesName != nil }
 
     init?(store: ConversationStore, requestID: UUID, goal: String, target: String?,
-          mode: BrainExecutionMode, liveVoice: Bool = false, transientReply: Bool = false) {
+          mode: BrainExecutionMode, liveVoice: Bool = false, transientReply: Bool = false, typed: Bool = false) {
         guard let id = store.begin(goal: liveVoice ? "Live voice request" : goal, target: target,
                                    mode: mode.rawValue, requestID: requestID,
-                                   excludeFromMemory: liveVoice || transientReply) else { return nil }
+                                   excludeFromMemory: !typed || liveVoice || transientReply) else { return nil }
         self.store = store
         self.entryID = id
         self.liveVoice = liveVoice

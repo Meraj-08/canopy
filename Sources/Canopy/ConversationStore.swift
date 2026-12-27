@@ -246,8 +246,11 @@ final class ConversationStore: ObservableObject {
                 saved = History()
                 return destination
             }
-            let loaded = try JSONDecoder().decode(History.self, from: data)
+            var loaded = try JSONDecoder().decode(History.self, from: data)
             guard loaded.version == 1 else { throw ConversationHistoryFile.Failure.invalidFile }
+            for index in loaded.conversations.indices {
+                ConversationMemory.validateSources(in: &loaded.conversations[index])
+            }
             saved = loaded
             var recovered = loaded
             if interruptRunning(in: &recovered) {
@@ -387,7 +390,7 @@ final class ConversationStore: ObservableObject {
     func begin(goal: String, target: String? = nil, mode: String, requestID: UUID = UUID(),
                excludeFromMemory: Bool = false) -> UUID? {
         let bounded = Self.text(goal, limit: 4_096)
-        let cleaned = RequestSecrets.blocks(bounded) ? "[redacted]" : bounded
+        let cleaned = ConversationMemory.needsRedaction(bounded) ? "[redacted]" : bounded
         var next = history
         guard !cleaned.isEmpty, !recentRequests.contains(requestID),
               !saved.conversations.contains(where: { $0.entries.contains { $0.requestID == requestID } }),
