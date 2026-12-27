@@ -13,6 +13,7 @@ from .commands import (Command, CommandKind as K, CommandParseError, GENERAL_STE
                        MANIPULATION_IMAGE_STEPS, MANIPULATION_HANDOFF_STEPS, REVIEWED_GESTURES,
                        is_selection_shortcut, parse_command)
 from .decider import direct_only
+from .redirect import ArchiveRevision
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
@@ -1127,6 +1128,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             cursor += 1
             receipts.append(row)
             history.append(dict(action=row["action"], status="verified", after=row["after"]))
+
+    def remaining_archive() -> ArchiveRevision | None:
+        return ArchiveRevision.from_remaining(" then ".join(s["request"] for s in task.steps[cursor:]))
+
+    archive = remaining_archive() if resuming else None
     assignment_index = sum(edit.clause < cursor for edit in assignments)
     used = None
     inference = 0.0
@@ -1324,6 +1330,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         async with asyncio.timeout(deadline) as task_timeout, AsyncExitStack() as cleanup:
             if resuming and (not task.resumable or cursor >= len(task.steps)
                              or not await inspect(session.active_app, session.mode, session.scope_id)
+                             or task.checkpoint_target != (session.active_app, session.observed_window_id)
                              or session.has_secure_control() or session.scan_status != "complete"
                              or session.transient_layer or session.capture_held or session.scope_revoked
                              or challenge_visible(session.elements)
@@ -1532,6 +1539,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stale", "Capture binding changed during planning")
                 if cmd is None:
                     return finish("blocked", "Empty plan")
+                if resuming:
+                    if cmd.kind.value == "mail" and cmd.args.get("operation") in ("prepare", "archive"):
+                        if (task.checkpoint_target != (app, observed_window)
+                                or task.checkpoint_context != target_context(session.elements)):
+                            return finish("stale", "The Mail target changed after the pause.")
+                        if not archive:
+                            return finish("blocked", "The remaining request has no matching Mail archive scope.")
+                    if archive and not archive.permits(cmd, app):
+                        return finish("blocked", "Check the revised Mail scope and newest count before continuing.")
                 if not used.startswith("local:") and session.hides_control_name(cmd.element_ref, used):
                     return finish("blocked", session.sharing_needed(used))
                 seen = frame is not None and not used.startswith("local:")
@@ -2032,6 +2048,18 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     # New verified text always counts as work for the following commit key (e.g. Return).
                     stalled = 0
                     work += 1
+                if verified and cmd.kind.value == "mail" and result.get("approved") is True:
+                    # Selection is a verified prerequisite, never an archive receipt.
+                    # Only the new target context survives a pause, not this approval.
+                    if cmd.args.get("operation") == "prepare":
+                        scope = archive or remaining_archive()
+                        if scope and scope.permits(cmd, app):
+                            task.checkpoint_context = target_context(session.elements)
+                            task.resumable = previously_safe
+                            scope.prepared = True
+                            archive = scope
+                    elif archive and cmd.args.get("operation") == "archive":
+                        archive.archived = True
                 if verified and cmd.kind == K.FOCUS:
                     work += 1
                 if result["ok"] and not text_step and not cmd.is_read_only:

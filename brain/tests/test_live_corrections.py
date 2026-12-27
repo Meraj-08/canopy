@@ -65,6 +65,23 @@ class TestLiveCorrections(VoiceSessionFixture):
         self.assertEqual((await self.read("live.state")).data["state"], "stopped")
         self.assertNotIn(token, self.server.paused)
 
+    async def test_wait_for_latest_five_is_only_an_addressed_correction(self):
+        async def pending(**kw):
+            await asyncio.Future()
+
+        await self.listen()
+        token = await self.start_blocked_plan(pending)
+        self.stt.canned_text = "Wait, keep the latest five"
+        self.feed(1)
+        await self.read("task.pausing")
+        self.assertEqual((await self.read("task.paused")).data, {"resume_id": token, "uncertain": False})
+        self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+        self.stt.canned_text = "Canopy, wait, keep the latest five"
+        self.feed(2)
+        self.assertEqual((await self.read("live.correction")).data["text"], self.stt.canned_text)
+        self.assertIn(token, self.server.paused)
+        self.assertTrue(self.socket.sent.empty())
+
     async def test_stop_during_pause_drain_revokes_checkpoint(self):
         draining = asyncio.Event()
         release = asyncio.Event()

@@ -316,6 +316,41 @@ class DismissalReview(ReviewFixture):
         self.assertEqual([s["done"] for s in progress["steps"]], [True, True])
         await self.read("task.updated")
 
+    async def test_second_redirect_only_replans_unsent_work_with_new_review(self):
+        await self.resume_second_edit('type "Saturday"')
+        stale = (await self.read("action.execute")).data
+        self.assertEqual(stale["args"]["review"], "required")
+        self.post("task.pause")
+        await self.read("task.pausing")
+        self.post("task.unsent", cmd_id=stale["cmd_id"])
+        token = (await self.read("task.paused")).data["resume_id"]
+        self.assertIsNotNone(token)
+        await self.reconnect("third")
+        self.target["scope_id"] = "33333333-3333-3333-3333-333333333333"
+        self.post("ax.elements", **self.target)
+        self.session.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ['type "Sunday"'], 1),
+            ("local:fixture", ['ax_set #1 "Prefix"'], 1),
+        ])
+        self.post("task.resume", resume_id=token, text="resume", correction="Instead, use Sunday")
+        await self.read("task.started")
+        inspect = (await self.read("action.execute")).data
+        self.assertEqual(inspect["kind"], "inspect")
+        self.post("ax.elements", **self.target, cmd_id=inspect["cmd_id"])
+        self.post("action.result", cmd_id=inspect["cmd_id"], **verified("Inspected"))
+        progress = (await self.read("task.progress")).data
+        self.assertNotEqual(progress["id"], token)
+        self.assertEqual([(s["request"], s["done"]) for s in progress["steps"]],
+                         [('type "Prefix"', True), ('type "Sunday"', False)])
+        edit = (await self.read("action.execute")).data
+        self.assertEqual(edit["args"], {"text": "Sunday", "review": "required"})
+        self.assertNotEqual(edit["permit"]["session_id"], stale["permit"]["session_id"])
+        self.post("ax.elements", **self.target, cmd_id=edit["cmd_id"])
+        self.post("action.result", cmd_id=edit["cmd_id"], **verified("AX selection replacement matched"))
+        await self.read("task.progress")
+        self.assertIn("already verified", (await self.read("task.updated")).data["task"]["summary"])
+        self.assertNotIn(token, self.server.paused)
+
     async def test_revised_plan_cannot_repeat_verified_edit_with_another_verb(self):
         await self.resume_second_edit('ax_set #1 "Prefix"')
         outcome = (await self.read("task.updated")).data["task"]

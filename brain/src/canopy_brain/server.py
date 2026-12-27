@@ -24,6 +24,7 @@ from typing import Any
 import websockets
 
 from . import adaptive, lesson, manual_lessons, screen_reading
+from .redirect import revise_remaining
 from .app_hints import AppHints
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
                         current_app_notes, read_app_notes, task_app_notes, without_app_notes)
@@ -113,6 +114,7 @@ class TaskRecord:
     checkpoint_context: str = ""
     restored_effects: list[str] = field(default_factory=list)
     resumed: bool = False
+    redirected: bool = False
     active_seconds: float = 0
     created_at: float = field(default_factory=time.time)
     # Shared with the router while the task runs. None means it is not known who used the app notes.
@@ -1331,8 +1333,11 @@ class BrainSession:
                 and cmd.args.get("keys") == "return"
                 and assessment.reason == "confirm_destructive_shortcut:return"
             )
-            resumed_edit = task and task.resumed and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)
-            if repeated or resumed_edit or unrequested or (assessment.decision == SafetyDecision.CONFIRM
+            # A redirect changes the user's intent, including for controls that
+            # would ordinarily run without a question. A later pause keeps this restriction.
+            needs_review = task and (task.redirected or (
+                task.resumed and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)))
+            if repeated or needs_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
                             and not defer_return_to_mac):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})
@@ -1691,7 +1696,9 @@ class BrainSession:
                 )
                 if not correction:
                     return blocked()
-                change = correction[1]
+                change = revise_remaining(app, remaining, correction[1])
+                if not change:
+                    return blocked()
                 if match := re.fullmatch(rf"use ({day})", change, re.I):
                     change, n = re.subn(rf"\b{day}\b", match[1], remaining, flags=re.I)
                     if n != 1:
@@ -1702,6 +1709,7 @@ class BrainSession:
             return self.private_request_stop()
         self.vision.forget_earlier()
         task.text = screened
+        task.redirected |= request.strip().casefold() != "resume"
         task.resumed = True
         task.resume_id = str(uuid.uuid4())
         task.status = "running"
@@ -2226,7 +2234,7 @@ class CanopyBrainServer:
             effects = task.restored_effects + [fingerprint(key) for key, _, _ in task.verified_inputs]
             fields = ("task_id", "text", "mode", "commands_dispatched", "commands_blocked",
                       "commands_verified", "attempts", "active_seconds", "created_at",
-                      "checkpoint_target", "checkpoint_context", "saw_directives")
+                      "checkpoint_target", "checkpoint_context", "saw_directives", "redirected")
             receipt_fields = ("action", "before", "after", "evidence", "evidence_source", "activated",
                               "matched_steps", "position", "matching_literal_ids", "literal_in_goal",
                               "control_literal_ids", "focus_literal_ids", "dictation_clauses", "control_in_goal")
