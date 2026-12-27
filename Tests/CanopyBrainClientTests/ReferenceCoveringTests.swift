@@ -137,17 +137,28 @@ struct PauseCoveringTests {
         return (authority, action)
     }
 
-    @Test func aCoverDuringTheCalmPauseRefusesThePress() async throws {
-        let (authority, action) = try admit("ax_press")
+    private func role(for kind: String) -> String {
+        switch kind {
+        case "type", "ax_set": kAXTextFieldRole as String
+        case "select": kAXPopUpButtonRole as String
+        default: kAXButtonRole as String
+        }
+    }
+
+    /// The cover appears during the named await. The check has to run after that await.
+    private func overlayDuring(_ wait: String, kind: String) async throws {
+        let (authority, action) = try admit(kind, id: "act-\(wait)-\(kind)")
         var covered = false
         var wrote = false
+        let asking = wait == "approval"
         let result = await GeneralAction.perform(
-            action, authority: authority, risk: .run, pace: .calm,
-            sleep: { _ in covered = true },
-            confirm: nil, current: { true }, recheck: { .run },
+            action, authority: authority, risk: asking ? .ask("Review") : .run, pace: .calm,
+            sleep: { _ in if wait == "pause" { covered = true } },
+            confirm: asking ? { _ in covered = true; return true } : nil,
+            current: { true }, recheck: { asking ? .ask("Review") : .run },
             precommit: {
                 ReferenceCovering.hold(
-                    stale: false, drive: true, kind: "ax_press", role: kAXButtonRole as String,
+                    stale: false, drive: true, kind: kind, role: role(for: kind),
                     frame: CGRect(x: 40, y: 80, width: 120, height: 32),
                     windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
                     boundsChanged: false, midpointCovered: covered
@@ -163,8 +174,49 @@ struct PauseCoveringTests {
         #expect(!authority.hasUnresolvedWrite)
     }
 
+    @Test(arguments: ["ax_press", "click", "press", "type", "ax_set", "select"])
+    func overlayDuringTheCalmPauseRefusesTheWrite(kind: String) async throws {
+        try await overlayDuring("pause", kind: kind)
+    }
+
+    @Test(arguments: ["ax_press", "click", "press", "type", "ax_set", "select"])
+    func overlayDuringApprovalRefusesTheWrite(kind: String) async throws {
+        try await overlayDuring("approval", kind: kind)
+    }
+
+    @Test(arguments: ["pause", "approval"])
+    func staleNoticeDuringTheWaitRefusesPressAndType(_ wait: String) async throws {
+        for kind in ["ax_press", "type"] {
+            let (authority, action) = try admit(kind, id: "stale-\(wait)-\(kind)")
+            var stale = false
+            var wrote = false
+            let asking = wait == "approval"
+            let result = await GeneralAction.perform(
+                action, authority: authority, risk: asking ? .ask("Review") : .run, pace: .calm,
+                sleep: { _ in if wait == "pause" { stale = true } },
+                confirm: asking ? { _ in stale = true; return true } : nil,
+                current: { true }, recheck: { asking ? .ask("Review") : .run },
+                precommit: {
+                    ReferenceCovering.hold(
+                        stale: stale, drive: true, kind: kind, role: role(for: kind),
+                        frame: CGRect(x: 40, y: 80, width: 120, height: 32),
+                        windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                        boundsChanged: false, midpointCovered: false
+                    )
+                },
+                write: { wrote = true; return .delivered },
+                effect: { .verified("ok") }, evidence: "done"
+            )
+            #expect(wrote == false)
+            #expect(result.message == "Observed layout changed")
+            #expect(result.canLookAgain)
+            #expect(result.dispatchCertainty == .notSent)
+        }
+    }
+
     @Test func aCoveredUnnamedScrollbarIsNotWrittenAfterThePause() async throws {
         let (authority, action) = try admit("scroll")
+        #expect(action.element == nil)
         var covered = false
         var wrote = false
         let result = await AXDesktopEffect.scroll(

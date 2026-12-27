@@ -3463,7 +3463,12 @@ public final class DesktopActionExecutor {
                 let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, ready: ready, requireVerification: true,
-            grounded: { context.owns(field) && context.grounded() }, write: {
+            grounded: { context.owns(field) && context.grounded() },
+            precommit: {
+                self.coverHold(field, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
+                               mode: context.mode, window: window)
+            },
+            write: {
                 guard AXUIElementSetAttributeValue(field, attribute as CFString, text as CFString) == .success
                 else { return .unknown }
                 if line == nil { recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision, in: context) }
@@ -4002,7 +4007,23 @@ public final class DesktopActionExecutor {
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
             grounded: { opening.grounded(context.groundedWindows()) },
-            openedWindow: { context.openedWindow(opening) }, write: {
+            openedWindow: { context.openedWindow(opening) },
+            precommit: {
+                if let command {
+                    let frame = AXTreeCrawler.frameAttribute(command) ?? .zero
+                    return self.coverHold(command, role: kAXMenuItemRole as String,
+                                          observed: [frame.minX, frame.minY, frame.width, frame.height],
+                                          kind: action.kind, mode: context.mode, window: window)
+                }
+                if let field {
+                    let frame = AXTreeCrawler.frameAttribute(field) ?? .zero
+                    return self.coverHold(field, role: field.string(kAXRoleAttribute),
+                                          observed: [frame.minX, frame.minY, frame.width, frame.height],
+                                          kind: action.kind, mode: context.mode, window: window)
+                }
+                return self.applyPinnedStale() ? .refused("Observed layout changed", refresh: true) : nil
+            },
+            write: {
                 opening.freezeBeforeWrite()
                 if let command { return command.pressOnce() }
                 // Always release the key, even if Stop arrives in between.
@@ -4535,7 +4556,12 @@ public final class DesktopActionExecutor {
                       let frame = AXTreeCrawler.frameAttribute(row) else { return false }
                 return snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height]
             }, recheck: { decision }, ready: context.stillCurrent,
-            grounded: { context.owns(row) && context.owns(list) && context.grounded() }, write: {
+            grounded: { context.owns(row) && context.owns(list) && context.grounded() },
+            precommit: {
+                self.coverHold(row, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
+                               mode: context.mode, window: window)
+            },
+            write: {
                 AXUIElementSetAttributeValue(list, kAXSelectedRowsAttribute as CFString, [row] as CFArray) == .success
                     ? .delivered : .unknown
             }, effect: { [self] in
@@ -4589,7 +4615,12 @@ public final class DesktopActionExecutor {
             current: { unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: control) },
             ready: context.stillCurrent, requireVerification: !generalActions,
-            grounded: { context.owns(control) && context.grounded() }, write: { [self] in
+            grounded: { context.owns(control) && context.grounded() },
+            precommit: {
+                self.coverHold(control, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
+                               mode: context.mode, window: window)
+            },
+            write: { [self] in
                 @MainActor func close(_ menu: AXUIElement, _ reason: String) -> GeneralAction.Delivery {
                     guard !Task.isCancelled, controlsMenuCurrent(context, menu: menu),
                           let permit = action.permit, permit.expiresAt > Date().timeIntervalSince1970,
