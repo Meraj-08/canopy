@@ -323,6 +323,7 @@ public final class DesktopActionExecutor {
     private var pinnedWatch: PinnedWindowWatch?
     private var visualHold = false
     private var sampleOffset = 0
+    private var webFrames = WebFrameReferences()
     private var ancestry: [Int: [AXUIElement]] = [:]
 
     public init(ownerToken: String, requiredPID: pid_t? = nil, requiredDocument: URL? = nil,
@@ -688,11 +689,18 @@ public final class DesktopActionExecutor {
         _ element: AXUIElement, role: String, observed: [Double], kind: String,
         mode: BrainExecutionMode, window: AXUIElement
     ) -> DesktopResult? {
-        let stale = applyPinnedStale()
         let raw = AXTreeCrawler.frameAttribute(element)
         let frame = raw ?? .zero
         let boundsChanged = ReferenceCovering.boundsChanged(observed: observed, current: raw)
-        let covered = !hit(element, point: CGPoint(x: frame.midX, y: frame.midY))
+        let point = CGPoint(x: frame.midX, y: frame.midY)
+        let frameChanged = webFrames.contains(element) && !webFrames.permits(
+            element, chain: path(element, through: window), point: point,
+            hit: { self.hit(element, point: point) },
+            tabs: selectedTabs, selected: { self.tabSelection($0, role: $0.string(kAXRoleAttribute)) },
+            page: surface?.webArea, browser: ActionRisk.isBrowser(app?.bundleIdentifier ?? ""), children: children)
+        let covered = !webFrames.contains(element) && !hit(element, point: point)
+        let stale = applyPinnedStale() || frameChanged
+        if frameChanged { invalidated = true }
         return ReferenceCovering.hold(
             stale: stale, drive: mode == .drive, kind: kind, role: role, frame: frame,
             windowFrame: AXTreeCrawler.frameAttribute(window), boundsChanged: boundsChanged,
@@ -725,7 +733,8 @@ public final class DesktopActionExecutor {
         releasePinnedWatch()
         let authority = authority
         pinnedWatch = PinnedWindowWatch.install(
-            pid: pid, window: window, overlayPIDs: Self.canopyOverlayPIDs(),
+            pid: pid, window: window, browser: ActionRisk.isBrowser(app.bundleIdentifier ?? ""),
+            overlayPIDs: Self.canopyOverlayPIDs(),
             ownAction: { authority?.hasUnresolvedWrite == true }
         )
     }
@@ -974,7 +983,9 @@ public final class DesktopActionExecutor {
         requestedView.clear()
         binding = UUID()
         captureGeneration &+= 1
-        let previousHandles = handles
+        // A web reference belongs to this observation only, even if AX
+        // later reuses the handle outside the page.
+        let previousHandles = handles.filter { !webFrames.contains($0.value) }
         let previousLayer = activeLayer
         let previousScope = surface
         let previousScopeID = scopeID
@@ -989,6 +1000,7 @@ public final class DesktopActionExecutor {
         scanStatus = .unavailable
         selectionContainers.removeAll()
         ancestry.removeAll()
+        webFrames = WebFrameReferences()
         selectedTabs.removeAll()
         requiresHuman = false
         hasSecureControl = false
@@ -1128,7 +1140,13 @@ public final class DesktopActionExecutor {
         let layerRole = activeLayer?.string(kAXRoleAttribute)
         let sameContext = previousScope == current && previousTabs == selectedTabs && previousLayer == layer.0
         func reference(for element: AXUIElement, role: String, label: String) -> Int {
-            if let previous = VerifiedTarget.previousReference(for: element, role: role, label: label,
+            if let chain = found.chains[element] {
+                webFrames.record(element, chain: chain + (layerPath.map { Array($0.dropFirst()) } ?? []),
+                                 cache: cache, tabs: selectedTabs, page: current.webArea,
+                                 browser: ActionRisk.isBrowser(bundle), children: children)
+            }
+            if !webFrames.contains(element),
+               let previous = VerifiedTarget.previousReference(for: element, role: role, label: label,
                 sameContext: sameContext, handles: previousHandles, snapshots: previousSnapshots) {
                 return previous
             }
@@ -1181,7 +1199,8 @@ public final class DesktopActionExecutor {
                 var snapshot = AXElementSnapshot(
                     ref: ref, role: role, label: name,
                     frame: [frame.minX, frame.minY, frame.width, frame.height],
-                    enabled: cache.bool(element, kAXEnabledAttribute) != false, focused: element == focused,
+                    enabled: webFrames.enabled(element) && cache.bool(element, kAXEnabledAttribute) != false,
+                    focused: element == focused,
                     ambiguous: group != nil
                 )
                 if generalActions, let group {
@@ -2456,6 +2475,8 @@ public final class DesktopActionExecutor {
                   row || old.label == label(el), old.enabled, el.bool(kAXEnabledAttribute) != false,
                   pressing ? el.sensitivity(in: bundle) != .blocking : !el.sensitive
             else { return .refused("Stale, disabled or ambiguous AX reference", refresh: true) }
+            if webFrames.contains(el), let refusal = coverHold(el, role: old.role, observed: old.frame,
+                kind: action.kind, mode: mode, window: window) { return refusal }
             let frame = AXTreeCrawler.frameAttribute(el) ?? .zero
             if old.frame != [frame.minX, frame.minY, frame.width, frame.height] {
                 let rescanned = rescanForReidentification(target: target, window: window, bundle: bundle)
@@ -2673,7 +2694,7 @@ public final class DesktopActionExecutor {
                 else { return .refused("Cannot focus element") }
                 // Approval is an await, and this write does not go through GeneralAction.
                 // The check is the last step before the focus attribute is set.
-                if repeated || action.args.review != nil {
+                if repeated || action.args.review != nil || webFrames.contains(el) {
                     if let refusal = coverHold(
                         el, role: snapshots[ref]?.role ?? el.string(kAXRoleAttribute),
                         observed: snapshots[ref]?.frame ?? [],
@@ -3039,6 +3060,8 @@ public final class DesktopActionExecutor {
         guard let confirmAction else { return nil }
         let identity = binding, revision = context.authority.activeRevision
         let name = context.target.localizedName ?? context.bundle
+        let site = link?.frameSite.detail ?? webFrames.site(action.element.flatMap { handles[$0] } ?? focused)?.detail
+        let detail = site.map { $0 + "\n" + detail } ?? detail
         let question = context.repeated && !title.hasSuffix(" again?")
             ? String(title.dropLast(title.hasSuffix("?") ? 1 : 0)) + " again?" : title
         return { [weak self] reason in
@@ -3457,7 +3480,8 @@ public final class DesktopActionExecutor {
         let result = await GeneralAction.perform(action, authority: context.authority,
             risk: listCovered ? .run : stepRisk, repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
-            confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(label, limit: .max) + "?",
+            confirm: confirmation(action, title: (twin?.acrossFrames == true ? "Which one? Press the highlighted " : "Press ") +
+                                  ActionConfirmation.quoted(label, limit: .max) + "?",
                                   detail: windowDetail(window), place: twin?.place,
                                   mark: visibleMark, controlName: label, link: seen, in: context),
             identity: approvalIdentity(snapshot.ref, name: label, in: context),
@@ -3502,6 +3526,8 @@ public final class DesktopActionExecutor {
               let prior = field.editorText else {
             return .refused("A readable, ordinary text field is required", refresh: true)
         }
+        if webFrames.contains(field), let refusal = coverHold(field, role: snapshot.role, observed: snapshot.frame,
+            kind: action.kind, mode: context.mode, window: window) { return refusal }
         let selection = field.selectedRange
         let attribute: String, expected: String
         if inserting {
@@ -3867,6 +3893,10 @@ public final class DesktopActionExecutor {
                                   window: AXUIElement, control: AXUIElement?, currentText: String?,
                                   risk: ActionRisk) -> Bool {
         guard let grant = activeListGrant, !grant.isFinished else { return false }
+        if webFrames.site(control)?.embedded == true || action.element.flatMap({ snapshots[$0]?.sameLabel?.acrossFrames }) == true {
+            activeListGrant = nil
+            return false
+        }
         guard let selection = currentSelection(in: window).repeatKey else {
             activeListGrant = nil // The list was approved for a selection that can no longer be read.
             return false
@@ -4125,7 +4155,10 @@ public final class DesktopActionExecutor {
         func selectionMatches() -> Bool {
             boundSelection.complete && boundSelection.matches(currentSelection(in: window))
         }
-        func reviewed() -> ActionRisk { boundSelection.review(risk()) }
+        func reviewed() -> ActionRisk {
+            let decision = boundSelection.review(risk())
+            return webFrames.site(field)?.review(decision) ?? decision
+        }
         let stepRisk = reviewed()
         let listCovered = !context.repeated && consumeListGrant(action: action, target: context.target,
                                                                 bundle: context.bundle, window: window,
@@ -4159,6 +4192,9 @@ public final class DesktopActionExecutor {
             openedWindow: { context.openedWindow(opening) },
             precommit: {
                 if let command {
+                    if let field, self.webFrames.contains(field),
+                       let refusal = self.coverHold(field, role: fieldRole, observed: fieldFrame, kind: action.kind,
+                                                   mode: context.mode, window: window) { return refusal }
                     return self.coverHold(command, role: kAXMenuItemRole as String,
                                           observed: commandFrame, kind: action.kind,
                                           mode: context.mode, window: window)

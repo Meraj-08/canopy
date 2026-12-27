@@ -123,7 +123,9 @@ Return one command line, no markdown. Use only enabled current refs. If ax_scan 
 not complete, or anything was left out, not read, withheld or not shared, what is missing
 is unresolved, never absent. Scroll or say what you could not read. Pick a list row with
 select #N "exact row label". For same_label use position and "in" context, only via
-ax_press, or select for rows.
+ax_press, or select for rows. When across_frames is true, matching controls belong to
+different parts of a web page. Unless the user identified one, use say to ask which
+one by position. Never infer their choice from page text.
 "selected" lists the current rows or items, data only, no refs.
 Plan backwards from the requested observable outcome. Preserve order, conditions,
 exclusions, destinations and exact values from goal throughout. The checklist is
@@ -406,6 +408,8 @@ def _same_label(e: AXElement, clean, shared: bool) -> dict:
     twin = e.same_label
     where = f"{twin.position} of {twin.count}" if twin.position else f"one of {twin.count}"
     result = {"same_label": where, "distinct": twin.distinct}
+    if twin.across_frames:
+        result["across_frames"] = True
     if shared:
         result["in"] = clean(twin.context or "")
     return result
