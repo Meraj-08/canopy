@@ -26,11 +26,30 @@ package struct VoiceSegment: Equatable, Sendable {
     }
 }
 
+/// Opaque to the speech recognizer. The app compares identities locally.
+package protocol VoicePointerWitness: Sendable {
+    func matches(_ other: any VoicePointerWitness) -> Bool
+}
+
 package struct VoicePointer: Equatable, Sendable {
     package let point: CGPoint
     package let display: CGDirectDisplayID
     package let window: CGWindowID
     package let pid: pid_t
+    package var witness: (any VoicePointerWitness)?
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.point == rhs.point && lhs.sameTarget(rhs)
+    }
+
+    fileprivate func sameTarget(_ other: Self) -> Bool {
+        guard pid == other.pid, window == other.window, display == other.display else { return false }
+        switch (witness, other.witness) {
+        case (nil, nil): return true
+        case let (a?, b?): return a.matches(b)
+        default: return false
+        }
+    }
 
     package init(point: CGPoint, display: CGDirectDisplayID, window: CGWindowID, pid: pid_t) {
         self.point = point
@@ -92,7 +111,7 @@ package struct VoiceTake {
         var previous = history[index].time
         for sample in history[index...].prefix(while: { $0.time <= end }) {
             guard sample.time - previous <= 0.12, let p = sample.pointer,
-                  p.pid == anchor.pid, p.window == anchor.window, p.display == anchor.display,
+                  p.sameTarget(anchor),
                   hypot(p.point.x - anchor.point.x, p.point.y - anchor.point.y) <= 4 else { return nil }
             previous = sample.time
         }
