@@ -345,9 +345,9 @@ extension LiveSessionController {
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
                   correctionPhase == .idle, !Task.isCancelled else { return }
-            if localGoal, !executor.hasSensitiveContent, !executor.captureHeld,
+            if !executor.hasSensitiveContent, !executor.captureHeld,
                actionTarget == boundTarget, boundTarget?.window != nil, targetIsCurrent {
-                recordDeliveredAnswerObservation(result, kind: action.kind)
+                recordDeliveredAnswerObservation(result, for: action)
             }
             startContinuousVision(on: conn)
             visionPump?.noteActionCompleted()

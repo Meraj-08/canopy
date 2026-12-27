@@ -79,6 +79,7 @@ struct AnswerProvenanceSessionTests {
         let session = LiveSessionController(foreground: { nil })
         session.activeMode = .drive
         try #require(session.beginTurn(goal: "Check the fixture", target: nil, mode: .drive))
+        session.beginHandoffProgress(goal: "Check the fixture", mode: .drive)
         session.isRunning = true
         session.taskStarted = true
         if includeNotes { session.markAppNotesAttached(to: session.currentTurn, appName: "Fixture") }
@@ -87,7 +88,7 @@ struct AnswerProvenanceSessionTests {
                                     certainty: native.dispatchCertainty)
         session.recordActionProgress(id: "check", kind: "verify", verified: native.verified,
                                      certainty: native.dispatchCertainty, evidence: native.evidence, message: native.message)
-        session.recordDeliveredAnswerObservation(native, kind: "verify", at: recordedAt)
+        session.recordDeliveredAnswerObservation(native, for: try fixtureAction("verify"), at: recordedAt)
         await session.handleServerEvent(.plannerResult(status: "completed", summary: "The result was checked."))
         try #require(session.submitCommand(sourceQuestion, mode: .drive, notes: nil))
         #expect(session.statusLine.contains("included your saved app notes") == includeNotes)
@@ -100,15 +101,50 @@ struct AnswerProvenanceSessionTests {
         let session = LiveSessionController(foreground: { nil })
         session.activeMode = .background
         try #require(session.beginTurn(goal: "Maximize the fixture", target: nil, mode: .background))
+        session.beginHandoffProgress(goal: "Maximize the fixture", mode: .background)
         session.isRunning = true
         session.taskStarted = true
-        session.recordDeliveredAnswerObservation(.success("Synthetic frame change"), kind: "maximize", at: recordedAt)
+        session.recordDeliveredAnswerObservation(.success("Synthetic frame change"),
+                                                 for: try fixtureAction("maximize"), at: recordedAt)
         await session.handleServerEvent(.instantReply("Maximized the fixture."))
         session.draft.load("What’s your source?")
         try #require(session.submitDraft())
         #expect(session.statusLine.contains("verified a result in the app"))
         #expect(!session.statusLine.contains("Synthetic frame change"))
         #expect(session.connection == nil && session.grant == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func localUndoExplainsOnlyAVerifiedRestoration(_ verified: Bool) async throws {
+        let session = LiveSessionController(foreground: { nil })
+        session.activeMode = .background
+        try #require(session.beginTurn(goal: "Undo window placement", target: nil, mode: .background))
+        session.beginHandoffProgress(goal: "", mode: .background)
+        session.isRunning = true
+        session.taskStarted = true
+
+        let unrelatedMove = try fixtureAction("move_window", position: "left")
+        session.recordDeliveredAnswerObservation(.success("Synthetic placement"), for: unrelatedMove, at: recordedAt)
+        #expect(session.currentTurn?.observationVerifiedAt == nil)
+
+        let undo = try fixtureAction("move_window", position: "undo")
+        let receipt: DesktopResult = verified ? .success("Synthetic restoration") : .dispatched("Sent", changed: true)
+        session.recordDeliveredAnswerObservation(receipt, for: undo, at: recordedAt)
+        #expect(session.currentTurn?.observationVerifiedAt == (verified ? recordedAt : nil))
+        await session.handleServerEvent(.taskUpdated(status: verified ? "verified" : "dispatched",
+                                                    summary: verified ? "Original window placement restored" : "Sent"))
+        try #require(session.submitCommand(sourceQuestion, mode: .background, notes: nil))
+        #expect(session.statusLine.contains("verified a result in the app") == verified)
+        #expect(!session.statusLine.contains("Synthetic restoration"))
+        #expect(session.lastGoalText.isEmpty && session.connection == nil && session.grant == nil)
+    }
+
+    private func fixtureAction(_ kind: String, position: String? = nil) throws -> DesktopAction {
+        var args = [String: String]()
+        args["position"] = position
+        let wire: [String: Any] = ["cmd_id": "fixture", "kind": kind, "args": args]
+        let data = try JSONSerialization.data(withJSONObject: wire)
+        return try JSONDecoder().decode(DesktopAction.self, from: data)
     }
 
     @Test func falseVerificationAndUnresolvedEffectsStayUnknown() async throws {

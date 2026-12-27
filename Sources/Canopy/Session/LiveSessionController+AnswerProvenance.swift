@@ -3,10 +3,14 @@ import Foundation
 
 extension LiveSessionController {
     /// The caller has delivered the native result and rechecked the same window.
-    func recordDeliveredAnswerObservation(_ result: DesktopResult, kind: String, at date: Date = .now) {
+    func recordDeliveredAnswerObservation(_ result: DesktopResult, for action: DesktopAction, at date: Date = .now) {
+        // The local Undo button does not start a handoff. The native executor
+        // verifies its inverse against the original window placement.
+        let undoesPlacement = action.kind == "move_window" && action.args.position == "undo"
         guard taskStarted, activeMode == .drive || activeMode == .background,
-              !external, !conversations.isPrivate, lesson == nil, lessonResume == nil else { return }
-        currentTurn?.recordVerifiedObservation(result, kind: kind, at: date)
+              !external, !conversations.isPrivate, lesson == nil, lessonResume == nil,
+              !lastGoalText.isEmpty || undoesPlacement else { return }
+        currentTurn?.recordVerifiedObservation(result, kind: action.kind, at: date)
     }
 
     func routeAnswerProvenance(_ text: String) -> Bool? {
