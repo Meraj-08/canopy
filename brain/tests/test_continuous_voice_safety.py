@@ -147,7 +147,8 @@ class TestContinuousVoiceSafety(VoiceSessionFixture):
         self.assertEqual(action["kind"], "type")
         self.assertEqual(action["args"], {"text": literal})
         self.assertEqual(action["permit"]["target_app"], self.app)
-        self.submit("ax.elements", cmd_id=action["cmd_id"], active_app=self.app, elements=[self.editor])
+        self.submit("ax.elements", cmd_id=action["cmd_id"], active_app=self.app,
+                    scope_id=self.scope, elements=[self.editor])
         self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX readback")
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
         await self.read("budget.update")

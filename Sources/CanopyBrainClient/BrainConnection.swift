@@ -658,9 +658,11 @@ public actor BrainConnection {
         trackReservations: Bool = false,
         liveView: Bool = false,
         localPlanner: Bool = false,
-        revokedTasks: Set<UUID> = []
+        revokedTasks: Set<UUID> = [],
+        privateHistory: Bool = false,
+        historyControls: Bool = false
     ) async throws {
-        let payload = try sessionCreatePayload(
+        var payload = try sessionCreatePayload(
             mode: mode, targetApp: targetApp, scopedBackground: scopedBackground,
             driveConsent: driveConsent, confirmations: confirmations, reportTaskStarts: reportTaskStarts,
             refreshVoice: refreshVoice, productionE2EEvidence: productionE2EEvidence, lessons: lessons,
@@ -669,6 +671,8 @@ public actor BrainConnection {
             integrationMode: integrationMode, expectedRouteDigest: expectedRouteDigest,
             expectedProviders: expectedProviders, writtenHintOnly: writtenHintOnly,
             trackReservations: trackReservations, liveView: liveView, localPlanner: localPlanner, revokedTasks: revokedTasks)
+        if privateHistory { payload["private_history"] = true }
+        if historyControls { payload["history_controls"] = true }
         let requested = payload["capabilities"] as? [String] ?? []
         let requestGeneral = requested.contains("act.general.v1")
         let requestVision = requested.contains(Self.continuousVision)
@@ -694,6 +698,9 @@ public actor BrainConnection {
                   case .sessionCreated(let id) = BrainServerEvent.parse(jsonString: response),
                   !id.isEmpty, id != "unknown"
             else { throw BrainProtocolError.invalidEnvelope("Brain rejected session") }
+            if privateHistory && data["private_history"] as? Bool != true {
+                throw BrainProtocolError.invalidEnvelope("Brain couldn’t confirm private mode.")
+            }
             if reportTaskStarts, (object["session"] as? String != id || data["mode"] as? String != mode.rawValue ||
                 (data["capabilities"] as? [String])?.contains("task.started") != true) {
                 throw BrainProtocolError.invalidEnvelope("Restart Canopy Brain to enable task tracking")
@@ -788,9 +795,14 @@ public actor BrainConnection {
         return checked
     }
 
+    package func checkedHistory(_ token: UUID) async throws {
+        try await sendEnvelope(type: "history.checked", data: ["token": token.uuidString.lowercased()])
+    }
+
     /// Streams decoded text & binary server events until the WebSocket disconnects.
     /// `immediate` receives what a live view needs during a native action, which the ordered consumer waits for.
     public func eventStream(
+        onHistory: (@MainActor @Sendable (HistoryCheck) -> Void)? = nil,
         onPause: (@Sendable () async -> Void)? = nil,
         immediate: (@Sendable (BrainServerEvent) async -> Void)? = nil,
         onStroke: (@MainActor @Sendable (String, UInt32, String?) -> Void)? = nil
@@ -810,6 +822,10 @@ public actor BrainConnection {
                         let message = try await ws.receive()
                         switch message {
                         case .string(let text):
+                            if let onHistory, let notice = HistoryCheck(wire: text, session: sessionID) {
+                                await onHistory(notice)
+                                continue
+                            }
                             if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
                                 if case .sessionCreated = event { continue }
                                 if case .assistantPartial = event, !supportsReplyStream { continue }

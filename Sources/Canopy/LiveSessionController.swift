@@ -456,6 +456,7 @@ final class LiveSessionController: ObservableObject {
             progressPrivate == conversations.isPrivate && (isRunning || pausedTask != nil)
     }
 
+    @Published var historyCheck: HistoryCheck?
     @Published var statusLine: String = "Ready"
     @Published var spentUSD: Double = 0.0
     // A reconnect after a cap reduction must not reset already charged usage.

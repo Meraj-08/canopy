@@ -70,15 +70,18 @@ class VisionFixture(unittest.IsolatedAsyncioTestCase):
         self.arrived, self.release = asyncio.Event(), asyncio.Event()
         self.release.set()
         self.during = AsyncMock()
-        self.server = CanopyBrainServer(
-            providers=[parse_provider_spec("anthropic:claude-sonnet-5-6")], owner_token=TOKEN, action_timeout=3,
-            transport=httpx.MockTransport(self.model))
+        self.server = self.new_server()
         self.socket = Socket()
         self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
         self.addAsyncCleanup(self.close)
         self.generation = 1
         # The rate limit has its own test.
         self.enterContext(patch("canopy_brain.capture.vision.MIN_INTERVAL_S", 0))
+
+    def new_server(self):
+        return CanopyBrainServer(
+            providers=[parse_provider_spec("anthropic:claude-sonnet-5-6")], owner_token=TOKEN, action_timeout=3,
+            transport=httpx.MockTransport(self.model))
 
     async def close(self):
         self.release.set()
@@ -309,7 +312,8 @@ class LaterFramesReachTheModel(VisionFixture):
                     if self.bodies:
                         self.socket.inbox.put_nowait(None)
                         await self.handler
-                        self.server.nonces.clear()
+                        # Each independent scenario leaves an unresolved write.
+                        self.server = self.new_server()
                         self.socket, self.generation, self.bodies = Socket(), 1, []
                         self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
                     await self.connect(capabilities)

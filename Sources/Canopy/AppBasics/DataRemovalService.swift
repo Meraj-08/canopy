@@ -388,6 +388,7 @@ final class DataRemovalService: ObservableObject {
             scan = ConversationScanResult(regularFiles: [], skippedUnsafeFiles: 0)
         }
 
+        try BrainHistory.clear(beside: store.conversationsDirectory)
         var conversationRemoved = 0
         if let conversationsFD {
             for name in scan.regularFiles {

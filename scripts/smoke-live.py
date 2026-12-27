@@ -35,13 +35,12 @@ async def exercise(runner: Path, scenario: str) -> int:
     import websockets
     from canopy_brain.server import CanopyBrainServer
 
-    token = secrets.token_hex(32)
-    brain = CanopyBrainServer(owner_token=token, local_only=True)
-    async with websockets.serve(brain.handle_connection, "127.0.0.1", 0) as listener:
-        port = listener.sockets[0].getsockname()[1]
-        # Each synthetic write ends without readback and fences that session.
-        # Run each case in a disposable connection to the same local server.
-        for case in (f"{scenario}-en", f"{scenario}-hi"):
+    # Each case intentionally loses readback. Its fence survives reconnects.
+    for case in (f"{scenario}-en", f"{scenario}-hi"):
+        token = secrets.token_hex(32)
+        brain = CanopyBrainServer(owner_token=token, local_only=True)
+        async with websockets.serve(brain.handle_connection, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
             child = await asyncio.create_subprocess_exec(
                 runner, str(port), case,
                 env={"CANOPY_OWNER_TOKEN": token},
@@ -54,7 +53,7 @@ async def exercise(runner: Path, scenario: str) -> int:
                     await child.wait()
             if code:
                 return code
-        return 0
+    return 0
 
 
 def main() -> int:

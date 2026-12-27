@@ -5,6 +5,7 @@ import asyncio
 import json
 import re
 import shlex
+import sqlite3
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -27,7 +28,7 @@ from .task_progress import (account, fingerprint, input_identity, matching_input
                             repeats, target_changed, target_context, unconditional_sequence)
 from .guardrails import PrivacyShieldScrubber, PromptInjectionGuard, normalize_obfuscated_text
 from .instant import APP_ALIASES, open_conflicts_with_request
-from .protocol import AXElement
+from .protocol import AXElement, ExecutionMode
 from .providers import (
     BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter, ModelUnavailableError, PriceUnknownError,
 )
@@ -220,6 +221,28 @@ _READ_ONLY_QUESTION = re.compile(
     r"|show me search|where are (?:the )?settings|where are the failed (?:pull request notifications|pr emails)"
     r"|find failed pr (?:emails|notifications))[?!.]?", re.ASCII | re.IGNORECASE,
 )
+
+
+def reconcile_readback(session: BrainSession, data: dict) -> bool:
+    """Only the Mac can compare the original selection and exact replacement.
+
+    Never infer success or non-delivery from a visible substring, missing Mail
+    row or a changed canvas. A readback is settlement, never a resume grant.
+    """
+    if (not session.journal or session.pending_effect or session.mode != ExecutionMode.DRIVE
+            or not session.safety.drive_consent or data.get("verified") is not True
+            or not all(isinstance(data.get(k), str) and data[k] for k in ("cmd_id", "target_app", "scope_id"))
+            or type(data.get("editor_ref")) is not int
+            or ("window_id" in data and type(data["window_id"]) is not int)
+            or set(data) - {"cmd_id", "target_app", "scope_id", "editor_ref", "window_id", "verified"}
+            or session.target_app and data["target_app"] != session.target_app):
+        return False
+    try:
+        return session.journal.reconcile_edit(
+            data["cmd_id"], data["target_app"], (data["scope_id"], f"{data.get('window_id')}:{data['editor_ref']}"),
+        )
+    except (OSError, sqlite3.Error, ValueError):
+        return False
 
 
 def local_question(session: BrainSession, goal: str) -> bool:
