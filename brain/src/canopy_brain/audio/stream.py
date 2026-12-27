@@ -180,6 +180,9 @@ class VoiceInput:
         self._discard = False
         self._quiet_frames = 0
         self._last_seq: int | None = None
+        # Original microphone packet numbers, excluding the trailing silence
+        # and any later packets received while recognition was running.
+        self.speech_packets: tuple[int, int] | None = None
         self._enabled = False
         self._language = "auto"
         self._dictating = False
@@ -362,6 +365,7 @@ class VoiceInput:
                 self._discard = False
             return
         if result.speech_started:
+            self.speech_packets = (self._last_seq, self._last_seq) if self._last_seq is not None else None
             self._epoch += 1
             if self._recognition is not None and not self._recognition.cancelling():
                 self._recognition.cancel()
@@ -386,6 +390,8 @@ class VoiceInput:
             else:
                 self._utterance.extend(frame)
                 if result.is_voiced:
+                    if self.speech_packets and self._last_seq is not None:
+                        self.speech_packets = (self.speech_packets[0], self._last_seq)
                     self._voiced_energy += result.rms ** 2
                     self._voiced_frames += 1
                     self._pause_frames = 0

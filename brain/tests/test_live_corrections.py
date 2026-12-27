@@ -26,6 +26,31 @@ class TestLiveCorrections(VoiceSessionFixture):
         await self.read("task.started")
         return (await self.read("task.progress")).data["id"]
 
+    async def test_pause_final_identifies_speech_even_after_trailing_silence(self):
+        async def pending(**kw):
+            await asyncio.Future()
+
+        self.submit("live.start", **request(), live_corrections=True, correction_sequences=True)
+        await self.read("live.state")
+        token = await self.start_blocked_plan(pending)
+        self.submit("task.pause")
+        await self.read("task.pausing")
+        self.assertEqual((await self.read("task.paused")).data["resume_id"], token)
+        self.stt.canned_text = "Canopy, actually use Saturday"
+        self.feed(1, SPEECH)
+        self.feed(2, SPEECH)
+        self.feed(3, bytes(26 * 960))
+        self.assertEqual((await self.read("live.correction")).data,
+                         {"text": self.stt.canned_text, "first_seq": 1, "last_seq": 2})
+        self.stt.canned_text = ""
+        self.feed(4)
+        self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+        self.assertIn(token, self.server.paused)
+        self.stt.canned_text = "Stop"
+        self.feed(5)
+        self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        self.assertNotIn(token, self.server.paused)
+
     async def test_barge_in_fences_before_final_speech_and_discards_old_turn(self):
         entered = asyncio.Event()
         cancelled = asyncio.Event()

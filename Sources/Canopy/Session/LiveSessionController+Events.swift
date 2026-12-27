@@ -91,12 +91,14 @@ extension LiveSessionController {
             preliminarySpeech.reset()
             completeLiveCorrectionPause(resumeID: resumeID, uncertain: uncertain)
             return
-        case .liveCorrection(let text):
+        case .liveCorrection(let text, let packets):
             preliminarySpeech.cancel(reason: "live_correction")
             responseTiming.finishSpeechUtterance()
             guard isLiveStreaming, correctionPhase == .parked, !correctionFromText,
                   SpokenInterrupt.addressedText(text) != nil || SpokenInterrupt.matches(text) else { return }
-            if handleLiveCorrection(text, mode: activeMode, spoken: true) == .unrecognized {
+            let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection)
+            guard command == .stop || localVoicePause.accepts(packets, resume: command == .resume) else { return }
+            if handleLiveCorrection(text, mode: activeMode, spoken: true) == .unrecognized, pausedTask != nil {
                 statusLine = "Paused. Say Resume or say what to change, starting with Actually or Instead."
             }
             return
@@ -108,8 +110,13 @@ extension LiveSessionController {
             // up. Keep earlier progress, but never switch tasks during drain.
             case .taskProgress(let id, _) where correctionPhase == .draining &&
                 (progressID == nil || progressID == id): break
-            case .voiceStopped, .liveState, .voiceUnavailable, .disconnected, .budgetUpdate,
-                 .voiceFeedback, .liveTranscript, .privacyRedacted: break
+            case .voiceFeedback, .liveTranscript:
+                // Empty/noisy finals and stale previews cannot replace the
+                // checkpoint offer (or an uncertain-write warning).
+                preliminarySpeech.reset()
+                responseTiming.finishSpeechUtterance()
+                return
+            case .voiceStopped, .liveState, .voiceUnavailable, .disconnected, .budgetUpdate, .privacyRedacted: break
             default: return
             }
         }

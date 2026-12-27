@@ -82,7 +82,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case liveTranscript(text: String, isFinal: Bool)
     case taskPausing
     case taskPaused(resumeID: UUID?, uncertain: Bool)
-    case liveCorrection(String)
+    case liveCorrection(String, packets: ClosedRange<UInt32>? = nil)
     case liveReply(LiveReply)
     case liveView(LiveViewReport)
     case strokeTranscript(command: String, sequence: UInt32, final: String?)
@@ -311,7 +311,13 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "live.correction":
             guard expectedSession != nil, let text = data["text"] as? String, !text.isEmpty,
                   text.count <= 2000 else { return nil }
-            return .liveCorrection(text)
+            if data.count == 1 { return .liveCorrection(text) }
+            guard data.count == 3,
+                  let first = data["first_seq"] as? NSNumber, CFGetTypeID(first) != CFBooleanGetTypeID(),
+                  let last = data["last_seq"] as? NSNumber, CFGetTypeID(last) != CFBooleanGetTypeID(),
+                  let start = UInt32(exactly: first), let end = UInt32(exactly: last),
+                  start > 0, end >= start else { return nil }
+            return .liveCorrection(text, packets: start...end)
         case "realtime.reply":
             guard expectedSession != nil else { return nil }
             return LiveReply(wire: data).map { .liveReply($0) }
@@ -1195,6 +1201,7 @@ public actor BrainConnection {
         var data: [String: Any] = ["language_hint": route.language, "voice_route": route.wire]
         if liveCorrections {
             data["live_corrections"] = true
+            data["correction_sequences"] = true
             if strokeRevisions { data["stroke_revisions"] = true }
         }
         if reviewDraft && route.language == "en" && routeHandshake?.localOnly == true {
