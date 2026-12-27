@@ -249,6 +249,7 @@ enum GeneralAction {
                         pace: CursorSpeedPreset = .quick,
                         sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                         confirm: ((String) async -> Bool)?, identity: Identity? = nil,
+                        selectionMatches: () -> Bool = { true }, selectionReady: () -> Bool = { true },
                         current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
                         ready: () -> Bool = { true }, requireVerification: Bool = false,
                         requestDeadline: ContinuousClock.Instant? = nil,
@@ -258,6 +259,8 @@ enum GeneralAction {
         guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite, current() else {
             return .refused("Control changed before the action", refresh: true)
         }
+        let lostSelection = DesktopResult.refused("Check the selection again. Nothing was sent.", refresh: true)
+        guard selectionMatches() else { return lostSelection }
         var decision = risk
         switch action.args.review {
         case nil: break
@@ -294,12 +297,14 @@ enum GeneralAction {
                 if let refusal {
                     return .refused(refusal.message + " Nothing was sent.", refresh: true)
                 }
+                guard selectionMatches() else { return lostSelection }
                 guard stillCurrent else {
                     return .refused("Control changed before the action", refresh: true)
                 }
             }
             asked = true
             guard await confirm(reason) else { return .refused("You did not approve this step.") }
+            guard selectionMatches() else { return lostSelection }
             if let refusal = await identity?.after() {
                 return .refused(refusal.message + " Nothing was sent.")
             }
@@ -326,9 +331,11 @@ enum GeneralAction {
         }
         // The layer scan can take hundreds of milliseconds. Re-read the risk
         // and check focus, label and hit target after it, immediately before commit.
+        guard selectionReady() else { return lostSelection }
         guard ready(), recheck() == risk, current(), grounded() else {
             return .refused("The window changed before the action. Nothing was sent.", refresh: !asked)
         }
+        guard selectionMatches() else { return lostSelection }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
               requestDeadline.map({ .now < $0 }) ?? true,

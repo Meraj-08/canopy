@@ -81,6 +81,8 @@ The planner gets at most 160 controls and rows, chosen by how well their names f
 
 `select #N "exact row name"` replaces the selection in a native list and reads it back twice. It runs without asking only in Finder, Notes, Reminders, Preview and System Settings. Other apps can open or mark an item when it is selected, so there Pip asks first. Rows inside web pages are read as text and cannot be selected.
 
+Before a menu command, shortcut or text edit that depends on the selection, Pip checks the lists in the active window or dialog again. If a list disappears, a new one appears, or the app cannot report what is selected, Pip stops and requests a fresh observation, even after approval. An explicit empty selection is valid. Pip can still compare private or unnamed items by their local Accessibility handles, including items beyond the first 16.
+
 When you approve a press, a choice or an edit on a named control, Canopy reads the window again right before the question and again after your answer. It stops if the control, its neighbours, its window or display changed, or if another name looks the same. If the plan used a picture, a new picture is needed too.
 
 ## What counts as success

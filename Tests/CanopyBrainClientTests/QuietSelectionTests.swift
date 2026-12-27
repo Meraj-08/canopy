@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -120,6 +121,91 @@ struct QuietSelectionTests {
         return found
     }
 
+    @Test func onlyExplicitEmptySelectionCountsAsEmpty() {
+        typealias Reading = SelectionReading<Int>
+        #expect(Reading.selectedItems(role: "AXList") { _ in (.success, []) } == [])
+        #expect(Reading.selectedItems(role: "AXList") { _ in (.success, nil) } == nil)
+        #expect(Reading.selectedItems(role: "AXList") { _ in (.attributeUnsupported, nil) } == nil)
+        #expect(Reading.selectedItems(role: "AXGrid") { key in
+            key == kAXSelectedCellsAttribute ? (.success, [10]) : (.success, [])
+        } == [10])
+        for error in [AXError.noValue, .cannotComplete, .invalidUIElement] {
+            let items = Reading.selectedItems(role: "AXTable") { key in
+                key == kAXSelectedRowsAttribute ? (error, nil) : (.success, [])
+            }
+            #expect(items == nil)
+        }
+        let fallback = Reading.selectedItems(role: "AXOutline") { key in
+            key == kAXSelectedChildrenAttribute ? (.success, [11]) : (.attributeUnsupported, nil)
+        }
+        #expect(fallback == [11])
+    }
+
+    @Test func selectionProofBeforeDispatch() async throws {
+        func dispatch(_ before: SelectionReading<Int>, _ after: SelectionReading<Int>,
+                      late: Bool = false, inventory: () -> Bool = { true }, sends: Bool = false) async throws {
+            var live = before
+            var asked = false
+            var sent = false
+            let gate = LiveExecutionAuthority(mode: .background)
+            try #require(gate.admit(detector: nil))
+            let revision = try #require(gate.activeRevision), expires = Date().timeIntervalSince1970 + 60
+            try #require(gate.beginCommand(revision: revision, expiresAt: expires))
+            let wire: [String: Any] = ["cmd_id": "c1", "kind": "press", "element": 1, "args": [String: String](), "permit": [
+                "permit_id": "p", "session_id": "s", "cmd_id": "c1", "target_app": "a.b", "frame_seq": 0,
+                "issued_at": 0.0, "expires_at": expires, "signature": "x"]]
+            let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+            let result = await GeneralAction.perform(
+                action, authority: gate, risk: .ask("Confirm"), confirm: { _ in
+                    asked = true
+                    if !late { live = after }
+                    return true
+                },
+                selectionMatches: { before.matches(live) }, selectionReady: inventory,
+                current: { true }, recheck: { .ask("Confirm") },
+                grounded: {
+                    if late { live = after }
+                    return true
+                },
+                write: { sent = true; return .delivered }, effect: { .verified("done") }, evidence: "")
+            #expect(asked == before.complete)
+            #expect(sent == sends)
+            if sends {
+                #expect(result.verified)
+            } else {
+                #expect(result.canLookAgain && result.dispatchCertainty == .notSent)
+                #expect(!gate.hasUnresolvedWrite)
+            }
+        }
+        let unknown = reading([(1, nil)])
+        let empty = reading([(1, [])])
+        let unnamed = reading([(1, [10])])
+        let known = reading([(1, [10])], names: [10: "Trip"])
+        let many = reading([(1, Array(0...16))])
+        try await dispatch(unknown, unknown)
+        try await dispatch(unknown, empty)
+        try await dispatch(empty, unknown)
+        try await dispatch(known, unknown, late: true)
+        try await dispatch(unnamed, reading([(1, [11])]))
+        try await dispatch(many, reading([(1, Array(0..<16) + [30])]))
+        try await dispatch(empty, reading([]))
+        try await dispatch(.init(complete: false), .init(complete: false))
+        for valid in [reading([]), empty, known, unnamed, many] {
+            try await dispatch(valid, valid, sends: true)
+        }
+
+        // The original list still answers, but the final layer scan cannot prove the inventory.
+        for (nodes, status) in [([0], AXScanStatus.complete), ([0, 1, 2], .complete),
+                                ([0, 1], .truncated), ([0, 1], .unavailable), ([0, 1, 3], .complete),
+                                ([0, 1], .complete)] {
+            try await dispatch(known, known, inventory: {
+                SelectionReading.covers(.init(nodes: nodes, status: status), expected: [1]) {
+                    [0: "AXWindow", 1: "AXList", 2: "AXOutline"][$0] ?? ""
+                }
+            }, sends: nodes == [0, 1] && status == .complete)
+        }
+    }
+
     @Test func anItemThatCannotBeNamedAsksAndStaysBound() {
         // Item 10 is blank or private, so only its handle is known.
         for names in [[:], [10: ""], [10: " \n"]] {
@@ -150,7 +236,7 @@ struct QuietSelectionTests {
         // The sidebar is unchanged, but another file is selected.
         #expect(first != reading([(100, [1]), (200, [3])], names: names))
         // Nothing was selected, then something was.
-        #expect(reading([(200, [])]) == reading([]) && reading([]).review(.run) == .run)
+        #expect(reading([(200, [])]) != reading([]) && reading([]).review(.run) == .run)
         #expect(reading([(200, [])]) != reading([(200, [2])], names: names))
         // A list that does not answer is not an empty one.
         #expect(reading([(200, nil)]).review(.run).asks && reading([(200, nil)]) != reading([(200, [])]))
