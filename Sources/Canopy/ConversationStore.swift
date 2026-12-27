@@ -471,15 +471,22 @@ final class ConversationStore: ObservableObject {
     }
 
     func recordStep(_ step: ConversationStep, for id: UUID,
-                    operation: TaskProgressNote.Operation? = nil) {
+                    operation: TaskProgressNote.Operation? = nil,
+                    mailArchiveCounts: TaskProgressNote.ArchiveCounts? = nil) {
         let key = Self.text(step.id, limit: 128)
         let summary = Self.text(step.summary, limit: 384)
         guard !key.isEmpty, !summary.isEmpty else { return }
         _ = update(id) { entry in
             var cleaned = ConversationStep(
-                id: key, summary: summary, verification: step.verification, timestamp: step.timestamp
+                id: key, summary: summary, verification: step.verification,
+                timestamp: mailArchiveCounts == nil ? step.timestamp : now()
             )
-            if !isPrivate, let operation { cleaned.taskProgress = .init(operation: operation) }
+            if !isPrivate, let operation {
+                cleaned.taskProgress = .init(operation: operation)
+                if entry.target == "com.apple.mail", entry.mode == BrainExecutionMode.drive.rawValue {
+                    cleaned.taskProgress?.mailArchiveCounts = mailArchiveCounts
+                }
+            }
             if let index = entry.steps.firstIndex(where: { $0.id == key }) {
                 let previous = entry.steps[index].verification
                 guard previous == .pending && step.verification != .pending ||
