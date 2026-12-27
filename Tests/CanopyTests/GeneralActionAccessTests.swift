@@ -347,4 +347,14 @@ struct GeneralActionAccessTests {
             }
         }
     }
+
+    @Test func mailPlanIsShownInFullForOneApproval() throws {
+        let plan = "Account “Work” · Mailbox “Inbox”\nKeep newest 5 of 8. Archive rows 2, 5, 7."
+        let request = ActionConfirmation(app: "Mail", title: "Archive 3 selected messages?",
+                                         detail: plan, reason: "Review the scope.", mailPlan: true)
+        let card = try #require(ApprovalCard.native(request))
+        #expect(card.title == "Allow this Mail step?")
+        #expect(card.details.contains(.text(ApprovalText.exact(plan), title: "Scope and plan")))
+        #expect(card.yes == "Allow once")
+    }
 }

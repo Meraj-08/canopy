@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from itertools import count
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
+from . import mail_workflow as mail
 from .commands import VIEW_COMMAND, Command, CommandKind as K, drags_file
 from .guardrails import PromptInjectionGuard
 from .instant import APP_ALIASES
@@ -319,6 +320,7 @@ _FIXED_EVIDENCE = re.compile(
     r"slider value matched requested percentage|scrollbar moved in requested direction|placement already matched|"
     r"minimized state matched|original window position and size restored|"
     r"position and size matched(?:; Undo unavailable)?|verified a new focused blank unsaved TextEdit document)|"
+    rf"{mail.FIXED_PROOF}|"
     r"Saved document matched exact text|"
     r"Selected the reviewed text without changing the document|Reviewed slider reached \d{1,3}%|"
     r"Calculator display matched the reviewed number|Moved the reviewed item into the reviewed folder|"
@@ -424,7 +426,7 @@ APP_NAMES = {
     "com.apple.Safari": "Safari", "com.google.Chrome": "Google Chrome",
     "com.brave.Browser": "Brave Browser", "com.microsoft.edgemac": "Microsoft Edge",
     "org.mozilla.firefox": "Firefox",
-    "com.apple.finder": "Finder", "com.apple.Notes": "Notes", "com.apple.Preview": "Preview",
+    "com.apple.mail": "Mail", "com.apple.finder": "Finder", "com.apple.Notes": "Notes", "com.apple.Preview": "Preview",
     "com.apple.iCal": "Calendar", "com.apple.Photos": "Photos", "com.apple.Maps": "Maps",
     "com.apple.Music": "Music", "com.apple.freeform": "Freeform", "com.apple.PhotoBooth": "Photo Booth",
     "com.adobe.Photoshop": "Adobe Photoshop", "com.openai.chat": "ChatGPT", "com.openai.codex": "Codex",
@@ -797,6 +799,13 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
 
         named = _NAMED.search(part)
         target = _APPS[named[0]] if named else None
+        if (target or scope or receipts[0]["before"]) == mail.APP:
+            if op := mail.requested_operation(part):
+                keep = mail.requested_keep(_masked_goal(goal)) if op == "archive" else None
+                if not any(r["action"] == "mail" and r["after"] == mail.APP and
+                           mail.proof_matches(op, r["evidence"], keep) for r in remaining):
+                    return False
+                continue
         if _NEW_DOCUMENT.match(part):
             scope = target or scope or "com.apple.TextEdit"
             created = next((r for r in remaining if r["action"] == "new_document"), None)

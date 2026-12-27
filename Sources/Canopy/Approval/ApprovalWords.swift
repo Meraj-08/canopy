@@ -63,6 +63,7 @@ extension ApprovalCard {
         case .type: "Type this here"
         case .steps(let list): "Do these \(list.steps.count) steps"
         case .rename(let old, let new): "Rename \(named(old, "this")) to \(named(new, "an empty name"))"
+        case .mail: "Allow this Mail step"
         case .position: "Click here"
         case .unclear, .password, .request, .checkFirst: "Press " + named(control?.name, "this button")
         }
@@ -73,7 +74,7 @@ extension ApprovalCard {
         let name = ApprovalText.line(app).map(ApprovalText.short)
         let title = ApprovalText.line(window).map(ApprovalText.short)
         switch situation {
-        case .checkFirst: return nil
+        case .mail, .checkFirst: return nil
         case .steps, .request:
             let parts = [name, title].compactMap { $0 }
             return parts.isEmpty ? nil : parts.joined(separator: " · ")
@@ -104,7 +105,7 @@ extension ApprovalCard {
         case .steps(let list): if list.steps.contains(where: \.mayBeSeen) { lines.append(Self.othersMaySee) }
         case .unclear: lines.append("Pip isn’t sure what it does.")
         case .checkFirst: lines.append("An earlier task may have changed something there.")
-        case .rename, .position, .request: break
+        case .rename, .position, .request, .mail: break
         }
         switch situation {
         case .rename(let old?, let new):
@@ -170,6 +171,9 @@ extension ApprovalCard {
         case .rename(let old, let new):
             add("Name now", old)
             add("New name", new)
+        case .mail(let step, let plan):
+            add("Mail", step)
+            rest = [.text(ApprovalText.exact(plan), title: "Scope and plan")]
         case .position(let picture): rest = [.picture(picture)]
         case .request(let agent, let text, let mode):
             addIfLong("From", agent)
