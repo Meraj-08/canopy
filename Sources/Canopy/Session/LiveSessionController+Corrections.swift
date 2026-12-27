@@ -20,14 +20,31 @@ struct LiveCorrectionDraft {
 enum LiveCorrectionCommand: Equatable {
     case stop, pause, resume, revise(String)
 
+    private static let pauses = ["pause", "pause here", "pause the task", "hold on", "wait", "wait a moment"]
+    private static let resumes = ["resume", "resume the task", "continue", "keep going"]
+
+    private static func phrase(_ text: String) -> String {
+        text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
+    }
+
     init?(_ text: String, recognizesCorrection: (String) -> Bool) {
         let addressed = SpokenInterrupt.addressedText(text) ?? text
         let command = addressed.trimmingCharacters(in: .whitespacesAndNewlines)
-        let phrase = command.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .!?।"))
+        let phrase = Self.phrase(command)
         if SpokenInterrupt.matches(text) { self = .stop }
-        else if ["pause", "pause here", "pause the task", "hold on", "wait a moment"].contains(phrase) { self = .pause }
-        else if ["resume", "resume the task", "continue", "keep going"].contains(phrase) { self = .resume }
-        else if let match = command.firstMatch(of: #/^redirect(?:\s+to\s+|\s*[:,]\s*)(\S.*)$/#.ignoresCase()) {
+        else if Self.pauses.contains(phrase) { self = .pause }
+        else if Self.resumes.contains(phrase) { self = .resume }
+        // Dictation can omit the comma. Require a separator for arbitrary redirects
+        // so a request like "wait for the download" isn't rewritten as a new goal.
+        else if let match = command.firstMatch(of: #/^wait(?:[\s,.:!—-]+(?:(?:actually|instead)[,\s]+)?(?=keep\s+)|\s*[,.:!—-]\s*)(\S.*)$/#.ignoresCase()) {
+            let change = String(match.1)
+            if SpokenInterrupt.matches(change) { self = .stop }
+            else if Self.resumes.contains(Self.phrase(change)) || Self.pauses.contains(Self.phrase(change)) {
+                self = .pause
+            } else {
+                self = .revise(recognizesCorrection(change) ? change : "Instead, " + change)
+            }
+        } else if let match = command.firstMatch(of: #/^redirect(?:\s+to\s+|\s*[:,]\s*)(\S.*)$/#.ignoresCase()) {
             self = .revise("Instead, " + match.1)
         } else if recognizesCorrection(command) {
             self = .revise(command)
@@ -63,6 +80,10 @@ extension LiveSessionController {
             emergencyStop(reason: "Background queue stopped. Review the last app before continuing.")
             return .handled
         }
+        if conversations.isPrivate || progressPrivate {
+            emergencyStop(reason: "Stopped. Start a new request in Private mode.")
+            return .handled
+        }
         switch command {
         case .stop:
             emergencyStop(reason: "Stopped")
@@ -90,7 +111,12 @@ extension LiveSessionController {
             }
             if correctionPhase == .idle, isRunning {
                 guard let conn = connection else {
+                    let replacement = awaitingCorrection ? nil : pendingCorrectionDraft
                     emergencyStop(reason: "Paused before a resumable plan was available.")
+                    if let replacement {
+                        stageLiveCorrectionDraft(replacement, replace: draft.text.isEmpty || draft.text == text)
+                        return .reviewDraft
+                    }
                     return .handled
                 }
                 beginLiveCorrection(on: conn)
@@ -138,6 +164,11 @@ extension LiveSessionController {
 
     func beginLiveCorrection(on conn: BrainConnection) {
         guard connection === conn, correctionPhase == .idle else { return }
+        // Speech onset can arrive before the final transcript or any typed control.
+        guard !conversations.isPrivate, !progressPrivate else {
+            emergencyStop(reason: "Stopped. Start a new request in Private mode.")
+            return
+        }
         authority?.pauseForCorrection()
         clearStreamingReply()
         correctionPhase = .draining

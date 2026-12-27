@@ -94,7 +94,8 @@ extension LiveSessionController {
         case .liveCorrection(let text):
             preliminarySpeech.cancel(reason: "live_correction")
             responseTiming.finishSpeechUtterance()
-            guard isLiveStreaming, correctionPhase == .parked, !correctionFromText else { return }
+            guard isLiveStreaming, correctionPhase == .parked, !correctionFromText,
+                  SpokenInterrupt.addressedText(text) != nil || SpokenInterrupt.matches(text) else { return }
             if handleLiveCorrection(text, mode: activeMode, spoken: true) == .unrecognized {
                 statusLine = "Paused. Say Resume or say what to change, starting with Actually or Instead."
             }
