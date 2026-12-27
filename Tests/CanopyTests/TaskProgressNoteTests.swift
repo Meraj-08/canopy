@@ -15,6 +15,47 @@ struct TaskProgressNoteTests {
                                       target: "example.test", mode: .drive, liveVoice: voice))
     }
 
+    @Test func scopedMailLabelsAndReadOnlyChecksSurviveReopen() throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = ConversationStore(fileURL: url)
+        let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: "Review messages",
+                                                 target: "com.apple.mail", mode: .drive))
+        for kind in ["mail_search", "mail_read", "mail_prepare", "mail_archive"] {
+            turn.pending(id: kind, review: false, kind: "mail")
+            let read = kind == "mail_search" || kind == "mail_read"
+            turn.record(id: kind, kind: kind, result: read ? .inspection("private header") : .success("private scope"))
+        }
+        turn.finish(.completed, summary: "Done")
+        store.close()
+
+        let reopened = ConversationStore(fileURL: url)
+        let entry = try #require(reopened.selectedConversation?.entries.last)
+        let labels = ["Mail Search", "Mail Read", "Mail Prepare", "Mail Archive"]
+        #expect(entry.steps.map(\.summary) == labels)
+        #expect(entry.steps.allSatisfy { $0.verification == .verified })
+        let note = try #require(entry.taskNote)
+        #expect(note.items.map { $0.progress.operation } == [.check, .check, .action, .action])
+        #expect(note.items.map(\.summary) == labels.map { $0 + " verified" })
+        #expect(note.verifiedCount == 4 && note.unresolvedCount == 0)
+    }
+
+    @Test func onlyVerifiedReadOnlyMailKindsCanSucceedWithoutDispatch() throws {
+        let store = ConversationStore(inMemory: true)
+        let turn = try begin(store)
+        for kind in ["mail_search", "mail_read"] {
+            turn.record(id: kind, kind: kind, result: .refused("declined"))
+        }
+        for kind in ["mail_prepare", "mail_archive", "mail", "mail_search_private"] {
+            turn.record(id: kind, kind: kind, verified: true, certainty: .notSent)
+        }
+        turn.finish(.completed, summary: "Done")
+        let entry = try #require(store.selectedConversation?.entries.last)
+        #expect(entry.steps.count == 6 && entry.steps.allSatisfy { $0.verification == .refused })
+        #expect(entry.steps.last?.summary == "Action")
+        #expect(entry.taskNote?.verifiedCount == 0)
+    }
+
     @Test func capabilityNoticeIsHistoryButNeverAnAction() throws {
         let store = ConversationStore(inMemory: true)
         let notice = ConversationStep(id: "limited-drive", summary: "Basic controls only", verification: .refused)

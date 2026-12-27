@@ -86,7 +86,8 @@ final class ConversationTurn {
         if state == .uncertain { uncertainCommands.insert(id) }
         // Neither AX evidence nor action arguments belong in conversation history.
         let recorded: TaskProgressNote.Operation = confirmed && inspection ? .check : operation
-        store.recordStep(ConversationStep(id: id, summary: recorded.rawValue, verification: state),
+        let label = TaskProgressNote.MailStep(kind: kind)?.rawValue ?? recorded.rawValue
+        store.recordStep(ConversationStep(id: id, summary: label, verification: state),
                          for: entryID, operation: recorded)
     }
 
