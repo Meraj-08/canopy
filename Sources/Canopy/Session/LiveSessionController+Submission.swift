@@ -85,6 +85,9 @@ extension LiveSessionController {
             emergencyStop(reason: "Switched to typed input")
         }
         let target = routedTarget ?? foreground()
+        guard acceptsFollowUp(trimmed, target: target, mode: mode,
+                              ordinarySubmission: routedTarget == nil && notes == nil &&
+                                  requiredReviewTarget == nil && resuming == nil) else { return false }
         if let requiredReviewTarget, target != requiredReviewTarget || !voiceDraftPrivacyAllowed {
             statusLine = "Voice suggestion expired. Type a new request."
             return false
@@ -239,6 +242,7 @@ extension LiveSessionController {
 
         let requestedGeneration = generation
         let requestedTurn = currentTurn
+        let reviewedFollowUp = taskView.requiresFollowUpReview
         Task { @MainActor [self, notesRevision = appNotes.revision] in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
             var predicate = "entry.authenticated_route"
@@ -279,6 +283,12 @@ extension LiveSessionController {
                 guard hudVisible != false, boundTarget == target, current, backgroundStepIsCurrent(target) else {
                     throw BrainProtocolError.invalidEnvelope("Target changed before submission")
                 }
+                if reviewedFollowUp {
+                    guard !liveEnabled, !external, !conversations.isPrivate, let target,
+                          executor?.hasSensitiveContent == false, notesSurfaceIsCurrent(target) else {
+                        return emergencyStop(reason: "The reviewed window changed or is sensitive. Check it and ask again.")
+                    }
+                }
                 if localReview && (!voiceDraftPrivacyAllowed || executor?.hasSensitiveContent != false) {
                     throw BrainProtocolError.invalidEnvelope("Voice suggestion context changed")
                 }
@@ -308,7 +318,7 @@ extension LiveSessionController {
                     }
                     try await appNotes.sendTask(
                         trimmed, on: conn,
-                        target: !routed && !localReview && !external && executor?.hasSensitiveContent == false
+                        target: !routed && !localReview && !reviewedFollowUp && !external && executor?.hasSensitiveContent == false
                             ? target : nil,
                         revision: notesRevision, providers: connectedProviders, selection: notes,
                         onlineAllowed: { [weak self] in

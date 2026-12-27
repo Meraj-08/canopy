@@ -96,7 +96,7 @@ struct PanelConnection {
         case .tryAgain:
             if mode == .watch { break }
             if session.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                session.draft.text = session.taskView.request
+                guard session.restoreRequestForRetry() else { break }
             }
             submitReviewed(session.draft.text)
         case .guideInWriting:
