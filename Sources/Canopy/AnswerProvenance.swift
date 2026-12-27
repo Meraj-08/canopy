@@ -21,6 +21,7 @@ struct AnswerProvenance: Equatable {
     static func isQuestion(_ text: String) -> Bool {
         let clean = text.lowercased().replacingOccurrences(of: "’", with: "'")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\h+"#, with: " ", options: .regularExpression)
         return clean.range(
             of: #"^(?:(?:hey )?(?:pip|canopy),? +)?(?:how do you know(?: (?:that|this|it))?|what (?:is|was) your source|(?:what's|whats) your source|where did (?:that|this|it) come from|what did you base (?:that|this|it) on)[?？.]?\z"#,
             options: .regularExpression

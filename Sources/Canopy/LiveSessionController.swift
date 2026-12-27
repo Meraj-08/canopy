@@ -63,6 +63,7 @@ final class LiveSessionController: ObservableObject {
     var historyQueryCalendar: Calendar?
     var historyQueryDay: HistoricalTaskQuery.Day?
     var localMemoryDisplay: AnyCancellable?
+    private var provenanceReloadObserver: AnyCancellable?
     let appNotes: AppNotes
     let reviewedVoice = VoiceSession()
     let voiceChoice: VoiceChoice
@@ -869,6 +870,9 @@ final class LiveSessionController: ObservableObject {
                 self?.emergencyStop(reason: "Screen locked")
             }
         self.conversations.onSelectionChange = { [weak self] in self?.resetConversationContext() }
+        provenanceReloadObserver = self.conversations.didReplaceSelectionOnReload.sink { [weak self] in
+            self?.answerProvenance = AnswerProvenance()
+        }
         if !configuredPairs.isEmpty {
             do {
                 let port = try ensureGoalPort()
