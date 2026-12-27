@@ -324,6 +324,8 @@ extension LiveSessionController {
             statusLine = pendingApproval ?? ""
             companion.transition(to: .confirming, text: statusLine)
             overlayController.clearGuidance()
+            let conversation = currentTurn
+            conversation?.pending(id: review.command.id, review: true, kind: review.command.kind)
             reviewPanel.presentLesson(document: location, step: sample.control.label, effect: effect,
                                       switchMode: false, appName: appName, pointer: { window in
                 self.approvalPointer(detector, window: window)
@@ -335,6 +337,7 @@ extension LiveSessionController {
                     self.guidanceObservationIsCurrent() &&
                     (sample.workflow == .photoshop || executor.nativeLessonControl(ref: sample.control.ref)) &&
                     self.lesson?.approve(review) == true
+                conversation?.recordLessonReview(id: review.command.id, approved: approved, allowed: allowed)
                 self.limitLessonTurn()
                 if allowed { gate.setLessonWaiting(false, detector: self.takeoverDetector) }
                 Task {
