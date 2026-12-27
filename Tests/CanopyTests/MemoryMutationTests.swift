@@ -150,6 +150,29 @@ struct MemoryMutationTests {
         #expect(store.selectedMemory.compactMap(\.fact) == [original, original])
     }
 
+    @Test func panelCorrectionsAndBackgroundQueueCannotConsumeMemoryChanges() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store)
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act, openPip: {}, openHistory: {},
+                                    openSettings: {}, hidePip: {}, closePanel: {})
+        try #require(type(edit, in: session))
+        let confirmation = try #require(session.memoryMutationPreview?.confirmation)
+        session.backgroundWindow = { _ in Issue.record("Unexpected window lookup"); return nil }
+        for command in [edit, forget, confirmation, "cancel memory change", "yes"] {
+            session.draft.editorText.wrappedValue = command
+            session.draft.notice = ""
+            session.queueDraft(UUID())
+            #expect(session.draft.notice.contains("can’t be queued"))
+            #expect(session.backgroundSchedule.steps.isEmpty)
+            _ = panel.perform(.correct(command))
+            #expect(session.draft.text == command && session.pendingCorrection == nil)
+            #expect(session.memoryMutationPreview?.confirmation == confirmation)
+        }
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+        #expect(!session.isRunning && session.currentTurn == nil)
+    }
+
     @Test func planOnlyAndChangedHistoryRefuseWithoutOverwrite() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
