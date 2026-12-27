@@ -141,4 +141,93 @@ struct InterruptRedirectTests {
             #expect(session.conversations.selectedConversation?.entries == history)
         }
     }
+
+    /// Guards against routing regressions across idle, running, and paused states:
+    /// - While idle, ordinary requests and implicit replacement wording must not be hijacked as mid-task corrections.
+    /// - While running or paused, implicit replacement wording and explicit correction leads (including opaque quoted payloads)
+    ///   route as corrections, while quoted/meta commands never trigger controls.
+    @Test func routingTableAcrossIdleRunningAndPausedStates() async throws {
+        struct Case {
+            let text: String
+            let idleMidTaskCorrection: Bool
+            let activeOrPausedControl: Bool
+            let activeCommand: LiveCorrectionCommand?
+        }
+
+        let cases: [Case] = [
+            // Ordinary requests & quoted/meta text: never a control in any state
+            .init(text: "Open Safari", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Move the other window left", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Type \"wait\" in the box", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Type stop here", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Type Wait, keep the latest five", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Wait for the download", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "I’ll resume after lunch", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Darasal aaj mausam accha hai", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "मत रुको", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "\"stop\"", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "\"Actually, type Friday\"", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+
+            // Implicit replacement wording: ordinary while idle, correction only when running or paused
+            .init(text: "Open another tab", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, Open another tab")),
+            .init(text: "Select the next row", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, Select the next row")),
+            .init(text: "use the other document", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, use the other document")),
+            .init(text: "दूसरा टैब खोलो", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, दूसरा टैब खोलो")),
+            .init(text: "agla row select karo", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, agla row select karo")),
+
+            // Explicit correction leads (including opaque quoted payloads): always explicit corrections
+            .init(text: "Actually, type \"Friday\" instead", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"Friday\" instead")),
+            .init(text: "Wait, type \"stop\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"stop\"")),
+            .init(text: "Wait, \"Friday\" type karo", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, \"Friday\" type karo")),
+            .init(text: "रुको, \"शुक्रवार\" लिखो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, \"शुक्रवार\" लिखो")),
+            .init(text: "दरअसल, \"शुक्रवार\" लिखो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("दरअसल, \"शुक्रवार\" लिखो")),
+            .init(text: "wait use the other document", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, use the other document")),
+            .init(text: "नहीं, दूसरा डॉक्यूमेंट यूज़ करो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("नहीं, दूसरा डॉक्यूमेंट यूज़ करो")),
+            .init(text: "रुको दूसरा डॉक्यूमेंट यूज़ करो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, दूसरा डॉक्यूमेंट यूज़ करो")),
+        ]
+
+        // 1. Idle state
+        let idleDomain = "IdleRouting." + UUID().uuidString
+        let idleDefaults = try #require(UserDefaults(suiteName: idleDomain))
+        defer { idleDefaults.removePersistentDomain(forName: idleDomain) }
+        let idleSession = LiveSessionController(defaults: idleDefaults, foreground: { nil },
+                                                conversations: ConversationStore(inMemory: true))
+        idleSession.activeMode = .drive
+        for row in cases {
+            #expect(LiveSessionController.isMidTaskCorrection(row.text) == row.idleMidTaskCorrection, "Idle isMidTaskCorrection mismatch for: \(row.text)")
+            #expect(!idleSession.correctionControlAvailable(row.text), "Idle correctionControlAvailable must be false for: \(row.text)")
+            #expect(idleSession.handleLiveCorrection(row.text, mode: .drive) == .unrecognized, "Idle handleLiveCorrection must be unrecognized for: \(row.text)")
+        }
+
+        // 2. Running state
+        try await running { session, _, _ in
+            for row in cases {
+                #expect(session.correctionControlAvailable(row.text) == row.activeOrPausedControl, "Running correctionControlAvailable mismatch for: \(row.text)")
+                let parsed = LiveCorrectionCommand(row.text, recognizesCorrection: LiveSessionController.isMidTaskCorrection)
+                #expect(parsed == row.activeCommand, "Running LiveCorrectionCommand mismatch for: \(row.text)")
+            }
+        }
+
+        // 3. Paused state
+        #if DEBUG
+        let pausedDomain = "PausedRouting." + UUID().uuidString
+        let pausedDefaults = try #require(UserDefaults(suiteName: pausedDomain))
+        defer { pausedDefaults.removePersistentDomain(forName: pausedDomain) }
+        let pausedSession = LiveSessionController(defaults: pausedDefaults, foreground: { nil },
+                                                  conversations: ConversationStore(inMemory: true))
+        pausedSession.setHUDVisible(true)
+        pausedSession.activeMode = .drive
+        let steps = try JSONDecoder().decode([TaskStep].self, from: Data(
+            #"[{"request":"type \"Thursday\"","condition":"Date entered","done":false}]"#.utf8))
+        pausedSession.seedPausedRequestForTesting(UUID(), steps: steps, correction: nil)
+        for row in cases {
+            #expect(pausedSession.correctionControlAvailable(row.text) == row.activeOrPausedControl, "Paused correctionControlAvailable mismatch for: \(row.text)")
+            if row.activeOrPausedControl {
+                #expect(pausedSession.handleLiveCorrection(row.text, mode: .drive) == .handled, "Paused handleLiveCorrection should handle: \(row.text)")
+            } else {
+                #expect(pausedSession.handleLiveCorrection(row.text, mode: .drive) == .unrecognized, "Paused handleLiveCorrection should ignore: \(row.text)")
+            }
+        }
+        #endif
+    }
 }

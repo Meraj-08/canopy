@@ -239,7 +239,7 @@ package enum CommandIntentParser {
         // Redirect
         if let redirectMatch = text.firstMatch(of: #/^redirect(?:\s+to\s+|\s*[:,]\s*)(\S.*)$/#.ignoresCase()) {
             let tail = String(redirectMatch.1).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tail.isEmpty, !isWrappedInQuotes(tail.lowercased()) {
+            if !tail.isEmpty {
                 return .correction(tail)
             }
         }
@@ -360,7 +360,7 @@ package enum CommandIntentParser {
                 return nil
             }
             var tail = String(text[prefixRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !tail.isEmpty, !isWrappedInQuotes(tail.lowercased()) else { return nil }
+            guard !tail.isEmpty else { return nil }
             let tailLower = tail.lowercased()
             let tailClean = tailLower.trimmingCharacters(in: trailingPunctuation)
             let tailOpaque = containsQuotes(tailLower) || isMetaSpeech(tailLower)
@@ -383,7 +383,7 @@ package enum CommandIntentParser {
             return nil
         }
         var tail = String(text[prefixRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !tail.isEmpty, !isWrappedInQuotes(tail.lowercased()) else { return nil }
+        guard !tail.isEmpty else { return nil }
         let tailLower = tail.lowercased()
         let tailClean = tailLower.trimmingCharacters(in: trailingPunctuation)
 
@@ -424,7 +424,7 @@ package enum CommandIntentParser {
         // "no, <tail>" -> return tail so LiveCorrectionCommand prefixes "Instead, "
         if let noRange = text.range(of: #"^no,\s*"#, options: [.regularExpression, .caseInsensitive]) {
             let tail = String(text[noRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tail.isEmpty, !isWrappedInQuotes(tail.lowercased()) { return tail }
+            if !tail.isEmpty { return tail }
         }
 
         // Explicit lead with comma: "Actually, ...", "Darasal, ...", "दरअसल, ...", "नहीं, ..."

@@ -51,6 +51,8 @@ struct CommandIntentParserTests {
         ("Actually, use Friday", "Actually, use Friday"),
         ("Actually, type \"Friday\" instead", "Actually, type \"Friday\" instead"),
         ("Wait, type \"stop\"", "type \"stop\""),
+        ("Wait, \"Friday\" type karo", "\"Friday\" type karo"),
+        ("रुको, \"शुक्रवार\" लिखो", "\"शुक्रवार\" लिखो"),
         ("दरअसल, \"शुक्रवार\" लिखो", "दरअसल, \"शुक्रवार\" लिखो"),
         ("दरअसल, शुक्रवार वाला कर दो", "दरअसल, शुक्रवार वाला कर दो"),
         ("Darasal, Friday wala kar do", "Darasal, Friday wala kar do"),
