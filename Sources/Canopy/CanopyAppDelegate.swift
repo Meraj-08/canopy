@@ -281,7 +281,7 @@ final class CanopyAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             history.onReuse = { [weak self] text, isPrivate in
                 guard let self else { return }
                 if isPrivate { self.liveSession.conversations.setPrivate(true) }
-                self.liveSession.draft.text = text
+                self.liveSession.draft.load(text)
                 self.assistant.showExpanded()
             }
             let window = makeWindow("History", content: HistoryView(model: history))

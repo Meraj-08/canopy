@@ -304,6 +304,7 @@ final class LiveSessionController: ObservableObject {
         continuity = nil
         guard admitRequest(goal) else { return false }
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
+        taskView.requiresFollowUpReview = !liveVoice && draft.followUpReview != nil
         targetBundle = target?.bundle
         let typed = draft.isTypedSubmission(draft.text) &&
             draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == goal

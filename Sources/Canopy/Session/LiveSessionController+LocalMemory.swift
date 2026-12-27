@@ -7,13 +7,15 @@ extension LiveSessionController {
     /// normal desktop admission on its next, explicit submission.
     static func isLocalMemoryQuery(_ text: String) -> Bool {
         HistoricalTaskQuery(text) != nil || LocalTaskRetrieval.topic(in: text) != nil
-            || LocalCapabilityQuestion(text) != nil
+            || LocalCapabilityQuestion(text) != nil || TaskFollowUp(text) != nil
     }
 
     func requiresLocalMemoryReply(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // An actual paused task owns Resume, including its review requirements.
-        if pausedTask != nil, trimmed.lowercased() == "resume" { return false }
+        // Keep all checkpoint resume commands on the live correction path for review and expiry.
+        if pausedTask != nil, LiveCorrectionCommand(trimmed, recognizesCorrection: Self.isMidTaskCorrection) == .resume {
+            return false
+        }
         return Self.isLocalMemoryQuery(trimmed)
     }
 
@@ -23,7 +25,8 @@ extension LiveSessionController {
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
         if let handled = routeLocalTaskSearch(text, mode: mode, typed: typed) { return handled }
-        return routeLocalCapabilityQuestion(text)
+        if let handled = routeLocalCapabilityQuestion(text) { return handled }
+        return routeTaskFollowUp(text, mode: mode, typed: typed)
     }
 
     private func routeHistoricalTaskQuery(_ text: String) -> Bool? {
