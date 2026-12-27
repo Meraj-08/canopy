@@ -115,10 +115,7 @@ struct InterruptRedirectTests {
             #expect(!gate.commitWrite() && !session.isRunning)
             #expect(session.draft.text == "keep the latest five")
             let history = session.conversations.selectedConversation?.entries
-            // Restart recovery can consume Resume with a local reply even without a checkpoint.
-            if session.sendCommand("Resume", mode: .drive) {
-                #expect(session.taskState == .ended(.reply(session.statusLine)))
-            }
+            #expect(!session.sendCommand("Resume", mode: .drive))
             #expect(!session.isRunning && session.currentTurn == nil && session.connection == nil)
             #expect(session.grant == nil && session.authority == nil && !gate.commitWrite())
             #expect(session.pausedTask == nil && session.pendingCorrection == nil)
