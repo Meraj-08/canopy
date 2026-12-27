@@ -54,8 +54,15 @@ These are source checks. Before shipping, pin the release, verify the actual art
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) and [MLX Swift LM](https://github.com/ml-explore/mlx-swift-lm) MIT. Example [Qwen2.5-VL 7B Instruct](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct) Apache-2.0 | Try a loopback llama server against the streaming tests first. Check image support, process shutdown and GGUF provenance. Embedded MLX avoids server lifecycle work but its [manifest](https://raw.githubusercontent.com/ml-explore/mlx-swift-lm/main/Package.swift) requires Swift 6.2. Check each quantization independently. |
 | [Playwright](https://github.com/microsoft/playwright) Apache-2.0 | Add a separate fixture runner only for cross-engine failures. Pin browser builds and check their terms separately. Keep native WebKit navigation tests for app permissions. |
 | [Steelman Labs Dexter](https://github.com/Steelman-Labs/dexter) and [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) Apache-2.0 | Likely match by name. The configured server identity and compatibility with Canopy's JSON WebSocket messages remain unverified. Test recorded responses offline. Upstream warns of MLX gesture latency. Keep visual predictions Guide-only. |
-| [Freefall](https://github.com/walidboulanouar/freefall) MIT | Use the [pinned routine analysis](freefall-python.md) to design changed-label and missing-acknowledgement fixtures. Preserve the [existing onboarding notice](../Resources/Freefall-LICENSE.txt). Provider and pointer services need independent checks. |
+| [Freefall](https://github.com/walidboulanouar/freefall) MIT | Use the [pinned routine analysis](freefall-python.md) to design changed-label and missing-acknowledgement fixtures. Provider and pointer services need independent checks. |
 | [OrchestratorInc agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) Apache-2.0 | Use isolated worktrees and one combined test owner. Record base and head SHAs to catch integration drift. This identification covers the public repository only. Desktop distribution and third-party agent terms remain outside this check. |
+
+Canopy’s earlier setup screens adapted Freefall’s SwiftUI layout and illustrations.
+The [current introduction](../Sources/Canopy/Onboarding/OnboardingFlow.swift) replaced
+those screens. The legacy [setup model](../Sources/CanopyBrainClient/FirstRunSetupModel.swift)
+still shares the five-page sequence and skip rules from
+[Freefall 8fc22dd](https://github.com/walidboulanouar/freefall/blob/8fc22dd/app/Sources/FreefallCore/Onboarding.swift).
+Keep the [third-party notices](../Resources/ThirdPartyNotices.txt) and the About fallback in sync.
 
 ## Background Watch
 

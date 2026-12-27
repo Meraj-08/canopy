@@ -459,15 +459,31 @@ struct UpdateCheckServiceTests {
 // MARK: - About & Help
 
 struct AboutAndHelpContentTests {
-    @Test func defaultContentListsSourceUnconfirmedItemsAndNoLicenseYet() {
+    private func repositoryNotice() throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent("Resources/ThirdPartyNotices.txt"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @Test func defaultContentListsSourceUnconfirmedItemsAndNoLicenseYet() throws {
         let content = AboutAndHelpContent.current()
         #expect(content.appName == "Canopy")
         #expect(content.sourceURL.absoluteString == "https://github.com/Meraj-08/canopy")
         #expect(content.canopyLicenseNotice == "No license chosen yet.")
         #expect(content.fontsSummary.contains("No custom or third-party fonts"))
 
-        let noticeIDs = Set(content.thirdPartyNotices.map(\.id))
+        let noticeIDs = content.thirdPartyNotices.map(\.id)
         #expect(noticeIDs == ["freefall", "whisper-cpp", "python-packages"])
+        let freefall = try #require(content.thirdPartyNotices.first)
+        #expect(!freefall.bundledInCurrentApp)
+        let notice = try repositoryNotice()
+        #expect(freefall.noticeText == notice)
+        #expect(notice.components(separatedBy: "Copyright (c) 2026 Freefall contributors").count == 2)
+        #expect(notice.contains("Permission is hereby granted, free of charge"))
+        #expect(notice.contains("The above copyright notice and this permission notice shall be included"))
+        #expect(notice.contains("THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND"))
+        #expect(notice.hasSuffix("USE OR OTHER DEALINGS IN THE\nSOFTWARE."))
 
         let unconfirmedIDs = Set(content.unconfirmedItems.map(\.id))
         #expect(unconfirmedIDs.contains("whisper-cpp-build"))
@@ -511,7 +527,9 @@ struct AboutAndHelpContentTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: canopyBin.path)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: whisperBin.path)
 
-        try Data("MIT License - Freefall".utf8).write(to: resources.appendingPathComponent("Freefall-LICENSE.txt"))
+        let notice = try repositoryNotice()
+        let noticesURL = resources.appendingPathComponent("ThirdPartyNotices.txt")
+        try Data(notice.utf8).write(to: noticesURL)
         try Data("MIT License - whisper.cpp".utf8).write(to: resources.appendingPathComponent("whisper-license.txt"))
 
         let pyBin = pythonBin.appendingPathComponent("python3")
@@ -524,7 +542,14 @@ struct AboutAndHelpContentTests {
         #expect(content.versionDisplay == "0.4 (42)")
         let freefall = try #require(content.thirdPartyNotices.first { $0.id == "freefall" })
         #expect(freefall.bundledInCurrentApp)
-        #expect(freefall.noticeText == "MIT License - Freefall")
+        #expect(freefall.noticeText == notice)
+        #expect(content.thirdPartyNotices.filter { $0.id == "freefall" }.count == 1)
+        #expect(freefall.sourceURL?.lastPathComponent == "8fc22dd")
+
+        try Data("  \n".utf8).write(to: noticesURL)
+        let fallback = try #require(AboutAndHelpContent.current(bundle: bundle).thirdPartyNotices.first)
+        #expect(!fallback.bundledInCurrentApp)
+        #expect(fallback.noticeText == notice)
 
         let whisper = try #require(content.thirdPartyNotices.first { $0.id == "whisper-cpp" })
         #expect(whisper.bundledInCurrentApp)

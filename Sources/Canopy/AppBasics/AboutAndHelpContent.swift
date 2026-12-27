@@ -66,7 +66,7 @@ struct AboutAndHelpContent: Equatable, Sendable {
         let version = info["CFBundleShortVersionString"] as? String
         let build = info["CFBundleVersion"] as? String
 
-        let bundledFreefallLicense = Self.readResourceText(named: "Freefall-LICENSE", ext: "txt", in: bundle)
+        let bundledNotices = Self.readResourceText(named: "ThirdPartyNotices", ext: "txt", in: bundle)
         let bundledWhisperLicense = Self.readResourceText(named: "whisper-license", ext: "txt", in: bundle)
         let hasWhisperHelper = bundle.executableURL.map {
             FileManager.default.isExecutableFile(
@@ -87,17 +87,17 @@ struct AboutAndHelpContent: Equatable, Sendable {
         var notices: [ThirdPartyNotice] = []
         var unconfirmed: [UnconfirmedBundleItem] = []
 
-        // 1. Adapted code: Freefall onboarding (MIT) — Resources/Freefall-LICENSE.txt
+        // 1. Freefall is the sole entry in ThirdPartyNotices.txt.
         notices.append(
             ThirdPartyNotice(
                 id: "freefall",
-                name: "Freefall (adapted onboarding flow and layout)",
-                role: "Adapted SwiftUI setup flow and illustrations (commit 8fc22dd)",
+                name: "Freefall",
+                role: "Earlier onboarding flow, SwiftUI layout and illustrations (commit 8fc22dd)",
                 licenseName: "MIT License",
-                noticeText: bundledFreefallLicense ?? Self.fallbackFreefallNotice,
-                sourceURL: URL(string: "https://github.com/walidboulanouar/freefall"),
+                noticeText: bundledNotices ?? Self.fallbackFreefallNotice,
+                sourceURL: URL(string: "https://github.com/walidboulanouar/freefall/tree/8fc22dd"),
                 status: .confirmed,
-                bundledInCurrentApp: bundledFreefallLicense != nil
+                bundledInCurrentApp: bundledNotices != nil
             )
         )
 
@@ -186,10 +186,35 @@ struct AboutAndHelpContent: Equatable, Sendable {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    // Keep the complete notice readable in unbundled builds and damaged bundles.
     private static let fallbackFreefallNotice = """
-    Canopy onboarding adapts Freefall's setup flow, SwiftUI layout and illustrations (8fc22dd).
+    Freefall
+    https://github.com/walidboulanouar/freefall/tree/8fc22dd
 
-    MIT License — Copyright (c) 2026 Freefall contributors
+    An earlier version of Canopy’s onboarding adapted Freefall’s setup flow,
+    SwiftUI layout and illustrations.
+
+    MIT License
+
+    Copyright (c) 2026 Freefall contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
     """
 
     static let defaultHelpTopics: [HelpTopic] = [

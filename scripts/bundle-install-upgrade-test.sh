@@ -172,7 +172,7 @@ SH
 </dict></plist>
 PLIST
     cp "$REPO_ROOT/Resources/hindi.gbnf" "$app/Contents/Resources/hindi.gbnf"
-    cp "$REPO_ROOT/Resources/Freefall-LICENSE.txt" "$app/Contents/Resources/Freefall-LICENSE.txt"
+    cp "$REPO_ROOT/Resources/ThirdPartyNotices.txt" "$app/Contents/Resources/ThirdPartyNotices.txt"
     printf 'icns' > "$app/Contents/Resources/Canopy.icns"
 
     # Provide a local Python 3.11+ wrapper inside a mock relocatable runtime for offline packaging checks.
@@ -601,7 +601,7 @@ fi
 BROKEN_APP="$TMP_ROOT/broken-app/Canopy.app"
 mkdir -p "$(dirname "$BROKEN_APP")"
 cp -R "$TMP_APPS/Canopy.app" "$BROKEN_APP"
-rm -f "$BROKEN_APP/Contents/Resources/Freefall-LICENSE.txt"
+rm -f "$BROKEN_APP/Contents/Resources/ThirdPartyNotices.txt"
 MISSING_PART_JSON="$(HOME="$TMP_HOME" "$BRAIN_PY" "$DOCTOR_SCRIPT" \
     --readiness-path "$READINESS_FILE" \
     --app-bundle "$BROKEN_APP" \
@@ -613,7 +613,7 @@ d = json.loads(sys.argv[1])
 assert d["status"] == "blocked", d["status"]
 by_id = {c["id"]: c for c in d["environment_checks"]}
 assert by_id["bundled_parts"]["status"] == "blocked"
-assert "Freefall-LICENSE.txt" in by_id["bundled_parts"]["message"]
+assert "ThirdPartyNotices.txt" in by_id["bundled_parts"]["message"]
 ' "$MISSING_PART_JSON"
 
 BROKEN_STAGED_PY="$TMP_ROOT/broken-staged-py/Canopy.app"

@@ -64,7 +64,7 @@ python3 scripts/canopy-doctor.py
 
 `scripts/canopy-doctor.py`, `scripts/bundle.sh`, and `scripts/dmg.sh` report clear messages (without making network calls, reading Keychain secrets, or launching Canopy) for:
 
-- **Missing bundled parts**: missing `Info.plist`, `Canopy` binary, `Canopy.icns`, `hindi.gbnf`, `Freefall-LICENSE.txt`, staged `brain/`, `python/bin/python3`, or `runtime-manifest.json` / `SHA256SUMS`.
+- **Missing bundled parts**: missing `Info.plist`, `Canopy` binary, `Canopy.icns`, `hindi.gbnf`, `ThirdPartyNotices.txt`, staged `brain/`, `python/bin/python3`, or `runtime-manifest.json` / `SHA256SUMS`.
 - **Wrong processor type**: Mach-O executable or staged Python runtime architecture (`arm64` vs `x86_64`) that does not match the host Mac.
 - **No internet**: offline checks report that direct Mac commands (`open Safari`, `scroll down`) and local models work without internet, while online models, manual update checks, and Whisper model downloads stop with an offline message when disconnected.
 - **Low disk**: warns below 8 GB free and blocks packaging or doctor preflight below the required free-space threshold.

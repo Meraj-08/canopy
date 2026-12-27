@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO_ROOT / "brain" / "src"))
 from canopy_brain import cli  # noqa: E402
 
 BUNDLE_SCRIPT = REPO_ROOT / "scripts" / "bundle.sh"
+NOTICES = REPO_ROOT / "Resources" / "ThirdPartyNotices.txt"
 
 
 def _make_executable(path: Path, content: str = "#!/bin/sh\necho ok\n") -> None:
@@ -43,6 +44,7 @@ def _make_synthetic_repo(root: Path, *, with_venv: bool = True, venv_version: st
     (root / "Resources").mkdir(parents=True, exist_ok=True)
     (root / "Resources" / "CanopyIcon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     (root / "Resources" / "hindi.gbnf").write_text("root ::= \"ok\"\n", encoding="utf-8")
+    shutil.copyfile(NOTICES, root / "Resources" / NOTICES.name)
     pkg = root / "brain" / "src" / "canopy_brain"
     pkg.mkdir(parents=True, exist_ok=True)
     (pkg / "__init__.py").write_text("__version__ = '2.0.0'\n", encoding="utf-8")
@@ -84,6 +86,7 @@ def _make_synthetic_bundle(
         res.mkdir(parents=True, exist_ok=True)
         (res / "Canopy.icns").write_bytes(b"icns")
         (res / "hindi.gbnf").write_text("root ::= \"ok\"\n", encoding="utf-8")
+        shutil.copyfile(NOTICES, res / NOTICES.name)
         plist_data["CFBundleIconFile"] = "Canopy.icns"
         plist_data["NSScreenCaptureUsageDescription"] = "Capture a selected window."
         plist_data["NSCameraUsageDescription"] = "Hand pose game."
@@ -173,6 +176,22 @@ class TestDoctorReadiness(unittest.TestCase):
         self.assertIn("websockets", by_id["dependencies"]["message"])
         self.assertEqual(by_id["loopback_bind"]["status"], "blocked")
         self.assertIn("127.0.0.1", by_id["loopback_bind"]["remediation"])
+
+    def test_doctor_requires_bundled_third_party_notices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = _make_synthetic_bundle(Path(tmp), "Canopy", sign=False)
+            notices = app / "Contents" / "Resources" / NOTICES.name
+            self.assertEqual(cli._check_bundle_layout(app), (True, []))
+            for scenario in ("missing", "empty", "symlink"):
+                with self.subTest(scenario=scenario):
+                    notices.unlink(missing_ok=True)
+                    if scenario == "empty":
+                        notices.touch()
+                    elif scenario == "symlink":
+                        notices.symlink_to(NOTICES)
+                    ok, issues = cli._check_bundle_layout(app)
+                    self.assertFalse(ok)
+                    self.assertIn("missing Contents/Resources/ThirdPartyNotices.txt", issues)
 
     def test_doctor_signing_and_bundle_layout_caveats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -343,6 +362,7 @@ class TestBundleVerifyOnly(unittest.TestCase):
             self.assertEqual(data["counts"]["fail"], 0)
             self.assertEqual(data["signing_class"], "ad-hoc")
             checks = {c["id"]: c for c in data["checks"]}
+            self.assertEqual(checks["bundle_license_Canopy"]["status"], "pass")
             self.assertEqual(checks["bundle_id_Canopy"]["status"], "pass")
             self.assertEqual(checks["bundle_id_FieldNotes"]["status"], "pass")
             self.assertEqual(checks["bundle_ids_distinct"]["status"], "pass")
