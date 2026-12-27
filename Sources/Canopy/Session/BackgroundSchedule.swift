@@ -125,6 +125,10 @@ extension LiveSessionController {
     }
 
     func queueDraft(_ destination: UUID, repeatingEdit: Bool = false) {
+        guard !requiresLocalMemoryReply(draft.text) else {
+            draft.notice = "Send this question directly. It can’t be queued as a background action."
+            return
+        }
         guard let route = queueDestinations.first(where: { $0.id == destination }),
               backgroundWindow(route.target.pid) == route.target, let document = backgroundDocument(route.target) else {
             draft.notice = "That window changed or is already queued."
