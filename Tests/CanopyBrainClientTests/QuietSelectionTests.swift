@@ -74,7 +74,7 @@ struct QuietSelectionTests {
         #expect(check { $0.canSetSelection = false }.asks)
         #expect(check { $0.sameNameCount = 2 }.asks)
         #expect(check { $0.previouslySelectedCount = 2 }.asks)
-        #expect(check { $0.isLockedNote = true }.asks)
+        if case .refuse = check({ $0.isLockedNote = true }) {} else { Issue.record("Locked note") }
         #expect(check { $0.inWebArea = true }.asks)
         #expect(check { $0.rowName = "" }.asks)
         #expect(check { $0.rowRole = "AXButton" }.asks)

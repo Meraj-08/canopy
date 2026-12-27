@@ -270,6 +270,7 @@ public final class ExecutionBroker {
             var common: [String?] = [target == nil ? action.element.map(String.init) : nil, args.text, args.value,
                        args.keys.map { ActionRisk.canonicalKeys($0) ?? $0 }, args.target] +
                 [args.x, args.y, args.dx, args.dy].map { $0.map(String.init) }
+            if action.kind == "everyday" { common += [args.operation] + args.everydayFields }
             if action.kind == "mail" { common += [args.operation, args.count.map(String.init)] }
             if let selection, !selection.isEmpty {
                 common.append("sel:" + selection.joined(separator: "\u{1F}"))
@@ -379,7 +380,7 @@ public final class ExecutionBroker {
     /// Pressing "Next" twice is ordinary use of an app. The same input is new
     /// intent only after a change seen right after it, before any other input.
     private static let steps: Set<String> = ManipulationDispatch.kinds.union([
-        "ax_press", "click", "press", "menu", "mail", "select", "type", "ax_set", "focus", "scroll", "pixel_click"
+        "ax_press", "click", "press", "menu", "mail", "everyday", "select", "type", "ax_set", "focus", "scroll", "pixel_click"
     ])
 
     /// Text can not reopen itself: typing the same words again would double them.

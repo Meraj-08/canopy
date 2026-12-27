@@ -21,7 +21,7 @@ from enum import Enum
 from typing import Any
 
 from .commands import (VIEW_COMMAND, Command, CommandKind, REVIEWED_GESTURES, SLIDER_LABELS,
-                       SLIDER_PERCENT, drags_file, is_selection_shortcut, valid_gesture, valid_ink_text)
+                       SLIDER_PERCENT, drags_file, everyday_app, is_selection_shortcut, valid_gesture, valid_ink_text)
 from .desktop_manipulation import (
     is_protected_app,
     parse_modifiers,
@@ -222,6 +222,12 @@ class SafetyGate:
                     or (named and observed and cmd.kind not in (CommandKind.OPEN, CommandKind.CROSS_DRAG, CommandKind.DISPLAY_FOCUS) and named != observed)
                     or "*" in relevant):
                 return RiskAssessment(SafetyDecision.DENY, "off_target_window: application scope changed")
+            if cmd.kind == CommandKind.EVERYDAY:
+                if (not self.general or mode != ExecutionMode.DRIVE or not active_app
+                        or active_app != everyday_app(cmd.args) or not self.confirmations_enabled or cmd.element_ref is not None
+                        or any(e.secure for e in (elements or {}).values())):
+                    return RiskAssessment(SafetyDecision.DENY, "unsupported_everyday_scope")
+                return RiskAssessment(SafetyDecision.CONFIRM, "review_everyday", risk_score=0.85, countdown_s=30)
             if cmd.kind == CommandKind.MAIL:
                 if (not self.general or mode != ExecutionMode.DRIVE or active_app != "com.apple.mail"
                         or not self.confirmations_enabled or cmd.element_ref is not None
@@ -754,6 +760,8 @@ class PermitIssuer:
         if any(args.get(f) is not None for f in manip_fields):
             values.append("manip")
             values.extend(args.get(f) for f in manip_fields)
+        if command["kind"] == "everyday":
+            values.extend(args.get(field) for field in ("item", "new_name", "destination", "payload"))
         payload = bytearray(b"canopy action\n")
         for value in values:
             if value is None:

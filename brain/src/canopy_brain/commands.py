@@ -7,6 +7,7 @@ line-oriented grammar so each command dispatches the instant its newline arrives
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import time
@@ -40,6 +41,7 @@ class CommandKind(str, Enum):
     TYPE = "type"
     PRESS = "press"
     MENU = "menu"
+    EVERYDAY = "everyday"
     MAIL = "mail"
     SELECT = "select"
     HOLD = "hold"
@@ -129,10 +131,34 @@ MANIPULATION_HANDOFF_STEPS = frozenset({CommandKind.OPEN_URL, CommandKind.OPEN_F
 # Steps the Mac classifies itself under act.general.v1. It may run them, ask the
 # user in place or refuse. The Brain can only ask for more care, never less.
 GENERAL_STEPS = frozenset({
-    CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT, CommandKind.MAIL,
+    CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT, CommandKind.MAIL, CommandKind.EVERYDAY,
     CommandKind.TYPE, CommandKind.AX_SET, CommandKind.PRESS, CommandKind.PIXEL_CLICK,
     *MANIPULATION_STEPS,
 })
+
+
+EVERYDAY_FIELDS = {
+    "new_note": (), "open": ("item",), "append": ("payload",), "insert": ("payload",),
+    "heading": (), "bold": (), "checklist": (), "tick": ("item",),
+    "select": ("item",), "rename": ("item", "new_name"), "new_folder": ("new_name",),
+    "move": ("item", "destination"), "copy": ("item", "destination"), "trash": ("item",),
+}
+FINDER_OPERATIONS = frozenset({"select", "rename", "new_folder", "move", "copy", "trash"})
+
+
+def everyday_app(args: dict[str, Any]) -> str | None:
+    op = args.get("operation")
+    if not isinstance(op, str) or op not in EVERYDAY_FIELDS:
+        return None
+    fields = EVERYDAY_FIELDS[op]
+    if set(args) != {"operation", *fields}:
+        return None
+    for field in fields:
+        value = args[field]
+        if (not isinstance(value, str) or not value or not value.isprintable() or value.strip() != value
+                or len(value.encode()) > (1024 if field == "payload" else 255)):
+            return None
+    return "com.apple.finder" if op in FINDER_OPERATIONS else "com.apple.Notes"
 
 
 # Reversible view buttons with fixed names.
@@ -231,6 +257,9 @@ class Command:
     @property
     def fingerprint(self) -> str:
         """Stable dedupe fingerprint for retry protection."""
+        if self.kind == CommandKind.EVERYDAY:
+            # File names can contain the separators used by the legacy fingerprint.
+            return "everyday|" + json.dumps(self.args, sort_keys=True, separators=(",", ":"))
         key_parts = [self.kind.value, str(self.element_ref or "")]
         for k in sorted(self.args):
             key_parts.append(f"{k}={self.args[k]}")
@@ -676,6 +705,15 @@ def parse_command(line: str) -> Command | None:
         if len(rest) != 1 or not re.fullmatch(r"[^\s+]+(?:\+[^\s+]+)*", rest[0]):
             raise CommandParseError("press expects: press KEY[+KEY] [x2..x20 for selection arrows]")
         return Command(CommandKind.PRESS, stripped, {"keys": keys})
+
+    if verb == "everyday":
+        fields = EVERYDAY_FIELDS.get(rest[0]) if rest else None
+        if fields is None or len(rest) != len(fields) + 1:
+            raise CommandParseError("Expected one Notes or Finder operation and its exact arguments")
+        args = dict(operation=rest[0], **dict(zip(fields, rest[1:], strict=True)))
+        if not everyday_app(args):
+            raise CommandParseError("Use short, nonempty Notes or Finder arguments")
+        return Command(CommandKind.EVERYDAY, stripped, args)
 
     if verb == "mail":
         if len(rest) not in (4, 5) or rest[0] not in {"read", "search", "prepare", "archive", "category", "smart", "favorite"}:

@@ -187,8 +187,7 @@ class ActionJournal:
 
     def check_overlap(self, session: str, app: str, kind: str, surface: int | None,
                       task: str, live_input: str | None) -> None:
-        # Known distinct windows are independent except for Mail, where
-        # multiple windows may act on the very same messages.
+        # Mail, Finder and Notes can show the same item in multiple windows.
         ref = self._refs.ref("surface", str(surface)) if surface is not None else None
         sid = self._refs.ref("session", session)
         with self._lock:
@@ -196,7 +195,8 @@ class ActionJournal:
                 f"""SELECT action_id, command_kind FROM action_journal WHERE target_app=? AND {_WARNING_FILTER}
                     AND (reason!='navigation_reply' OR session_id!=?)
                     AND (reason!='accepted' OR (session_id!=? AND (task_ref=? OR input_ref=?)))
-                    AND (surface_ref IS NULL OR ? IS NULL OR surface_ref=? OR command_kind='mail' OR ?='mail')
+                    AND (surface_ref IS NULL OR ? IS NULL OR surface_ref=?
+                         OR command_kind IN ('mail','everyday') OR ? IN ('mail','everyday'))
                     LIMIT 1""",
                 (self._refs.ref("app", app), *_UNRESOLVED, sid, sid, self._refs.ref("task", task),
                  self._refs.ref("input", live_input or ""), ref, ref, kind),
