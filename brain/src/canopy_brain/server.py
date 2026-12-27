@@ -1622,7 +1622,7 @@ class BrainSession:
                     and local_question(self, task.text)):
                 status, task.summary = planner_answer(self, commands[0], question=True)
                 if status != "response":
-                    task.status = status
+                    task.status, task.summary = "blocked", "Pip withheld the reply."
                     task.commands_blocked += 1
                 return []
         else:
