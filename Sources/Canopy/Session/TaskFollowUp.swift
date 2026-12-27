@@ -178,6 +178,18 @@ enum TaskFollowUp: Equatable {
         return text == old.archive(keeping: count)
     }
 
+    struct MailArchiveIdentity: Hashable {
+        private let scope: String
+        private let keep: Int
+
+        init?(_ entry: ConversationEntry) {
+            guard entry.target == MailGoal.bundle, entry.mode == BrainExecutionMode.drive.rawValue,
+                  let mail = MailGoal(entry.goal), let keep = mail.keep else { return nil }
+            scope = mail.scope
+            self.keep = keep
+        }
+    }
+
     /// Closed subset of Mail's explicit request grammar. Reconstruct the request
     /// from bounded fields, never copy a prior instruction or a previous selection.
     private struct MailGoal {
@@ -187,12 +199,12 @@ enum TaskFollowUp: Equatable {
 
         init?(_ text: String) {
             guard text.utf8.count <= 384,
-                  let match = text.wholeMatch(of: #/(?i)in mail, (search for|archive messages matching) ("[a-z0-9][a-z0-9 ._-]{0,79}" in "[a-z0-9][a-z0-9 ._-]{0,79}" of account "[a-z0-9][a-z0-9 ._-]{0,79}")(?:, keeping the (?:newest|latest) ([0-9]{1,4}))?\.?/#),
+                  let match = text.wholeMatch(of: #/(?i)in mail, (search for|archive messages matching) "([a-z0-9][a-z0-9 ._-]{0,79})" in "([a-z0-9][a-z0-9 ._-]{0,79})" of account "([a-z0-9][a-z0-9 ._-]{0,79})"(?:, keeping the (?:newest|latest) ([0-9]{1,4}))?\.?/#),
                   RequestGuard.allows(text) else { return nil }
             let scan = PromptInjectionFilter().sanitizeUntrusted(text)
             guard !scan.detectedInjection, scan.sanitizedText == text else { return nil }
-            scope = String(match.2)
-            keep = match.3.flatMap { Int($0) }
+            scope = #""\#(match.2)" in "\#(match.3)" of account "\#(match.4)""#
+            keep = match.5.flatMap { Int($0) }
             guard (match.1.lowercased() == "search for") == (keep == nil),
                   (keep ?? 0) <= 1000 else { return nil }
         }

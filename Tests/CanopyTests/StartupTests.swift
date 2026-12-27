@@ -434,13 +434,19 @@ struct StartupTests {
         }
     }
 
-    @Test func rejectedFirstTaskRestoresPanelDraft() async {
+    @Test(arguments: ["Resume", "Continue after restart", "What did we do yesterday in Mail?", "Do it"])
+    func rejectedFirstTaskRestoresPanelDraft(text: String) async {
         await mac { mac in
             let session = mac.launch().session
             let runner = PanelTaskRunner(session: session, showPanel: {}, lastApp: { nil })
             session.draft.text = "My unsent draft"
-            #expect(!runner.submit(.init(text: "resume", mode: .act)))
+            session.draft.notice = "Keep this notice"
+            let status = session.statusLine
+            let task = session.taskView
+            #expect(!runner.submit(.init(text: text, mode: .act)))
             #expect(session.draft.text == "My unsent draft")
+            #expect(session.draft.notice == "Keep this notice")
+            #expect(session.statusLine == status && session.taskView == task)
             #expect(!session.isRunning)
         }
     }

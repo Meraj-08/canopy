@@ -352,6 +352,7 @@ struct ConnectedCommandPanel: View {
             LiveTranscriptLine(voice: session.reviewedVoice, continuousPartial: session.livePartialTranscript)
             VoiceFailureLine(voice: session.reviewedVoice)
             LessonPanelControls(session: session)
+            RestartRecoveryReview(session: session)
             CommandPanel(state: link.state, mode: panelMode, text: link.draftText,
                      notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
                      notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice),
@@ -433,6 +434,7 @@ struct ConnectedMenuBar: View {
             MenuBarTranscriptReview(draft: session.draft)
             LiveTranscriptLine(voice: session.reviewedVoice, continuousPartial: session.livePartialTranscript)
             VoiceFailureLine(voice: session.reviewedVoice)
+            RestartRecoveryReview(session: session)
             MenuBarPanel(state: link.state, mode: panelMode, text: link.draftText, perform: { action in
             if handleVoice(action) { return }
             let next = link.perform(action)

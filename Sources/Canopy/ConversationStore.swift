@@ -152,6 +152,9 @@ final class ConversationStore: ObservableObject {
     private var ownership: ReceiptArchive.Ownership?
     private var loadedRevision: Data?
     private var pendingResults = Set<UUID>()
+    private var reopenedEntries: Set<UUID>?
+    var reopenedEntryIDs: Set<UUID> { reopenedEntries ?? [] }
+    var restartRecoveryTime: Date { now() }
     var unsavedFinish: Bool { !pendingResults.isEmpty }
     var ownsHistory: Bool { file == nil || ownership != nil }
     /// Last known storage state only. A status question must not open or inspect history.
@@ -276,14 +279,14 @@ final class ConversationStore: ObservableObject {
             failure = nil
             let bytes = try file?.read()
             loadedRevision = Self.revision(bytes)
-            guard let data = bytes else {
-                saved = History()
-                return destination
-            }
-            var loaded = try JSONDecoder().decode(History.self, from: data)
+            var loaded = try bytes.map { try JSONDecoder().decode(History.self, from: $0) } ?? History()
             guard loaded.version == 1 else { throw ConversationHistoryFile.Failure.invalidFile }
             for index in loaded.conversations.indices {
                 ConversationMemory.validateSources(in: &loaded.conversations[index])
+            }
+            // An empty successful load also establishes this process's starting point.
+            if file != nil, reopenedEntries == nil {
+                reopenedEntries = Set(loaded.conversations.flatMap(\.entries).map(\.id))
             }
             saved = loaded
             var recovered = loaded
