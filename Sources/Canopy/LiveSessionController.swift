@@ -64,6 +64,13 @@ final class LiveSessionController: ObservableObject {
     var historyQueryDay: HistoricalTaskQuery.Day?
     var localMemoryDisplay: AnyCancellable?
     let appNotes: AppNotes
+    var memoryMutationExpiry: Task<Void, Never>?
+    var memoryMutationPreview: MemoryMutationPreview? {
+        didSet {
+            memoryMutationExpiry?.cancel()
+            memoryMutationExpiry = nil
+        }
+    }
     let reviewedVoice = VoiceSession()
     let voiceChoice: VoiceChoice
     var requestedVoice: VoiceRoute?
@@ -660,7 +667,9 @@ final class LiveSessionController: ObservableObject {
     }
     var connectedMode: BrainExecutionMode?
     var connectionAttempt: Task<Void, Error>?
-    var generation = 0
+    var generation = 0 {
+        didSet { memoryMutationPreview = nil }
+    }
     @Published var taskStarted = false
     var mediaGeneration = 0
     var screenGeneration = 0

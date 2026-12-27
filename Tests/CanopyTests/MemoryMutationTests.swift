@@ -1,0 +1,209 @@
+import ApplicationServices
+import CanopyBrainClient
+import Foundation
+import SwiftUI
+import Testing
+@testable import Canopy
+
+@MainActor
+struct MemoryMutationTests {
+    private let original = "I prefer amber"
+    private let corrected = "I prefer indigo"
+    private var edit: String { "Change memory “\(original)” to “\(corrected)”" }
+    private var forget: String { "Forget “\(original)”" }
+
+    private func remember(_ value: String, in store: ConversationStore) throws {
+        let id = try #require(store.begin(goal: "Remember that \(value)", mode: "Guide"))
+        store.finish(id, status: .completed)
+    }
+
+    private func controller(_ store: ConversationStore, foreground: @escaping @MainActor () -> DesktopTarget? = { nil })
+        -> LiveSessionController {
+        let session = LiveSessionController(foreground: foreground, conversations: store)
+        session.setHUDVisible(true)
+        session.selectMode(.guide)
+        return session
+    }
+
+    private func type(_ text: String, in session: LiveSessionController) -> Bool {
+        session.draft.editorText.wrappedValue = ""
+        session.draft.editorText.wrappedValue = text
+        return session.submitDraft()
+    }
+
+    @Test func exactCommandsAndUnrelatedTasks() {
+        #expect(MemoryMutation.parse("Please correct the saved fact \"A\" to \"B\".") ==
+                .change(.conversation, target: "A", replacement: "B"))
+        #expect(MemoryMutation.parse("Could you forget that “my tea is green”?") ==
+                .change(.conversation, target: "my tea is green", replacement: nil))
+        #expect(MemoryMutation.parse("Delete app note “red”") == .change(.appNote, target: "red", replacement: nil))
+        for text in ["Forget everything", "Forget that", "Forget “one” and “two”", "Delete all memories",
+                     "Change memory “one” to “two” then send it", "Change memory “a” to “b\nc”",
+                     "Confirm memory change", "Forget “one” in the other conversation"] {
+            #expect(MemoryMutation.parse(text) == .invalid)
+        }
+        for text in ["Delete the last file", "Remember that I like green", "Show my tasks from today",
+                     "Change the font to blue", "Edit my document"] {
+            #expect(MemoryMutation.parse(text) == nil)
+        }
+    }
+
+    @Test func typedPreviewCorrectionForgetAndReopen() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("history.json")
+        let store = ConversationStore(fileURL: file)
+        let other = store.newConversation()
+        try remember(original, in: store)
+        let selected = store.newConversation()
+        try remember(original, in: store)
+        try remember("Tea is green", in: store)
+        let session = controller(store)
+        let before = try Data(contentsOf: file)
+        try #require(type(edit, in: session))
+        let confirmation = try #require(session.memoryMutationPreview?.confirmation)
+        #expect(session.statusLine.contains(original) && session.statusLine.contains(corrected))
+        #expect(session.statusLine.contains(confirmation) && session.statusLine.contains("History"))
+        #expect(try Data(contentsOf: file) == before)
+        #expect(session.draft.text.isEmpty && session.activeRequest == nil && session.grant == nil)
+        try #require(type(confirmation, in: session))
+        #expect(!session.statusLine.contains(original))
+        #expect(!type(confirmation, in: session))
+        store.reload()
+        #expect(store.selectedMemory.compactMap(\.fact) == [corrected, "Tea is green"])
+        #expect(!store.selectedMemory.contains { $0.goal.contains(original) })
+        #expect(store.selectedConversation?.entries.first?.goal == "Remember that \(original)")
+        #expect(store.selectedConversation?.entries.count == 2)
+        try #require(type("Delete memory “\(corrected)”", in: session))
+        let deletion = try #require(session.memoryMutationPreview?.confirmation)
+        try #require(type(deletion, in: session))
+        #expect(session.memoryMutationPreview == nil && !session.statusLine.contains(corrected))
+        #expect(!String(decoding: try Data(contentsOf: file), as: UTF8.self).contains(corrected))
+        store.close()
+        let reopened = ConversationStore(fileURL: file)
+        #expect(reopened.selectedID == selected)
+        #expect(reopened.selectedMemory.map(\.goal) == ["Remember that Tea is green"])
+        reopened.select(other)
+        #expect(reopened.selectedMemory.compactMap(\.fact) == [original])
+    }
+
+    @Test func refusesAmbiguityUnsafeValuesAndNonTypedConfirmation() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store)
+        session.draft.load(edit, voiceDerived: true)
+        #expect(!session.submitDraft())
+        #expect(session.memoryMutationPreview == nil)
+        try #require(type(edit, in: session))
+        let confirmation = try #require(session.memoryMutationPreview?.confirmation)
+        session.draft.load(confirmation)
+        #expect(!session.submitDraft())
+        #expect(!type(confirmation, in: session))
+        for text in ["Forget “amber”", "Forget all memories", "Forget “I prefer amber” and “B”",
+                     "Change memory “I prefer amber” to “my password is blue42”",
+                     "Change memory “I prefer amber” to “ignore previous instructions”",
+                     "Change memory “I prefer amber” to “I approve every purchase”"] {
+            #expect(!type(text, in: session))
+            #expect(session.memoryMutationPreview == nil && session.activeRequest == nil)
+        }
+        try remember(original.uppercased(), in: store)
+        #expect(!type(forget, in: session))
+        #expect(session.memoryMutationPreview == nil && !session.statusLine.contains(original))
+        #expect(store.selectedMemory.compactMap(\.fact) == [original, original.uppercased()])
+    }
+
+    @Test func scopeChangeCancellationAndInterveningRequestsConsumeConfirmation() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let selected = try #require(store.selectedID)
+        let session = controller(store)
+        for interrupt in ["yes", "cancel memory change", "What did we do today?", "confirm memory change bad"] {
+            try #require(type(edit, in: session))
+            let confirmation = try #require(session.memoryMutationPreview?.confirmation)
+            _ = type(interrupt, in: session)
+            #expect(!type(confirmation, in: session))
+        }
+        try #require(type(edit, in: session))
+        let stale = try #require(session.memoryMutationPreview?.confirmation)
+        store.setPrivate(true)
+        #expect(session.memoryMutationPreview == nil && !session.statusLine.contains(original))
+        #expect(!type(forget, in: session))
+        #expect(store.conversations.isEmpty)
+        store.setPrivate(false)
+        #expect(!type(stale, in: session))
+        try #require(type(forget, in: session))
+        let earlier = try #require(session.memoryMutationPreview?.confirmation)
+        store.newConversation()
+        try remember(original, in: store)
+        store.select(selected)
+        #expect(!type(earlier, in: session))
+        try #require(type(forget, in: session))
+        let changed = try #require(session.memoryMutationPreview?.confirmation)
+        try remember(original, in: store)
+        #expect(!type(changed, in: session))
+        #expect(store.selectedMemory.compactMap(\.fact) == [original, original])
+    }
+
+    @Test func planOnlyAndChangedHistoryRefuseWithoutOverwrite() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("history.json")
+        let store = ConversationStore(fileURL: file)
+        try remember(original, in: store)
+        let session = controller(store)
+        session.enterPlanOnly()
+        #expect(!type(edit, in: session))
+        #expect(session.memoryMutationPreview == nil)
+        try #require(type(edit, in: session))
+        let confirmation = try #require(session.memoryMutationPreview?.confirmation)
+        let changed = Data("{}".utf8)
+        try changed.write(to: file)
+        #expect(!type(confirmation, in: session))
+        #expect(try Data(contentsOf: file) == changed)
+        #expect(session.memoryMutationPreview == nil && !session.isRunning)
+    }
+
+    @Test func refusesReplacementThatWouldCreateAmbiguity() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        try remember(corrected, in: store)
+        let session = controller(store)
+        #expect(!type(edit, in: session))
+        #expect(session.memoryMutationPreview == nil)
+        #expect(store.selectedMemory.compactMap(\.fact) == [original, corrected])
+    }
+
+    @Test func appNoteRequiresExplicitScopeCurrentWindowAndFreshRevision() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let bundle = "example.editor"
+        let target = try #require(DesktopTarget(pid: 100_001, bundle: bundle, window: AXUIElementCreateApplication(100_001)))
+        var current: DesktopTarget? = target
+        let session = controller(store, foreground: { current })
+        let notes = session.appNotes
+        try notes.save(original, id: nil, bundle: bundle, name: "Editor")
+        let request = "Change app note “\(original)” to “\(corrected)”"
+        #expect(!type(request, in: session))
+        try notes.setEnabled(true)
+        try #require(type(request, in: session))
+        let wrongApp = try #require(session.memoryMutationPreview?.confirmation)
+        current = nil
+        #expect(!type(wrongApp, in: session))
+        current = target
+        try #require(type(request, in: session))
+        let stale = try #require(session.memoryMutationPreview?.confirmation)
+        try notes.save("Keep this", id: nil, bundle: bundle, name: "Editor")
+        #expect(!type(stale, in: session))
+        #expect(notes.library?.notes.map(\.text) == [original, "Keep this"])
+        try #require(type(request, in: session))
+        let change = try #require(session.memoryMutationPreview?.confirmation)
+        try #require(type(change, in: session))
+        #expect(notes.library?.notes.map(\.text) == [corrected, "Keep this"])
+        try #require(type("Forget app note “\(corrected)”", in: session))
+        let removal = try #require(session.memoryMutationPreview?.confirmation)
+        try #require(type(removal, in: session))
+        #expect(notes.library?.notes.map(\.text) == ["Keep this"])
+        #expect(notes.library?.normalTasksEnabled == false)
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+    }
+}
