@@ -69,6 +69,8 @@ extension LiveSessionController {
         localMemoryDisplay = conversations.objectWillChange.first().sink { [weak self] _ in
             guard let self else { return }
             self.localMemoryDisplay = nil
+            // Drop recovery choices with the history-backed reply.
+            if self.restartRecoveryOffer != nil { self.restartRecoveryOffer = nil }
             if self.taskView.state == .ended(.reply(message)) { self.taskView = TaskView() }
             if self.statusLine == message { self.statusLine = "Ready" }
             if self.companion.statusText == message { self.companion.transition(to: .idle, text: "Ready") }

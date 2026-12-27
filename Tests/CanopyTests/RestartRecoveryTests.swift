@@ -203,6 +203,46 @@ struct RestartRecoveryTests {
         #expect(!live.isRunning && live.grant == nil && live.connection == nil)
     }
 
+    @Test(arguments: [false, true])
+    func historyReloadHidesTheOfferWithoutDiscardingDraft(reportConflictBeforeReload: Bool) throws {
+        let fixture = Fixture()
+        let replacement = Fixture()
+        defer {
+            fixture.cleanup()
+            replacement.cleanup()
+        }
+        let before = fixture.open()
+        let id = try fixture.record(fixture.archiveGoal, in: before)
+        let oldSelection = try #require(before.selectedID)
+        before.close()
+
+        let store = fixture.open()
+        let live = fixture.session(store)
+        try #require(fixture.submit("Continue", to: live))
+        try #require(live.restartRecoveryOffer?.choices.map(\.id) == [id])
+        live.draft.editorText.wrappedValue = "Unsent draft"
+
+        let newer = replacement.open()
+        let newSelection = newer.newConversation()
+        newer.close()
+        try ConversationHistoryFile(url: fixture.file).write(Data(contentsOf: replacement.file))
+
+        if reportConflictBeforeReload {
+            store.rename(oldSelection, to: "Renamed")
+            try #require(store.failure == .changed)
+            #expect(live.restartRecoveryOffer == nil)
+        } else {
+            try #require(live.restartRecoveryOffer != nil)
+        }
+
+        store.reload()
+        #expect(store.selectedID == newSelection && store.failure == nil)
+        #expect(live.restartRecoveryOffer == nil)
+        #expect(live.localMemoryDisplay == nil)
+        #expect(live.draft.text == "Unsent draft")
+        #expect(!live.isRunning && live.grant == nil && live.connection == nil)
+    }
+
     @Test func currentSessionContinuationsStayWithTheRegularFollowUpFlow() throws {
         let fixture = Fixture()
         defer { fixture.cleanup() }
