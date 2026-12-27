@@ -1,0 +1,85 @@
+import CanopyBrainClient
+import Foundation
+import SwiftUI
+import Testing
+@testable import Canopy
+
+@MainActor
+struct LocalTaskSearchSubmissionTests {
+    @Test func topicSearchUsesOnlySelectedMemoryAndLeavesNoTurnOrStaleReply() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let store = ConversationStore(inMemory: true)
+        let other = try #require(store.begin(goal: "Find the travel invoices for May", mode: "guide"))
+        store.finish(other, status: .completed)
+        let selected = store.newConversation()
+        let goal = "Find the travel invoices for June"
+        let id = try #require(store.begin(goal: goal, mode: "guide"))
+        store.recordReply("Do not display this reply", for: id)
+        store.finish(id, status: .failed)
+        let before = store.conversations
+        let live = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
+        live.activeMode = .guide
+        live.setHUDVisible(true)
+        live.draft.editorText.wrappedValue = "What did we do today?"
+        try #require(live.submitDraft())
+        #expect(live.historyQueryDay != nil)
+        let search = "Search my history for trip bills"
+        live.draft.editorText.wrappedValue = search
+        try #require(live.submitDraft())
+        #expect(live.historyQueryDay == nil)
+        #expect(live.statusLine.contains(goal))
+        #expect(!live.statusLine.contains("May") && !live.statusLine.contains("Do not display"))
+        #expect(!live.statusLine.contains("Completed"))
+        #expect(live.draft.text.isEmpty && live.currentTurn == nil && live.activeEntryID == nil)
+        #expect(!live.isRunning && live.connection == nil && live.grant == nil && live.authority == nil)
+        #expect(store.conversations == before)
+
+        store.setPrivate(true)
+        #expect(!live.statusLine.contains(goal))
+        live.draft.editorText.wrappedValue = search
+        try #require(live.submitDraft())
+        #expect(live.statusLine.contains("Private mode") && store.conversations.isEmpty)
+        store.setPrivate(false)
+        live.draft.load("What did we do about trip bills?", voiceDerived: true)
+        try #require(live.submitDraft())
+        #expect(live.statusLine.contains(goal))
+        store.delete(selected)
+        #expect(!live.statusLine.contains(goal) && !live.companion.statusText.contains(goal))
+        live.draft.editorText.wrappedValue = "Find previous tasks about trip bills for June"
+        try #require(live.submitDraft())
+        #expect(live.statusLine.contains("no matching") && !live.statusLine.contains(goal))
+        #expect(store.conversations.flatMap(\.entries).map(\.id) == [other])
+    }
+
+    @Test func guardedSearchNeverStartsAnAction() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let store = ConversationStore(inMemory: true)
+        var foregroundReads = 0
+        let live = LiveSessionController(defaults: defaults, foreground: {
+            foregroundReads += 1
+            return nil
+        }, conversations: store)
+        live.activeMode = .guide
+        live.setHUDVisible(true)
+        live.draft.editorText.wrappedValue = "Search history for otp 123456"
+        #expect(!live.submitDraft() && live.blocker == .secretInRequest)
+        let query = "Search history for invoices and send them"
+        #expect(LiveSessionController.isLocalMemoryQuery(query))
+        let target = try #require(DesktopTarget(pid: 42, bundle: "com.example.fixture", window: nil))
+        let previous = foregroundReads
+        #expect(!live.submitCommand(query, mode: .guide, notes: nil, requiredReviewTarget: target))
+        #expect(foregroundReads == previous)
+        live.draft.editorText.wrappedValue = query
+        live.pendingApproval = "Review"
+        #expect(!live.submitDraft() && live.pendingApproval == "Review" && live.draft.text == query)
+        live.pendingApproval = nil
+        try #require(live.submitDraft())
+        #expect(live.statusLine.contains("no matching"))
+        #expect(!live.isRunning && live.connection == nil && live.grant == nil && store.conversations.isEmpty)
+        #expect(live.routeLocalMemoryQuery("Send an invoice", mode: .guide, typed: true) == nil)
+    }
+}
