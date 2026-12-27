@@ -85,6 +85,7 @@ RULES = (
     ("Sources/Canopy/ConversationHistoryFile.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/Canopy/TaskProgressNote.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/Canopy/AnswerProvenance.swift", ("python", "macos", MACOS_INSTALLER)),
+    ("Sources/Canopy/BrainHistory.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/Canopy/ConversationStore.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/Canopy/ConversationMemory.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/Canopy/ConversationTurn.swift", ("python", "macos", MACOS_INSTALLER)),
