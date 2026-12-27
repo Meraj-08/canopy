@@ -159,6 +159,15 @@ final class FinderPlan {
                     throw Self.unavailable
                 }
                 directory = try other?.folder ?? resolve(folder)
+                if other != nil {
+                    for row in view.rows where row.deletingLastPathComponent().path == root.path &&
+                        row.lastPathComponent == folder && row.path != directory.path {
+                        guard let facts = try? Self.inspect(row), facts.isRegularFile == true,
+                              facts.isAliasFile == false, facts.isSymbolicLink == false, facts.isPackage == false else {
+                            throw EverydayFailure("Which folder? Use a different folder name.")
+                        }
+                    }
+                }
             case .moveOther(let name), .copyOther(let name):
                 guard let other else { throw Self.unavailable }
                 input = try resolve(name)
@@ -256,10 +265,11 @@ final class FinderPlan {
         return true
     }
 
-    func writeTransfer() throws {
+    func writeTransfer(authorize: () -> Bool) throws {
         guard let (from, to) = ready, let destination else { throw Self.unavailable }
         ready = nil
         let name = source.lastPathComponent
+        guard authorize() else { throw Self.unavailable }
         let status = move != nil
             ? renameatx_np(from.fd, name, to.fd, name, UInt32(RENAME_EXCL))
             : clonefileat(from.fd, name, to.fd, name, UInt32(CLONE_NOFOLLOW))

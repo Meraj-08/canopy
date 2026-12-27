@@ -26,6 +26,7 @@ struct EverydayAccessibility {
     private struct List {
         let node: AXUIElement
         let rows, selected: [AXUIElement]
+        var links: [AXUIElement] = []
         init?(_ node: AXUIElement) {
             guard let count = node.read(kAXRowCountAttribute) as? NSNumber,
                   (0...256).contains(count.intValue),
@@ -54,15 +55,16 @@ struct EverydayAccessibility {
             QuietRowSelection.container(bundle: "com.apple.finder", label: list.node.rawLabel,
                 identifier: list.node.string(kAXIdentifierAttribute)) == .listView
         }
-        guard tables.count == 1, let list = tables.first else { return nil }
+        guard tables.count == 1, var list = tables.first else { return nil }
         var view = FinderView(folder: folder, rows: [])
         for row in list.rows {
             guard native(row), !row.sensitive else { return nil }
             let cells = row.read(kAXChildrenAttribute) as? [AXUIElement] ?? []
-            let urls = Set(([row] + cells + cells.flatMap { $0.read(kAXChildrenAttribute) as? [AXUIElement] ?? [] })
-                .compactMap { $0.read(kAXURLAttribute) as? URL })
-            guard urls.count == 1, let raw = urls.first, raw.isFileURL, let url = (raw as NSURL).filePathURL,
-                  ["", "localhost"].contains(url.host ?? "") else { return nil }
+            let nodes = [row] + cells + cells.flatMap { $0.read(kAXChildrenAttribute) as? [AXUIElement] ?? [] }
+            let links = nodes.compactMap { node in (node.read(kAXURLAttribute) as? URL).map { (node, $0) } }
+            guard Set(links.map { $0.1 }).count == 1, let (link, raw) = links.first, raw.isFileURL,
+                  let url = (raw as NSURL).filePathURL, ["", "localhost"].contains(url.host ?? "") else { return nil }
+            list.links.append(link)
             view.rows.append(url)
             if list.selected.contains(row) { view.selected.append(url) }
         }
@@ -137,20 +139,22 @@ struct EverydayAccessibility {
         }, name: name, nativeInWindow: nativeInWindow)
         guard let (other, table) = adapter.finder(), other.folder == destination.folder,
               let frame = AXTreeCrawler.frameAttribute(table.node), !frame.isEmpty else { throw missing }
-        switch intent {
-        case .move(_, let name), .copy(_, let name):
-            try requireUnambiguous(name, in: view, destination: other.folder)
-        default: break
-        }
         let plan = try FinderPlan(intent, view, other: other)
         guard let index = view.rows.firstIndex(of: plan.source) else { throw missing }
+        guard list.selected == [list.rows[index]] else { throw EverydayFailure("Select the file in Finder first.") }
+        let approved = FinderLiveRead(frontmost: scope.scope.pid, focused: window, source: view.folder,
+                                      destination: other.folder, selected: list.selected, item: plan.source)
         func matches() -> Bool {
             scope.unchanged(destination.id) &&
                 destination.matches(intent, live: otherWindows(source: view.folder, destination: destination.id))
         }
-        let transfer = FinderTransfer(plan: plan, windowsMatch: matches, visible: {
+        let transfer = FinderTransfer(plan: plan, windowsMatch: {
+            approved.matches {
+                finalFinderRead(destination: destination, scope: scope, list: list.node, link: list.links[index])
+            }
+        }, visible: {
             var hit: AXUIElement?
-            guard FinderDestinationScope.read(destination.id, root: root) == scope,
+            guard matches(), FinderDestinationScope.read(destination.id, root: root) == scope,
                   AXTreeCrawler.frameAttribute(table.node) == frame,
                   AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(frame.midX),
                     Float(frame.midY), &hit) == .success, let hit else { return false }
@@ -163,21 +167,14 @@ struct EverydayAccessibility {
                       let (next, target) = adapter.finder(), target.node == table.node,
                       target.rows == table.rows else { return false }
                 return plan.current(fresh, other: next)
-            }, write: { _ in
-                do { try plan.writeTransfer(); return .delivered }
+            }, write: { authorize in
+                do { try plan.writeTransfer(authorize: authorize); return .delivered }
                 catch { return .unknown }
             }, verified: {
                 guard let (fresh, now) = finder(), now.node == list.node,
                       let (next, target) = adapter.finder(), target.node == table.node, matches() else { return false }
                 return plan.proves(fresh, other: next)
             }, transfer: transfer)
-    }
-
-    private func requireUnambiguous(_ name: String, in view: FinderView, destination: URL) throws {
-        if view.rows.contains(where: { $0.deletingLastPathComponent().path == view.folder.path &&
-            $0.lastPathComponent == name && $0.path != destination.path }) {
-            throw EverydayFailure("Which folder? Use a different folder name.")
-        }
     }
 
     private enum FinderPlanError: Error { case selection, trash }
@@ -420,13 +417,21 @@ extension EverydayAccessibility {
                 hold(step.control, role, frame)
             }
         }
+        let revision = authority.activeRevision
         var matched = false
         let result = await GeneralAction.perform(action, authority: authority, risk: risk, pace: pace, sleep: sleep,
             confirm: confirm(step), selectionReady: selectionReady,
             current: { grounded() && step.current() && current() }, recheck: { risk },
             requireVerification: true, grounded: grounded, precommit: { precommit(atEnd: false) },
             write: {
-                step.write { grounded() && precommit(atEnd: true) == nil && authority.commitWrite() }
+                step.write {
+                    if step.transfer != nil {
+                        // GeneralAction already committed after the hold and live read.
+                        guard let revision else { return false }
+                        return authority.allowsCommittedWrite(revision: revision)
+                    }
+                    return grounded() && precommit(atEnd: true) == nil && authority.commitWrite()
+                }
             }, effect: {
                 guard step.verified() else { matched = false; return .none }
                 if matched { return .verified(proof) }

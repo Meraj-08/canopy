@@ -128,3 +128,37 @@ struct FinderDestinationScope: Equatable {
         return hit == source || hit == destination
     }
 }
+
+// The full scan precedes the hold. Only these reviewed references may be read afterwards.
+struct FinderLiveRead<ID: Equatable>: Equatable {
+    var frontmost: pid_t
+    var focused: ID
+    var source, destination: URL
+    var selected: [ID]
+    var item: URL
+
+    func matches(_ read: () -> Self?) -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(40)
+        guard let live = read(), ContinuousClock.now < deadline, live.selected.count == 1 else { return false }
+        return live == self
+    }
+}
+
+extension EverydayAccessibility {
+    func finalFinderRead(destination: Window, scope: FinderDestinationScope, list: AXUIElement,
+                         link: AXUIElement) -> FinderLiveRead<AXUIElement>? {
+        for node in [root, window, destination.id, list, link] {
+            guard AXUIElementSetMessagingTimeout(node, 0.04) == .success else { return nil }
+        }
+        guard scope.unchanged(destination.id), destination.id.bool(kAXMinimizedAttribute) == false,
+              destination.id.bool(kAXModalAttribute) == false, window.bool(kAXMinimizedAttribute) == false,
+              let target = finderFolder(destination.id), let source = finderFolder(window),
+              let selected = list.read(kAXSelectedRowsAttribute) as? [AXUIElement], selected.count == 1,
+              let raw = link.read(kAXURLAttribute) as? URL, raw.isFileURL,
+              let item = (raw as NSURL).filePathURL, ["", "localhost"].contains(item.host ?? ""),
+              let focused = root.element(kAXFocusedWindowAttribute),
+              let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        return FinderLiveRead(frontmost: frontmost, focused: focused, source: source,
+                              destination: target, selected: selected, item: item)
+    }
+}

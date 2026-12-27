@@ -326,6 +326,15 @@ public final class LiveExecutionAuthority: Sendable {
         }
     }
 
+    /// Recheck a committed command without settling the outstanding write.
+    func allowsCommittedWrite(revision: UInt64) -> Bool {
+        state.withLock {
+            guard $0.inputAllowed, $0.revision == revision, !Task.isCancelled, $0.unresolved,
+                  let command = $0.command, command.revision == revision, command.committed else { return false }
+            return command.expiresAt > Date().timeIntervalSince1970
+        }
+    }
+
     /// A confirmed focus change permits the next part of this command.
     /// Keep the commit history and never restore its no-write receipt.
     func settleForeground(revision: UInt64) -> Bool {

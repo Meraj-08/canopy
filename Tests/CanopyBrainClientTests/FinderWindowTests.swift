@@ -64,8 +64,8 @@ extension FinderWindowTests {
             #expect(plan.title.contains(source.rows[0].path) && plan.title.contains(output.path))
             try plan.prepareTransfer()
             #expect(plan.checkTransfer(windowsMatch: { true }))
-            try plan.writeTransfer()
-            #expect(throws: Error.self) { try plan.writeTransfer() }
+            try plan.writeTransfer(authorize: { true })
+            #expect(throws: Error.self) { try plan.writeTransfer(authorize: { true }) }
             let copied = intent == .copyOther("Report") || intent == .copy("Report", "Work")
             let after = FinderView(folder: source.folder, rows: copied ? source.rows : [])
             let result = FinderView(folder: target.folder, rows: [output])
@@ -94,7 +94,7 @@ extension FinderWindowTests {
             default: break
             }
             #expect(!plan.checkTransfer(windowsMatch: { change != "windows" }))
-            #expect(throws: Error.self) { try plan.writeTransfer() }
+            #expect(throws: Error.self) { try plan.writeTransfer(authorize: { true }) }
             if change == "collision" { #expect(try Data(contentsOf: output) == Data([3])) }
             else { #expect(!fm.fileExists(atPath: output.path)) }
         }
@@ -136,10 +136,10 @@ extension FinderWindowTests {
             #expect(events == (state == "blocked" ? ["visible", "hold"] : ["visible", "hold", "read"]))
             if state == "clear" {
                 #expect(refusal == nil)
-                try plan.writeTransfer()
+                try plan.writeTransfer(authorize: { true })
             } else {
                 #expect(refusal != nil)
-                #expect(throws: Error.self) { try plan.writeTransfer() }
+                #expect(throws: Error.self) { try plan.writeTransfer(authorize: { true }) }
             }
         }
     }
@@ -168,7 +168,7 @@ extension FinderWindowTests {
             #expect(plan.checkTransfer(windowsMatch: { true }))
             let output = target.folder.appendingPathComponent("Report")
             try Data([9]).write(to: output)
-            #expect(throws: Error.self) { try plan.writeTransfer() }
+            #expect(throws: Error.self) { try plan.writeTransfer(authorize: { true }) }
             #expect(try Data(contentsOf: output) == Data([9]))
             #expect(try Data(contentsOf: source.rows[0]) == Data("report".utf8))
             #expect(throws: Error.self) { try FinderPlan(intent, source, other: target, home: home) }
@@ -210,5 +210,101 @@ extension FinderWindowTests {
         #expect(approved.allowsCover(2, source: 1, destination: 2))
         #expect(!approved.allowsCover(3, source: 1, destination: 2))
         #expect(!approved.allowsCover(nil, source: 1, destination: 2))
+    }
+}
+
+extension FinderWindowTests {
+    @Test(arguments: [EverydayIntent.move("Report", "Work"), .copy("Report", "Work")],
+          ["regular", "folder", "alias", "link", "unknown"])
+    func namesake(_ intent: EverydayIntent, _ kind: String) throws {
+        try fixture { home, source, target in
+            var view = source
+            let entry = source.folder.appendingPathComponent("Work")
+            view.rows.append(entry)
+            let fm = FileManager.default
+            switch kind {
+            case "regular": try Data([4]).write(to: entry)
+            case "folder": try fm.createDirectory(at: entry, withIntermediateDirectories: false)
+            case "alias":
+                let bookmark = try source.rows[0].bookmarkData(options: .suitableForBookmarkFile)
+                try URL.writeBookmarkData(bookmark, to: entry)
+            case "link": try fm.createSymbolicLink(at: entry, withDestinationURL: source.rows[0])
+            default: break
+            }
+            let output = target.folder.appendingPathComponent("Report")
+            if kind == "regular" {
+                let plan = try FinderPlan(intent, view, other: target, home: home)
+                try plan.prepareTransfer()
+                #expect(plan.checkTransfer(windowsMatch: { true }))
+                try plan.writeTransfer(authorize: { true })
+                #expect(try Data(contentsOf: output) == Data("report".utf8))
+                #expect(try Data(contentsOf: entry) == Data([4]))
+            } else {
+                #expect(throws: Error.self) { try FinderPlan(intent, view, other: target, home: home) }
+                #expect(try Data(contentsOf: source.rows[0]) == Data("report".utf8))
+                #expect(try fm.contentsOfDirectory(atPath: target.folder.path).isEmpty)
+            }
+        }
+    }
+}
+
+extension FinderWindowTests {
+    @MainActor @Test(arguments: [EverydayIntent.moveOther("Report"), .copyOther("Report")],
+                     ["scanFocus", "holdFocus", "app", "stop", "revoke", "empty", "timeout",
+                      "folder", "selection", "noSelection", "row", "clear"])
+    func finalAuthority(_ intent: EverydayIntent, _ change: String) throws {
+        try fixture { home, source, target in
+            let authority = LiveExecutionAuthority(mode: .background)
+            try #require(authority.admit(detector: nil))
+            let revision = try #require(authority.activeRevision)
+            try #require(authority.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+            let plan = try FinderPlan(intent, source, other: target, home: home)
+            let approved = FinderLiveRead(frontmost: 7, focused: 1, source: source.folder,
+                                          destination: target.folder, selected: [9], item: source.rows[0])
+            var live = approved
+            var events: [String] = []
+            let transfer = FinderTransfer(plan: plan, windowsMatch: {
+                approved.matches {
+                    events.append("read")
+                    if change == "timeout" { Thread.sleep(forTimeInterval: 0.06) }
+                    return change == "empty" ? nil : live
+                }
+            }, visible: {
+                events.append("scan")
+                if change == "scanFocus" { live.focused = 3 }
+                if change == "stop" { authority.revoke() }
+                return true
+            })
+            let refusal = transfer.precommit {
+                events.append("hold")
+                switch change {
+                case "holdFocus": live.focused = 2
+                case "app": live.frontmost = 8
+                case "folder": live.destination = home
+                case "selection": live.selected = [10]
+                case "noSelection": live.selected = []
+                case "row": live.item = home
+                default: break
+                }
+                return nil
+            }
+            if refusal == nil, authority.commitWrite() {
+                if change == "revoke" { authority.revoke() }
+                try? plan.writeTransfer(authorize: {
+                    events.append("authorize")
+                    return authority.allowsCommittedWrite(revision: revision)
+                })
+            }
+            let output = target.folder.appendingPathComponent("Report")
+            if change == "clear" {
+                #expect(try Data(contentsOf: output) == Data("report".utf8))
+                #expect(authority.hasUnresolvedWrite)
+            } else {
+                #expect(try Data(contentsOf: source.rows[0]) == Data("report".utf8))
+                #expect(try FileManager.default.contentsOfDirectory(atPath: target.folder.path).isEmpty)
+            }
+            let expected = ["scan", "hold", "read"] + (["clear", "revoke"].contains(change) ? ["authorize"] : [])
+            #expect(events == expected)
+        }
     }
 }
