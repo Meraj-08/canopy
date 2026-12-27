@@ -1497,7 +1497,9 @@ class BrainSession:
         # In tracked sessions the connection accepts exactly one AX snapshot
         # tagged with this pending action's ID. A partial change is never a
         # success, even when native readback supports an explicit Undo.
-        partial = result.get("partial_change") is True
+        # Only a placement has an inverse that settles it. An unfinished stroke keeps the write fence.
+        partial = (result.get("partial_change") is True
+                   and cmd.kind in (CommandKind.MOVE_WINDOW, CommandKind.MAXIMIZE))
         if partial and (self.stopped or self.active_app != target or self.observation_id != revision + 1
                         or self.observation_invalidated.is_set()
                         or (binding.window_id is not None and self.observed_window_id != binding.window_id)):

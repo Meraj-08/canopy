@@ -28,6 +28,13 @@ def _gesture_evidence(command: dict[str, Any], app: str) -> str:
     return f"Reviewed slider reached {args['expect']}%"
 
 
+def _reports_partial_input(command: dict[str, Any]) -> bool:
+    """Strokes and drags the Mac can stop partway. Unlike a placement, nothing can undo them."""
+    kind = command["kind"]
+    return kind in ("canvas", "cross_drag") or (
+        kind == "visual_act" and command.get("args", {}).get("operation") == "drag")
+
+
 class DispatchCertainty(StrEnum):
     NOT_SENT = "not_sent"
     POSSIBLY_SENT = "possibly_sent"
@@ -105,11 +112,14 @@ class DesktopDispatch:
         if partial is not False:
             # Any reported side effect rules out automatic retry. Only a
             # failed placement may advertise a native inverse for explicit Undo.
+            placement = command["kind"] in ("move_window", "maximize")
+            stroke = _reports_partial_input(command) and certainty == DispatchCertainty.POSSIBLY_SENT
             if (partial is True and data.get("ok") is False and data.get("verified") is False
-                    and command["kind"] in ("move_window", "maximize")):
+                    and (placement or stroke)):
                 return self._screen_feedback({
                     "ok": False, "status": "failed", "partial_change": True,
-                    "reason": str(data.get("message", "Window placement incomplete")),
+                    "reason": str(data.get("message", "Window placement incomplete" if placement
+                                           else "Input stopped partway. Check the window.")),
                     "retryable": False, "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT,
                 })
             return {"ok": False, "status": "unverified", "reason": "Inconsistent partial change result",
