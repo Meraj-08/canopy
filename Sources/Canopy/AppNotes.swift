@@ -99,8 +99,13 @@ final class AppNotes: ObservableObject {
     func savePreference(_ reviewed: PreferenceLearning.Suggestion, in store: ConversationStore) throws {
         guard preferenceLearning.suggestion(in: store, notes: self) == reviewed,
               (try? store.taskRevision()) != nil else { throw Failure.unavailable }
-        // The revision pins the in-memory library. Another process can still
-        // replace or delete the persisted copy without changing that revision.
+        try verifyPersistedLibrary()
+        try save(reviewed.text, id: nil, bundle: reviewed.bundle, name: reviewed.name)
+    }
+
+    /// A review pins the in-memory revision. Another process can still replace
+    /// or delete the persisted copy, so recheck it immediately before writing.
+    func verifyPersistedLibrary() throws {
         let persisted: Library?
         do {
             persisted = try readLibrary()
@@ -113,7 +118,6 @@ final class AppNotes: ObservableObject {
             updateLibrary(persisted)
             throw Failure.unavailable
         }
-        try save(reviewed.text, id: nil, bundle: reviewed.bundle, name: reviewed.name)
     }
 
     func save(_ text: String, id: UUID?, bundle: String, name: String) throws {

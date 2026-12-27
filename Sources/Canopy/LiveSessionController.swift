@@ -756,6 +756,7 @@ final class LiveSessionController: ObservableObject {
          processManager: BrainProcessManager = BrainProcessManager(),
          brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765,
          conversations: ConversationStore? = nil, preferences: Preferences? = nil,
+         appNotes: AppNotes? = nil,
          modelExists: @escaping (String) -> Bool = { _ in true }) {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
@@ -773,7 +774,7 @@ final class LiveSessionController: ObservableObject {
         self.preferences = store
         self.activeMode = store.value.lastMode == BrainExecutionMode.guide.rawValue ? .guide : Self.act(store)
         self.conversations = conversations ?? ConversationStore(inMemory: !production)
-        self.appNotes = AppNotes(storage: production
+        self.appNotes = appNotes ?? AppNotes(storage: production
             ? KeychainStore(service: "com.canopy.app-notes")
             : InMemorySecretStore())
         self.defaults = defaults

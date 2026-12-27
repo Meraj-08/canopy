@@ -17,9 +17,10 @@ struct MemoryMutationTests {
         store.finish(id, status: .completed)
     }
 
-    private func controller(_ store: ConversationStore, foreground: @escaping @MainActor () -> DesktopTarget? = { nil })
+    private func controller(_ store: ConversationStore, appNotes: AppNotes? = nil,
+                            foreground: @escaping @MainActor () -> DesktopTarget? = { nil })
         -> LiveSessionController {
-        let session = LiveSessionController(foreground: foreground, conversations: store)
+        let session = LiveSessionController(foreground: foreground, conversations: store, appNotes: appNotes)
         session.setHUDVisible(true)
         session.selectMode(.guide)
         return session
@@ -292,6 +293,39 @@ struct MemoryMutationTests {
         #expect(!type(edit, in: session))
         #expect(session.memoryMutationPreview == nil)
         #expect(store.selectedMemory.compactMap(\.fact) == [original, corrected])
+    }
+
+    enum LibraryChange: CaseIterable { case addedNote, cleared, disabled, unreadable }
+
+    @Test(arguments: LibraryChange.allCases, [true, false])
+    func appNoteConfirmationRejectsExternalChanges(_ change: LibraryChange, deleting: Bool) throws {
+        let storage = InMemorySecretStore()
+        let notes = AppNotes(storage: storage)
+        let bundle = "example.editor"
+        let target = try #require(DesktopTarget(pid: 100_001, bundle: bundle, window: AXUIElementCreateApplication(100_001)))
+        let session = controller(ConversationStore(inMemory: true), appNotes: notes, foreground: { target })
+        try notes.save(original, id: nil, bundle: bundle, name: "Editor")
+        try notes.setEnabled(true)
+        let command = deleting ? "Forget app note “\(original)”" : "Change app note “\(original)” to “\(corrected)”"
+        try #require(type(command, in: session))
+        let confirmation = try #require(session.memoryMutationPreview?.confirmation)
+
+        let other = AppNotes(storage: storage)
+        switch change {
+        case .addedNote: try other.save("Keep this", id: nil, bundle: bundle, name: "Editor")
+        case .cleared: try other.clear()
+        case .disabled: try other.setEnabled(false)
+        case .unreadable: try storage.setSecret("unreadable", for: "app-notes-v1")
+        }
+        let before = try storage.getSecret(for: "app-notes-v1")
+        #expect(session.memoryMutationPreview?.confirmation == confirmation)
+        #expect(!type(confirmation, in: session))
+        #expect(session.memoryMutationPreview == nil && !session.statusLine.contains(original))
+        #expect(!type(confirmation, in: session))
+        #expect(try storage.getSecret(for: "app-notes-v1") == before)
+        let persisted = AppNotes(storage: storage)
+        #expect(notes.library == persisted.library)
+        #expect(notes.storageUnavailable == (change == .unreadable))
     }
 
     @Test func appNoteRequiresExplicitScopeCurrentWindowAndFreshRevision() throws {

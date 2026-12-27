@@ -137,6 +137,7 @@ extension LiveSessionController {
             guard memoryMutationSource(.appNote, matching: note.text, replacingWith: preview.replacement) == preview.source,
                   let library = appNotes.library else { return false }
             do {
+                try appNotes.verifyPersistedLibrary()
                 if let replacement = preview.replacement {
                     try appNotes.save(replacement, id: note.id, bundle: target.bundle, name: library.name)
                 } else {
