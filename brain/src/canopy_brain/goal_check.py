@@ -529,6 +529,9 @@ def _clauses(goal: str) -> list[str]:
         # They have no separate receipt and must stay with that step on resume.
         if parts and parts[-1].casefold() in {"in mail", "in apple mail"} and mail.requested_operation(part):
             parts[-1] += " " + part
+        elif (parts and mail.localized_correction(part) is not None
+              and mail.localized_request(parts[-1] + " " + part)):
+            parts[-1] += " " + part
         elif (parts and mail.requested_operation(parts[-1]) == "archive"
               and re.match(r"^(?:keep(?:ing)?|preserv(?:e|ing)|except|excluding|but|without|not) ", part, re.I)):
             parts[-1] += " " + part

@@ -51,6 +51,27 @@ class RedirectTests(GeneralActFixture):
         self.assertIn("revised Mail scope", result["task"]["summary"])
         self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
 
+    async def test_localized_corrections_preserve_scope_and_reject_negation(self):
+        for base, cue, negative, keep in [
+            ('"Work" खाते के "Inbox" में "failed PR" से मेल खाते संदेश आर्काइव करो',
+             "दरअसल", "नहीं", "सबसे नए पाँच रखो"),
+            ('"Work" account ke "Inbox" mein "failed PR" se matching messages archive karo',
+             "darasal", "nahi", "latest paanch rakho"),
+        ]:
+            for prefix in (cue, negative):
+                with self.subTest(prefix=prefix):
+                    self.setUp()
+                    saved = self.saved(base)
+                    self.outcomes = [(verified("Inspected"), [], MAIL, 41)]
+                    self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["press cmd+a"], 1))
+                    await self.s.resume_task(saved, f"{prefix}, {keep}")
+                    if prefix == negative:
+                        self.assertFalse(self.commands)
+                        self.assertEqual(saved[0].text, base)
+                    else:
+                        self.assertEqual(saved[0].text, GOAL.split(", ")[1] + " while keeping the newest 5")
+                        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
+
     async def test_nested_cue_cannot_drop_scope(self):
         await self.assert_scoped_correction("Instead, actually keep the latest five")
 

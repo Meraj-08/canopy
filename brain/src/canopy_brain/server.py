@@ -24,6 +24,7 @@ from typing import Any
 import websockets
 
 from . import adaptive, lesson, manual_lessons, screen_reading
+from . import mail_workflow as mail
 from .redirect import revise_remaining
 from .app_hints import AppHints
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
@@ -1812,7 +1813,7 @@ class BrainSession:
                     raw_correction,
                     re.I,
                 )
-                if not correction:
+                if not correction or (app == mail.APP and re.match(r"(?:nahi|nahin|नहीं)(?:,| )", raw_correction, re.I)):
                     return blocked()
                 change = revise_remaining(app, remaining, correction[1])
                 if not change:

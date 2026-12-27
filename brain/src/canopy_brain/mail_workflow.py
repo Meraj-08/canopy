@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 APP = "com.apple.mail"
 _PROOF = {
@@ -14,22 +15,115 @@ _PROOF = {
     "favorite": "Mail favorite verified",
 }
 FIXED_PROOF = "(?:" + "|".join(_PROOF.values()) + ")"
-_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
-_ORDER = r"(?:newest|latest|most recent)"
+_LITERAL = r"\ufffc([0-9]{1,8})\ufffc"
+
+
+@dataclass(frozen=True)
+class Wording:
+    scope: str
+    search: str
+    read: str
+    archive: str
+    order: str
+    keep: str
+    numbers: str
+    cues: str
+    example: str
+
+
+# Scope positions are named because Hindi puts the account first. Only masked
+# literals can fill these slots. No regex below inspects message text.
+_WORDING = {
+    "en": Wording(
+        r"{query} in {mailbox} of (?:the )?account {account}",
+        r"(?:search(?: for)?|find) {scope}", r"read selected (?:headers|messages) matching {scope}",
+        r"archive (?:all )?(?:messages|emails) matching {scope}",
+        r"(?:newest|latest|most recent)", r"(?:keep(?:ing)?|preserv(?:e|ing)|except) (?:the )?",
+        "zero one two three four five six seven eight nine ten eleven twelve",
+        r"\b(?:archive|smart mailbox|categor(?:y|ies)|search|read|find|favorites)\b",
+        'Try searching like this — Search for "PR" in "Inbox" of account "Work".'),
+    "hi": Wording(
+        r"(?:(?:मेल|mail) में )?{account} (?:खाते|अकाउंट) के {mailbox} में {query}",
+        r"{scope} (?:खोजो|ढूँढो|ढूंढो|सर्च करो)",
+        r"{scope} से मेल खाते (?:चुने हुए|चयनित) (?:संदेश|ईमेल|हेडर) पढ़ो",
+        r"{scope} से मेल खाते (?:सभी )?(?:संदेश|ईमेल) (?:आर्काइव|संग्रहित) करो",
+        r"(?:सबसे नए|सबसे नये|नवीनतम|लेटेस्ट)", r"{order} {count}(?: संदेश| ईमेल)? रखो",
+        "शून्य एक दो तीन चार पाँच|पांच छह|छः सात आठ नौ दस ग्यारह बारह",
+        r"खोजो|ढूँढो|ढूंढो|सर्च|पढ़ो|आर्काइव|संग्रहित|रखो",
+        'ऐसे कहें — "Work" खाते के "Inbox" में "PR" खोजो।'),
+    "hinglish": Wording(
+        r"(?:mail (?:mein|me) )?{account} (?:account|khate) ke {mailbox} (?:mein|me) {query}",
+        r"{scope} (?:search karo|dhundo|dhoondo|khojo)",
+        r"{scope} se (?:matching|match karne wale) selected (?:messages|emails|headers) (?:padho|read karo)",
+        r"{scope} se (?:matching|match karne wale) (?:sab |saare |all )?(?:messages|emails) archive karo",
+        r"(?:latest|newest|sabse naye|sabse nae)", r"{order} {count}(?: messages| emails)? rakho",
+        "zero ek do teen chaar|char paanch|panch chhe|chhah saat aath nau das gyarah baarah|barah",
+        r"\b(?:khojo|dhundo|dhoondo|padho|rakho|(?:archive|search|read) karo|alawa)\b",
+        'Aise bolo — "Work" account ke "Inbox" mein "PR" search karo.'),
+}
+_EN = _WORDING["en"]
+_WORDS = _EN.numbers.split()
+_ORDER = _EN.order
 _COUNT = rf"(?:0|[1-9][0-9]{{0,2}}|1000|{'|'.join(_WORDS)})"
 _KEEP = re.compile(
-    rf"(?:^|\b(?:keep(?:ing)?|preserv(?:e|ing)|except) (?:the )?)"
-    rf"(?:{_ORDER} ({_COUNT})|({_COUNT}) {_ORDER})"
+    rf"(?:^|\b{_EN.keep})(?:{_ORDER} ({_COUNT})|({_COUNT}) {_ORDER})"
     r"(?: (?:messages|emails|matches))?(?=$|(?:[,.;!?]| (?:and|then)) (?!\d))", re.I
 )
 _PREFIX = r"^(?:in (?:apple )?mail |(?:can|could|would) you (?:please )?)?"
-_LITERAL = r"\ufffc([0-9]{1,8})\ufffc"
-_SCOPE = rf"{_LITERAL} in {_LITERAL} of (?:the )?account {_LITERAL}"
-_FILTER = {
-    "search": r"(?:search(?: for)?|find) ",
-    "read": r"read selected (?:headers|messages) matching ",
-    "archive": r"archive (?:all )?(?:messages|emails) matching ",
-}
+
+
+def _number_words(words: Wording) -> dict[str, int]:
+    return {word: i for i, variants in enumerate(words.numbers.split()) for word in variants.split("|")}
+
+
+def _keep_pattern(words: Wording) -> str:
+    digits = r"0|[1-9][0-9]{0,2}|1000|०|[१-९][०-९]{0,2}|१०००"
+    return words.keep.format(order=words.order, count=rf"(?P<count>{digits}|{'|'.join(_number_words(words))})")
+
+
+def _value(words: Wording, token: str) -> int:
+    return int(token) if token.isdecimal() else _number_words(words)[token.casefold()]
+
+
+def localized_correction(text: str) -> int | None:
+    """None for unrelated requests, -1 for an incomplete or ambiguous correction."""
+    text = " ".join(text.split()).rstrip(".!।")
+    for words in (_WORDING["hi"], _WORDING["hinglish"]):
+        if match := re.fullmatch(_keep_pattern(words), text, re.I):
+            return _value(words, match["count"])
+        if re.match(words.order + r"(?: |$)", text, re.I):
+            return -1
+    return None
+
+
+def _scope_match(part: str, words: Wording, operation: str) -> re.Match | None:
+    slots = {key: rf"\ufffc(?P<{key}>[0-9]{{1,8}})\ufffc" for key in ("query", "mailbox", "account")}
+    pattern = getattr(words, operation).format(scope=words.scope.format(**slots))
+    if words is _EN:
+        pattern = _PREFIX + pattern
+        if operation == "archive":
+            pattern += r"(?: (?P<suffix>.+))?"
+    elif operation == "archive":
+        pattern += rf"(?: {_keep_pattern(words)})?"
+    return re.fullmatch(pattern, part, re.I)
+
+
+def localized_request(part: str) -> tuple[str, re.Match, int] | None:
+    for words in (_WORDING["hi"], _WORDING["hinglish"]):
+        for operation in ("search", "read", "archive"):
+            if match := _scope_match(part, words, operation):
+                token = match.groupdict().get("count")
+                return operation, match, _value(words, token) if token else 0
+    return None
+
+
+def scope_refusal(masked: str) -> str:
+    for words in (_WORDING["hi"], _WORDING["hinglish"]):
+        if re.search(words.cues, masked, re.I):
+            return words.example
+    return _EN.example
+
+
 _NAME = rf"(?:[a-z][a-z0-9-]{{0,95}}|{_LITERAL})"
 _VIEW = r"(?:open|show|select|switch to) (?:the )?"
 _ORGANIZE = {
@@ -49,7 +143,12 @@ def requested_keep(goal: str) -> int | None:
     # A word boundary can split a grouped or fractional number. Accept only
     # one complete count phrase. An ambiguous preservation request fails closed.
     text = " ".join(goal.casefold().split()).rstrip(".!?।")
+    if parsed := localized_request(text):
+        return parsed[2] if parsed[0] == "archive" else None
     orders = re.findall(rf"\b{_ORDER}\b", text)
+    if not orders or "rakho" in text:
+        if (count := localized_correction(text)) is not None:
+            return count
     if not orders:
         return 0 if re.search(r"\barchive all (?:messages|emails)\b", text) else None
     match = _KEEP.search(text)
@@ -66,7 +165,8 @@ def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
     if len(clauses) != 1:
         return False
     part = clauses[0]
-    operation = requested_operation(part)
+    parsed = localized_request(part)
+    operation = parsed[0] if parsed else _english_operation(part)
     # Search can preview an archive. Reading selected headers cannot authorize
     # searching the rest of the list, or vice versa.
     allowed = {
@@ -79,14 +179,16 @@ def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
         return False
     # Require an affirmative filter. A substring anywhere in a sentence
     # cannot distinguish "matching" from "not matching" or an exclusion.
-    match = re.match(_PREFIX + _FILTER[operation] + _SCOPE, part, re.I)
-    if not match:
-        return False
-    suffix = part[match.end():]
-    if suffix and (operation != "archive" or not suffix.startswith(" ")
-                   or not _KEEP.fullmatch(suffix[1:].casefold().removeprefix("while "))):
-        return False
-    indices = [int(i) for i in match.groups()]
+    if parsed:
+        _, match, _ = parsed
+    else:
+        match = _scope_match(part, _EN, operation)
+        if not match:
+            return False
+        suffix = match.groupdict().get("suffix")
+        if suffix and not _KEEP.fullmatch(suffix.casefold().removeprefix("while ")):
+            return False
+    indices = [int(match[key]) for key in ("query", "mailbox", "account")]
     return (all(i < len(literals) for i in indices)
             and tuple(literals[i] for i in indices) == (args["text"], args["value"], args["target"]))
 
@@ -122,11 +224,17 @@ def archive_scope(args: dict) -> tuple:
 
 
 def requires_mail(goal: str) -> bool:
-    return bool(re.search(r"\b(?:archive|smart mailbox|categor(?:y|ies)|search|read|find|favorites)\b", goal, re.I))
+    return any(re.search(words.cues, goal, re.I) for words in _WORDING.values())
 
 
 def requested_operation(clause: str) -> str | None:
     """Use masked goal clauses, so search terms cannot grant a write."""
+    if parsed := localized_request(clause):
+        return parsed[0]
+    return _english_operation(clause)
+
+
+def _english_operation(clause: str) -> str | None:
     clause = re.sub(_PREFIX, "", clause.lower())
     if match := re.match(r"(archive|search|find|read)\b", clause):
         return "search" if match[1] == "find" else match[1]

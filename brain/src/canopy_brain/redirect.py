@@ -5,7 +5,8 @@ import re
 from dataclasses import dataclass
 
 from .commands import Command, CommandKind
-from .goal_check import TASK_PREFIX
+from .goal_check import TASK_PREFIX, _masked_goal, _QUOTED
+from . import mail_workflow as mail
 
 MAIL = "com.apple.mail"
 _NUMBERS = "one two three four five six seven eight nine ten eleven twelve".split()
@@ -37,14 +38,16 @@ def revise_remaining(app: str, remaining: str, change: str) -> str | None:
     # Match task_steps prefixes and nested correction cues before deciding
     # whether this is a new goal. Preserve the original text for other edits.
     exclusion = _CORRECTION_PREFIX.sub("", change.strip())
-    if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", exclusion, re.I):
-        return change
-    count = _count(exclusion)
-    match = _ARCHIVE.fullmatch(remaining)
-    if app != MAIL or not count or not match or (match["keep"] and _count(match["keep"]) is None):
+    count = mail.localized_correction(exclusion)
+    if count is None:
+        if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", exclusion, re.I):
+            return change
+        count = _count(exclusion)
+    scope = ArchiveRevision.from_remaining(remaining)
+    if app != MAIL or not count or count < 1 or not scope:
         return None
-    return (f'archive messages matching "{match["query"]}" in "{match["mailbox"]}" '
-            f'of account "{match["account"]}" while keeping the newest {count}')
+    return (f'archive messages matching "{scope.query}" in "{scope.mailbox}" '
+            f'of account "{scope.account}" while keeping the newest {count}')
 
 
 @dataclass
@@ -59,6 +62,12 @@ class ArchiveRevision:
 
     @classmethod
     def from_remaining(cls, remaining: str) -> ArchiveRevision | None:
+        if "\ufffc" not in remaining and (parsed := mail.localized_request(_masked_goal(remaining))):
+            operation, match, keep = parsed
+            literals = [m[0][1:-1] for m in _QUOTED.finditer(remaining)]
+            if operation != "archive" or any('"' in value or not value for value in literals):
+                return None
+            return cls(*(literals[int(match[key])] for key in ("account", "mailbox", "query")), keep)
         match = _ARCHIVE.fullmatch(remaining)
         if not match:
             return None
