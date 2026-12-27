@@ -12,6 +12,7 @@ final class GoalDraft: ObservableObject {
     @Published var voice = MascotExpression.VoiceActivity.idle
     private(set) var revision = UUID()
     private var typedRevision: UUID?
+    private var followUpEditRevision: UUID?
     var followUpReview: TaskFollowUpReview?
     var needsFollowUpWindow = false
     @Published var text = "" {
@@ -71,12 +72,18 @@ final class GoalDraft: ObservableObject {
             guard value != self.text else { return }
             let typed = self.text.isEmpty || self.isTypedSubmission(self.text)
             self.text = value
+            // An edit can revise a proposal but never makes a generated goal typed.
+            if self.followUpReview != nil { self.followUpEditRevision = self.revision }
             if value.isEmpty {
                 self.reviewingVoice = false
             } else if typed && !self.reviewingVoice && self.pendingTranscript == nil {
                 self.typedRevision = self.revision
             }
         })
+    }
+
+    var editedFollowUp: Bool {
+        followUpReview != nil && followUpEditRevision == revision && !reviewingVoice && pendingTranscript == nil
     }
 
     func isTypedSubmission(_ request: String) -> Bool {
