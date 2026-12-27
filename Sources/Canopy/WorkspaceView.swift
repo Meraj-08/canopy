@@ -229,6 +229,7 @@ private struct ConversationWorkspace: View {
                         .padding(12)
                         .background(.orange.opacity(0.12))
                 }
+                HistoryCheckNotice(session: session)
                 WorkspaceTranscript(session: session, store: store,
                                     scrollRequest: presentation.scrollRequest, scrollEntry: presentation.scrollEntry,
                                     stageDraft: stageDraft,

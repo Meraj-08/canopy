@@ -368,6 +368,7 @@ final class ConversationStore: ObservableObject {
         } else {
             do {
                 _ = try taskRevision()
+                if let file { try BrainHistory.clear(beside: file.url.deletingLastPathComponent()) }
                 try file?.remove()
                 loadedRevision = Self.revision(nil)
                 pendingResults.removeAll()

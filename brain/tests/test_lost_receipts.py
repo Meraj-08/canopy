@@ -28,9 +28,9 @@ CANVAS = "canvas draw 10 20 100 120"
 ARCHIVE = 'mail archive Work Inbox "disposable message" 5'
 
 
-def connect(brain, app, writes, reply=None):
+def connect(brain, app, writes, reply=None, private=False):
     nonce = secrets.token_hex()
-    s, _ = brain._create(dict(mode="drive", drive_consent=True, owner_nonce=nonce,
+    s, _ = brain._create(dict(private_history=private, mode="drive", drive_consent=True, owner_nonce=nonce,
                               owner_proof=make_owner_proof(brain.owner_token, nonce)), SimpleNamespace(send=None))
     s.active_app = app
     s.update_elements([AXElement(1, "AXTextArea", "Editor", (0, 0, 30, 30), focused=True)], window_id=700)
@@ -223,3 +223,140 @@ class AppLaunch(unittest.TestCase):
         self.addCleanup(reopened.close)
         self.assertTrue(reopened.db_path.is_relative_to(root))
         self.assertEqual(reopened.unresolved_count(), 1)
+
+
+class JournalPrivacy(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.brain = CanopyBrainServer(owner_token=secrets.token_hex(), journal_db=self.root / "journal.sqlite",
+                                       providers=[ProviderSpec("ollama", "fixture")])
+        self.addCleanup(self.brain.journal.close)
+        self.writes = []
+
+    async def test_private(self):
+        def files():
+            return {p.name: p.read_bytes() for p in self.root.iterdir()}
+
+        # Prime SQLite’s shared-memory read mark before comparing all files.
+        self.assertFalse(self.brain.journal.recent())
+        before = files()
+        for p in self.root.iterdir():
+            self.assertEqual(p.stat().st_mode & 0o077, 0, p.name)
+        session = connect(self.brain, TEXT, self.writes, private=True)
+        await session.process_command(parse_command(TYPE))
+        self.assertEqual(len(self.writes), 1)
+        self.assertFalse(self.brain.journal.recent())
+        session.stop_all()
+        self.assertEqual(files().keys(), before.keys())
+        for path, data in files().items():
+            self.assertTrue(data == before[path], path)
+        retry = connect(self.brain, TEXT, self.writes)
+        self.assertEqual((await retry.process_command(parse_command(TYPE)))["status"], "handoff")
+
+    async def test_private_cannot_bypass_saved_warning(self):
+        await connect(self.brain, TEXT, self.writes).process_command(parse_command(TYPE))
+        session = connect(self.brain, TEXT, self.writes, private=True)
+        self.assertEqual((await session.process_command(parse_command(TYPE)))["status"], "handoff")
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_separate_windows_and_clear(self):
+        first = connect(self.brain, TEXT, self.writes)
+        await first.process_command(parse_command(TYPE))
+        self.brain.journal.clear_history()
+        warning, = self.brain.journal.unresolved()
+        self.assertEqual((warning.created_at, warning.updated_at, warning.session_id, warning.permit_id),
+                         (0, 0, "", ""))
+        other = connect(self.brain, TEXT, self.writes, VERIFIED)
+        other.observed_window_id = other.bound_window_id = 701
+        self.assertTrue((await other.process_command(parse_command(TYPE)))["ok"])
+
+    async def test_consecutive_delivery(self):
+        accepted = dict(ok=True, verified=False, evidence="Sent", dispatch_certainty="dispatched",
+                        change_observed=True, approved=True)
+        for app, lines in [("com.figma.Desktop", [CANVAS, "canvas draw 30 40 200 230"]),
+                           ("com.apple.finder", ["ax_press #1", "ax_press #2"]),
+                           ("com.apple.mail", ['mail prepare Work Inbox "disposable message" 5', ARCHIVE])]:
+            with self.subTest(app=app):
+                s = connect(self.brain, app, self.writes, accepted)
+                if app == "com.apple.finder":
+                    s.elements = {i: AXElement(i, "AXButton", "Next", (0, 0, 10, 10)) for i in (1, 2)}
+                for line in lines:
+                    if app == "com.apple.mail":
+                        accepted.update(verified=True, dispatch_certainty="observed_effect",
+                                        evidence="Mail selection verified 3, kept 5" if "prepare" in line
+                                        else "Mail archive verified 3, kept 5")
+                    result = await s.process_command(parse_command(line))
+                    self.assertTrue(result["ok"], result)
+
+    async def test_direct_notice_releases_only_one_without_dispatch(self):
+        for app in (TEXT, "com.apple.Notes"):
+            await connect(self.brain, app, self.writes).process_command(parse_command(TYPE))
+        self.assertEqual(self.brain.journal.unresolved_count(), 2)
+        socket = Socket()
+        handler = asyncio.create_task(self.brain.handle_connection(socket))
+        sid = None
+
+        def post(kind, **data):
+            socket.inbox.put_nowait(Envelope(kind, data, session=sid).to_json())
+
+        async def read(kind):
+            event = await asyncio.wait_for(socket.sent.get(), 2)
+            self.assertEqual(event.type, kind, event.data)
+            return event
+
+        try:
+            nonce = secrets.token_hex()
+            post("session.create", mode="background", target_app=TEXT, history_controls=True,
+                 owner_nonce=nonce, owner_proof=make_owner_proof(self.brain.owner_token, nonce))
+            sid = (await read("session.created")).session
+            post("ax.elements", active_app=TEXT, elements=[dict(
+                ref=1, role="AXTextArea", label="Test", frame=[0, 0, 100, 100], focused=True)])
+            post("input.text.append", text="type Canopy")
+            notice = (await read("history.check")).data
+            self.assertEqual((notice["kind"], notice["app"]), ("type", TEXT))
+            await read("task.updated")
+            await read("budget.update")
+            for token, expected in [("yes", False), ("old", False), (notice["token"], True), (notice["token"], False)]:
+                post("history.checked", token=token)
+                response = await read("history.result")
+                self.assertEqual(response.data["released"], expected)
+            self.assertEqual(self.brain.journal.unresolved_count(), 1)
+            self.assertTrue(self.brain.sessions[sid].stopped)
+            self.assertTrue(socket.sent.empty())
+            self.assertTrue((await connect(self.brain, TEXT, self.writes, VERIFIED).process_command(parse_command(TYPE)))["ok"])
+            retry = connect(self.brain, "com.apple.Notes", self.writes)
+            self.assertEqual((await retry.process_command(parse_command(TYPE)))["status"], "handoff")
+        finally:
+            socket.inbox.put_nowait(None)
+            await asyncio.wait_for(handler, 2)
+
+    async def test_consecutive_reviewed_clicks(self):
+        from canopy_brain.server import TaskRecord
+        reply = dict(ok=True, verified=True, approved=True, dispatch_certainty="observed_effect",
+                     evidence="Calculator display matched the reviewed number")
+        s = connect(self.brain, "com.apple.calculator", self.writes, reply)
+        s.visual_review = s.review_enabled = s.tracked_observations = s.visual_binding_complete = True
+        s.scan_status = "complete"
+        send = s.desktop.send
+
+        async def observed(raw):
+            s.observation_id += 1
+            s.frame_observation = s.observation_id
+            await send(raw)
+
+        s.desktop.send = observed
+        for digit in (3, 4):
+            result = await s.process_command(parse_command(f"reviewed_click 34 91 {digit} 12{digit}"),
+                                             provider_name="local:fixture", task=TaskRecord("task", "Click digits"),
+                                             gesture_deadline=asyncio.get_running_loop().time() + 90,
+                                             gesture_frame=(s.latest_frame_seq, s.latest_frame_jpeg))
+            self.assertTrue(result["ok"], result)
+        self.assertEqual(len(set(self.writes)), 2)
+
+    async def test_mail_delivery_without_proof_stops(self):
+        reply = dict(ok=True, verified=False, approved=True, dispatch_certainty="dispatched",
+                     change_observed=True, evidence="Sent")
+        s = connect(self.brain, "com.apple.mail", self.writes, reply)
+        for line in ('mail prepare Work Inbox "disposable message" 5', ARCHIVE):
+            self.assertFalse((await s.process_command(parse_command(line)))["ok"])
+        self.assertEqual(len(self.writes), 1)

@@ -172,6 +172,15 @@ class UndoEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class HistoryOffer:
+    journal: ActionJournal
+    action_id: str
+    kind: str
+    app: str
+    token: str = field(default_factory=lambda: str(uuid.uuid4()))
+
+
+@dataclass(frozen=True, slots=True)
 class PendingEffect:
     command_id: str
     revision: int
@@ -319,6 +328,9 @@ class BrainSession:
         self.voice_v1 = False
         self.pending_effect: PendingEffect | None = None
         self.journal: ActionJournal | None = None
+        self.other_history: ActionJournal | None = None
+        self.history_controls = False
+        self.history_offer: HistoryOffer | None = None
 
         specs = providers or []
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
@@ -1469,15 +1481,20 @@ class BrainSession:
                 if editor and not editor.ambiguous and self.scope_id:
                     binding_ref = (self.scope_id, f"{window}:{editor.ref}")
                 try:
+                    goal = task.text if task else cmd.fingerprint
+                    if self.other_history:
+                        self.other_history.check_overlap(self.session_id, target, cmd.kind.value, window,
+                                                         goal, cmd.fingerprint)
                     journal_id = self.journal.record_intent(
                         session_id=self.session_id, permit_id=permit.permit_id, action_id=cmd_id,
                         command_kind=cmd.kind.value, target_app=target, window=binding_ref,
-                        live_task=task.text if task else cmd.fingerprint, live_input=cmd.fingerprint,
+                        live_task=goal, live_input=cmd.fingerprint,
                         surface=window,
                     )
                     if not self.journal.mark(journal_id, JournalStatus.DISPATCHED):
                         raise ValueError("Dispatch reservation revoked")
-                except UnresolvedWrite:
+                except UnresolvedWrite as conflict:
+                    self.history_offer = HistoryOffer(conflict.journal, conflict.action, conflict.kind, target)
                     record_outcome(cmd_id, False, failed_reason="handoff")
                     return dict(ok=False, status="handoff",
                                 reason="An earlier action may have happened. Please check the original app.")
@@ -1568,7 +1585,7 @@ class BrainSession:
             elif verified and not defer_document_receipt and not partial:
                 outcome = JournalStatus.VERIFIED
             accepted = (certainty == "dispatched" and result["ok"] and not partial
-                        and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET, CommandKind.CANVAS, CommandKind.MAIL))
+                        and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET, CommandKind.MAIL))
             # A correlated response to first-party navigation or a partial
             # placement preserves the existing checked in-session Undo path.
             # A timeout or transport loss never qualifies.
@@ -2292,6 +2309,7 @@ class CanopyBrainServer:
                 raise ValueError("Durable checkpoints require an authenticated loopback server")
             self.checkpoints = CheckpointStore(checkpoint_db, owner_token)
         self.journal = ActionJournal(journal_db or checkpoint_db or Path(":memory:"))
+        self.private_journal = ActionJournal(Path(":memory:"))
         # The default remains memory-only. Never maintain a second copy of a durable grant.
         self.paused: dict[str, tuple[asyncio.TimerHandle, tuple]] = {}
         self.subscription_allow_cloud = subscription_allow_cloud
@@ -2359,7 +2377,8 @@ class CanopyBrainServer:
         return True
 
     def _pause(self, session: BrainSession, task: TaskRecord) -> bool:
-        if (session.mode != ExecutionMode.DRIVE or getattr(session, "scoped_background", False)
+        if (session.journal is self.private_journal or session.mode != ExecutionMode.DRIVE
+                or getattr(session, "scoped_background", False)
                 or task.mode != ExecutionMode.DRIVE.value or session.pending_effect or not task.resumable):
             return False
         if self.checkpoints:
@@ -2442,7 +2461,12 @@ class CanopyBrainServer:
             subscription_allow_fallback=self.subscription_allow_fallback,
             subscription_provider_billing=self.subscription_provider_billing,
         )
-        session.journal = self.journal
+        private = data.get("private_history", False)
+        if type(private) is not bool:
+            raise PermissionError("Invalid history choice")
+        session.history_controls = bool(self.owner_token and data.get("history_controls") is True)
+        session.journal = self.private_journal if private else self.journal
+        session.other_history = self.journal if private else self.private_journal
         session.mic_authorized = data.get("mic_authorized") is True
         session.screen_authorized = data.get("screen_authorized") is True
         session.live_provider = self.live_provider
@@ -2456,6 +2480,7 @@ class CanopyBrainServer:
             raise PermissionError("Route configuration digest mismatch")
         reply = {
             "session_id": session.session_id,
+            **({"private_history": private} if private else {}),
             "mode": mode.value,
             "max_spend_usd": session.budget.max_usd,
             "local_only": session.local_only,
@@ -2626,6 +2651,13 @@ class CanopyBrainServer:
 
         async def emit(kind: str, data: dict[str, Any]) -> None:
             sid = session.session_id if session else None
+            if kind == "task.updated" and session and session.history_controls:
+                effect = session.pending_effect
+                if effect and effect.journal_id and not effect.confirmed:
+                    session.history_offer = HistoryOffer(session.journal, effect.journal_id, effect.kind.value, effect.app)
+                if offer := session.history_offer:
+                    notice = dict(token=offer.token, kind=offer.kind, app=offer.app)
+                    await websocket.send(Envelope("history.check", notice, session=sid).to_json())
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
         # No paid submission until the authenticated owner has recorded its
@@ -3643,6 +3675,24 @@ class CanopyBrainServer:
                 if (session is None or env.session not in (None, session.session_id)
                         or (task_events and env.session is None)):
                     await emit("error", {"code": "no_session", "message": "Session mismatch"})
+                    continue
+                if env.type == "history.checked":
+                    offer = session.history_offer
+                    released = False
+                    if (session.history_controls and env.session == session.session_id and offer
+                            and env.data == {"token": offer.token} and (not worker or worker.done())
+                            and not any(s.pending_effect and s.pending_effect.journal_id == offer.action_id
+                                        and s.desktop and s.desktop.pending for s in self.sessions.values())):
+                        try:
+                            released = offer.journal.release_checked(offer.action_id)
+                        except (OSError, sqlite3.Error):
+                            pass
+                        if released:
+                            session.history_offer = None
+                            # Retire the entire turn, including queued speech and
+                            # resume grants. Only a new request can act again.
+                            await shutdown("history.checked")
+                    await emit("history.result", {"released": released})
                     continue
                 if session.scoped_background:
                     if (env.type not in BACKGROUND_MESSAGES or (env.type == "input.text.append" and (

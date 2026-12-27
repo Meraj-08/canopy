@@ -567,6 +567,16 @@ struct AboutAndHelpContentTests {
 
 @MainActor
 struct DataRemovalServiceTests {
+    @Test func failedBrainHistoryClearDoesNotReportSuccess() throws {
+        try withTempStores { service, _, conversations, _, _, _, _ in
+            let journal = conversations.deletingLastPathComponent().appendingPathComponent("journal.sqlite")
+            try Data("broken".utf8).write(to: journal)
+            service.requestDeletion(of: .history)
+            #expect(throws: RemovalError.self) { try service.confirmPendingDeletion() }
+            #expect(exists(conversations.appendingPathComponent("history.json")))
+        }
+    }
+
     private func withTempStores(
         _ body: (DataRemovalService, URL, URL, URL, ReceiptArchive, InMemorySecretStore, InMemorySecretStore) throws -> Void
     ) throws {

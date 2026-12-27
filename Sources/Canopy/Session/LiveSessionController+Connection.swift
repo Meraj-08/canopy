@@ -94,6 +94,7 @@ extension LiveSessionController {
 
     // Do not share conversation state, reviews or undo history between clients.
     func detachSession() {
+        historyCheck = nil
         clearStreamingReply()
         // A capture cannot move to another connection, even between tasks.
         if micEnabled || isLiveStreaming {
@@ -380,7 +381,8 @@ extension LiveSessionController {
                         screenAuthorized: screenCaptureEnabled, maxSpendUSD: maxSpendUSD,
                         localOnly: localOnly, integrationMode: integrationMode,
                         expectedRouteDigest: expectedDigest, expectedProviders: providerChain.split(separator: ",").map(String.init),
-                        trackReservations: !localOnly, liveView: live, localPlanner: localPlanner, revokedTasks: revoked
+                        trackReservations: !localOnly, liveView: live, localPlanner: localPlanner, revokedTasks: revoked,
+                        privateHistory: conversations.isPrivate, historyControls: true
                     )
                     guard canInstallConnection(gate) else {
                         await candidate.stopAndDisconnect()
@@ -478,7 +480,10 @@ extension LiveSessionController {
         guard connection === conn, !Task.isCancelled else { return }
         if let ping { connectionHealth.connected(healthAttempt, ping: ping) }
         else { connectionHealth.end(healthAttempt) }
-        let stream = await conn.eventStream(onPause: { [weak self, weak conn] in
+        let stream = await conn.eventStream(onHistory: { [weak self, weak conn] notice in
+            guard let self, let conn, self.connection === conn else { return }
+            self.receiveHistoryCheck(notice)
+        }, onPause: { [weak self, weak conn] in
             guard let conn else { return }
             await self?.beginLiveCorrection(on: conn)
         }, immediate: { [weak self, weak conn] event in

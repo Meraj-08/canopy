@@ -76,6 +76,9 @@ class JournalRecord:
 class UnresolvedWrite(ValueError):
     """A live desktop write may overlap an earlier attempt."""
 
+    def __init__(self, journal: ActionJournal, action: str, kind: str):
+        self.journal, self.action, self.kind = journal, action, kind
+
 
 class ActionJournal:
     """Owner-only SQLite journal. Callers supply raw comparison inputs transiently."""
@@ -132,6 +135,23 @@ class ActionJournal:
                 if name not in columns:
                     self._conn.execute(f"ALTER TABLE action_journal ADD COLUMN {name} TEXT")
             self._conn.execute("CREATE INDEX IF NOT EXISTS journal_target ON action_journal(target_app, status)")
+            # Settings can request this transaction even when Brain is offline.
+            # Never retain task text references, session IDs, timings or telemetry.
+            self._conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS clear_brain_history AFTER UPDATE OF generation ON history_control
+                BEGIN
+                  DELETE FROM action_journal WHERE status NOT IN
+                    ('intent','dispatched','incomplete','uncertain','stopped');
+                  UPDATE action_journal SET visible=0, created_at=0, updated_at=0,
+                    session_id='', permit_id='', route='', reason='unknown', elapsed_ms=NULL,
+                    cost_usd=NULL, task_ref=NULL, input_ref=NULL, status='uncertain';
+                END
+            """)
+            self._conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS forget_hidden_receipt AFTER UPDATE OF status ON action_journal
+                WHEN NEW.visible=0 AND NEW.status IN ('verified','not_sent')
+                BEGIN DELETE FROM action_journal WHERE action_id=NEW.action_id; END
+            """)
         if legacy:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
@@ -165,6 +185,33 @@ class ActionJournal:
     def _window_ref(self, window: tuple[str, str]) -> str:
         return self._refs.ref("window-instance", json.dumps(window))
 
+    def check_overlap(self, session: str, app: str, kind: str, surface: int | None,
+                      task: str, live_input: str | None) -> None:
+        # Known distinct windows are independent except for Mail, where
+        # multiple windows may act on the very same messages.
+        ref = self._refs.ref("surface", str(surface)) if surface is not None else None
+        sid = self._refs.ref("session", session)
+        with self._lock:
+            row = self._conn.execute(
+                f"""SELECT action_id, command_kind FROM action_journal WHERE target_app=? AND {_WARNING_FILTER}
+                    AND (reason!='navigation_reply' OR session_id!=?)
+                    AND (reason!='accepted' OR (session_id!=? AND (task_ref=? OR input_ref=?)))
+                    AND (surface_ref IS NULL OR ? IS NULL OR surface_ref=? OR command_kind='mail' OR ?='mail')
+                    LIMIT 1""",
+                (self._refs.ref("app", app), *_UNRESOLVED, sid, sid, self._refs.ref("task", task),
+                 self._refs.ref("input", live_input or ""), ref, ref, kind),
+            ).fetchone()
+            if row:
+                raise UnresolvedWrite(self, *row)
+
+    def release_checked(self, action: str) -> bool:
+        """User checked this one destination. Do not assert a verified outcome."""
+        with self._lock, self._conn:
+            return self._conn.execute(
+                f"DELETE FROM action_journal WHERE action_id=? AND {_WARNING_FILTER}",
+                (action, *_UNRESOLVED),
+            ).rowcount == 1
+
     def record_intent(
         self,
         *,
@@ -194,20 +241,8 @@ class ActionJournal:
                 current, permitted = self._control()
                 if generation != current or (automatic and not permitted):
                     raise PermissionError("History grants have been revoked")
-            # Check and reserve under one writer lock, including hidden warnings.
-            # A changed scope alone cannot distinguish two views of one document.
-            # Unknown/legacy targets and Mail selections span the whole app.
-            if task_ref is not None and self._conn.execute(
-                f"""SELECT 1 FROM action_journal WHERE target_app=? AND {_WARNING_FILTER}
-                    AND (reason!='navigation_reply' OR session_id!=?)
-                    AND (reason!='accepted' OR (session_id!=? AND (task_ref=? OR input_ref=?)))
-                    AND (task_ref IS NULL OR task_ref=? OR surface_ref IS NULL OR ? IS NULL
-                         OR surface_ref=? OR input_ref=? OR command_kind='mail' OR ?='mail')
-                    LIMIT 1""",
-                (identity[4], *_UNRESOLVED, identity[1], identity[1], task_ref, input_ref,
-                 task_ref, surface_ref, surface_ref, input_ref, identity[3]),
-            ).fetchone():
-                raise UnresolvedWrite()
+            if live_task is not None:
+                self.check_overlap(session_id, target_app, command_kind, surface, live_task, live_input)
             if effect_ref is not None and self._conn.execute(
                 f"SELECT 1 FROM action_journal WHERE effect_ref=? AND ({_WARNING_FILTER} OR status='verified')",
                 (effect_ref, *_UNRESOLVED),
@@ -293,10 +328,9 @@ class ActionJournal:
     def clear_history(self) -> int:
         """Invalidate current grants and hide receipts while retaining uncertain effects."""
         with self._lock, self._conn:
-            self._conn.execute("UPDATE history_control SET generation=generation+1, automatic=0 WHERE id=1")
+            self._conn.execute("BEGIN IMMEDIATE")
             removed = self._conn.execute("SELECT COUNT(*) FROM action_journal WHERE visible=1").fetchone()[0]
-            self._conn.execute(f"DELETE FROM action_journal WHERE NOT ({_WARNING_FILTER})", _UNRESOLVED)
-            self._conn.execute("UPDATE action_journal SET visible=0")
+            self._conn.execute("UPDATE history_control SET generation=generation+1, automatic=0 WHERE id=1")
             return removed
 
     def unresolved_count(self) -> int:

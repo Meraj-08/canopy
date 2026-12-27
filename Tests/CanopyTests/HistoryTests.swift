@@ -62,6 +62,19 @@ struct HistoryTests {
                           dispatchCertainty: .notSent)
     }
 
+    @Test func failedBrainHistoryClearDoesNotReportSuccess() throws {
+        let kit = kit()
+        defer { try? FileManager.default.removeItem(at: kit.folder) }
+        addTask(kit.store, "Fixture")
+        try Data("broken".utf8).write(to: kit.folder.appendingPathComponent("journal.sqlite"))
+        kit.model.refresh()
+        kit.model.beginClear()
+        kit.model.clearAll()
+        #expect(kit.model.notice == nil)
+        #expect(kit.model.problem != nil)
+        #expect(!kit.store.conversations.isEmpty)
+    }
+
     @Test func emptyHistoryIsFriendlyAndOffersNoSamples() async {
         let kit = kit()
         defer { try? FileManager.default.removeItem(at: kit.folder) }
