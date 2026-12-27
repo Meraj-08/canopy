@@ -177,6 +177,34 @@ struct GeneralActionTests {
         #expect(app.asked.isEmpty && app.writes == 0)
     }
 
+    @Test(arguments: ["focus", "text", "window", "stop"])
+    func destinationChangesDuringFinalSelectionRead(change: String) async throws {
+        let gate = try gate()
+        try #require(gate.beginCommand(revision: #require(gate.activeRevision),
+                                       expiresAt: Date().timeIntervalSince1970 + 60))
+        let app = App()
+        var finalRead = false
+        var focus = 1, text = "original"
+        let risk = ActionRisk.ask("Review")
+        let result = await GeneralAction.perform(try action(kind: change == "text" ? "ax_set" : "press"),
+            authority: gate, risk: risk, confirm: { _ in true },
+            selectionMatches: {
+                if finalRead {
+                    switch change {
+                    case "focus": focus = 2
+                    case "text": text = "edited"
+                    case "window": app.windows = []
+                    default: gate.revoke()
+                    }
+                }
+                return true
+            }, selectionReady: { finalRead = true; return true },
+            current: { focus == 1 && text == "original" }, recheck: { risk }, grounded: app.grounded,
+            write: { app.writes += 1; return .delivered }, effect: { .verified("done") }, evidence: "")
+        #expect(finalRead && app.writes == 0)
+        #expect(result.dispatchCertainty == .notSent)
+    }
+
     @Test func expiredPermitAfterIdentityScanDoesNotAskOrRetry() async throws {
         let gate = try gate()
         let app = App()

@@ -249,7 +249,7 @@ enum GeneralAction {
                         pace: CursorSpeedPreset = .quick,
                         sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                         confirm: ((String) async -> Bool)?, identity: Identity? = nil,
-                        selectionMatches: () -> Bool = { true }, selectionReady: () -> Bool = { true },
+                        selectionMatches: (() -> Bool)? = nil, selectionReady: () -> Bool = { true },
                         current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
                         ready: () -> Bool = { true }, requireVerification: Bool = false,
                         requestDeadline: ContinuousClock.Instant? = nil,
@@ -260,7 +260,7 @@ enum GeneralAction {
             return .refused("Control changed before the action", refresh: true)
         }
         let lostSelection = DesktopResult.refused("Check the selection again. Nothing was sent.", refresh: true)
-        guard selectionMatches() else { return lostSelection }
+        guard selectionMatches?() != false else { return lostSelection }
         var decision = risk
         switch action.args.review {
         case nil: break
@@ -297,14 +297,14 @@ enum GeneralAction {
                 if let refusal {
                     return .refused(refusal.message + " Nothing was sent.", refresh: true)
                 }
-                guard selectionMatches() else { return lostSelection }
+                guard selectionMatches?() != false else { return lostSelection }
                 guard stillCurrent else {
                     return .refused("Control changed before the action", refresh: true)
                 }
             }
             asked = true
             guard await confirm(reason) else { return .refused("You did not approve this step.") }
-            guard selectionMatches() else { return lostSelection }
+            guard selectionMatches?() != false else { return lostSelection }
             if let refusal = await identity?.after() {
                 return .refused(refusal.message + " Nothing was sent.")
             }
@@ -335,7 +335,13 @@ enum GeneralAction {
         guard ready(), recheck() == risk, current(), grounded() else {
             return .refused("The window changed before the action. Nothing was sent.", refresh: !asked)
         }
-        guard selectionMatches() else { return lostSelection }
+        if let selectionMatches {
+            guard selectionMatches() else { return lostSelection }
+            // Reading selected item names can outlast the focus, editor or window.
+            guard current(), grounded() else {
+                return .refused("The destination changed before the action. Nothing was sent.", refresh: !asked)
+            }
+        }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
               requestDeadline.map({ .now < $0 }) ?? true,
