@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -120,6 +121,140 @@ struct QuietSelectionTests {
         return found
     }
 
+    @Test func stopSelectionReadsAtCancellationOrMissingList() async {
+        await Task { @MainActor in
+            var calls = 0
+            var reading = SelectionReading<Int>()
+            reading.add(1, selected: Array(0..<16)) { _ in
+                calls += 1
+                withUnsafeCurrentTask { $0?.cancel() }
+                return "Partial"
+            }
+            #expect(calls == 1)
+            #expect(!reading.complete && reading.repeatKey == nil && reading.summary == nil)
+        }.value
+        var missing = SelectionReading<Int>()
+        missing.add(1, selected: nil) { _ in nil }
+        missing.add(2, selected: [10]) { _ in Issue.record("Read after missing list"); return nil }
+    }
+
+    @Test func selectionDeadlineDiscardsPartialNamesAcrossLists() {
+        var reading = SelectionReading<Int>()
+        var available = true
+        var calls = 0
+        for list in 1...3 {
+            reading.add(list, selected: [1, 2], withinBudget: { available }) { _ in
+                calls += 1
+                if calls == 3 { available = false }
+                return "Partial"
+            }
+        }
+        #expect(calls == 3)
+        #expect(!reading.complete && !reading.matches(reading))
+        #expect(reading.summary == nil && reading.repeatKey == nil)
+    }
+
+    @Test func onlyExplicitEmptySelectionCountsAsEmpty() {
+        typealias Reading = SelectionReading<Int>
+        #expect(Reading.selectedItems(role: "AXList") { _ in (.success, []) } == [])
+        #expect(Reading.selectedItems(role: "AXList") { _ in (.success, nil) } == nil)
+        #expect(Reading.selectedItems(role: "AXList") { _ in (.attributeUnsupported, nil) } == nil)
+        #expect(Reading.selectedItems(role: "AXGrid") { key in
+            key == kAXSelectedCellsAttribute ? (.success, [10]) : (.success, [])
+        } == [10])
+        for error in [AXError.noValue, .cannotComplete, .invalidUIElement] {
+            let items = Reading.selectedItems(role: "AXTable") { key in
+                key == kAXSelectedRowsAttribute ? (error, nil) : (.success, [])
+            }
+            #expect(items == nil)
+        }
+        let empty = Reading.selectedItems(role: "AXTable") { key in
+            key == kAXSelectedRowsAttribute ? (.success, []) : (.attributeUnsupported, nil)
+        }
+        #expect(empty == [])
+        let failedCells = Reading.selectedItems(role: "AXTable") { key in
+            key == kAXSelectedRowsAttribute ? (.success, []) : (.cannotComplete, nil)
+        }
+        #expect(failedCells == nil)
+        let fallback = Reading.selectedItems(role: "AXOutline") { key in
+            key == kAXSelectedChildrenAttribute ? (.success, [11]) : (.attributeUnsupported, nil)
+        }
+        #expect(fallback == [11])
+    }
+
+    @Test func selectionProofBeforeDispatch() async throws {
+        func dispatch(_ before: SelectionReading<Int>, _ after: SelectionReading<Int>,
+                      late: Bool = false, inventory: () -> Bool = { true }, sends: Bool = false) async throws {
+            var live = before
+            var asked = false
+            var sent = false
+            let gate = LiveExecutionAuthority(mode: .background)
+            try #require(gate.admit(detector: nil))
+            let revision = try #require(gate.activeRevision), expires = Date().timeIntervalSince1970 + 60
+            try #require(gate.beginCommand(revision: revision, expiresAt: expires))
+            let wire: [String: Any] = ["cmd_id": "c1", "kind": "press", "element": 1, "args": [String: String](), "permit": [
+                "permit_id": "p", "session_id": "s", "cmd_id": "c1", "target_app": "a.b", "frame_seq": 0,
+                "issued_at": 0.0, "expires_at": expires, "signature": "x"]]
+            let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+            let result = await GeneralAction.perform(
+                action, authority: gate, risk: .ask("Confirm"), confirm: { _ in
+                    asked = true
+                    if !late { live = after }
+                    return true
+                },
+                selectionMatches: { before.matches(live) }, selectionReady: inventory,
+                current: { true }, recheck: { .ask("Confirm") },
+                grounded: {
+                    if late { live = after }
+                    return true
+                },
+                write: { sent = true; return .delivered }, effect: { .verified("done") }, evidence: "")
+            #expect(asked == before.complete)
+            #expect(sent == sends)
+            if sends {
+                #expect(result.verified)
+            } else {
+                #expect(result.canLookAgain && result.dispatchCertainty == .notSent)
+                #expect(!gate.hasUnresolvedWrite)
+            }
+        }
+        let unknown = reading([(1, nil)])
+        let empty = reading([(1, [])])
+        let unnamed = reading([(1, [10])])
+        let known = reading([(1, [10])], names: [10: "Trip"])
+        let many = reading([(1, Array(0...16))])
+        func sidebarAndCell(_ cell: Int) -> SelectionReading<Int> {
+            let selected = SelectionReading<Int>.selectedItems(role: "AXTable") { key in
+                (.success, key == kAXSelectedCellsAttribute ? [cell] : [])
+            }
+            return reading([(1, [10]), (2, selected)], names: [10: "Sidebar", 20: "A", 21: "B"])
+        }
+        try await dispatch(sidebarAndCell(20), sidebarAndCell(21))
+        try await dispatch(sidebarAndCell(20), sidebarAndCell(20), sends: true)
+        try await dispatch(unknown, unknown)
+        try await dispatch(unknown, empty)
+        try await dispatch(empty, unknown)
+        try await dispatch(known, unknown, late: true)
+        try await dispatch(unnamed, reading([(1, [11])]))
+        try await dispatch(many, reading([(1, Array(0..<16) + [30])]))
+        try await dispatch(empty, reading([]))
+        try await dispatch(.init(complete: false), .init(complete: false))
+        for valid in [reading([]), empty, known, unnamed, many] {
+            try await dispatch(valid, valid, sends: true)
+        }
+
+        // The original list still answers, but the final layer scan cannot prove the inventory.
+        for (nodes, status) in [([0], AXScanStatus.complete), ([0, 1, 2], .complete),
+                                ([0, 1], .truncated), ([0, 1], .unavailable), ([0, 1, 3], .complete),
+                                ([0, 1], .complete)] {
+            try await dispatch(known, known, inventory: {
+                SelectionReading.covers(.init(nodes: nodes, status: status), expected: [1]) {
+                    [0: "AXWindow", 1: "AXList", 2: "AXOutline"][$0] ?? ""
+                }
+            }, sends: nodes == [0, 1] && status == .complete)
+        }
+    }
+
     @Test func anItemThatCannotBeNamedAsksAndStaysBound() {
         // Item 10 is blank or private, so only its handle is known.
         for names in [[:], [10: ""], [10: " \n"]] {
@@ -150,7 +285,7 @@ struct QuietSelectionTests {
         // The sidebar is unchanged, but another file is selected.
         #expect(first != reading([(100, [1]), (200, [3])], names: names))
         // Nothing was selected, then something was.
-        #expect(reading([(200, [])]) == reading([]) && reading([]).review(.run) == .run)
+        #expect(reading([(200, [])]) != reading([]) && reading([]).review(.run) == .run)
         #expect(reading([(200, [])]) != reading([(200, [2])], names: names))
         // A list that does not answer is not an empty one.
         #expect(reading([(200, nil)]).review(.run).asks && reading([(200, nil)]) != reading([(200, [])]))
@@ -185,6 +320,44 @@ struct QuietSelectionTests {
         {"cmd_id":"\(id)","kind":"\(kind)","args":{"keys":"\(keys)"}}
         """
         return try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8))
+    }
+
+    @Test func retryAfterUnreadableSelectionNeedsFreshCommandAndGrant() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "retry-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let broker = try ExecutionBroker(directory: dir)
+        guard case .accepted(let grant) = try broker.admit(caller: "test", request: "r", body: "select") else {
+            Issue.record("Expected grant")
+            return
+        }
+        func send(_ id: String, _ selection: [String]?, keys: String = "return", general: Bool = true) throws {
+            let action = try decodeAction(id: id, kind: "press", keys: keys)
+            _ = try broker.consumeDesktopAction(grant, action: action, sessionID: "s",
+                                                 sourceBundle: "finder", selection: selection, general: general)
+        }
+        try send("first", nil)
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("busy", ["Trip"]) }
+        broker.returned(grant, result: .refused("Read again", refresh: true))
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("first", ["Trip"]) }
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("legacy", ["Trip"], general: false) }
+        try send("second", ["Trip"])
+        broker.returned(grant, result: .refused("Read again", refresh: true))
+        try send("recovered", ["Lab"])
+        broker.returned(grant, result: .refused("Read again", refresh: true))
+        try send("final", ["Trip"])
+        broker.returned(grant, result: .dispatched("Sent", changed: false))
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("third", ["Trip"]) }
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("fourth", ["Lab"]) }
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("fifth", ["Other"]) }
+        try send("decline", nil, keys: "tab")
+        broker.returned(grant, result: .refused("Declined"))
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("declined", ["Trip"], keys: "tab") }
+
+        // A fresh ID and an eligible retry still need a live grant.
+        try send("pending", nil, keys: "down")
+        broker.returned(grant, result: .refused("Read again", refresh: true))
+        broker.finish(grant)
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("expired", ["Trip"], keys: "down") }
     }
 
     @Test func selectionIsIncludedInBrokerRepeatIdentity() throws {

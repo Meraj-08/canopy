@@ -190,6 +190,8 @@ public final class ExecutionBroker {
         catch { receipts[grant.id] = nil; throw error }
         active = grant
         attempts = [:]
+        retryAttempts = [:]
+        pendingAttempt = nil
         sentInputs = []
         askedInputs = []
         askedNames = []
@@ -233,11 +235,17 @@ public final class ExecutionBroker {
                   old.allSatisfy({ $0.map(stillVisible) == true }) else { throw Failure.revoked }
             askAboutTwin = true
         }
-        let times = input.map { attempts[$0, default: 0] } ?? 0
-        try consume(grant, command: action.id, body: action.signedContent(signature: sessionID, includeRepeat: false),
+        // A fresh observation can supply a previously unknown selection. Only a
+        // proven-unsent retry may carry its attempt across that identity change.
+        let body = action.signedContent(signature: sessionID, includeRepeat: false)
+        let digest = fingerprint(body)
+        let times = input.map { max(attempts[$0, default: 0], retryAttempts[digest, default: 0]) } ?? 0
+        try consume(grant, command: action.id, body: body,
                     isActivation: action.kind == "open", alreadyActive: destination != nil && sourceBundle == destination,
                     attempt: general ? times : 0)
         if let input { attempts[input] = times + 1 }
+        retryAttempts[digest] = nil
+        pendingAttempt = general && input != nil ? (digest, times + 1) : nil
         pendingInput = input
         pendingName = name
         pendingQuestion = asking || askAboutTwin || action.args.review == "required"
@@ -303,6 +311,8 @@ public final class ExecutionBroker {
     private var reopenedName: NamedInput?
     private static let navigation: Set<String> = ["scroll", "focus"]
     private var attempts: [Input: Int] = [:]
+    private var retryAttempts: [Data: Int] = [:]
+    private var pendingAttempt: (digest: Data, next: Int)?
     private var sentInputs = Set<Input>()
     /// Refused for good, for example by the user. Asking at once again would only nag.
     private var declined = Set<Input>()
@@ -329,6 +339,10 @@ public final class ExecutionBroker {
     private func settleInput(_ result: DesktopResult, opens: Bool) {
         guard let input = pendingInput else { return }
         pendingInput = nil
+        if let pendingAttempt, result.canLookAgain, !result.partialChange {
+            retryAttempts[pendingAttempt.digest] = pendingAttempt.next
+        }
+        pendingAttempt = nil
         // A refused command was never an input. It reopens only itself.
         guard result.dispatchCertainty != .notSent else {
             if !result.retryable {

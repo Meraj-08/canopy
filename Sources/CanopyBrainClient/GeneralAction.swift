@@ -122,17 +122,20 @@ enum GeneralAction {
 
     struct WindowOpening<Window: Equatable> {
         let command: WindowCommand?
+        private var latest: [Window]?
         private(set) var before: [Window]?
 
         init(_ item: RiskControl?) { command = WindowCommand(item) }
 
-        /// perform first calls grounded at the final pre-write check. Freeze
-        /// that membership snapshot across every subsequent readback.
+        /// A selection read may separate two grounding checks. Only the last
+        /// pre-write membership can distinguish a new window from an existing one.
         mutating func grounded(_ windows: [Window]?) -> Bool {
             guard let windows else { return false }
-            if command != nil, before == nil { before = windows }
+            if command != nil, before == nil { latest = windows }
             return true
         }
+
+        mutating func freezeBeforeWrite() { before = latest }
 
         func opened(_ focused: Window, in windows: [Window]) -> Bool {
             guard let before else { return false }
@@ -249,6 +252,7 @@ enum GeneralAction {
                         pace: CursorSpeedPreset = .quick,
                         sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                         confirm: ((String) async -> Bool)?, identity: Identity? = nil,
+                        selectionMatches: (() -> Bool)? = nil, selectionReady: () -> Bool = { true },
                         current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
                         ready: () -> Bool = { true }, requireVerification: Bool = false,
                         requestDeadline: ContinuousClock.Instant? = nil,
@@ -258,6 +262,8 @@ enum GeneralAction {
         guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite, current() else {
             return .refused("Control changed before the action", refresh: true)
         }
+        let lostSelection = DesktopResult.refused("Check the selection again. Nothing was sent.", refresh: true)
+        guard selectionMatches?() != false else { return lostSelection }
         var decision = risk
         switch action.args.review {
         case nil: break
@@ -294,12 +300,14 @@ enum GeneralAction {
                 if let refusal {
                     return .refused(refusal.message + " Nothing was sent.", refresh: true)
                 }
+                guard selectionMatches?() != false else { return lostSelection }
                 guard stillCurrent else {
                     return .refused("Control changed before the action", refresh: true)
                 }
             }
             asked = true
             guard await confirm(reason) else { return .refused("You did not approve this step.") }
+            guard selectionMatches?() != false else { return lostSelection }
             if let refusal = await identity?.after() {
                 return .refused(refusal.message + " Nothing was sent.")
             }
@@ -326,8 +334,16 @@ enum GeneralAction {
         }
         // The layer scan can take hundreds of milliseconds. Re-read the risk
         // and check focus, label and hit target after it, immediately before commit.
+        guard selectionReady() else { return lostSelection }
         guard ready(), recheck() == risk, current(), grounded() else {
             return .refused("The window changed before the action. Nothing was sent.", refresh: !asked)
+        }
+        if let selectionMatches {
+            guard selectionMatches() else { return lostSelection }
+            // Reading selected item names can outlast the focus, editor or window.
+            guard current(), grounded() else {
+                return .refused("The destination changed before the action. Nothing was sent.", refresh: !asked)
+            }
         }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,

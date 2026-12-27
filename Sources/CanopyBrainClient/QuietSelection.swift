@@ -151,28 +151,73 @@ struct SelectionBinding<Handle: Hashable>: Equatable {
 struct SelectionReading<Handle: Hashable>: Equatable {
     static var limit: Int { 16 }
     private(set) var bindings: [SelectionBinding<Handle>] = []
+    /// All relevant containers must answer, even if both reads fail in the same way.
+    private(set) var complete: Bool
+
+    init(complete: Bool = true) { self.complete = complete; judged = complete }
+
+    func matches(_ fresh: Self) -> Bool {
+        complete && fresh.complete && self == fresh
+    }
+
+    /// No selected rows can still mean selected cells. Require an explicit
+    /// empty array and no failed reads before reporting an empty selection.
+    static func selectedItems(role: String, read: (String) -> (AXError, [Handle]?)) -> [Handle]? {
+        var keys = AXSelection.attributes(for: role).map(\.name)
+        // Some tables expose only selected children, and some lists only rows.
+        if role == "AXTable" || role == "AXOutline" { keys.append(kAXSelectedChildrenAttribute) }
+        if role == "AXList" { keys.append(kAXSelectedRowsAttribute) }
+        var sawEmpty = false
+        for key in keys {
+            let (status, items) = read(key)
+            switch status {
+            case .success:
+                guard let items else { return nil }
+                if !items.isEmpty { return items }
+                sawEmpty = true
+            case .attributeUnsupported: continue
+            default: return nil
+            }
+        }
+        return sawEmpty ? [] : nil
+    }
+
+    /// Check the whole action surface, not just the controls sent to the planner.
+    static func covers(_ scan: AXTraversal<Handle>, expected: [Handle], role: (Handle) -> String) -> Bool {
+        guard scan.status == .complete else { return false }
+        var remaining = Set(expected)
+        for node in scan.nodes {
+            let value = role(node)
+            guard !value.isEmpty else { return false }
+            if AXFormRank.collections.contains(value), remaining.remove(node) == nil { return false }
+        }
+        return remaining.isEmpty
+    }
+
     /// False when a selected item is private, unnamed, unreadable or past the limit.
     private(set) var judged = true
 
     /// `selected` is nil when the list did not answer.
-    mutating func add(_ container: Handle, selected: [Handle]?, name: (Handle) -> String?) {
-        guard let selected else {
-            judged = false
-            bindings.append(.init(container: container, items: []))
+    mutating func add(_ container: Handle, selected: [Handle]?,
+                      withinBudget: () -> Bool = { !Task.isCancelled }, name: (Handle) -> String?) {
+        guard complete, let selected, withinBudget() else {
+            self = .init(complete: false)
             return
         }
-        guard !selected.isEmpty else { return }
-        let items = selected.enumerated().map { index, item in
-            let name = index < Self.limit ? name(item) ?? "" : ""
-            let blank = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            return SelectionBinding<Handle>.Item(handle: item, name: blank ? "" : name)
+        var items: [SelectionBinding<Handle>.Item] = []
+        for (index, item) in selected.enumerated() {
+            guard withinBudget() else { self = .init(complete: false); return }
+            let value = index < Self.limit ? name(item) ?? "" : ""
+            guard withinBudget() else { self = .init(complete: false); return }
+            let blank = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if blank { judged = false }
+            items.append(.init(handle: item, name: blank ? "" : value))
         }
-        if items.contains(where: \.name.isEmpty) { judged = false }
         bindings.append(.init(container: container, items: items))
     }
 
     func review(_ risk: ActionRisk) -> ActionRisk {
-        judged ? risk : risk.raised(to: .ask("Pip can’t tell exactly what is selected. Check the selection first."))
+        complete && judged ? risk : risk.raised(to: .ask("Pip can’t tell exactly what is selected. Check the selection first."))
     }
 
     var summary: String? {
@@ -181,7 +226,7 @@ struct SelectionReading<Handle: Hashable>: Equatable {
     }
 
     /// Nil when unsure, so a repeat is never mistaken for a new step.
-    var repeatKey: [String]? { judged ? bindings.flatMap(\.repeatKey) : nil }
+    var repeatKey: [String]? { complete && judged ? bindings.flatMap(\.repeatKey) : nil }
 }
 
 /// Section 3: focusing an editable native text field without a name may also run
