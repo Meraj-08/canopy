@@ -808,13 +808,17 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
                 return False
             continue
 
-        named = _NAMED.search(part)
-        target = _APPS[named[0]] if named else None
-        if (target or scope or receipts[0]["before"]) == mail.APP:
-            if op := mail.requested_operation(part):
-                if not any(_mail_step_matches(r, op, part) for r in remaining):
-                    return False
-                continue
+        # A Smart Mailbox can be named after an app, e.g. "Notes".
+        op = mail.requested_operation(part)
+        if op in {"smart", "favorite"} and mail.organization_target(part, op) is not None:
+            target = mail.APP
+        else:
+            named = _NAMED.search(part)
+            target = _APPS[named[0]] if named else None
+        if op and (target or scope or receipts[0]["before"]) == mail.APP:
+            if not any(_mail_step_matches(r, op, part) for r in remaining):
+                return False
+            continue
         if _NEW_DOCUMENT.match(part):
             scope = target or scope or "com.apple.TextEdit"
             created = next((r for r in remaining if r["action"] == "new_document"), None)

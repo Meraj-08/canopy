@@ -98,7 +98,9 @@ A generic question or an earlier conversation cannot supply this scope.
 
 * Search matches a literal substring, ignoring case, in the current message
   list’s Subject and optional From columns. Read restricts results to selected
-  rows. The local review shows up to 16 matching header previews. The action
+  rows. Use “read selected headers matching” for a selection. Adding extra
+  filters to a search or read stops the request before preview.
+  The local review shows up to 16 matching header previews. The action
   result carries a count. Normal observation and text-sharing controls still apply.
 * An archive plan lists the scope, number of matches, newest count and row
   positions. Selection may mark messages as read. Selection and Archive each

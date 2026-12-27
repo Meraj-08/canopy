@@ -111,6 +111,24 @@ class MailTests(GeneralActFixture):
                 dict(action="mail", before=MAIL, after=MAIL, evidence="Mail search matched 1")
             ], MAIL))
 
+    async def test_smart_mailbox_named_after_app_requires_mail_proof(self):
+        goal = "Open the Notes Smart Mailbox"
+        task = await self.run_goal(
+            ["mail smart Work Inbox Notes", "done finished", "complete"],
+            [(reviewed("Mail Smart Mailbox verified"), [button(2)])], goal)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([c["kind"] for c in self.commands], ["mail"])
+
+    def test_app_activation_cannot_prove_mailbox_change_or_favorite(self):
+        opened = dict(action="open", before=MAIL, after="com.apple.Notes", evidence="Foreground app verified")
+        self.assertTrue(_evidence_covers_goal("Open Notes", [opened], opened["after"]))
+        for goal, proof in [("Open the Notes Smart Mailbox", "Mail Smart Mailbox verified"),
+                            ("Add the Notes Smart Mailbox to Favorites", "Mail favorite verified")]:
+            row = dict(action="mail", before=MAIL, after=MAIL, evidence=proof)
+            self.assertFalse(_evidence_covers_goal(goal, [opened], opened["after"]))
+            self.assertFalse(_evidence_covers_goal(goal, [dict(row, evidence="Mail search matched 1")], MAIL))
+            self.assertTrue(_evidence_covers_goal(goal, [row], MAIL))
+
     async def test_only_one_named_organization_target_can_be_signed(self):
         for goal, line in [
             ("Switch to the Primary category in Mail", "mail category Work Inbox Promotions"),
@@ -170,6 +188,8 @@ class MailTests(GeneralActFixture):
     async def test_generic_questions_and_missing_scope_cannot_dispatch_mail(self):
         scope = '"failed PR" in "Inbox" of account "Work"'
         for goal, operation in [
+            ("Can you see those failed PR emails?", "search"),
+            ("Can you see those failed PR emails?", "read"),
             ("Where are the failed pull request notifications?", "search"),
             ("Where are the failed pull request notifications?", "read"),
             (f"Where is {scope}?", "search"),
@@ -197,6 +217,21 @@ class MailTests(GeneralActFixture):
                 [(reviewed(f"Mail {operation} matched 2", True), [button(2)])], goal)
             self.assertEqual(task["status"], "completed", task)
             self.assertEqual(len(self.commands), 1)
+
+    async def test_search_and_read_cannot_drop_separate_restrictions(self):
+        scope = '"failed PR" in "Inbox" of account "Work"'
+        for goal, operation in [
+            (f"In Mail, search for {scope}, only in selected messages", "search"),
+            (f"Only selected rows; search for {scope}", "search"),
+            (f"Find {scope} and skip unread messages", "search"),
+            (f"Read selected headers matching {scope}. Exclude flagged messages.", "read"),
+            (f"Read selected headers matching {scope}, only the newest 2 then open Notes", "read"),
+        ]:
+            with self.subTest(goal=goal):
+                self.setUp()
+                task = await self.run_goal([f"mail {operation} {SCOPE}"], [], goal)
+                self.assertEqual(task["status"], "blocked", task)
+                self.assertEqual(self.commands, [])
 
     async def test_canonical_draft_scope_cannot_be_substituted(self):
         scope = '"failed PR" in "Inbox" of account "Work"'

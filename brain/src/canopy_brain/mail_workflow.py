@@ -61,10 +61,12 @@ def requested_keep(goal: str) -> int | None:
 
 def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
     """Only a scoped user clause may request message access, even before review."""
-    scopes = [(requested_operation(part), part) for part in clauses if re.search(_SCOPE, part, re.I)]
-    if len(scopes) != 1:
+    # Exact app activations have already been removed. Any remaining clause
+    # could restrict which headers may be previewed, even across punctuation.
+    if len(clauses) != 1:
         return False
-    operation, part = scopes[0]
+    part = clauses[0]
+    operation = requested_operation(part)
     # Search can preview an archive. Reading selected headers cannot authorize
     # searching the rest of the list, or vice versa.
     allowed = {
@@ -74,11 +76,6 @@ def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
         "archive": {"archive"},
     }
     if operation not in allowed.get(args["operation"], set()):
-        return False
-    # The caller has removed exact app activations. Every other clause
-    # could restrict the archive, including one split off by punctuation.
-    # Only a preservation phrase attached to the scoped clause is supported.
-    if operation == "archive" and len(clauses) != 1:
         return False
     # Require an affirmative filter. A substring anywhere in a sentence
     # cannot distinguish "matching" from "not matching" or an exclusion.
@@ -94,16 +91,23 @@ def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
             and tuple(literals[i] for i in indices) == (args["text"], args["value"], args["target"]))
 
 
+def organization_target(clause: str, operation: str) -> str | None:
+    """Return the name or masked literal only for an exact organization request."""
+    if operation not in _ORGANIZE:
+        return None
+    match = re.fullmatch(_PREFIX + _ORGANIZE[operation] + r"(?: in (?:apple )?mail)?", clause, re.I)
+    return match["name"] if match else None
+
+
 def matches_organization(clauses: list[str], literals: list[str], args: dict) -> bool:
     """Bind the named destination before any native review or signature."""
     operation = args["operation"]
     parts = [part for part in clauses if requested_operation(part) == operation]
-    if len(parts) != 1 or operation not in _ORGANIZE:
+    if len(parts) != 1:
         return False
-    match = re.fullmatch(_PREFIX + _ORGANIZE[operation] + r"(?: in (?:apple )?mail)?", parts[0], re.I)
-    if not match:
+    name = organization_target(parts[0], operation)
+    if name is None:
         return False
-    name = match["name"]
     if quoted := re.fullmatch(_LITERAL, name):
         index = int(quoted[1])
         if index >= len(literals):
