@@ -38,6 +38,31 @@ struct HUDActivityTests {
         #expect(HUDActivity.resolve(companion: model, liveMic: true) == .listening)
     }
 
+    @Test func localVoicePhasesSuppressCompletedBubbleButAllowCurrentStreamingText() {
+        var model = CompanionModel()
+        model.displayReply("An earlier reply", listening: false)
+        for voice: VoiceControlActivity in [.preparing, .listening, .transcribing, .readyForReview] {
+            let phase = HUDActivity.resolve(companion: model, voice: voice, hasSound: true,
+                                            reviewing: voice == .readyForReview)
+            #expect(phase.hidesConversationBubble(isStreaming: false, voice: voice, localVoiceAvailable: true))
+            #expect(!phase.hidesConversationBubble(isStreaming: true, voice: voice, localVoiceAvailable: true))
+        }
+        #expect(!HUDActivity.resolve(companion: model)
+            .hidesConversationBubble(isStreaming: false, voice: .idle, localVoiceAvailable: true))
+    }
+
+    @Test(arguments: [VoiceControlActivity.cancelled, .blocked])
+    func stoppedOrBlockedLocalVoiceKeepsCompletedBubbleHidden(voice: VoiceControlActivity) {
+        var model = CompanionModel()
+        model.displayReply("An earlier reply", listening: false)
+        let phase = HUDActivity.resolve(companion: model, voice: voice)
+        #expect(phase == (voice == .cancelled ? .stopped : .blocked))
+        #expect(voice.hidesHUDSessionDetails(localVoiceAvailable: true))
+        #expect(phase.hidesConversationBubble(isStreaming: false, voice: voice, localVoiceAvailable: true))
+        #expect(!phase.hidesConversationBubble(isStreaming: false, voice: voice, localVoiceAvailable: false))
+        #expect(!phase.hidesConversationBubble(isStreaming: true, voice: voice, localVoiceAvailable: true))
+    }
+
     @Test func newMicrophoneSamplesDoNotHideWrittenVoiceFeedback() {
         var model = CompanionModel()
         model.finishTask(status: "completed", text: "Previous task", listening: true)

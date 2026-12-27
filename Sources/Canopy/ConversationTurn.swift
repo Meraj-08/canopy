@@ -15,6 +15,7 @@ final class ConversationTurn {
     private var finished = false
     private var uncertainCommands = Set<String>()
     private(set) var hasVerifiedAction = false
+    var previewObservationRetired = false
     var uncertain: Bool { !uncertainCommands.isEmpty }
     var usedAppNotes: Bool { appNotesName != nil }
 
