@@ -1,4 +1,5 @@
 @testable import CanopyBrainClient
+import AppKit
 import Foundation
 import Testing
 @testable import Canopy
@@ -83,8 +84,10 @@ struct StoppedWriteTests {
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"] != nil),
-          arguments: [false, true])
-    func stopWhileTypingSettlesOnTheOriginalSocket(failSave: Bool) async throws {
+          arguments: ["typing", "failed save", "paragraph paste"])
+    func stopWhileTypingSettlesOnTheOriginalSocket(_ scenario: String) async throws {
+        let failSave = scenario == "failed save"
+        let paste = scenario == "paragraph paste"
         try await SharingSessionTests().withRecordedBrain(localOnly: true) { url, owner, log in
             let broker = try ExecutionBroker(directory: log.deletingLastPathComponent().appending(path: "Writer"))
             guard case .accepted(let grant) = try broker.admit(caller: "local", request: "first", body: "type") else {
@@ -95,7 +98,9 @@ struct StoppedWriteTests {
             let gate = LiveExecutionAuthority(mode: .drive)
             try #require(gate.admit { { true } })
             let socket = BrainConnection(url: url, ownerToken: owner, authority: gate)
-            try await socket.connect(mode: .drive, driveConsent: true, localOnly: true, historyControls: true)
+            try await socket.connect(mode: .drive, driveConsent: true, reportTaskStarts: paste,
+                                     generalActions: paste, localOnly: true,
+                                     integrationMode: .canopyUsesPlanner, historyControls: true)
             session.grant = grant
             session.connection = socket
             session.authority = gate
@@ -107,27 +112,58 @@ struct StoppedWriteTests {
             let editor = AXElementSnapshot(ref: 1, role: "AXTextArea", label: "Private field",
                                            frame: [0, 0, 100, 100], focused: true)
             try await socket.sendAXElements([editor], activeApp: "com.apple.TextEdit")
-            try await socket.sendTextRequest("type Canopy")
+            let revision = try #require(gate.activeRevision)
+            if paste {
+                let target = try #require(DesktopTarget(pid: 120001, bundle: "com.apple.Notes",
+                                                       window: AXUIElementCreateApplication(120001)))
+                let source = ParagraphSource(target: target, name: "Notes", text: "Private paragraph")
+                let move = ParagraphHandoff(source: source, request: "Use this document")
+                move.plan(new: false)
+                session.paragraph = move
+                try await socket.sendParagraphRequest(move.wireRequest, turn: revision)
+            } else {
+                try await socket.sendTextRequest("type Canopy")
+            }
+            var command: String?
             for await event in events {
                 if case .sessionCreated = event { continue }
+                if case .taskStarted = event { continue }
+                if case .taskProgress = event { continue }
                 guard case .execute(let action) = event, action.kind == "type" else {
                     Issue.record("Expected a typing command, got \(event)")
                     return
                 }
+                if let move = session.paragraph {
+                    try #require(action.id.hasPrefix("paragraph-") && action.args.text == move.reference)
+                    try #require(move.transfer.begin(move.transfer.ticket) == true)
+                }
+                command = action.id
                 try broker.consume(grant, command: action.id, body: Data([1]))
                 break
             }
-            let revision = try #require(gate.activeRevision)
-            try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 30))
+            let dispatched = try #require(command)
+            let move = session.paragraph
+            try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 30,
+                                           commandID: dispatched))
             try #require(gate.commitWrite())
             session.micEnabled = true
             session.isLiveStreaming = true
             session.nativeActionPending = true
             session.emergencyStop(reason: "Stopped")
             try await waitUntil { session.historyCheck != nil }
-            guard case .check(let token, let message, _) = session.historyCheck else {
+            guard case .check(let token, let message, let checked) = session.historyCheck else {
                 Issue.record("Missing typing notice")
                 return
+            }
+            #expect(checked == dispatched)
+            if let move {
+                #expect(session.paragraph == nil && session.heldParagraph == nil && socket.isHistoryOnly)
+                #expect(!message.contains(move.source.text) && !message.contains(move.reference))
+                move.transfer.settle(.notSent)
+                #expect(move.transfer.begin(move.transfer.ticket) == false)
+                await #expect(throws: CancellationError.self) {
+                    try await socket.sendParagraphRequest(move.wireRequest, turn: revision)
+                }
             }
             #expect(!session.canCheckHistory(token, on: socket))
             #expect(throws: ExecutionBroker.Failure.busy) {
@@ -165,6 +201,10 @@ struct StoppedWriteTests {
             }
             #expect(session.historyCheck == nil && session.statusLine == "Checked. You can make a new request.")
             #expect(!gate.commitWrite())
+            #expect(!broker.hasBlockingReceipts && broker.unresolved.map(\.id) == [grant.id])
+            #expect(throws: ExecutionBroker.Failure.revoked) {
+                try broker.consume(grant, command: dispatched, body: Data([1]))
+            }
             _ = try broker.admit(caller: "local", request: "next", body: "corrected")
         }
     }
