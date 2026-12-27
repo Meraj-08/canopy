@@ -105,7 +105,8 @@ final class ConversationStore: ObservableObject {
     private var ownership: ReceiptArchive.Ownership?
     private var loadedRevision: Data?
     private var pendingResults = Set<UUID>()
-    private(set) var reopenedEntryIDs: Set<UUID> = []
+    private var reopenedEntries: Set<UUID>?
+    var reopenedEntryIDs: Set<UUID> { reopenedEntries ?? [] }
     var restartRecoveryTime: Date { now() }
     var unsavedFinish: Bool { !pendingResults.isEmpty }
     var ownsHistory: Bool { file == nil || ownership != nil }
@@ -123,9 +124,6 @@ final class ConversationStore: ObservableObject {
             recoveryArchive = ReceiptArchive(directory: folder.lastPathComponent == "Conversations" ? run : folder)
         } else { recoveryArchive = ReceiptArchive() }
         reload()
-        if file != nil, loadState == .readable, failure == nil {
-            reopenedEntryIDs = Set(saved.conversations.flatMap(\.entries).map(\.id))
-        }
     }
 
     /// Release at shutdown. Any later use requires a full reload under a new lease.
@@ -220,12 +218,12 @@ final class ConversationStore: ObservableObject {
             failure = nil
             let bytes = try file?.read()
             loadedRevision = Self.revision(bytes)
-            guard let data = bytes else {
-                saved = History()
-                return destination
-            }
-            let loaded = try JSONDecoder().decode(History.self, from: data)
+            let loaded = try bytes.map { try JSONDecoder().decode(History.self, from: $0) } ?? History()
             guard loaded.version == 1 else { throw ConversationHistoryFile.Failure.invalidFile }
+            // An empty successful load also establishes this process's starting point.
+            if file != nil, reopenedEntries == nil {
+                reopenedEntries = Set(loaded.conversations.flatMap(\.entries).map(\.id))
+            }
             saved = loaded
             var recovered = loaded
             if interruptRunning(in: &recovered) {

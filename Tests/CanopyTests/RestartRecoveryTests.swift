@@ -1,8 +1,8 @@
 import ApplicationServices
-import CanopyBrainClient
 import Foundation
 import Testing
 @testable import Canopy
+@testable import CanopyBrainClient
 
 @MainActor
 struct RestartRecoveryTests {
@@ -57,8 +57,17 @@ struct RestartRecoveryTests {
     @Test func reviewStagesFreshMailSearchWithoutReplayingTheArchive() throws {
         let fixture = Fixture()
         defer { fixture.cleanup() }
+        fixture.now = Date().addingTimeInterval(10)
         let before = fixture.open()
-        let id = try fixture.record(fixture.archiveGoal, in: before)
+        let action = try JSONDecoder().decode(DesktopAction.self, from: Data(#"""
+        {"cmd_id":"prepare","kind":"mail","args":{"operation":"prepare","text":"Failed PR","value":"Inbox","target":"Fixture","count":5}}
+        """#.utf8))
+        try #require(ActionRisk.route(action, bundle: "com.apple.mail", general: true) == .mail)
+        let turn = try #require(ConversationTurn(store: before, requestID: UUID(), goal: fixture.archiveGoal,
+                                                target: "com.apple.mail", mode: .drive))
+        let historyKind = TaskFollowUp.recordedKind(for: action, goal: fixture.archiveGoal, verified: true)
+        turn.record(id: action.id, kind: historyKind, verified: true, certainty: .observedEffect)
+        let id = turn.entryID
         before.close()
 
         let store = fixture.open()
@@ -177,6 +186,42 @@ struct RestartRecoveryTests {
         #expect(live.routeRestartRecoveryQuery("Continue", mode: .drive, typed: true) == nil)
         try #require(fixture.submit("Continue after restart", to: live))
         #expect(live.restartRecoveryOffer == nil && live.draft.text.isEmpty)
+    }
+
+    @Test func firstSuccessfulLoadAfterOwnershipBecomesAvailableCapturesReopenedWork() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanup() }
+        let owner = fixture.open()
+        let previous = try fixture.record(fixture.archiveGoal, in: owner)
+        let store = fixture.open()
+        try #require(store.failure == .inUse)
+
+        owner.close()
+        store.reload()
+        try #require(store.failure == nil)
+        let live = fixture.session(store)
+        try #require(fixture.submit("Continue", to: live))
+        #expect(live.restartRecoveryOffer?.choices.map(\.id) == [previous])
+        live.declineRestartRecovery()
+
+        let current = try fixture.record(fixture.archiveGoal(for: "Invoices"), in: store)
+        store.reload()
+        #expect(store.reopenedEntryIDs == [previous])
+        #expect(!store.reopenedEntryIDs.contains(current))
+    }
+
+    @Test func successfulEmptyStartupNeverPromotesSubsequentEntriesOnReload() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanup() }
+        let store = fixture.open()
+        try #require(store.loadState == .empty && store.failure == nil)
+        try fixture.record(fixture.archiveGoal, in: store)
+        store.reload()
+        #expect(store.reopenedEntryIDs.isEmpty)
+
+        let live = fixture.session(store)
+        try #require(fixture.submit("Continue after restart", to: live))
+        #expect(live.restartRecoveryOffer == nil)
     }
 
     @MainActor private final class Fixture {
