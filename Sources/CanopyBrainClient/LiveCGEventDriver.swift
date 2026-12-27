@@ -765,11 +765,10 @@ public final class LiveCGEventDriver {
                 verifyLive: verifyLive, verifyPoint: verifyPoint)
             guard drawn.ok else { return drawn }
             let steps = drawn.stepsExecuted
-            guard !Task.isCancelled, authority.isActive else {
-                return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: 0)
-            }
-            if let error = verifyLive() {
-                return .interrupted(error, stepsExecuted: steps, releasedInputs: 0)
+            // Every step was sent, so losing the target now leaves the result unknown, not partway.
+            guard !Task.isCancelled, authority.isActive, verifyLive() == nil else {
+                return .interrupted(.readbackMismatch("The drawing was sent, but its window could not be checked afterwards."),
+                                    stepsExecuted: steps, releasedInputs: 0)
             }
             return finalizeCanvasOutcome(
                 .dispatched("Canvas drawing dispatched", steps: steps),
