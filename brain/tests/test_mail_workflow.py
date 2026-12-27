@@ -96,6 +96,37 @@ class MailTests(GeneralActFixture):
                 dict(action="mail", before=MAIL, after=MAIL, evidence="Mail search matched 1")
             ], MAIL))
 
+    async def test_generic_questions_and_missing_scope_cannot_dispatch_mail(self):
+        scope = '"failed PR" in "Inbox" of account "Work"'
+        for goal, operation in [
+            ("Where are the failed pull request notifications?", "search"),
+            ("Where are the failed pull request notifications?", "read"),
+            (f"Where is {scope}?", "search"),
+            ('In Mail, search for "failed PR" in "Inbox"', "search"),
+            ('Read selected headers matching "failed PR" in Mail', "read"),
+            ("Archive failed PR messages in Mail", "prepare"),
+            ("Archive failed PR messages in Mail", "archive"),
+            (f"Read selected headers matching {scope}", "search"),
+            (f"Search for {scope}", "read"),
+            (f"Search for {scope} then archive other messages", "archive"),
+        ]:
+            with self.subTest(goal=goal, operation=operation):
+                self.setUp()
+                count = " 0" if operation in {"prepare", "archive"} else ""
+                task = await self.run_goal([f"mail {operation} {SCOPE}{count}"], [], goal)
+                self.assertEqual(task["status"], "blocked", task)
+                self.assertEqual(self.commands, [])
+
+    async def test_scoped_search_and_selected_read_still_work(self):
+        for operation, request in [("search", "search for"), ("read", "read selected headers matching")]:
+            self.setUp()
+            goal = f'In Mail, {request} "failed PR" in "Inbox" of account "Work".'
+            task = await self.run_goal(
+                [f"mail {operation} {SCOPE}", "done finished", "complete"],
+                [(reviewed(f"Mail {operation} matched 2", True), [button(2)])], goal)
+            self.assertEqual(task["status"], "completed", task)
+            self.assertEqual(len(self.commands), 1)
+
     async def test_canonical_draft_scope_cannot_be_substituted(self):
         scope = '"failed PR" in "Inbox" of account "Work"'
         for other in ['Personal Inbox "failed PR"', 'Work Other "failed PR"', 'Work Inbox PR']:
@@ -110,7 +141,7 @@ class MailTests(GeneralActFixture):
                 self.assertEqual(self.commands, [])
 
     async def test_wrong_count_or_scope_after_selection(self):
-        goal = "Archive failed PR messages in Mail, keeping the latest five."
+        goal = 'Archive messages matching "failed PR" in "Inbox" of account "Work", keeping the latest five.'
         task = await self.run_goal([f"mail archive {SCOPE} 0"], [], goal)
         self.assertEqual(task["status"], "blocked")
         self.assertEqual(self.commands, [])

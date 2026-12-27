@@ -38,16 +38,28 @@ def requested_keep(goal: str) -> int | None:
     return _WORDS.index(token) if token in _WORDS else -1
 
 
-def matches_scope(masked_goal: str, literals: list[str], args: dict) -> bool:
-    """Bind a quoted search or archive scope to the actual user literals."""
+def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
+    """Only a scoped user clause may request message access, even before review."""
     literal = r"\ufffc([0-9]{1,8})\ufffc"
-    scopes = re.findall(rf"{literal} in {literal} of account {literal}", masked_goal, re.I)
-    if not scopes:
-        return True
-    if len(scopes) != 1 or any(int(i) >= len(literals) for i in scopes[0]):
+    scope = rf"{literal} in {literal} of account {literal}"
+    scopes = [(requested_operation(part), match) for part in clauses
+              for match in re.finditer(scope, part, re.I)]
+    if len(scopes) != 1:
         return False
-    requested = tuple(literals[int(i)] for i in scopes[0])
-    return requested == (args["text"], args["value"], args["target"])
+    operation, match = scopes[0]
+    # Search can preview an archive. Reading selected headers cannot authorize
+    # searching the rest of the list, or vice versa.
+    allowed = {
+        "read": {"read"},
+        "search": {"search", "archive"},
+        "prepare": {"archive"},
+        "archive": {"archive"},
+    }
+    if operation not in allowed.get(args["operation"], set()):
+        return False
+    indices = [int(i) for i in match.groups()]
+    return (all(i < len(literals) for i in indices)
+            and tuple(literals[i] for i in indices) == (args["text"], args["value"], args["target"]))
 
 
 def archive_scope(args: dict) -> tuple:

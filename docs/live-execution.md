@@ -91,7 +91,10 @@ When you approve a press, a choice or an edit on a named control, Canopy reads t
 mailbox in the foreground with text sharing, general actions and approvals
 enabled. For example, ask “In Mail, search for "failed PR" in "Inbox" of
 account "Work"” or “In Mail, archive messages matching "failed PR" in "Inbox"
-of account "Work", keeping the newest 5”.
+of account "Work", keeping the newest 5”. To limit the read to a selection, ask
+“In Mail, read selected headers matching "failed PR" in "Inbox" of account "Work"”.
+Give the action and the quoted query, mailbox and account in the same clause.
+A generic question or an earlier conversation cannot supply this scope.
 
 * Search matches a literal substring, ignoring case, in the current message
   list’s Subject and optional From columns. Read restricts results to selected

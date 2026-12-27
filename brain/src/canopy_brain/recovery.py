@@ -1111,7 +1111,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     history, results, receipts = [], [], []
     prepared_mail = None
     mail_goal = _masked_goal(goal)
-    mail_requests = {mail.requested_operation(part) for part in _clauses(goal)}
+    mail_clauses = _clauses(goal)
     task.steps = task_steps(goal)
     assignments, exhaustive = field_assignments(goal)
     edits_by_clause = {edit.clause: edit for edit in assignments}
@@ -1671,11 +1671,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("blocked", "Use scoped Mail actions only. No substitute input was sent.")
                 if cmd.kind == K.MAIL:
                     operation = cmd.args["operation"]
-                    if operation in {"read", "search", "prepare", "archive"} and not mail.matches_scope(
-                            mail_goal, [m[0][1:-1] for m in _QUOTED.finditer(goal)], cmd.args):
-                        return finish("blocked", "The account, mailbox or query differs from the requested Mail scope.")
-                    required = "archive" if operation == "prepare" else operation
-                    if required not in {"read", "search"} and required not in mail_requests:
+                    if operation in {"read", "search", "prepare", "archive"}:
+                        literals = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
+                        if "\ufffc" in goal or not mail.matches_scope(mail_clauses, literals, cmd.args):
+                            return finish("blocked", "Specify the Mail action, query, mailbox and account together.")
+                    elif not any(mail.requested_operation(part) == operation for part in mail_clauses):
                         return finish("blocked", "This Mail change needs an explicit request.")
                 if cmd.kind == K.MAIL and cmd.args["operation"] in {"prepare", "archive"}:
                     keep = mail.requested_keep(mail_goal)
