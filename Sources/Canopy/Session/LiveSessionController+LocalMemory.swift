@@ -6,9 +6,10 @@ extension LiveSessionController {
     /// Only terminal, local requests belong here. A staged action must go through
     /// normal desktop admission on its next, explicit submission.
     static func isLocalMemoryQuery(_ text: String) -> Bool {
-        MemoryMutation.parse(text) != nil || HistoricalTaskQuery(text) != nil ||
-            LocalTaskRetrieval.topic(in: text) != nil ||
-            LocalCapabilityQuestion(text) != nil || TaskFollowUp(text) != nil || RestartRecoveryRequest(text) != nil
+        MemoryMutation.parse(text) != nil ||
+            AnswerProvenance.isQuestion(text) || HistoricalTaskQuery(text) != nil || LocalTaskRetrieval.topic(in: text) != nil
+            || LocalCapabilityQuestion(text) != nil || TaskFollowUp(text) != nil
+            || RestartRecoveryRequest(text) != nil
     }
 
     func requiresLocalMemoryReply(_ text: String) -> Bool {
@@ -32,6 +33,7 @@ extension LiveSessionController {
             historyQueryDay = nil
             return handled
         }
+        if let handled = routeAnswerProvenance(text) { return handled }
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
         if let handled = routeLocalTaskSearch(text, mode: mode, typed: typed) { return handled }
@@ -58,14 +60,18 @@ extension LiveSessionController {
             return true
         }
         historyQueryDay = day
-        showLocalMemoryReply(answer.message)
+        let records = answer.matches.map {
+            AnswerProvenance.Record(conversationID: $0.conversationID, entryID: $0.entryID, date: $0.createdAt)
+        }
+        showLocalMemoryReply(answer.message, sources: AnswerProvenance(records: records))
         return true
     }
 
     /// Display only. Saving another turn would preserve copies after source deletion
     /// and make the next history search find its own answer.
-    func showLocalMemoryReply(_ message: String) {
+    func showLocalMemoryReply(_ message: String, sources: AnswerProvenance = AnswerProvenance()) {
         continuity = nil
+        answerProvenance = conversations.isPrivate ? AnswerProvenance() : sources
         if let preview = memoryMutationPreview, preview.message != message { memoryMutationPreview = nil }
         activeEntryID = nil
         targetBundle = nil
@@ -78,6 +84,7 @@ extension LiveSessionController {
             self.memoryMutationPreview = nil
             // Drop recovery choices with the history-backed reply.
             if self.restartRecoveryOffer != nil { self.restartRecoveryOffer = nil }
+            self.answerProvenance = AnswerProvenance()
             self.clearLocalMemoryReply(matching: message)
         }
     }

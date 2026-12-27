@@ -301,6 +301,25 @@ struct MemoryMutationTests {
         #expect(session.appNotes.library?.notes.map(\.text) == [original])
     }
 
+    @Test func sourceQuestionCannotReuseEvidenceOrConfirmAPreview() throws {
+        let now = Date(timeIntervalSince1970: 1_761_705_600)
+        let store = ConversationStore(inMemory: true, now: { now })
+        try remember(original, in: store)
+        let session = controller(store, foreground: { Issue.record("Unexpected desktop lookup"); return nil })
+        session.historyQueryNow = { now }
+        let question = "How do you know that?"
+        try #require(type("What did we do today?", in: session))
+        try #require(!session.answerProvenance.records.isEmpty)
+        try #require(type(edit, in: session))
+        let stale = try #require(session.memoryMutationPreview?.confirmation)
+        #expect(session.answerProvenance == AnswerProvenance())
+        try #require(type(question, in: session))
+        #expect(session.statusLine == AnswerProvenance().explanation)
+        #expect(session.memoryMutationPreview == nil && session.memoryMutationExpiry == nil)
+        #expect(!type(stale, in: session))
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+    }
+
     @Test(arguments: ["Do it", "Go ahead"])
     func pendingPreviewRefusesGenericTaskFollowUp(_ phrase: String) throws {
         let store = ConversationStore(inMemory: true)

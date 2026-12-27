@@ -186,6 +186,7 @@ extension LiveSessionController {
             clearStreamingReply()
             guard !stopIfNotesPreviewChanged() else { return }
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            answerProvenance = AnswerProvenance()
             currentTurn?.receiveReply(text)
             statusLine = text
             companion.displayReply(text, listening: isLiveStreaming)
@@ -385,10 +386,14 @@ extension LiveSessionController {
             let message = summary.isEmpty ? status : summary
             let notesActionVerified = currentTurn?.usedAppNotes == true && currentTurn?.hasVerifiedAction == true
             let productionTurnID = currentTurn?.entryID
+            let verifiedAt = currentTurn?.observationVerifiedAt
+            let notesUse = currentTurn?.appNotesUse
             finishTurn(outcome, summary: message, unresolved: unresolved, notifyProductionE2E: false)
             applyResult(event, status: status, summary: message, unresolved: unresolved,
                         hasPendingSteps: hasPendingSteps,
                         notesActionVerified: notesActionVerified)
+            recordCompletedAnswerSources(event: event, verifiedAt: verifiedAt, notes: notesUse,
+                                         unresolved: unresolved)
             if let productionTurnID {
                 productionE2EObserver?(.taskEnded(
                     turnID: productionTurnID,
