@@ -95,7 +95,7 @@ enum PipWatchIntent: Equatable, Sendable {
             return PipWatchReader.wholeLabel(String(literal))
         }
         // Quotes distinguish literal punctuation or conjunctions from a second condition or action.
-        guard label.range(of: #"[,;.!?।"'“”‘’]|\b(?:and|or|then|anything|something|aur|ya|phir|instead|while)\b|(?:और|या|फिर)\s|^(?:this|that)\s"#,
+        guard label.range(of: #"[,;.!?।"'“”‘’]|\b(?:and|or|then|anything|something|aur|ya|phir|instead|while)\b|(?:^|\s)(?:और|या|फिर)(?:\s|$)|^(?:this|that)\s"#,
                           options: [.regularExpression, .caseInsensitive]) == nil,
               !["this", "that", "it", "the text", "the label", "यह", "वह", "वही", "yeh"].contains(label.lowercased())
         else { return nil }

@@ -8,6 +8,7 @@ struct PipWatchIntentTests {
         ("Watch for “Ready for review”", "Ready for review", .english),
         ("jab status Done ho jaye to batana", "Done", .hinglish),
         ("जब यह पूरा हो जाए तो बताना", "पूरा", .hindi),
+        ("जब यह नया संदेश हो जाए तो बताना", "नया संदेश", .hindi),
     ])
     @MainActor
     func namedStatusRequestsReachTheConsentPicker(text: String, label: String, language: PipWatchLanguage) {
@@ -24,6 +25,7 @@ struct PipWatchIntentTests {
         "Tell me when this says Approved, then send that to the team",
         "jab status ho jaye to batana",
         "जब यह हो जाए तो बताना",
+        "जब यह पूरा या तैयार हो जाए तो बताना",
     ])
     @MainActor
     func unclearNamedWatchRequestsAskForTextAndWindow(text: String) {
