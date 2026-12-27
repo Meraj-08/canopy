@@ -183,6 +183,7 @@ public final class DesktopActionExecutor {
     var isolatedBroker: ExecutionBroker?
     var isolatedManipulation: ManipulationBoundary?
     var isolatedMail: MailWorkflow<Int>?
+    private let mailReview = MailWorkflow<AXUIElement>.ReviewState()
     private var isolatedMailBundle: String? {
         isolatedBroker != nil && isolatedMail != nil ? "com.apple.mail" : nil
     }
@@ -714,6 +715,7 @@ public final class DesktopActionExecutor {
 
     @discardableResult
     public func revokeCaptureScope() -> UInt64 {
+        clearMailReview()
         requestedView.clear()
         visualFrame = nil
         captureGeneration &+= 1
@@ -725,6 +727,7 @@ public final class DesktopActionExecutor {
     public func invalidateIfScopeChanged(currentScope: WindowCaptureScope) -> CaptureInvalidationReason? {
         guard let boundScope else { return .scopeRevoked }
         if let reason = boundScope.invalidationReason(comparedTo: currentScope) {
+            clearMailReview()
             requestedView.clear()
             captureGeneration &+= 1
             if reason == .scopeRevoked {
@@ -857,6 +860,8 @@ public final class DesktopActionExecutor {
     public func observe(bundleID: String? = nil, mediaRequirement: MediaRequirement = .axSufficient,
                         matching expected: DesktopTarget? = nil, allowWindowChange: Bool = false,
                         adaptiveLesson: Bool = false) -> DesktopObservation? {
+        let previousMailWindow = window
+        defer { refreshMailReview(previousWindow: previousMailWindow) }
         // Losing a visual binding normally retires every point. Only a complete
         // same-surface rescan followed by a newer bound frame can carry it forward.
         let before = lastObservation
@@ -1783,6 +1788,7 @@ public final class DesktopActionExecutor {
     private weak var readGate: ReadContentGate?
 
     package func connect(to gate: ReadContentGate) {
+        if readGate !== gate { clearMailReview() }
         readGate = gate
         gate.connect(self)
     }
@@ -2013,8 +2019,31 @@ public final class DesktopActionExecutor {
         }
     }
 
+    package func clearMailReview() {
+        mailReview.clear()
+        isolatedMail?.reviewState.clear()
+    }
+
+    private func refreshMailReview(previousWindow: AXUIElement?) {
+        mailReview.clearIfScopeChanged { scope in
+            guard let window, window == previousWindow, app?.bundleIdentifier == "com.apple.mail",
+                  scanStatus == .complete, layerStatus == .complete, !hasSensitiveContent,
+                  selectionContainers.contains(scope.sidebar), selectionContainers.contains(scope.list),
+                  (scope.sidebar.read(kAXSelectedRowsAttribute) as? [AXUIElement]) == [scope.mailboxRow],
+                  let account = scope.mailboxRow.element(kAXDisclosedByRowAttribute) else { return false }
+            let budget = AXReadBudget(deadline: .now + .milliseconds(150))
+            let source = budget.limiting(reader(.window()))
+            return AXScreenReading.name(of: account, focused: focused, reader: source) == scope.account &&
+                AXScreenReading.name(of: scope.mailboxRow, focused: focused, reader: source) == scope.mailbox &&
+                budget.available
+        }
+    }
+
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                         grant: ExecutionBroker.Grant? = nil) async -> DesktopResult {
+        let isArchive = action.kind == "mail" && action.args.operation == "archive"
+        if !isArchive { clearMailReview() }
+        defer { if isArchive { clearMailReview() } }
         // Consume even on refusal, another action, Stop or an invalid permit.
         let view = requestedView.take(grantID: grant?.id)
         guard let authority, authority.mode == mode, let revision = authority.activeRevision else {
@@ -2400,7 +2429,7 @@ public final class DesktopActionExecutor {
                     observationCurrent(identity) && readsText && readGate.task == task &&
                         readGate.isConnected(to: self) && !hasSensitiveContent && generalConsent?() == true &&
                         context.grounded() && target.isActive
-                })
+                }, reviewState: mailReview)
             return await performMail(action, using: workflow, authority: authority, repeated: repeated)
         case .manipulation:
             return await performManipulation(action, in: context, repeated: repeated)
@@ -4050,11 +4079,13 @@ public final class DesktopActionExecutor {
 
     private func performMail<Handle>(_ action: DesktopAction, using workflow: MailWorkflow<Handle>,
                                      authority: LiveExecutionAuthority, repeated: Bool) async -> DesktopResult {
-        guard generalActions, generalConsent?() == true, confirmAction != nil else {
+        guard generalActions, generalConsent?() == true, confirmAction != nil,
+              let grant = inputTargets.grant else {
+            workflow.reviewState.clear()
             return .refused("Mail needs Drive consent and local approval.")
         }
         let identity = binding
-        return await workflow.run(action, authority: authority, repeated: repeated, pace: actionPace, sleep: paceSleep,
+        return await workflow.run(action, grant: grant.id, authority: authority, repeated: repeated, pace: actionPace, sleep: paceSleep,
             review: { title, plan in
                 self.manipulationApproval(action, app: "Mail", title: title, detail: plan, picture: nil,
                                           authority: authority, identity: identity)
