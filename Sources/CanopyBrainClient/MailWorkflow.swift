@@ -129,8 +129,10 @@ struct MailWorkflow<Handle: Hashable> {
     final class ReviewState {
         private var pending: (mail: ReviewedMail, deadline: ContinuousClock.Instant)?
         private var expiry: Task<Void, Never>?
+        fileprivate private(set) var generation: UInt64 = 0
 
         func clear() {
+            generation &+= 1
             pending = nil
             expiry?.cancel()
             expiry = nil
@@ -172,6 +174,7 @@ struct MailWorkflow<Handle: Hashable> {
              review: (String, String) -> ((String) async -> Bool)?,
              risk: () -> ActionRisk, timing: GeneralAction.Timing = .init()) async -> DesktopResult {
         let reviewed = reviewState.take()
+        let reviewGeneration = reviewState.generation
         guard let request = MailRequest(action), authority.mode == .drive,
               let revision = authority.activeRevision, !authority.hasUnresolvedWrite,
               current(), grounded(), selectionReady(), let before = snapshot(request),
@@ -337,9 +340,13 @@ struct MailWorkflow<Handle: Hashable> {
             selectionMatches: stable, selectionReady: selectionReady,
             current: current, recheck: risk, requireVerification: true, grounded: grounded,
             precommit: {
-                // Geometry and hit-testing can outlast the Mail snapshot.
+                guard let fresh = currentSnapshot(), current(), grounded(), fresh == before else {
+                    return .refused("Mail changed. Nothing was sent.", refresh: true)
+                }
+                // The message scan can outlast a cover or layout change.
+                // After this hold, check only the captured selection and review in memory.
                 if let refusal = hold() { return refusal }
-                guard let fresh = currentSnapshot(), current(), grounded(), matchesReview(fresh) else {
+                guard before.selection.matches(fresh.selection), reviewState.generation == reviewGeneration else {
                     return .refused("Mail changed. Nothing was sent.", refresh: true)
                 }
                 if let reviewed, request.operation == .archive, .now >= reviewed.deadline {
