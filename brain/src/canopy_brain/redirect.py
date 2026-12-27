@@ -38,6 +38,12 @@ def revise_remaining(app: str, remaining: str, change: str) -> str | None:
     # Match task_steps prefixes and nested correction cues before deciding
     # whether this is a new goal. Preserve the original text for other edits.
     exclusion = _CORRECTION_PREFIX.sub("", change.strip())
+    live = mail.live_request(remaining)
+    if live and live.operation in {"prepare", "archive"}:
+        if (count := mail.live_count(exclusion)) is not None:
+            return live.corrected(count) if app == MAIL and count > 0 else None
+        if re.search(r"\b(?:keep|leaving|rakho|rakhte)\b|रखो|रखते", _masked_goal(exclusion), re.I) and not mail.live_request(change):
+            return None
     count = mail.localized_correction(exclusion)
     if count is None:
         if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", exclusion, re.I):
@@ -59,9 +65,14 @@ class ArchiveRevision:
     count: int
     prepared: bool = False
     archived: bool = False
+    prepare_only: bool = False
 
     @classmethod
     def from_remaining(cls, remaining: str) -> ArchiveRevision | None:
+        if live := mail.live_request(remaining):
+            if live.operation == "search":
+                return None
+            return cls(live.account, live.mailbox, live.query, live.keep, prepare_only=live.operation == "prepare")
         if "\ufffc" not in remaining and (parsed := mail.localized_request(_masked_goal(remaining))):
             operation, match, keep = parsed
             literals = [m[0][1:-1] for m in _QUOTED.finditer(remaining)]
@@ -78,11 +89,11 @@ class ArchiveRevision:
 
     def permits(self, cmd: Command, app: str) -> bool:
         if cmd.kind == CommandKind.DONE:
-            return self.archived
+            return self.archived or (self.prepare_only and self.prepared)
         if cmd.is_read_only:
             return True
         args = cmd.args
-        if (app != MAIL or self.archived or cmd.kind.value != "mail"
+        if (app != MAIL or self.archived or (self.prepare_only and self.prepared) or cmd.kind.value != "mail"
                 or args.get("target") != self.account or args.get("value") != self.mailbox
                 or args.get("text") != self.query):
             return False

@@ -149,6 +149,8 @@ def requested_keep(goal: str) -> int | None:
     text = " ".join(goal.casefold().split()).rstrip(".!?।")
     if parsed := localized_request(text):
         return parsed[2] if parsed[0] == "archive" else None
+    if live := live_request(text):
+        return live.keep if live.operation != "search" else None
     orders = re.findall(rf"\b{_ORDER}\b", text)
     if not orders or "rakho" in text:
         if (count := localized_correction(text)) is not None:
@@ -169,6 +171,9 @@ def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
     if len(clauses) != 1:
         return False
     part = clauses[0]
+    if live_request(part):
+        # Unquoted slots are constructed only by the local route.
+        return False
     parsed = localized_request(part)
     operation = parsed[0] if parsed else _english_operation(part)
     # Search can preview an archive. Reading selected headers cannot authorize
@@ -233,6 +238,8 @@ def requires_mail(goal: str) -> bool:
 
 def requested_operation(clause: str) -> str | None:
     """Use masked goal clauses, so search terms cannot grant a write."""
+    if live := live_request(clause):
+        return live.operation
     if parsed := localized_request(clause):
         return parsed[0]
     return _english_operation(clause)
@@ -249,4 +256,151 @@ def _english_operation(clause: str) -> str | None:
             return "smart"
         if re.search(r"\bcategor(?:y|ies)\b", clause):
             return "category"
+    return None
+
+
+@dataclass(frozen=True)
+class LiveRequest:
+    operation: str
+    account: str
+    mailbox: str
+    query: str
+    keep: int
+    # Retain the user's original scope when correcting an unfinished request.
+    before_count: str
+    after_count: str
+
+    def corrected(self, count: int) -> str:
+        return self.before_count + str(count) + self.after_count
+
+    def arguments(self, prepared: bool) -> dict:
+        op = "prepare" if self.operation == "archive" and not prepared else self.operation
+        args = dict(operation=op, expect="mail_live", target=self.account, value=self.mailbox, text=self.query)
+        if op != "search":
+            args["count"] = self.keep
+        return args
+
+
+@dataclass(frozen=True)
+class LiveWords:
+    prefix: str
+    search: str
+    archive: str
+    prepare: str
+    previous: str
+    keep: str
+    rest: str
+    scope: str
+
+
+# Separators are reserved, never a fallback part of a filter or name.
+_LIVE = {
+    "en": LiveWords(
+        r"(?:in (?:apple )?mail,? )?", r"search(?: for)? (.+)",
+        r"archive (?:(?:(?:all |old )?(?:messages|emails)|the old ones) )?matching (.+)",
+        r"prepare (?:messages )?matching (.+) for archive", r"archive (?:those|the search) matches",
+        r"(?:(?:but |and )?keep|leaving|keeping) (?:the )?(?:newest|latest|last|most recent) {n}",
+        r"and archive the rest matching (.+)",
+        r"(?P<query>.+?)(?: in (?!account )(?P<mailbox>.+?))?(?: (?:of|in) account (?P<account>.+))?"),
+    "hi": LiveWords(
+        r"(?:(?:मेल|mail) में,? )?", r"(.+) (?:खोजो|ढूँढो|ढूंढो|सर्च करो)",
+        r"(.+) से मेल खाते (?:सभी )?(?:संदेश|ईमेल) (?:आर्काइव|संग्रहित) करो",
+        r"(.+) से मेल खाते संदेश आर्काइव के लिए चुनो", r"खोज के परिणाम आर्काइव करो",
+        r"(?:(?:लेकिन|पर|और) )?(?:सबसे नए|नवीनतम|आखिरी|अंतिम) {n}(?: संदेश)? (?:रखो|रखते हुए)",
+        r"और (.+) से मेल खाते बाकी संदेश आर्काइव करो",
+        r"(?:(?P<account>.+?) (?:खाते|अकाउंट) (?:के |में ))?(?:(?P<mailbox>.+?) में )?(?P<query>.+)"),
+    "hinglish": LiveWords(
+        r"(?:mail (?:mein|me),? )?", r"(.+) (?:search karo|dhundo|dhoondo|khojo)",
+        r"(.+) se matching (?:sab |saare )?(?:messages|emails) archive karo",
+        r"(.+) se matching messages archive ke liye select karo", r"search results archive karo",
+        r"(?:(?:lekin|par|aur) )?(?:latest|newest|last|sabse naye|aakhri) {n}(?: messages)? (?:rakho|rakhte hue)",
+        r"aur (.+) se matching baaki messages archive karo",
+        r"(?:(?P<account>.+?) (?:account|khate) (?:ke |mein |me ))?(?:(?P<mailbox>.+?) (?:mein|me) )?(?P<query>.+)"),
+}
+_DIGITS = r"0|[1-9][0-9]{0,2}|1000|०|[१-९][०-९]{0,2}|१०००"
+_RESERVED = set("""
+in of account and or then but keep keeping leaving latest newest last recent matching archive
+not no never nor neither minus ignore excluding avoid other than don't dont except without unless skip only instead plus
+के में खाते अकाउंट से और या फिर लेकिन पर रखो रखते नए नवीनतम आखिरी अंतिम आर्काइव नहीं नही मत छोड़कर छोडकर अलावा बिना
+account khate ke mein me se aur ya phir lekin par rakho rakhte naye aakhri karo nahi nahin nhi mat alawa alava bina
+""".split())
+for _words in _WORDING.values():
+    _RESERVED.update(_number_words(_words))
+
+
+def _live_keep(language: str) -> str:
+    names = "|".join(_number_words(_WORDING[language]))
+    return _LIVE[language].keep.format(n=rf"(?P<count>{_DIGITS}|{names})")
+
+
+def live_count(change: str) -> int | None:
+    for language in _LIVE:
+        if match := re.fullmatch(_live_keep(language), change.strip().rstrip(".!।"), re.I):
+            return _value(_WORDING[language], match["count"])
+    return None
+
+
+def _literal_words(value: str) -> bool:
+    # No punctuation clauses, extra counts, or implicit scope cues inside a slot.
+    return (len(value) <= 96 and not _RESERVED.intersection(value.casefold().split())
+            and all(c.isalpha() or c == " " or "\u0900" <= c <= "\u0963" for c in value))
+
+
+def live_request(goal: str) -> LiveRequest | None:
+    """Parse one unquoted request, without consulting the screen or a planner."""
+    text = " ".join(goal.split()).rstrip(".!।")
+    if len(text) > 420 or not text or any(c in text for c in '"“”‘’\ufffc'):
+        return None
+    if not re.search(r"search|archive|prepare|खोजो|ढूँढो|ढूंढो|सर्च|आर्काइव|संग्रहित|dhundo|dhoondo|khojo", text, re.I):
+        return None
+    for language, words in _LIVE.items():
+        original = part = re.sub("^" + words.prefix, "", text, flags=re.I)
+        count = 0
+        if first := re.fullmatch(_live_keep(language) + " " + words.rest, part, re.I):
+            count = _value(_WORDING[language], first["count"])
+            scope = first[2]
+            operation = "archive"
+            split = first.span("count")
+        else:
+            suffix = re.search(r",? " + _live_keep(language) + "$", part, re.I)
+            if suffix:
+                count = _value(_WORDING[language], suffix["count"])
+                part = part[:suffix.start()]
+                split = suffix.span("count")
+            else:
+                lead, tail = {"en": (" keep the newest ", ""), "hi": (" सबसे नए ", " रखो"),
+                              "hinglish": (" latest ", " rakho")}[language]
+                original = part + lead + tail
+                split = (len(part + lead), len(part + lead))
+            if re.fullmatch(words.previous, part, re.I):
+                return LiveRequest("archive", "", "", "", count, original[:split[0]], original[split[1]:])
+            for operation in ("search", "archive", "prepare"):
+                if match := re.fullmatch(getattr(words, operation), part, re.I):
+                    break
+            else:
+                continue
+            if operation == "search" and suffix:
+                return None
+            scope = match[1]
+        fields = re.fullmatch(words.scope, scope, re.I)
+        if not fields or not all(_literal_words(v) for v in fields.groups() if v):
+            # "Search results archive karo" starts like an English search.
+            continue
+        if fields["query"].casefold() in {"the old ones", "the rest", "old ones", "them", "those", "बाकी", "baaki"}:
+            return None
+        return LiveRequest(operation, fields["account"] or "", fields["mailbox"] or "",
+                           fields["query"], count, original[:split[0]], original[split[1]:])
+    return None
+
+
+def unclear_live_request(masked: str) -> str | None:
+    """Reject an unparsed unquoted Mail request before any model can reinterpret it."""
+    if "\ufffc" in masked:
+        return None
+    if re.search(r"आर्काइव|संग्रहित|खोजो|ढूँढो|ढूंढो|सर्च करो|सबसे नए|आखिरी", masked):
+        return "फ़िल्टर साफ़ बताएं। जैसे — PR से मेल खाते संदेश आर्काइव करो, सबसे नए पाँच रखो।"
+    if re.search(r"\b(?:archive karo|search karo|rakho|dhundo|dhoondo|khojo)\b", masked, re.I):
+        return "Filter batao. Jaise — PR se matching messages archive karo, latest paanch rakho."
+    if re.search(r"\b(?:archive|search for|keep the (?:last|newest|latest))\b", masked, re.I):
+        return "Specify one filter and one count. Try “Archive messages matching PR but keep the newest 5”."
     return None

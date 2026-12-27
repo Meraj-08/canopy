@@ -522,6 +522,8 @@ def _masked_goal(goal: str) -> str:
 
 def _clauses(goal: str) -> list[str]:
     # Preserve case for literal comparison. Separators are case-insensitive.
+    if mail.live_request(goal):
+        return [" ".join(goal.split()).rstrip(".!।")]
     parts: list[str] = []
     for clause in _SPLIT.split(_masked_goal(goal)):
         part = _PREFIX.sub("", clause)
@@ -814,7 +816,8 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
 
         # A Smart Mailbox can be named after an app, e.g. "Notes".
         op = mail.requested_operation(part)
-        if op in {"smart", "favorite"} and mail.organization_target(part, op) is not None:
+        if ((op in {"smart", "favorite"} and mail.organization_target(part, op) is not None)
+                or (receipts[0]["before"] == mail.APP and mail.live_request(part))):
             target = mail.APP
         else:
             named = _NAMED.search(part)
@@ -1367,7 +1370,7 @@ def task_steps(goal: str) -> list[dict]:
 
 
 def _mail_step_matches(row: dict, operation: str, masked_request: str) -> bool:
-    keep = mail.requested_keep(masked_request) if operation == "archive" else None
+    keep = mail.requested_keep(masked_request) if operation in {"prepare", "archive"} else None
     return (row["action"] == "mail" and row["before"] == row["after"] == mail.APP
             and mail.proof_matches(operation, row["evidence"], keep))
 

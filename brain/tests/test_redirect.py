@@ -100,6 +100,19 @@ class RedirectTests(GeneralActFixture):
                 self.s.router.stream_plan.assert_not_awaited()
                 self.assertFalse(self.commands)
 
+    async def test_live_count_change_requires_new_selection_with_same_scope(self):
+        saved = self.saved("archive messages matching PR in Inbox of account Work keep the last two")
+        self.outcomes = [(verified("Inspected"), [], MAIL, 41),
+                         (verified("Mail selection verified 3, kept 5") | {"approved": True}, [], MAIL, 41),
+                         (verified("Mail archive verified 3, kept 5") | {"approved": True}, [], MAIL, 41)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["complete"], 1))
+        result = await self.s.resume_task(saved, "Instead, keep the last five")
+        self.assertEqual(result["task"]["status"], "completed", result["task"]["summary"])
+        self.assertEqual([c["args"].get("operation") for c in self.commands], [None, "prepare", "archive"])
+        for cmd in self.commands[1:]:
+            self.assertEqual(cmd["args"], dict(operation=cmd["args"]["operation"], count=5, text="PR",
+                                               target="Work", value="Inbox", expect="mail_live", review="required"))
+
     async def test_nested_cue_cannot_drop_scope(self):
         await self.assert_scoped_correction("Instead, actually keep the latest five")
 
