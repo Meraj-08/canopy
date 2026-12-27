@@ -152,6 +152,20 @@ package struct ParagraphDocuments {
 
     package let inventory: ParagraphInventory<AXUIElement, Stamp>
 
+    static func documentWindows<Window>(_ windows: [Window], subrole: (Window) -> String?) -> [Window]? {
+        // Omitting the same unreadable window twice would falsely prove it unchanged.
+        var documents: [Window] = []
+        for window in windows {
+            guard let role = subrole(window) else { return nil }
+            switch role {
+            case kAXStandardWindowSubrole: documents.append(window)
+            case kAXDialogSubrole, kAXSystemDialogSubrole, kAXFloatingWindowSubrole: continue
+            default: return nil
+            }
+        }
+        return documents
+    }
+
     package static func observe() -> Self? {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit")
         guard apps.count <= 1, CapturePrivacyFilter().allowsWindow(bundleID: "com.apple.TextEdit") else { return nil }
@@ -160,8 +174,10 @@ package struct ParagraphDocuments {
             guard AppleSignature.matches(pid: app.processIdentifier, bundle: "com.apple.TextEdit") else { return nil }
             let root = AXUIElementCreateApplication(app.processIdentifier)
             guard AXUIElementSetMessagingTimeout(root, 0.08) == .success,
-                  let windows = root.read(kAXWindowsAttribute) as? [AXUIElement], windows.count <= 12 else { return nil }
-            for window in windows where window.string(kAXSubroleAttribute) == kAXStandardWindowSubrole {
+                  let windows = root.read(kAXWindowsAttribute) as? [AXUIElement], windows.count <= 12,
+                  let documents = documentWindows(windows, subrole: { $0.read(kAXSubroleAttribute) as? String })
+            else { return nil }
+            for window in documents {
                 guard !window.sensitive, window.bool(kAXModalAttribute) != true,
                       let children = window.read(kAXChildrenAttribute) as? [AXUIElement] else { return nil }
                 let fields = children.filter { $0.string(kAXRoleAttribute) == kAXScrollAreaRole }

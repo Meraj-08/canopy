@@ -242,3 +242,19 @@ extension ParagraphExecutorTests {
         #expect(!result.ok && !result.verified && result.dispatchCertainty != .observedEffect)
     }
 }
+
+extension ParagraphExecutorTests {
+    @Test func unreadableSecondWindowInvalidatesBothScans() {
+        func scan(_ second: String?) -> [Int]? {
+            ParagraphDocuments.documentWindows([1, 2]) { $0 == 1 ? "AXStandardWindow" : second }
+        }
+        #expect(scan("AXStandardWindow") == [1, 2])
+        #expect(scan("AXDialog") == [1])
+        for unreadable in [nil, "", "   ", "AXUnknown"] as [String?] {
+            let before = scan(unreadable)
+            let after = scan(unreadable)
+            #expect(before == nil)
+            #expect(after == nil)
+        }
+    }
+}
