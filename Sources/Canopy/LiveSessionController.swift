@@ -290,8 +290,11 @@ final class LiveSessionController: ObservableObject {
         guard admitRequest(goal) else { return false }
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         targetBundle = target?.bundle
+        let typed = draft.isTypedSubmission(draft.text) &&
+            draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == goal
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
-                                       target: targetBundle, mode: mode, liveVoice: liveVoice, transientReply: transientReply)
+                                       target: targetBundle, mode: mode, liveVoice: liveVoice,
+                                       transientReply: transientReply, typed: typed)
         activeEntryID = currentTurn?.entryID
         guard currentTurn != nil else {
             taskView.state = .ended(.notPossible("Pip couldn’t start this request."))

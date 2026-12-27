@@ -1,5 +1,6 @@
 import CanopyBrainClient
 import Foundation
+import SwiftUI
 import Testing
 @testable import Canopy
 
@@ -10,6 +11,23 @@ struct ConnectedConversationTests {
                                                foreground: { nil }, conversations: store)
         controller.setHUDVisible(true)
         return controller
+    }
+
+    @Test func memoryRequiresAnEditorAuthoredGoal() throws {
+        let store = ConversationStore(inMemory: true)
+        let live = session(store)
+        let goal = "Remember that my project is Orchard"
+        live.draft.load(goal)
+        try #require(live.beginTurn(goal: goal, target: nil, mode: .guide))
+        live.finishTurn(.completed, summary: "Done")
+        #expect(store.selectedMemory.isEmpty)
+
+        live.draft.editorText.wrappedValue = ""
+        live.draft.editorText.wrappedValue = "  " + goal
+        try #require(live.beginTurn(goal: goal, target: nil, mode: .guide))
+        live.finishTurn(.completed, summary: "Done")
+        #expect(store.selectedMemory.compactMap(\.fact) == ["my project is Orchard"])
+        #expect(store.selectedConversation?.entries.count == 2)
     }
 
     @Test func oneRequestAcrossSurfacesLocksNavigationUntilStopAndNeverReplays() throws {
