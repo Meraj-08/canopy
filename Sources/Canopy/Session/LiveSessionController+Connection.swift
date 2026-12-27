@@ -94,6 +94,7 @@ extension LiveSessionController {
 
     // Do not share conversation state, reviews or undo history between clients.
     func detachSession() {
+        clearStreamingReply()
         stopPairedObservationWindow()
         editReviews = EditReviewAdmission()
         revokeVoiceDraftRecovery()
