@@ -325,3 +325,15 @@ extension ParagraphHandoffTests {
         #expect(ParagraphIntent("TextEdit bold selection") == .bold)
     }
 }
+
+extension ParagraphHandoffTests {
+    @MainActor @Test func selectedTextDraftNeedsSelectionInsteadOfPoint() throws {
+        let draft = GoalDraft()
+        draft.reviewShortcut("Put the selected text in a new document")
+        let request = try #require(draft.spokenRequest)
+        #expect(request.route == .paragraphSource)
+        #expect(request.points?.isEmpty == true)
+        draft.load("Put this paragraph in a new document", voiceDerived: true)
+        #expect(draft.spokenRequest?.points == nil)
+    }
+}

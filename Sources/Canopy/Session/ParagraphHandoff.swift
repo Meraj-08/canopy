@@ -2,7 +2,7 @@ import AppKit
 import CanopyBrainClient
 
 enum ParagraphIntent: Equatable {
-    case new, other, here, clarifyMoveThenBold, scrollThenBold, selectThenBold, move, bold
+    case new, selected, other, here, clarifyMoveThenBold, scrollThenBold, selectThenBold, move, bold
 
     init?(_ request: String) {
         guard let normalized = CommandIntentParser.normalizeText(request, maxUTF8Length: 200,
@@ -10,16 +10,20 @@ enum ParagraphIntent: Equatable {
         let words = normalized.trimmingCharacters(in: CharacterSet(charactersIn: ".!।"))
         switch words {
         case "take this paragraph and put it in a new document", "put this paragraph in a new document",
-             "put the selected text in a new document", "copy this paragraph to a new document",
+             "copy this paragraph to a new document",
              "इस पैराग्राफ को नए दस्तावेज़ में डालो", "इस पैराग्राफ को नए डॉक्यूमेंट में डालो",
              "इस पैराग्राफ को एक नए दस्तावेज़ में डाल दो", "इसे नए दस्तावेज़ में डालो",
              "is paragraph ko naye document mein daalo", "is paragraph ko new document mein daal do",
              "ye paragraph new document me daal do":
             self = .new
+        case "put the selected text in a new document":
+            self = .selected
         case "wait, use the other document", "wait use the other document", "use the other document",
              "instead, use the other document", "रुको, दूसरे दस्तावेज़ में डालो", "दूसरे दस्तावेज़ में डालो",
              "रुको, दूसरा डॉक्यूमेंट इस्तेमाल करो", "रुको, दूसरा दस्तावेज़ इस्तेमाल करो",
-             "ruko, doosra document use karo", "ruko, dusra document use karo", "dusra document use karo":
+             "रुको दूसरा डॉक्यूमेंट यूज़ करो", "रुको, दूसरा डॉक्यूमेंट यूज़ करो", "दूसरा डॉक्यूमेंट यूज़ करो",
+             "रुको दूसरे दस्तावेज़ में डालो", "ruko dusra document use karo", "ruko doosra document use karo",
+             "doosra document use karo", "ruko, doosra document use karo", "ruko, dusra document use karo", "dusra document use karo":
             self = .other
         case "use this document", "इस दस्तावेज़ में डालो", "is document mein daalo":
             self = .here
@@ -57,10 +61,15 @@ final class ParagraphHandoff {
     var createdWindow: AXUIElement?
     var gateToken: ReadContentGate.TaskToken?
     var confirmed = false
-    private var approvedRange: NSRange?
+    var excluded: Set<AXUIElement> = []
+    var resumeStamp: ParagraphDocuments.Stamp?
+    var resumeCaret: NSRange?
+    var needsSourceCheck = false
+    var sourceCurrent: Bool { !needsSourceCheck || source.isCurrent() }
+    fileprivate var approvedRange: NSRange?
     var reviewCurrent: Bool {
         guard let destination, let approvedRange else { return false }
-        return transfer.ready && destination.isCurrent(approvedRange)
+        return transfer.ready && sourceCurrent && destination.isCurrent(approvedRange)
     }
     var expiry: Task<Void, Never>?
 
@@ -79,7 +88,7 @@ final class ParagraphHandoff {
     }
 
     func prepare(_ action: DesktopAction, executor: DesktopActionExecutor) -> Bool {
-        guard transfer.ready, remaining.first == action.kind, executor.generalActions,
+        guard transfer.ready, sourceCurrent, remaining.first == action.kind, executor.generalActions,
               let target = executor.observedTarget, DesktopTarget.foreground() == target,
               !executor.hasSensitiveContent else { return false }
         remaining.removeFirst()
@@ -93,13 +102,17 @@ final class ParagraphHandoff {
                   stamp.identity == executor.editDestination,
                   destination.map({ $0 == stamp && action.args.expect == nil }) ??
                     (action.args.expect == "new_document" && createdWindow == window) else { return false }
-            guard let range = stamp.selection, range.length == 0 || source.reorder == range else { return false }
+            guard let range = stamp.selection, resumeCaret == nil || resumeCaret == range,
+                  range.length == 0 || source.reorder == range else { return false }
             destination = stamp
             approvedRange = range
             before = documents
             let ticket = transfer.ticket
             executor.paragraphWrite = ParagraphWrite(source: source, destination: stamp, reference: reference,
-                current: { [weak self] in self?.transfer.ticket == ticket && self?.transfer.ready == true },
+                current: { [weak self] in
+                    guard let self else { return false }
+                    return self.transfer.ticket == ticket && self.transfer.ready && self.sourceCurrent
+                },
                 begin: { [weak self] in self?.transfer.begin(ticket) == true })
             return true
         default: return false
@@ -114,20 +127,89 @@ final class ParagraphHandoff {
 }
 
 extension LiveSessionController {
-    func pauseParagraphIfNeeded() {
+    func recordCreatedDocument(_ window: AXUIElement?, for move: ParagraphHandoff) {
+        guard let window else { return }
+        move.createdWindow = window
+        // Creation may settle after the meter fenced the original task.
+        if correctionPhase == .draining {
+            heldParagraph?.excluded.insert(window)
+        } else if paragraph === move, paragraphAllowed, let stamp = observeDocuments()?.inventory.values[window] {
+            move.resumeStamp = stamp
+            move.resumeCaret = paragraphCaret(stamp)
+        }
+    }
+
+    func pauseParagraphIfNeeded(at now: ContinuousClock.Instant) {
         // Progress can still arrive during drain. Never resume a retired destination.
         pausedParagraph = paragraph != nil || paragraphEdit != nil || executor?.paragraphWrite != nil
             || executor?.paragraphBold != nil || executor?.paragraphSelection != nil
         guard pausedParagraph else { return }
+        let move = paragraph
+        let sent = move?.transfer.uncertain == true || move?.transfer.reachedDocument == true
+        let original = move?.transfer
         clearParagraphAndPoints()
+        pausedParagraph = true
+        paragraphSent = sent
         executor?.paragraphWrite = nil
         executor?.paragraphBold = nil
         executor?.paragraphSelection = nil
+        guard isLiveStreaming, !correctionFromText, let move, move.source.reorder == nil,
+              var transfer = original, transfer.redirect() else { return }
+        // Keep no executor, approval, command reference or plan. The old ticket
+        // was cancelled above. A fingerprint permits only a fresh Resume review.
+        transfer.hold(until: now + .seconds(45))
+        let held = ParagraphHandoff(source: move.source, request: transfer.original)
+        held.transfer = transfer
+        held.gateToken = move.gateToken
+        held.needsSourceCheck = true
+        held.excluded = move.excluded
+        held.resumeStamp = move.destination ?? move.resumeStamp
+        held.resumeCaret = move.approvedRange ?? move.resumeCaret
+        if let window = move.destination?.identity.window ?? move.createdWindow {
+            held.excluded.insert(window)
+        }
+        heldParagraph = held
+        scheduleExpiry(held)
+    }
+
+    func continueParagraph(_ intent: ParagraphIntent?, request: String) -> Bool {
+        guard let held = heldParagraph, correctionPhase == .parked, !nativeActionPending else { return false }
+        heldParagraph = nil
+        held.expiry?.cancel()
+        emergencyStop(reason: "Checking the document.", interrupted: true)
+        guard held.transfer.ready, held.gateToken == readGate.task, readGate.hasRead,
+              acceptsFollowUp(request, target: foreground(), mode: .drive, ordinarySubmission: true),
+              paragraphAllowed, canBeginTyped(), held.sourceCurrent else {
+            statusLine = "Select the paragraph again."
+            return false
+        }
+        paragraph = held
+        if let intent {
+            held.resumeStamp = nil
+            held.resumeCaret = nil
+            return handleParagraph(intent, request: request)
+        }
+        guard !reviewUnresolvedDriveIntent(), let stamp = held.resumeStamp, let range = held.resumeCaret, range.length == 0,
+              let target = foreground(), target.window == stamp.identity.window,
+              observeDocuments()?.inventory.values[stamp.identity.window] == stamp,
+              paragraphCaret(stamp) == range else {
+            clearParagraphAndPoints()
+            statusLine = "The document changed. Select the paragraph again."
+            return false
+        }
+        held.destination = stamp
+        held.resumeStamp = nil
+        return startParagraph(held, target: target, new: false)
     }
 
     func clearParagraphAndPoints() {
         pendingSpokenPoints = nil
         draft.voiceHints.stage(nil, pendingReview: false)
+        heldParagraph?.expiry?.cancel()
+        heldParagraph?.transfer.cancel()
+        heldParagraph = nil
+        pausedParagraph = false
+        paragraphSent = false
         paragraph?.expiry?.cancel()
         paragraph?.transfer.cancel()
         paragraph = nil
@@ -138,17 +220,25 @@ extension LiveSessionController {
 
     private func retainParagraph(_ handoff: ParagraphHandoff) {
         paragraph = handoff
+        scheduleExpiry(handoff)
+    }
+
+    private func scheduleExpiry(_ handoff: ParagraphHandoff) {
         handoff.expiry?.cancel()
         handoff.expiry = Task { [weak self, weak handoff, deadline = handoff.transfer.deadline] in
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-            guard let self, let handoff, self.paragraph === handoff else { return }
+            guard let self, let handoff, self.paragraph === handoff || self.heldParagraph === handoff else { return }
             self.emergencyStop(reason: "The selection expired. Select it again.")
         }
     }
 
     var paragraphAllowed: Bool {
-        !external && !liveEnabled && !screenCaptureEnabled && !conversations.isPrivate &&
-            !reviewedVoice.isActive && !isLiveStreaming && !micEnabled && correctionPhase == .idle &&
+        // Only a user-enabled local microphone joining an already admitted move.
+        // Media-first connections still cannot start a paragraph task.
+        let joined = taskStarted && isRunning && paragraph != nil && paragraph?.source.reorder == nil &&
+            micEnabled && requestedVoice != nil && executor?.generalActions == true
+        return !external && !screenCaptureEnabled && !conversations.isPrivate &&
+            !reviewedVoice.isActive && (joined || (!isLiveStreaming && !micEnabled)) && correctionPhase == .idle &&
             !preferences.unreadable && preferences.effective.driveConsent && preferences.effective.confirmations &&
             plannerLocalOnly && activeMode == .drive && !backgroundSchedule.running &&
             lesson == nil && lessonResume == nil && pausedTask == nil && hudVisible != false
@@ -189,12 +279,12 @@ extension LiveSessionController {
             }
             return startParagraph(nil, target: target, new: false, edit: edit)
         }
-        if intent == .new {
+        if intent == .new || intent == .selected {
             guard !isRunning, !nativeActionPending, grant == nil, currentTurn == nil,
                   canBeginTyped(), !reviewUnresolvedDriveIntent() else { return false }
             clearParagraphAndPoints()
             guard let target = foreground(), canStart(.drive, target: target),
-                  let source = ParagraphSource.capture(target, cue: cue) else {
+                  let source = captureParagraph(target, cue, intent == .selected) else {
                 statusLine = cue == nil ? "Select a short paragraph in Notes or TextEdit." : Self.pointAgain
                 return false
             }
@@ -207,6 +297,10 @@ extension LiveSessionController {
         let reached = handoff.transfer.reachedDocument
         let ready = handoff.source.reorder == nil && handoff.transfer.redirect()
         let previous = handoff.destination?.identity.window ?? handoff.createdWindow
+        if let previous { handoff.excluded.insert(previous) }
+        handoff.needsSourceCheck = true
+        handoff.resumeStamp = nil
+        handoff.resumeCaret = nil
         let ticket = handoff.transfer.ticket
         // Revoke all execution and approval state. Only the unspent selection
         // can cross this boundary. The previous task is never resumed.
@@ -225,28 +319,29 @@ extension LiveSessionController {
                     try? await Task.sleep(for: .milliseconds(25))
                 }
                 guard let self, let handoff, self.paragraph === handoff, handoff.transfer.ticket == ticket else { return }
-                _ = self.chooseDocument(handoff, excluding: previous, explicit: intent == .here)
+                _ = self.chooseDocument(handoff, explicit: intent == .here)
             }
             return true
         }
-        return chooseDocument(handoff, excluding: previous, explicit: intent == .here)
+        return chooseDocument(handoff, explicit: intent == .here)
     }
 
     static let alreadyInserted = "The text reached TextEdit. Use Edit → Undo there if available. I didn’t paste again."
 
-    private func chooseDocument(_ handoff: ParagraphHandoff, excluding previous: AXUIElement?, explicit: Bool) -> Bool {
+    private func chooseDocument(_ handoff: ParagraphHandoff, explicit: Bool) -> Bool {
         if reviewUnresolvedDriveIntent() {
             clearParagraphAndPoints()
             return false
         }
         guard paragraphAllowed, handoff.transfer.ready, !isRunning, !nativeActionPending,
-              canBeginTyped(), let documents = ParagraphDocuments.observe() else {
+              canBeginTyped(), handoff.sourceCurrent, let documents = observeDocuments() else {
             clearParagraphAndPoints()
             statusLine = "I couldn’t check the documents. Select the paragraph again."
             return false
         }
         let inventory = documents.inventory
-        let excluded = Set([previous, handoff.source.target.window].compactMap { $0 })
+        var excluded = handoff.excluded
+        if let window = handoff.source.target.window { excluded.insert(window) }
         let options = inventory.candidates(excluding: excluded)
         let names = options.compactMap { inventory.values[$0]?.identity.name }.sorted()
         guard !options.isEmpty else {
@@ -260,6 +355,7 @@ extension LiveSessionController {
             return true
         }
         handoff.destination = stamp
+        handoff.resumeCaret = paragraphCaret(stamp)
         return startParagraph(handoff, target: target, new: false)
     }
 

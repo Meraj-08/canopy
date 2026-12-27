@@ -205,7 +205,12 @@ public final class ExecutionBroker {
     }
 
     public static func local(_ body: String) throws -> Grant {
-        guard let shared, case .accepted(let grant) = try shared.admit(
+        guard let shared else { throw Failure.unavailable }
+        return try shared.local(body)
+    }
+
+    package func local(_ body: String) throws -> Grant {
+        guard case .accepted(let grant) = try admit(
             caller: "local", request: UUID().uuidString, body: body
         ) else { throw Failure.unavailable }
         return grant

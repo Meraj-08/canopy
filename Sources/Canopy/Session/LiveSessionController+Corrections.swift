@@ -99,6 +99,13 @@ extension LiveSessionController {
             emergencyStop(reason: "Stopped. Start a new request in Private mode.")
             return .handled
         }
+        if spoken, heldParagraph != nil, correctionPhase == .parked,
+           let addressed = SpokenInterrupt.addressedText(text),
+           command == .resume || ParagraphIntent(addressed) == .other {
+            _ = submitCommand(addressed, mode: mode, notes: nil)
+            if isRunning, paragraph != nil { resumeLiveMicrophone = true }
+            return .handled
+        }
         switch command {
         case .stop:
             emergencyStop(reason: "Stopped")
@@ -185,7 +192,7 @@ extension LiveSessionController {
             return
         }
         authority?.pauseForCorrection()
-        pauseParagraphIfNeeded()
+        pauseParagraphIfNeeded(at: now)
         settleLiveAnswer()
         livePartialTranscript = ""
         clearStreamingReply()
@@ -217,6 +224,10 @@ extension LiveSessionController {
         correctionTimeout?.cancel()
         correctionTimeout = nil
         let unresolved = uncertain || authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
+        if pausedParagraph && (paragraphSent || unresolved) {
+            emergencyStop(reason: "Check TextEdit before trying again.", interrupted: true, unresolvedEffect: unresolved)
+            return
+        }
         guard !unresolved, !pausedParagraph, !external, activeMode == .drive, currentTurn?.usedAppNotes != true,
               let resumeID, progressID == resumeID, showsTaskSteps else {
             // A stroke transcript can deliver the replacement before the pause settles.
@@ -231,7 +242,9 @@ extension LiveSessionController {
             }
             // A partial stroke or other ambiguous effect can still receive the
             // user's final correction. The old writer stays revoked and no checkpoint is shown.
-            let message = unresolved
+            let message = heldParagraph != nil
+                ? "Paused. Say “Canopy, use the other document” or “Canopy, resume”."
+                : unresolved
                 ? "A desktop change may have occurred. Check the target before submitting a revised request."
                 : "No safe checkpoint. Say a correction to stage it for review, or type a new request."
             finishTurn(.interrupted, summary: message, unresolved: unresolved)
@@ -241,6 +254,8 @@ extension LiveSessionController {
             release(stopped: true)
             statusLine = message
             companion.finishTask(status: "stopped", text: message, listening: true)
+            // A selection already has its own (possibly earlier) expiry.
+            if heldParagraph != nil { return }
             correctionTimeout = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(45)) } catch { return }
                 guard let self, self.correctionPhase == .parked, self.pausedTask == nil else { return }

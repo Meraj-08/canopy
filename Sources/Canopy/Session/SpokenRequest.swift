@@ -25,7 +25,13 @@ struct SpokenRequest {
         func matches(_ pattern: String) -> Bool {
             words.range(of: "^(?:please )?\(pattern)$", options: .regularExpression) != nil
         }
-        if ParagraphIntent(text) == .new {
+        let paragraph = ParagraphIntent(text)
+        if paragraph == .selected {
+            route = .paragraphSource
+            points = []
+            return
+        }
+        if paragraph == .new {
             route = .paragraphSource
         } else if matches(click) || matches(move) {
             route = .gesture

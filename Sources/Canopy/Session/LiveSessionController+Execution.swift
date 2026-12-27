@@ -279,8 +279,8 @@ extension LiveSessionController {
         }
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate else { return }
-        if action.kind == "new_document", result.verified {
-            transfer?.createdWindow = executor.targetAfter(action, result: result)?.window
+        if action.kind == "new_document", result.verified, let transfer {
+            recordCreatedDocument(executor.targetAfter(action, result: result)?.window, for: transfer)
         }
         if action.kind == "type" { transfer?.settle(result) }
         edit?.advance(result)
