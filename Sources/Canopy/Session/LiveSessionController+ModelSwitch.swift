@@ -85,13 +85,21 @@ extension LiveSessionController {
         guard let offer = modelSwitchOffer, offer.generation == generation,
               let company = ModelIdentity(offer.model).company, !conversations.isPrivate,
               preferredPlannerModel == offer.model else { return nil }
+        let unsent = "Pip hasn’t resent your request to the selected model."
         if plannerLocalOnly || !plannerRoutes.confirmed {
-            return "Your last request stayed here. Confirm online access for \(company) in Settings to continue."
+            return "\(unsent) Confirm online access for \(company) in Settings to continue."
+        }
+        if !hasModelSwitchAccess(to: offer.model) {
+            return "\(unsent) Authorize your \(company) plan in Settings to continue."
         }
         if !sharingChoices.allows(.text, company: company) {
-            return "Your last request stayed here. Text sharing with \(company) is off in Privacy."
+            return "\(unsent) Text sharing with \(company) is off in Privacy."
         }
         return nil
+    }
+
+    private func hasModelSwitchAccess(to model: PlannerModelSelection) -> Bool {
+        !isSubscriptionModel(model) || (plannerCloudConsent && isSupportedSubscriptionModel(model))
     }
 
     func allowsModelIntent(_ offer: ModelSwitchOffer) -> Bool {
@@ -99,7 +107,7 @@ extension LiveSessionController {
         guard generation == offer.generation, !external, !conversations.isPrivate,
               conversations.selectedID == offer.conversationID, conversations.failure == nil,
               conversations.loadState == .readable, !conversations.unsavedFinish,
-              !preferences.unreadable, preferredPlannerModel == model,
+              !preferences.unreadable, preferredPlannerModel == model, hasModelSwitchAccess(to: model),
               plannerRoutes.personal == [model.providerSpec], routeRefusal == nil else { return false }
         if ModelIdentity.isLocal(model) { return !model.modelID.lowercased().contains("cloud") }
         guard let company = SharingCompany(providerSpec: model.providerSpec) else { return false }

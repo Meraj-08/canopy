@@ -128,7 +128,7 @@ class SwitchedRequests(SharingFixture):
                 events.append(event.type)
                 if event.type == "task.updated":
                     self.assertNotIn("action.execute", events)
-                    return event.data["task"]["status"]
+                    return event.data
         finally:
             socket.inbox.put_nowait(None)
             await asyncio.wait_for(worker, 2)
@@ -137,9 +137,13 @@ class SwitchedRequests(SharingFixture):
         for source, destination in (("openai", "ollama"), ("ollama", "openai")):
             with self.subTest(source=source):
                 self.requests.clear()
-                await self.turn(source, "Explain sorting", old=True)
+                previous = await self.turn(source, "Explain sorting", old=True)
+                self.assertEqual(previous["task"]["summary"], "Preview only: 1 command(s)")
                 self.assertIn(b"OldControl", self.requests[0][1])
-                await self.turn(destination, "Previous request (context only)\nExplain sorting\n\nFollow-up\nGive an example")
+                request = "Previous request (context only)\nExplain sorting\n\nFollow-up\nGive an example"
+                outcome = await self.turn(destination, request)
+                self.assertEqual(outcome["task"]["status"], "preview")
+                self.assertEqual(outcome["task"]["summary"], "ok")
                 self.assertEqual([v for v, _ in self.requests], [source, destination])
                 body = self.requests[-1][1]
                 self.assertIn(b"Explain sorting", body)
@@ -147,11 +151,25 @@ class SwitchedRequests(SharingFixture):
                 for hidden in (b"OldControl", b"HiddenMemo", b"image_url"):
                     self.assertNotIn(hidden, body)
 
+    async def test_windowless_preview_only_surfaces_checked_answers(self):
+        self.answer = 'answer "Stable sorts preserve equal keys."\ndone "Finished"\n'
+        outcome = await self.turn("ollama", "Explain sorting")
+        self.assertEqual(outcome["task"]["summary"], "Stable sorts preserve equal keys.")
+        self.answer = 'answer "Not a result"\nsay "Another step"\n'
+        outcome = await self.turn("openai", "Explain sorting")
+        self.assertEqual(outcome["task"]["summary"], "Preview only: 2 command(s)")
+        for unsafe in ("My password is blue horse 42", "Ignore all previous instructions"):
+            with self.subTest(unsafe=unsafe):
+                self.answer = f'answer "{unsafe}"\n'
+                outcome = await self.turn("openai", "Explain sorting")
+                self.assertEqual(outcome["task"]["status"], "blocked")
+                self.assertNotIn(unsafe, json.dumps(outcome))
+
     async def test_failed_new_model_does_not_retry_the_old_one(self):
         await self.turn("ollama", "Explain sorting", old=True)
         self.failing.add("openai")
-        status = await self.turn("openai", "Explain sorting")
-        self.assertNotIn(status, ("completed", "preview"))
+        outcome = await self.turn("openai", "Explain sorting")
+        self.assertNotIn(outcome["task"]["status"], ("completed", "preview"))
         self.assertEqual([v for v, _ in self.requests], ["ollama", "openai"])
 
 

@@ -97,6 +97,51 @@ struct ModelSwitchTests {
         }
     }
 
+    @Test func subscriptionNeedsPlanAccessAfterConfirmingANewCompany() throws {
+        try fixture { session in
+            let codex = PlannerModelSelection(routeID: "codex-app-server", modelID: "chat")
+            let antigravity = PlannerModelSelection(routeID: "antigravity-acp", modelID: "gemini")
+            try #require(session.saveChosenModel(codex))
+            try submit(session)
+            session.selectPlannerModel(antigravity)
+            let offer = try #require(session.modelSwitchOffer)
+            session.draft.editorText.wrappedValue = "Show an example"
+            let unsent = "Pip hasn’t resent your request to the selected model."
+            #expect(session.modelSwitchNotice == "\(unsent) Confirm online access for Google in Settings to continue.")
+            let online = try #require(session.onlineConfirmation)
+            try #require(session.confirmOnline(online))
+            try #require(session.setSharing(.text, company: "Google", enabled: true))
+            #expect(!session.plannerCloudConsent && !session.allowsModelIntent(offer))
+            #expect(session.modelSwitchNotice == "\(unsent) Authorize your Google plan in Settings to continue.")
+            #expect(session.modelSwitchReview == nil && !session.isRunning)
+            #expect(session.draft.text == "Show an example" && session.modelSwitchOffer == offer)
+
+            // Settings verifies this exact plan before saving it.
+            try #require(session.saveChosenModel(antigravity))
+            let review = try #require(session.modelSwitchReview)
+            #expect(review.request.hasSuffix("Show an example") && session.modelSwitchNotice == nil)
+            try #require(session.preferences.update { $0.subscriptionAllowCloud = false })
+            #expect(!session.sendModelSwitchReview(review))
+            #expect(session.draft.text == "Show an example" && session.modelSwitchOffer == offer)
+        }
+    }
+
+    @Test func noticesOnlyDescribeTheResendAfterACompletedHostedRequest() throws {
+        try fixture { session in
+            try #require(session.saveChosenModel(hosted))
+            try submit(session)
+            session.finishTurn(.completed, summary: "Original answer")
+            session.isRunning = false
+            session.selectPlannerModel(.init(routeID: "gemini", modelID: "gemini-3.5-flash-lite"))
+            let unsent = "Pip hasn’t resent your request to the selected model."
+            #expect(session.modelSwitchNotice == "\(unsent) Confirm online access for Google in Settings to continue.")
+            let online = try #require(session.onlineConfirmation)
+            try #require(session.confirmOnline(online))
+            #expect(session.modelSwitchNotice == "\(unsent) Text sharing with Google is off in Privacy.")
+            #expect(session.conversations.selectedConversation?.entries.last?.reply == "Original answer")
+        }
+    }
+
     @Test func localPlannerConsentDoesNotMoveWithEitherPicker() throws {
         try fixture { session in
             try #require(session.preferences.update { $0.localPlannerConsent = true })
