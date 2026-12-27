@@ -108,6 +108,10 @@ public struct DesktopResult: Sendable, Equatable {
     /// Local history may use these after a verified native archive. Never included in wire(id:).
     package internal(set) var mailArchiveCounts: MailArchiveCounts?
     var approved = false
+    /// A stroke or drag stopped partway. Nothing read it back and nothing can undo it.
+    private(set) var interruptedInput = false
+    /// Only a partial change with a verified inverse settles the write it came from.
+    var settledPartial: Bool { partialChange && !interruptedInput }
     /// Measured from sending the input to first seeing the app change. Nil when it was not measured.
     var appResponseMs: Double?
 
@@ -158,6 +162,16 @@ public struct DesktopResult: Sendable, Equatable {
     /// Only after the native history retains a verified inverse of a partial placement.
     static func partialPlacement(_ message: String) -> Self {
         .init(ok: false, verified: false, message: message, evidence: "", retryable: false, partialChange: true)
+    }
+
+    /// Some input was posted before the gesture stopped, so the target may be partly changed.
+    static func interruptedInput(_ reason: String, steps: Int, released: Int) -> Self {
+        let letGo = released > 0 ? " and Pip let go of the pointer and keys" : ""
+        var result = Self(ok: false, verified: false,
+            message: "\(reason) Stopped after \(steps) input step\(steps == 1 ? "" : "s")\(letGo). Check the window.",
+            evidence: "", retryable: false, partialChange: true)
+        result.interruptedInput = true
+        return result
     }
 
     func wire(id: String) -> [String: Any] {

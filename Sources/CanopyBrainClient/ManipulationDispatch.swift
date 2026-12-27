@@ -6,6 +6,7 @@ struct ManipulationBoundary {
     struct Hit {
         var namedControl = false
         var canvas: CGRect?
+        var scroll: () -> [Double]? = { [] }
     }
 
     struct Window {
@@ -23,6 +24,8 @@ struct ManipulationBoundary {
         let current: () -> Bool
         let matchingTimestamp: () -> Double?
         let refresh: () async -> Bool
+        var captureCanvas: @MainActor (CGRect) async -> CanvasPixels? = { _ in nil }
+        var cachedCanvas: @MainActor (CGRect, Double) async -> (CanvasPixels, CanvasPixels)? = { _, _ in nil }
     }
 
     let source: Window?
@@ -55,7 +58,12 @@ enum ManipulationDispatch {
         let mods = a.modifiers.map { $0.components(separatedBy: "+") } ?? []
         guard MacKeyMapper.parseModifiers(mods) != nil else { return .refused("Invalid modifiers.") }
         let outcome: NativeInputOutcome
-        defer { _ = os.driver.releaseAllHeldInputs() }
+        // Losing authority releases this driver directly, even while it waits between steps.
+        authority.inputDriver = os.driver
+        defer {
+            os.driver.releaseAllHeldInputs()
+            if authority.inputDriver === os.driver { authority.inputDriver = nil }
+        }
 
         switch action.kind {
         case "open_url", "open_folder":
@@ -231,7 +239,7 @@ enum ManipulationDispatch {
                     allowAppearanceChangeAfterWrite: true)
             } else {
                 guard let operation = canvas(a, start: start, end: end, image: image.binding, mods: mods, speed: speed),
-                      let bounds = source.hit(start)?.canvas else {
+                      let initial = source.hit(start), let bounds = initial.canvas, let scroll = initial.scroll() else {
                     return .refused("No accessible canvas surface at the marked point.")
                 }
                 let (gesture, points) = operation
@@ -261,12 +269,61 @@ enum ManipulationDispatch {
                     expired = !timeAllows()
                     return !expired
                 }
+                var before: CanvasPixels?
+                var paths: [[CGPoint]] = []
+                var firstMark: Double?
+                let needsPixels = a.canvas_op != "zoom"
                 let drawn = await os.driver.performCanvas(request, commandID: action.id, authority: authority, displays: displays,
                     verifyTarget: {
                         ready() && points.first.map(onCanvas) == true && points.last.map(onCanvas) == true
                             ? source.identity : nil
-                    }, confirm: timedAsk, verifyPoint: { onCanvas($0) })
+                    }, confirm: timedAsk, prepareCanvas: {
+                        guard needsPixels else { return true }
+                        before = await CanvasVerification.bounded(authority) { await image.captureCanvas(bounds) }
+                        expired = !timeAllows()
+                        return !expired && ready() && initial.scroll() == scroll
+                    }, postedPoint: { point, down in
+                        if paths.isEmpty { firstMark = authority.lastWriteTimestamp }
+                        if down { paths.append([point]) }
+                        else { paths[paths.count - 1].append(point) }
+                    }, verifyPoint: { onCanvas($0) })
                 if expired { return .refused("The approval left too little time to finish writing. Ask again.") }
+                let check = CanvasVerification(window: image.binding.scope.bounds, canvas: bounds,
+                                               operation: gesture, paths: paths)
+                func stable() -> Bool {
+                    image.current() && os.displays() == displays && source.current() &&
+                        onCanvas(start) && points.last.map(onCanvas) == true && initial.scroll() == scroll
+                }
+                if !drawn.ok || check.shortened, !drawn.finishedUnread, drawn.stepsExecuted > 0, !paths.isEmpty {
+                    var progress = "I couldn’t check how much of the drawing is visible."
+                    if let firstMark, stable(), let (first, last) = await image.cachedCanvas(bounds, firstMark),
+                       let result = await Task.detached(operation: { check.compare(first, last) }).value,
+                       stable(), result.percent > 0 {
+                        progress = "I saw changes along \(result.percent)% of the requested path before stopping."
+                    }
+                    return .interruptedInput(progress, steps: drawn.stepsExecuted, released: drawn.releasedHeldInputs)
+                }
+                if drawn.ok && needsPixels {
+                    let unknown = DesktopResult.failure("The gesture was sent, but I lost sight of the canvas. Check the window.")
+                    guard let before else { return unknown }
+                    let result = await CanvasVerification.bounded(authority) { () -> CanvasVerification.Result? in
+                        for attempt in 0..<3 {
+                            if attempt > 0 { try? await Task.sleep(for: .milliseconds(65)) }
+                            guard !Task.isCancelled, authority.isActive, current(), stable(),
+                                  let after = await image.captureCanvas(bounds),
+                                  !Task.isCancelled, authority.isActive, current(), stable(),
+                                  let result = await Task.detached(operation: { check.compare(before, after) }).value
+                            else { return nil }
+                            if result.verified || attempt == 2 { return result }
+                        }
+                        return nil
+                    }
+                    guard let result, current(), stable() else { return unknown }
+                    if result.verified {
+                        return .success(paths.isEmpty ? "I saw the requested canvas change." : "I saw the drawing along the sent path.")
+                    }
+                    return .dispatched("I sent the gesture but couldn’t verify the change on the canvas.", changed: false)
+                }
                 outcome = drawn
             }
         default:
@@ -278,7 +335,15 @@ enum ManipulationDispatch {
         if outcome.verified { return .success(outcome.evidence) }
         if outcome.ok { return .dispatched(outcome.evidence, changed: false) }
         let message = outcome.error?.localizedDescription ?? "Desktop input failed."
+        if outcome.stepsExecuted > 0, stopsPartway(action), !outcome.finishedUnread {
+            return .interruptedInput(message, steps: outcome.stepsExecuted, released: outcome.releasedHeldInputs)
+        }
         return outcome.dispatchCertainty == .notSent && !authority.hasUnresolvedWrite ? .refused(message) : .failure(message)
+    }
+
+    /// Strokes and drags. The brain accepts a partial change for exactly these.
+    private static func stopsPartway(_ action: DesktopAction) -> Bool {
+        ["canvas", "cross_drag"].contains(action.kind) || (action.kind == "visual_act" && action.args.operation == "drag")
     }
 
     private static func point(_ x: Int?, _ y: Int?) -> CGPoint? {

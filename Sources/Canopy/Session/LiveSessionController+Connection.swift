@@ -122,6 +122,7 @@ extension LiveSessionController {
         liveViewUse.connected = false
         connectedMode = nil
         recordConnectedProviders([])
+        executor?.clearMailReview()
         executor = nil
         boundTarget = nil
         inputDriver.removeEscapeMonitors()
