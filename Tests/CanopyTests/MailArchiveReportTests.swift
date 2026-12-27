@@ -95,20 +95,20 @@ struct MailArchiveReportTests {
         #expect(entry.steps.map(\.summary) == ["Mail Prepare", "Mail Archive"])
         #expect(entry.taskNote?.verifiedCount == 2)
         #expect(entry.taskNote?.summary.contains("Review approved · Mail Archive verified · 3 archived, 5 kept") == true)
-        #expect(TaskFollowUp.archiveReport(in: store, now: time) == answer)
+        #expect(TaskFollowUp.archiveReport(in: store, now: time)?.message == answer)
         let bytes = try String(contentsOf: url, encoding: .utf8)
         #expect(!bytes.contains("screen text") && !bytes.contains("verified 99") && !bytes.contains(answer))
         store.close()
 
         let reopened = ConversationStore(fileURL: url, now: { time })
-        #expect(TaskFollowUp.archiveReport(in: reopened, now: time.addingTimeInterval(60)) == answer)
+        #expect(TaskFollowUp.archiveReport(in: reopened, now: time.addingTimeInterval(60))?.message == answer)
         #expect(TaskFollowUp.archiveReport(in: reopened, now: time.addingTimeInterval(-1)) == nil)
         #expect(TaskFollowUp.archiveReport(in: reopened, now: time.addingTimeInterval(1800)) == nil)
         let id = try #require(reopened.selectedID)
         reopened.newConversation()
         #expect(TaskFollowUp.archiveReport(in: reopened, now: time) == nil)
         reopened.select(id)
-        #expect(TaskFollowUp.archiveReport(in: reopened, now: time) == answer)
+        #expect(TaskFollowUp.archiveReport(in: reopened, now: time)?.message == answer)
         reopened.delete(id)
         #expect(TaskFollowUp.archiveReport(in: reopened, now: time) == nil)
         #expect(try !String(contentsOf: url, encoding: .utf8).contains("mailArchiveCounts"))
@@ -123,7 +123,7 @@ struct MailArchiveReportTests {
         let kind = TaskFollowUp.recordedKind(for: action, goal: request, verified: result.verified)
         turn.record(id: action.id, kind: kind, result: result)
         turn.finish(.completed, summary: "Mail archive verified 99, kept 1")
-        #expect(TaskFollowUp.archiveReport(in: store, now: time) == "I archived 1 matching message in Mail and kept 0.")
+        #expect(TaskFollowUp.archiveReport(in: store, now: time)?.message == "I archived 1 matching message in Mail and kept 0.")
     }
 
     @Test func invalidResultsAndLegacyEvidenceNeverSupplyCounts() async throws {
@@ -268,8 +268,21 @@ struct MailArchiveReportTests {
         live.draft.editorText.wrappedValue = question
         try #require(live.submitDraft())
         #expect(live.statusLine == answer)
+        live.draft.load("How do you know that?")
+        try #require(live.submitDraft())
+        #expect(live.answerProvenance.records == [.init(conversationID: chat.id, entryID: latest.id, date: latest.updatedAt)])
+        #expect(live.statusLine.contains("saved task record dated"))
+        #expect(!live.statusLine.contains("verified a result in the app"))
         #expect(!live.isRunning && live.grant == nil && live.currentTurn == nil && live.connection == nil)
         #expect(store.selectedConversation?.entries.count == 1)
+
+        live.historyQueryNow = { time.addingTimeInterval(1_800) }
+        live.draft.editorText.wrappedValue = question
+        try #require(live.submitDraft())
+        #expect(live.statusLine.contains("couldn’t verify exact changes"))
+        live.draft.load("How do you know that?")
+        try #require(live.submitDraft())
+        #expect(live.statusLine == AnswerProvenance().explanation)
         store.setPrivate(true)
         #expect(live.statusLine != answer)
         live.draft.editorText.wrappedValue = question

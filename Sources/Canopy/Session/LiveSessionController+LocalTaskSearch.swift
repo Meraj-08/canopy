@@ -20,7 +20,10 @@ extension LiveSessionController {
         }
         // A saved request alone doesn't establish that any step succeeded.
         let lines = matches.map { "• “\($0.goal)”" }
-        showLocalMemoryReply("Saved requests in this conversation\n" + lines.joined(separator: "\n"))
+        let sources = AnswerProvenance(records: matches.map {
+            .init(conversationID: $0.conversationID, entryID: $0.entryID, date: $0.updatedAt)
+        })
+        showLocalMemoryReply("Saved requests in this conversation\n" + lines.joined(separator: "\n"), sources: sources)
         return true
     }
 }

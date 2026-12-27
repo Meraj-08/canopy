@@ -35,6 +35,7 @@ extension LiveSessionController {
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
                        transportLost: Bool = false) {
         restartRecoveryOffer = nil
+        answerProvenance = AnswerProvenance()
         backgroundSchedule = BackgroundSchedule()
         correctionTimeout?.cancel()
         correctionTimeout = nil
