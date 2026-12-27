@@ -3,6 +3,19 @@ import Combine
 import Foundation
 
 extension LiveSessionController {
+    /// Only terminal, local requests belong here. A staged action must go through
+    /// normal desktop admission on its next, explicit submission.
+    static func isLocalMemoryQuery(_ text: String) -> Bool {
+        HistoricalTaskQuery(text) != nil
+    }
+
+    func requiresLocalMemoryReply(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // An actual paused task owns Resume, including its review requirements.
+        if pausedTask != nil, trimmed.lowercased() == "resume" { return false }
+        return Self.isLocalMemoryQuery(trimmed)
+    }
+
     /// Ordered local handlers return nil to pass, true to consume or false to keep the draft.
     /// A local answer grants no task, observation, continuation or execution authority.
     func routeLocalMemoryQuery(_ text: String, mode: BrainExecutionMode, typed: Bool) -> Bool? {
@@ -15,8 +28,6 @@ extension LiveSessionController {
         guard let query = HistoricalTaskQuery(text) else { return nil }
         let previous = historyQueryDay
         historyQueryDay = nil
-        guard !external, currentTurn == nil, pendingApproval == nil, pausedTask == nil,
-              draft.pendingTranscript == nil, !liveEnabled, !isLiveStreaming else { return false }
         defer { leavePlanOnly() }
         guard !conversations.isPrivate else {
             showLocalMemoryReply("Saved history is unavailable in Private mode.")
