@@ -12,18 +12,19 @@ struct NativeGateTests {
 
     private static let refusal = "Unsupported action or protected target."
 
-    private func signed(_ kind: String, args: [String: Any], bundle: String, bound: Bool = false) throws -> DesktopAction {
+    func signed(_ kind: String, args: [String: Any], bundle: String, bound: Bool = false,
+                id: String = "c") throws -> DesktopAction {
         func hmac(_ data: Data) -> String {
             HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: Data("token".utf8)))
                 .map { String(format: "%02x", $0) }.joined()
         }
         let now = Date().timeIntervalSince1970.rounded(.down), expires = now + 8
-        var payload = ["permit", "ss", "c", bundle, "1", String(format: "%.3f", expires)].joined(separator: "|")
+        var payload = ["permit-" + id, "ss", id, bundle, "1", String(format: "%.3f", expires)].joined(separator: "|")
         if bound { payload += "|1|51|101|2.00" }
         let signature = hmac(Data(payload.utf8))
         func decode(_ proof: String) throws -> DesktopAction {
             var permit: [String: Any] = [
-                "session_id": "ss", "permit_id": "permit", "cmd_id": "c", "target_app": bundle,
+                "session_id": "ss", "permit_id": "permit-" + id, "cmd_id": id, "target_app": bundle,
                 "issued_at": now, "expires_at": expires, "frame_seq": 1, "signature": signature,
             ]
             if bound {
@@ -33,7 +34,7 @@ struct NativeGateTests {
                 permit["display_scale"] = 2.0
             }
             return try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: [
-                "kind": kind, "cmd_id": "c", "args": args, "action_proof": proof,
+                "kind": kind, "cmd_id": id, "args": args, "action_proof": proof,
                 "permit": permit,
             ]))
         }

@@ -78,6 +78,7 @@ struct AnswerProvenanceSessionTests {
         let history = ConversationStore(inMemory: true, now: { recordedAt })
         let id = try #require(history.begin(goal: "Checked a fixture", target: "com.apple.mail", mode: "drive"))
         history.finish(id, status: .completed)
+        let conversationID = try #require(history.selectedID)
         let session = LiveSessionController(foreground: {
             Issue.record("A local reply must not inspect the current app")
             return nil
@@ -91,6 +92,8 @@ struct AnswerProvenanceSessionTests {
         session.draft.load("What did we do yesterday in Mail?")
         try #require(session.submitDraft())
         #expect(session.answerProvenance.records.map(\.entryID) == [id])
+        session.continuity = (ContinuityScope(.search, conversation: conversationID, entry: id,
+                                              observation: session.observationGeneration), nil)
 
         session.draft.load("Where are my memories saved?")
         session.pendingApproval = "Fixture review"
@@ -101,12 +104,46 @@ struct AnswerProvenanceSessionTests {
         #expect(session.statusLine.contains("locally on this Mac"))
         #expect(!session.statusLine.contains("Checked a fixture"))
         #expect(session.historyQueryDay == nil && session.answerProvenance.records.isEmpty)
+        #expect(session.continuity == nil)
 
         session.draft.load(sourceQuestion)
         try #require(session.submitDraft())
         #expect(session.statusLine == AnswerProvenance().explanation)
         #expect(session.connection == nil && session.grant == nil)
         #expect(history.selectedConversation?.entries.map(\.id) == [id])
+    }
+
+    @Test func topicSearchCitesOnlyDisplayedRequestsAndClearsSourcesOnNoMatch() throws {
+        let history = ConversationStore(inMemory: true, now: { recordedAt })
+        let other = try #require(history.begin(goal: "Find February travel invoices", mode: "guide"))
+        history.finish(other, status: .completed)
+        let selected = history.newConversation()
+        let shown = try #require(history.begin(goal: "Find March travel invoices", mode: "guide"))
+        history.finish(shown, status: .failed)
+        let before = history.conversations
+        let session = LiveSessionController(foreground: {
+            Issue.record("A source question must not inspect the current app")
+            return nil
+        }, conversations: history)
+        session.activeMode = .guide
+        session.setHUDVisible(true)
+
+        session.draft.load("Search my history for trip bills")
+        try #require(session.submitDraft())
+        #expect(session.statusLine.contains("March") && !session.statusLine.contains("February"))
+        session.draft.load(sourceQuestion)
+        try #require(session.submitDraft())
+        #expect(session.answerProvenance.records == [.init(conversationID: selected, entryID: shown, date: recordedAt)])
+        #expect(session.statusLine.contains("saved task record dated"))
+        #expect(!session.statusLine.contains("verified a result"))
+
+        session.draft.load("Search my history for laptop repairs")
+        try #require(session.submitDraft())
+        #expect(session.statusLine.contains("no matching saved requests"))
+        session.draft.load(sourceQuestion)
+        try #require(session.submitDraft())
+        #expect(session.statusLine == AnswerProvenance().explanation)
+        #expect(session.connection == nil && session.grant == nil && history.conversations == before)
     }
 
     @Test(arguments: [false, true])

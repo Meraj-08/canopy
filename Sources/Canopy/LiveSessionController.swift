@@ -84,6 +84,7 @@ final class LiveSessionController: ObservableObject {
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
     var currentTurn: ConversationTurn?
+    var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
     var tracingTextEdit = false
@@ -126,11 +127,16 @@ final class LiveSessionController: ObservableObject {
         case explain(String)
         case offer(PipWatchKind, PipWatchNotification, PipWatchLanguage)
 
+        @MainActor
         static func classify(_ text: String, mode: BrainExecutionMode,
                              enabled: Bool = PipWatchIntent.isEnabled) -> Self? {
             switch PipWatchIntent.reviewed(text, enabled: true) {
             case .globalStop: return .stopAll
             case .stopWatching: return .stopWatch
+            case nil: return nil
+            // A topic like “export .mat files” can trigger Watch clarification.
+            // Leave local queries to the dispatcher without recording a Watch turn.
+            case _ where LiveSessionController.isLocalMemoryQuery(text): return nil
             case .propose where mode == .dryRun, .clarify where mode == .dryRun:
                 return .explain("Choose an active mode, then use the Watch picker to review and start watching.")
             case .propose where !enabled, .clarify where !enabled:
@@ -139,7 +145,6 @@ final class LiveSessionController: ObservableObject {
                 return .offer(kind, notification, language)
             case .clarify:
                 return .explain("Which visible export, build, upload, render or download should I watch?")
-            case nil: return nil
             }
         }
 
@@ -267,6 +272,7 @@ final class LiveSessionController: ObservableObject {
         answerProvenance = AnswerProvenance()
         backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
+        continuity = nil
         progressID = nil
         discardPausedTask()
         progressConversation = nil
@@ -296,6 +302,7 @@ final class LiveSessionController: ObservableObject {
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
+        continuity = nil
         guard admitRequest(goal) else { return false }
         answerProvenance = AnswerProvenance()
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
@@ -333,6 +340,10 @@ final class LiveSessionController: ObservableObject {
         case .idle, .ended: active = false
         case .asking, .looking, .working: active = true
         }
+        if unresolved || currentTurn?.uncertain == true || currentTurn?.usedAppNotes == true ||
+            (status != .completed && status != .preview) {
+            continuity = nil
+        }
         if currentTurn != nil || active || isRunning || unresolved {
             endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
         }
@@ -360,7 +371,10 @@ final class LiveSessionController: ObservableObject {
     /// Injected so tests never depend on this Mac's permissions.
     var accessibilityAllowed: () -> Bool = { true }
     var inputMonitoringAllowed: () -> Bool = { true }
-    @Published var micEnabled = false
+    var liveVoiceQueries = Set<String>()
+    @Published var micEnabled = false {
+        didSet { if !micEnabled { liveVoiceQueries.removeAll() } }
+    }
     @Published var screenCaptureEnabled = false
     var liveEnabled: Bool { micEnabled || screenCaptureEnabled }
     @Published var taskSteps: [TaskStep] = []
@@ -429,7 +443,9 @@ final class LiveSessionController: ObservableObject {
     var outsideTaskUSD: Double { hintReservationsUSD + replyReservationsUSD }
     // The helper reports a cap net of reservations at connection time.
     var connectionOffsetUSD = 0.0
-    var unreportedReservation = false
+    // The charge survives disconnect, but only its originating session can report it.
+    var unreportedReservationGeneration: Int?
+    var unreportedReservation: Bool { unreportedReservationGeneration != nil }
     var remainingAllowance: Double {
         max(0, min(maxUSD, preferences.effective.maxSpendUSD) - max(spentUSD, committedUSD) - outsideTaskUSD)
     }
@@ -579,6 +595,7 @@ final class LiveSessionController: ObservableObject {
     var takeoverDetector: HumanTakeoverDetector?
     @Published var boundTarget: DesktopTarget? {
         didSet {
+            if boundTarget == nil || oldValue != boundTarget { continuity = nil }
             if boundTarget != nil { pairedObservationAllowsWindowlessTask = false }
         }
     }
@@ -748,6 +765,7 @@ final class LiveSessionController: ObservableObject {
          processManager: BrainProcessManager = BrainProcessManager(),
          brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765,
          conversations: ConversationStore? = nil, preferences: Preferences? = nil,
+         voiceChoice: VoiceChoice? = nil,
          modelExists: @escaping (String) -> Bool = { _ in true }) {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
@@ -770,7 +788,7 @@ final class LiveSessionController: ObservableObject {
             : InMemorySecretStore())
         self.defaults = defaults
         self.claudeExternalAgent = ClaudeExternalAgentController(defaults: defaults)
-        voiceChoice = VoiceChoice(defaults: defaults)
+        self.voiceChoice = voiceChoice ?? VoiceChoice(defaults: defaults)
         self.foreground = foreground
         self.processManager = processManager
         self.brainRoot = brainRoot
@@ -801,7 +819,7 @@ final class LiveSessionController: ObservableObject {
             self.savedSharingWillChange(from: old.sharing, to: next.sharing)
             self.objectWillChange.send()
         }
-        voiceChoice.beforeChange = { [weak self] in
+        self.voiceChoice.beforeChange = { [weak self] in
             guard let self else { return }
             if self.micEnabled { self.emergencyStop(reason: "Voice selection changed") }
             if self.reviewedVoice.isActive { self.reviewedVoice.stop() }

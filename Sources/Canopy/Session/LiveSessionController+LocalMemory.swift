@@ -7,7 +7,7 @@ extension LiveSessionController {
     /// normal desktop admission on its next, explicit submission.
     static func isLocalMemoryQuery(_ text: String) -> Bool {
         AnswerProvenance.isQuestion(text) || HistoricalTaskQuery(text) != nil ||
-            LocalCapabilityQuestion(text) != nil
+            LocalTaskRetrieval.topic(in: text) != nil || LocalCapabilityQuestion(text) != nil
     }
 
     func requiresLocalMemoryReply(_ text: String) -> Bool {
@@ -23,6 +23,7 @@ extension LiveSessionController {
         if let handled = routeAnswerProvenance(text) { return handled }
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
+        if let handled = routeLocalTaskSearch(text, mode: mode, typed: typed) { return handled }
         return routeLocalCapabilityQuestion(text)
     }
 
@@ -55,6 +56,7 @@ extension LiveSessionController {
     /// Display only. Saving another turn would preserve copies after source deletion
     /// and make the next history search find its own answer.
     func showLocalMemoryReply(_ message: String, sources: AnswerProvenance = AnswerProvenance()) {
+        continuity = nil
         answerProvenance = conversations.isPrivate ? AnswerProvenance() : sources
         activeEntryID = nil
         targetBundle = nil

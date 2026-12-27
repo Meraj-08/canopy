@@ -105,6 +105,8 @@ public struct DesktopResult: Sendable, Equatable {
     public let dispatchCertainty: DispatchCertainty
     /// Something in the app changed after a dispatched input. Not proof of the goal.
     public let changeObserved: Bool
+    /// Local history may use these after a verified native archive. Never included in wire(id:).
+    package internal(set) var mailArchiveCounts: MailArchiveCounts?
     var approved = false
     /// Measured from sending the input to first seeing the app change. Nil when it was not measured.
     var appResponseMs: Double?

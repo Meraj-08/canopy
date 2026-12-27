@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from itertools import count
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
+from . import mail_workflow as mail
 from .commands import VIEW_COMMAND, Command, CommandKind as K, drags_file
 from .guardrails import PromptInjectionGuard
 from .instant import APP_ALIASES
@@ -319,6 +320,7 @@ _FIXED_EVIDENCE = re.compile(
     r"slider value matched requested percentage|scrollbar moved in requested direction|placement already matched|"
     r"minimized state matched|original window position and size restored|"
     r"position and size matched(?:; Undo unavailable)?|verified a new focused blank unsaved TextEdit document)|"
+    rf"{mail.FIXED_PROOF}|"
     r"Saved document matched exact text|"
     r"Selected the reviewed text without changing the document|Reviewed slider reached \d{1,3}%|"
     r"Calculator display matched the reviewed number|Moved the reviewed item into the reviewed folder|"
@@ -424,7 +426,7 @@ APP_NAMES = {
     "com.apple.Safari": "Safari", "com.google.Chrome": "Google Chrome",
     "com.brave.Browser": "Brave Browser", "com.microsoft.edgemac": "Microsoft Edge",
     "org.mozilla.firefox": "Firefox",
-    "com.apple.finder": "Finder", "com.apple.Notes": "Notes", "com.apple.Preview": "Preview",
+    "com.apple.mail": "Mail", "com.apple.finder": "Finder", "com.apple.Notes": "Notes", "com.apple.Preview": "Preview",
     "com.apple.iCal": "Calendar", "com.apple.Photos": "Photos", "com.apple.Maps": "Maps",
     "com.apple.Music": "Music", "com.apple.freeform": "Freeform", "com.apple.PhotoBooth": "Photo Booth",
     "com.adobe.Photoshop": "Adobe Photoshop", "com.openai.chat": "ChatGPT", "com.openai.codex": "Codex",
@@ -519,8 +521,19 @@ def _masked_goal(goal: str) -> str:
 
 def _clauses(goal: str) -> list[str]:
     # Preserve case for literal comparison. Separators are case-insensitive.
-    parts = _SPLIT.split(_masked_goal(goal))
-    return [_PREFIX.sub("", part) for part in parts]
+    parts: list[str] = []
+    for clause in _SPLIT.split(_masked_goal(goal)):
+        part = _PREFIX.sub("", clause)
+        # A Mail qualifier and its preservation count describe one action.
+        # They have no separate receipt and must stay with that step on resume.
+        if parts and parts[-1].casefold() in {"in mail", "in apple mail"} and mail.requested_operation(part):
+            parts[-1] += " " + part
+        elif (parts and mail.requested_operation(parts[-1]) == "archive"
+              and re.match(r"^(?:keep(?:ing)?|preserv(?:e|ing)|except|excluding|but|without|not) ", part, re.I)):
+            parts[-1] += " " + part
+        else:
+            parts.append(part)
+    return parts
 
 
 def requests_document(goal: str) -> bool:
@@ -795,8 +808,17 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
                 return False
             continue
 
-        named = _NAMED.search(part)
-        target = _APPS[named[0]] if named else None
+        # A Smart Mailbox can be named after an app, e.g. "Notes".
+        op = mail.requested_operation(part)
+        if op in {"smart", "favorite"} and mail.organization_target(part, op) is not None:
+            target = mail.APP
+        else:
+            named = _NAMED.search(part)
+            target = _APPS[named[0]] if named else None
+        if op and (target or scope or receipts[0]["before"]) == mail.APP:
+            if not any(_mail_step_matches(r, op, part) for r in remaining):
+                return False
+            continue
         if _NEW_DOCUMENT.match(part):
             scope = target or scope or "com.apple.TextEdit"
             created = next((r for r in remaining if r["action"] == "new_document"), None)
@@ -1340,6 +1362,12 @@ def task_steps(goal: str) -> list[dict]:
     return steps
 
 
+def _mail_step_matches(row: dict, operation: str, masked_request: str) -> bool:
+    keep = mail.requested_keep(masked_request) if operation == "archive" else None
+    return (row["action"] == "mail" and row["before"] == row["after"] == mail.APP
+            and mail.proof_matches(operation, row["evidence"], keep))
+
+
 def advance_step(steps: list[dict], row: dict, index: int, *, edit: FieldEdit | None = None) -> bool:
     """Only exact local predicates can advance before the final independent review."""
     if index >= len(steps) or not has_independent_readback_evidence(row.get("evidence"), row.get("evidence_source")):
@@ -1349,6 +1377,10 @@ def advance_step(steps: list[dict], row: dict, index: int, *, edit: FieldEdit | 
     app = APP_NAMES.get(row["after"], "")
     if edit is not None:
         matched = edit.clause == index and edit.matches_receipt(row)
+    elif row["action"] == "mail":
+        request = _masked_goal(part)
+        operation = mail.requested_operation(request)
+        matched = operation is not None and _mail_step_matches(row, operation, request)
     elif name := requested_app(part):
         matched = row["action"] == "open" and app.casefold() == name.casefold()
     elif _NEW_DOCUMENT.match(part) and allows_textedit_creation(part):
