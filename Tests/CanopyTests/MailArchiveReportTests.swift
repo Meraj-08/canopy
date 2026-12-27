@@ -8,7 +8,7 @@ import Testing
 struct MailArchiveReportTests {
     private let time = Date(timeIntervalSince1970: 1_800_000_000)
     private let goal = #"In Mail, archive messages matching "failed PR" in "Inbox" of account "Work", keeping the newest 5"#
-    private let answer = "I archived 3 matching messages in Mail and kept 5."
+    private let answer = "I archived 3 matching messages in Mail and kept the newest 5."
 
     /// Only integer handles. The real workflow must see the exact survivors
     /// twice, plus an archive undo command. The last row is unrelated.
@@ -148,6 +148,22 @@ struct MailArchiveReportTests {
         }
     }
 
+    @Test func excludedTurnSourcesNeverSaveCounts() async throws {
+        let (_, result) = try await receipt()
+        for source in ["app notes", "preview", "live voice"] {
+            let store = ConversationStore(inMemory: true, now: { time })
+            let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: goal,
+                                                     target: "com.apple.mail", mode: .drive,
+                                                     liveVoice: source == "live voice", transientReply: source == "preview"))
+            if source == "app notes" { turn.useAppNotes(for: "Mail") }
+            turn.record(id: "step", kind: "mail_archive", result: result)
+            turn.finish(.completed, summary: "Done")
+            let step = try #require(store.selectedConversation?.entries.last?.steps.last)
+            #expect(step.taskProgress?.mailArchiveCounts == nil)
+            #expect(TaskFollowUp.archiveReport(in: store, now: time) == nil)
+        }
+    }
+
     @Test func noFallbackToEarlierOrAmbiguousReceipts() async throws {
         let store = ConversationStore(inMemory: true, now: { time })
         try await archive(store)
@@ -214,6 +230,16 @@ struct MailArchiveReportTests {
         let question = "What exactly did you change?"
         #expect(live.requiresLocalMemoryReply(question))
         #expect(!live.requiresLocalMemoryReply(question + " Archive all messages."))
+        live.draft.editorText.wrappedValue = question
+        let target = try #require(DesktopTarget(pid: 100_001, bundle: "com.apple.mail", window: nil))
+        let chat = try #require(store.selectedConversation)
+        let latest = try #require(chat.entries.last)
+        live.draft.followUpReview = TaskFollowUpReview(request: .organizeYesterday, target: target,
+            conversationID: chat.id, latestEntryID: latest.id, revision: try store.taskRevision(),
+            mode: live.activeMode, expires: .now + .seconds(30))
+        #expect(!live.submitDraft())
+        #expect(live.draft.followUpReview != nil && live.statusLine != answer && !live.isRunning)
+        live.clearSubmittedDraft()
         live.draft.editorText.wrappedValue = question
         try #require(live.submitDraft())
         #expect(live.statusLine == answer)

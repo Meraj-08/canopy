@@ -33,6 +33,9 @@ extension LiveSessionController {
             return declineFollowUp("Type the task you want to continue in this chat.")
         }
         if request == .changeReport {
+            guard draft.followUpReview == nil else {
+                return declineFollowUp("Clear the pending proposal before asking about the last task.")
+            }
             defer { leavePlanOnly() }
             let report = canReviewFollowUp ? TaskFollowUp.archiveReport(in: conversations, now: historyQueryNow()) : nil
             showLocalMemoryReply(report ?? "I couldn’t verify exact changes for the last task in this chat.")

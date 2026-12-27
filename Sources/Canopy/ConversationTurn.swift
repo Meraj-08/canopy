@@ -69,9 +69,10 @@ final class ConversationTurn {
     }
 
     func record(id: String, kind: String, result: DesktopResult) {
+        let saveCounts = !store.isPrivate && !liveVoice && !transientReply && !usedAppNotes
         record(id: id, kind: kind, verified: result.ok && result.verified && !result.partialChange,
                certainty: result.partialChange ? .possiblySent : result.dispatchCertainty,
-               counts: TaskProgressNote.ArchiveCounts(kind: kind, result: result))
+               counts: saveCounts ? TaskProgressNote.ArchiveCounts(kind: kind, result: result) : nil)
     }
 
     func record(id: String, kind: String, verified: Bool, certainty: DispatchCertainty) {

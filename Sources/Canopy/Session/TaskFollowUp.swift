@@ -142,7 +142,8 @@ enum TaskFollowUp: Equatable {
               let counts = step.verifiedMailArchiveCounts,
               MailGoal(entry.goal)?.keep == counts.kept else { return nil }
         let messages = counts.archived == 1 ? "message" : "messages"
-        return "I archived \(counts.archived) matching \(messages) in Mail and kept \(counts.kept)."
+        let kept = counts.kept == 0 ? "0" : "the newest \(counts.kept)"
+        return "I archived \(counts.archived) matching \(messages) in Mail and kept \(kept)."
     }
 
     /// A generic verified "Mail" step might be a read, a selection or a
