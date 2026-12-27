@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 
 from .commands import Command, CommandKind
-from .goal_check import TASK_PREFIX, _clauses, _masked_goal, _QUOTED
+from .goal_check import TASK_PREFIX, _APP, _clauses, _masked_goal, _QUOTED, requested_app
 from . import mail_workflow as mail
 
 MAIL = "com.apple.mail"
@@ -23,16 +23,25 @@ _NEGATIVE = re.compile(
     r"(?:^|(?<=[\s,;.!?।]))(?:no|nahi|nahin|नहीं|मत|mat|do not|not|never|don't|dont)(?=$|[\s,;.!?।]),?", re.I)
 
 
-def mail_negation_refusal(goal: str, correction: str = "") -> str | None:
+def mail_negation_refusal(goal: str, correction: str = "", *, active_app: str | None) -> str | None:
     """Check the complete request before a verified step can split off the cue."""
     masked = _masked_goal(goal)
     if not (_NEGATIVE.search(masked) or _NEGATIVE.search(_masked_goal(correction))):
         return None
+    in_mail = active_app == MAIL
     # Remove cues only for classification. Never dispatch the resulting text.
     for clause in _clauses(_NEGATIVE.sub(" ", masked)):
         part = _CORRECTION_PREFIX.sub("", clause)
-        if (mail.requested_operation(part) or mail.requested_keep(part) is not None
-                or mail.live_count(part) is not None):
+        if destination := requested_app(part):
+            in_mail = destination.casefold() == "mail"
+            continue
+        # In an active Mail request “in Notes” can name a mailbox. Only an
+        # explicit app switch above can disambiguate that from a Notes search.
+        if (live := mail.live_request(part)) and (in_mail or live.account):
+            return mail.scope_refusal(masked)
+        if target := re.search(rf"\bin (?:apple )?({_APP})(?!\w)", part, re.I):
+            in_mail = target[1].casefold() == "mail"
+        if mail.is_mail_clause(part, in_mail=in_mail) or mail.live_count(part) is not None:
             return mail.scope_refusal(masked)
     return None
 

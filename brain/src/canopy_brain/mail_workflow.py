@@ -236,6 +236,20 @@ def requires_mail(goal: str) -> bool:
     return any(re.search(words.cues, goal, re.I) for words in _WORDING.values())
 
 
+def is_mail_clause(clause: str, *, in_mail: bool) -> bool:
+    """Generic verbs need a Mail destination or explicit scope to count as Mail."""
+    keep = requested_keep(clause)
+    if keep is not None and (keep >= 0 or in_mail or re.search(r"\bkeep(?:ing)?\b|रखो|\brakho\b", clause, re.I)):
+        return True
+    operation = requested_operation(clause)
+    if not operation or in_mail:
+        return bool(operation)
+    if operation in _ORGANIZE:
+        return organization_target(clause, operation) is not None
+    return bool(localized_request(clause) or _scope_match(clause, _EN, operation)
+                or re.search(r"\b(?:emails?|messages?|mailbox|inbox|account)\b", clause, re.I))
+
+
 def requested_operation(clause: str) -> str | None:
     """Use masked goal clauses, so search terms cannot grant a write."""
     if live := live_request(clause):

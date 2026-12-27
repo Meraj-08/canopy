@@ -1822,7 +1822,7 @@ class BrainSession:
                     if n != 1:
                         return blocked()
             goal = " then ".join([*done, change])
-        if mail_negation_refusal(goal, request):
+        if mail_negation_refusal(goal, request, active_app=app):
             return blocked()
         screened, redactions = self.privacy.scrub_request(goal)
         if redactions:
@@ -1916,7 +1916,7 @@ class BrainSession:
 
         if any(e.role == "CanopyPrivateWindow" for e in self.elements.values()):
             return dict(task=dict(status="blocked", resumable=False, summary=PRIVATE_WINDOW), results=[])
-        if refusal := mail_negation_refusal(scrubbed_text):
+        if refusal := mail_negation_refusal(scrubbed_text, active_app=self.active_app):
             return dict(task=dict(status="blocked", resumable=False, summary=refusal), results=[])
 
         notes = current_app_notes.get()

@@ -11,7 +11,7 @@ else:
 from canopy_brain.commands import CommandKind, parse_command
 from canopy_brain.protocol import make_owner_proof
 from canopy_brain.goal_check import task_steps
-from canopy_brain.redirect import ArchiveRevision, MAIL, revise_remaining
+from canopy_brain.redirect import ArchiveRevision, MAIL, mail_negation_refusal, revise_remaining
 from canopy_brain.server import TaskRecord
 from canopy_brain.task_progress import target_context
 
@@ -79,6 +79,48 @@ class RedirectTests(GeneralActFixture):
         self.s.router.stream_plan = AsyncMock(side_effect=[
             ("local:fixture", ["open Mail"], 1),
             ("local:fixture", ['mail prepare Work Inbox "failed PR" 5'], 1)])
+
+    def test_generic_negative_verbs_do_not_imply_mail(self):
+        for goal in ("no, read the document in Preview", "archive files with no extension",
+                     "no, add Finder to favorites", "open the latest file with no extension",
+                     'no, open Notes then search for "Mail"'):
+            with self.subTest(goal=goal):
+                self.assertIsNone(mail_negation_refusal(goal, active_app="com.apple.finder"))
+
+    async def test_generic_negative_search_routes_outside_mail(self):
+        self.s.active_app = "com.apple.finder"
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["press tab"], 1))
+        self.outcomes = [(refused(), None)]
+        await self.s.run_task("Find files with no extension in Finder")
+        self.s.router.stream_plan.assert_awaited()
+
+        for app in (MAIL, "com.apple.TextEdit"):
+            with self.subTest(app=app):
+                self.setUp()
+                saved = self.saved(GOAL, app)
+                self.outcomes = [(verified("Inspected"), [], app, 41), (refused(), None)]
+                self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["open Notes"], 1))
+                await self.s.resume_task(saved, "nahi, open Notes then search for groceries")
+                self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "open"])
+                self.assertEqual(self.commands[-1]["args"]["target"], "Notes")
+
+    async def test_negative_mail_search_uses_scope_or_destination(self):
+        for app, change in [
+            (MAIL, "search for groceries"),
+            (MAIL, "search for groceries in Notes"),
+            ("com.apple.finder", "Work खाते के Updates में PR खोजो"),
+            ("com.apple.finder", "open Notes then open Mail then search for groceries"),
+            ("com.apple.finder", 'find "PR" in "Inbox" of account "Work"'),
+            ("com.apple.Notes", 'read selected headers matching "PR" in "Inbox" of account "Work"'),
+            ("com.apple.Notes", "search for groceries in Mail"),
+        ]:
+            with self.subTest(app=app, change=change):
+                self.setUp()
+                saved = self.saved("Press Tab", app)
+                self.verified_open(app)
+                await self.s.resume_task(saved, "nahi, " + change)
+                self.assertFalse(self.commands)
+                self.s.router.stream_plan.assert_not_awaited()
 
     async def test_negative_replacements_stop_before_inspection_or_app_switch(self):
         for cue, operation, count in [
