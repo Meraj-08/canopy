@@ -8,7 +8,7 @@ import Testing
 @MainActor
 @Suite("Session stop releases held input", .serialized)
 struct StopReleaseSessionTests {
-    @Test(arguments: ["stop", "pause", "disconnect"])
+    @Test(arguments: ["stop", "pause", "voice", "disconnect"])
     func controlReleasesTheRunningGestureBeforeItReturns(_ control: String) async throws {
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -48,6 +48,18 @@ struct StopReleaseSessionTests {
         try #require(transport.events.count == 2)
 
         switch control {
+        case "voice":
+            session.taskStarted = true
+            session.isRunning = true
+            session.micEnabled = true
+            session.requestedVoice = VoiceRoute(selection: UUID(), language: "en")
+            session.isLiveStreaming = true
+            let start = ContinuousClock.now
+            session.lastAudio = start
+            for i in 1...3 {
+                session.observeVoiceLevel(0.18, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
+            }
+            #expect(session.correctionPhase == .draining)
         case "stop": session.emergencyStop()
         case "pause": session.beginLiveCorrection(on: connection)
         default: session.detachSession()
