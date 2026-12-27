@@ -386,6 +386,65 @@ struct BrowserNavigationTests {
         #expect(!page.loading)
     }
 
+    @Test func delayedStartCannotCancelReplacementWaiter() async throws {
+        var lastNavigation: WKNavigation?
+        let page = BrowserPage(.weather) { view, request in
+            let navigation = view.loadHTMLString("<title>Local</title>", baseURL: request.url)
+            lastNavigation = navigation
+            return navigation
+        }
+        defer { page.reset() }
+
+        page.open(baseURL)
+        let old = try #require(lastNavigation)
+        let view = try #require(page.page)
+        let delegate = ReplacementDelegate(page: page, old: old)
+        view.navigationDelegate = delegate
+        defer { view.navigationDelegate = nil }
+
+        page.open(destinationURL)
+        let replacement = try #require(page.navigationID)
+        delegate.replacement = try #require(lastNavigation)
+        let outcome = await page.waitForReady(expecting: destinationURL, timeout: .seconds(5))
+        #expect(delegate.delivered)
+        #expect(outcome == .ready(destinationURL))
+        #expect(page.navigationID == replacement)
+        #expect(!page.loading)
+    }
+
+    @Test func rejectedOpenKeepsCurrentNavigationAndNewStartsStillTakeOver() async throws {
+        var current: WKNavigation?
+        let page = BrowserPage(.weather) { view, request in
+            current = view.loadHTMLString("<title>Current</title>", baseURL: request.url)
+            return current
+        }
+        defer { page.reset() }
+        let view = page.prepareView()
+        view.navigationDelegate = nil
+        page.open(baseURL)
+        let original = try #require(current)
+        let id = try #require(page.navigationID)
+        page.open(URL(string: "file:///invalid"))
+        #expect(page.error != nil)
+        page.webView(view, didStartProvisionalNavigation: original)
+        #expect(page.navigationID == id)
+        #expect(page.error == nil)
+
+        // A fresh WebKit navigation, such as a link click, still takes ownership.
+        let next = try #require(view.loadHTMLString("<title>Next</title>", baseURL: destinationURL))
+        page.webView(view, didStartProvisionalNavigation: next)
+        #expect(page.navigationID == nil)
+        let cancelled = NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+        page.webView(view, didFail: original, withError: cancelled)
+        #expect(page.loading)
+        Task { @MainActor in
+            page.webView(view, didFailProvisionalNavigation: next, withError: cancelled)
+        }
+        #expect(await page.waitForReady(timeout: .seconds(5)) == .cancelled)
+        #expect(!page.loading)
+        #expect(page.error == nil)
+    }
+
     @Test func navigationStateMatrixSettlesLoadingAndWaiters() async throws {
         enum Starter: CaseIterable {
             case open, back, reload, linkClick, backSwipe
@@ -475,10 +534,14 @@ struct BrowserNavigationTests {
                 case .cancelledByNewer:
                     // A newer navigation supersedes this one and cancels the old waiter.
                     page.open(destinationURL)
+                    let replacement = try #require(page.navigationID)
                     #expect(await waitTask.value == .cancelled)
                     // Late cancel from the older navigation must not disturb the newer navigation.
                     page.webView(view, didFail: currentNav, withError: cancelled)
-                    #expect(await page.waitForReady(expecting: destinationURL, timeout: .seconds(5)) == .ready(destinationURL))
+                    let outcome = await page.waitForReady(expecting: destinationURL, timeout: .seconds(5))
+                    let retainedID = page.navigationID == replacement
+                    #expect(outcome == .ready(destinationURL) && retainedID,
+                            "\(starter) -> \(ending): \(outcome), retained replacement ID: \(retainedID)")
                 case .sameDocument:
                     // While WebKit reports isLoading == true, same-document Back must NOT settle early.
                     page.settleSameDocumentBack(to: baseURL, canGoBack: false, title: "Matrix", isLoading: true)
@@ -497,6 +560,29 @@ struct BrowserNavigationTests {
                 #expect(elapsed < .seconds(2), "waiter took too long for \(starter) -> \(ending): \(elapsed)")
             }
         }
+    }
+}
+
+// Hold the real completion until we can deliver the superseded callbacks with a waiter installed.
+@MainActor
+private final class ReplacementDelegate: NSObject, WKNavigationDelegate {
+    let page: BrowserPage
+    let old: WKNavigation
+    var replacement: WKNavigation?
+    var delivered = false
+
+    init(page: BrowserPage, old: WKNavigation) {
+        self.page = page
+        self.old = old
+    }
+
+    func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
+        guard navigation === replacement else { return }
+        delivered = true
+        page.webView(view, didStartProvisionalNavigation: old)
+        page.webView(view, didFail: old, withError: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+        page.webView(view, didStartProvisionalNavigation: navigation)
+        page.webView(view, didFinish: navigation)
     }
 }
 
