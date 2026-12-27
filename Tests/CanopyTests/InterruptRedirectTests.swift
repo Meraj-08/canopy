@@ -701,6 +701,8 @@ extension InterruptRedirectTests {
         let target = DesktopTarget(pid: focused.identity.pid, bundle: "com.apple.TextEdit", window: focused.editor)
         try await running(foreground: { target }) { session, gate, id in
             let move = try await pauseMove(session, gate, id, stage: choice, old: old)
+            let originalToken = try #require(move.gateToken)
+            #expect(session.heldParagraph?.gateToken == originalToken)
             session.paragraphCaret = { _ in NSRange(location: choice == "caret" ? 1 : 0, length: 0) }
             let options = choice == "two" ? [old, other, third] : choice == "none" ? [old] :
                 choice == "changed" ? [other] : [old, other]
@@ -710,6 +712,10 @@ extension InterruptRedirectTests {
             session.observeVoiceLevel(0, samples: 960, seq: 4, now: .now) { _ in }
             let text = resume ? "Canopy, Resume" : "Canopy, wait, use the other document"
             await session.handleServerEvent(.liveCorrection(text, packets: 4...4))
+            if session.isRunning {
+                #expect(session.paragraph?.gateToken == originalToken)
+                #expect(session.readGate.task == originalToken && session.readGate.hasRead)
+            }
             switch choice {
             case "none": #expect(session.statusLine.contains("Open the other"))
             case "two":
