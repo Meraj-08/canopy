@@ -68,6 +68,7 @@ final class AppNotes: ObservableObject {
         }
     }
 
+    let preferenceLearning = PreferenceLearning()
     @Published private(set) var library: Library?
     @Published private(set) var storageUnavailable = false
     /// Set by the notes task while a normal task is using notes. Nil otherwise.
@@ -112,6 +113,7 @@ final class AppNotes: ObservableObject {
 
     /// After the saved notes were deleted in Settings.
     func reload() {
+        preferenceLearning.forget()
         revision = UUID()
         do {
             library = try storage.getSecret(for: account).map { try JSONDecoder().decode(Library.self, from: Data($0.utf8)) }
@@ -169,6 +171,7 @@ final class AppNotes: ObservableObject {
     }
 
     private func updateLibrary(_ next: Library?) {
+        preferenceLearning.forget()
         revision = UUID()
         library = next
         activeTaskRevocation?()
