@@ -29,6 +29,16 @@ struct ConversationEntry: Codable, Equatable, Identifiable {
     let mode: String
     var receiptID: String?
     var steps: [ConversationStep]
+
+    /// History and memory must agree when step evidence contradicts a terminal result.
+    var statusWithStepEvidence: Status {
+        guard status != .running else { return .running }
+        if steps.contains(where: {
+            $0.verification == .pending || $0.verification == .uncertain ||
+                (status == .completed && $0.verification != .verified)
+        }) { return .uncertain }
+        return status
+    }
 }
 
 struct ConversationStep: Codable, Equatable, Identifiable {
@@ -109,8 +119,8 @@ final class ConversationStore: ObservableObject {
         guard !isPrivate, ownsHistory, loadState == .readable, failure == nil, !unsavedFinish,
               let conversation = selectedConversation else { return [] }
         do {
-            guard try recoveryArchive?.hasPendingClear() != true else { return [] }
-            _ = try taskRevision()
+            guard try recoveryArchive?.hasPendingClear() != true,
+                  try matchingRevision() != nil else { return [] }
         } catch { return [] }
         return conversation.entries.compactMap { ConversationMemory(conversationID: conversation.id, entry: $0) }
     }
@@ -165,10 +175,16 @@ final class ConversationStore: ObservableObject {
         Data(SHA256.hash(data: data ?? Data()))
     }
 
-    func taskRevision() throws -> Data {
+    // SwiftUI can read memory during rendering. Validate the file without
+    // publishing a storage error from a computed property.
+    private func matchingRevision() throws -> Data? {
         guard ownsHistory else { throw ReceiptArchive.Failure.busy }
         let actual = Self.revision(try file?.read())
-        guard file == nil || actual == loadedRevision else {
+        return file == nil || actual == loadedRevision ? actual : nil
+    }
+
+    func taskRevision() throws -> Data {
+        guard let actual = try matchingRevision() else {
             failure = .changed
             throw ReceiptArchive.Failure.busy
         }

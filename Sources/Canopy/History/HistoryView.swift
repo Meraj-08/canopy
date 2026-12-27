@@ -331,13 +331,10 @@ enum HistoryStatus: Int {
     }
 
     static func effective(_ entry: ConversationEntry) -> HistoryStatus {
-        if entry.status != .running && entry.steps.contains(where: {
-            $0.verification == .pending || $0.verification == .uncertain
-        }) { return .uncertain }
-        switch entry.status {
+        switch entry.statusWithStepEvidence {
         case .completed:
             guard !entry.steps.isEmpty else { return entry.reply?.isEmpty == false ? .reply : .recorded }
-            return entry.steps.allSatisfy { $0.verification == .verified } ? .completed : .uncertain
+            return .completed
         case .running: return .running
         case .preview: return .preview
         case .refused: return .refused
