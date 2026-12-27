@@ -31,7 +31,7 @@ extension LiveSessionController {
                 return
             }
             committedUSD = max(spentUSD, previousSpendUSD + amount)
-            unreportedReservation = true
+            unreportedReservationGeneration = generation
             guard let conn = connection else { return }
             do { try await conn.acknowledgeReservation(id) }
             catch {
@@ -410,7 +410,7 @@ extension LiveSessionController {
                 emergencyStop(reason: "Pip couldn’t confirm the cost.", interrupted: true)
                 return
             }
-            unreportedReservation = false
+            unreportedReservationGeneration = nil
             spentUSD = previousSpendUSD + report.spentUSD
             committedUSD = previousSpendUSD + max(report.spentUSD, report.maxUSD - report.remainingUSD)
             maxUSD = min(preferences.effective.maxSpendUSD, previousSpendUSD + connectionOffsetUSD + report.maxUSD)

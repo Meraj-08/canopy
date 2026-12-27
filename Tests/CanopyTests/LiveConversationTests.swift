@@ -18,6 +18,11 @@ struct LiveConversationTests {
         defer { session.emergencyStop() }
         session.conversations.setPrivate(isPrivate)
         session.setHUDVisible(true)
+        let conn = try installRecording(on: session, target: target)
+        try await test(session, conn)
+    }
+
+    private func installRecording(on session: LiveSessionController, target: DesktopTarget) throws -> BrainConnection {
         session.activeMode = .guide
         let gate = LiveExecutionAuthority(mode: .guide)
         try #require(gate.admit(detector: nil))
@@ -32,7 +37,40 @@ struct LiveConversationTests {
         #expect(!session.beginLiveVoiceTurn(requestID: "unconfirmed", on: conn))
         session.lastAudio = .now
         session.isLiveStreaming = true
-        try await test(session, conn)
+        return conn
+    }
+
+    @Test func lostBudgetReportKeepsChargeWithoutBlockingFreshRecording() async throws {
+        try await withRecording { session, conn in
+            let target = try #require(session.boundTarget)
+            let generation = session.generation
+            let allowance = session.remainingAllowance
+            try #require(allowance > 0.10)
+            try #require(session.beginLiveVoiceTurn(requestID: "first", on: conn))
+            session.taskStarted = true
+            // An unopened connection fails the acknowledgement, retiring this recording.
+            await session.handleServerEvent(.budgetReservation(UUID(), committedUSD: 0.10))
+            try #require(session.connection == nil && !session.micEnabled)
+            #expect(session.unreportedReservationGeneration == generation)
+            #expect(session.generation != generation)
+            let fresh = try installRecording(on: session, target: target)
+            try #require(session.beginLiveVoiceTurn(requestID: "next", on: fresh))
+            #expect(session.committedUSD == 0.10 && session.unreportedReservation)
+            #expect(abs(session.remainingAllowance - (allowance - 0.10)) < 0.00001)
+        }
+    }
+
+    @Test func sameConnectionStillWaitsForBudgetReport() async throws {
+        try await withRecording { session, conn in
+            session.unreportedReservationGeneration = session.generation
+            #expect(!session.beginLiveVoiceTurn(requestID: "waiting", on: conn))
+            #expect(session.currentTurn == nil)
+            let report = try #require(BrainServerEvent.parse(jsonString:
+                #"{"type":"budget.update","data":{"calls":1,"input_tokens":1,"output_tokens":1,"spent_usd":0.1,"max_usd":2,"remaining_usd":1.9}}"#))
+            await session.handleServerEvent(report)
+            #expect(!session.unreportedReservation)
+            #expect(session.beginLiveVoiceTurn(requestID: "ready", on: conn))
+        }
     }
 
     @Test(arguments: [false, true])

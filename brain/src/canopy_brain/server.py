@@ -3221,7 +3221,9 @@ class CanopyBrainServer:
                     or (worker and not worker.done())):
                 return False
             if action.kind == PreliminaryKind.PRE_SCAN:
-                if not session.active_app or session.active_app == "*":
+                # A v1 ax.query admits a Mac turn. Reserve it for run_speech's
+                # mandatory final observation until scans have a distinct purpose.
+                if session.voice_v1 or not session.active_app or session.active_app == "*":
                     return False
                 obs_adm = now_monotonic_ns()
                 valid = await observe_target()

@@ -29,7 +29,7 @@ extension LiveSessionController {
               canInstallConnection(gate), !gate.hasUnresolvedWrite, liveAudioIsCurrent(),
               !isRunning, !taskStarted, currentTurn == nil, pendingApproval == nil,
               !external, !reviewedVoice.isActive, correctionPhase == .idle, pausedTask == nil,
-              interruptedEdit == nil, !unreportedReservation, !preferences.unreadable,
+              interruptedEdit == nil, unreportedReservationGeneration != generation, !preferences.unreadable,
               let target = boundTarget, foreground() == target, canStart(activeMode, target: target),
               !stopIfSharingWithdrawn(), liveVoiceQueries.insert(requestID).inserted,
               reserve(requestID, mode: activeMode) else { return false }

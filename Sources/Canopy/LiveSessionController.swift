@@ -430,7 +430,9 @@ final class LiveSessionController: ObservableObject {
     var outsideTaskUSD: Double { hintReservationsUSD + replyReservationsUSD }
     // The helper reports a cap net of reservations at connection time.
     var connectionOffsetUSD = 0.0
-    var unreportedReservation = false
+    // The charge survives disconnect, but only its originating session can report it.
+    var unreportedReservationGeneration: Int?
+    var unreportedReservation: Bool { unreportedReservationGeneration != nil }
     var remainingAllowance: Double {
         max(0, min(maxUSD, preferences.effective.maxSpendUSD) - max(spentUSD, committedUSD) - outsideTaskUSD)
     }

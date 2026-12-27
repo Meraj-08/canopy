@@ -4,9 +4,11 @@ import uuid
 from unittest.mock import patch
 
 if __package__:
+    from .test_preliminary_voice import END, PAUSE, SPEECH, LocalScript
     from .test_voice_route import request
     from .test_voice_session import VoiceSessionFixture
 else:
+    from test_preliminary_voice import END, PAUSE, SPEECH, LocalScript
     from test_voice_route import request
     from test_voice_session import VoiceSessionFixture
 from canopy_brain.audio.stream import VoiceInput
@@ -43,6 +45,31 @@ class TestLiveConversation(VoiceSessionFixture):
         self.assertEqual(task["status"], "completed")
         self.assertIsNone(self.session.pending_effect)
         return key, action, task["task_id"]
+
+    async def test_v1_paused_lookup_only_requests_the_final_observation(self):
+        recognizer = LocalScript("Canopy, find the total in this window")
+        with patch("canopy_brain.server.route.prepare", return_value=recognizer):
+            await self.listen()
+        self.feed(1, SPEECH + PAUSE)
+        # Let the pause recognition and preliminary decision run before the final silence.
+        for _ in range(25):
+            await asyncio.sleep(0)
+        self.assertEqual(recognizer.calls, 1)
+        self.assertTrue(self.socket.sent.empty(), "A pre-scan would consume the Mac's turn")
+        self.assertFalse(self.session.tasks)
+        self.feed(2, END)
+        query = await self.read("ax.query")
+        self.assertEqual(query.data["purpose"], "voice")
+        with patch.object(self.session, "run_task", return_value={
+            "task": {"status": "response", "summary": "Local test answer"}
+        }) as run:
+            self.submit("ax.result", request_id=query.data["request_id"], **self.target)
+            await self.read("task.started")
+            self.assertEqual((await self.read("task.updated")).data["task"]["status"], "response")
+            await self.read("budget.update")
+            run.assert_awaited_once()
+        self.assertTrue(self.session.mic_authorized)
+        self.assertTrue(self.socket.sent.empty())
 
     async def test_two_requests_one_recording_and_spoken_stop(self):
         await self.listen()
