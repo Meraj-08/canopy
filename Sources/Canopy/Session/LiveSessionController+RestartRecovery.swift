@@ -70,9 +70,9 @@ enum RestartRecoveryRequest {
 extension LiveSessionController {
     func shouldOfferRestartRecovery(for request: RestartRecoveryRequest) -> Bool {
         if request == .afterRestart { return true }
-        guard pausedTask == nil, correctionPhase == .idle, !isRunning else { return false }
-        if conversations.isPrivate { return true }
-        guard let latest = conversations.selectedConversation?.entries.last else { return true }
+        // A live pause may have been vetoed without leaving a checkpoint or a history entry.
+        guard pausedTask == nil, correctionPhase == .idle, !isRunning, !conversations.isPrivate,
+              let latest = conversations.selectedConversation?.entries.last else { return false }
         return conversations.reopenedEntryIDs.contains(latest.id)
     }
 

@@ -147,7 +147,7 @@ struct RestartRecoveryTests {
         #expect(store.selectedConversation?.entries.contains { $0.goal == privateGoal } == false)
 
         store.setPrivate(true)
-        try #require(fixture.submit("Continue", to: live))
+        try #require(fixture.submit("Continue after restart", to: live))
         #expect(live.restartRecoveryOffer == nil)
         #expect(live.statusLine.contains("Private mode"))
         #expect(store.selectedConversation == nil)
@@ -212,6 +212,25 @@ struct RestartRecoveryTests {
         #expect(live.routeRestartRecoveryQuery("Continue", mode: .drive, typed: true) == nil)
         try #require(fixture.submit("Continue after restart", to: live))
         #expect(live.restartRecoveryOffer == nil && live.draft.text.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func vetoedPauseWithoutHistoryRefusesBareResume(isPrivate: Bool) {
+        let fixture = Fixture()
+        defer { fixture.cleanup() }
+        let store = fixture.open()
+        store.setPrivate(isPrivate)
+        let live = fixture.session(store)
+        live.activeMode = .drive
+        live.isRunning = true
+        live.correctionPhase = .draining
+        live.pendingCorrectionDraft = LiveCorrectionDraft(text: "Instead, keep the latest five", voiceDerived: false)
+        live.completeLiveCorrectionPause(resumeID: nil, uncertain: true)
+
+        #expect(live.pausedTask == nil && store.selectedConversation == nil)
+        #expect(!live.sendCommand("Resume", mode: .drive))
+        #expect(live.draft.text == "keep the latest five" && live.restartRecoveryOffer == nil)
+        #expect(!live.isRunning && live.grant == nil && live.connection == nil)
     }
 
     @Test func firstSuccessfulLoadAfterOwnershipBecomesAvailableCapturesReopenedWork() throws {
