@@ -73,6 +73,49 @@ class MailTests(GeneralActFixture):
             self.assertFalse(outcome["ok"], result)
             self.assertEqual(outcome["dispatch_certainty"], "possibly_sent")
 
+    async def move_mail_window(self):
+        self.outcomes = [(verified("AX position and size matched"), [button()])]
+        moved = await self.s.process_command(parse_command("move_window Mail left"))
+        self.assertEqual(moved["status"], "verified", moved)
+        self.assertEqual(self.s.undo_stack[-1].cmd_id, moved["cmd_id"])
+        return moved["cmd_id"]
+
+    async def test_verified_mail_reads_preserve_window_undo(self):
+        for op, request in [("search", "search for"), ("read", "read selected headers matching")]:
+            with self.subTest(operation=op):
+                self.setUp()
+                origin = await self.move_mail_window()
+                task = await self.run_goal(
+                    [f"mail {op} {SCOPE}", "done finished", "complete"],
+                    [(reviewed(f"Mail {op} matched 2", True), [button()])],
+                    f'In Mail, {request} "failed PR" in "Inbox" of account "Work".')
+                self.assertEqual(task["status"], "completed", task)
+                self.outcomes = [(verified("AX original window position and size restored"), [button()])]
+                undo = await self.s.process_command(parse_command("undo"))
+                self.assertEqual(undo["status"], "verified", undo)
+                self.assertEqual(self.commands[-1]["args"], dict(app="Mail", position="undo", value=origin))
+                self.assertEqual(self.commands[-1]["permit"]["target_app"], MAIL)
+                self.assertFalse(self.s.undo_stack)
+
+    async def test_mail_changes_and_uncertain_reads_clear_window_undo(self):
+        for command, result, expected in [
+            (f"mail prepare {SCOPE} 5", reviewed("Mail selection verified 3, kept 5"), "verified"),
+            (f"mail archive {SCOPE} 5", reviewed("Mail archive verified 3, kept 5"), "verified"),
+            ("mail smart Work Inbox Builds", reviewed("Mail Smart Mailbox verified"), "verified"),
+            (f"mail search {SCOPE}", reviewed("Mail search matched 2"), "unverified"),
+            (f"mail read {SCOPE}", reviewed("Mail search matched 2", True), "unverified"),
+        ]:
+            with self.subTest(command=command):
+                self.setUp()
+                await self.move_mail_window()
+                self.outcomes = [(result, [button()])]
+                outcome = await self.s.process_command(parse_command(command), provider_name="local:fixture")
+                self.assertEqual(outcome["status"], expected, outcome)
+                self.assertFalse(self.s.undo_stack)
+                if expected == "unverified":
+                    self.assertEqual(outcome["dispatch_certainty"], "possibly_sent")
+                    self.assertIsNotNone(self.s.pending_effect)
+
     async def test_no_input_fallback(self):
         for line in ["menu Message Archive", "press delete", "ax_press #1", "type delete"]:
             self.setUp()
