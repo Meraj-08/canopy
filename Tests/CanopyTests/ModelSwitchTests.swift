@@ -69,6 +69,38 @@ struct ModelSwitchTests {
         }
     }
 
+    @Test(arguments: ["response", "handoff", "failed", "stale", "uncertainWrite"])
+    func actReplyOnlyOffersTheTypedQuestion(_ outcome: String) async throws {
+        let mac = TestMac()
+        defer { mac.erase() }
+        let session = mac.launch().session
+        session.setHUDVisible(true)
+        session.selectPlannerModel(first)
+        session.activeMode = .drive
+        session.draft.editorText.wrappedValue = goal
+        try #require(session.beginTurn(goal: goal, target: nil, mode: .drive))
+        session.recordModelIntent(goal: goal)
+        try #require(session.modelIntentID != nil)
+        session.clearSubmittedDraft()
+        session.isRunning = true
+        session.taskStarted = true
+        if outcome == "uncertainWrite" {
+            session.currentTurn?.record(id: "edit", kind: "type", verified: false, certainty: .possiblySent)
+        }
+        let reply = "Equal keys keep their original order."
+        let status = outcome == "uncertainWrite" ? "response" : outcome
+        await session.handleServerEvent(.plannerResult(status: status, summary: reply))
+        session.selectPlannerModel(local)
+        if outcome == "response" {
+            let entry = try #require(session.conversations.selectedConversation?.entries.last)
+            #expect(entry.status == .completed && entry.reply == reply)
+            #expect(session.modelSwitchReview?.request == goal)
+        } else {
+            #expect(session.modelSwitchOffer == nil && session.modelSwitchReview == nil)
+        }
+        #expect(!session.isRunning && session.grant == nil)
+    }
+
     @Test func hostedRequestNeedsConfirmationAndItsOwnCurrentTextChoice() throws {
         try fixture { session in
             try submit(session)
