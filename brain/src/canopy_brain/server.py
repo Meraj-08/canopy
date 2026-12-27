@@ -2711,6 +2711,8 @@ class CanopyBrainServer:
                     session.history_offer = HistoryOffer(session.journal, effect.journal_id, effect.kind.value, effect.app)
                 if offer := session.history_offer:
                     notice = dict(token=offer.token, kind=offer.kind, app=offer.app)
+                    if session.stopped and effect and effect.journal_id == offer.action_id:
+                        notice["cmd_id"] = effect.command_id
                     await websocket.send(Envelope("history.check", notice, session=sid).to_json())
             await websocket.send(Envelope(kind, data, session=sid).to_json())
 
@@ -3759,7 +3761,10 @@ class CanopyBrainServer:
                             # Retire the entire turn, including queued speech and
                             # resume grants. Only a new request can act again.
                             await shutdown("history.checked")
-                    await emit("history.result", {"released": released})
+                    result = {"released": released}
+                    if session.stopped and offer:
+                        result["token"] = offer.token
+                    await emit("history.result", result)
                     continue
                 if session.stopped and session.history_controls:
                     await emit("error", {"code": "inactive", "message": "Session stopped"})

@@ -509,7 +509,8 @@ final class LiveSessionController: ObservableObject {
 
     @Published var historyCheck: HistoryCheck?
     var historyExpiry: Task<Void, Never>?
-    @Published var checkingHistory = false
+    @Published var checkingHistory: UUID?
+    var stoppedWrite: ExecutionBroker.StoppedWrite?
     @Published var statusLine: String = "Ready"
     @Published var spentUSD: Double = 0.0
     // A reconnect after a cap reduction must not reset already charged usage.

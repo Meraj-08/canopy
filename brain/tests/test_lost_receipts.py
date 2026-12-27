@@ -371,7 +371,8 @@ class JournalPrivacy(unittest.IsolatedAsyncioTestCase):
         first = (await read("action.execute")).data
         post("task.dismiss")
         notice = (await read("history.check")).data
-        self.assertEqual(set(notice), {"kind", "app", "token"})
+        self.assertEqual(set(notice), {"kind", "app", "token", "cmd_id"})
+        self.assertEqual(notice["cmd_id"], first["cmd_id"])
         self.assertEqual(notice["kind"], "canvas")
         self.assertEqual((await read("task.updated")).data["task"]["status"], "stopped")
         self.assertTrue(session.stopped)
@@ -387,7 +388,10 @@ class JournalPrivacy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.brain.journal.unresolved_count(), 1)
         for token, expected in [("wrong", False), (notice["token"], True), (notice["token"], False)]:
             post("history.checked", token=token)
-            self.assertEqual((await read("history.result")).data["released"], expected)
+            result = (await read("history.result")).data
+            self.assertEqual(result["released"], expected)
+            if expected:
+                self.assertEqual(result["token"], notice["token"])
         self.assertEqual(self.brain.journal.unresolved_count(), 0)
         fresh, finish, next_event, _ = await self.start_stroke(corrected)
         second = (await next_event("action.execute")).data

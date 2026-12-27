@@ -152,13 +152,18 @@ extension LiveSessionController {
     }
 
     func expireHistoryCheck(on conn: BrainConnection) {
-        if connection === conn && conn.isHistoryOnly { closeSessionSocket() }
+        guard connection === conn, conn.isHistoryOnly else { return }
+        if stoppedWrite != nil {
+            statusLine = "Changes are still blocked. Type a request in Act to review the interrupted step."
+        }
+        closeSessionSocket()
     }
 
     func closeSessionSocket(preservingTask: Bool = false) {
         historyExpiry?.cancel()
         historyExpiry = nil
-        checkingHistory = false
+        checkingHistory = nil
+        stoppedWrite = nil
         historyCheck = nil
         eventLoopTask?.cancel()
         eventLoopTask = nil
@@ -534,7 +539,7 @@ extension LiveSessionController {
             for await event in stream {
                 guard let self, self.connection === conn, !Task.isCancelled else { break }
                 if conn.isHistoryOnly {
-                    if case .disconnected = event { self.closeSessionSocket() }
+                    if case .disconnected = event { self.expireHistoryCheck(on: conn) }
                     continue
                 }
                 await self.handleServerEvent(event)

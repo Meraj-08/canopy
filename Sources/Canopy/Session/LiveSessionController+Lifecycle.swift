@@ -116,6 +116,7 @@ extension LiveSessionController {
         takeoverDetector?.stopLiveMonitor()
         takeoverDetector = nil
         if isRunning && canKeepHandoffProgress { handoffSummary = handoffDetail(reason) }
+        if checkWrite, let grant { stoppedWrite = localWriter?.stoppedWrite(grant) }
         release(stopped: true)
         generation += 1
         voiceWatch?.cancel()
