@@ -170,7 +170,10 @@ final class LiveSessionController: ObservableObject {
                 return false
             }
         }
-        if reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text), !asksLiveView(draft.text) {
+        // Only a terminal local reply can proceed without desktop permissions.
+        // submitCommand refuses a classifier hit even if no handler accepts it.
+        let localReply = destination == nil && voiceDraftReview.stage != .editing && requiresLocalMemoryReply(draft.text)
+        if !localReply, reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text), !asksLiveView(draft.text) {
             guard canBeginTyped() else { return false }
             if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         }

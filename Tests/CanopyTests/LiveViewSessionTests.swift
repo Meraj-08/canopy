@@ -68,6 +68,16 @@ struct LiveViewSessionTests {
         }
     }
 
+    @Test func savedHistoryStaysOutOfLiveView() throws {
+        try withSession { session in
+            for text in ["What did we do yesterday in Mail?", "Specifically in Mail?"] {
+                #expect(!session.asksLiveView(text))
+                #expect(!session.submitCommand(text, mode: .drive, notes: nil))
+                #expect(session.taskView.liveAnswer == nil && session.isRunning)
+            }
+        }
+    }
+
     @Test func aChosenWindowIsNeverAQuestion() throws {
         try withSession { session in
             let target = try #require(DesktopTarget(pid: 42, bundle: "com.example.app", window: nil))

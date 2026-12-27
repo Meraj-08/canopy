@@ -110,9 +110,10 @@ struct LocalMemorySubmissionTests {
         live.draft.editorText.wrappedValue = "What did we do yesterday in otp 123456?"
         #expect(!live.submitDraft() && live.blocker == .secretInRequest)
         let question = "What did we do yesterday in Mail?"
-        live.draft.editorText.wrappedValue = question
+        live.draft.editorText.wrappedValue = "Open Mail"
         live.accessibilityAllowed = { false }
         #expect(!live.submitDraft() && live.blocker == .noAccessibility)
+        live.draft.editorText.wrappedValue = question
         live.accessibilityAllowed = { true }
         live.pendingApproval = "Review"
         #expect(!live.submitDraft() && live.pendingApproval == "Review")
@@ -127,5 +128,26 @@ struct LocalMemorySubmissionTests {
         #expect(!live.submitDraft())
         #expect(live.historyQueryDay == nil && store.conversations.isEmpty)
         #expect(live.routeLocalMemoryQuery("Write a note", mode: .guide, typed: true) == nil)
+    }
+
+    @Test func localReplyNeedsNoDesktopButNextActionStillDoes() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let store = ConversationStore(inMemory: true)
+        let live = session(store, defaults: defaults)
+        live.activeMode = .drive
+        var checks = 0
+        live.accessibilityAllowed = { checks += 1; return false }
+        live.inputMonitoringAllowed = { checks += 1; return false }
+        live.draft.editorText.wrappedValue = "What did we do yesterday?"
+        try #require(live.submitDraft())
+        live.draft.load("Specifically in Mail?", voiceDerived: true)
+        try #require(live.submitDraft())
+        #expect(live.statusLine.contains("No matching saved tasks") && checks == 0)
+        #expect(live.connection == nil && live.grant == nil && live.authority == nil)
+        live.draft.editorText.wrappedValue = "Open Mail"
+        #expect(!live.submitDraft() && live.blocker == .noAccessibility)
+        #expect(checks == 1 && store.conversations.isEmpty)
     }
 }
