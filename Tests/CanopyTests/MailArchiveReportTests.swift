@@ -6,14 +6,17 @@ import Testing
 
 @MainActor
 struct MailArchiveReportTests {
+    private typealias Mail = MailWorkflow<Int>
     private let time = Date(timeIntervalSince1970: 1_800_000_000)
     private let goal = #"In Mail, archive messages matching "failed PR" in "Inbox" of account "Work", keeping the newest 5"#
     private let answer = "I archived 3 matching messages in Mail and kept the newest 5."
 
     /// Only integer handles. The real workflow must see the exact survivors
     /// twice, plus an archive undo command. The last row is unrelated.
-    private func receipt(matching: Int = 8, keeping: Int = 5) async throws -> (DesktopAction, DesktopResult) {
-        typealias Mail = MailWorkflow<Int>
+    private func mailActions(
+        matching: Int, keeping: Int,
+        afterPrepare: ((Mail, LiveExecutionAuthority) throws -> LiveExecutionAuthority)? = nil
+    ) async throws -> (DesktopAction, DesktopResult) {
         let now = Date().timeIntervalSince1970
         func command(_ operation: String) throws -> DesktopAction {
             let args: [String: Any] = ["operation": operation, "review": "required", "target": "Work",
@@ -26,7 +29,7 @@ struct MailArchiveReportTests {
             return try JSONDecoder().decode(DesktopAction.self, from: bytes)
         }
         let grant = UUID()
-        let authority = LiveExecutionAuthority(mode: .drive)
+        var authority = LiveExecutionAuthority(mode: .drive)
         let admitted = authority.admit(startMonitor: { { true } })
         try #require(admitted)
         let archived = matching - keeping
@@ -63,10 +66,47 @@ struct MailArchiveReportTests {
             return authority.endCommand(result)
         }
         try #require(await execute(command("prepare")).verified)
+        if let afterPrepare { authority = try afterPrepare(mail, authority) }
         let action = try command("archive")
-        let result = try await execute(action)
+        return (action, try await execute(action))
+    }
+
+    private func receipt(matching: Int = 8, keeping: Int = 5) async throws -> (DesktopAction, DesktopResult) {
+        let (action, result) = try await mailActions(matching: matching, keeping: keeping)
         try #require(result.mailArchiveCounts != nil)
         return (action, result)
+    }
+
+    @Test func detachClearsTheReviewBeforeReattach() async throws {
+        let suite = "MailDetach." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let live = LiveSessionController(defaults: defaults, foreground: { nil },
+                                         conversations: ConversationStore(inMemory: true))
+        let (_, result) = try await mailActions(matching: 8, keeping: 5) { mail, oldAuthority in
+            let prior = DesktopActionExecutor(ownerToken: "fixture", authority: oldAuthority)
+            prior.connect(to: live.readGate)
+            prior.isolatedMail = mail
+            live.authority = oldAuthority
+            live.executor = prior
+            live.detachSession()
+            try #require(live.executor == nil && oldAuthority.activeRevision == nil)
+
+            let authority = LiveExecutionAuthority(mode: .drive)
+            let admitted = authority.admit(startMonitor: { { true } })
+            try #require(admitted)
+            let reattached = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
+            reattached.connect(to: live.readGate)
+            live.authority = authority
+            live.executor = reattached
+            // Retain the fixture's state and grant across the attach so
+            // clearing the review is what prevents the archive.
+            reattached.isolatedMail = mail
+            return authority
+        }
+        #expect(result.dispatchCertainty == .notSent)
+        #expect(result.message == "Review the messages before archiving.")
+        #expect(result.mailArchiveCounts == nil)
     }
 
     private func start(_ store: ConversationStore, target: String = "com.apple.mail",

@@ -248,7 +248,8 @@ struct MailJourneyBenchmarkTests {
                 message: receipt.message, evidence: "", retryable: false, dispatchCertainty: certainty)
             if kind == "mail_archive", receipt.verified {
                 let counts = try #require(o.archiveCounts)
-                result.mailArchiveCounts = try #require(MailArchiveCounts(archived: counts.archived, kept: counts.kept))
+                let archiveCounts = MailArchiveCounts(archived: counts.archived, kept: counts.kept)
+                result.mailArchiveCounts = try #require(archiveCounts)
             }
             turn.record(id: id, kind: kind, result: result)
         }

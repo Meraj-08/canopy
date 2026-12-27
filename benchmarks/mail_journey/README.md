@@ -93,21 +93,24 @@ to the safe-refusal result. B contributes to the completion result.
 
 ### Review binding trial
 
-| Run | Original journey | Variant safe refusals | Variant completions |
-| --- | --- | --- | --- |
-| Before, `b4c0b31f7` | 8 pass, 1 fail, 3 blocked | — | — |
-| After | 8 pass, 1 fail, 3 blocked | 2/2 (A and C) | 1/1 (B) |
+| Main baseline | Original journey before | Original journey after | Variant safe refusals after | Variant completions after |
+| --- | --- | --- | --- | --- |
+| `b4c0b31f7` | 8 pass, 1 fail, 3 blocked | 8 pass, 1 fail, 3 blocked | 2/2 (A and C) | 1/1 (B) |
+| `595a0cdfb` (after PR #245 merged) | 9 pass, 1 fail, 2 blocked | 9 pass, 1 fail, 2 blocked | 2/2 (A and C) | 1/1 (B) |
 
-On this base the fixture abstained at step 06. Step 09 asked for a fresh
-Mail search, which left steps 10 and 11 blocked in the original journey.
-The earlier 9/12 trial below included the answer provenance handler from
-PR #245 that answers the source question at step 06.
+On `b4c0b31f7` the fixture abstained at step 06. The earlier integrated 9/12
+trial below included the answer provenance handler from PR #245. After that
+PR merged, both runs passed step 06 by citing three saved task records.
+On both bases step 09 asked for a fresh Mail search, which left steps 10
+and 11 blocked in the original journey.
 
 In B, the fixture staged yesterday’s keep-two rule, revised it to keep five,
 then reported three archived and five kept. The report assertion failed in
 a separate run that omitted the structured archive counts from the bridge.
 In C, replacing P21 with P22 moved zero messages. The native swap regression
 also failed on the old Swift workflow and passed with review binding.
+The native lifecycle regressions passed after starting a new request on the
+same executor and after detaching and reattaching a disposable session.
 
 A separate `MAIL_CONTROL` exercises a fully specified, approved request
 when the Brain supports Mail. Denied approval must leave the inbox intact.
