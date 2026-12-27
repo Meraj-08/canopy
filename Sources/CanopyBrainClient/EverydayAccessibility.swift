@@ -428,7 +428,7 @@ extension EverydayAccessibility {
                     if step.transfer != nil {
                         // GeneralAction already committed after the hold and live read.
                         guard let revision else { return false }
-                        return authority.allowsCommittedWrite(revision: revision)
+                        return authority.allowsCommittedWrite(revision: revision, commandID: action.id)
                     }
                     return grounded() && precommit(atEnd: true) == nil && authority.commitWrite()
                 }
@@ -438,6 +438,7 @@ extension EverydayAccessibility {
                 matched = true
                 return .changed
             }, evidence: proof)
+        if let transfer = step.transfer { return transfer.plan.transferResult(result) }
         if case .trash = intent, result.dispatchCertainty == .possiblySent {
             return .failure("Could not verify the move. Check the Trash before continuing.")
         }

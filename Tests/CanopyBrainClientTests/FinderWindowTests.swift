@@ -257,7 +257,7 @@ extension FinderWindowTests {
             let authority = LiveExecutionAuthority(mode: .background)
             try #require(authority.admit(detector: nil))
             let revision = try #require(authority.activeRevision)
-            try #require(authority.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60))
+            try #require(authority.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60, commandID: "transfer"))
             let plan = try FinderPlan(intent, source, other: target, home: home)
             let approved = FinderLiveRead(frontmost: 7, focused: 1, source: source.folder,
                                           destination: target.folder, selected: [9], item: source.rows[0])
@@ -292,7 +292,7 @@ extension FinderWindowTests {
                 if change == "revoke" { authority.revoke() }
                 try? plan.writeTransfer(authorize: {
                     events.append("authorize")
-                    return authority.allowsCommittedWrite(revision: revision)
+                    return authority.allowsCommittedWrite(revision: revision, commandID: "transfer")
                 })
             }
             let output = target.folder.appendingPathComponent("Report")
@@ -305,6 +305,66 @@ extension FinderWindowTests {
             }
             let expected = ["scan", "hold", "read"] + (["clear", "revoke"].contains(change) ? ["authorize"] : [])
             #expect(events == expected)
+        }
+    }
+}
+
+extension FinderWindowTests {
+    @Test(arguments: [EverydayIntent.moveOther("Report"), .copyOther("Report")],
+          ["stop", "expired", "revision", "other", "uncommitted"])
+    func ownCommandOnly(_ intent: EverydayIntent, _ reason: String) throws {
+        try fixture { home, source, target in
+            let plan = try FinderPlan(intent, source, other: target, home: home)
+            try plan.prepareTransfer()
+            try #require(plan.checkTransfer(windowsMatch: { true }))
+            let gate = LiveExecutionAuthority(mode: .background)
+            try #require(gate.admit(detector: nil))
+            let revision = try #require(gate.activeRevision)
+            let expiry = Date().timeIntervalSince1970 + (reason == "expired" ? 0.1 : 60)
+            try #require(gate.beginCommand(revision: revision, expiresAt: expiry,
+                                           commandID: reason == "other" ? "other" : "transfer"))
+            if reason != "uncommitted" { try #require(gate.commitWrite()) }
+            if reason == "stop" { gate.revoke() }
+            if reason == "expired" { Thread.sleep(forTimeInterval: 0.12) }
+            let expected = reason == "revision" ? revision &+ 1 : revision
+            #expect(throws: Error.self) {
+                try plan.writeTransfer {
+                    gate.allowsCommittedWrite(revision: expected, commandID: "transfer")
+                }
+            }
+            #expect(try Data(contentsOf: source.rows[0]) == Data("report".utf8))
+            #expect(try FileManager.default.contentsOfDirectory(atPath: target.folder.path).isEmpty)
+            #expect(gate.hasUnresolvedWrite == (reason != "uncommitted"))
+        }
+    }
+
+    @Test(arguments: [EverydayIntent.moveOther("Report"), .copyOther("Report")])
+    func interruptedAfterWrite(_ intent: EverydayIntent) throws {
+        try fixture { home, source, target in
+            let gate = LiveExecutionAuthority(mode: .background)
+            try #require(gate.admit(detector: nil))
+            let revision = try #require(gate.activeRevision)
+            try #require(gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 60,
+                                           commandID: "transfer"))
+            let first = try FinderPlan(intent, source, other: target, home: home)
+            try first.prepareTransfer()
+            try #require(first.checkTransfer(windowsMatch: { true }))
+            try #require(gate.commitWrite())
+            func authorized() -> Bool { gate.allowsCommittedWrite(revision: revision, commandID: "transfer") }
+            try first.writeTransfer(authorize: authorized)
+            gate.revoke()
+            try fixture { nextHome, nextSource, nextTarget in
+                let next = try FinderPlan(intent, nextSource, other: nextTarget, home: nextHome)
+                try next.prepareTransfer()
+                try #require(next.checkTransfer(windowsMatch: { true }))
+                #expect(throws: Error.self) { try next.writeTransfer(authorize: authorized) }
+                #expect(try Data(contentsOf: nextSource.rows[0]) == Data("report".utf8))
+                #expect(try FileManager.default.contentsOfDirectory(atPath: nextTarget.folder.path).isEmpty)
+            }
+            let result = gate.endCommand(first.transferResult(.failure("Stopped")))
+            #expect(try Data(contentsOf: target.folder.appendingPathComponent("Report")) == Data("report".utf8))
+            #expect(result.partialChange && !result.verified && !result.retryable)
+            #expect(result.dispatchCertainty == .possiblySent && gate.hasUnresolvedWrite)
         }
     }
 }

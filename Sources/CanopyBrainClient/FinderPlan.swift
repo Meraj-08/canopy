@@ -244,6 +244,7 @@ final class FinderPlan {
     private var prepared: (Directory, Directory)?
     private var ready: (Directory, Directory)?
     private var attempted = false
+    private var transferWritten = false
 
     func prepareTransfer() throws {
         guard let other, !attempted, current(view, other: other) else { throw Self.unavailable }
@@ -273,8 +274,15 @@ final class FinderPlan {
         let status = move != nil
             ? renameatx_np(from.fd, name, to.fd, name, UInt32(RENAME_EXCL))
             : clonefileat(from.fd, name, to.fd, name, UInt32(CLONE_NOFOLLOW))
-        guard status == 0, let id = Identity(destination) else { throw Self.unavailable }
+        guard status == 0 else { throw Self.unavailable }
+        transferWritten = true
+        guard let id = Identity(destination) else { throw Self.unavailable }
         receipt = (destination, id)
+    }
+
+    func transferResult(_ result: DesktopResult) -> DesktopResult {
+        guard transferWritten, !result.verified else { return result }
+        return .interruptedInput("Finder changed. Check both folders.", steps: 1, released: 0)
     }
 
     func apply(select: (URL) throws -> Void, trash: (URL) throws -> URL, authorize: () -> Bool = { true }) throws {

@@ -2342,7 +2342,7 @@ public final class DesktopActionExecutor {
         }
         guard let grant, let broker = isolatedBroker ?? ExecutionBroker.shared else { return .refused("Execution disabled") }
         guard let permit = action.permit,
-              authority.beginCommand(revision: revision, expiresAt: permit.expiresAt) else {
+              authority.beginCommand(revision: revision, expiresAt: permit.expiresAt, commandID: action.id) else {
             return .refused("Execution expired, busy or awaiting verification")
         }
         if spokenGrantID == grant.id {
