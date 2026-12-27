@@ -1,0 +1,33 @@
+{
+  "bold" : {
+    "dispatch_certainty" : "observed_effect",
+    "evidence" : "AX bold range matched without changing text",
+    "message" : "Verified",
+    "ok" : true,
+    "partial_change" : false,
+    "retryable" : false,
+    "verified" : true
+  },
+  "menu" : "AXMenu",
+  "nested" : "AXWindow",
+  "panel" : "AXWindow",
+  "press" : {
+    "dispatch_certainty" : "observed_effect",
+    "evidence" : "AX selection range matched without changing text",
+    "message" : "Verified",
+    "ok" : true,
+    "partial_change" : false,
+    "retryable" : false,
+    "verified" : true
+  },
+  "sheet" : "AXSheet",
+  "type" : {
+    "dispatch_certainty" : "observed_effect",
+    "evidence" : "AX selection replacement matched",
+    "message" : "Verified",
+    "ok" : true,
+    "partial_change" : false,
+    "retryable" : false,
+    "verified" : true
+  }
+}

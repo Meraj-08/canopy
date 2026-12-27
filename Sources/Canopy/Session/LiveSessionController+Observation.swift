@@ -70,7 +70,8 @@ extension LiveSessionController {
                   mediaID == mediaGeneration else { throw CancellationError() }
         }
         // A lesson points at known controls and has no use for the rest of the window.
-        executor.readsText = !scoped && lesson == nil && readsScreenText(sharesWindow: sharesWindow)
+        executor.readsText = paragraph == nil && paragraphEdit == nil && !scoped &&
+            lesson == nil && readsScreenText(sharesWindow: sharesWindow)
         // Taken before the read, as the gate requires.
         let readTask = readGate.task
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,

@@ -1,3 +1,4 @@
+import CryptoKit
 @testable import CanopyBrainClient
 import Foundation
 import SwiftUI
@@ -504,6 +505,49 @@ struct InterruptRedirectTests {
                     "Staged text mutated original characters for [\(spec.lead)\(spec.separator)] + \(payload.label): got '\(staged)' expected '\(expected)'"
                 )
             }
+        }
+    }
+}
+
+extension InterruptRedirectTests {
+    @Test(arguments: ["move", "select", "bold"])
+    func voicePauseDiscardsParagraphDestination(_ operation: String) async throws {
+        try await running { session, gate, id in
+            listen(session, at: .now)
+            let revision = try #require(gate.activeRevision)
+            let executor = DesktopActionExecutor(ownerToken: "fixture", authority: gate)
+            session.executor = executor
+            let window = AXUIElementCreateApplication(120001)
+            let target = try #require(DesktopTarget(pid: 120001, bundle: "com.apple.TextEdit", window: window))
+            let stamp = ParagraphDocuments.Stamp(identity: .init(pid: target.pid, window: window, title: "Old", document: ""),
+                                                  editor: window, minimized: false, digest: SHA256.hash(data: Data()))
+            let source = ParagraphSource(target: target, name: "Old", text: "Heading")
+            let handoff = ParagraphHandoff(source: source, request: "Move paragraph up")
+            handoff.destination = stamp
+            if operation == "move" {
+                session.paragraph = handoff
+                executor.paragraphWrite = ParagraphWrite(source: source, destination: stamp, reference: "fixture",
+                    current: { handoff.transfer.ready }, begin: { handoff.transfer.begin(handoff.transfer.ticket) })
+            } else if operation == "bold" {
+                executor.paragraphBold = ParagraphBold(document: stamp, range: NSRange(location: 0, length: 7))
+            } else {
+                executor.paragraphSelection = try #require(ReviewedParagraphSelection(text: "Heading\nBody",
+                    caret: NSRange(location: 8, length: 0)))
+            }
+            session.paragraphReceipt = stamp.identity
+            await session.handleServerEvent(.taskPausing)
+            #expect(!gate.beginCommand(revision: revision, expiresAt: Date().timeIntervalSince1970 + 5))
+            #expect(!gate.commitWrite())
+            #expect(executor.paragraphWrite == nil && executor.paragraphBold == nil && executor.paragraphSelection == nil)
+            #expect(session.paragraph == nil && session.paragraphReceipt == nil)
+            if operation == "move" { #expect(!handoff.transfer.ready) }
+            await session.handleServerEvent(.taskProgress(id, []))
+            await session.handleServerEvent(.taskPaused(resumeID: id, uncertain: false))
+            #expect(session.pausedTask == nil)
+            await session.handleServerEvent(.liveCorrection("Canopy, wait, use the other document"))
+            #expect(session.pausedTask == nil && session.pendingCorrection == nil)
+            #expect(session.paragraph == nil && session.paragraphReceipt == nil)
+            #expect(!gate.commitWrite())
         }
     }
 }

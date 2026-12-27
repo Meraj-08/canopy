@@ -94,6 +94,11 @@ final class LiveSessionController: ObservableObject {
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
     var currentTurn: ConversationTurn?
+    var clarifyingParagraph = false
+    var paragraphEdit: ParagraphEdit?
+    var pausedParagraph = false
+    var paragraph: ParagraphHandoff?
+    var paragraphReceipt: EditDestination<AXUIElement>?
     var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
@@ -207,7 +212,13 @@ final class LiveSessionController: ObservableObject {
             guard canBeginTyped() else { return false }
             if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         }
-        if let points = pointing?.points {
+        if pointing?.route == .paragraphSource {
+            // This cue identifies text to read. Never submit it as a gesture.
+            guard destination == nil, activeMode == .drive, !external, voiceDraftReview.stage != .editing,
+                  let source = pointing?.points?.first, acceptsFollowUp(draft.text, target: foreground(),
+                      mode: activeMode, ordinarySubmission: true),
+                  handleParagraph(.new, request: draft.text, cue: source) else { return false }
+        } else if let points = pointing?.points {
             guard destination == nil, activeMode == .drive, !external, voiceDraftReview.stage != .editing,
                   screenCaptureEnabled, picturesAllowed, !micEnabled else {
                 draft.notice = "Use Act and share the window you pointed at before submitting."
@@ -298,6 +309,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        clearParagraphAndPoints()
         historyQueryDay = nil
         localMemoryDisplay = nil
         restartRecoveryOffer = nil
@@ -336,6 +348,7 @@ final class LiveSessionController: ObservableObject {
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
+        clearParagraphAndPoints()
         continuity = nil
         guard admitRequest(goal) else { return false }
         answerProvenance = AnswerProvenance()
@@ -369,6 +382,13 @@ final class LiveSessionController: ObservableObject {
         let productionTurnID = currentTurn?.entryID
         if agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
             agentCursor.dismiss(.hidden)
+        }
+        paragraphEdit = nil
+        if let paragraph {
+            let receipt = paragraph.transfer.reachedDocument ? paragraph.destination?.identity : nil
+            clearParagraphAndPoints()
+            paragraphReceipt = receipt
+            clarifyingParagraph = paragraph.confirmed && paragraph.source.reorder != nil
         }
         editReviews.invalidate()
         pendingApproval = nil

@@ -32,6 +32,27 @@ extension LiveSessionController {
         guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if notes == nil, resuming == nil, requiredReviewTarget == nil {
+            if paragraph != nil || paragraphReceipt != nil || paragraphEdit != nil, CommandIntentParser.isBareStop(trimmed) {
+                emergencyStop(reason: "Stopped")
+                return true
+            }
+            if routedTarget == nil, spokenPoints == nil, mode == .drive, let intent = ParagraphIntent(trimmed),
+               typed || intent == .bold,
+               (!isRunning || paragraph != nil && intent == .other),
+               (![.scrollThenBold, .selectThenBold, .move].contains(intent) || clarifyingParagraph),
+               (intent != .here && intent != .other || paragraph != nil || paragraphReceipt != nil),
+               intent != .clarifyMoveThenBold || paragraphReceipt != nil {
+                guard acceptsFollowUp(trimmed, target: foreground(), mode: mode, ordinarySubmission: true) else {
+                    if paragraph != nil { emergencyStop() }
+                    return false
+                }
+                return handleParagraph(intent, request: trimmed)
+            }
+            if paragraph != nil, !isRunning { clearParagraphAndPoints() }
+            if paragraph != nil || paragraphEdit != nil, correctionControlAvailable(trimmed) {
+                emergencyStop(reason: "Stopped. Select the paragraph again.")
+                return true
+            }
             switch handleLiveCorrection(trimmed, mode: mode) {
             case .handled: return true
             case .reviewDraft: return false
@@ -283,6 +304,11 @@ extension LiveSessionController {
                 if worksBehind {
                     takeoverDetector?.watch(backgroundSchedule.scope ?? target.map { .app($0.pid) } ?? .nothing)
                 }
+                if paragraph != nil || paragraphEdit != nil {
+                    guard await conn.routeHandshake?.localOnly == true, await conn.authenticatedLocalSession,
+                          connection === conn, requestedGeneration == generation, currentTurn === requestedTurn,
+                          paragraphAllowed, generalAccess().allowed else { throw CancellationError() }
+                }
                 if localReview {
                     let verifiedLocal = await conn.routeHandshake?.localOnly == true
                     guard verifiedLocal, voiceDraftPrivacyAllowed, connection === conn,
@@ -353,6 +379,15 @@ extension LiveSessionController {
                 predicate = "entry.send_request"
                 if pointing {
                     try await sendSpokenRequest(trimmed, on: conn, target: target, turn: turn)
+                } else if paragraph != nil || paragraphEdit != nil {
+                    guard paragraphAllowed, paragraph?.transfer.ready != false, generalAccess().allowed,
+                          executor?.hasSensitiveContent == false, await conn.authenticatedLocalSession,
+                          connection === conn, requestedGeneration == generation,
+                          let wire = paragraph?.wireRequest ?? paragraphEdit?.wireRequest,
+                          currentTurn === requestedTurn, authority?.activeRevision == turn else {
+                        throw CancellationError()
+                    }
+                    try await conn.sendParagraphRequest(wire, turn: turn)
                 } else if let modelReview {
                     try await conn.sendReviewedRequest(trimmed, to: modelReview.offer.model) { [weak self] in
                         guard let self else { return false }

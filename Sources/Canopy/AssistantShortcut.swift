@@ -377,13 +377,22 @@ struct VoiceHint {
     let expires = ContinuousClock.now + .seconds(30)
 
     init?(_ text: String, take: VoiceTake) {
-        let cues = PointingReference.cues(in: text)
+        let transfer = ParagraphIntent(text) == .new
+        func mentions(_ phrase: String) -> [PointingReference] {
+            guard transfer else { return PointingReference.cues(in: phrase) }
+            // These demonstratives are specific to the transfer grammar.
+            return phrase.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).flatMap { word in
+                ["इस", "is", "ye"].contains(String(word)) ? [PointingReference.thisOne] :
+                    PointingReference.cues(in: String(word))
+            }
+        }
+        let cues = mentions(text)
         guard !cues.isEmpty else { return nil }
         self.cues = cues
         recording = take.id
         revision = take.revision
         let matches = take.segments.flatMap { segment in
-            PointingReference.cues(in: segment.text).map { ($0, segment) }
+            mentions(segment.text).map { ($0, segment) }
         }
         guard take.text == text, let origin = take.origin, origin.isFinite, matches.map({ $0.0 }) == cues,
               matches.allSatisfy({ $0.1.start >= 0 && $0.1.end > $0.1.start && $0.1.end <= 30 }) else {

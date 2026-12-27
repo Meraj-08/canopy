@@ -124,6 +124,25 @@ extension LiveSessionController {
                 return emergencyStop(reason: "Queue stopped. The target changed or another action was requested.")
             }
         }
+        guard ParagraphHandoff.matchesCommand(action.id, editing: paragraphEdit != nil, transferring: paragraph != nil) else {
+            return emergencyStop(reason: "Select the text again.")
+        }
+        let edit = paragraphEdit
+        if let edit, !paragraphAllowed || !edit.accepts(action, executor: executor) {
+            return emergencyStop(reason: "I couldn’t verify the selection. Check the heading.")
+        }
+        let transfer = paragraph
+        if let transfer {
+            guard paragraphAllowed, readGate.isConnected(to: executor), readGate.hasRead,
+                  readGate.task == transfer.gateToken, transfer.prepare(action, executor: executor) else {
+                return emergencyStop(reason: "The document changed or the selection expired. Nothing more was sent.")
+            }
+        }
+        defer {
+            executor.paragraphWrite = nil
+            executor.paragraphBold = nil
+            executor.paragraphSelection = nil
+        }
         let runID = handoffRunID
         let conversation = currentTurn
         let actionGeneration = generation
@@ -210,6 +229,10 @@ extension LiveSessionController {
                     self.grant == grant && self.currentTurn === conversation && self.generation == actionGeneration &&
                     self.taskStarted && gate.activeRevision == revision && revision != nil &&
                     self.windowStream?.consentIsCurrent != false &&
+                    (edit == nil || self.paragraphEdit === edit && self.paragraphAllowed &&
+                        edit?.current == true) &&
+                    (transfer == nil || self.paragraph === transfer && self.paragraphAllowed &&
+                        (action.kind != "type" || self.foreground() == self.boundTarget)) &&
                     self.generalAccess(reviewing: true).allowed
             }
             executor.takeTurn = { [weak self, weak executor] step in
@@ -227,7 +250,8 @@ extension LiveSessionController {
                 let approved = await self.reviewPanel.confirmAction(request, pointer: {
                     self.approvalPointer(detector, window: $0)
                 }) {
-                    executor.generalConsent?() == true && valid()
+                    executor.generalConsent?() == true && valid() &&
+                        (action.kind != "type" || transfer?.reviewCurrent != false)
                 }
                 conversation.recordReview(id: action.id, decision: approved ? .approved : .notApproved)
                 if approved && !manipulationPointer { self.showAgentCursor(for: action) }
@@ -257,6 +281,11 @@ extension LiveSessionController {
         }
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate else { return }
+        if action.kind == "new_document", result.verified {
+            transfer?.createdWindow = executor.targetAfter(action, result: result)?.window
+        }
+        if action.kind == "type" { transfer?.settle(result) }
+        edit?.advance(result)
         let historyKind = TaskFollowUp.recordedKind(
             for: action, goal: localGoal && activeEntryID == conversation?.entryID ? activeRequest : nil,
             verified: result.ok && result.verified && !result.partialChange && actionTarget?.bundle == "com.apple.mail")

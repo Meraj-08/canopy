@@ -71,6 +71,7 @@ extension LiveSessionController {
     var admitsLiveCorrections: Bool { !external && lesson == nil && lessonResume == nil }
 
     func correctionControlAvailable(_ text: String) -> Bool {
+        if paragraph != nil, ParagraphIntent(text) == .other || CommandIntentParser.isBareStop(text) { return true }
         if admitsInFlightStrokeRevision, StrokeRevisionParser.parse(text) != nil { return true }
         guard isRunning || pausedTask != nil || correctionPhase != .idle,
               let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) else {
@@ -184,6 +185,7 @@ extension LiveSessionController {
             return
         }
         authority?.pauseForCorrection()
+        pauseParagraphIfNeeded()
         settleLiveAnswer()
         livePartialTranscript = ""
         clearStreamingReply()
@@ -215,7 +217,7 @@ extension LiveSessionController {
         correctionTimeout?.cancel()
         correctionTimeout = nil
         let unresolved = uncertain || authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
-        guard !unresolved, !external, activeMode == .drive, currentTurn?.usedAppNotes != true,
+        guard !unresolved, !pausedParagraph, !external, activeMode == .drive, currentTurn?.usedAppNotes != true,
               let resumeID, progressID == resumeID, showsTaskSteps else {
             // A stroke transcript can deliver the replacement before the pause settles.
             // A previously submitted correction awaiting acceptance belongs to the old turn.
