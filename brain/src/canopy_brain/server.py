@@ -121,8 +121,9 @@ class TaskRecord:
     # Set once anything this task observed was posing as instructions. Never cleared, even after
     # a resume: a later screen may already be the result of following them.
     saw_directives: bool = False
-    # Local only. A preview can still be invalidated while the socket worker awaits a model switch.
+    # Local only. Preview and Drive replies can still be invalidated before publication.
     reply_revision: tuple[int, int] | None = None
+    reply_warning: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2076,7 +2077,8 @@ class BrainSession:
                         results = []  # Preview command arguments also contain the superseded reply.
                     else:
                         task.reply_revision = reply_revision
-                        task.summary = words
+                        if results:
+                            task.summary = words
         return {
             "task": task.to_dict(),
             "route": "planner",
@@ -2807,9 +2809,13 @@ class CanopyBrainServer:
             task = session.tasks.get(outcome["task"].get("task_id"))
             if task and task.reply_revision is not None:
                 if task.reply_revision != session.reply_revision or not session.reply_allowed():
-                    task.status, task.summary = "stale", "The window changed."
-                    outcome.update(task=task.to_dict(), results=[])
+                    # Only previews carry reply arguments. Drive results are earlier action receipts.
+                    if task.status == "preview":
+                        outcome["results"] = []
+                    task.status, task.summary = "stale", "The window changed." + task.reply_warning
+                    outcome["task"] = task.to_dict()
                 task.reply_revision = None
+                task.reply_warning = ""
             await emit("task.updated", outcome)
             if not session.scoped_background:
                 await emit("budget.update", session.budget.report())

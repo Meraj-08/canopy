@@ -1272,15 +1272,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             status, message = "dispatched", sent_summary(sent)
         if status == "completed" and any(s["state"] == "skipped" for s in task.steps):
             status, message = "unverified", "Some requested steps were skipped without proof."
-        if sent and status != "dispatched":
-            message += " " + sent_summary(sent)
+        # These warnings still apply if a later observation invalidates the planner's reply.
+        warning = " " + sent_summary(sent) if sent and status != "dispatched" else ""
         if status == "completed":
             pending = sum(s["state"] == "pending" for s in task.steps)
             if pending:
                 message += f". {pending} steps lack individual readback."
         if replay_blocked:
-            message += " This input may already have been sent. Check before repeating."
-        task.status, task.summary = status, message
+            warning += " This input may already have been sent. Check before repeating."
+        if task.reply_revision is not None:
+            task.reply_warning = warning
+        task.status, task.summary = status, message + warning
         if status not in {"completed", "response", "stopped"}:
             task.commands_blocked += 1
         return dict(task=task.to_dict(), route="planner", provider=used,
@@ -1658,6 +1660,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     answer = cmd.args.get("text") or cmd.args.get("markdown", "")
                     if task.saw_directives or not session.reply_allowed() or not safe_reply(session.privacy, answer):
                         return finish("blocked", "Pip withheld private text.")
+                    task.reply_revision = revision, picture
                     return finish("handoff", answer)
                 if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES, *MANIPULATION_IMAGE_STEPS} and not frame:
                     return finish("blocked", "Visual targeting needs the current window image")

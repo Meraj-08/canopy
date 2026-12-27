@@ -230,13 +230,22 @@ class VoiceWrittenReplies(VoiceSessionFixture):
 
 
 class PreviewPictures(VisionFixture):
-    async def begin_preview(self, mode):
-        self.decide = lambda _: 'answer "Old picture"'
-        await self.connect(mode=mode, drive_consent=False,
-                           capabilities=["task.started", "capture.invalidation", "vision.continuous.v1", CAPABILITY])
+    async def begin_preview(self, mode, *, press=False):
+        plans = iter((["ax_press #1"] if press else []) + ['answer "Old picture"'])
+        self.decide = lambda _: next(plans)
+        capabilities = ["task.started", "capture.invalidation", "vision.continuous.v1", CAPABILITY]
+        if press:
+            capabilities.append("act.general.v1")
+        await self.connect(mode=mode, drive_consent=mode == "drive", capabilities=capabilities)
         self.observe(1, "initial")
-        self.submit("input.text.append", text="Explain the current document", reply_id=uuid.uuid4().hex)
+        goal = "Press Next and explain the current document" if press else "Explain the current document"
+        self.submit("input.text.append", text=goal, reply_id=uuid.uuid4().hex)
         await self.read("task.started")
+        if press:
+            cmd_id = (await self.read("action.execute")).data["cmd_id"]
+            self.observe(2, "pressed", cmd_id=cmd_id)
+            self.submit("action.result", cmd_id=cmd_id, ok=True, verified=False, evidence="Pressed once.",
+                        dispatch_certainty="dispatched", change_observed=True)
 
     async def replace_picture(self):
         observation = self.session.observation_id
@@ -245,15 +254,16 @@ class PreviewPictures(VisionFixture):
         self.assertEqual(observation, self.session.observation_id)
         self.assertGreater(self.session.vision.revision, revision)
 
-    async def assert_stale(self):
+    async def assert_stale(self, *, receipts=None):
         outcome = await self.read("task.updated")
         self.assertEqual(outcome.data["task"]["status"], "stale")
         self.assertNotIn("Old picture", outcome.to_json())
-        self.assertEqual(outcome.data["results"], [])
+        self.assertEqual(outcome.data["results"], receipts or [])
         task = self.session.tasks[outcome.data["task"]["task_id"]]
         self.assertEqual((task.status, task.summary), ("stale", outcome.data["task"]["summary"]))
+        return task
 
-    async def hold_completed_preview(self):
+    async def hold_completed_preview(self, mode="guide", *, press=False):
         # Let the socket reader change the evidence after planning and before task.updated.
         run_task = BrainSession.run_task
         completed = asyncio.get_running_loop().create_future()
@@ -266,30 +276,56 @@ class PreviewPictures(VisionFixture):
             return outcome
 
         self.enterContext(patch.object(BrainSession, "run_task", run_then_wait))
-        await self.begin_preview("guide")
+        await self.begin_preview(mode, press=press)
         outcome = await asyncio.wait_for(completed, 3)
-        self.assertEqual(outcome["task"]["summary"], "Old picture")
-        self.assertTrue(outcome["results"])
-        return publish
+        self.assertIn("Old picture", outcome["task"]["summary"])
+        if mode == "guide":
+            self.assertTrue(outcome["results"])
+        return publish, outcome
 
     async def test_new_picture_before_publication_retires_guide_answer(self):
-        publish = await self.hold_completed_preview()
+        publish, _ = await self.hold_completed_preview()
         await self.replace_picture()
         publish.set()
         await self.assert_stale()
 
     async def test_invalidation_before_publication_retires_guide_answer(self):
-        publish = await self.hold_completed_preview()
+        publish, _ = await self.hold_completed_preview()
         self.submit("ax.invalidated")
         await asyncio.wait_for(self.session.observation_invalidated.wait(), 3)
         publish.set()
         await self.assert_stale()
 
     async def test_delayed_publication_preserves_current_guide_answer(self):
-        publish = await self.hold_completed_preview()
+        publish, _ = await self.hold_completed_preview()
         publish.set()
         task = (await self.read("task.updated")).data["task"]
         self.assertEqual((task["status"], task["summary"]), ("preview", "Old picture"))
+
+    async def test_new_picture_before_publication_retires_drive_answer(self):
+        publish, _ = await self.hold_completed_preview("drive")
+        await self.replace_picture()
+        publish.set()
+        await self.assert_stale()
+
+    async def test_stale_drive_handoff_keeps_dispatch_warning_and_receipt(self):
+        publish, outcome = await self.hold_completed_preview("drive", press=True)
+        receipts = list(outcome["results"])
+        self.assertEqual([row["status"] for row in receipts], ["dispatched"])
+        self.assertIn("Sent 1 step.", outcome["task"]["summary"])
+        self.submit("ax.invalidated")
+        await asyncio.wait_for(self.session.observation_invalidated.wait(), 3)
+        publish.set()
+        task = await self.assert_stale(receipts=receipts)
+        self.assertEqual(task.commands_dispatched, 1)
+        self.assertIn("Sent 1 step. Canopy could not prove the result, so check the app.", task.summary)
+
+    async def test_current_drive_answer_uses_the_post_action_revision(self):
+        publish, outcome = await self.hold_completed_preview("drive", press=True)
+        summary = outcome["task"]["summary"]
+        publish.set()
+        task = (await self.read("task.updated")).data["task"]
+        self.assertEqual((task["status"], task["summary"]), ("handoff", summary))
 
     async def test_new_picture_during_inference_retires_dry_run_answer(self):
         self.release.clear()
