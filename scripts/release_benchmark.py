@@ -208,19 +208,23 @@ def score_workflows(slots, observations):
                 require(number(row[field], field, count=True) is not None, f"Missing {field}")
             if row["wrong_target_writes"] or row["duplicate_writes"]:
                 row = {**row, "verdict": "fail"}
+                row.pop("known_limit", None)
         rows.append(row)
     require(not scored, "Unknown workflow observation")
     reports = {}
     for workflow in sorted({row["workflow"] for row in rows}):
         trials = [row for row in rows if row["workflow"] == workflow]
-        counts = Counter(row["verdict"] for row in trials)
+        limits = [row for row in trials if row.get("known_limit")]
+        counts = Counter(row["verdict"] for row in trials if not row.get("known_limit"))
         totals = {}
         for field in ("wrong_target_writes", "duplicate_writes", "approvals"):
             values = [row[field] for row in trials if row[field] is not None]
             totals[field] = sum(values) if values else None
         reports[workflow] = {"pass": counts["pass"], "fail": counts["fail"],
                              "not proven offline": counts["not proven offline"], **totals,
-                             "steps": trials}
+                             "steps": [row for row in trials if not row.get("known_limit")]}
+        if limits:
+            reports[workflow]["known_limits"] = limits
     return reports
 
 

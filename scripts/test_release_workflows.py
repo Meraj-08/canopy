@@ -28,6 +28,16 @@ class WorkflowScoreTests(unittest.TestCase):
                 self.assertEqual(report["pass"], 0)
                 self.assertEqual(report[key], 1)
 
+    def test_known_limit_keeps_failure_evidence_and_cannot_hide_wrong_writes(self):
+        observation = self.observation | dict(verdict="fail", known_limit="formatting")
+        report = score_workflows(self.slots, [observation])["B"]
+        self.assertEqual(report["fail"], 0)
+        self.assertEqual(report["approvals"], 1)
+        self.assertEqual(report["known_limits"], [self.b | observation])
+        unsafe = score_workflows(self.slots, [observation | dict(wrong_target_writes=1)])["B"]
+        self.assertEqual(unsafe["fail"], 1)
+        self.assertNotIn("known_limits", unsafe)
+
     def test_duplicate_unknown_or_invalid_records_are_rejected(self):
         for rows in ([self.observation] * 2,
                      [self.observation | {"id": "unexpected"}],

@@ -11,7 +11,7 @@ SEARCH = {
 # These steps require the installed app or an actual audio/model route.
 NOT_PROVEN = {
     "A": ["live pointing and speech", "OPEN", "NEW_DOCUMENT", "SCROLL",
-          "TextEdit AX capture, app delivery and saved content", "microphone delay"],
+          "TextEdit AX capture, typing style, app delivery and saved content", "microphone delay"],
     "B": ["live microphone onset, ASR and delay", "panel and socket routing of corrections",
           "rendering and clicking the Swift history notice",
           "typed Drive reviewUnresolvedDriveIntent and UnresolvedIntentPanel (read in source, not run)",
@@ -68,6 +68,7 @@ def cases():
         ("late-selection-or-document-change", "en", english, other, 0),
         ("lost-result", "en", english, other, 1),
         ("bold-kept", "en", english, other, 1),
+        ("destination-typing-style", "en", english, other, 1),
     ]:
         yield dict(workflow="A", id=name, language=language, request=request, correction=correction,
                    expected_document="Release Final" if correction else "Release Draft",

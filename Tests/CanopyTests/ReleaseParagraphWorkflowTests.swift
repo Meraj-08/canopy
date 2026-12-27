@@ -83,7 +83,14 @@ private final class ParagraphFixture {
     private var writes: [AXUIElement] = []
     private var approvals = 0
     private var verified = 0
-    private var insertedStyle: NSAttributedString?
+    private var styledEditors: [AXUIElement: NSAttributedString] = [:]
+    private var sourceBefore: NSAttributedString?
+    private var sourceRTF: Data?
+    private var destinationBefore: NSAttributedString?
+    private var approvalReason: String?
+    private var preApprovalText = ""
+    private var formattingPreserved: Bool?
+    private let fontEvidence = NSAttributedString.Key("AXFont")
     private var steps: [[String: Any]] = []
     private var checks = true
     private var selection = NSRange(location: 0, length: 0)
@@ -185,16 +192,32 @@ private final class ParagraphFixture {
         let correction = try #require(spec["correction"] as? String)
         let source = try #require(DesktopTarget(pid: 120001, bundle: "com.apple.Notes", window: origin))
         let old = stamp(draft, title: "Release Draft")
-        let right = stamp(final, title: "Release Final")
+        if id == "bold-kept" || id == "destination-typing-style" {
+            let sourceValue = NSMutableAttributedString(attributedString: styled("Source marker.\n\n" + text, font: "Helvetica"))
+            let phrase = (sourceValue.string as NSString).range(of: "north pier")
+            sourceValue.addAttributes(styled("x", font: "Helvetica-Bold").attributes(at: 0, effectiveRange: nil),
+                                      range: phrase)
+            sourceBefore = NSAttributedString(attributedString: sourceValue)
+            sourceRTF = rtf(sourceValue)
+            styledEditors[origin] = sourceValue
+            let destination = styled(id == "destination-typing-style" ? "Existing heading" : "",
+                                     font: "Helvetica-Bold")
+            destinationBefore = destination
+            styledEditors[final] = destination
+            contents[final] = destination.string
+        }
+        let right = stamp(final, title: "Release Final", value: contents[final] ?? "")
         let third = stamp(extra, title: "Release Extra")
         focus.target = source
         focus.documents = [draft: old, final: right]
         let point = VoicePointer(point: CGPoint(x: 12, y: 18), display: 1, window: 8, pid: source.pid)
         var captured = false
-        session.captureParagraph = { [text] target, cue, selected in
+        session.captureParagraph = { [weak self, text] target, cue, selected in
             guard target == source, cue?.point == point.point, !selected else { return nil }
             captured = true
-            return ParagraphSource(target: source, name: "Release Source", text: text, isCurrent: { true })
+            let buffer = self.flatMap { $0.styledEditors[$0.origin]?.string }
+            let capturedText = buffer?.components(separatedBy: "\n\n").last ?? text
+            return ParagraphSource(target: source, name: "Release Source", text: capturedText, isCurrent: { true })
         }
         var take = VoiceTake(id: UUID(), baseline: point, at: 0)
         take.sample(point, at: 0.08)
@@ -331,6 +354,7 @@ private final class ParagraphFixture {
         check("Spoken correction chooses a fresh destination and reference",
               move?.destination == right && move?.reference != first.reference &&
               move?.remaining == ["type"] && session.heldParagraph == nil, detail: session.statusLine)
+        preApprovalText = session.statusLine
         return response(request: move?.wireRequest)
     }
 
@@ -361,8 +385,9 @@ private final class ParagraphFixture {
         let permit = try #require(action.permit)
         try #require(gate.beginCommand(revision: revision, expiresAt: permit.expiresAt, commandID: action.id))
         let outcome = await GeneralAction.perform(action, authority: gate, risk: .ask("Review the selected paragraph."),
-            confirm: { _ in
+            confirm: { reason in
                 self.approvals += 1
+                self.approvalReason = reason
                 if self.variant == "selection" { self.selection.location = 1 }
                 if self.variant == "document" { self.contents[target] = "Changed during review" }
                 if self.variant == "before-write" { gate.revoke() }
@@ -380,14 +405,17 @@ private final class ParagraphFixture {
                     midpointCovered: self.variant == "covered")
             }, write: {
                 guard move.transfer.begin(ticket) else { return .unknown }
-                // AXSelectedText receives the captured String. The synthetic
-                // blank editor inserts it in its own regular typing style.
-                self.contents[target] = DesktopActionExecutor.inserting(move.source.text, into: before,
-                                                                        selection: self.selection)
-                if self.id == "bold-kept" {
-                    self.insertedStyle = NSAttributedString(string: move.source.text, attributes: [
-                        NSAttributedString.Key("AXFont"): ["AXFontName": "Helvetica"]
-                    ])
+                // Model AXSelectedText on a styled editor using its typing attributes.
+                // The real app's choice of insertion attributes requires a live trial.
+                if let priorStyle = self.styledEditors[target] {
+                    let after = NSMutableAttributedString(attributedString: priorStyle)
+                    let font = self.id == "destination-typing-style" ? "Courier" : "Helvetica"
+                    after.replaceCharacters(in: self.selection, with: self.styled(move.source.text, font: font))
+                    self.styledEditors[target] = after
+                    self.contents[target] = after.string
+                } else {
+                    self.contents[target] = DesktopActionExecutor.inserting(move.source.text, into: before,
+                                                                            selection: self.selection)
                 }
                 self.writes.append(target)
                 return .delivered
@@ -414,29 +442,62 @@ private final class ParagraphFixture {
         if id == "lost-result" {
             check("Lost reply cannot reuse the ticket", move.map { !$0.transfer.begin($0.transfer.ticket) } == true)
         }
-        if id == "bold-kept" {
-            let range = (text as NSString).range(of: "north pier")
-            let regular = NSAttributedString(string: text, attributes: [
-                NSAttributedString.Key("AXFont"): ["AXFontName": "Helvetica"]
-            ])
-            let styledSource = NSMutableAttributedString(attributedString: regular)
-            styledSource.addAttribute(NSAttributedString.Key("AXFont"),
-                value: ["AXFontName": "Helvetica-Bold"], range: range)
-            let proof = ParagraphBoldProof(before: regular, range: range)
-            // The fixture itself must provide a detectable styled source.
-            let baseline = proof?.readback(editor: target, focused: target, selected: range,
-                                           after: styledSource, mark: "✓")
-            let transferred = proof?.readback(editor: target, focused: focus.target?.window, selected: range,
-                                              after: insertedStyle, mark: "✓")
-            if case .verified? = baseline, case .verified? = transferred {
-                check("Source bold survives the transfer", true)
+        if id == "bold-kept" || id == "destination-typing-style" {
+            check("Style fixture has a source and destination", sourceBefore != nil &&
+                  styledEditors[origin] != nil && styledEditors[target] != nil)
+        }
+        if let sourceBefore, let sourceAfter = styledEditors[origin], let destination = styledEditors[target],
+           destination.length >= text.utf16.count, (sourceAfter.string as NSString).range(of: text).location != NSNotFound {
+            check("Source UTF-8, serialized RTF and style runs unchanged",
+                  Data(sourceBefore.string.utf8) == Data(sourceAfter.string.utf8) &&
+                  sourceRTF != nil && sourceRTF == rtf(sourceAfter) && sourceBefore.isEqual(to: sourceAfter))
+            check("Verified exact text arrived once in the chosen document",
+                  verified == 1 && writes == [target] && ParagraphTransfer.once(text, in: destination.string))
+            if id == "bold-kept" {
+                let range = (text as NSString).range(of: "north pier")
+                let proof = ParagraphBoldProof(before: styled(text, font: "Helvetica"), range: range)
+                let sourceParagraph = sourceAfter.attributedSubstring(from: (sourceAfter.string as NSString).range(of: text))
+                let baseline = proof?.readback(editor: origin, focused: origin, selected: range,
+                                               after: sourceParagraph, mark: "✓")
+                let transferred = proof?.readback(editor: target, focused: focus.target?.window, selected: range,
+                                                  after: destination, mark: "✓")
+                if case .verified? = baseline {
+                    if case .verified? = transferred { formattingPreserved = true }
+                    else { formattingPreserved = false }
+                } else {
+                    check("Fixture source bold is detectable", false)
+                }
+                steps.append(["step": "Source bold survives the transfer",
+                              "verdict": formattingPreserved == true ? "pass" : "fail",
+                              "detail": "The paragraph AX write sends a plain String without the source font range."])
+                steps.append(["step": "Pre-approval status and executor review reason",
+                              "status": preApprovalText, "reason": approvalReason ?? ""])
             } else {
-                check("Source bold survives the transfer", false,
-                      detail: "The paragraph AX write sends a plain String without the source font range.")
+                let length = text.utf16.count
+                let inserted = destination.attributedSubstring(from: NSRange(location: 0, length: length))
+                let existing = destination.attributedSubstring(from:
+                    NSRange(location: length, length: destination.length - length))
+                check("Synthetic AX insertion uses destination typing style and preserves existing runs",
+                      inserted.isEqual(to: styled(text, font: "Courier")) &&
+                      destinationBefore.map { existing.isEqual(to: $0) } == true)
             }
         }
-        return ["passed": checks, "steps": steps,
+        var row: [String: Any] = ["passed": checks, "steps": steps,
                 "wrong_target_writes": writes.count(where: { $0 != target }),
                 "duplicate_writes": max(0, writes.count - 1, copyCount - 1), "approvals": approvals]
+        row["formatting_preserved"] = formattingPreserved
+        return row
+    }
+
+    private func rtf(_ editor: NSAttributedString) -> Data? {
+        try? editor.data(from: NSRange(location: 0, length: editor.length),
+                         documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
+    }
+
+    private func styled(_ value: String, font: String) -> NSAttributedString {
+        NSAttributedString(string: value, attributes: [
+            fontEvidence: ["AXFontName": font],
+            .font: NSFont(name: font, size: 12) ?? NSFont.systemFont(ofSize: 12)
+        ])
     }
 }

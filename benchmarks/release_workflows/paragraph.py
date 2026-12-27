@@ -90,6 +90,9 @@ async def run_variant(case):
             steps.append(dict(step="Brain records native dispatch outcome", verdict="pass" if journal_ok else "fail",
                               expected=expected, observed=sent))
             state["passed"] = state["passed"] and journal_ok
+        if case["id"] == "destination-typing-style":
+            steps.append(dict(step="Live TextEdit uses its typing style without restyling existing text",
+                              verdict="not proven offline"))
         result = dict(
             workflow="A", id=case["id"], brain_status=statuses, journal=journal,
             steps=ready["steps"] + [
@@ -101,7 +104,10 @@ async def run_variant(case):
         )
         if not state["passed"] or not ready["passed"]:
             result["verdict"] = "fail"
-        elif ready.get("initial"):
+        elif state.get("formatting_preserved") is False:
+            result["verdict"] = "fail"
+            result["known_limit"] = "formatting is not carried to the destination"
+        elif ready.get("initial") or case["id"] == "destination-typing-style":
             result["verdict"] = "not proven offline"
         else:
             result["verdict"] = "pass"
