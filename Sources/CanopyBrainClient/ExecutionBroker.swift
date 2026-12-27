@@ -379,7 +379,7 @@ public final class ExecutionBroker {
     /// Pressing "Next" twice is ordinary use of an app. The same input is new
     /// intent only after a change seen right after it, before any other input.
     private static let steps: Set<String> = ManipulationDispatch.kinds.union([
-        "ax_press", "click", "press", "menu", "mail", "select", "type", "ax_set", "focus", "scroll", "pixel_click"
+        "ax_press", "click", "press", "menu", "mail", "everyday", "select", "type", "ax_set", "focus", "scroll", "pixel_click"
     ])
 
     /// Text can not reopen itself: typing the same words again would double them.

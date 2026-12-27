@@ -28,7 +28,7 @@ package struct FrontStep {
         case .text, .menu, .mail, .navigation, .slider, .window, .inspection: .none
         case .button: facts.opensMenu || (facts.needsOutline && !facts.isVisible) ? .front : .none
         case .shortcut: facts.hasQuietRoute ? .none : .front
-        case .choice, .pixel, .newDocument, .reviewedGesture, .visual, .manipulation: .front
+        case .everyday, .choice, .pixel, .newDocument, .reviewedGesture, .visual, .manipulation: .front
         case .activate: .turn
         }
     }

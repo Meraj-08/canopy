@@ -41,6 +41,7 @@ enum QuietRowSelection {
     static let readMarkingApps: Set<String> = ["com.apple.mail", "com.apple.MobileSMS"]
 
     static func risk(_ facts: Facts) -> ActionRisk {
+        guard !facts.isLockedNote else { return .refuse("This note is locked.") }
         guard !ActionRisk.protected(facts.bundle), !facts.rowSecure, facts.rowEnabled else {
             return .refuse("Canopy cannot select this row.")
         }
@@ -73,9 +74,6 @@ enum QuietRowSelection {
         }
         guard facts.previouslySelectedCount <= 1 else {
             return .ask("This replaces the rows you have selected.")
-        }
-        guard !facts.isLockedNote else {
-            return .ask("This note is locked.")
         }
         // Danger words are intentionally not run on row names: selecting "reset.txt" only highlights it.
         return .run

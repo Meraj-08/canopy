@@ -146,6 +146,10 @@ to 12 per verified step, also for a change the user is waiting for), move_window
 or frame X Y W H, maximize "App", minimize "App". No global shortcuts.
 With current Drive image only: visual_click X Y "Show Sidebar" "Hide Sidebar"
 for unique reversible AXButton or pixel_click X Y "target" with user review if no ref fits.
+For a single local request in foreground Finder (select, rename, new folder, move, copy, Trash)
+or Notes (new note, open by title, append, insert at cursor, heading, bold, checklist, tick),
+use everyday with no arguments. The Mac checks the user's exact request and asks before acting.
+Never substitute keys, clicks or other steps for these actions.
 In foreground Apple Mail only: mail search "account" "mailbox" "literal header substring"
 counts matches in the current list. mail read uses the same arguments for selected matches.
 For an explicit archive request use mail prepare "account" "mailbox" "substring" N
@@ -1774,7 +1778,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if (cmd.args["operation"] == "archive" and prepared_mail is not None
                             and prepared_mail != mail.archive_scope(cmd.args)):
                         return finish("blocked", "The reviewed Mail scope changed. Start a fresh selection.")
-                if cmd.kind not in ALLOWED and not (session.general_act and cmd.kind in (*MANIPULATION_STEPS, K.MAIL)):
+                if cmd.kind == K.EVERYDAY and (resuming or receipts or sent or len(task.steps) != 1
+                                               or len(_clauses(goal)) != 1 or session.transient_layer
+                                               or session.scan_status != "complete"):
+                    return finish("blocked", "Ask for one Notes or Finder action at a time.")
+                if cmd.kind not in ALLOWED and not (session.general_act and cmd.kind in (*MANIPULATION_STEPS, K.MAIL, K.EVERYDAY)):
                     return finish("blocked", "Unsupported planner action")
                 if cmd.kind in (K.CLICK, K.AX_PRESS, K.DRAG, K.SELECT) and cmd.element_ref is None:
                     return finish("blocked", "Use an observed control")
@@ -2182,6 +2190,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 safe, directives = GUARD.quarantine(screened)
                 safe = safe[:200]
                 task.saw_directives |= bool(directives)
+                if cmd.kind == K.EVERYDAY:
+                    task.resumable = False
+                    if verified and result.get("approved") is True and app == session.active_app:
+                        task.steps[0].update(done=True, state="verified")
+                        return finish("completed", safe)
+                    return finish("blocked", safe or "Check the result in the app.")
                 matched = matching_inputs(task.steps, cmd, control)
                 prior_cursor = cursor
                 if accepted:

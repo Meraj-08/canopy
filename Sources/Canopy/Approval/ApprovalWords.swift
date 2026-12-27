@@ -63,6 +63,7 @@ extension ApprovalCard {
         case .type: "Type this here"
         case .steps(let list): "Do these \(list.steps.count) steps"
         case .rename(let old, let new): "Rename \(named(old, "this")) to \(named(new, "an empty name"))"
+        case .everyday: "Allow this action"
         case .mail: "Allow this Mail step"
         case .position: "Click here"
         case .unclear, .password, .request, .checkFirst: "Press " + named(control?.name, "this button")
@@ -105,7 +106,7 @@ extension ApprovalCard {
         case .steps(let list): if list.steps.contains(where: \.mayBeSeen) { lines.append(Self.othersMaySee) }
         case .unclear: lines.append("Pip isn’t sure what it does.")
         case .checkFirst: lines.append("An earlier task may have changed something there.")
-        case .rename, .position, .request, .mail: break
+        case .rename, .position, .request, .mail, .everyday: break
         }
         switch situation {
         case .rename(let old?, let new):
@@ -171,6 +172,9 @@ extension ApprovalCard {
         case .rename(let old, let new):
             add("Name now", old)
             add("New name", new)
+        case .everyday(let step, let text):
+            rest = [.text(ApprovalText.exact(step), title: "Action")]
+            if let text { rest.append(.text(ApprovalText.exact(text), title: "Text")) }
         case .mail(let step, let plan):
             add("Mail", step)
             rest = [.text(ApprovalText.exact(plan), title: "Scope and plan")]

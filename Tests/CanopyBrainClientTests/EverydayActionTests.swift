@@ -1,0 +1,247 @@
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+struct EverydayActionTests {
+    private func temporaryHome() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+        guard let real = realpath(directory.path, nil) else { throw CocoaError(.fileNoSuchFile) }
+        defer { free(real) }
+        return URL(filePath: String(cString: real), directoryHint: .isDirectory)
+    }
+
+    @Test func lockedNotesCannotBeApproved() {
+        let risk = QuietRowSelection.risk(.init(bundle: "com.apple.Notes", appleSigned: true,
+            windowClear: true, container: .listView, rowName: "Trip", canSetSelection: true, isLockedNote: true))
+        guard case .refuse = risk else { Issue.record("Locked notes must never be selected"); return }
+    }
+}
+
+extension EverydayActionTests {
+    @Test func multilingual() {
+        let cases: [(EverydayIntent, String, String, String)] = [
+            (.newNote, "new note", "नया नोट बनाओ", "naya note banao"),
+            (.open("Trip"), "open note Trip", "Trip नोट खोलो", "Trip note kholo"),
+            (.append("Tea"), "append Tea", "अंत में Tea जोड़ो", "end mein Tea jodo"),
+            (.insert("Tea"), "insert Tea at cursor", "कर्सर पर Tea लिखो", "cursor par Tea likho"),
+            (.heading, "make heading", "शीर्षक बनाओ", "heading banao"),
+            (.bold, "make bold", "बोल्ड करो", "bold karo"),
+            (.checklist, "make checklist", "चेकलिस्ट बनाओ", "checklist banao"),
+            (.tick("Tea"), "tick Tea", "Tea पर टिक करो", "Tea tick karo"),
+            (.select("Trip"), "select Trip", "Trip चुनो", "Trip chuno"),
+            (.rename("Trip", "Plan"), "rename Trip to Plan", "Trip का नाम Plan रखो", "Trip ka naam Plan rakho"),
+            (.folder("Trip"), "new folder Trip", "Trip फ़ोल्डर बनाओ", "Trip folder banao"),
+            (.move("Trip", "Work"), "move Trip to Work", "Trip को Work में ले जाओ", "Trip ko Work mein le jao"),
+            (.copy("Trip", "Work"), "copy Trip to Work", "Trip को Work में कॉपी करो", "Trip ko Work mein copy karo"),
+            (.trash("Trip"), "trash Trip", "Trip को ट्रैश में डालो", "Trip ko trash mein dalo")
+        ]
+        for (intent, en, hi, mixed) in cases {
+            for command in [en, hi, mixed] {
+                #expect(CommandIntentParser.everyday(command) == intent, "\(command)")
+            }
+        }
+        #expect(CommandIntentParser.everyday("empty trash") == nil)
+        #expect(CommandIntentParser.everyday("delete Trip permanently") == nil)
+    }
+
+    @Test func notesRequireExactEffect() throws {
+        let base = NoteState(folder: "Work", titles: ["Trip", "Home"], selected: "Trip",
+                             text: "Trip\nTea", range: NSRange(location: 5, length: 3), items: ["Tea": false],
+                             fonts: [.init(name: "Regular", size: 12)])
+        for intent: EverydayIntent in [.newNote, .open("Home"), .append("!"), .insert("!"),
+                                        .heading, .bold, .checklist, .tick("Tea")] {
+            var before = base
+            if intent == .insert("!") { before.range.length = 0 }
+            if intent == .checklist { before.items = [:] }
+            var after = before
+            switch intent {
+            case .newNote: after.selected = ""; after.text = ""; after.titles.append("")
+            case .open: after.selected = "Home"; after.text = "Home"
+            case .append: after.text += "!"
+            case .insert: after.text = "Trip\n!Tea"
+            case .tick: after.items["Tea"] = true
+            case .checklist: after.items["Tea"] = false
+            default:
+                after.style = intent
+                #expect(!before.proves(intent, after))
+                after.fonts = [.init(name: "Bold", size: 16)]
+            }
+            #expect(before.proves(intent, after))
+            #expect(!before.proves(intent, before))
+            after.folder = "Other"
+            #expect(!before.proves(intent, after))
+            before.titles += before.titles
+            #expect(!before.allows(intent))
+            before = base
+            before.locked = true
+            #expect(!before.allows(intent))
+        }
+    }
+
+    @Test(arguments: [EverydayIntent.select("Trip"), .rename("Trip", "Plan"), .folder("New"),
+                      .move("Trip", "Work"), .copy("Trip", "Work"), .trash("Trip")])
+    func finderNeedsAppAndDiskProof(intent: EverydayIntent) throws {
+        let home = try temporaryHome()
+        let root = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let work = root.appendingPathComponent("Work", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("Trip")
+        try Data("test".utf8).write(to: source)
+        let view = FinderView(folder: root, rows: [source, work])
+        let plan = try FinderPlan(intent, view, home: home)
+        #expect(!plan.proves(view))
+        var wrong = view
+        wrong.rows += view.rows
+        #expect(throws: Error.self) { try FinderPlan(intent, wrong, home: home) }
+        var after = view
+        try plan.apply(select: { after.selected = [$0] }, trash: { url in
+            let bin = root.appendingPathComponent("FakeTrash")
+            try FileManager.default.moveItem(at: url, to: bin)
+            return bin
+        })
+        #expect(!plan.proves(view))
+        switch intent {
+        case .trash: after.rows.removeFirst()
+        case .rename: after.rows[0] = root.appendingPathComponent("Plan")
+        case .folder: after.rows.append(root.appendingPathComponent("New", isDirectory: true))
+        case .move, .copy:
+            if intent == .move("Trip", "Work") { after.rows.removeFirst() }
+            after.rows.append(work.appendingPathComponent("Trip"))
+        default: break
+        }
+        #expect(plan.proves(after))
+        after.folder = work
+        #expect(!plan.proves(after))
+    }
+}
+
+extension EverydayActionTests {
+    @Test func finderRejectsRacesAndUnsafePaths() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.resolvingSymlinksInPath()
+        let root = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("Trip.txt")
+        let dest = root.appendingPathComponent("Plan.txt")
+        try Data("initial".utf8).write(to: source)
+        let view = FinderView(folder: root, rows: [source])
+        let plan = try FinderPlan(.rename("Trip.txt", "Plan.txt"), view, home: home)
+        #expect(throws: Error.self) {
+            try plan.apply(select: { _ in }, trash: { $0 }, authorize: { false })
+        }
+        #expect(fm.fileExists(atPath: source.path))
+        try Data("keep".utf8).write(to: dest)
+        #expect(!plan.current(view))
+        #expect(throws: Error.self) { try plan.apply(select: { _ in }, trash: { $0 }) }
+        #expect(try Data(contentsOf: dest) == Data("keep".utf8))
+        for intent: EverydayIntent in [.rename("Trip.txt", "../Plan"), .folder(".Trash"),
+                                        .trash("Trip"), .move("Trip.txt", ".."), .select("Other")] {
+            #expect(throws: Error.self) { try FinderPlan(intent, view, home: home) }
+        }
+        let alias = root.appendingPathComponent("Alias")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: source)
+        #expect(throws: Error.self) {
+            try FinderPlan(.trash("Alias"), FinderView(folder: root, rows: [alias]), home: home)
+        }
+        let stale = try FinderPlan(.trash("Trip.txt"), view, home: home)
+        try Data("replacement".utf8).write(to: source, options: .atomic)
+        #expect(!stale.current(view))
+    }
+}
+
+extension EverydayActionTests {
+    @Test func emptyFolderAndBlankNote() {
+        let empty = NoteState(folder: "Work", titles: [], selected: "", text: "", range: NSRange(), items: [:])
+        var blank = empty
+        blank.titles = [""]
+        #expect(empty.proves(.newNote, blank))
+        var filled = blank
+        filled.text = "Trip"
+        filled.selected = "Trip"
+        filled.titles = ["Trip"]
+        #expect(blank.proves(.append("Trip"), filled))
+        #expect(blank.proves(.insert("Trip"), filled))
+        #expect(!blank.proves(.append("Tea"), filled))
+        #expect(CommandIntentParser.everyday("In Notes, make bold") == .bold)
+        #expect(CommandIntentParser.everyday("Finder mein Trip chuno") == .select("Trip"))
+        #expect(CommandIntentParser.everyday("नोट्स में नया नोट बनाओ") == .newNote)
+        #expect(CommandIntentParser.everyday("In Finder, make bold") == nil)
+    }
+}
+
+extension EverydayActionTests {
+    @Test func permanentDeletionIsNeverAnApproval() {
+        for label in ["Empty Trash…", "Delete Immediately…", "Delete Permanently"] {
+            let item = RiskControl(role: "AXMenuItem", label: label, bundle: "com.apple.finder", surface: .menu)
+            guard case .refuse = ActionRisk.press(item) else { Issue.record("Allowed \(label)"); continue }
+        }
+        for key in ["cmd+shift+delete", "cmd+alt+delete", "cmd+shift+backspace"] {
+            guard case .refuse = ActionRisk.shortcut(key, bundle: "com.apple.finder", field: nil)
+            else { Issue.record("Allowed \(key)"); continue }
+        }
+    }
+}
+
+extension EverydayActionTests {
+    @Test func hiddenNamesAndUnsupportedItems() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.resolvingSymlinksInPath()
+        let root = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("Budget.txt")
+        try Data("draft".utf8).write(to: source)
+        try fm.setAttributes([.extensionHidden: true], ofItemAtPath: source.path)
+        let view = FinderView(folder: root, rows: [source])
+        let plan = try FinderPlan(.rename("Budget", "Plan"), view, home: home)
+        #expect(plan.destination?.lastPathComponent == "Plan.txt")
+        #expect(plan.title.contains("Budget.txt"))
+        let twin = root.appendingPathComponent("Budget")
+        try Data().write(to: twin)
+        #expect(throws: Error.self) {
+            try FinderPlan(.select("Budget"), FinderView(folder: root, rows: [source, twin]), home: home)
+        }
+        try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: source.path)
+        #expect(!plan.current(view))
+        let app = root.appendingPathComponent("Sample.app", isDirectory: true)
+        try fm.createDirectory(at: app, withIntermediateDirectories: false)
+        #expect(throws: Error.self) {
+            try FinderPlan(.trash("Sample.app"), FinderView(folder: root, rows: [app]), home: home)
+        }
+    }
+}
+
+extension EverydayActionTests {
+    @Test func onlyLocalArgumentsAreAccepted() throws {
+        func route(_ args: String, bundle: String = "com.apple.finder", general: Bool = true) throws -> ActionRisk.Route? {
+            let json = #"{"cmd_id":"c","kind":"everyday","args":\#(args)}"#
+            let action = try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8))
+            return ActionRisk.route(action, bundle: bundle, general: general)
+        }
+        #expect(try route("{}") == .everyday)
+        #expect(try route("{}", bundle: "com.apple.Notes") == .everyday)
+        #expect(try route("{}", general: false) == nil)
+        #expect(try route("{}", bundle: "com.apple.mail") == nil)
+        #expect(try route(#"{"target":"Report"}"#) == nil)
+        #expect(try route(#"{"operation":"trash"}"#) == nil)
+    }
+}
+
+extension EverydayActionTests {
+    @Test func noteIndicatorsStayWithTheirOwnRows() throws {
+        // Window > list > two rows, with nested AX cells and a status image.
+        let parents = [1: 0, 2: 1, 3: 1, 4: 2, 5: 3, 6: 4, 7: 5]
+        let labels = [6: "Locked Note", 7: "Shared"]
+        func status(_ row: Int) -> NoteIndicators? {
+            NoteIndicators.read(nodes: Array(0...7), rows: [row], window: 0,
+                                parent: { parents[$0] }, metadata: { labels[$0] ?? "" })
+        }
+        #expect(status(2)?.locked == true)
+        #expect(status(2)?.shared == false)
+        #expect(status(3)?.shared == true)
+        #expect(status(3)?.locked == false)
+        #expect(status(8) == nil)
+    }
+}

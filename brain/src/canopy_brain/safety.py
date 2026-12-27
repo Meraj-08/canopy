@@ -222,6 +222,12 @@ class SafetyGate:
                     or (named and observed and cmd.kind not in (CommandKind.OPEN, CommandKind.CROSS_DRAG, CommandKind.DISPLAY_FOCUS) and named != observed)
                     or "*" in relevant):
                 return RiskAssessment(SafetyDecision.DENY, "off_target_window: application scope changed")
+            if cmd.kind == CommandKind.EVERYDAY:
+                if (not self.general or mode != ExecutionMode.DRIVE or active_app not in ("com.apple.finder", "com.apple.Notes")
+                        or not self.confirmations_enabled or cmd.element_ref is not None or cmd.args
+                        or any(e.secure for e in (elements or {}).values())):
+                    return RiskAssessment(SafetyDecision.DENY, "unsupported_everyday_scope")
+                return RiskAssessment(SafetyDecision.CONFIRM, "review_everyday", risk_score=0.85, countdown_s=30)
             if cmd.kind == CommandKind.MAIL:
                 if (not self.general or mode != ExecutionMode.DRIVE or active_app != "com.apple.mail"
                         or not self.confirmations_enabled or cmd.element_ref is not None
