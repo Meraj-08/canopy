@@ -18,6 +18,27 @@ struct InterruptRedirectTests {
         #expect(parse("Canopy wait actually keep the latest five") == .revise("Instead, keep the latest five"))
         #expect(parse("Wait — open Notes") == .revise("Instead, open Notes"))
         #expect(parse("Wait, actually use Friday") == .revise("actually use Friday"))
+        #expect(parse("Actually, type \"Friday\" instead") == .revise("Actually, type \"Friday\" instead"))
+        #expect(parse("Wait, type \"stop\"") == .revise("Instead, type \"stop\""))
+        #expect(parse("Wait, -5 instead") == .revise("Instead, -5 instead"))
+        #expect(parse("Wait, .gitignore instead") == .revise("Instead, .gitignore instead"))
+        #expect(parse("Wait — -5 instead") == .revise("Instead, -5 instead"))
+        #expect(parse("\"Actually, type Friday\"") == nil)
+        #expect(parse("wait use the other document") == .revise("Instead, use the other document"))
+        #expect(parse("ruko dusra document use karo") == .revise("Instead, dusra document use karo"))
+        #expect(parse("रुको दूसरा डॉक्यूमेंट यूज़ करो") == .revise("Instead, दूसरा डॉक्यूमेंट यूज़ करो"))
+        #expect(parse("रुको, दूसरा डॉक्यूमेंट यूज़ करो।") == .revise("Instead, दूसरा डॉक्यूमेंट यूज़ करो।"))
+        #expect(parse("use the other document") == .revise("Instead, use the other document"))
+        #expect(parse("दूसरा डॉक्यूमेंट यूज़ करो") == .revise("Instead, दूसरा डॉक्यूमेंट यूज़ करो"))
+        #expect(parse("dusra document use karo") == .revise("Instead, dusra document use karo"))
+        #expect(parse("रुको") == .stop)
+        #expect(parse("ruko") == .stop)
+        #expect(parse("मत रुको") == nil)
+        #expect(parse("mat ruko") == nil)
+        #expect(parse("don't stop") == nil)
+        #expect(parse("\"stop\"") == nil)
+        #expect(parse("\"रुको\"") == nil)
+        #expect(parse("\"wait, use the other document\"") == nil)
         #expect(parse("Wait for the download") == nil)
         #expect(parse("Type Wait, keep the latest five") == nil)
     }
@@ -121,6 +142,176 @@ struct InterruptRedirectTests {
             #expect(session.pausedTask == nil && session.pendingCorrection == nil)
             #expect(session.draft.text == "keep the latest five")
             #expect(session.conversations.selectedConversation?.entries == history)
+        }
+    }
+
+    /// Guards against routing regressions across idle, running, and paused states:
+    /// - While idle, ordinary requests and implicit replacement wording must not be hijacked as mid-task corrections.
+    /// - While running or paused, implicit replacement wording and explicit correction leads (including opaque quoted payloads)
+    ///   route as corrections, while quoted/meta commands never trigger controls.
+    @Test func routingTableAcrossIdleRunningAndPausedStates() async throws {
+        struct Case {
+            let text: String
+            let idleMidTaskCorrection: Bool
+            let activeOrPausedControl: Bool
+            let activeCommand: LiveCorrectionCommand?
+        }
+
+        let cases: [Case] = [
+            // Ordinary requests & quoted/meta text: never a control in any state
+            .init(text: "Open Safari", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Move the other window left", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Type \"wait\" in the box", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Type stop here", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Type Wait, keep the latest five", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Wait for the download", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "I’ll resume after lunch", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "Darasal aaj mausam accha hai", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "मत रुको", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "\"stop\"", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+            .init(text: "\"Actually, type Friday\"", idleMidTaskCorrection: false, activeOrPausedControl: false, activeCommand: nil),
+
+            // Implicit replacement wording: ordinary while idle, correction only when running or paused
+            .init(text: "Open another tab", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, Open another tab")),
+            .init(text: "Select the next row", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, Select the next row")),
+            .init(text: "use the other document", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, use the other document")),
+            .init(text: "दूसरा टैब खोलो", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, दूसरा टैब खोलो")),
+            .init(text: "agla row select karo", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, agla row select karo")),
+
+            // Explicit correction leads (including opaque quoted payloads): always explicit corrections
+            .init(text: "Actually, type \"Friday\" instead", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"Friday\" instead")),
+            .init(text: "Actually, type \"A  B\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"A  B\"")),
+            .init(text: "Actually, type \"It’s ५\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"It’s ५\"")),
+            .init(text: "No, type \"Friday\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"Friday\"")),
+            .init(text: "Redirect: type \"Friday\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"Friday\"")),
+            .init(text: "Wait, type \"stop\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"stop\"")),
+            .init(text: "Wait, \"Friday\" type karo", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, \"Friday\" type karo")),
+            .init(text: "रुको, \"शुक्रवार\" लिखो", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, \"शुक्रवार\" लिखो")),
+            .init(text: "दरअसल, \"शुक्रवार\" लिखो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("दरअसल, \"शुक्रवार\" लिखो")),
+            .init(text: "wait use the other document", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, use the other document")),
+            .init(text: "नहीं, दूसरा डॉक्यूमेंट यूज़ करो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("नहीं, दूसरा डॉक्यूमेंट यूज़ करो")),
+            .init(text: "रुको दूसरा डॉक्यूमेंट यूज़ करो", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, दूसरा डॉक्यूमेंट यूज़ करो")),
+        ]
+
+        // 1. Idle state
+        let idleDomain = "IdleRouting." + UUID().uuidString
+        let idleDefaults = try #require(UserDefaults(suiteName: idleDomain))
+        defer { idleDefaults.removePersistentDomain(forName: idleDomain) }
+        let idleSession = LiveSessionController(defaults: idleDefaults, foreground: { nil },
+                                                conversations: ConversationStore(inMemory: true))
+        idleSession.activeMode = .drive
+        for row in cases {
+            #expect(LiveSessionController.isMidTaskCorrection(row.text) == row.idleMidTaskCorrection, "Idle isMidTaskCorrection mismatch for: \(row.text)")
+            #expect(!idleSession.correctionControlAvailable(row.text), "Idle correctionControlAvailable must be false for: \(row.text)")
+            #expect(idleSession.handleLiveCorrection(row.text, mode: .drive) == .unrecognized, "Idle handleLiveCorrection must be unrecognized for: \(row.text)")
+        }
+
+        // 2. Running state
+        try await running { session, _, _ in
+            for row in cases {
+                #expect(session.correctionControlAvailable(row.text) == row.activeOrPausedControl, "Running correctionControlAvailable mismatch for: \(row.text)")
+                let parsed = LiveCorrectionCommand(row.text, recognizesCorrection: LiveSessionController.isMidTaskCorrection)
+                #expect(parsed == row.activeCommand, "Running LiveCorrectionCommand mismatch for: \(row.text)")
+            }
+        }
+
+        // 3. Paused state
+        #if DEBUG
+        let pausedDomain = "PausedRouting." + UUID().uuidString
+        let pausedDefaults = try #require(UserDefaults(suiteName: pausedDomain))
+        defer { pausedDefaults.removePersistentDomain(forName: pausedDomain) }
+        let pausedSession = LiveSessionController(defaults: pausedDefaults, foreground: { nil },
+                                                  conversations: ConversationStore(inMemory: true))
+        pausedSession.setHUDVisible(true)
+        pausedSession.activeMode = .drive
+        let steps = try JSONDecoder().decode([TaskStep].self, from: Data(
+            #"[{"request":"type \"Thursday\"","condition":"Date entered","done":false}]"#.utf8))
+        pausedSession.seedPausedRequestForTesting(UUID(), steps: steps, correction: nil)
+        for row in cases {
+            #expect(pausedSession.correctionControlAvailable(row.text) == row.activeOrPausedControl, "Paused correctionControlAvailable mismatch for: \(row.text)")
+            if row.activeOrPausedControl {
+                #expect(pausedSession.handleLiveCorrection(row.text, mode: .drive) == .handled, "Paused handleLiveCorrection should handle: \(row.text)")
+            } else {
+                #expect(pausedSession.handleLiveCorrection(row.text, mode: .drive) == .unrecognized, "Paused handleLiveCorrection should ignore: \(row.text)")
+            }
+        }
+        #endif
+    }
+
+    /// Generated matrix crossing every explicit lead accepted on `main` (with comma, colon, dash,
+    /// dot, bang, space / no punctuation) with quoted and unquoted payloads in English, Hindi, and
+    /// Hinglish containing double spaces, Devanagari digits, curly quotes/apostrophes, danda, mixed
+    /// case, and NFD Unicode form. Asserts exact scalar-for-scalar preservation of the original text.
+    @Test func allMainExplicitLeadsPreserveOriginalCharactersAcrossLanguagesAndQuotes() {
+        struct LeadSpec {
+            let lead: String
+            let separator: String
+            let keepsLeadInStaged: Bool
+        }
+
+        // Complete enumeration of explicit leads accepted by `main`'s correction parser,
+        // plus the Hindi/Hinglish wait leads added in this PR.
+        let leads: [LeadSpec] = [
+            // wait (main: , . : ! — - and space)
+            .init(lead: "wait", separator: ", ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: ": ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: " — ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: " - ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: ". ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: "! ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: " ", keepsLeadInStaged: false),
+            // redirect (main: " to ", ":", ",")
+            .init(lead: "redirect", separator: " to ", keepsLeadInStaged: false),
+            .init(lead: "redirect", separator: ": ", keepsLeadInStaged: false),
+            .init(lead: "redirect", separator: ", ", keepsLeadInStaged: false),
+            // no, (main: "no,")
+            .init(lead: "no", separator: ", ", keepsLeadInStaged: false),
+            // explicit mid-task correction leads (main: comma and space)
+            .init(lead: "actually", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "actually", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "instead", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "instead", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "darasal", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "darasal", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "nahi", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "nahi", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "nahin", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "nahin", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "दरअसल", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "दरअसल", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "नहीं", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "नहीं", separator: " ", keepsLeadInStaged: true),
+            // Hindi / Hinglish wait leads added by this PR
+            .init(lead: "ruko", separator: ", ", keepsLeadInStaged: false),
+            .init(lead: "ruko", separator: " ", keepsLeadInStaged: false),
+            .init(lead: "रुको", separator: ", ", keepsLeadInStaged: false),
+            .init(lead: "रुको", separator: " ", keepsLeadInStaged: false),
+        ]
+
+        let nfdThoda = "थोड़ा".decomposedStringWithCanonicalMapping
+        let payloads: [(label: String, text: String)] = [
+            ("en-unquoted", "use   It’s  File  5"),
+            ("en-quoted", "type  \"It’s  A  B\"  instead"),
+            ("hinglish-unquoted", "It’s  ५  wala   kar  do"),
+            ("hinglish-quoted", "“A  B”  ५  type   kar  do"),
+            ("hi-unquoted-nfd", "\(nfdThoda)  ५  रखो।"),
+            ("hi-quoted", "\"शुक्रवार  ५\"  कर  दो।"),
+        ]
+
+        for spec in leads {
+            for payload in payloads {
+                let raw = "\(spec.lead)\(spec.separator)\(payload.text)"
+                let parsed = LiveCorrectionCommand(raw, recognizesCorrection: LiveSessionController.isMidTaskCorrection)
+                let expected = spec.keepsLeadInStaged ? raw : "Instead, \(payload.text)"
+                guard case .revise(let staged) = parsed else {
+                    Issue.record("Expected .revise for [\(spec.lead)\(spec.separator)] + \(payload.label): \(raw), got \(String(describing: parsed))")
+                    continue
+                }
+                #expect(
+                    staged.unicodeScalars.elementsEqual(expected.unicodeScalars),
+                    "Staged text mutated original characters for [\(spec.lead)\(spec.separator)] + \(payload.label): got '\(staged)' expected '\(expected)'"
+                )
+            }
         }
     }
 }

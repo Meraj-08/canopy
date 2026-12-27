@@ -62,13 +62,32 @@ struct InFlightStrokeRevisionTests {
         ("bigger", .scale(grow: true, .normal)),
         ("Canopy, stop there.", .stopHere),
         ("skip the rest", .skipRest),
+        ("थोड़ा ऊपर", .shift(.up, .small)),
+        ("थोड़ा ऊपर करो।", .shift(.up, .small)),
+        ("इसको थोड़ा ऊपर करो", .shift(.up, .small)),
+        ("थोड़ा ऊपर".decomposedStringWithCanonicalMapping, .shift(.up, .small)),
+        ("thoda upar", .shift(.up, .small)),
+        ("thoda upar karo", .shift(.up, .small)),
+        ("chhota karo", .scale(grow: false, .normal)),
+        ("छोटा करो।", .scale(grow: false, .normal)),
+        ("थोड़ा छोटा करो", .scale(grow: false, .small)),
+        ("इसे बड़ा करो", .scale(grow: true, .normal)),
+        ("यहीं रोको।", .stopHere),
+        ("yahin roko", .stopHere),
+        ("बाकी छोड़ दो", .skipRest),
+        ("baaki chhod do", .skipRest),
     ])
     func parserAcceptsDrawingEdits(_ text: String, _ edit: StrokeEdit) {
         #expect(StrokeRevisionParser.parse(text) == edit)
     }
 
     @Test(arguments: ["left", "move the window left", "open the left panel", "stop", "draw a cat",
-                      "Actually, use Friday", "", String(repeating: "a bit left ", count: 40)])
+                      "Actually, use Friday", "", String(repeating: "a bit left ", count: 40),
+                      "ऊपर", "upar", "रुको", "ruko",
+                      "\"a bit left\"", "\"थोड़ा ऊपर\"", "'chhota karo'",
+                      "थोड़ा ऊपर मत करो", "chhota mat karo", "don't make it smaller",
+                      "Safari थोड़ा ऊपर करो", "Safari ko thoda upar karo", "window chhota karo",
+                      "इसको थोड़ा ऊपर करो और heading bold कर दो"])
     func parserRefusesOtherText(_ text: String) {
         #expect(StrokeRevisionParser.parse(text) == nil)
     }
