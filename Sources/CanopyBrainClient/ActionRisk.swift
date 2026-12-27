@@ -819,7 +819,7 @@ extension ActionRisk {
         case "click", "ax_press": return .button
         case "everyday":
             guard general, action.element == nil, let intent = EverydayIntent(signed: action.args),
-                  bundle == (intent.finder ? "com.apple.finder" : "com.apple.Notes") else { return nil }
+                  bundle == intent.bundle else { return nil }
             return .everyday
         case "mail": return general && bundle == "com.apple.mail" ? .mail : nil
         case "menu": return .menu

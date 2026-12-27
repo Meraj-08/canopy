@@ -139,7 +139,8 @@ class DesktopDispatch:
         approval = {"approved": True} if general and (
             data.get("approved") is True or command.get("args", {}).get("review") == "required") else {}
         if command["kind"] == "everyday":
-            proof = {"com.apple.finder": "Finder result verified.", "com.apple.Notes": "Notes result verified."}
+            proof = {"com.apple.finder": "Finder result verified.", "com.apple.Notes": "Notes result verified.",
+                     "com.apple.TextEdit": "TextEdit result verified."}
             if (not general or data.get("approved") is not True or certainty != DispatchCertainty.OBSERVED_EFFECT
                     or not evidence or evidence != proof.get(permit["target_app"])):
                 return {"ok": False, "status": "unverified", "reason": "Check the result in the app.",

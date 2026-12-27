@@ -233,12 +233,9 @@ package struct ParagraphDocuments {
                   let title = window.read(kAXTitleAttribute) as? String,
                   field.element(kAXWindowAttribute) == window, !field.protectedParagraphField,
                   let value = field.editorText, value.utf8.count <= 262144 else { return nil }
-            var raw: CFTypeRef?
-            let status = AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &raw)
-            let reference = (raw as? URL)?.absoluteString ?? (raw as? String)
-            guard status == .noValue || (status == .success && reference != nil) else { return nil }
+            guard let reference = window.paragraphReference else { return nil }
             let identity = EditDestination(pid: app.processIdentifier, window: window, title: title,
-                                           document: reference ?? "")
+                                           document: reference)
             guard let name = identity.name, WindowCaptureScope.allowsText(name) else { return nil }
             return Stamp(identity: identity, editor: field, minimized: minimized, digest: SHA256.hash(data: Data(value.utf8)))
         }
@@ -298,7 +295,16 @@ extension ParagraphDocuments.Stamp {
     }
 }
 
-private extension AXUIElement {
+extension AXUIElement {
+    var paragraphReference: String? {
+        var raw: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(self, kAXDocumentAttribute as CFString, &raw)
+        if status == .noValue { return "" }
+        guard status == .success, let value = (raw as? URL)?.absoluteString ?? (raw as? String),
+              !value.isEmpty else { return nil }
+        return value
+    }
+
     var protectedParagraphField: Bool {
         func optional(_ key: String) -> String? {
             var raw: CFTypeRef?
@@ -443,61 +449,12 @@ extension ParagraphWrite {
     }
 }
 
-/// TextEdit's menu mark alone cannot establish which characters changed.
-/// Keep a digest and UTF-16 offsets only, never a copy of the document.
-@MainActor
-struct ParagraphBoldProof {
-    private let digest: SHA256.Digest
-    private let range: NSRange
-    private let expected: IndexSet
-
-    init?(before: NSAttributedString, range: NSRange) {
-        guard range.length > 0, Range(range, in: before.string) != nil,
-              let offsets = Range(range), var bold = Self.boldOffsets(before),
-              !bold.intersects(integersIn: offsets) else { return nil }
-        bold.insert(integersIn: offsets)
-        expected = bold
-        self.range = range
-        digest = SHA256.hash(data: Data(before.string.utf8))
-    }
-
-    private static func boldOffsets(_ text: NSAttributedString) -> IndexSet? {
-        let key = NSAttributedString.Key("AXFont")
-        let nameKey = "AXFontName"
-        var bold = IndexSet()
-        var index = 0
-        while index < text.length {
-            var run = NSRange()
-            guard let attributes = text.attribute(key, at: index, effectiveRange: &run) as? [String: Any],
-                  let name = attributes[nameKey] as? String, let font = NSFont(name: name, size: 12),
-                  font.fontName == name, let offsets = Range(run), offsets.upperBound > index else { return nil }
-            if font.fontDescriptor.symbolicTraits.contains(.bold) { bold.insert(integersIn: offsets) }
-            index = offsets.upperBound
-        }
-        return bold
-    }
-
-    func readback<Editor: Equatable>(editor: Editor, focused: Editor?, selected: NSRange?,
-                                    after: NSAttributedString?, mark: String?) -> GeneralAction.Effect {
-        guard mark?.isEmpty == false, editor == focused, selected == range, let after,
-              SHA256.hash(data: Data(after.string.utf8)) == digest,
-              Self.boldOffsets(after) == expected else { return .none }
-        return .verified("AX bold range matched without changing text")
-    }
-}
-
 extension ParagraphBold {
     private func contents() -> NSAttributedString? {
         let field = document.editor
         guard document.isCurrent(range), let text = field.editorText,
               SHA256.hash(data: Data(text.utf8)) == document.digest else { return nil }
-        var span = CFRange(location: 0, length: text.utf16.count)
-        var value: CFTypeRef?
-        guard let parameter = AXValueCreate(.cfRange, &span),
-              AXUIElementCopyParameterizedAttributeValue(field, kAXAttributedStringForRangeParameterizedAttribute as CFString,
-                                                        parameter, &value) == .success,
-              let result = value as? NSAttributedString, result.string.utf8.elementsEqual(text.utf8) else { return nil }
-        return result
+        return field.paragraphContents(text)
     }
 
     func proof() -> ParagraphBoldProof? {
@@ -509,5 +466,17 @@ extension ParagraphBold {
         guard let mark, !mark.isEmpty, let after = contents() else { return .none }
         return proof.readback(editor: document.editor, focused: root.element(kAXFocusedUIElementAttribute),
                               selected: document.editor.selectedRange, after: after, mark: mark)
+    }
+}
+
+extension AXUIElement {
+    func paragraphContents(_ text: String) -> NSAttributedString? {
+        var span = CFRange(location: 0, length: text.utf16.count)
+        var value: CFTypeRef?
+        guard let parameter = AXValueCreate(.cfRange, &span),
+              AXUIElementCopyParameterizedAttributeValue(self, kAXAttributedStringForRangeParameterizedAttribute as CFString,
+                                                        parameter, &value) == .success,
+              let result = value as? NSAttributedString, result.string.utf8.elementsEqual(text.utf8) else { return nil }
+        return result
     }
 }
