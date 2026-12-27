@@ -11,6 +11,7 @@ public final class LiveCGEventDriver {
     public static let defaultMagicTag: Int64 = 0x4341_4E4F_5059 // "CANOPY"
 
     private var tracker = HeldInputTracker()
+    private var releasedEarly = 0
     private var canvasOperationInFlight = false
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
@@ -75,8 +76,7 @@ public final class LiveCGEventDriver {
         for clickIndex in 1...clicks {
             tracker.mouseDown("left")
             transport.post(.mouseDown(button: "left", point: target, clickState: Int64(clickIndex), tag: magicTag))
-            transport.post(.mouseUp(button: "left", point: target, clickState: Int64(clickIndex), tag: magicTag))
-            tracker.mouseUp("left")
+            postMouseUp(button: "left", point: target, clickState: Int64(clickIndex), flagsRaw: 0)
             if doubleClick && clickIndex == 1 && stepSleepMs > 0 {
                 try? await Task.sleep(for: .milliseconds(45))
             }
@@ -88,8 +88,9 @@ public final class LiveCGEventDriver {
         guard let spec = MacKeyMapper.parseChord(chord) else { return false }
         tracker.keyDown(spec.keyCode)
         transport.post(.keyDown(keyCode: spec.keyCode, flagsRaw: spec.flags.rawValue, tag: magicTag))
-        transport.post(.keyUp(keyCode: spec.keyCode, flagsRaw: spec.flags.rawValue, tag: magicTag))
-        tracker.keyUp(spec.keyCode)
+        if tracker.keyUp(spec.keyCode) {
+            transport.post(.keyUp(keyCode: spec.keyCode, flagsRaw: spec.flags.rawValue, tag: magicTag))
+        }
         return true
     }
 
@@ -103,20 +104,21 @@ public final class LiveCGEventDriver {
 
     // MARK: - Modifier Helper & Complex Mouse/Keyboard Primitives
 
-    private func pressModifiers(_ canonical: [String], flags: CGEventFlags) {
+    /// Every key is its own write. False means authority ended and nothing more may be pressed.
+    private func pressModifiers(_ canonical: [String], flags: CGEventFlags, authority: LiveExecutionAuthority?) -> Bool {
         for mod in canonical {
-            if let code = MacKeyMapper.modifierKeyCodes[mod] {
-                tracker.keyDown(code)
-                transport.post(.keyDown(keyCode: code, flagsRaw: flags.rawValue, tag: magicTag))
-            }
+            guard let code = MacKeyMapper.modifierKeyCodes[mod] else { return false }
+            guard !Task.isCancelled, authority?.commitWrite() != false else { return false }
+            tracker.keyDown(code)
+            transport.post(.keyDown(keyCode: code, flagsRaw: flags.rawValue, tag: magicTag))
         }
+        return true
     }
 
     private func releaseModifiers(_ canonical: [String]) {
         for mod in canonical.reversed() {
-            if let code = MacKeyMapper.modifierKeyCodes[mod] {
+            if let code = MacKeyMapper.modifierKeyCodes[mod], tracker.keyUp(code) {
                 transport.post(.keyUp(keyCode: code, flagsRaw: 0, tag: magicTag))
-                tracker.keyUp(code)
             }
         }
     }
@@ -137,7 +139,9 @@ public final class LiveCGEventDriver {
         }
     }
 
+    /// Does nothing if Stop already lifted the button.
     private func postMouseUp(button: String, point: CGPoint, clickState: Int64, flagsRaw: UInt64) {
+        guard tracker.mouseUp(button) else { return }
         if flagsRaw == 0 {
             transport.post(.mouseUp(button: button, point: point, clickState: clickState, tag: magicTag))
         } else {
@@ -183,7 +187,7 @@ public final class LiveCGEventDriver {
         for pt in Self.interpolatePoints(from: current, to: request.point, speed: request.speed) where approachTarget {
             guard !Task.isCancelled, authority?.isActive != false,
                   let live = verifyTarget(), request.target.validateMatch(against: live) == nil else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
             }
             transport.post(.mouseMoved(point: pt, tag: magicTag))
@@ -192,7 +196,7 @@ public final class LiveCGEventDriver {
 
         if stepSleepMs > 0 {
             guard await request.speed.pauseBeforeAction() else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
             }
         }
@@ -210,32 +214,31 @@ public final class LiveCGEventDriver {
         }
 
         let flagsRaw = parsedMods.flags.rawValue
-        if !parsedMods.canonicalModifiers.isEmpty {
-            pressModifiers(parsedMods.canonicalModifiers, flags: parsedMods.flags)
+        guard pressModifiers(parsedMods.canonicalModifiers, flags: parsedMods.flags, authority: authority) else {
+            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: settleHeldInputs())
         }
 
         var executed = 0
         for clickIndex in 1...request.clickCount {
             guard !Task.isCancelled, authority?.isActive != false else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: released)
             }
             guard let live = verifyTarget() else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.targetMismatch("Target window disappeared mid-click."),
                                     stepsExecuted: executed, releasedInputs: released)
             }
             if let mismatch = request.target.validateMatch(against: live) {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(mismatch, stepsExecuted: executed, releasedInputs: released)
             }
             guard !Task.isCancelled, authority?.isActive != false else {
-                return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: releaseAllHeldInputs())
+                return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: settleHeldInputs())
             }
             tracker.mouseDown(request.button)
             postMouseDown(button: request.button, point: request.point, clickState: Int64(clickIndex), flagsRaw: flagsRaw)
             postMouseUp(button: request.button, point: request.point, clickState: Int64(clickIndex), flagsRaw: flagsRaw)
-            tracker.mouseUp(request.button)
             executed += 1
             if clickIndex < request.clickCount && stepSleepMs > 0 {
                 try? await Task.sleep(for: .milliseconds(45))
@@ -305,11 +308,11 @@ public final class LiveCGEventDriver {
         let pacedStepDelayMs = max(baseStepDelayMs, request.speed.scrollStepDelayMs)
         let perStepDelayMs = stepSleepMs == 0 ? 0 : min(pacedStepDelayMs, 100)
         if stepSleepMs > 0, !(await request.speed.pauseBeforeAction()) {
-            let released = releaseAllHeldInputs()
+            let released = settleHeldInputs()
             return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
         }
         guard !Task.isCancelled, authority?.isActive != false else {
-            let released = releaseAllHeldInputs()
+            let released = settleHeldInputs()
             return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
         }
         var executed = 0
@@ -318,33 +321,35 @@ public final class LiveCGEventDriver {
 
         for (stepIndex, delta) in deltas.enumerated() {
             guard !Task.isCancelled else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: released)
             }
             if let authority, !authority.isActive {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: released)
             }
             guard let liveTarget = verifyTarget() else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.windowIdentityMismatch("Target window disappeared during smooth scroll."),
                                     stepsExecuted: executed, releasedInputs: released)
             }
             if let mismatch = request.target.validateMatch(against: liveTarget) {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(mismatch, stepsExecuted: executed, releasedInputs: released)
             }
             if let authority, !authority.commitWrite() {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: released)
             }
             if !modifiersHeld && !parsedMods.canonical.isEmpty {
-                pressModifiers(parsedMods.canonical, flags: parsedMods.flags)
+                guard pressModifiers(parsedMods.canonical, flags: parsedMods.flags, authority: authority) else {
+                    return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: settleHeldInputs())
+                }
                 modifiersHeld = true
             }
 
             guard !Task.isCancelled, authority?.isActive != false else {
-                return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: releaseAllHeldInputs())
+                return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: settleHeldInputs())
             }
             postScrollWheel(
                 dx: Int32(delta.dx.rounded()),
@@ -436,7 +441,7 @@ public final class LiveCGEventDriver {
         let currentCursor = transport.currentCursorLocation() ?? request.startPoint
         for pt in Self.interpolatePoints(from: currentCursor, to: request.startPoint, speed: request.speed) where approachTarget {
             guard !Task.isCancelled, authority?.isActive != false, checkEndpoints() == nil else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
             }
             transport.post(.mouseMoved(point: pt, tag: magicTag))
@@ -445,7 +450,7 @@ public final class LiveCGEventDriver {
 
         if stepSleepMs > 0 {
             guard await request.speed.pauseBeforeAction() else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
             }
         }
@@ -458,12 +463,12 @@ public final class LiveCGEventDriver {
         }
 
         let flagsRaw = parsedMods.flags.rawValue
-        if !parsedMods.canonical.isEmpty {
-            pressModifiers(parsedMods.canonical, flags: parsedMods.flags)
+        guard pressModifiers(parsedMods.canonical, flags: parsedMods.flags, authority: authority) else {
+            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: settleHeldInputs())
         }
 
         guard !Task.isCancelled, authority?.isActive != false else {
-            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: releaseAllHeldInputs())
+            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: settleHeldInputs())
         }
         tracker.mouseDown(request.button)
         postMouseDown(button: request.button, point: request.startPoint, clickState: 1, flagsRaw: flagsRaw)
@@ -475,15 +480,15 @@ public final class LiveCGEventDriver {
 
         for pt in request.trajectoryPoints() {
             guard !Task.isCancelled, authority?.isActive != false else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
             }
             if let err = checkEndpoints() {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
             }
             guard !Task.isCancelled, authority?.isActive != false else {
-                return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: releaseAllHeldInputs())
+                return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: settleHeldInputs())
             }
             postMouseDragged(button: request.button, point: pt, flagsRaw: flagsRaw)
             steps += 1
@@ -494,19 +499,18 @@ public final class LiveCGEventDriver {
             try? await Task.sleep(for: .milliseconds(UInt64(request.holdBeforeDropMs)))
         }
         guard !Task.isCancelled, authority?.isActive != false else {
-            let released = releaseAllHeldInputs()
+            let released = settleHeldInputs()
             return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
         }
         if let err = checkEndpoints() {
-            let released = releaseAllHeldInputs()
+            let released = settleHeldInputs()
             return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
         }
 
         guard !Task.isCancelled, authority?.isActive != false else {
-            return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: releaseAllHeldInputs())
+            return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: settleHeldInputs())
         }
         postMouseUp(button: request.button, point: request.endPoint, clickState: 1, flagsRaw: flagsRaw)
-        tracker.mouseUp(request.button)
         if !parsedMods.canonical.isEmpty {
             releaseModifiers(parsedMods.canonical)
         }
@@ -620,7 +624,7 @@ public final class LiveCGEventDriver {
             var steps = 0
             for pt in Self.interpolatePoints(from: current, to: postResolution.startAXPoint, speed: .standard) {
                 guard !Task.isCancelled, verifyLiveTarget() != nil, authority.isActive else {
-                    let released = releaseAllHeldInputs()
+                    let released = settleHeldInputs()
                     return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
                 }
                 transport.post(.mouseMoved(point: pt, tag: magicTag))
@@ -903,7 +907,7 @@ public final class LiveCGEventDriver {
         var wrote = false
         func fail(_ error: NativeInputError) -> NativeInputOutcome {
             plan.finish()
-            let released = releaseAllHeldInputs()
+            let released = settleHeldInputs()
             guard wrote else { return .refused(error) }
             return .interrupted(error, stepsExecuted: steps, releasedInputs: released)
         }
@@ -930,9 +934,10 @@ public final class LiveCGEventDriver {
                 if plan.revision != revision { continue }
                 if let error = live(start) { return fail(error) }
                 for mod in parsedMods.canonical {
-                    guard authority.commitWrite() else { return fail(.authorityRevoked) }
+                    guard pressModifiers([mod], flags: parsedMods.flags, authority: authority) else {
+                        return fail(.authorityRevoked)
+                    }
                     wrote = true
-                    pressModifiers([mod], flags: parsedMods.flags)
                 }
                 guard authority.commitWrite() else { return fail(.authorityRevoked) }
                 wrote = true
@@ -952,7 +957,6 @@ public final class LiveCGEventDriver {
                 guard authority.commitWrite() else { return fail(.authorityRevoked) }
                 plan.advance(step)
                 postMouseUp(button: "left", point: end, clickState: 1, flagsRaw: flagsRaw)
-                tracker.mouseUp("left")
                 if !parsedMods.canonical.isEmpty { releaseModifiers(parsedMods.canonical) }
                 steps += 1
             }
@@ -981,7 +985,7 @@ public final class LiveCGEventDriver {
         let current = transport.currentCursorLocation() ?? start
         for pt in Self.interpolatePoints(from: current, to: start, speed: speed) where approachTarget {
             guard !Task.isCancelled, authority.isActive else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: released)
             }
             if let error = verifyLive() { return .refused(error) }
@@ -999,12 +1003,12 @@ public final class LiveCGEventDriver {
             tracker.keyDown(spaceCode)
             transport.post(.keyDown(keyCode: spaceCode, flagsRaw: flagsRaw, tag: magicTag))
         }
-        if !parsedMods.canonical.isEmpty {
-            pressModifiers(parsedMods.canonical, flags: parsedMods.flags)
+        guard pressModifiers(parsedMods.canonical, flags: parsedMods.flags, authority: authority) else {
+            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: settleHeldInputs())
         }
 
         guard !Task.isCancelled, authority.isActive else {
-            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: releaseAllHeldInputs())
+            return .interrupted(.authorityRevoked, stepsExecuted: 0, releasedInputs: settleHeldInputs())
         }
         tracker.mouseDown(button)
         postMouseDown(button: button, point: start, clickState: 1, flagsRaw: flagsRaw)
@@ -1012,15 +1016,15 @@ public final class LiveCGEventDriver {
 
         for pt in points.dropFirst() {
             guard !Task.isCancelled, authority.isActive, verifyPoint(pt) else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
             }
             if let err = verifyLive() {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
             }
             guard authority.commitWrite() else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
             }
             postMouseDragged(button: button, point: pt, flagsRaw: flagsRaw)
@@ -1029,26 +1033,24 @@ public final class LiveCGEventDriver {
         }
 
         guard !Task.isCancelled, authority.isActive, verifyPoint(end) else {
-            let released = releaseAllHeldInputs()
+            let released = settleHeldInputs()
             return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
         }
         if let err = verifyLive() {
-            let released = releaseAllHeldInputs()
+            let released = settleHeldInputs()
             return .interrupted(err, stepsExecuted: steps, releasedInputs: released)
         }
 
         guard authority.commitWrite() else {
-            let released = releaseAllHeldInputs()
+            let released = settleHeldInputs()
             return .interrupted(.authorityRevoked, stepsExecuted: steps, releasedInputs: released)
         }
         postMouseUp(button: button, point: end, clickState: 1, flagsRaw: flagsRaw)
-        tracker.mouseUp(button)
         if !parsedMods.canonical.isEmpty {
             releaseModifiers(parsedMods.canonical)
         }
-        if holdSpace {
+        if holdSpace, tracker.keyUp(spaceCode) {
             transport.post(.keyUp(keyCode: spaceCode, flagsRaw: 0, tag: magicTag))
-            tracker.keyUp(spaceCode)
         }
         steps += 1
 
@@ -1244,27 +1246,28 @@ public final class LiveCGEventDriver {
         var executed = 0
         for index in 0..<request.repeatCount {
             guard !Task.isCancelled, authority?.isActive != false else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: released)
             }
             guard let live = verifyTarget() else {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.targetMismatch("Bound target window unavailable for key chord."),
                                     stepsExecuted: executed, releasedInputs: released)
             }
             if let mismatch = request.target.validateMatch(against: live) {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(mismatch, stepsExecuted: executed, releasedInputs: released)
             }
             if let authority, !authority.commitWrite() {
-                let released = releaseAllHeldInputs()
+                let released = settleHeldInputs()
                 return .interrupted(.authorityRevoked, stepsExecuted: executed, releasedInputs: released)
             }
 
             tracker.keyDown(spec.keyCode)
             transport.post(.keyDown(keyCode: spec.keyCode, flagsRaw: spec.flags.rawValue, tag: magicTag))
-            transport.post(.keyUp(keyCode: spec.keyCode, flagsRaw: spec.flags.rawValue, tag: magicTag))
-            tracker.keyUp(spec.keyCode)
+            if tracker.keyUp(spec.keyCode) {
+                transport.post(.keyUp(keyCode: spec.keyCode, flagsRaw: spec.flags.rawValue, tag: magicTag))
+            }
             executed += 1
             if stepSleepMs > 0 && index + 1 < request.repeatCount {
                 try? await Task.sleep(for: .milliseconds(stepSleepMs))
@@ -1327,7 +1330,16 @@ public final class LiveCGEventDriver {
         for btn in buttons {
             transport.post(.mouseUp(button: btn, point: loc, clickState: 1, tag: magicTag))
         }
+        releasedEarly += keys.count + buttons.count
         return keys.count + buttons.count
+    }
+
+    /// Releases what is left and returns everything released since the last outcome,
+    /// including what Stop let go while the gesture was still waiting for its next step.
+    private func settleHeldInputs() -> Int {
+        releaseAllHeldInputs()
+        defer { releasedEarly = 0 }
+        return releasedEarly
     }
 
     /// Installs global + local macOS Esc×2 kill-switch monitors.

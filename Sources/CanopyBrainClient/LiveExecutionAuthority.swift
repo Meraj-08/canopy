@@ -57,6 +57,9 @@ public final class LiveExecutionAuthority: Sendable {
     private let state = OSAllocatedUnfairLock(initialState: State())
     @MainActor private var interruptedEditSettlement: (() -> Bool)?
     @MainActor package internal(set) weak var strokePlan: ActiveStrokePlan?
+    /// The driver posting this authority's current action. Each action has its own,
+    /// so an older one that is still unwinding can never release newer input.
+    @MainActor weak var inputDriver: LiveCGEventDriver?
     public let mode: BrainExecutionMode
 
     public init(mode: BrainExecutionMode) {
@@ -112,6 +115,24 @@ public final class LiveExecutionAuthority: Sendable {
             $0.interruptedEditSealed = false
             $0.revoked = true
         }
+        releaseHeldInput()
+    }
+
+    /// Every way of losing authority ends here, always outside the lock. On the main actor
+    /// held input is up before this returns. The driver belongs to the main actor, so other
+    /// threads queue the release there instead of leaving it to the driver's next step.
+    private func releaseHeldInput() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { releaseHeldInputNow() }
+        } else {
+            Task { @MainActor in self.releaseHeldInputNow() }
+        }
+    }
+
+    @MainActor private func releaseHeldInputNow() {
+        // An interruption may have been settled while a queued release waited.
+        guard state.withLock({ !$0.active }) else { return }
+        inputDriver?.releaseAllHeldInputs()
     }
 
     /// Called by the socket reader before buffering for the main actor.
@@ -135,6 +156,7 @@ public final class LiveExecutionAuthority: Sendable {
                 $0.remoteStop = !$0.revoked
                 $0.revoked = true
             }
+            releaseHeldInput()
         case .taskPausing:
             pauseForCorrection()
         case .disconnected, .liveState, .voiceUnavailable, .terminalBudget:
@@ -147,6 +169,7 @@ public final class LiveExecutionAuthority: Sendable {
                 $0.interruptions += 1
                 $0.revision &+= 1
             }
+            releaseHeldInput()
         default:
             break
         }
@@ -265,12 +288,12 @@ public final class LiveExecutionAuthority: Sendable {
             // An accepted input is settled, not proven. The caller must observe
             // again before another command can bind to a target.
             let accepted = result.ok && !result.verified && result.dispatchCertainty == .dispatched
-            if (result.verified && result.dispatchCertainty == .observedEffect) || result.partialChange || accepted,
+            if (result.verified && result.dispatchCertainty == .observedEffect) || result.settledPartial || accepted,
                $0.active, $0.revision == command.revision, !Task.isCancelled {
                 $0.unresolved = false
                 return result
             }
-            if result.dispatchCertainty == .possiblySent && !result.verified && !result.partialChange { return result }
+            if result.dispatchCertainty == .possiblySent && !result.verified && !result.settledPartial { return result }
             return .failure("Native effect uncertain. Inspect the target before continuing.")
         }
     }

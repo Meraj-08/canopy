@@ -419,7 +419,7 @@ public final class ExecutionBroker {
         // A duplicate reply for a stopped goal must not settle a newer pending input.
         guard active == grant, receipts[grant.id]?.state == .dispatching else { return }
         let settled = (result.verified && result.dispatchCertainty == .observedEffect)
-            || result.partialChange
+            || result.settledPartial
             || result.dispatchCertainty == .notSent
             || (result.ok && !result.verified && result.dispatchCertainty == .dispatched)
         returned(grant, verified: settled,

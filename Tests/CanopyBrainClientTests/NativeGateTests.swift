@@ -227,6 +227,10 @@ struct NativeGateTests {
         // Everything is up before the call returns, which P0.5 waits for.
         let ups = transport.events.count { if case .mouseUp = $0 { true } else { false } }
         if primitive.hasPrefix("handwriting") || primitive.hasPrefix("bench") { #expect(ups == penDowns) }
+        // Only a gesture that began and did not finish is a partial change. It never reopens input.
+        let partial = ["stop", "display_drift", "handwriting_stop", "handwriting_cancel", "handwriting_covered"].contains(primitive)
+        #expect(result.partialChange == partial, "\(result)")
+        if partial { #expect(!result.retryable && authority.hasUnresolvedWrite) }
         switch primitive {
         case "handwriting":
             #expect(result.dispatchCertainty == .dispatched && !result.verified && approved == 1, "\(result)")

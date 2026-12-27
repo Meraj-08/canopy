@@ -206,16 +206,20 @@ public struct HeldInputTracker: Sendable {
         heldKeyCodes.insert(code)
     }
 
-    public mutating func keyUp(_ code: CGKeyCode) {
-        heldKeyCodes.remove(code)
+    /// False when it was already released, for example by Stop.
+    @discardableResult
+    public mutating func keyUp(_ code: CGKeyCode) -> Bool {
+        heldKeyCodes.remove(code) != nil
     }
 
     public mutating func mouseDown(_ button: String) {
         heldMouseButtons.insert(button)
     }
 
-    public mutating func mouseUp(_ button: String) {
-        heldMouseButtons.remove(button)
+    /// False when it was already released, for example by Stop.
+    @discardableResult
+    public mutating func mouseUp(_ button: String) -> Bool {
+        heldMouseButtons.remove(button) != nil
     }
 
     /// Returns all currently held inputs and clears the tracker for safe emergency release.
@@ -385,6 +389,11 @@ public struct NativeInputOutcome: Sendable, Equatable {
         self.evidence = evidence
         self.stepsExecuted = stepsExecuted
         self.releasedHeldInputs = releasedHeldInputs
+    }
+
+    /// Every step was sent and only the readback failed. The gesture did not stop partway.
+    var finishedUnread: Bool {
+        if case .readbackMismatch = error { true } else { false }
     }
 
     public static func refused(_ error: NativeInputError) -> Self {
