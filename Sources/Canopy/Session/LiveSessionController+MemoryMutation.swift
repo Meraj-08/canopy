@@ -38,7 +38,10 @@ extension LiveSessionController {
     func routeLocalMemoryMutation(_ text: String, mode: BrainExecutionMode, typed: Bool) -> Bool? {
         let previous = memoryMutationPreview
         memoryMutationPreview = nil
-        guard let request = MemoryMutation.parse(text, reviewing: previous != nil) else { return nil }
+        guard let request = MemoryMutation.parse(text, reviewing: previous != nil) else {
+            if let previous { clearLocalMemoryReply(matching: previous.message) }
+            return nil
+        }
         historyQueryDay = nil
         guard canRecord, mode == activeMode, !external, currentTurn == nil, pendingApproval == nil,
               pausedTask == nil, grant == nil, !micEnabled, !isLiveStreaming, lesson == nil,

@@ -273,6 +273,34 @@ struct MemoryMutationTests {
         #expect(store.selectedConversation?.entries.count == 1)
     }
 
+    @Test(arguments: [false, true])
+    func refusedFollowUpClearsConsumedPreview(appNote: Bool) throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let bundle = "example.editor"
+        let target = try #require(DesktopTarget(pid: 100_001, bundle: bundle, window: AXUIElementCreateApplication(100_001)))
+        let session = controller(store, foreground: { target })
+        session.accessibilityAllowed = { true }
+        try session.appNotes.save(original, id: nil, bundle: bundle, name: "Editor")
+        try session.appNotes.setEnabled(true)
+        let command = appNote ? "Forget app note “\(original)”" : edit
+        try #require(type(command, in: session))
+        let preview = try #require(session.memoryMutationPreview)
+        try #require(session.taskState == .ended(.reply(preview.message)))
+
+        #expect(!type("Do the same here", in: session))
+        #expect(session.draft.notice.contains("Nothing was sent."))
+        #expect(session.statusLine == session.draft.notice)
+        #expect(session.memoryMutationPreview == nil && session.memoryMutationExpiry == nil)
+        #expect(session.taskState == .idle && session.localMemoryDisplay == nil)
+        #expect(!session.companion.statusText.contains(original))
+        #expect(!session.companion.statusText.contains(preview.confirmation))
+        #expect(session.currentTurn == nil && session.grant == nil && session.connection == nil)
+        #expect(!type(preview.confirmation, in: session))
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+        #expect(session.appNotes.library?.notes.map(\.text) == [original])
+    }
+
     @Test func scopeChangeCancellationAndInterveningRequestsConsumeConfirmation() throws {
         let store = ConversationStore(inMemory: true)
         try remember(original, in: store)
