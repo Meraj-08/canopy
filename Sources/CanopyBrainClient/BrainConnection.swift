@@ -404,6 +404,7 @@ public actor BrainConnection {
     package private(set) var supportsAppNotes = false
     private var supportsReplyStream = false
     package private(set) var supportsGeneralActions = false
+    private var supportsPointing = false
     package private(set) var supportsActionVision = false
     package private(set) var supportsLiveView = false
     package private(set) var supportsLocalPlanner = false
@@ -568,6 +569,7 @@ public actor BrainConnection {
         if visualReview, mode == .drive, driveConsent, confirmations, ownerToken?.isEmpty == false,
            var features = payload["capabilities"] as? [String] {
             features.append("visual.review.v1")
+            features.append("pointing.v1")
             payload["capabilities"] = features
         }
         // Native code makes the final risk decision, so this only tells the Brain
@@ -745,6 +747,7 @@ public actor BrainConnection {
             supportsLocalPlanner = localPlanner
             self.routeHandshake = handshake
             supportsContinuousVision = requestVision && capabilities.contains(Self.continuousVision)
+            supportsPointing = capabilities.contains("pointing.v1")
             supportsActionVision = supportsContinuousVision && capabilities.contains("vision.action.v1")
             supportsLiveView = live && supportsActionVision
             supportsReplyStream = requested.contains(AssistantPartial.capability)
@@ -905,6 +908,14 @@ public actor BrainConnection {
         guard supportsLiveView, state == .connected, sessionID != nil, authority?.isActive == true,
               (1...LiveView.maxQuestion).contains(text.unicodeScalars.count) else { throw CancellationError() }
         try await sendEnvelope(type: "realtime.say", data: ["id": id, "text": text])
+    }
+
+    package func sendPointedRequest(_ text: String, binding: SpokenBinding) async throws {
+        guard supportsPointing, state == .connected, authority?.mode == .drive, authority?.activeRevision == binding.revision.turn,
+              BrainProcessManager.isValidOwnerToken(ownerToken), BrainProcessManager.isLoopbackHost(url.host ?? ""),
+              binding.expires > .now, !Task.isCancelled else { throw CancellationError() }
+        let request: [String: Any] = ["seq": binding.revision.sequence, "refs": binding.refs, "pixels": binding.pixels]
+        try await sendEnvelope(type: "input.text.append", data: ["text": text, "pointing": request])
     }
 
     public func sendTextRequest(_ text: String, replyID: String? = nil) async throws {

@@ -379,9 +379,17 @@ package final class VoiceSession: ObservableObject {
     /// Non-nil only inside the synchronous, reviewed draft callback.
     package private(set) var deliveringTake: VoiceTake?
 
+    package var identifyPointer: ((VoicePointer) -> (any VoicePointerWitness)?)?
+
+    private func currentPointer() -> VoicePointer? {
+        guard var pointer = VoicePointer.current() else { return nil }
+        pointer.witness = identifyPointer?(pointer)
+        return pointer
+    }
+
     private func startCapture(_ engine: AVAudioEngine, token: UUID) throws {
         // A segment can begin at the first buffer, before the sampling task runs.
-        let baseline = VoicePointer.current()
+        let baseline = currentPointer()
         take = VoiceTake(id: token, baseline: baseline, at: AVAudioTime.seconds(forHostTime: mach_absolute_time()))
         try engine.start()
     }
@@ -391,7 +399,7 @@ package final class VoiceSession: ObservableObject {
             while !Task.isCancelled {
                 guard let self, self.state.id == token, self.state.phase == .recording else { return }
                 guard self.validContext?() == true else { return }
-                let pointer = VoicePointer.current()
+                let pointer = currentPointer()
                 self.take?.sample(pointer, at: AVAudioTime.seconds(forHostTime: mach_absolute_time()))
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
             }

@@ -22,7 +22,8 @@ extension LiveSessionController {
     func submitCommand(_ text: String, mode: BrainExecutionMode,
                              notes: (AppNotes.Review, Set<UUID>)?, resuming: LessonSample? = nil,
                              requiredReviewTarget: DesktopTarget? = nil, confirmedResume: Bool = false,
-                             routedTarget: DesktopTarget? = nil, typed: Bool = false) -> Bool {
+                             routedTarget: DesktopTarget? = nil, typed: Bool = false,
+                             spokenPoints: [SpokenPoint]? = nil) -> Bool {
         if let routedTarget {
             guard mode == .background, notes == nil, requiredReviewTarget == nil, resuming == nil,
                   backgroundDestinations.contains(where: { $0.target == routedTarget }) else { return false }
@@ -219,10 +220,11 @@ extension LiveSessionController {
         taskSteps = []
         progressConversation = conversations.selectedID
         progressPrivate = conversations.isPrivate
+        pendingSpokenPoints = spokenPoints
         start(request, mode: requestMode, target: target, followUp: bridge, notes: notes,
               localReview: requiredReviewTarget != nil,
               resumeID: continuation ? resumeID : nil, correction: correction, confirmedResume: confirmedResume,
-              routed: routedTarget != nil, typed: typed && bridge == nil)
+              routed: routedTarget != nil, typed: typed && bridge == nil, pointing: spokenPoints != nil)
         return true
     }
 
@@ -258,7 +260,7 @@ extension LiveSessionController {
                        followUp: ContinuityScope.Intent? = nil,
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
                        correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false,
-                       typed: Bool = false, modelReview: ModelSwitchReview? = nil) {
+                       typed: Bool = false, modelReview: ModelSwitchReview? = nil, pointing: Bool = false) {
         if typed, notes == nil, !localReview, resumeID == nil, !routed, !liveEnabled,
            !backgroundSchedule.running, lessonResume == nil {
             recordModelIntent(goal: trimmed)
@@ -274,6 +276,9 @@ extension LiveSessionController {
         let reviewedFollowUp = taskView.requiresFollowUpReview
         Task { @MainActor [self, notesRevision = appNotes.revision] in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
+            defer {
+                if pointing, currentTurn === requestedTurn { pendingSpokenPoints = nil }
+            }
             var predicate = "entry.authenticated_route"
             do {
                 try await ensureConnected(mode: mode)
@@ -351,7 +356,9 @@ extension LiveSessionController {
                 }
                 statusLine = "Sent"
                 predicate = "entry.send_request"
-                if let modelReview {
+                if pointing {
+                    try await sendSpokenRequest(trimmed, on: conn, target: target, turn: turn)
+                } else if let modelReview {
                     try await conn.sendReviewedRequest(trimmed, to: modelReview.offer.model) { [weak self] in
                         guard let self else { return false }
                         return self.connection === conn && self.authority?.activeRevision == turn
@@ -418,7 +425,10 @@ extension LiveSessionController {
                 noteTextEditFailure(predicate)
                 if lessonResume != nil { return emergencyStop(reason: "Pip couldn’t take over this lesson.") }
                 overlayController.clearGuidance()
-                if let noteFailure = error as? AppNotes.Failure {
+                if pointing {
+                    executor?.clearReferences()
+                    statusLine = Self.pointAgain
+                } else if let noteFailure = error as? AppNotes.Failure {
                     statusLine = noteFailure.localizedDescription
                 } else if error is BudgetTrackingUnavailable {
                     statusLine = "Pip can’t confirm the cost. Restart Canopy Brain before using a paid model."

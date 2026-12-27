@@ -17,6 +17,60 @@ struct TimedPointingTests {
         return take
     }
 
+    @Test func submissionNeverFallsBackToAnUnboundClick() throws {
+        for text in ["click that", "इसको क्लिक करो", "isko click karo"] {
+            let draft = GoalDraft()
+            var recording = take()
+            recording.revise(text, origin: 100, segments: [.init(text: text, start: 0.1, end: 0.2)])
+            draft.reviewShortcut(text, take: recording)
+            #expect(draft.spokenRequest?.points?.first?.point == first.point)
+            _ = draft.voiceHints.current(at: .now + .seconds(61))
+            #expect(draft.spokenRequest != nil && draft.spokenRequest?.points == nil)
+            draft.editorText.wrappedValue = ""
+            draft.editorText.wrappedValue = text
+            #expect(draft.spokenRequest == nil)
+            draft.text = ""
+            recording.revise(text, origin: nil, segments: [])
+            draft.reviewShortcut(text, take: recording)
+            #expect(draft.spokenRequest != nil && draft.spokenRequest?.points == nil)
+        }
+    }
+
+    @Test func realSubmissionRefusesMissingTimingAndStopClearsDraftEvidence() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.activeMode = .guide
+        session.setHUDVisible(true)
+        var recording = take()
+        recording.revise("click that", origin: nil, segments: [])
+        session.draft.reviewShortcut("click that", take: recording)
+        #expect(!session.submitDraft())
+        #expect(session.draft.notice == LiveSessionController.pointAgain)
+        #expect(!session.isRunning && session.currentTurn == nil)
+        session.draft.text = ""
+        recording.revise("click that", origin: 100, segments: [.init(text: "that", start: 0.1, end: 0.2)])
+        session.draft.reviewShortcut("click that", take: recording)
+        session.pendingSpokenPoints = try #require(session.draft.spokenRequest?.points)
+        session.emergencyStop()
+        #expect(session.pendingSpokenPoints == nil && session.draft.voiceHint == nil)
+    }
+
+    @Test func orderedMovesAndPreviousAppAlias() {
+        for (start, end) in [("move this", "here"), ("इसको", "यहाँ रख दो"), ("isko", "yahan move karo")] {
+            let text = start + " " + end
+            var recording = take()
+            recording.revise(text, origin: 100, segments: [
+                .init(text: start, start: 0.1, end: 0.2), .init(text: end, start: 0.6, end: 0.7)])
+            let draft = GoalDraft()
+            draft.reviewShortcut(text, take: recording)
+            #expect(draft.spokenRequest?.points?.map(\.point) == [first.point, second.point])
+        }
+        #expect(SpokenRequest(text: "इसको", hint: nil) == nil)
+        #expect(SpokenRequest(text: "don't click that", hint: nil) == nil)
+    }
+
     @Test func zeroOffsetWithDelayedSampling() {
         var recording = VoiceTake(id: UUID(), baseline: first, at: 99.99)
         for index in 0...17 {
