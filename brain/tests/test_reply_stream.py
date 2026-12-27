@@ -176,6 +176,29 @@ class WrittenReplies(unittest.IsolatedAsyncioTestCase):
         await self.start(delta('say "A safe'), delta(' reply"'), DONE, enabled=False)
         await self.receive("task.updated")
 
+    async def test_window_answer_without_opt_in_keeps_generic_preview(self):
+        await self.start(delta('answer "Window detail"'), DONE, enabled=False,
+                         controls=[dict(ref=1, role="AXButton", label="Next")])
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual(task["summary"], "Preview only: 1 command(s)")
+
+    async def test_window_answer_without_valid_turn_keeps_generic_preview(self):
+        await self.start(delta('answer "Window detail"'), DONE, valid_id=False,
+                         controls=[dict(ref=1, role="AXButton", label="Next")])
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual(task["summary"], "Preview only: 1 command(s)")
+
+    async def test_window_answer_for_admitted_turn_reaches_hud(self):
+        await self.start(delta('answer "Window detail"'), DONE,
+                         controls=[dict(ref=1, role="AXButton", label="Next")])
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual(task["summary"], "Window detail")
+
+    async def test_windowless_dry_run_can_show_final_answer_without_stream(self):
+        await self.start(delta('answer "An example"'), DONE, enabled=False)
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual(task["summary"], "An example")
+
     async def test_invalid_request_identity_no_partial(self):
         await self.start(delta('say "A safe'), delta(' reply"'), DONE, valid_id=False)
         await self.receive("task.updated")

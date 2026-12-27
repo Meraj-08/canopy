@@ -2056,6 +2056,9 @@ class BrainSession:
             )
             results = []
         else:
+            windowless = (self.mode == ExecutionMode.DRY_RUN
+                          and not (self.target_app or self.active_app or self.elements or self.screen_authorized
+                                   or self.latest_frame_jpeg or notes))
             reply = (commands[0] if len(commands) == 1 and commands[0].kind in
                      (CommandKind.SAY, CommandKind.ANSWER) and commands[0].element_ref is None
                      and "x" not in commands[0].args else None)
@@ -2077,7 +2080,8 @@ class BrainSession:
                         results = []  # Preview command arguments also contain the superseded reply.
                     else:
                         task.reply_revision = reply_revision
-                        if results:
+                        # Window overlays stay out of chat history without an admitted HUD turn.
+                        if results and (self.reply_stream or windowless or reply.kind == CommandKind.SAY):
                             task.summary = words
         return {
             "task": task.to_dict(),
