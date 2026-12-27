@@ -23,6 +23,12 @@ You can use direct commands on your Mac with no model connected and nothing sent
 - Scroll (`scroll down`, `keep scrolling`).
 - Type exact words (`type Hello`) — Pip still asks before typing in shared places where others may see it.
 
+## Correct or forget a saved fact
+
+Open the conversation where you saved the fact and type its full text in quotes. For example, type `Change memory “I prefer amber” to “I prefer indigo”` or `Forget “I prefer amber”`. Pip needs exactly one match. For an enabled app note, focus the intended app and use `Change app note “old text” to “new text”` or `Forget app note “old text”`.
+
+Check the scope and text in the preview. Within 90 seconds, type the unique confirmation phrase shown there or type `cancel memory change`. Changes are local and unavailable in Private or plan-only mode. Changing a conversation fact updates memory searches and summaries. The original task stays searchable in History until you delete it there.
+
 ## Connecting a model and privacy
 
 - **On this Mac (free):** Use Ollama or LM Studio on this Mac so requests stay on this Mac.

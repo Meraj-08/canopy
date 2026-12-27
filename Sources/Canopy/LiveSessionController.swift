@@ -65,6 +65,13 @@ final class LiveSessionController: ObservableObject {
     var localMemoryDisplay: AnyCancellable?
     private var provenanceReloadObserver: AnyCancellable?
     let appNotes: AppNotes
+    var memoryMutationExpiry: Task<Void, Never>?
+    var memoryMutationPreview: MemoryMutationPreview? {
+        didSet {
+            memoryMutationExpiry?.cancel()
+            memoryMutationExpiry = nil
+        }
+    }
     let reviewedVoice = VoiceSession()
     let voiceChoice: VoiceChoice
     var requestedVoice: VoiceRoute?
@@ -131,6 +138,8 @@ final class LiveSessionController: ObservableObject {
         @MainActor
         static func classify(_ text: String, mode: BrainExecutionMode,
                              enabled: Bool = PipWatchIntent.isEnabled) -> Self? {
+            // Words in a quoted fact or note are data, never a Watch request.
+            guard MemoryMutation.parse(text) == nil else { return nil }
             switch PipWatchIntent.reviewed(text, enabled: true) {
             case .globalStop: return .stopAll
             case .stopWatching: return .stopWatch
@@ -707,7 +716,14 @@ final class LiveSessionController: ObservableObject {
     }
     var connectedMode: BrainExecutionMode?
     var connectionAttempt: Task<Void, Error>?
-    var generation = 0
+    var generation = 0 {
+        didSet {
+            if let preview = memoryMutationPreview {
+                memoryMutationPreview = nil
+                clearLocalMemoryReply(matching: preview.message)
+            }
+        }
+    }
     @Published var taskStarted = false
     var mediaGeneration = 0
     var screenGeneration = 0
@@ -781,6 +797,7 @@ final class LiveSessionController: ObservableObject {
          brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765,
          conversations: ConversationStore? = nil, preferences: Preferences? = nil,
          voiceChoice: VoiceChoice? = nil,
+         appNotes: AppNotes? = nil,
          modelExists: @escaping (String) -> Bool = { _ in true }) {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
@@ -798,7 +815,7 @@ final class LiveSessionController: ObservableObject {
         self.preferences = store
         self.activeMode = store.value.lastMode == BrainExecutionMode.guide.rawValue ? .guide : Self.act(store)
         self.conversations = conversations ?? ConversationStore(inMemory: !production)
-        self.appNotes = AppNotes(storage: production
+        self.appNotes = appNotes ?? AppNotes(storage: production
             ? KeychainStore(service: "com.canopy.app-notes")
             : InMemorySecretStore())
         self.defaults = defaults
