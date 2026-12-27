@@ -80,6 +80,10 @@ struct CanvasVerification: Sendable {
                 changed(CGPoint(x: p.x, y: p.y - 1)) || changed(CGPoint(x: p.x, y: p.y + 1))
         }
         let flank = max(4, sx * 4)
+        func newInk(_ i: Int, _ l: Int, _ r: Int) -> Bool {
+            differs(i, i) && !contrast(before, i, before, l) && !contrast(before, i, before, r) &&
+                contrast(after, i, after, l) && contrast(after, i, after, r)
+        }
         // A round cap can already cover the endpoint. Follow only contiguous
         // ink, up to the same width limit used by the coverage flanks.
         func endpoint<C: Collection>(_ path: C) -> Bool where C.Element == CGPoint {
@@ -98,7 +102,10 @@ struct CanvasVerification: Sendable {
                 return l
             }).first else { return false }
 
-            var remaining = flank
+            // A surrounding outline can fool both probes. Reach new ink within
+            // one flank, then confirm the background on the adjoining stroke.
+            var remaining = 2 * flank
+            var joined = false
             for (a, b) in zip(path, path.dropFirst()) {
                 let dx = b.x - a.x, dy = b.y - a.y, length = hypot(dx, dy)
                 guard length > 0 else { continue }
@@ -106,9 +113,21 @@ struct CanvasVerification: Sendable {
                 let steps = Int(ceil(span * 2))
                 for step in 1...steps {
                     let t = span * CGFloat(step) / CGFloat(steps) / length
-                    guard let i = index(CGPoint(x: a.x + dx * t, y: a.y + dy * t)),
+                    let x = a.x + dx * t, y = a.y + dy * t
+                    guard let i = index(CGPoint(x: x, y: y)),
                           contrast(after, i, after, background) else { return false }
-                    if !contrast(before, i, before, background) { return differs(i, i) }
+                    if remaining - length * t >= flank {
+                        if !contrast(before, i, before, background) { joined = differs(i, i) }
+                        continue
+                    }
+                    guard joined else { return false }
+                    let ox = flank * dy / length, oy = flank * dx / length
+                    guard let l = index(CGPoint(x: x - ox, y: y + oy)),
+                          let r = index(CGPoint(x: x + ox, y: y - oy)),
+                          !differs(l, l), !differs(r, r),
+                          !contrast(before, l, before, background), !contrast(before, r, before, background),
+                          newInk(i, l, r) else { continue }
+                    return true
                 }
                 remaining -= span
                 if remaining <= 0 { break }
@@ -137,14 +156,13 @@ struct CanvasVerification: Sendable {
                         // New ink creates a contrast against stable neighbors.
                         // Removing or recoloring an existing line is ambiguous.
                         guard let l = index(left), let r = index(right), !differs(l, l), !differs(r, r) else { continue }
-                        func newInk(_ p: CGPoint) -> Bool {
-                            guard let i = index(p), differs(i, i) else { return false }
-                            return !contrast(before, i, before, l) && !contrast(before, i, before, r) &&
-                                contrast(after, i, after, l) && contrast(after, i, after, r)
+                        func covered(_ p: CGPoint) -> Bool {
+                            guard let i = index(p) else { return false }
+                            return newInk(i, l, r)
                         }
-                        guard newInk(offset(0)) || newInk(offset(-1)) || newInk(offset(1)) ||
-                            newInk(CGPoint(x: x - 1, y: y)) || newInk(CGPoint(x: x + 1, y: y)) ||
-                            newInk(CGPoint(x: x, y: y - 1)) || newInk(CGPoint(x: x, y: y + 1))
+                        guard covered(offset(0)) || covered(offset(-1)) || covered(offset(1)) ||
+                            covered(CGPoint(x: x - 1, y: y)) || covered(CGPoint(x: x + 1, y: y)) ||
+                            covered(CGPoint(x: x, y: y - 1)) || covered(CGPoint(x: x, y: y + 1))
                         else { continue }
                     }
                     seen += distance / CGFloat(count)

@@ -62,6 +62,26 @@ struct CanvasVerificationTests {
         }
     }
 
+    @Test func rectangleBorderCannotProveInkAtBlankStart() throws {
+        let path = [a, CGPoint(x: b.x, y: a.y)]
+        let check = CanvasVerification(window: window, canvas: window, operation: .dragDraw(points: path), paths: [path])
+        var bytes = Self.frame().bytes
+        func paint(_ x: Int, _ y: Int, _ shade: UInt8) {
+            let i = (y * 600 + x) * 4
+            for c in 0..<3 { bytes[i + c] = shade }
+        }
+        for y in 92...108 {
+            for x in 60...84 where x == 60 || x == 84 || y == 92 || y == 108 { paint(x, y, 128) }
+        }
+        let before = CanvasPixels(width: 600, height: 500, bytes: bytes)
+        // Both vertical probes see gray, but the adjoining stroke is on white.
+        for x in 84...280 { paint(x, 100, 0) }
+        let after = CanvasPixels(width: 600, height: 500, bytes: bytes)
+        let result = try #require(check.compare(before, after))
+        #expect(result.percent >= 85)
+        #expect(!result.verified)
+    }
+
     @Test func joinsRequireContinuousNewInk() throws {
         let end = CGPoint(x: b.x, y: a.y)
         let path = [a, end]
