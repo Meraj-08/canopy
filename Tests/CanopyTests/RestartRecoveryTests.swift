@@ -66,8 +66,7 @@ struct RestartRecoveryTests {
         let pid: pid_t = 999_999
         let target = try #require(DesktopTarget(pid: pid, bundle: "com.apple.mail",
                                                  window: AXUIElementCreateApplication(pid)))
-        var currentTarget: DesktopTarget? = nil
-        let live = fixture.session(store, foreground: { currentTarget })
+        let live = fixture.session(store, foreground: { fixture.foregroundTarget })
         #expect(!live.submitCommand("Continue after restart", mode: .drive, notes: nil, requiredReviewTarget: target))
         #expect(live.restartRecoveryOffer == nil && live.connection == nil)
         try #require(fixture.submit("Continue", to: live))
@@ -75,7 +74,7 @@ struct RestartRecoveryTests {
 
         live.reviewRestartRecovery(id)
         #expect(live.draft.text.isEmpty && live.draft.notice.contains("Focus"))
-        currentTarget = target
+        fixture.foregroundTarget = target
         live.reviewRestartRecovery(id)
         #expect(live.restartRecoveryOffer == nil)
         #expect(live.draft.text == "In Mail, search for \"Failed PR\" in \"Inbox\" of account \"Fixture\"")
@@ -180,21 +179,22 @@ struct RestartRecoveryTests {
         #expect(live.restartRecoveryOffer == nil && live.draft.text.isEmpty)
     }
 
-    private final class Fixture {
+    @MainActor private final class Fixture {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             .appendingPathComponent("history.json")
         let suite = "canopy-restart-tests-\(UUID().uuidString)"
         var now = Date(timeIntervalSince1970: 1_798_365_600)
+        var foregroundTarget: DesktopTarget?
         var archiveGoal: String { archiveGoal(for: "Failed PR") }
 
         func archiveGoal(for search: String) -> String {
             "In Mail, archive messages matching \"\(search)\" in \"Inbox\" of account \"Fixture\", keeping the newest 5"
         }
 
-        @MainActor func open() -> ConversationStore { ConversationStore(fileURL: file, now: { self.now }) }
+        func open() -> ConversationStore { ConversationStore(fileURL: file, now: { self.now }) }
 
-        @MainActor func session(_ store: ConversationStore,
-                                foreground: @escaping @MainActor () -> DesktopTarget? = { nil }) -> LiveSessionController {
+        func session(_ store: ConversationStore,
+                     foreground: @escaping @MainActor () -> DesktopTarget? = { nil }) -> LiveSessionController {
             let live = LiveSessionController(defaults: UserDefaults(suiteName: suite)!, foreground: foreground,
                                              conversations: store)
             live.historyQueryNow = { self.now }
@@ -202,17 +202,17 @@ struct RestartRecoveryTests {
             return live
         }
 
-        @MainActor func submit(_ text: String, to live: LiveSessionController) -> Bool {
+        func submit(_ text: String, to live: LiveSessionController) -> Bool {
             live.draft.editorText.wrappedValue = text
             return live.submitDraft()
         }
 
         @discardableResult
-        @MainActor func record(_ goal: String, in store: ConversationStore,
-                               status: ConversationEntry.Status = .interrupted,
-                               verification: ConversationStep.Verification = .verified,
-                               stepAt: Date? = nil, additionalPendingStep: Bool = false,
-                               step: String? = nil) throws -> UUID {
+        func record(_ goal: String, in store: ConversationStore,
+                    status: ConversationEntry.Status = .interrupted,
+                    verification: ConversationStep.Verification = .verified,
+                    stepAt: Date? = nil, additionalPendingStep: Bool = false,
+                    step: String? = nil) throws -> UUID {
             let id = try #require(store.begin(goal: goal, target: "com.apple.mail", mode: BrainExecutionMode.drive.rawValue))
             let summary = step ?? (status == .completed ? "Mail Archive" : "Mail Prepare")
             store.recordStep(ConversationStep(id: "one", summary: summary, verification: verification,
