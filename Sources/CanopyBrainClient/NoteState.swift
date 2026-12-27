@@ -113,3 +113,26 @@ struct NoteIndicators {
         return Self(locked: locked, shared: text.contains("shared") || text.contains("साझा"))
     }
 }
+
+struct NoteSelectionGuard<Node: Equatable> {
+    struct Snapshot: Equatable {
+        let editor, row: Node
+        let range: NSRange
+    }
+    let approved: Snapshot
+    let end: NSRange
+    let read: () -> Snapshot?
+
+    static func precommit(_ intent: EverydayIntent, gate: Self?, atEnd: Bool,
+                          hold: () -> DesktopResult?) -> DesktopResult? {
+        if let refusal = hold() { return refusal }
+        switch intent {
+        case .bold, .heading, .checklist, .insert, .append:
+            guard let gate, let live = gate.read(), live.editor == gate.approved.editor,
+                  live.row == gate.approved.row, live.range == (atEnd ? gate.end : gate.approved.range)
+            else { return .refused("Check the note and selection before continuing.") }
+            return nil
+        default: return nil
+        }
+    }
+}

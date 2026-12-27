@@ -366,9 +366,13 @@ extension EverydayActionTests {
         try Data("test".utf8).write(to: source)
         let work = root.appendingPathComponent("Work", isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false)
-        let view = FinderView(folder: root, rows: [source, folder, work])
+        let fileName = name + "-shared"
+        let file = root.appendingPathComponent(fileName)
+        try Data("test".utf8).write(to: file)
+        let view = FinderView(folder: root, rows: [source, folder, work, file])
         for intent in [EverydayIntent.move("Trip", name), .copy("Trip", name),
-                       .trash(name), .rename(name, "Other"), .move(name, "Work")] {
+                       .trash(name), .rename(name, "Other"), .move(name, "Work"),
+                       .trash(fileName), .rename(fileName, "Other"), .move(fileName, "Work")] {
             #expect(throws: EverydayFailure.self) { try FinderPlan(intent, view, home: home) }
         }
     }
@@ -496,5 +500,87 @@ extension EverydayActionTests {
         #expect(throws: Error.self) { try plan.apply(select: { _ in }, trash: { $0 }) }
         #expect(try fm.contentsOfDirectory(atPath: sync.path).isEmpty)
         #expect(fm.fileExists(atPath: source.path))
+    }
+}
+
+extension EverydayActionTests {
+    @Test(arguments: [EverydayIntent.trash("Trip"), .rename("Trip", "Plan"), .move("Trip", "Work")])
+    func nestedSyncFolderBlocksPlanningAndRevalidation(intent: EverydayIntent) throws {
+        let fm = FileManager.default
+        let home = try temporaryHome()
+        let root = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("Trip", isDirectory: true)
+        let work = root.appendingPathComponent("Work", isDirectory: true)
+        let nested = source.appendingPathComponent("Year", isDirectory: true)
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: false)
+        let view = FinderView(folder: root, rows: [source, work])
+        let plan = try FinderPlan(intent, view, home: home)
+        #expect(plan.current(view))
+        let sync = nested.appendingPathComponent("Sync", isDirectory: true)
+        try fm.createDirectory(at: sync, withIntermediateDirectories: false)
+        #expect(throws: EverydayFailure.self) { try FinderPlan(intent, view, home: home) }
+        #expect(!plan.current(view))
+        var authorized = false
+        #expect(throws: EverydayFailure.self) {
+            try plan.apply(select: { _ in }, trash: { $0 }, authorize: { authorized = true; return false })
+        }
+        #expect(!authorized)
+        try fm.removeItem(at: sync)
+        let fakeTrash = root.appendingPathComponent("FakeTrash", isDirectory: true)
+        try plan.apply(select: { _ in }, trash: { try fm.moveItem(at: $0, to: fakeTrash); return fakeTrash })
+        #expect(fm.fileExists(atPath: (plan.destination ?? fakeTrash).appendingPathComponent("Year").path))
+    }
+
+    @Test func folderScanFailsClosedAtLimitOrLink() throws {
+        let fm = FileManager.default
+        let home = try temporaryHome()
+        let root = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("Trip", isDirectory: true)
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        let view = FinderView(folder: root, rows: [source])
+        let link = source.appendingPathComponent("Link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: root)
+        #expect(throws: EverydayFailure.self) { try FinderPlan(.trash("Trip"), view, home: home) }
+        try fm.removeItem(at: link)
+        for index in 0..<256 { try Data().write(to: source.appendingPathComponent(String(index))) }
+        #expect(throws: EverydayFailure.self) { try FinderPlan(.trash("Trip"), view, home: home) }
+    }
+}
+
+extension EverydayActionTests {
+    @Test(arguments: [EverydayIntent.bold, .heading, .checklist, .insert("Tea"), .append("Tea")])
+    func noteSelectionMustSurviveFinalHold(intent: EverydayIntent) {
+        typealias Gate = NoteSelectionGuard<Int>
+        let end = NSRange(location: 12, length: 0)
+        let approved: NSRange
+        switch intent {
+        case .insert: approved = NSRange(location: 5, length: 0)
+        case .append: approved = end
+        default: approved = NSRange(location: 5, length: 7)
+        }
+        for secondHold in intent == .append("Tea") ? [false, true] : [false] {
+            let initial = secondHold ? NSRange(location: 5, length: 0) : approved
+            let expected = Gate.Snapshot(editor: 1, row: 2, range: approved)
+            let changes: [Gate.Snapshot?] = [
+                .init(editor: 9, row: 2, range: approved),
+                .init(editor: 1, row: 9, range: approved),
+                .init(editor: 1, row: 2, range: NSRange(location: 3, length: 0)),
+                nil, expected
+            ]
+            for change in changes {
+                var live: Gate.Snapshot? = expected
+                var writes = 0
+                let gate = Gate(approved: .init(editor: 1, row: 2, range: initial), end: end, read: { live })
+                let refusal = Gate.precommit(intent, gate: gate, atEnd: secondHold, hold: {
+                    live = change
+                    return nil
+                })
+                if refusal == nil { writes += 1 }
+                #expect(writes == (change == expected ? 1 : 0))
+            }
+        }
     }
 }

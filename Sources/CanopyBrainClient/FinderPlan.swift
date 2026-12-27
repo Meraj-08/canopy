@@ -62,16 +62,41 @@ final class FinderPlan {
         return facts
     }
 
-    private static func requirePrivateDirectory(_ directory: URL, home: URL) throws {
-        guard directory.path.hasPrefix(home.path + "/"), PrivatePlace.isPrivate(PrivatePlace.facts(directory, home: home)),
-              !["Applications", "Public", "Library"].contains(directory.pathComponents[home.pathComponents.count]) else {
-            throw EverydayFailure("Choose a private folder inside your home folder.")
+    private static func requirePrivatePath(_ url: URL, home: URL) throws {
+        guard url.path.hasPrefix(home.path + "/"), PrivatePlace.isPrivate(PrivatePlace.facts(url, home: home)),
+              !["Applications", "Public", "Library"].contains(url.pathComponents[home.pathComponents.count]) else {
+            throw EverydayFailure("Choose a private item inside your home folder.")
         }
-        var ancestor = directory
+        var ancestor = url
         while ancestor.path.count > home.path.count {
             guard !NSWorkspace.shared.isFilePackage(atPath: ancestor.path) else { throw Self.unavailable }
             ancestor.deleteLastPathComponent()
         }
+    }
+
+    // A directory operation affects its entire subtree. Count files too, so a
+    // single wide folder cannot stall the approval check indefinitely.
+    private static func requirePrivateTree(_ source: URL, home: URL) throws {
+        let refusal = EverydayFailure("Can’t verify this folder. Do this in Finder.")
+        let deadline = ContinuousClock.now + .milliseconds(100)
+        var remaining = 256
+        var failed = false
+        guard let entries = FileManager.default.enumerator(at: source, includingPropertiesForKeys: [],
+            errorHandler: { _, _ in failed = true; return false }) else { throw refusal }
+        while let entry = entries.nextObject() {
+            remaining -= 1
+            guard remaining > 0, ContinuousClock.now < deadline, let url = entry as? URL else { throw refusal }
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { throw refusal }
+            switch info.st_mode & S_IFMT {
+            case S_IFREG: break
+            case S_IFDIR:
+                do { try requirePrivatePath(url, home: home) }
+                catch { throw refusal }
+            default: throw refusal // Includes symbolic links. Never descend through them.
+            }
+        }
+        guard !failed, ContinuousClock.now < deadline else { throw refusal }
     }
 
     init(_ intent: EverydayIntent, _ view: FinderView, home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
@@ -81,7 +106,7 @@ final class FinderPlan {
         let root = view.folder
         guard Set(view.rows.map(\.path)).count == view.rows.count, root.isFileURL, root.path != "/", !root.pathComponents.contains(".Trash"),
               try Self.inspect(root).isDirectory == true, let parent = Identity(root) else { throw Self.unavailable }
-        try Self.requirePrivateDirectory(root, home: home)
+        try Self.requirePrivatePath(root, home: home)
         self.parent = parent
         func resolve(_ name: String) throws -> URL {
             guard Self.valid(name) else { throw Self.unavailable }
@@ -116,17 +141,17 @@ final class FinderPlan {
             input = try resolve(name)
             let directory = try resolve(folder)
             guard directory != input, try Self.inspect(directory).isDirectory == true else { throw Self.unavailable }
-            try Self.requirePrivateDirectory(directory, home: home)
+            try Self.requirePrivatePath(directory, home: home)
             output = directory.appendingPathComponent(input.lastPathComponent)
             verb = intent == .move(name, folder) ? "Move" : "Copy"
         default: throw Self.unavailable
         }
         let facts = try Self.inspect(input)
-        if facts.isDirectory == true {
-            switch intent {
-            case .trash, .rename, .move: try Self.requirePrivateDirectory(input, home: home)
-            default: break
-            }
+        switch intent {
+        case .trash, .rename, .move:
+            try Self.requirePrivatePath(input, home: home)
+            if facts.isDirectory == true { try Self.requirePrivateTree(input, home: home) }
+        default: break
         }
         if case .copy = intent, facts.isRegularFile != true { throw Self.unavailable }
         guard let original = Identity(input), let target = Identity(output?.deletingLastPathComponent() ?? root)

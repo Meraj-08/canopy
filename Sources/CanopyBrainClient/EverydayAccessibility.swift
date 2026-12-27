@@ -16,6 +16,7 @@ struct EverydayAccessibility {
         let current: () -> Bool
         let write: (() -> Bool) -> GeneralAction.Delivery
         let verified: () -> Bool
+        var selection: NoteSelectionGuard<AXUIElement>? = nil
     }
 
     private struct List {
@@ -284,7 +285,7 @@ struct EverydayAccessibility {
         default: throw missing
         }
         let detail = (state.shared ? "Shared note or folder. " : "Others may see changes. ") + "Folder “\(state.folder)”"
-        return Step(control: target, title: title, detail: detail, text: preview, current: {
+        var step = Step(control: target, title: title, detail: detail, text: preview, current: {
             guard let fresh = note(intent), fresh.folderRow == before.folderRow, fresh.list == before.list,
                   fresh.rows == before.rows, fresh.selected == before.selected, fresh.editor == editor,
                   fresh.state == state, fresh.boxes == before.boxes, native(target),
@@ -299,6 +300,21 @@ struct EverydayAccessibility {
             if case .open = intent { return after.selected == target }
             return after.selected == before.selected && after.editor == editor
         })
+        if let editor, let row = before.selected {
+            let list = before.list
+            step.selection = NoteSelectionGuard(approved: .init(editor: editor, row: row, range: state.range),
+                end: NSRange(location: state.text.utf16.count, length: 0), read: {
+                    // No cached values or tree traversal between the cover hold and commit.
+                    guard AXUIElementSetMessagingTimeout(root, 0.04) == .success,
+                          AXUIElementSetMessagingTimeout(list, 0.04) == .success,
+                          AXUIElementSetMessagingTimeout(editor, 0.04) == .success,
+                          let focus = root.element(kAXFocusedUIElementAttribute),
+                          let rows = list.read(kAXSelectedRowsAttribute) as? [AXUIElement], rows.count == 1,
+                          let range = editor.selectedRange else { return nil }
+                    return .init(editor: focus, row: rows[0], range: range)
+                })
+        }
+        return step
     }
 }
 
@@ -329,13 +345,18 @@ extension EverydayAccessibility {
             }
         }
         let proof = intent.finder ? "Finder result verified." : "Notes result verified."
+        func precommit(atEnd: Bool) -> DesktopResult? {
+            NoteSelectionGuard.precommit(intent, gate: step.selection, atEnd: atEnd) {
+                hold(step.control, role, frame)
+            }
+        }
         var matched = false
         let result = await GeneralAction.perform(action, authority: authority, risk: risk, pace: pace, sleep: sleep,
             confirm: confirm(step), selectionReady: selectionReady,
             current: { grounded() && step.current() && current() }, recheck: { risk },
-            requireVerification: true, grounded: grounded, precommit: { hold(step.control, role, frame) },
+            requireVerification: true, grounded: grounded, precommit: { precommit(atEnd: false) },
             write: {
-                step.write { grounded() && hold(step.control, role, frame) == nil && authority.commitWrite() }
+                step.write { grounded() && precommit(atEnd: true) == nil && authority.commitWrite() }
             }, effect: {
                 guard step.verified() else { matched = false; return .none }
                 if matched { return .verified(proof) }
