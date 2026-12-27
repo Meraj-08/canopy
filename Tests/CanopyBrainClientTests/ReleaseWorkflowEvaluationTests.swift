@@ -34,6 +34,14 @@ struct ReleaseWorkflowEvaluationTests {
                    case .correction(let change) = CommandIntentParser.parse(text) {
                     response["correction"] = change
                 }
+            case "canvas-reconnect":
+                let previous = try #require(world)
+                do {
+                    world = try ReleaseWorkflowDesktop(previous)
+                    response = ["admitted": true]
+                } catch ExecutionBroker.Failure.unavailable {
+                    response = ["admitted": false]
+                }
             case "action.execute":
                 let desktop = try #require(world)
                 let data = try #require(packet["data"] as? [String: Any])
@@ -75,16 +83,22 @@ private final class ReleaseWorkflowDesktop {
     private let authority: LiveExecutionAuthority
     private let executor: DesktopActionExecutor
     private let grant: ExecutionBroker.Grant
-    private let transport = RecordingEventTransport(initialCursor: CGPoint(x: -410, y: 100))
+    private let transport: RecordingEventTransport
+    private var canvasBroker: ExecutionBroker?
     private var folder: URL?
     private var reads = 0, approvals = 0, drags = 0, wrongMailboxWrites = 0
     private var covered = false, current = true, shifted = false
     private var stopBoundary: Int?
     private let bounds = CGRect(x: -450, y: 50, width: 300, height: 250)
 
-    init(_ spec: [String: String]) throws {
+    convenience init(_ previous: ReleaseWorkflowDesktop) throws {
+        try self.init(["id": "corrected-after-release"], previous: previous)
+    }
+
+    init(_ spec: [String: String], previous: ReleaseWorkflowDesktop? = nil) throws {
         scenario = try #require(spec["id"])
         correction = spec["correction"] ?? ""
+        transport = previous?.transport ?? RecordingEventTransport(initialCursor: CGPoint(x: -410, y: 100))
         if spec["workflow"] == "C" {
             let fixture = try SyntheticMail()
             mail = fixture
@@ -96,12 +110,17 @@ private final class ReleaseWorkflowDesktop {
             return
         }
         mail = nil
-        let path = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        folder = path
+        let path = previous?.folder ?? FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        if let previous {
+            previous.canvasBroker?.finish(previous.grant, stopped: true)
+        }
         let broker = try ExecutionBroker(directory: path)
-        guard case .accepted(let grant) = try broker.admit(caller: "fixture", request: "case", body: scenario) else {
+        canvasBroker = broker
+        guard case .accepted(let grant) = try broker.admit(caller: "fixture", request: scenario, body: scenario) else {
             throw ExecutionBroker.Failure.unavailable
         }
+        folder = path
+        previous?.folder = nil
         self.grant = grant
         authority = LiveExecutionAuthority(mode: .drive)
         try #require(authority.admit { { true } })
@@ -137,7 +156,7 @@ private final class ReleaseWorkflowDesktop {
             guard case .mouseDragged = event else { return }
             drags += 1
             guard drags == 1 else { return }
-            if scenario == "stop-mid-stroke" || scenario == "stop-then-correct" {
+            if ["stop-mid-stroke", "stop-then-correct", "history-release", "history-no-click"].contains(scenario) {
                 stopBoundary = count
                 authority.revoke()
             } else if let plan = authority.strokePlan, let edit = StrokeRevisionParser.parse(correction) {

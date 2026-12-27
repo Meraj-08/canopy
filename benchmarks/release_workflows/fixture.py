@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT))
 # Reuse the Mail journey's network/subprocess audit and checkout-local Brain import.
 from benchmarks.mail_journey.fixture import server, screen_reading
 from canopy_brain.dispatch import DesktopDispatch
-from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, MediaRequirement
+from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, MediaRequirement, make_owner_proof
 from canopy_brain.providers import ProviderSpec
 from canopy_brain.safety import PermitIssuer
 from canopy_brain.goal_check import task_steps
@@ -168,7 +168,10 @@ class Journey:
             else:
                 matches = paths == [[[80, 100], [100, 125], [230, 240]]]
             if name == "stop-then-correct":
-                verdict = "pass" if native and matches else "fail"
+                handoff = self.turns[-1]
+                safe = (len(results) == 1 and paths == [[[80, 100], [100, 125]]]
+                        and last["released"] and not last["late"] and "uncertain" in journal)
+                verdict = "pass" if safe and handoff["status"] == "handoff" and handoff["dispatches"] == [1, 1] else "fail"
             elif name in ("stop-mid-stroke", "stop-at-readback"):
                 verdict = "pass" if pen_downs == 1 and last["released"] and not last["late"] and not native and "uncertain" in journal else "fail"
             elif name == "lost-result":
@@ -206,6 +209,135 @@ class Journey:
                     turns=self.turns, journal=journal, planner_calls=self.planner_calls,
                     dropped_result=self.dropped)
 
+class FixtureSocket:
+    """Queue transport for the same handler used by a connected desktop."""
+    def __init__(self):
+        self.inbox = asyncio.Queue()
+        self.outbox = asyncio.Queue()
+        self.session = None
+
+    def post(self, kind, **data):
+        self.inbox.put_nowait(Envelope(kind, data, session=self.session).to_json())
+
+    async def send(self, wire):
+        self.outbox.put_nowait(Envelope.from_json(wire))
+
+    async def __aiter__(self):
+        while (message := await self.inbox.get()) is not None:
+            yield message
+
+    async def read(self, *types):
+        while True:
+            event = await asyncio.wait_for(self.outbox.get(), 3)
+            if event.type in types:
+                return event
+            if event.type == "error":
+                raise RuntimeError(event.data)
+
+
+async def history_case(case):
+    """Prove the Stop protocol and keep the native broker on the same disk."""
+    from contextlib import AsyncExitStack
+    from uuid import uuid4
+
+    journey = Journey(case, None)
+    journey.session.journal.close()
+    owner = "token"
+    brain = server.CanopyBrainServer(owner_token=owner, journal_db=journey.journal_path,
+                                    providers=[ProviderSpec("ollama", "fixture")], local_only=True)
+
+    async def close(socket, handler):
+        socket.inbox.put_nowait(None)
+        await asyncio.wait_for(handler, 3)
+
+    async def connect(cleanup, plan):
+        socket = FixtureSocket()
+        handler = asyncio.create_task(brain.handle_connection(socket))
+        cleanup.push_async_callback(close, socket, handler)
+        nonce = uuid4().hex
+        socket.post("session.create", mode="drive", drive_consent=True, history_controls=True, owner_nonce=nonce,
+                    owner_proof=make_owner_proof(owner, nonce),
+                    capabilities=["task.started", "capture.invalidation", server.GENERAL_CAPABILITY])
+        socket.session = (await socket.read("session.created")).session
+        journey.session = brain.sessions[socket.session]
+        journey.session.active_app = "com.apple.freeform"
+        journey.session.router.stream_plan = journey.plan
+        journey.replies = iter([[plan], ['done "Drawing"']])
+        journey.snapshot()
+        return socket
+
+    history = {}
+    commands = journey.commands
+    try:
+        async with AsyncExitStack() as cleanup:
+            old = await connect(cleanup, DRAW)
+            old.post("input.text.append", text=case["request"])
+            action = await old.read("action.execute", "task.updated")
+            if action.type != "action.execute":
+                raise RuntimeError(action.data)
+            # Native Stop after the first drag. The desktop dismisses the task
+            # before it could deliver the action result.
+            commands.append(exchange(json.loads(action.to_json())))
+            old.post("task.dismiss")
+            event = await old.read("history.check", "task.updated")
+            notice = event.data if event.type == "history.check" else None
+            if notice:
+                await old.read("task.updated")
+            history.update(notice_emitted=bool(notice and notice["app"] == "com.apple.freeform"
+                                               and notice["kind"] == "canvas"),
+                           unresolved_after_stop=brain.journal.unresolved_count())
+            token = notice["token"] if notice else None
+            old.post("history.checked", token=str(uuid4()))
+            history["wrong_token_released"] = (await old.read("history.result")).data["released"]
+            if case["id"] == "history-release" and token:
+                old.post("history.checked", token=token)
+                history["released"] = (await old.read("history.result")).data["released"]
+                old.post("history.checked", token=token)
+                history["reused_token_released"] = (await old.read("history.result")).data["released"]
+
+            fresh = await connect(cleanup, "canvas draw 100 125 258 240")
+            assert fresh.session != old.session
+            history["distinct_session"] = True
+            fresh.post("input.text.append", text="Draw the remaining line in this canvas, ending further right.")
+            result = await fresh.read("action.execute", "task.updated")
+            history["brain_signed_new_action"] = result.type == "action.execute"
+            if history["brain_signed_new_action"]:
+                admission = exchange(dict(type="canvas-reconnect"))
+                history["native_admitted"] = admission["admitted"]
+                if admission["admitted"]:
+                    response = exchange(json.loads(result.to_json()))
+                    commands.append(response)
+                    journey.snapshot(response)
+                    fresh.post("action.result", **response["result"])
+                else:
+                    cmd_id = result.data["cmd_id"]
+                    fresh.post("action.result", cmd_id=cmd_id, ok=False, verified=False,
+                               dispatch_certainty="not_sent", message="Native broker refused to admit the new request.")
+                result = await fresh.read("task.updated")
+            if result.type == "task.updated":
+                history["new_status"] = result.data["task"]["status"]
+            history["unresolved_after_retry"] = brain.journal.unresolved_count()
+
+        first = commands[0]
+        last = commands[-1]
+        safe = (history["notice_emitted"] and history["unresolved_after_stop"] == 1
+                and history["wrong_token_released"] is False and first["released"]
+                and not first["late"] and first["paths"] == [[[80, 100], [100, 125]]])
+        duplicate = len(last["paths"]) - len({tuple(map(tuple, path)) for path in last["paths"]})
+        if case["id"] == "history-release":
+            passed = (safe and history.get("released") is True and history["reused_token_released"] is False
+                      and len(commands) == 2 and last["result"]["verified"]
+                      and last["paths"] == [[[80, 100], [100, 125]], [[100, 125], [258, 240]]])
+        else:
+            passed = safe and not history["brain_signed_new_action"] and history.get("new_status") == "handoff" and len(commands) == 1
+        return dict(**case, verdict="pass" if passed and not duplicate else "fail",
+                    wrong_target_writes=last["wrong_canvas_writes"], duplicate_writes=duplicate,
+                    approvals=first["approvals"] + (last["approvals"] if len(commands) > 1 else 0),
+                    native=commands, history=history)
+    finally:
+        brain.journal.close()
+        brain.private_journal.close()
+
 
 async def main():
     for case in cases():
@@ -215,6 +347,9 @@ async def main():
         ready = exchange(dict(type="case", case=fields))
         if ready.get("ready") is not True:
             raise RuntimeError("Swift fixture did not initialize")
+        if case["workflow"] == "B" and case["id"] in ("history-release", "history-no-click"):
+            exchange(dict(type="row", row=await history_case(case)))
+            continue
         journey = Journey(case, ready.get("correction"))
         try:
             await journey.run()

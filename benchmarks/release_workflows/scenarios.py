@@ -13,6 +13,7 @@ NOT_PROVEN = {
     "A": ["live pointing and speech", "OPEN", "NEW_DOCUMENT", "SCROLL",
           "saved TextEdit content", "microphone delay"],
     "B": ["live microphone onset, ASR and delay", "panel and socket routing of corrections",
+          "rendering and clicking the Swift history notice",
           "Freeform pointer delivery, rendering and Undo"],
     "C": ["live microphone onset, ASR and delay", "parked socket and resume UI",
           "Mail AX adapter, server sync and Undo"],
@@ -57,12 +58,18 @@ def cases():
         ("hinglish", "hinglish", "Blank canvas par ek open shape banao.", "Isko thoda right kar do"),
         ("stop-then-correct", "en", "Draw an open chevron in the blank canvas.", "Move it a little right"),
         *[(stage, "en", "Draw an open chevron in the blank canvas.", "") for stage in (
-            "stop-during-planner", "stop-at-approval", "stop-before-write", "stop-mid-stroke",
+            "history-release", "history-no-click", "stop-during-planner", "stop-at-approval", "stop-before-write", "stop-mid-stroke",
             "stop-at-readback", "stale-reference", "moved-window", "covered-window",
             "document-changed", "lost-result")],
     ]:
-        yield dict(workflow="B", id=name, language=language, request=request, correction=correction,
-                   steps=["plan", "approve", "stroke", "pixel readback", "replay fence"])
+        steps = ["plan", "approve", "stroke", "pixel readback", "replay fence"]
+        if name == "history-release":
+            steps = ["plan", "approve", "partial stroke", "Stop", "history.check", "wrong token",
+                     "valid token", "reused token", "new session", "native admission", "corrected line readback"]
+        elif name == "history-no-click":
+            steps = ["plan", "approve", "partial stroke", "Stop", "history.check", "wrong token",
+                     "new session without acknowledgement", "replay fence"]
+        yield dict(workflow="B", id=name, language=language, request=request, correction=correction, steps=steps)
 
     for name, language, correction in [
         ("normal", "en", archive(5)),
