@@ -10,11 +10,27 @@ struct TimedPointingTests {
     private let second = VoicePointer(point: CGPoint(x: 90, y: 33), display: 4, window: 5, pid: 6)
 
     private func take() -> VoiceTake {
-        var take = VoiceTake(id: UUID())
-        for index in 0...20 {
+        var take = VoiceTake(id: UUID(), baseline: first, at: 100)
+        for index in 1...20 {
             take.sample(index < 8 ? first : second, at: 100 + Double(index) / 20)
         }
         return take
+    }
+
+    @Test func zeroOffsetWithDelayedSampling() {
+        var recording = VoiceTake(id: UUID(), baseline: first, at: 99.99)
+        for index in 0...17 {
+            recording.sample(first, at: 100.02 + Double(index) / 20)
+        }
+        recording.revise("that", origin: 100, segments: [.init(text: "that", start: 0, end: 0.9)])
+        #expect(VoiceHint("that", take: recording)?.points == [first])
+    }
+
+    @Test func betweenSamplesCannotUseEarlierPoint() {
+        var recording = VoiceTake(id: UUID(), baseline: first, at: 100)
+        recording.sample(second, at: 100.05)
+        recording.revise("that", origin: 100, segments: [.init(text: "that", start: 0.01, end: 0.04)])
+        #expect(VoiceHint("that", take: recording)?.points == nil)
     }
 
     @Test func whisperOffsets() throws {

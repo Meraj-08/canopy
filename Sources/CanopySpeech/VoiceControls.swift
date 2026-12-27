@@ -379,8 +379,14 @@ package final class VoiceSession: ObservableObject {
     /// Non-nil only inside the synchronous, reviewed draft callback.
     package private(set) var deliveringTake: VoiceTake?
 
+    private func startCapture(_ engine: AVAudioEngine, token: UUID) throws {
+        // A segment can begin at the first buffer, before the sampling task runs.
+        let baseline = VoicePointer.current()
+        take = VoiceTake(id: token, baseline: baseline, at: AVAudioTime.seconds(forHostTime: mach_absolute_time()))
+        try engine.start()
+    }
+
     private func beginSampling(_ token: UUID) {
-        take = VoiceTake(id: token)
         sampling = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.state.id == token, self.state.phase == .recording else { return }
@@ -601,7 +607,7 @@ package final class VoiceSession: ObservableObject {
                                                         attributes: [.posixPermissions: 0o700])
                 directory = dir
                 let fileURL = dir.appendingPathComponent("command.wav")
-                try beginWhisperEngineRecording(to: fileURL, deviceID: selectedDeviceID)
+                try beginWhisperEngineRecording(to: fileURL, token: token, deviceID: selectedDeviceID)
             }
             guard state.advance(token) else { return fail("Could not start the microphone.") }
             beginSampling(token)
@@ -645,7 +651,7 @@ package final class VoiceSession: ObservableObject {
         let message: String
     }
 
-    private func beginWhisperEngineRecording(to url: URL, deviceID: AudioDeviceID?) throws {
+    private func beginWhisperEngineRecording(to url: URL, token: UUID, deviceID: AudioDeviceID?) throws {
         let engine = AVAudioEngine()
         if let deviceID, !VoiceInputDeviceMonitor.bindInputDevice(deviceID, to: engine) {
             throw MicrophoneBindingError(message: VoiceInputDeviceMonitor.bindingFailedMessage)
@@ -687,7 +693,7 @@ package final class VoiceSession: ObservableObject {
         streamingMicrophone = microphone
         recordingFile = file
         audioConverter = converter
-        try engine.start()
+        try startCapture(engine, token: token)
     }
 
     private func beginStreaming(_ recognizer: SFSpeechRecognizer, token: UUID, deviceID: AudioDeviceID? = nil) throws {
@@ -738,7 +744,7 @@ package final class VoiceSession: ObservableObject {
                 }
             }
         }
-        try engine.start()
+        try startCapture(engine, token: token)
     }
 
     private func stopStreamingCapture() {

@@ -64,7 +64,10 @@ package struct VoiceTake {
     package private(set) var segments: [VoiceSegment] = []
     private var history: [(time: TimeInterval, pointer: VoicePointer?)] = []
 
-    package init(id: UUID) { self.id = id }
+    package init(id: UUID, baseline: VoicePointer?, at time: TimeInterval) {
+        self.id = id
+        sample(baseline, at: time)
+    }
 
     package mutating func revise(_ text: String, origin: TimeInterval?, segments: [VoiceSegment]) {
         self.text = text
@@ -93,6 +96,7 @@ package struct VoiceTake {
                   hypot(p.point.x - anchor.point.x, p.point.y - anchor.point.y) <= 4 else { return nil }
             previous = sample.time
         }
-        return end - previous <= 0.12 ? anchor : nil
+        // Tail tolerance cannot substitute for an observation inside the cue.
+        return previous >= start && end - previous <= 0.12 ? anchor : nil
     }
 }
