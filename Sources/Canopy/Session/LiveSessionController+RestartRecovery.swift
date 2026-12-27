@@ -8,14 +8,23 @@ struct RestartRecoveryChoice: Identifiable, Equatable {
 
     static func discover(in entries: [ConversationEntry], reopened: Set<UUID>, now: Date) -> [Self] {
         var laterGoals = Set<String>()
+        var laterArchives = Set<TaskFollowUp.MailArchiveIdentity>()
         var choices: [Self] = []
         for entry in entries.reversed() {
             let superseded = !laterGoals.insert(entry.goal).inserted
+            if entry.status == .completed, entry.updatedAt <= now,
+               let last = entry.steps.last, last.summary == "Mail Archive", last.timestamp <= now,
+               entry.steps.allSatisfy({ $0.verification == .verified }),
+               let archive = TaskFollowUp.MailArchiveIdentity(entry) {
+                laterArchives.insert(archive)
+            }
             guard !superseded, reopened.contains(entry.id), entry.status == .interrupted,
                   entry.mode == BrainExecutionMode.drive.rawValue || entry.mode == BrainExecutionMode.background.rawValue,
                   entry.steps.allSatisfy({ $0.verification == .verified }),
                   !entry.goal.contains("[redacted]"), RequestGuard.allows(entry.goal)
             else { continue }
+            if !laterArchives.isEmpty, let archive = TaskFollowUp.MailArchiveIdentity(entry),
+               laterArchives.contains(archive) { continue }
             // Reopening history can update the entry timestamp without verifying anything.
             guard let lastVerified = entry.steps.map(\.timestamp).max(), lastVerified <= now,
                   now.timeIntervalSince(lastVerified) < 1_800,

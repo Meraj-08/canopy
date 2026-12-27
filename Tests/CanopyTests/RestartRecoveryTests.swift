@@ -6,12 +6,14 @@ import Testing
 
 @MainActor
 struct RestartRecoveryTests {
-    @Test func completedArchiveNeverRepeatsAfterRestart() throws {
+    @Test(arguments: ["newest 5", "newest 5.", "latest 05."])
+    func completedArchiveNeverRepeatsAfterRestart(retention: String) throws {
         let fixture = Fixture()
         defer { fixture.cleanup() }
         let before = fixture.open()
         try fixture.record(fixture.archiveGoal, in: before)
-        try fixture.record(fixture.archiveGoal, in: before, status: .completed)
+        let retry = fixture.archiveGoal.replacingOccurrences(of: "newest 5", with: retention)
+        try fixture.record(retry, in: before, status: .completed)
         before.close()
 
         let store = fixture.open()
@@ -25,6 +27,30 @@ struct RestartRecoveryTests {
         try #require(fixture.submit("Resume", to: live))
         #expect(live.restartRecoveryOffer == nil && live.draft.text.isEmpty)
         #expect(!live.isRunning && live.grant == nil && live.connection == nil && live.pausedTask == nil)
+    }
+
+    @Test func differentArchiveScopesAndUnverifiedCompletionsLeaveAnOffer() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanup() }
+        let before = fixture.open()
+        try fixture.record(fixture.archiveGoal + ".", in: before, status: .completed)
+        let interrupted = try fixture.record(fixture.archiveGoal, in: before)
+        for retry in [
+            fixture.archiveGoal(for: "failed PR"),
+            fixture.archiveGoal.replacingOccurrences(of: #""Inbox""#, with: #""Other Inbox""#),
+            fixture.archiveGoal.replacingOccurrences(of: #""Fixture""#, with: #""Other Account""#),
+            fixture.archiveGoal.replacingOccurrences(of: "newest 5", with: "newest 4")
+        ] {
+            try fixture.record(retry, in: before, status: .completed)
+        }
+        try fixture.record(fixture.archiveGoal + ".", in: before, status: .completed, verification: .uncertain)
+        try fixture.record(fixture.archiveGoal + ".", in: before, status: .completed, step: "Mail Prepare")
+        before.close()
+
+        let live = fixture.session(fixture.open())
+        try #require(fixture.submit("Continue", to: live))
+        #expect(live.restartRecoveryOffer?.choices.map(\.id) == [interrupted])
+        #expect(live.draft.text.isEmpty && !live.isRunning && live.grant == nil && live.connection == nil)
     }
 
     @Test func interruptedArchiveOffersReviewAndDeclineWithoutStartingWork() throws {
