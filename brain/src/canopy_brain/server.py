@@ -37,6 +37,7 @@ from .capture.vision import VISION_CAPABILITY, VisualMemory
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
                        GENERAL_STEPS, MANIPULATION_STEPS, MANIPULATION_IMAGE_STEPS, MANIPULATION_HANDOFF_STEPS,
                        MAX_INK_TEXT, REVIEWED_GESTURES, parse_command)
+from .pointing import run_pointing
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt, task_steps
@@ -1376,7 +1377,7 @@ class BrainSession:
                     "TextEdit select then bold selection", "TextEdit scroll then bold selection",
                 }) or (
                 task.resumed and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)))
-            if repeated or needs_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
+            if provider_name == "local:pointing" or repeated or needs_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
                             and not defer_return_to_mac):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})
@@ -2633,6 +2634,8 @@ class CanopyBrainServer:
                         and integration_mode == "canopy_uses_planner" and data.get("confirmations") is True):
                     session.visual_review = True
                     reply["capabilities"].append("visual.review.v1")
+                    if "pointing.v1" in requested:
+                        reply["capabilities"].append("pointing.v1")
                 session.permits = PermitIssuer(secret=key)
                 session.desktop = DesktopDispatch(session.session_id, websocket.send, self.action_timeout)
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
@@ -2854,7 +2857,7 @@ class CanopyBrainServer:
         async def notes_bypassed():
             await emit("task.app_notes.bypassed", {})
 
-        async def run(text: str | None, *, reply_id=None, resuming=False, saved=None, app_notes: AppNotes | None = None,
+        async def run(text: str | None, *, pointing=None, reply_id=None, resuming=False, saved=None, app_notes: AppNotes | None = None,
                       app_notes_rejected=False, speech_start_ns: int | None = None,
                       preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             nonlocal last_active_model
@@ -2878,7 +2881,10 @@ class CanopyBrainServer:
                 else:
                     observation, revision = session.observation_id, session.guidance_revision
                     session.guidance_revision = None
-                    if resuming:
+                    if pointing is not None:
+                        task = TaskRecord(task_id=f"task_{uuid.uuid4().hex[:8]}", text=text, mode=session.mode.value)
+                        outcome = await run_pointing(session, task, pointing)
+                    elif resuming:
                         outcome = await session.resume_task(saved, text)
                     else:
                         with task_app_notes(app_notes):
@@ -4150,6 +4156,14 @@ class CanopyBrainServer:
                                                      "message": "Could not read the paused task. Reconnect to revoke it."})
                                 return
                             worker = asyncio.create_task(run(correction or text, resuming=True, saved=saved))
+                    elif "pointing" in env.data:
+                        if (env.session != session.session_id or not task_events or "pointing.v1" not in reply["capabilities"]
+                                or set(env.data) != {"text", "pointing"} or current_lesson or session.stopped
+                                or is_urgent_stop(text) or session.privacy.scrub_request(text)[1]
+                                or (worker and not worker.done())):
+                            await emit("error", {"code": "invalid_point", "message": "Point again in the shared window."})
+                        else:
+                            worker = asyncio.create_task(run(text, pointing=env.data["pointing"] or {}))
                     elif current_lesson and is_urgent_stop(text):
                         await shutdown("task.dismiss")
                     else:

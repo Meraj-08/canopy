@@ -1,4 +1,5 @@
 import AppKit
+import CanopySpeech
 import Foundation
 import Testing
 @testable import Canopy
@@ -123,6 +124,16 @@ extension ParagraphHandoffTests {
         #expect(!first.contains(handoff.reference))
         #expect(handoff.wireRequest == "type " + handoff.reference)
         session.paragraph = handoff
+        let point = VoicePointer(point: CGPoint(x: 10, y: 12), display: 3, window: 8, pid: target.pid)
+        var take = VoiceTake(id: UUID(), baseline: point, at: 0)
+        take.sample(point, at: 0.08)
+        let text = "Take this paragraph and put it in a new document"
+        take.revise(text, origin: 0, segments: [.init(text: text, start: 0.02, end: 0.10)])
+        session.draft.reviewShortcut(text, take: take)
+        #expect(session.draft.spokenRequest?.points?.map(\.point) == [point.point])
+        session.pendingSpokenPoints = [.init(point: point.point, pid: target.pid, window: 8, display: 3,
+                                             identity: nil, expires: .now + .seconds(30))]
+        #expect(session.draft.voiceHint != nil)
         switch reason {
         case "private": session.conversations.setPrivate(true)
         case "task":
@@ -135,6 +146,8 @@ extension ParagraphHandoffTests {
         default:
             #expect(session.submitCommand(reason, mode: .drive, notes: nil, typed: true))
         }
+        #expect(session.pendingSpokenPoints == nil)
+        #expect(session.draft.voiceHint == nil)
         #expect(session.paragraph == nil)
         #expect(!handoff.transfer.ready)
         #expect(session.connection == nil)
@@ -190,6 +203,29 @@ extension ParagraphHandoffTests {
         for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             let data = try Data(contentsOf: file)
             #expect(data.range(of: Data(source.text.utf8)) == nil)
+        }
+    }
+}
+
+extension ParagraphHandoffTests {
+    @MainActor @Test func timedTransferUsesOneSourceAndNeverFallsBackToAGesture() throws {
+        let point = VoicePointer(point: CGPoint(x: 30, y: 40), display: 1, window: 8, pid: 120001)
+        for text in ["Take this paragraph and put it in a new document",
+                     "इस पैराग्राफ को नए दस्तावेज़ में डालो", "Is paragraph ko naye document mein daalo"] {
+            let draft = GoalDraft()
+            var take = VoiceTake(id: UUID(), baseline: point, at: 0)
+            take.sample(point, at: 0.08)
+            take.revise(text, origin: 0, segments: [.init(text: text, start: 0.02, end: 0.10)])
+            draft.reviewShortcut(text, take: take)
+            let request = try #require(draft.spokenRequest)
+            #expect(request.route == .paragraphSource)
+            #expect(request.points?.map(\.point) == [point.point])
+            _ = draft.voiceHints.current(at: .now + .seconds(31))
+            #expect(draft.spokenRequest?.route == .paragraphSource)
+            #expect(draft.spokenRequest?.points == nil)
+        }
+        for text in ["click that", "move this here"] {
+            #expect(SpokenRequest(text: text, hint: nil)?.route == .gesture)
         }
     }
 }

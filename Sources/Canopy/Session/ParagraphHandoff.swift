@@ -110,7 +110,9 @@ final class ParagraphHandoff {
 }
 
 extension LiveSessionController {
-    func clearParagraph() {
+    func clearParagraphAndPoints() {
+        pendingSpokenPoints = nil
+        draft.voiceHints.stage(nil, pendingReview: false)
         paragraph?.expiry?.cancel()
         paragraph?.transfer.cancel()
         paragraph = nil
@@ -137,7 +139,7 @@ extension LiveSessionController {
             lesson == nil && lessonResume == nil && pausedTask == nil && hudVisible != false
     }
 
-    func handleParagraph(_ intent: ParagraphIntent, request: String) -> Bool {
+    func handleParagraph(_ intent: ParagraphIntent, request: String, cue: SpokenPoint? = nil) -> Bool {
         guard paragraphAllowed else {
             if paragraph != nil { emergencyStop() }
             statusLine = "Use local Act with confirmations and stop sharing first."
@@ -176,10 +178,10 @@ extension LiveSessionController {
         if intent == .new {
             guard !isRunning, !nativeActionPending, grant == nil, currentTurn == nil,
                   canBeginTyped(), !reviewUnresolvedDriveIntent() else { return false }
-            clearParagraph()
+            clearParagraphAndPoints()
             guard let target = foreground(), canStart(.drive, target: target),
-                  let source = ParagraphSource.capture(target) else {
-                statusLine = "Select a short paragraph in Notes or TextEdit."
+                  let source = ParagraphSource.capture(target, cue: cue) else {
+                statusLine = cue == nil ? "Select a short paragraph in Notes or TextEdit." : Self.pointAgain
                 return false
             }
             return startParagraph(ParagraphHandoff(source: source, request: request), target: target, new: true)
@@ -220,12 +222,12 @@ extension LiveSessionController {
 
     private func chooseDocument(_ handoff: ParagraphHandoff, excluding previous: AXUIElement?, explicit: Bool) -> Bool {
         if reviewUnresolvedDriveIntent() {
-            clearParagraph()
+            clearParagraphAndPoints()
             return false
         }
         guard paragraphAllowed, handoff.transfer.ready, !isRunning, !nativeActionPending,
               canBeginTyped(), let documents = ParagraphDocuments.observe() else {
-            clearParagraph()
+            clearParagraphAndPoints()
             statusLine = "I couldn’t check the documents. Select the paragraph again."
             return false
         }
@@ -283,7 +285,7 @@ extension LiveSessionController {
         taskSteps = []
         progressConversation = conversations.selectedID
         progressPrivate = conversations.isPrivate
-        start(goal, mode: .drive, target: target, notes: nil, typed: true)
+        start(goal, mode: .drive, target: target, notes: nil, typed: !draft.reviewingVoice)
         return true
     }
 }

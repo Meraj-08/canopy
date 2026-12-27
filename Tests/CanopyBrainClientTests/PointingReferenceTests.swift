@@ -57,6 +57,122 @@ struct PointingReferenceTests {
         }, output)
     }
 
+    @Test(arguments: [1, 2])
+    func signedPressConsumesOnlyConfirmedTarget(_ supplied: Int) async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let broker = try ExecutionBroker(directory: folder)
+        guard case .accepted(let grant) = try broker.admit(caller: "fixture", request: "1", body: "click that")
+        else { throw ExecutionBroker.Failure.unavailable }
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let executor = DesktopActionExecutor(ownerToken: "token", authority: authority)
+        executor.isolatedBroker = broker
+        executor.generalActions = true
+        executor.generalConsent = { true }
+        executor.confirmAction = { _, _ in false }
+        let stream = window.stream()
+        defer { stream.close() }
+        let pinned = try #require(stream.pin(scope))
+        let output = stream.makeOutput(for: pinned)
+        stream.deliver(from: output, scope: pinned)
+        let frame = CapturedObservationFrame(seq: 1, jpeg: Data([1]), captureGeneration: stream.currentGeneration,
+            scope: pinned, sample: Array(repeating: 1, count: 256))
+        try #require(output.cache.publishStill(frame))
+        let item = control()
+        let observation = scan([item, control(2, "Other", x: 101)])
+        executor.syntheticWindow = .init(target: window.target, scope: pinned, observation: observation)
+        var presses = 0
+        executor.syntheticWindow?.press = { _ in presses += 1; return .success("Synthetic press") }
+        _ = executor.observe(mediaRequirement: .imageRequired)
+        executor.bindVisualFrame(frame, stream: stream)
+        let hint = SpokenPoint(point: CGPoint(x: 99, y: 50), pid: 42, window: window.id, display: 1,
+                               identity: .fixture(item), expires: .now + .seconds(12))
+        let choice = try #require(executor.clarification(for: hint))
+        #expect(choice.name == "Card" && choice.canConfirm)
+        #expect(throws: TargetRefusal.ambiguous) { try executor.bindSpoken([hint], grantID: grant.id) }
+        let binding = try executor.bindSpoken([hint], grantID: grant.id, confirmed: [0: choice])
+        let unreviewed = try NativeGateTests().signed("click", args: [:], bundle: scope.bundle, element: 1)
+        #expect(!executor.acceptsSpoken(unreviewed))
+        let action = try NativeGateTests().signed("click", args: ["review": "required", "button": "left", "count": 1],
+            bundle: scope.bundle, bound: true, element: supplied, generation: binding.revision.generation,
+            window: window.id, display: 1)
+        let result = await executor.execute(action, sessionID: "ss", mode: .drive, grant: grant)
+        #expect(result.verified == (supplied == 1))
+        #expect(presses == (supplied == 1 ? 1 : 0))
+        #expect(!executor.acceptsSpoken(action))
+        guard supplied == 2 else { return }
+        let next = try NativeGateTests().signed("click", args: ["review": "required", "button": "left", "count": 1],
+            bundle: scope.bundle, bound: true, id: "next", element: 1, generation: binding.revision.generation,
+            window: window.id, display: 1)
+        let retry = await executor.execute(next, sessionID: "ss", mode: .drive, grant: grant)
+        #expect(!retry.verified && presses == 0)
+        broker.finish(grant)
+        guard case .accepted(let live) = try broker.admit(caller: "fixture", request: "2", body: "live turn")
+        else { throw ExecutionBroker.Failure.unavailable }
+        let fresh = await executor.execute(next, sessionID: "ss", mode: .drive, grant: live)
+        #expect(fresh.verified && presses == 1)
+    }
+
+    @Test func submittedVoicePointsRequireOriginalIdentityAndSignedOrder() throws {
+        try exercise { executor, bind, _ in
+            let original = scan([control(), drop])
+            _ = try bind(original)
+            func hint(_ point: CGPoint, _ item: AXElementSnapshot, windowID: UInt32 = 15) -> SpokenPoint {
+                SpokenPoint(point: point, pid: 42, window: windowID, display: 1,
+                    identity: .fixture(item), expires: .now + .seconds(10))
+            }
+            let source = hint(start, control()), destination = hint(end, drop)
+            for invalid in [
+                SpokenPoint(point: start, pid: 42, window: 15, display: 2, identity: .fixture(control()), expires: .now + .seconds(1)),
+                SpokenPoint(point: start, pid: 42, window: 15, display: 1, identity: .fixture(control()), expires: .now - .seconds(1)),
+                SpokenPoint(point: start, pid: getpid(), window: 15, display: 1, identity: nil, expires: .now + .seconds(1))
+            ] {
+                #expect(throws: TargetRefusal.self) { try executor.bindSpoken([invalid], grantID: id) }
+            }
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([hint(start, control(), windowID: 77)], grantID: id) }
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([hint(start, control(4))], grantID: id) }
+            executor.syntheticWindow?.hitTest = { _, _ in false }
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([source], grantID: id) }
+            executor.syntheticWindow?.hitTest = nil
+            _ = try bind(scan([control(x: 25), drop]))
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([source], grantID: id) }
+            _ = try bind(scan([control(), control(3, "Card", x: 140)]))
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([source], grantID: id) }
+            _ = try bind(original)
+            let pair = try executor.bindSpoken([source, destination], grantID: id)
+            #expect(pair.refs == [1, 2])
+            let p = pair.pixels
+            func move(_ start: String, _ end: String) throws -> DesktopAction {
+                try JSONDecoder().decode(DesktopAction.self, from: Data("""
+                {"cmd_id":"1","kind":"reviewed_drag","args":{"x":\(p[0]),"y":\(p[1]),"dx":\(p[2]),"dy":\(p[3]),
+                 "target":"\(start)","expect":"\(end)"}}
+                """.utf8))
+            }
+            #expect(executor.acceptsSpoken(try move("Card", "Tray")))
+            #expect(!executor.acceptsSpoken(try move("Tray", "Card")))
+            #expect(!executor.acceptsSpoken(try action("click", ref: 2)))
+            executor.clearReferences()
+            _ = try bind(original)
+            let single = try executor.bindSpoken([source], grantID: id)
+            #expect(single.refs == [1])
+            #expect(!executor.acceptsSpoken(try action("click", ref: 2)))
+            #expect(executor.acceptsSpoken(try action("click", ref: 1)))
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([hint(start, control(4))], grantID: id) }
+            #expect(!executor.acceptsSpoken(try action("click", ref: 1)))
+            _ = try executor.bindSpoken([source], grantID: id)
+            gate.received(.taskUpdated(status: "stopped", summary: ""))
+            #expect(!executor.acceptsSpoken(try action("click", ref: 1)))
+        }
+    }
+
+    private func action(_ kind: String, ref: Int) throws -> DesktopAction {
+        try JSONDecoder().decode(DesktopAction.self, from: Data("""
+        {"cmd_id":"1","kind":"\(kind)","element":\(ref),"args":{"review":"required"}}
+        """.utf8))
+    }
+
     @Test func taskResetAndCaptureHoldRetirePointsAndQueuedEvents() throws {
         try exercise { executor, bind, _ in
             let clean = scan([control()])

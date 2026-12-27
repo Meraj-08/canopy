@@ -86,7 +86,7 @@ package struct ParagraphSource {
 
     package var reorder: NSRange? = nil
 
-    package static func capture(_ target: DesktopTarget, reorder: Bool = false) -> Self? {
+    package static func capture(_ target: DesktopTarget, reorder: Bool = false, cue: SpokenPoint? = nil) -> Self? {
         guard ["com.apple.Notes", "com.apple.TextEdit"].contains(target.bundle),
               CapturePrivacyFilter().allowsWindow(bundleID: target.bundle),
               AppleSignature.matches(pid: target.pid, bundle: target.bundle),
@@ -98,6 +98,18 @@ package struct ParagraphSource {
               field.string(kAXRoleAttribute) == kAXTextAreaRole, !field.protectedParagraphField,
               field.element(kAXWindowAttribute) == window, let range = field.selectedRange,
               range.location >= 0, range.length >= 0 else { return nil }
+        // A recorded cue must still hit the same focused editor, not just the
+        // same app. Never replace missing evidence with the current mouse.
+        if let cue {
+            guard !reorder, cue.expires > .now, cue.pid == target.pid,
+                  let scope = WindowCaptureScope.focused(pid: target.pid, bundle: target.bundle, observedWindow: window),
+                  scope.display?.id == cue.display,
+                  VerifiedTarget.frontWindowID(pid: target.pid, bounds: scope.bounds) == cue.window,
+                  let identity = cue.identity, SpokenPoint.Identity.capture(cue.point, in: target) == identity,
+                  case let .control(control, _, _, _, _, _) = identity, control == field,
+                  let hit = field.character(at: cue.point), hit.length > 0,
+                  range.length == 0 || NSLocationInRange(hit.location, range) else { return nil }
+        }
         let text: String
         if reorder {
             guard target.bundle == "com.apple.TextEdit", let value = field.editorText,
@@ -109,7 +121,7 @@ package struct ParagraphSource {
             text = selected
         } else {
             // Only a direct hit on the focused field can supply a pointed paragraph.
-            guard let point = CGEvent(source: nil)?.location else { return nil }
+            guard let point = cue?.point ?? CGEvent(source: nil)?.location else { return nil }
             var hit: AXUIElement?
             guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),
                     Float(point.x), Float(point.y), &hit) == .success, hit == field,
@@ -120,7 +132,8 @@ package struct ParagraphSource {
             text = string.substring(with: string.paragraphRange(for: character)).trimmingCharacters(in: .newlines)
         }
         let title = window.string(kAXTitleAttribute)
-        guard !field.protectedParagraphField, reorder || ParagraphTransfer.accepts(text, protected: false),
+        guard cue.map({ $0.expires > .now }) ?? true,
+              !field.protectedParagraphField, reorder || ParagraphTransfer.accepts(text, protected: false),
               WindowCaptureScope.allowsText(title), field.selectedRange == range,
               root.element(kAXFocusedUIElementAttribute) == field, DesktopTarget.foreground() == target else { return nil }
         let app = target.bundle == "com.apple.Notes" ? "Notes" : "TextEdit"

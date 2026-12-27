@@ -391,8 +391,125 @@ public final class DesktopActionExecutor {
         gestureAppearance = GestureAppearance(frame, revision: stream.currentLayoutRevision)
     }
 
+    // Invalidating a frame must never turn a restricted turn into an unrestricted one.
+    private var spokenGrantID: UUID?
+    private var spokenBinding: SpokenBinding?
+    private var executingSpoken: SpokenBinding?
+    private var resolvingSpoken: [SpokenPoint] = []
+
+    private var spokenHints: [SpokenPoint] {
+        executingSpoken?.hints ?? spokenBinding?.hints ?? resolvingSpoken
+    }
+
+    /// Rows are separate from the controls-only image scan. Only include rows
+    /// already released by readScreen, and re-read the touched row on every hit.
+    private func includingFinderRows(_ scan: DesktopObservation) -> DesktopObservation {
+        guard scan.bundleID == "com.apple.finder", !spokenHints.isEmpty, readsText,
+              readGate?.isConnected(to: self) == true else { return scan }
+        let rows = snapshots.values.filter { $0.role == kAXRowRole }.sorted { $0.ref < $1.ref }
+        return DesktopObservation(bundleID: scan.bundleID, elements: scan.elements + rows,
+                                  scopeID: scan.scopeID, scanStatus: scan.scanStatus, layer: scan.layer)
+    }
+
+    package func resetSpokenTurn() {
+        clearReferences()
+        spokenGrantID = nil
+    }
+
+    /// The four-point sampling tolerance may straddle two adjacent controls.
+    /// Only a unique, unchanged AX hit may be confirmed. Never select the nearest.
+    package func clarification(for hint: SpokenPoint) -> SpokenCandidate? {
+        guard let revision = referenceRevision, hint.expires > .now else { return nil }
+        let saved = resolvingSpoken
+        resolvingSpoken = [hint]
+        defer { resolvingSpoken = saved }
+        return try? withReferenceScan(revision) { _, scan, frame in
+            let scope = frame.scope
+            guard scope.pid == hint.pid, hint.window == scope.windowID, hint.display == scope.display?.id,
+                  scope.pid != getpid(), scan.layer == nil else { return nil }
+            let near = scan.elements.filter { $0.pointingBounds?.insetBy(dx: -4, dy: -4).contains(hint.point) == true }
+            let hits = near.filter { $0.pointingBounds?.contains(hint.point) == true }
+            guard let item = hits.first(where: { referenceHit($0.ref, at: hint.point) }),
+                  let rect = item.pointingBounds, scope.bounds.contains(rect),
+                  item.enabled, !item.secure, !item.label.isEmpty, item.label.count < 96,
+                  WindowCaptureScope.allowsText(item.label), !AXControlPolicy.humanCheck(in: item.label)
+            else { return nil }
+            let intact = hint.identity?.matches(item, scope: scope, handle: handles[item.ref], window: window) == true
+            let unique = (try? VerifiedTarget.reidentify(ref: item.ref, from: scan, in: scan,
+                originalScope: scope, currentScope: scope).get()) != nil && hits.count == 1
+            guard near.count > 1 || !intact || !unique else { return nil }
+            return SpokenCandidate(name: item.label, mark: rect, canConfirm: intact && unique)
+        }
+    }
+
+    package func bindSpoken(_ hints: [SpokenPoint], grantID: UUID,
+                            confirmed: [Int: SpokenCandidate] = [:]) throws -> SpokenBinding {
+        // A failed retry must also retire the prior proposal.
+        spokenBinding = nil
+        guard let revision = referenceRevision, let frame = visualFrame?.0,
+              (1...2).contains(hints.count), let expires = hints.map(\.expires).min(),
+              expires > .now else { throw TargetRefusal.staleFrame }
+        let scope = frame.scope
+        pointing = PointingHistory()
+        resolvingSpoken = hints
+        defer { pointing = PointingHistory(); resolvingSpoken = [] }
+        for (index, hint) in hints.enumerated() {
+            if let candidate = clarification(for: hint) {
+                guard candidate.canConfirm, confirmed[index] == candidate else { throw TargetRefusal.ambiguous }
+            }
+            guard hint.pid != getpid(), hint.pid == scope.pid, hint.window == scope.windowID,
+                  hint.display == scope.display?.id else { throw TargetRefusal.windowChanged }
+            // This is a new, local hit against the bound frame, never a backdated event.
+            try recordPoint(hint.point, at: .now, revision: revision)
+        }
+        let evidence = try resolveReference(hints.count == 1 ? .that : .moveItHere, at: .now, revision: revision)
+        let targets = [evidence.source] + (evidence.destination.map { [$0] } ?? [])
+        var pixels: [Int] = []
+        for (hint, target) in zip(hints, targets) {
+            guard let item = snapshots[target.ref] ?? lastObservation?.elements.first(where: { $0.ref == target.ref }),
+                  item.ambiguous != true, item.sameLabel == nil,
+                  hint.identity?.matches(item, scope: scope, handle: handles[item.ref], window: window) == true
+            else { throw TargetRefusal.replaced }
+            if hints.count == 2 {
+                let size = frame.imageSizePx
+                let x = (target.point.x - scope.bounds.minX) * size.width / scope.bounds.width
+                let y = (target.point.y - scope.bounds.minY) * size.height / scope.bounds.height
+                guard (0..<4096.0).contains(x), (0..<4096.0).contains(y),
+                      let mapped = scope.axPoint(fromImagePixel: CGPoint(x: floor(x), y: floor(y)), imageSizePx: size),
+                      referenceHit(item.ref, at: mapped) else { throw TargetRefusal.covered }
+                pixels += [Int(x), Int(y)]
+            }
+        }
+        guard referenceRevision == revision, expires > .now else { throw TargetRefusal.staleFrame }
+        let result = SpokenBinding(revision: revision, refs: targets.map(\.ref), pixels: pixels,
+                                   expires: expires, targets: targets, hints: hints)
+        spokenGrantID = grantID
+        spokenBinding = result
+        return result
+    }
+
+    func acceptsSpoken(_ action: DesktopAction) -> Bool {
+        guard let spokenBinding, spokenBinding.expires > .now else { return false }
+        return (try? withReferenceScan(spokenBinding.revision) { _, scan, _ in
+            spokenBinding.matches(action, scan: scan) &&
+                spokenBinding.targets.allSatisfy { referenceHit($0.ref, at: $0.point) }
+        }) == true
+    }
+
+    private func spokenTargetsCurrent() -> Bool {
+        guard let executingSpoken else { return true }
+        guard executingSpoken.expires > .now, let scope = boundScope else { return false }
+        return zip(executingSpoken.targets, executingSpoken.hints).allSatisfy { endpoint, hint in
+            guard let control = handles[endpoint.ref], let item = snapshots[endpoint.ref] else { return false }
+            return Self.recordedFrame(control) == item.frame && control.string(kAXRoleAttribute) == item.role &&
+                hint.identity?.matches(item, scope: scope, handle: control, window: window) == true &&
+                (item.role == kAXRowRole || label(control) == item.label) && referenceHit(item.ref, at: endpoint.point)
+        }
+    }
+
     /// Retire queued events as well as resolved points until the next observation.
     package func clearReferences() {
+        spokenBinding = nil
         referenceSession = nil
         pointing = PointingHistory()
     }
@@ -434,6 +551,16 @@ public final class DesktopActionExecutor {
         if let syntheticWindow { return syntheticWindow.hitTest?(ref, point) ?? true }
         #endif
         guard let element = handles[ref] else { return false }
+        if let item = snapshots[ref], item.role == kAXRowRole, !spokenHints.isEmpty {
+            guard readsText, readGate?.isConnected(to: self) == true, let window,
+                  element.element(kAXWindowAttribute) == window, element.bool(kAXEnabledAttribute) != false,
+                  Self.recordedFrame(element) == item.frame, currentName(element, role: item.role) == item.label,
+                  path(element, through: window) == ancestry[ref] else { return false }
+            return spokenHints.contains { hint in
+                guard let leaf = hint.identity?.leaf(in: element) else { return false }
+                return hit(leaf, point: point)
+            }
+        }
         return hit(element, point: point)
     }
 
@@ -454,7 +581,7 @@ public final class DesktopActionExecutor {
                   let fresh = currentControls(), !fresh.sensitive else { throw TargetRefusal.protectedContent }
             guard Self.describesSameControls(scan, fresh.observation) else { throw TargetRefusal.incompleteScan }
             var candidate = pointing
-            let result = try body(&candidate, scan, frame)
+            let result = try body(&candidate, includingFinderRows(scan), frame)
             guard stream.matches(frame, exactRevision: true), referenceRevision == revision else {
                 throw TargetRefusal.staleFrame
             }
@@ -2097,7 +2224,7 @@ public final class DesktopActionExecutor {
         case .file:
             guard let move, ready(),
                   case .success(let now) = preview.fileMove(window: window, passiveOverlayID: passiveOverlayID?()),
-                  now == move, move.current
+                  now == move, move.current, spokenTargetsCurrent()
             else { return .refused(FileMove.Problem.changed.message) }
             // A folder move is not a pointer or AX write. A notice is checked, then the image.
             if let refusal = FinalAuthorization.allow(hold: {
@@ -2200,6 +2327,15 @@ public final class DesktopActionExecutor {
               authority.beginCommand(revision: revision, expiresAt: permit.expiresAt) else {
             return .refused("Execution expired, busy or awaiting verification")
         }
+        if spokenGrantID == grant.id {
+            guard mode == .drive, let binding = spokenBinding, permit.frameSeq == Int(binding.revision.sequence),
+                  acceptsSpoken(action) else {
+                clearReferences()
+                return authority.endCommand(.refused("Point again in the shared window."))
+            }
+            executingSpoken = spokenBinding
+        }
+        defer { executingSpoken = nil }
         clearReferences()
         interruptedEdit = nil
         let sourceBundle = app?.bundleIdentifier ?? isolatedMailBundle ?? isolatedManipulation?.source?.identity.bundleID
@@ -2460,6 +2596,7 @@ public final class DesktopActionExecutor {
             else { return .refused("Stale, disabled or ambiguous AX reference", refresh: true) }
             let frame = AXTreeCrawler.frameAttribute(el) ?? .zero
             if old.frame != [frame.minX, frame.minY, frame.width, frame.height] {
+                guard executingSpoken == nil else { return .refused("Point again. The control moved.") }
                 let rescanned = rescanForReidentification(target: target, window: window, bundle: bundle)
                 let resolved = Self.resolveMovedControl(
                     ref: id,
@@ -3472,10 +3609,11 @@ public final class DesktopActionExecutor {
                 // After any approval and right before the last check and the press.
                 sameTwins = sameLabelUnchanged(snapshot.ref, bundle: context.bundle, window: window)
             },
-            ready: context.stillCurrent, requireVerification: !generalActions,
+            ready: context.stillCurrent, requireVerification: !generalActions || executingSpoken != nil,
             grounded: context.grounded,
             precommit: {
-                self.coverHold(control, role: role, observed: snapshot.frame, kind: action.kind,
+                guard self.spokenTargetsCurrent() else { return .refused("Point again. The control changed.") }
+                return self.coverHold(control, role: role, observed: snapshot.frame, kind: action.kind,
                                mode: context.mode, window: window)
             },
             write: {

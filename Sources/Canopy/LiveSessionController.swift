@@ -73,6 +73,7 @@ final class LiveSessionController: ObservableObject {
         }
     }
     let reviewedVoice = VoiceSession()
+    var pendingSpokenPoints: [SpokenPoint]?
     let voiceChoice: VoiceChoice
     var requestedVoice: VoiceRoute?
     @Published var voiceDraftReview = VoiceDraftReview()
@@ -188,6 +189,13 @@ final class LiveSessionController: ObservableObject {
     @discardableResult
     func submitDraft(destination: UUID? = nil) -> Bool {
         guard canSubmitDraft, admitRequest(draft.text) else { return false }
+        let pointing = draft.spokenRequest
+        if pointing != nil && pointing?.points == nil {
+            draft.notice = Self.pointAgain
+            statusLine = draft.notice
+            companion.displayVoiceFeedback(draft.notice)
+            return false
+        }
         if let destination {
             guard let route = backgroundDestinations.first(where: { $0.id == destination }),
                   backgroundWindow(route.target.pid) == route.target else {
@@ -202,7 +210,21 @@ final class LiveSessionController: ObservableObject {
             guard canBeginTyped() else { return false }
             if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         }
-        if let destination {
+        if pointing?.route == .paragraphSource {
+            // This cue identifies text to read. Never submit it as a gesture.
+            guard destination == nil, activeMode == .drive, !external, voiceDraftReview.stage != .editing,
+                  let source = pointing?.points?.first, acceptsFollowUp(draft.text, target: foreground(),
+                      mode: activeMode, ordinarySubmission: true),
+                  handleParagraph(.new, request: draft.text, cue: source) else { return false }
+        } else if let points = pointing?.points {
+            guard destination == nil, activeMode == .drive, !external, voiceDraftReview.stage != .editing,
+                  screenCaptureEnabled, picturesAllowed, !micEnabled else {
+                draft.notice = "Use Act and share the window you pointed at before submitting."
+                statusLine = draft.notice
+                return false
+            }
+            guard submitCommand(draft.text, mode: activeMode, notes: nil, spokenPoints: points) else { return false }
+        } else if let destination {
             guard let route = backgroundDestinations.first(where: { $0.id == destination }),
                   submitCommand(draft.text, mode: .background, notes: nil, routedTarget: route.target)
             else { return false }
@@ -285,7 +307,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
-        clearParagraph()
+        clearParagraphAndPoints()
         historyQueryDay = nil
         localMemoryDisplay = nil
         restartRecoveryOffer = nil
@@ -324,7 +346,7 @@ final class LiveSessionController: ObservableObject {
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
-        clearParagraph()
+        clearParagraphAndPoints()
         continuity = nil
         guard admitRequest(goal) else { return false }
         answerProvenance = AnswerProvenance()
@@ -362,7 +384,7 @@ final class LiveSessionController: ObservableObject {
         paragraphEdit = nil
         if let paragraph {
             let receipt = paragraph.transfer.reachedDocument ? paragraph.destination?.identity : nil
-            clearParagraph()
+            clearParagraphAndPoints()
             paragraphReceipt = receipt
             clarifyingParagraph = paragraph.confirmed && paragraph.source.reorder != nil
         }
@@ -873,6 +895,11 @@ final class LiveSessionController: ObservableObject {
             guard let self else { return }
             if self.micEnabled { self.emergencyStop(reason: "Voice selection changed") }
             if self.reviewedVoice.isActive { self.reviewedVoice.stop() }
+        }
+        reviewedVoice.identifyPointer = { [weak self] pointer in
+            guard let self, self.activeMode == .drive, self.preferences.effective.driveConsent,
+                  !self.external, let target = self.foreground(), pointer.pid == target.pid else { return nil }
+            return SpokenPoint.Identity.capture(pointer.point, in: target)
         }
         reviewedVoice.resolve = { [weak self] in self?.voiceChoice.reviewed }
         reviewedVoice.selectedMicrophoneUID = { [weak self] in self?.voiceChoice.selectedMicrophoneUID }
