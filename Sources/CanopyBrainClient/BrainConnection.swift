@@ -402,6 +402,7 @@ public actor BrainConnection {
     private var actionFeedback: (@MainActor @Sendable (BrainServerEvent) async -> Bool)?
     package private(set) var supportsContinuousVision = false
     private var receiveLoopTask: Task<Void, Never>?
+    private var transportClosed: (@MainActor @Sendable () -> Void)?
     private var voiceRefreshUnavailable = true
     private var voiceGate = VoiceGate.idle
 
@@ -664,6 +665,7 @@ public actor BrainConnection {
         let requestGeneral = requested.contains("act.general.v1")
         let requestVision = requested.contains(Self.continuousVision)
         let requestLive = requested.contains(LiveView.capability)
+        closeTransportHealth()
         state = .connecting
         let ws = session.webSocketTask(with: url)
         self.task = ws
@@ -760,6 +762,18 @@ public actor BrainConnection {
         return !token.isEmpty && expected.map { String(format: "%02x", $0) }.joined() == proof
     }
 
+    package func transportHealthPing(onClose: @escaping @MainActor @Sendable () -> Void) -> BrainTransportPing? {
+        guard state == .connected, let task else { return nil }
+        transportClosed = onClose
+        return task.healthPing
+    }
+
+    private func closeTransportHealth() {
+        guard let transportClosed else { return }
+        self.transportClosed = nil
+        Task { @MainActor in transportClosed() }
+    }
+
     /// Streams decoded text & binary server events until the WebSocket disconnects.
     /// `immediate` receives what a live view needs during a native action, which the ordered consumer waits for.
     public func eventStream(
@@ -826,8 +840,11 @@ public actor BrainConnection {
                             break
                         }
                     } catch {
-                        if self.task === ws { self.state = .disconnected }
                         authority?.revoke()
+                        if self.task === ws {
+                            self.state = .disconnected
+                            self.closeTransportHealth()
+                        }
                         continuation.yield(.disconnected)
                         continuation.finish()
                         return
@@ -1150,6 +1167,7 @@ public actor BrainConnection {
     /// uses the same live authority, so Stop remains effective between sockets.
     package func discardGeneralHandshake() throws {
         guard state == .connected, receiveLoopTask == nil, let task else { throw CancellationError() }
+        closeTransportHealth()
         task.cancel(with: .normalClosure, reason: nil)
         self.task = nil
         state = .stopped
@@ -1158,6 +1176,7 @@ public actor BrainConnection {
     public func stopAndDisconnect(preservingTask: Bool = false) async {
         voiceGate = .closed
         authority?.revoke()
+        closeTransportHealth()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         if !preservingTask { try? await sendEnvelope(type: "task.dismiss", data: [:]) }

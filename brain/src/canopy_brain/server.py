@@ -121,6 +121,9 @@ class TaskRecord:
     # Set once anything this task observed was posing as instructions. Never cleared, even after
     # a resume: a later screen may already be the result of following them.
     saw_directives: bool = False
+    # Local only. Preview and Drive replies can still be invalidated before publication.
+    reply_revision: tuple[int, int] | None = None
+    reply_warning: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -366,6 +369,11 @@ class BrainSession:
         self.review: PendingReview | None = None
         self.review_timeout = 30.0
         self._cmd_counter = 0
+
+    @property
+    def reply_revision(self) -> tuple[int, int]:
+        # A later picture can replace the evidence without changing the AX observation.
+        return self.observation_id, self.vision.revision
 
     def reply_allowed(self) -> bool:
         return (not self.stopped and not self.is_visual_turn_blocked()
@@ -1931,6 +1939,7 @@ class BrainSession:
             task.status, task.summary = "blocked", self.sharing_needed()
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
+        reply_revision = entry_revision, self.vision.revision
         snapshot_ready_ns = now_monotonic_ns()
         if hasattr(self.router, "last_timing"):
             self.router.last_timing = None
@@ -2047,12 +2056,17 @@ class BrainSession:
             )
             results = []
         else:
+            windowless = (self.mode == ExecutionMode.DRY_RUN
+                          and not (self.target_app or self.active_app or self.elements or self.screen_authorized
+                                   or self.latest_frame_jpeg or notes))
             reply = (commands[0] if len(commands) == 1 and commands[0].kind in
                      (CommandKind.SAY, CommandKind.ANSWER) and commands[0].element_ref is None
                      and "x" not in commands[0].args else None)
             words = (reply.args.get("text") or reply.args.get("markdown", "")) if reply else ""
-            if reply and (entry_revision != self.observation_id or not self.reply_allowed()
-                          or not safe_reply(self.privacy, words)):
+            if reply and reply_revision != self.reply_revision:
+                task.status, task.summary = "stale", "The window changed."
+                results = []
+            elif reply and (not self.reply_allowed() or not safe_reply(self.privacy, words)):
                 task.status, task.summary = "blocked", "Pip withheld the reply."
                 results = []
             elif any(self.hides_control_name(cmd.element_ref, provider_used) for cmd in commands):
@@ -2061,10 +2075,14 @@ class BrainSession:
             else:
                 results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
                 if reply and task.status == "preview":
-                    if entry_revision != self.observation_id or not self.reply_allowed():
+                    if reply_revision != self.reply_revision or not self.reply_allowed():
                         task.status, task.summary = "stale", "The window changed."
+                        results = []  # Preview command arguments also contain the superseded reply.
                     else:
-                        task.summary = words
+                        task.reply_revision = reply_revision
+                        # Window overlays stay out of chat history without an admitted HUD turn.
+                        if results and (self.reply_stream or windowless or reply.kind == CommandKind.SAY):
+                            task.summary = words
         return {
             "task": task.to_dict(),
             "route": "planner",
@@ -2791,6 +2809,17 @@ class CanopyBrainServer:
             # The scoped client retires this connection on completion.
             if session.scoped_background:
                 await emit("budget.update", session.budget.report())
+            # The socket reader can replace the picture or invalidate AX during the awaits above.
+            task = session.tasks.get(outcome["task"].get("task_id"))
+            if task and task.reply_revision is not None:
+                if task.reply_revision != session.reply_revision or not session.reply_allowed():
+                    # Only previews carry reply arguments. Drive results are earlier action receipts.
+                    if task.status == "preview":
+                        outcome["results"] = []
+                    task.status, task.summary = "stale", "The window changed." + task.reply_warning
+                    outcome["task"] = task.to_dict()
+                task.reply_revision = None
+                task.reply_warning = ""
             await emit("task.updated", outcome)
             if not session.scoped_background:
                 await emit("budget.update", session.budget.report())

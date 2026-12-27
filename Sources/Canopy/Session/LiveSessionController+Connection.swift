@@ -114,6 +114,7 @@ extension LiveSessionController {
         eventLoopTask = nil
         let old = connection
         connection = nil
+        connectionHealth.reset()
         plannerSwitch.disconnect()
         plannerSwitchSupported = false
         localPlannerConnected = false
@@ -170,8 +171,12 @@ extension LiveSessionController {
         }
         beginSharingForTask()
         if let conn = connection, connectedMode == mode {
-            guard await conn.state == .connected, connection === conn, authority?.isActive == true, grantsStillCurrent else {
-                if connection === conn { emergencyStop(reason: "Session no longer active", interrupted: true) }
+            let socketState = await conn.state
+            guard socketState == .connected, connection === conn, authority?.isActive == true, grantsStillCurrent else {
+                if connection === conn {
+                    emergencyStop(reason: "Session no longer active", interrupted: true,
+                                  transportLost: socketState == .disconnected)
+                }
                 throw CancellationError()
             }
             let access = generalAccess()
@@ -192,7 +197,8 @@ extension LiveSessionController {
         connectionState = .connecting
         let current = generation
         let initial = initialNegotiation()
-        let pending = Task { try await self.connect(mode: mode, initial: initial) }
+        let healthAttempt = connectionHealth.beginAttempt()
+        let pending = Task { try await self.connect(mode: mode, initial: initial, healthAttempt: healthAttempt) }
         connectionAttempt = pending
         defer {
             if generation == current {
@@ -200,14 +206,18 @@ extension LiveSessionController {
                 if connection == nil { connectionState = .disconnected }
             }
         }
-        try await pending.value
+        do { try await pending.value }
+        catch {
+            connectionHealth.end(healthAttempt)
+            throw error
+        }
     }
 
     func canInstallConnection(_ gate: LiveExecutionAuthority) -> Bool {
         authority === gate && gate.isActive && !Task.isCancelled && grantsStillCurrent
     }
 
-    private func connect(mode: BrainExecutionMode, initial: GeneralActionNegotiation) async throws {
+    private func connect(mode: BrainExecutionMode, initial: GeneralActionNegotiation, healthAttempt: UUID) async throws {
         try Task.checkCancellation()
         let autoStart = defaults.object(forKey: "canopy.autoStartBrain") as? Bool ?? true
         guard !preferences.unreadable else {
@@ -381,6 +391,7 @@ extension LiveSessionController {
                         (failure.domain == NSPOSIXErrorDomain &&
                          [Int(ECONNREFUSED), Int(ENOTCONN)].contains(failure.code))
                     guard warmingUp, ContinuousClock.now < deadline else { throw error }
+                    connectionHealth.retrying(healthAttempt)
                     try await Task.sleep(for: .milliseconds(120))
                 }
             }
@@ -455,6 +466,12 @@ extension LiveSessionController {
             }
         }
 
+        let ping = await conn.transportHealthPing { [weak connectionHealth] in
+            connectionHealth?.end(healthAttempt)
+        }
+        guard connection === conn, !Task.isCancelled else { return }
+        if let ping { connectionHealth.connected(healthAttempt, ping: ping) }
+        else { connectionHealth.end(healthAttempt) }
         let stream = await conn.eventStream(onPause: { [weak self, weak conn] in
             guard let conn else { return }
             await self?.beginLiveCorrection(on: conn)
