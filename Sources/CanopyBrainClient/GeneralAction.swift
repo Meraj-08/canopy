@@ -62,6 +62,8 @@ package struct ActionConfirmation: Equatable, Sendable {
     /// Optional Finder rename (Section 2): shown once before typing.
     package var renameFrom: String?
     package var renameTo: String?
+    /// Show the native Mail plan in full, including the exact preservation count.
+    package var mailPlan = false
 
     package struct Picture: Equatable, Sendable {
         package let jpeg: Data

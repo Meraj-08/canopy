@@ -66,7 +66,7 @@ struct PanelConnection {
         case .submit(let text):
             if mode != .watch { submitReviewed(text) }
         case .correct(let text):
-            if mode == .act, session.admitsLiveCorrections {
+            if mode == .act, session.admitsLiveCorrections, !session.requiresLocalMemoryReply(text) {
                 let correction = session.correctionControlAvailable(text) || session.asksLiveView(text) ? text : "Instead, " + text
                 submitReviewed(correction)
             }
@@ -96,7 +96,7 @@ struct PanelConnection {
         case .tryAgain:
             if mode == .watch { break }
             if session.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                session.draft.text = session.taskView.request
+                guard session.restoreRequestForRetry() else { break }
             }
             submitReviewed(session.draft.text)
         case .guideInWriting:

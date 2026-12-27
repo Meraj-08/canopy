@@ -58,6 +58,20 @@ struct BackgroundScheduleTests {
         session.finishBackgroundStep(step.id, completed: completed)
     }
 
+    @Test func localQuestionsPreserveTheDraftAndQueueWithoutInspectingWindows() throws {
+        let a = try App(100001), b = try App(100002)
+        let session = session([a, b])
+        try queue("Move left", in: a, on: session)
+        let existing = session.backgroundSchedule.steps.map(\.id)
+        try #require(existing.count == 1)
+        session.backgroundWindow = { _ in Issue.record("Unexpected window lookup"); return nil }
+        for question in ["What did we do yesterday?", "Specifically what did we do in Mail?"] {
+            try queue(question, in: b, on: session)
+            #expect(session.draft.text == question && session.draft.notice.contains("can’t be queued"))
+            #expect(session.backgroundSchedule.steps.map(\.id) == existing)
+        }
+    }
+
     @Test func threeAppsAdvanceOnlyOnNativeProofAndNeverShareContext() throws {
         let a = try App(100001), b = try App(100002), c = try App(100003)
         let session = session([a, b, c])

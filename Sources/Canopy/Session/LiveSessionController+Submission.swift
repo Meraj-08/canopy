@@ -242,8 +242,7 @@ extension LiveSessionController {
 
         let requestedGeneration = generation
         let requestedTurn = currentTurn
-        // submitDraft clears the composer as soon as start returns.
-        let reviewedFollowUp = draft.followUpReview != nil
+        let reviewedFollowUp = taskView.requiresFollowUpReview
         Task { @MainActor [self, notesRevision = appNotes.revision] in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
             var predicate = "entry.authenticated_route"

@@ -791,7 +791,7 @@ extension ActionRisk {
 
 extension ActionRisk {
     enum Route {
-        case text, button, shortcut, menu, choice, pixel, navigation, manipulation
+        case text, button, shortcut, menu, choice, pixel, navigation, manipulation, mail
         case activate, newDocument, window, slider, reviewedGesture, visual, inspection
     }
 
@@ -805,6 +805,7 @@ extension ActionRisk {
         switch action.kind {
         case "type", "ax_set": return general || reviewedEdit ? .text : nil
         case "click", "ax_press": return .button
+        case "mail": return general && bundle == "com.apple.mail" ? .mail : nil
         case "menu": return .menu
         case "press": return .shortcut
         case "select": return .choice

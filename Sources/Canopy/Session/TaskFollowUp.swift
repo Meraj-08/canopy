@@ -20,7 +20,7 @@ enum TaskFollowUp: Equatable {
             // "Continue here" and "do the same here" belong to cross-app scope.
             if phrase.wholeMatch(of: #/(?:organi[sz]e|archive|sort) (?:them|those|these|the messages|the emails) (?:like yesterday|like you did yesterday|like we did yesterday|as yesterday|the same way as yesterday)/#) != nil {
                 self = .organizeYesterday
-            } else if phrase.wholeMatch(of: #/(?:(?:organi[sz]e|archive|sort) (?:them|those|these)(?: .*)?|do (?:it|that|the same) (?:again|like yesterday)|same as yesterday)/#) != nil {
+            } else if phrase.wholeMatch(of: #/(?:(?:organi[sz]e|archive|sort) (?:them|those|these)(?: again| as before| like last time| the same way)?|do (?:it|that|the same) (?:again|like yesterday)|same as yesterday)/#) != nil {
                 self = .clarify
             } else { return nil }
         }
@@ -50,8 +50,9 @@ enum TaskFollowUp: Equatable {
         if self == .organizeYesterday {
             guard entry.status == .completed, entry.target == MailGoal.bundle,
                   entry.mode == BrainExecutionMode.drive.rawValue,
-                  entry.steps.last?.summary == "Mail Search", now.timeIntervalSince(entry.updatedAt) < Self.freshness,
-                  calendar.isDate(entry.updatedAt, inSameDayAs: now),
+                  let step = entry.steps.last, step.summary == "Mail Search",
+                  step.timestamp <= now, now.timeIntervalSince(step.timestamp) < Self.freshness,
+                  calendar.isDate(step.timestamp, inSameDayAs: now),
                   let search = MailGoal(entry.goal), search.keep == nil else {
                 return .ask("Which messages? Run a fresh Mail search with the account, mailbox and search terms first.")
             }
@@ -59,9 +60,9 @@ enum TaskFollowUp: Equatable {
             let rules = Set(entries.compactMap { past -> Int? in
                 guard past.target == MailGoal.bundle, past.status == .completed,
                       past.mode == BrainExecutionMode.drive.rawValue,
-                      past.steps.last?.summary == "Mail Archive",
+                      let archiveStep = past.steps.last, archiveStep.summary == "Mail Archive",
                       past.steps.allSatisfy({ $0.verification == .verified }),
-                      calendar.isDate(past.updatedAt, inSameDayAs: yesterday),
+                      calendar.isDate(archiveStep.timestamp, inSameDayAs: yesterday),
                       let archive = MailGoal(past.goal), archive.scope == search.scope else { return nil }
                 return archive.keep
             })

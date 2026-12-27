@@ -70,6 +70,8 @@ public enum Blocker: Equatable, Sendable {
 
 public struct TaskView: Equatable, Sendable {
     public var request: String
+    /// A resolved follow-up is display-only after its one reviewed submission.
+    package var requiresFollowUpReview = false
     public var app: String?
     public var started: Date?
     public var steps: [TaskStepItem]
