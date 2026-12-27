@@ -78,7 +78,9 @@ extension LiveSessionController {
                 do { try await Task.sleep(until: expires, clock: .continuous) }
                 catch { return }
                 guard let self, self.memoryMutationPreview?.expires == expires else { return }
+                let message = self.memoryMutationPreview?.message
                 self.memoryMutationPreview = nil
+                guard let message, self.taskView.state == .ended(.reply(message)), self.canRecord else { return }
                 self.showLocalMemoryReply("Memory change expired. Nothing changed.")
             }
             return true

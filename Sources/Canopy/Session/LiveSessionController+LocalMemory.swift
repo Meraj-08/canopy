@@ -19,6 +19,7 @@ extension LiveSessionController {
     /// Ordered local handlers return nil to pass, true to consume or false to keep the draft.
     /// A local answer grants no task, observation, continuation or execution authority.
     func routeLocalMemoryQuery(_ text: String, mode: BrainExecutionMode, typed: Bool) -> Bool? {
+        if let handled = routeLocalMemoryMutation(text, mode: mode, typed: typed) { return handled }
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
         return nil
@@ -55,8 +56,10 @@ extension LiveSessionController {
         taskView = TaskView(state: .ended(.reply(message)))
         statusLine = message
         companion.displayReply(message, listening: isLiveStreaming)
-        localMemoryDisplay = conversations.objectWillChange.first().sink { [weak self] _ in
+        let changes = conversations.objectWillChange.merge(with: appNotes.objectWillChange)
+        localMemoryDisplay = changes.first().sink { [weak self] _ in
             guard let self else { return }
+            self.memoryMutationPreview = nil
             self.localMemoryDisplay = nil
             if self.taskView.state == .ended(.reply(message)) { self.taskView = TaskView() }
             if self.statusLine == message { self.statusLine = "Ready" }

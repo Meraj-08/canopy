@@ -91,6 +91,12 @@ struct MemoryMutationTests {
         let store = ConversationStore(inMemory: true)
         try remember(original, in: store)
         let session = controller(store)
+        #expect(LiveSessionController.isLocalMemoryQuery(edit))
+        #expect(!LiveSessionController.isLocalMemoryQuery("Change the font to blue"))
+        session.external = true
+        #expect(!type(edit, in: session))
+        session.external = false
+        #expect(store.selectedConversation?.entries.count == 1)
         session.draft.load(edit, voiceDerived: true)
         #expect(!session.submitDraft())
         #expect(session.memoryMutationPreview == nil)
@@ -185,6 +191,9 @@ struct MemoryMutationTests {
         let request = "Change app note “\(original)” to “\(corrected)”"
         #expect(!type(request, in: session))
         try notes.setEnabled(true)
+        let review = try #require(notes.review(target: target, goal: request, isPrivate: false))
+        #expect(!session.submitCommand(request, mode: .dryRun, notes: (review, Set(review.notes.map(\.id)))))
+        #expect(session.memoryMutationPreview == nil && !session.isRunning)
         try #require(type(request, in: session))
         let wrongApp = try #require(session.memoryMutationPreview?.confirmation)
         current = nil
@@ -193,6 +202,7 @@ struct MemoryMutationTests {
         try #require(type(request, in: session))
         let stale = try #require(session.memoryMutationPreview?.confirmation)
         try notes.save("Keep this", id: nil, bundle: bundle, name: "Editor")
+        #expect(session.memoryMutationPreview == nil && !session.statusLine.contains(original))
         #expect(!type(stale, in: session))
         #expect(notes.library?.notes.map(\.text) == [original, "Keep this"])
         try #require(type(request, in: session))
