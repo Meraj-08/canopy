@@ -110,30 +110,58 @@ struct ReferenceCoveringTests {
         ) == nil)
     }
 
-    @Test func aMovedOnScreenScrollbarIsStillRefused() {
-        // No element reference, so a moved bar never reaches resolveMovedControl.
-        // Its current on-screen midpoint still has to be the bar. Offscreen stays exempt.
+    @Test func aMovedTargetIsRereadAtTheLastCheck() {
+        // No observer notice. The bar, an offscreen bar, a button, a menu item and a row
+        // all moved after they were validated. The last check refuses every one.
+        // The first check still leaves a move to resolveMovedControl, including a scrollbar.
         let bar = CGRect(x: 770, y: 40, width: 14, height: 500)
-        let covered = ReferenceCovering.hold(
-            stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
-            frame: bar, windowFrame: window, boundsChanged: true, midpointCovered: true
-        )
-        #expect(covered?.message == TargetRefusal.covered.message)
-        #expect(covered?.canLookAgain == true)
-        #expect(covered?.dispatchCertainty == .notSent)
-        #expect(ReferenceCovering.hold(
-            stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
-            frame: bar, windowFrame: window, boundsChanged: true, midpointCovered: false
-        ) == nil)
         let below = CGRect(x: 20, y: 900, width: 14, height: 40)
+        #expect(refusal(kind: "scroll", role: kAXScrollBarRole as String, frame: bar, boundsChanged: true) == nil)
+        for sample in [
+            (kind: "scroll", role: kAXScrollBarRole as String, frame: bar, covered: true),
+            (kind: "scroll", role: kAXScrollBarRole as String, frame: bar, covered: false),
+            (kind: "scroll", role: kAXScrollBarRole as String, frame: below, covered: true),
+            (kind: "ax_press", role: kAXButtonRole as String, frame: button, covered: true),
+            (kind: "press", role: kAXMenuItemRole as String, frame: button, covered: false),
+            (kind: "select", role: kAXRowRole as String, frame: button, covered: false),
+        ] {
+            let result = ReferenceCovering.hold(
+                stale: false, drive: true, kind: sample.kind, role: sample.role, frame: sample.frame,
+                windowFrame: window, boundsChanged: true, midpointCovered: sample.covered
+            )
+            #expect(result?.message == "Observed layout changed")
+            #expect(result?.canLookAgain == true)
+            #expect(result?.dispatchCertainty == .notSent)
+        }
         #expect(ReferenceCovering.hold(
             stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
-            frame: below, windowFrame: window, boundsChanged: true, midpointCovered: true
+            frame: below, windowFrame: window, boundsChanged: false, midpointCovered: true
         ) == nil)
-        #expect(ReferenceCovering.hold(
-            stale: false, drive: true, kind: "ax_press", role: kAXButtonRole as String,
-            frame: button, windowFrame: window, boundsChanged: true, midpointCovered: true
-        ) == nil)
+    }
+
+    @Test func aWindowThatKeepsChangingStopsAfterTwoRefreshes() {
+        // recovery.refresh_controls stops at rejected >= 2 with this sentence.
+        // A clock or a video can mark the window stale on every look. Each look refuses
+        // before a write. The third look is the written stop, not another read.
+        let writes = 0
+        var rejected = 0
+        var message: String?
+        for _ in 0..<6 {
+            let refusal = ReferenceCovering.hold(
+                stale: true, drive: true, kind: "ax_press", role: kAXButtonRole as String,
+                frame: button, windowFrame: window, boundsChanged: false, midpointCovered: false
+            )
+            #expect(refusal?.dispatchCertainty == .notSent)
+            #expect(refusal != nil)
+            if rejected >= 2 {
+                message = "Layout kept changing during planning"
+                break
+            }
+            rejected += 1
+        }
+        #expect(writes == 0)
+        #expect(rejected == 2)
+        #expect(message == "Layout kept changing during planning")
     }
 }
 
@@ -266,28 +294,54 @@ struct PauseCoveringTests {
         #expect(result.dispatchCertainty == .notSent)
     }
 
-    @Test func aScrollbarThatMovesUnderACoverDuringThePauseIsNotWritten() async throws {
+    @Test func aMovedBarWithNoNoticeIsNotWrittenAfterThePause() async throws {
         let (authority, action) = try admit("scroll")
         #expect(action.element == nil)
-        var covered = false
+        var moved = false
         var wrote = false
         let result = await AXDesktopEffect.scroll(
             action, authority: authority, pace: .calm,
-            sleep: { _ in covered = true },
+            sleep: { _ in moved = true },
             current: { true },
             hold: {
                 ReferenceCovering.hold(
                     stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
                     frame: CGRect(x: 770, y: 48, width: 14, height: 500),
                     windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
-                    boundsChanged: covered, midpointCovered: covered
+                    boundsChanged: moved, midpointCovered: false
                 )
             },
             read: { 0.4 },
             write: { _ in wrote = true; return true }
         )
         #expect(wrote == false)
-        #expect(result.message == TargetRefusal.covered.message)
+        #expect(result.message == "Observed layout changed")
+        #expect(result.canLookAgain)
+        #expect(result.dispatchCertainty == .notSent)
+        #expect(!authority.hasUnresolvedWrite)
+    }
+
+    @Test func aFieldThatMovesDuringTheSelectionPauseIsNotWritten() async throws {
+        let (authority, action) = try admit("press", id: "select-all")
+        var moved = false
+        var wrote = false
+        let result = await GeneralAction.perform(
+            action, authority: authority, risk: .run, pace: .calm,
+            sleep: { _ in moved = true },
+            confirm: nil, current: { true }, recheck: { .run },
+            precommit: {
+                ReferenceCovering.hold(
+                    stale: false, drive: true, kind: "press", role: kAXTextFieldRole as String,
+                    frame: CGRect(x: 40, y: 80, width: 120, height: 32),
+                    windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                    boundsChanged: moved, midpointCovered: false
+                )
+            },
+            write: { wrote = true; return .delivered },
+            effect: { .verified("ok") }, evidence: "done"
+        )
+        #expect(wrote == false)
+        #expect(result.message == "Observed layout changed")
         #expect(result.canLookAgain)
         #expect(result.dispatchCertainty == .notSent)
         #expect(!authority.hasUnresolvedWrite)

@@ -170,7 +170,8 @@ struct AXPresentationControls {
 
     func shortcut(_ keys: String, field: AXUIElement, root: AXUIElement,
                   pace: CursorSpeedPreset = .quick,
-                  sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) async -> DesktopResult {
+                  sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+                  hold: () -> DesktopResult? = { nil }) async -> DesktopResult {
         guard field.editable, field.element(kAXWindowAttribute) == window,
               root.element(kAXFocusedUIElementAttribute) == field,
               let value = field.read(kAXValueAttribute) as? String,
@@ -187,6 +188,7 @@ struct AXPresentationControls {
               (field.read(kAXValueAttribute) as? String)?.utf16.elementsEqual(value.utf16) == true,
               root.element(kAXFocusedUIElementAttribute) == field
         else { return .refused("Editor selection changed") }
+        if let refusal = hold() { return refusal }
         guard field.set(kAXSelectedTextRangeAttribute, encoded, authority: authority) else {
             return .failure("Editor selection change unverified")
         }

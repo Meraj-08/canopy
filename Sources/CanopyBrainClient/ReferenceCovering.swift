@@ -5,11 +5,10 @@ import CoreGraphics
 /// A miss at the midpoint means something else is in front. Menu items, rows,
 /// and offscreen scroll targets are not hit targets, so a miss there is not covering.
 enum ReferenceCovering {
-    /// True when the write must stop if the midpoint is not this control.
-    /// A moved referenced control stays with `resolveMovedControl`, which already
-    /// hit-tests. An unnamed scrollbar never takes that path, so a move does not
-    /// skip its current on-screen midpoint. Reviewed click and visual press
-    /// hit-test the point they are about to use.
+    /// True when the first check must stop if the midpoint is not this control.
+    /// A move at that point stays with `resolveMovedControl`, which already
+    /// hit-tests. The last-moment `hold` does not use this exemption.
+    /// Reviewed click and visual press hit-test the point they are about to use.
     static func needsMidpoint(
         drive: Bool,
         kind: String,
@@ -18,8 +17,7 @@ enum ReferenceCovering {
         windowFrame: CGRect?,
         boundsChanged: Bool
     ) -> Bool {
-        guard drive, !reads.contains(kind), !hitTestedAtWrite.contains(kind) else { return false }
-        if boundsChanged, kind != "scroll" { return false }
+        guard drive, !boundsChanged, !reads.contains(kind), !hitTestedAtWrite.contains(kind) else { return false }
         guard frame.width > 0, frame.height > 0, frame.minX.isFinite, frame.minY.isFinite else { return false }
         if role == (kAXMenuItemRole as String) || role == (kAXMenuBarItemRole as String) { return false }
         if role == (kAXRowRole as String) { return false }
@@ -41,7 +39,9 @@ enum ReferenceCovering {
         return midpointCovered ? TargetRefusal.covered.message : nil
     }
 
-    /// Last check before a write. A notice or a cover only refuses; it never authorizes.
+    /// Last check before a write. A notice, or a move since validation, only refuses.
+    /// It never authorizes. The offscreen scroll exemption applies only when the
+    /// bar has not moved. A bounds change is not treated as already hit-tested.
     static func hold(
         stale: Bool,
         drive: Bool,
@@ -52,9 +52,9 @@ enum ReferenceCovering {
         boundsChanged: Bool,
         midpointCovered: Bool
     ) -> DesktopResult? {
-        if stale { return .refused("Observed layout changed", refresh: true) }
+        if stale || boundsChanged { return .refused("Observed layout changed", refresh: true) }
         guard let message = refusal(drive: drive, kind: kind, role: role, frame: frame,
-                                    windowFrame: windowFrame, boundsChanged: boundsChanged,
+                                    windowFrame: windowFrame, boundsChanged: false,
                                     midpointCovered: midpointCovered) else { return nil }
         return .refused(message, refresh: true)
     }
