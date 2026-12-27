@@ -403,9 +403,7 @@ struct CanopyHUD: View {
                 .textSelection(.enabled)
             HStack {
                 Button("Use transcript") {
-                    draft.text = text
-                    draft.pendingTranscript = nil
-                    draft.reviewingVoice = true
+                    draft.loadTranscript(text)
                     editor.voiceOpen = false
                     focusComposer()
                 }
