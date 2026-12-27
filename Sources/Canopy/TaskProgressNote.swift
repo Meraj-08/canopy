@@ -11,6 +11,7 @@ struct TaskProgressNote: Equatable {
         case open = "Open"
         case selection = "Selection"
         case click = "Click"
+        case lessonPress = "Lesson press"
         case drag = "Drag"
         case scroll = "Scroll"
         case focus = "Focus"
@@ -26,14 +27,34 @@ struct TaskProgressNote: Equatable {
             case "move_window", "maximize", "minimize": self = .window
             case "open", "open_url", "open_folder": self = .open
             case "select": self = .selection
+            case "lesson_press": self = .lessonPress
             case "click", "ax_press", "reviewed_click", "pixel_click", "visual_click": self = .click
             case "drag", "reviewed_drag", "cross_drag": self = .drag
             case "scroll": self = .scroll
             case "focus", "display_focus": self = .focus
             case "menu": self = .menu
             case "press": self = .shortcut
-            case "verify", "inspect": self = .check
+            case "verify", "inspect", "mail_search", "mail_read": self = .check
             default: self = .action
+            }
+        }
+    }
+
+    /// Scope-checked Mail operations have distinct history labels even when
+    /// they share the same verification category. Never copy action arguments.
+    enum MailStep: String {
+        case search = "Mail Search"
+        case read = "Mail Read"
+        case prepare = "Mail Prepare"
+        case archive = "Mail Archive"
+
+        init?(kind: String) {
+            switch kind {
+            case "mail_search": self = .search
+            case "mail_read": self = .read
+            case "mail_prepare": self = .prepare
+            case "mail_archive": self = .archive
+            default: return nil
             }
         }
     }
@@ -61,6 +82,7 @@ struct TaskProgressNote: Equatable {
         let timestamp: Date
         let verification: ConversationStep.Verification
         let progress: Progress
+        let mailStep: MailStep?
 
         var summary: String {
             let outcome = switch verification {
@@ -69,7 +91,7 @@ struct TaskProgressNote: Equatable {
             case .refused: "not sent"
             case .uncertain: "unconfirmed"
             }
-            let result = "\(progress.operation.rawValue) \(outcome)"
+            let result = "\(mailStep?.rawValue ?? progress.operation.rawValue) \(outcome)"
             guard let review = progress.review else { return result }
             return "\(review.decision.rawValue) · \(result)"
         }
@@ -117,7 +139,8 @@ extension ConversationEntry {
     var taskNote: TaskProgressNote? {
         let items = steps.compactMap { step -> TaskProgressNote.Item? in
             guard let progress = step.taskProgress else { return nil }
-            return .init(timestamp: step.timestamp, verification: step.verification, progress: progress)
+            return .init(timestamp: step.timestamp, verification: step.verification, progress: progress,
+                         mailStep: TaskProgressNote.MailStep(rawValue: step.summary))
         }
         guard !items.isEmpty || unresolvedResultAt != nil else { return nil }
         return TaskProgressNote(updatedAt: updatedAt, status: status, items: items,

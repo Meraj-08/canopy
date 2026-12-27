@@ -15,6 +15,139 @@ struct TaskProgressNoteTests {
                                       target: "example.test", mode: .drive, liveVoice: voice))
     }
 
+    @Test func scopedMailLabelsAndReadOnlyChecksSurviveReopen() throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = ConversationStore(fileURL: url)
+        let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: "Review messages",
+                                                 target: "com.apple.mail", mode: .drive))
+        for kind in ["mail_search", "mail_read", "mail_prepare", "mail_archive"] {
+            turn.pending(id: kind, review: false, kind: "mail")
+            let read = kind == "mail_search" || kind == "mail_read"
+            turn.record(id: kind, kind: kind, result: read ? .inspection("private header") : .success("private scope"))
+        }
+        turn.finish(.completed, summary: "Done")
+        store.close()
+
+        let reopened = ConversationStore(fileURL: url)
+        let entry = try #require(reopened.selectedConversation?.entries.last)
+        let labels = ["Mail Search", "Mail Read", "Mail Prepare", "Mail Archive"]
+        #expect(entry.steps.map(\.summary) == labels)
+        #expect(entry.steps.allSatisfy { $0.verification == .verified })
+        let note = try #require(entry.taskNote)
+        #expect(note.items.map { $0.progress.operation } == [.check, .check, .action, .action])
+        #expect(note.items.map(\.summary) == labels.map { $0 + " verified" })
+        #expect(note.verifiedCount == 4 && note.unresolvedCount == 0)
+    }
+
+    @Test func onlyVerifiedReadOnlyMailKindsCanSucceedWithoutDispatch() throws {
+        let store = ConversationStore(inMemory: true)
+        let turn = try begin(store)
+        for kind in ["mail_search", "mail_read"] {
+            turn.record(id: kind, kind: kind, result: .refused("declined"))
+        }
+        for kind in ["mail_prepare", "mail_archive", "mail", "mail_search_private"] {
+            turn.record(id: kind, kind: kind, verified: true, certainty: .notSent)
+        }
+        turn.finish(.completed, summary: "Done")
+        let entry = try #require(store.selectedConversation?.entries.last)
+        #expect(entry.steps.count == 6 && entry.steps.allSatisfy { $0.verification == .refused })
+        #expect(entry.steps.last?.summary == "Action")
+        #expect(entry.taskNote?.verifiedCount == 0)
+    }
+
+    @Test func capabilityNoticeIsHistoryButNeverAnAction() throws {
+        let store = ConversationStore(inMemory: true)
+        let notice = ConversationStep(id: "limited-drive", summary: "Basic controls only", verification: .refused)
+        let limited = try begin(store)
+        store.recordStep(notice, for: limited.entryID)
+        limited.finish(.completed, summary: "Ready")
+        let entry = try #require(store.selectedConversation?.entries.last)
+        #expect(entry.steps == [notice])
+        #expect(entry.taskNote == nil)
+        #expect(store.search("not sent").isEmpty)
+
+        let mixed = try begin(store)
+        store.recordStep(notice, for: mixed.entryID)
+        mixed.record(id: "one", kind: "scroll", result: .success("readback"))
+        mixed.finish(.completed, summary: "Done")
+        let note = try #require(store.selectedConversation?.entries.last?.taskNote)
+        #expect(note.items.map(\.summary) == ["Scroll verified"])
+        #expect(!note.summary.contains("not sent"))
+    }
+
+    @Test func lessonReviewSurvivesDispatchAndReopenWithoutDuplicatingThePress() throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let date = Date(timeIntervalSince1970: 1234)
+        let store = ConversationStore(fileURL: url, now: { date })
+        let turn = try begin(store)
+        let command = "review-lesson"
+        turn.pending(id: command, review: true, kind: "lesson_press")
+        turn.recordLessonReview(id: "different", approved: false, allowed: false)
+        #expect(store.selectedConversation?.entries.last?.taskNote?.items.first?.progress.review == nil)
+        turn.recordLessonReview(id: command, approved: true, allowed: true)
+        #expect(store.selectedConversation?.entries.last?.taskNote?.verifiedCount == 0)
+        turn.pending(id: command, review: false, kind: "lesson_press")
+        turn.record(id: command, kind: "lesson_press", result: .success("private lesson label"))
+        turn.finish(.completed, summary: "Done")
+        store.close()
+
+        let reopened = ConversationStore(fileURL: url)
+        let note = try #require(reopened.selectedConversation?.entries.last?.taskNote)
+        #expect(note.items.map(\.summary) == ["Review approved · Lesson press verified"])
+        #expect(note.items.first?.progress.review?.timestamp == date)
+        #expect(note.verifiedCount == 1 && note.unresolvedCount == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func declinedOrInvalidatedLessonEndsWithoutExecution(approved: Bool) throws {
+        let store = ConversationStore(inMemory: true)
+        let turn = try begin(store)
+        turn.pending(id: "review-one", review: true, kind: "lesson_press")
+        turn.recordLessonReview(id: "review-one", approved: approved, allowed: false)
+        let item = try #require(store.selectedConversation?.entries.last?.taskNote?.items.first)
+        #expect(item.verification == .refused)
+        #expect(item.progress.review?.decision == (approved ? .invalidated : .notApproved))
+        turn.finish(.stopped, summary: "Lesson stopped")
+        #expect(store.selectedConversation?.entries.last?.taskNote?.items == [item])
+    }
+
+    @Test(arguments: [EditReviewAdmission.Decision.approve, .decline, .expired])
+    func changedDocumentKeepsResolvedEditDecisionBeforeStop(decision: EditReviewAdmission.Decision) throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let date = Date(timeIntervalSince1970: 1234)
+        let store = ConversationStore(fileURL: url, now: { date })
+        let turn = try begin(store)
+        turn.pending(id: "edit", review: true)
+        var admission = EditReviewAdmission()
+        let now = ContinuousClock.now
+        let ticket = EditReviewAdmission.Ticket(reviewID: "review", taskID: "task", generation: 1,
+                                                revision: 2, deadline: now + .seconds(30))
+        let offered = admission.offer(ticket)
+        try #require(offered)
+        let stale = admission.resolve(ticket, allow: true, generation: 0, revision: 2, now: now)
+        stale?.record(in: turn, commandID: "edit", revalidated: false)
+        #expect(store.selectedConversation?.entries.last?.taskNote?.items.first?.progress.review == nil)
+        let resolved = admission.resolve(ticket, allow: decision != .decline, generation: 1, revision: 2,
+                                         now: decision == .expired ? ticket.deadline : now)
+        try #require(resolved).record(in: turn, commandID: "edit", revalidated: false)
+        turn.finish(.stopped, summary: "Document changed")
+        store.close()
+
+        let reopened = ConversationStore(fileURL: url)
+        let note = try #require(reopened.selectedConversation?.entries.last?.taskNote)
+        let expected: TaskProgressNote.Review.Decision = switch decision {
+        case .approve: .invalidated
+        case .decline: .notApproved
+        case .expired: .expired
+        }
+        #expect(note.items.map(\.verification) == [.refused])
+        #expect(note.items.first?.progress.review == .init(decision: expected, timestamp: date))
+        #expect(note.verifiedCount == 0)
+    }
+
     @Test func verifiedResultsAndDecisionsPersistWithoutCopyingContent() throws {
         let url = location()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
