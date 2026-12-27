@@ -400,8 +400,17 @@ extension LiveSessionController {
         pump.start(stream.observationUpdates(checkStillEvery: .seconds(2)))
     }
 
+    /// A preview may already be on the wire when the Mac retires the scan.
+    /// Invalidate its source before yielding to the connection.
+    func retireTurnObservation() {
+        continuity = nil
+        currentTurn?.previewObservationRetired = true
+    }
+
     /// Returns false when the Brain could not be told, which ends the session.
     func retireObservation(on conn: BrainConnection) async -> Bool {
+        guard connection === conn else { return false }
+        retireTurnObservation()
         frameProbe = nil
         overlayController.clearGuidance()
         pendingApproval = nil

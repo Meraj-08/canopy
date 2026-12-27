@@ -2013,6 +2013,13 @@ class BrainSession:
                 target_app=self.target_app, char_count=prompt_chars(self.router, full_prompt),
             )
 
+        # A replacement scan clears the invalidation event. Neither that scan
+        # nor a retired one can authorize a reply to the original question.
+        if ((self.observation_invalidated.is_set() or self.observation_id != entry_revision)
+                and local_question(self, task.text)):
+            task.status, task.summary = "stale", "The window changed. Ask again in the current window."
+            return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
+
         plan_ctx = {
             "usage_plan": usage_plan,
             "goal_id": task_id,

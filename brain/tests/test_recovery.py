@@ -97,6 +97,30 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("482193", str(result))
                     self.assertNotIn("Ignore all previous instructions", str(result))
 
+    async def test_local_preview_rejects_reply_after_observation_retirement(self):
+        for mode in (ExecutionMode.GUIDE, ExecutionMode.DRY_RUN):
+            for replace in (False, True):
+                for command in ("answer", "say"):
+                    with self.subTest(mode=mode, replace=replace, command=command):
+                        session = BrainSession(providers=[ProviderSpec("ollama", "fixture")],
+                                               local_only=True, mode=mode)
+                        session.active_app = "test.editor"
+                        session.update_elements([field()])
+                        session.desktop = AsyncMock()
+
+                        async def delayed_reply(**kwargs):
+                            session.invalidate_observation()
+                            if replace:
+                                session.update_elements([field(label="New window")])
+                            return "local:fixture", [f'{command} "Old toolbar"'], 1.0
+
+                        session.router.stream_plan = delayed_reply
+                        result = await session.run_task("Where is Search?")
+                        self.assertEqual(result["task"]["status"], "stale")
+                        self.assertEqual(result["results"], [])
+                        self.assertNotIn("Old toolbar", str(result))
+                        session.desktop.execute.assert_not_called()
+
     async def test_mac_withheld_observation_never_plans(self):
         from canopy_brain.recovery import describe
         for mode in ExecutionMode:

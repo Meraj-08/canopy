@@ -190,6 +190,43 @@ struct ContinuityScopeTests {
         #expect(intent == (status == "response" ? .failures : nil))
     }
 
+    @Test func retiredGuideObservationRejectsBufferedPreviewAndFollowup() async throws {
+        let focus = Focus(), live = session(focus)
+        let editor = try window(100001, "test.editor")
+        let destination = try window(100002, "test.destination")
+        let gate = LiveExecutionAuthority(mode: .guide)
+        try #require(gate.admit(detector: nil))
+        live.authority = gate
+        defer { live.emergencyStop() }
+
+        func beginQuestion(in target: DesktopTarget) throws {
+            focus.target = target
+            live.boundTarget = target
+            try #require(live.beginTurn(goal: "Where is Search?", target: target, mode: .guide))
+            live.isRunning = true
+            live.taskStarted = true
+            live.observationGeneration += 1
+            try live.checkContinuityObservation(.source(.search), target: target, complete: true,
+                                                safe: true, observation: live.observationGeneration)
+            try #require(live.continuity != nil)
+        }
+
+        try beginQuestion(in: editor)
+        focus.target = destination
+        live.retireTurnObservation()
+        #expect(live.continuity == nil)
+        await live.handleServerEvent(.plannerResult(status: "preview", summary: "Old toolbar"))
+        let retired = try #require(live.conversations.selectedConversation?.entries.last)
+        #expect(retired.status == .blocked)
+        #expect(retired.reply == live.statusLine && !live.statusLine.contains("Old toolbar"))
+        #expect(!live.submitCommand("Do the same here", mode: .guide, notes: nil, typed: true))
+
+        try beginQuestion(in: destination)
+        await live.handleServerEvent(.plannerResult(status: "preview", summary: "New toolbar"))
+        #expect(live.conversations.selectedConversation?.entries.last?.status == .preview)
+        #expect(live.statusLine == "New toolbar")
+    }
+
     @Test func detachingTheSourceDropsTheReference() throws {
         let focus = Focus(), live = session(focus)
         try source(live, focus: focus)
