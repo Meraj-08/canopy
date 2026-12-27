@@ -121,6 +121,8 @@ class TaskRecord:
     # Set once anything this task observed was posing as instructions. Never cleared, even after
     # a resume: a later screen may already be the result of following them.
     saw_directives: bool = False
+    # Local only. A preview can still be invalidated while the socket worker awaits a model switch.
+    reply_revision: tuple[int, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -366,6 +368,11 @@ class BrainSession:
         self.review: PendingReview | None = None
         self.review_timeout = 30.0
         self._cmd_counter = 0
+
+    @property
+    def reply_revision(self) -> tuple[int, int]:
+        # A later picture can replace the evidence without changing the AX observation.
+        return self.observation_id, self.vision.revision
 
     def reply_allowed(self) -> bool:
         return (not self.stopped and not self.is_visual_turn_blocked()
@@ -1931,13 +1938,8 @@ class BrainSession:
             task.status, task.summary = "blocked", self.sharing_needed()
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
-        picture_revision = self.vision.revision
+        reply_revision = entry_revision, self.vision.revision
         snapshot_ready_ns = now_monotonic_ns()
-
-        def reply_superseded() -> bool:
-            # A later picture changes the planner's evidence without changing the AX observation.
-            return entry_revision != self.observation_id or picture_revision != self.vision.revision
-
         if hasattr(self.router, "last_timing"):
             self.router.last_timing = None
         usage_plan = self.telemetry.begin(self) if isinstance(self.telemetry, UsageRecorder) else None
@@ -2057,7 +2059,7 @@ class BrainSession:
                      (CommandKind.SAY, CommandKind.ANSWER) and commands[0].element_ref is None
                      and "x" not in commands[0].args else None)
             words = (reply.args.get("text") or reply.args.get("markdown", "")) if reply else ""
-            if reply and reply_superseded():
+            if reply and reply_revision != self.reply_revision:
                 task.status, task.summary = "stale", "The window changed."
                 results = []
             elif reply and (not self.reply_allowed() or not safe_reply(self.privacy, words)):
@@ -2069,10 +2071,11 @@ class BrainSession:
             else:
                 results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
                 if reply and task.status == "preview":
-                    if reply_superseded() or not self.reply_allowed():
+                    if reply_revision != self.reply_revision or not self.reply_allowed():
                         task.status, task.summary = "stale", "The window changed."
                         results = []  # Preview command arguments also contain the superseded reply.
                     else:
+                        task.reply_revision = reply_revision
                         task.summary = words
         return {
             "task": task.to_dict(),
@@ -2800,6 +2803,13 @@ class CanopyBrainServer:
             # The scoped client retires this connection on completion.
             if session.scoped_background:
                 await emit("budget.update", session.budget.report())
+            # The socket reader can replace the picture or invalidate AX during the awaits above.
+            task = session.tasks.get(outcome["task"].get("task_id"))
+            if task and task.reply_revision is not None:
+                if task.reply_revision != session.reply_revision or not session.reply_allowed():
+                    task.status, task.summary = "stale", "The window changed."
+                    outcome.update(task=task.to_dict(), results=[])
+                task.reply_revision = None
             await emit("task.updated", outcome)
             if not session.scoped_background:
                 await emit("budget.update", session.budget.report())

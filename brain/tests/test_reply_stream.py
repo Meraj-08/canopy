@@ -230,10 +230,10 @@ class VoiceWrittenReplies(VoiceSessionFixture):
 
 
 class PreviewPictures(VisionFixture):
-    async def begin_preview(self, mode):
+    async def begin_preview(self, mode, *extra):
         self.decide = lambda _: 'answer "Old picture"'
-        await self.connect(mode=mode, drive_consent=False,
-                           capabilities=["task.started", "capture.invalidation", "vision.continuous.v1", CAPABILITY])
+        await self.connect(mode=mode, drive_consent=False, capabilities=[
+            "task.started", "capture.invalidation", "vision.continuous.v1", CAPABILITY, *extra])
         self.observe(1, "initial")
         self.submit("input.text.append", text="Explain the current document", reply_id=uuid.uuid4().hex)
         await self.read("task.started")
@@ -249,6 +249,48 @@ class PreviewPictures(VisionFixture):
         outcome = await self.read("task.updated")
         self.assertEqual(outcome.data["task"]["status"], "stale")
         self.assertNotIn("Old picture", outcome.to_json())
+        self.assertEqual(outcome.data["results"], [])
+        task = self.session.tasks[outcome.data["task"]["task_id"]]
+        self.assertEqual((task.status, task.summary), ("stale", outcome.data["task"]["summary"]))
+
+    async def queue_switch(self):
+        probing, release_probe = asyncio.Event(), asyncio.Event()
+
+        async def probe(_adapter, *, managed_billing):
+            probing.set()
+            await release_probe.wait()
+
+        self.enterContext(patch("canopy_brain.server.SubscriptionPlannerAdapter.probe", probe))
+        self.release.clear()
+        await self.begin_preview("guide", "planner.model.switch")
+        await asyncio.wait_for(self.arrived.wait(), 3)
+        self.submit("planner.model.switch", request_id=str(uuid.uuid4()),
+                    provider="codex-acp:model", subscription_allow_cloud=True)
+        self.assertEqual((await self.read("planner.model.switch.result")).data["status"], "pending")
+        self.release.set()
+        await asyncio.wait_for(probing.wait(), 3)
+        self.assertEqual(next(iter(self.session.tasks.values())).summary, "Old picture")
+        return release_probe
+
+    async def test_new_picture_during_queued_switch_retires_guide_answer(self):
+        release_probe = await self.queue_switch()
+        await self.replace_picture()
+        release_probe.set()
+        await self.assert_stale()
+
+    async def test_invalidation_during_queued_switch_retires_guide_answer(self):
+        release_probe = await self.queue_switch()
+        self.submit("ax.invalidated")
+        await asyncio.wait_for(self.session.observation_invalidated.wait(), 3)
+        release_probe.set()
+        await self.assert_stale()
+
+    async def test_queued_switch_preserves_current_guide_answer(self):
+        release_probe = await self.queue_switch()
+        release_probe.set()
+        self.assertEqual((await self.read("planner.model.switch.result")).data["status"], "applied")
+        task = (await self.read("task.updated")).data["task"]
+        self.assertEqual((task["status"], task["summary"]), ("preview", "Old picture"))
 
     async def test_new_picture_during_inference_retires_dry_run_answer(self):
         self.release.clear()
