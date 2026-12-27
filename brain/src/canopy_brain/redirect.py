@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 
 from .commands import Command, CommandKind
-from .goal_check import TASK_PREFIX, _APP, _clauses, _masked_goal, _QUOTED, requested_app
+from .goal_check import TASK_PREFIX, _NAMED, _clauses, _masked_goal, _QUOTED, requested_app
 from . import mail_workflow as mail
 
 MAIL = "com.apple.mail"
@@ -23,30 +23,37 @@ _NEGATIVE = re.compile(
     r"(?:^|(?<=[\s,;.!?।]))(?:no|nahi|nahin|नहीं|मत|mat|do not|not|never|don't|dont)(?=$|[\s,;.!?।]),?", re.I)
 
 
-def mail_negation_refusal(goal: str, correction: str = "", *, active_app: str | None) -> str | None:
+_INLINE_APP = re.compile(
+    rf"^in (?:apple )?({_NAMED.pattern})(?: |$)| in (?:apple )?({_NAMED.pattern})$"
+    rf"|^({_NAMED.pattern}|मेल) (?:में|mein|me)(?: |$)", re.I)
+
+
+def mail_negation_refusal(goal: str, correction: str = "", *, active_app: str | None,
+                          parked_archive: bool = False) -> str | None:
     """Check the complete request before a verified step can split off the cue."""
     masked = _masked_goal(goal)
     leading = _NEGATIVE.match(_masked_goal(correction)) or _NEGATIVE.match(masked)
     if not leading and not _NEGATIVE.search(masked):
         return None
-    in_mail = active_app == MAIL
+    destination = mail.Destination.MAIL if active_app == MAIL else mail.Destination.UNKNOWN
+    # Only the complete replacement can dispatch locally. In active Mail,
+    # its parser may bind “in Notes” to a mailbox in the current window.
+    if leading and destination is mail.Destination.MAIL and mail.live_request(masked):
+        return mail.scope_refusal(masked)
     pending_cue = False
     for clause in _clauses(masked):
         # A comma can separate a standalone “no” from the clause it modifies.
         negative = leading or pending_cue or _NEGATIVE.search(clause)
         pending_cue = bool(_NEGATIVE.fullmatch(clause))
         part = _CORRECTION_PREFIX.sub("", " ".join(_NEGATIVE.sub(" ", clause).split()))
-        if destination := requested_app(part):
-            in_mail = destination.casefold() == "mail"
+        if app := requested_app(part):
+            destination = mail.Destination.MAIL if app.casefold() == "mail" else mail.Destination.OTHER
             continue
-        # In an active Mail request “in Notes” can name a mailbox. Only an
-        # explicit app switch above can disambiguate that from a Notes search.
-        if negative and (live := mail.live_request(part)) and (in_mail or live.account):
-            return mail.scope_refusal(masked)
-        if target := re.search(rf"\bin (?:apple )?({_APP})(?!\w)", part, re.I):
-            in_mail = target[1].casefold() == "mail"
-        if negative and (mail.is_mail_clause(part, in_mail=in_mail)
-                         or (in_mail and mail.live_count(part) is not None)):
+        # Only a destination at the edge of the clause can change the app.
+        if target := _INLINE_APP.search(part):
+            app = target[1] or target[2] or target[3]
+            destination = mail.Destination.MAIL if app.casefold() in {"mail", "मेल"} else mail.Destination.OTHER
+        if negative and mail.is_mail_clause(part, destination=destination, parked_archive=parked_archive):
             return mail.scope_refusal(masked)
     return None
 

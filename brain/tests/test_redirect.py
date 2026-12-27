@@ -80,6 +80,45 @@ class RedirectTests(GeneralActFixture):
             ("local:fixture", ["open Mail"], 1),
             ("local:fixture", ['mail prepare Work Inbox "failed PR" 5'], 1)])
 
+    def test_negation_by_destination_and_grammar(self):
+        # Expected refusal by state: Mail, explicit non-Mail, unknown.
+        destinations = [(MAIL, ""), ("com.apple.finder", "open Notes then "), ("com.apple.finder", "")]
+        for cue, verb, query, complete, archive, count in [
+            ("no", "search", "search for {}", 'search for "PR" in "Inbox" of account "Work"',
+             "archive old messages", "keep the newest five"),
+            ("नहीं", "खोजो", "{} खोजो", '"Work" खाते के "Inbox" में "PR" खोजो',
+             "पुराने संदेश आर्काइव करो", "सबसे नए पाँच रखो"),
+            ("nahi", "search karo", "{} search karo", '"Work" account ke "Inbox" mein "PR" search karo',
+             "old emails archive karo", "latest paanch rakho"),
+        ]:
+            cases = [(verb, False, (True, False, False)),
+                     (complete, False, (True, True, True)),
+                     ("Open the Archive Smart Mailbox", False, (True, True, True)),
+                     (archive, False, (True, False, True)),
+                     (count, False, (True, False, False)),
+                     (count, True, (True, False, True))]
+            for term in ("account details", "inbox", "messages", "category", "favourites", "archive messages",
+                         "keep the newest five messages", "खाता", "संदेश", "इनबॉक्स", "श्रेणी", "पसंदीदा"):
+                cases.append((query.format(term), True, (True, False, False)))
+            for part, parked, expected in cases:
+                for (app, prefix), refused in zip(destinations, expected):
+                    goal = f"{cue}, {prefix}{part}"
+                    with self.subTest(goal=goal, app=app, parked=parked):
+                        reason = mail_negation_refusal(goal, active_app=app, parked_archive=parked)
+                        self.assertEqual(bool(reason), refused)
+
+    def test_named_app_carries_until_another_destination(self):
+        for goal in ("nahi, open Notes then search for account details",
+                     "no, find files in Finder then archive old messages",
+                     "no, open Notes then search for in Mail folders then read the list",
+                     "नहीं, नोट्स में खाता खोजो फिर संदेश पढ़ो",
+                     "nahi, Notes mein PR search karo phir messages padho",
+                     "no, open Notes then search for archive messages"):
+            self.assertIsNone(mail_negation_refusal(goal, active_app=MAIL), goal)
+        for goal in ("no, switch to Notes then open Mail then search for inbox",
+                     "no, find files in Mail then read the list"):
+            self.assertIsNotNone(mail_negation_refusal(goal, active_app="com.apple.finder"), goal)
+
     def test_generic_negative_verbs_do_not_imply_mail(self):
         for goal in ("no, read the document in Preview", "archive files with no extension",
                      "no, add Finder to favorites", "open the latest file with no extension",
@@ -95,7 +134,7 @@ class RedirectTests(GeneralActFixture):
         for goal in ("Find messages with no attachments", "नहीं, PR खोजो", "nahi, PR search karo",
                      "no, open Finder then open Mail then read PR"):
             self.assertIsNotNone(mail_negation_refusal(goal, active_app=MAIL), goal)
-        for goal in ("no, archive messages", "no, keep the newest five messages",
+        for goal in ("no, archive messages",
                      "no, open the Archive Smart Mailbox", "no, show the Primary category"):
             self.assertIsNotNone(mail_negation_refusal(goal, active_app="com.apple.finder"), goal)
 
@@ -112,7 +151,7 @@ class RedirectTests(GeneralActFixture):
                 saved = self.saved(GOAL, app)
                 self.outcomes = [(verified("Inspected"), [], app, 41), (refused(), None)]
                 self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["open Notes"], 1))
-                await self.s.resume_task(saved, "nahi, open Notes then search for groceries")
+                await self.s.resume_task(saved, "nahi, open Notes then search for account details")
                 self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "open"])
                 self.assertEqual(self.commands[-1]["args"]["target"], "Notes")
 
@@ -121,6 +160,7 @@ class RedirectTests(GeneralActFixture):
             (MAIL, "search for groceries"),
             (MAIL, "search for groceries in Notes"),
             ("com.apple.finder", "Work खाते के Updates में PR खोजो"),
+            ("com.apple.finder", "open Notes then search for PR in Inbox of account Work"),
             ("com.apple.finder", "open Notes then open Mail then search for groceries"),
             ("com.apple.finder", 'find "PR" in "Inbox" of account "Work"'),
             ("com.apple.Notes", 'read selected headers matching "PR" in "Inbox" of account "Work"'),

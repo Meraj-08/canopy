@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from enum import Enum
 
 APP = "com.apple.mail"
 _PROOF = {
@@ -169,6 +170,16 @@ def requested_keep(goal: str) -> int | None:
     return int(token) if token.isdecimal() else _WORDS.index(token)
 
 
+def _english_scope(clause: str, operation: str) -> re.Match | None:
+    match = _scope_match(clause, _EN, operation)
+    if not match:
+        return None
+    suffix = match.groupdict().get("suffix")
+    if suffix and not _KEEP.fullmatch(suffix.casefold().removeprefix("while ")):
+        return None
+    return match
+
+
 def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
     """Only a scoped user clause may request message access, even before review."""
     # Exact app activations have already been removed. Any remaining clause
@@ -196,11 +207,8 @@ def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
     if parsed:
         _, match, _ = parsed
     else:
-        match = _scope_match(part, _EN, operation)
+        match = _english_scope(part, operation)
         if not match:
-            return False
-        suffix = match.groupdict().get("suffix")
-        if suffix and not _KEEP.fullmatch(suffix.casefold().removeprefix("while ")):
             return False
     indices = [int(match[key]) for key in ("query", "mailbox", "account")]
     return (all(i < len(literals) for i in indices)
@@ -241,18 +249,42 @@ def requires_mail(goal: str) -> bool:
     return any(re.search(words.cues, goal, re.I) for words in _WORDING.values())
 
 
-def is_mail_clause(clause: str, *, in_mail: bool) -> bool:
-    """Generic verbs need a Mail destination or explicit scope to count as Mail."""
-    operation = requested_operation(clause)
-    keep = requested_keep(clause)
-    if in_mail and (operation or requires_mail(clause) or keep is not None):
+class Destination(Enum):
+    MAIL = "mail"
+    OTHER = "other"
+    UNKNOWN = "unknown"
+
+
+def _complete_mail_clause(clause: str) -> bool:
+    if live := live_request(clause):
+        return bool(live.account and live.mailbox)
+    if localized_request(clause):
         return True
+    operation = _english_operation(clause)
     if operation in _ORGANIZE:
         return organization_target(clause, operation) is not None
-    if operation == "prepare" or localized_request(clause) or (operation and _scope_match(clause, _EN, operation)):
+    return bool(operation and _english_scope(clause, operation))
+
+
+def is_mail_clause(clause: str, *, destination: Destination, parked_archive: bool) -> bool:
+    if _complete_mail_clause(clause):
         return True
-    messages = re.search(r"\b(?:messages?|emails?)\b|संदेश|ईमेल", clause, re.I)
-    return bool(messages and (keep is not None or re.search(r"\barchive\b|आर्काइव|संग्रहित", clause, re.I)))
+    if destination is Destination.OTHER:
+        return False
+    # A search term cannot become an archive or count instruction.
+    if (_english_operation(clause) == "search"
+            or any(re.fullmatch(words.search.format(scope=r".+"), clause, re.I)
+                   for words in _WORDING.values())):
+        return destination is Destination.MAIL
+    if destination is Destination.MAIL:
+        return bool(requested_operation(clause) or requires_mail(clause) or requested_keep(clause) is not None
+                    or live_count(clause) is not None)
+    if parked_archive and (live_count(clause) is not None or localized_correction(clause) is not None or _KEEP.fullmatch(clause)):
+        return True
+    return bool(re.fullmatch(
+        _PREFIX + r"archive (?:.* )?(?:messages|emails)(?: .*)?"
+        r"|(?:.* )?(?:messages|emails) archive karo|(?:.* )?(?:संदेश|ईमेल) (?:आर्काइव|संग्रहित) करो",
+        clause, re.I))
 
 
 def requested_operation(clause: str) -> str | None:
