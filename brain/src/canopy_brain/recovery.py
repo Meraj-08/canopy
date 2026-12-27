@@ -1779,7 +1779,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.MAIL and cmd.args["operation"] in {"prepare", "archive"}:
                     keep = mail.requested_keep(clauses[0])
                     if keep is not None and keep != cmd.args["count"]:
-                        return finish("blocked", "The Mail plan does not preserve the requested newest messages.")
+                        return finish("blocked", mail.scope_refusal(mail_goal, wrong_count=True))
                     if (cmd.args["operation"] == "archive" and prepared_mail is not None
                             and prepared_mail != mail.archive_scope(cmd.args)):
                         return finish("blocked", "The reviewed Mail scope changed. Start a fresh selection.")

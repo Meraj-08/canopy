@@ -113,6 +113,9 @@ class MailTests(GeneralActFixture):
                     task = await self.run_goal([f"mail prepare {SCOPE} 0"], [], bad)
                     self.assertEqual(task["status"], "blocked", task)
                     self.assertEqual(self.commands, [])
+                    if bad == goal or bad == negative + ' ' + base:
+                        example = mail.scope_refusal(_clauses(base)[0], wrong_count=bad == goal)
+                        self.assertIn(example, task["summary"])
             with self.subTest(correction=keep):
                 remaining = task_steps(base + ', ' + prior)[0]['request']
                 revised = revise_remaining(MAIL, remaining, keep)

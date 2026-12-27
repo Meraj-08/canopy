@@ -29,6 +29,7 @@ class Wording:
     numbers: str
     cues: str
     example: str
+    count_example: str
 
 
 # Scope positions are named because Hindi puts the account first. Only masked
@@ -41,7 +42,8 @@ _WORDING = {
         r"(?:newest|latest|most recent)", r"(?:keep(?:ing)?|preserv(?:e|ing)|except) (?:the )?",
         "zero one two three four five six seven eight nine ten eleven twelve",
         r"\b(?:archive|smart mailbox|categor(?:y|ies)|search|read|find|favorites)\b",
-        'Try searching like this — Search for "PR" in "Inbox" of account "Work".'),
+        'Try this — Search for "PR" in "Inbox" of account "Work".',
+        'The Mail plan has the wrong count. Try “keep the newest 5”.'),
     "hi": Wording(
         r"(?:(?:मेल|mail) में )?{account} (?:खाते|अकाउंट) के {mailbox} में {query}",
         r"{scope} (?:खोजो|ढूँढो|ढूंढो|सर्च करो)",
@@ -50,7 +52,8 @@ _WORDING = {
         r"(?:सबसे नए|सबसे नये|नवीनतम|लेटेस्ट)", r"{order} {count}(?: संदेश| ईमेल)? रखो",
         "शून्य एक दो तीन चार पाँच|पांच छह|छः सात आठ नौ दस ग्यारह बारह",
         r"खोजो|ढूँढो|ढूंढो|सर्च|पढ़ो|आर्काइव|संग्रहित|रखो",
-        'ऐसे कहें — "Work" खाते के "Inbox" में "PR" खोजो।'),
+        'ऐसे कहें — "Work" खाते के "Inbox" में "PR" खोजो।',
+        'संख्या मेल नहीं खाती। ऐसे कहें — सबसे नए ५ रखो।'),
     "hinglish": Wording(
         r"(?:mail (?:mein|me) )?{account} (?:account|khate) ke {mailbox} (?:mein|me) {query}",
         r"{scope} (?:search karo|dhundo|dhoondo|khojo)",
@@ -59,7 +62,8 @@ _WORDING = {
         r"(?:latest|newest|sabse naye|sabse nae)", r"{order} {count}(?: messages| emails)? rakho",
         "zero ek do teen chaar|char paanch|panch chhe|chhah saat aath nau das gyarah baarah|barah",
         r"\b(?:khojo|dhundo|dhoondo|padho|rakho|(?:archive|search|read) karo|alawa)\b",
-        'Aise bolo — "Work" account ke "Inbox" mein "PR" search karo.'),
+        'Aise bolo — "Work" account ke "Inbox" mein "PR" search karo.',
+        'Count galat hai. Aise bolo — latest 5 rakho.'),
 }
 _EN = _WORDING["en"]
 _WORDS = _EN.numbers.split()
@@ -109,6 +113,8 @@ def _scope_match(part: str, words: Wording, operation: str) -> re.Match | None:
 
 
 def localized_request(part: str) -> tuple[str, re.Match, int] | None:
+    if part.count("\ufffc") != 6:
+        return None
     for words in (_WORDING["hi"], _WORDING["hinglish"]):
         for operation in ("search", "read", "archive"):
             if match := _scope_match(part, words, operation):
@@ -117,11 +123,9 @@ def localized_request(part: str) -> tuple[str, re.Match, int] | None:
     return None
 
 
-def scope_refusal(masked: str) -> str:
-    for words in (_WORDING["hi"], _WORDING["hinglish"]):
-        if re.search(words.cues, masked, re.I):
-            return words.example
-    return _EN.example
+def scope_refusal(masked: str, *, wrong_count: bool = False) -> str:
+    words = next((w for w in (_WORDING["hi"], _WORDING["hinglish"]) if re.search(w.cues, masked, re.I)), _EN)
+    return words.count_example if wrong_count else words.example
 
 
 _NAME = rf"(?:[a-z][a-z0-9-]{{0,95}}|{_LITERAL})"
