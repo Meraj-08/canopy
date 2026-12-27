@@ -60,6 +60,11 @@ final class GoalDraft: ObservableObject {
         return false
     }
 
+    func loadTranscript(_ transcript: String) {
+        load(transcript, voiceDerived: true)
+        pendingTranscript = nil
+    }
+
     func resetVoiceReview() {
         pendingTranscript = nil
         reviewingVoice = false
@@ -788,9 +793,7 @@ private struct WorkspaceComposer: View {
     }
 
     private func useTranscript(_ text: String) {
-        draft.load(text)
-        draft.pendingTranscript = nil
-        draft.reviewingVoice = true
+        draft.loadTranscript(text)
         presentation.voiceOpen = false
         focused.wrappedValue = true
     }

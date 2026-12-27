@@ -86,6 +86,48 @@ struct TaskFollowUpTests {
         #expect(!live.submitDraft() && live.draft.text == "do it")
     }
 
+    @Test func explicitReplacementsReleaseTheReviewButEditsAndRetriesDoNot() throws {
+        let replacement = "Scroll down"
+        for source in ["transcript", "shortcut", "history", "command"] {
+            let store = ConversationStore(inMemory: true, now: { now })
+            let saved = try add(store, replacement)
+            try add(store, "How do I open Notes?")
+            let window = try target()
+            let live = session(store) { window }
+            defer { live.emergencyStop() }
+            let panel = PanelConnection(session: live, stopPending: false, mode: .act,
+                                        openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+            let draft = live.draft
+            draft.editorText.wrappedValue = "Do it"
+            try #require(!live.submitDraft() && draft.text == "Open Notes")
+            let review = try #require(draft.followUpReview)
+            draft.reviewShortcut(replacement)
+            #expect(draft.pendingTranscript == replacement && draft.followUpReview?.expires == review.expires)
+            if source == "transcript" {
+                draft.loadTranscript(try #require(draft.pendingTranscript))
+            } else {
+                draft.pendingTranscript = nil // Discarding leaves the proposal bound.
+                #expect(draft.text == "Open Notes" && draft.followUpReview?.expires == review.expires)
+                draft.editorText.wrappedValue = replacement
+                _ = panel.perform(.tryAgain)
+                try #require(!live.isRunning && draft.followUpReview?.expires == review.expires)
+                switch source {
+                case "shortcut":
+                    draft.editorText.wrappedValue = " "
+                    draft.reviewShortcut(replacement)
+                case "history": draft.load(try #require(store.reviewForReuse(entryID: saved)))
+                default: _ = panel.perform(.fillCommand(replacement))
+                }
+            }
+            #expect(draft.text == replacement && draft.pendingTranscript == nil && draft.followUpReview == nil)
+            #expect(draft.reviewingVoice == (source == "transcript" || source == "shortcut"))
+            #expect(!draft.isTypedSubmission(replacement) && !draft.editedFollowUp)
+            #expect(!live.isRunning && live.grant == nil && store.selectedConversation?.entries.count == 2)
+            try #require(live.submitDraft())
+            #expect(live.activeRequest == replacement && !live.taskView.requiresFollowUpReview)
+        }
+    }
+
     @Test func workspaceHandsTypedFollowUpToPanelWithoutSelectingOrSubmitting() throws {
         final class Focus { var window: DesktopTarget? }
         let focus = Focus()

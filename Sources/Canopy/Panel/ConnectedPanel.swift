@@ -62,7 +62,7 @@ struct PanelConnection {
         var mode = mode
         switch action {
         case .fillCommand(let text):
-            session.draft.text = text
+            session.draft.load(text)
         case .submit(let text):
             if mode != .watch { submitReviewed(text) }
         case .correct(let text):
@@ -279,9 +279,7 @@ struct MenuBarTranscriptReview: View {
                 Text(verbatim: text).font(.caption).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Use transcript") {
-                        draft.text = text
-                        draft.pendingTranscript = nil
-                        draft.reviewingVoice = true
+                        draft.loadTranscript(text)
                     }
                     Button("Discard transcript") { draft.pendingTranscript = nil }
                 }
