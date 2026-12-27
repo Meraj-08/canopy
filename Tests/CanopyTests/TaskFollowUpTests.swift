@@ -118,6 +118,38 @@ struct TaskFollowUpTests {
         #expect(!clarified && openings == 1 && draft.isTypedSubmission("Sort these"))
     }
 
+    @Test func unreviewedShorthandStaysTypedAndLeavesTheQueueIntact() throws {
+        let first = try target(bundle: "fixture.first")
+        let next = try target(100_002, bundle: "fixture.next")
+        let live = session(ConversationStore(inMemory: true)) { nil }
+        live.selectMode(.background)
+        for window in [first, next] { live.appExperience.verified("type", in: window) }
+        var lookups = 0
+        live.backgroundWindow = { pid in
+            lookups += 1
+            return [first, next].first { $0.pid == pid }
+        }
+        live.backgroundDocument = { _ in lookups += 1; return Data([1]) }
+        let firstRoute = try #require(live.queueDestinations.first { $0.target == first })
+        live.draft.editorText.wrappedValue = "Move left"
+        live.queueDraft(firstRoute.id)
+        let existing = try #require(live.backgroundSchedule.steps.first)
+        let nextRoute = try #require(live.queueDestinations.first { $0.target == next })
+        lookups = 0
+        for shorthand in ["Do it", "  Continue!  ", followUp] {
+            live.draft.editorText.wrappedValue = shorthand
+            let revision = live.draft.revision
+            live.queueDraft(nextRoute.id)
+            #expect(live.draft.revision == revision && live.draft.isTypedSubmission(shorthand))
+            #expect(live.draft.followUpReview == nil && live.draft.notice.contains("can’t be queued"))
+            #expect(lookups == 0 && live.backgroundSchedule.steps.map(\.id) == [existing.id])
+        }
+        live.draft.editorText.wrappedValue = "Move right"
+        live.queueDraft(nextRoute.id)
+        #expect(live.backgroundSchedule.steps.map(\.goal) == ["Move left", "Move right"])
+        #expect(live.draft.text.isEmpty && !live.isRunning && live.grant == nil)
+    }
+
     @Test func backgroundQueueCannotStripMailReview() throws {
         var time = now.addingTimeInterval(-86400)
         let store = ConversationStore(inMemory: true, now: { time })
