@@ -103,6 +103,32 @@ struct LiveConversationTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func stopFencesQueuedAudioAndReorderedEvents(readyFirst: Bool) async throws {
+        try await withRecording { session, conn in
+            let route = try #require(session.confirmedVoice)
+            let generation = session.mediaGeneration
+            try #require(session.beginLiveVoiceTurn(requestID: "first", on: conn))
+            session.taskStarted = true
+            session.setMicrophoneEnabled(false)
+            let ready = BrainServerEvent.voiceReady(route)
+            let done = BrainServerEvent.taskUpdated(status: "completed", summary: "Late completion")
+            for event in readyFirst ? [ready, done] : [done, ready] {
+                await session.handleServerEvent(event)
+                #expect(!session.micEnabled && !session.isLiveStreaming && session.requestedVoice == nil)
+            }
+            await session.handleServerEvent(.liveTranscript(text: "late partial", isFinal: false))
+            await session.handleServerEvent(.voiceObservation(requestID: "second", admittedText: nil))
+            await LiveSessionController.sendCapturedAudio(generation: generation, activeGeneration: {
+                session.connection === conn && session.isLiveStreaming ? session.mediaGeneration : nil
+            }, send: { Issue.record("Sent queued audio after Stop") },
+               onFailure: { Issue.record("An old callback affected the stopped recording") })
+            #expect(session.livePartialTranscript.isEmpty && session.currentTurn == nil)
+            #expect(session.connection == nil && session.mediaGeneration != generation)
+            #expect(session.conversations.selectedConversation?.entries.count == 1)
+        }
+    }
+
     @Test func detachingBetweenRequestsInvalidatesCapture() async throws {
         try await withRecording { session, conn in
             let generation = session.mediaGeneration

@@ -120,6 +120,48 @@ class TestLiveConversation(VoiceSessionFixture):
         self.assertEqual(self.stt.transcribe.await_count, calls)
         self.assertTrue(self.socket.sent.empty())
 
+    async def retire_during_second_chunk(self, *, expire):
+        await self.listen()
+        await self.scroll(1)
+        await self.read("budget.update")
+        recognizing, returned = asyncio.Event(), asyncio.Event()
+        transcribe = self.stt.transcribe
+
+        async def delayed(*args, **kwargs):
+            result = await transcribe(*args, **kwargs)
+            recognizing.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # Simulate a recognizer that still finishes after cancellation.
+                returned.set()
+                return result
+
+        with patch.object(self.stt, "transcribe", delayed):
+            self.feed(2)
+            await asyncio.wait_for(recognizing.wait(), 1)
+            if expire:
+                with patch.object(VoiceInput, "AUDIO_GAP_TIMEOUT", .05):
+                    self.feed(3, bytes(640))
+                    await asyncio.wait_for(returned.wait(), 1)
+            else:
+                self.submit("live.stop")
+            self.feed(5)
+            self.submit("ax.elements", **self.target)
+            self.feed(4)
+            self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+            self.assertTrue(returned.is_set())
+        await self.assert_retired(6)
+        self.assertEqual(self.stt.transcribe.await_count, 2)
+        self.assertEqual(len(self.session.tasks), 1)
+        self.assertIsNone(self.session.desktop.pending)
+
+    async def test_stop_during_second_chunk_rejects_late_transcript_and_reordered_pcm(self):
+        await self.retire_during_second_chunk(expire=False)
+
+    async def test_expiry_during_second_chunk_rejects_late_transcript_and_reordered_pcm(self):
+        await self.retire_during_second_chunk(expire=True)
+
     async def test_observation_cannot_opt_in_or_undo_revocation(self):
         self.submit("ax.elements", **self.target)
         self.feed(1)
