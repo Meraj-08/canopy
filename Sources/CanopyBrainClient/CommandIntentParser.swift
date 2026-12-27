@@ -428,16 +428,15 @@ package enum CommandIntentParser {
 
         var sawSpace = false
         var sawSeparator = false
-        while idx < original.endIndex {
-            let ch = original[idx]
-            if ch.isWhitespace {
-                sawSpace = true
+        while idx < original.endIndex, original[idx].isWhitespace {
+            sawSpace = true
+            idx = original.index(after: idx)
+        }
+        if idx < original.endIndex, original[idx].unicodeScalars.allSatisfy(isSeparatorScalar) {
+            sawSeparator = true
+            idx = original.index(after: idx)
+            while idx < original.endIndex, original[idx].isWhitespace {
                 idx = original.index(after: idx)
-            } else if ch.unicodeScalars.allSatisfy(isSeparatorScalar) {
-                sawSeparator = true
-                idx = original.index(after: idx)
-            } else {
-                break
             }
         }
 
