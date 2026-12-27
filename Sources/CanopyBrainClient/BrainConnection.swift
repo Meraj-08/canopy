@@ -901,7 +901,8 @@ public actor BrainConnection {
     /// the main actor verifies the observed destination, immediately before send.
     package func sendLocalFollowUp(_ question: String, revision: UInt64,
                                    authorized: @MainActor @Sendable () -> Bool) async throws {
-        guard let id = sessionID, authenticatedLocalSession, authority?.activeRevision == revision,
+        guard authority?.mode == .dryRun || authority?.mode == .guide,
+              let id = sessionID, authenticatedLocalSession, authority?.activeRevision == revision,
               await authorized(), !Task.isCancelled, sessionID == id, authenticatedLocalSession,
               authority?.activeRevision == revision else { throw CancellationError() }
         try await sendTextRequest(question)

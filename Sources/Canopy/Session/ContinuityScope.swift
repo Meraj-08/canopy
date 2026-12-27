@@ -57,7 +57,7 @@ struct ContinuityScope {
     private let intent: Intent
     private let conversation: UUID
     private let entry: UUID
-    private let observation: Int
+    private var observation: Int
     private let expiry: ContinuousClock.Instant
 
     init(_ intent: Intent, conversation: UUID, entry: UUID, observation: Int,
@@ -67,6 +67,15 @@ struct ContinuityScope {
         self.entry = entry
         self.observation = observation
         expiry = now + .seconds(120)
+    }
+
+    /// Only the synchronous teardown of the original writer can move the
+    /// generation fence. Preserve the conversation, entry and original expiry.
+    func retiringWriter(from generation: Int, to detached: Int) -> Self? {
+        guard observation == generation, detached != generation else { return nil }
+        var copy = self
+        copy.observation = detached
+        return copy
     }
 
     func resolve(conversation: UUID, latestEntry: UUID, observation: Int,

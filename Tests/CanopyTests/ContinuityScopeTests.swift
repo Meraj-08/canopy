@@ -1,5 +1,5 @@
 import AppKit
-import CanopyBrainClient
+@testable import CanopyBrainClient
 import Testing
 @testable import Canopy
 
@@ -36,6 +36,114 @@ struct ContinuityScopeTests {
         #expect(scope.resolve(conversation: chat, latestEntry: entry, observation: 13) == nil)
         #expect(scope.resolve(conversation: chat, latestEntry: entry, observation: 12,
                               now: start + .seconds(120)) == nil)
+    }
+
+    @Test func writerRetirementDoesNotRenewOrReviveTheReference() throws {
+        let chat = UUID(), entry = UUID(), start = ContinuousClock.now
+        let scope = ContinuityScope(.search, conversation: chat, entry: entry, observation: 3, now: start)
+        #expect(scope.retiringWriter(from: 4, to: 6) == nil)
+        #expect(scope.retiringWriter(from: 3, to: 3) == nil)
+        let retired = try #require(scope.retiringWriter(from: 3, to: 5))
+        #expect(retired.resolve(conversation: chat, latestEntry: entry, observation: 3) == nil)
+        #expect(retired.resolve(conversation: chat, latestEntry: entry, observation: 5) == .search)
+        #expect(retired.resolve(conversation: chat, latestEntry: entry, observation: 5,
+                                now: start + .seconds(120)) == nil)
+    }
+
+    enum IdleSwitch: CaseIterable {
+        case sameApp, anotherApp, stopped, detached, stale, sameWindow
+    }
+
+    @Test(arguments: IdleSwitch.allCases)
+    func actAnswerRetiresDetectorAndOnlyStartsAPreview(_ scenario: IdleSwitch) async throws {
+        let name = "Continuity." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let focus = Focus()
+        let source = try window(100001, "test.editor")
+        focus.target = source
+        let live = LiveSessionController(defaults: defaults, foreground: { focus.target },
+                                         conversations: ConversationStore(inMemory: true))
+        live.setHUDVisible(true)
+        live.activeMode = .drive
+        try #require(live.preferences.update {
+            $0.driveConsent = true
+            $0.preferredPlannerModel = "ollama:demo"
+            $0.plannerFallback = "vllm:backup"
+        })
+        if scenario == .anotherApp {
+            try #require(live.setLocalPlanner(true))
+            live.localPlannerConnected = true
+        }
+        let gate = LiveExecutionAuthority(mode: .drive)
+        let detector = HumanTakeoverDetector(revoking: gate, probe: .init(frontmostPID: { 100001 }, windows: { [] }))
+        detector.arm(initialCursor: .zero)
+        detector.watch(scenario == .anotherApp ? .everything : .app(source.pid))
+        let admitted = gate.admit(startMonitor: { { detector.isArmed } })
+        try #require(admitted)
+        live.authority = gate
+        live.takeoverDetector = detector
+        live.boundTarget = source
+        let goal = "Where is Search?"
+        try #require(live.beginTurn(goal: goal, target: source, mode: .drive))
+        live.isRunning = true
+        live.taskStarted = true
+        let broker = try ExecutionBroker(directory: directory)
+        guard case let .accepted(grant) = try broker.admit(caller: "fixture", request: name, body: goal) else {
+            Issue.record("Expected a fresh fixture grant")
+            return
+        }
+        live.grant = grant
+        try live.checkContinuityObservation(.source(.search), target: source, complete: true,
+                                            safe: true, observation: live.observationGeneration)
+        #expect(throws: CancellationError.self) {
+            try live.checkContinuityObservation(.destination, target: source, complete: true,
+                                                safe: true, observation: live.observationGeneration)
+        }
+        // Settle in the disposable journal. Never open the shared writer.
+        broker.finish(grant)
+        live.grant = nil
+        defer { live.emergencyStop() }
+        await live.handleServerEvent(.plannerResult(status: "response", summary: "In the toolbar"))
+        try #require(live.continuity?.retiredSource == source)
+        #expect(!gate.isActive && !detector.isArmed && live.takeoverDetector == nil)
+        #expect(live.authority == nil && live.boundTarget == nil && live.executor == nil)
+        #expect(detector.observeMouseClick(at: .zero) == nil)
+
+        focus.target = try scenario == .sameApp ? window(100001, "test.editor", handle: 100003)
+            : window(100002, "test.destination")
+        switch scenario {
+        case .stopped: live.emergencyStop()
+        case .detached: live.detachSession()
+        case .stale: live.observationGeneration += 1
+        case .sameWindow: focus.target = source
+        case .sameApp, .anotherApp: break
+        }
+        let accepted = live.submitCommand("Do the same here", mode: .drive, notes: nil, typed: true)
+        if scenario != .sameApp && scenario != .anotherApp {
+            #expect(!accepted && !live.isRunning && live.continuity == nil)
+            return
+        }
+        try #require(accepted)
+        #expect(live.activeMode == .dryRun && live.grant == nil && live.authority == nil)
+        #expect(live.activeRequest == goal && live.continuity == nil)
+        #expect(live.conversations.selectedConversation?.entries.last?.mode == BrainExecutionMode.dryRun.rawValue)
+        let preview = LiveExecutionAuthority(mode: .dryRun)
+        try #require(preview.admit(detector: nil))
+        live.authority = preview
+        let target = try #require(focus.target)
+        live.boundTarget = target
+        live.observationGeneration += 1
+        try live.checkContinuityObservation(.destination, target: target, complete: true,
+                                            safe: true, observation: live.observationGeneration)
+        #expect(!preview.commitWrite())
+        live.finishTurn(.preview, summary: "In the toolbar")
+        live.isRunning = false
+        #expect(live.activeMode == .drive)
     }
 
     // All turns finish synchronously on the main actor before transport startup.

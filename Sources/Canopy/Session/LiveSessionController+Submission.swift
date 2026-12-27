@@ -150,10 +150,13 @@ extension LiveSessionController {
                 return false
             }
         }
-        guard canStart(mode, target: target) else {
-            if beginTurn(goal: request, target: target, mode: mode, arrivedMs: arrived) {
+        // Act follow-ups use the existing single-turn preview. Never reserve
+        // a writer, even if the destination planner proposes an action.
+        let requestMode: BrainExecutionMode = bridge != nil && mode == .drive ? .dryRun : mode
+        guard canStart(requestMode, target: target) else {
+            if beginTurn(goal: request, target: target, mode: requestMode, arrivedMs: arrived) {
                 finishTurn(.blocked, summary: statusLine)
-                if target == nil && (mode != .drive || preferences.effective.driveConsent) {
+                if target == nil && (requestMode != .drive || preferences.effective.driveConsent) {
                     taskView.blocker = .noWindow
                 }
             }
@@ -165,24 +168,24 @@ extension LiveSessionController {
             invalidateGuidance()
             detachSession()
         }
-        selectMode(mode)
+        selectMode(requestMode)
         // A refused start never reaches the end of a run, which restores the user's mode.
         defer { if !isRunning { leavePlanOnly() } }
         // A general connection never negotiated lesson.v1. Retire it while
         // idle, before reserving this request or capturing its generation.
         prepareForTeaching(goal: request)
         prepareForLiveView()
-        guard beginTurn(goal: request, target: target, mode: mode, transientReply: notes != nil,
+        guard beginTurn(goal: request, target: target, mode: requestMode, transientReply: notes != nil,
                         arrivedMs: arrived) else { return false }
         if continuation { taskView.steps = Self.visibleSteps(taskSteps, running: false) }
         tracingTextEdit = textEditEntry
-        guard reserve(request, mode: mode) else {
+        guard reserve(request, mode: requestMode) else {
             noteTextEditFailure("entry.writer")
             companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
             finishTurn(.refused, summary: statusLine)
             return false
         }
-        beginHandoffProgress(goal: notes == nil ? request : "", mode: mode)
+        beginHandoffProgress(goal: notes == nil ? request : "", mode: requestMode)
         lessonResume = resuming
         let correction = continuation ? pendingCorrection : nil
         awaitingCorrection = correction != nil
@@ -201,7 +204,7 @@ extension LiveSessionController {
         taskSteps = []
         progressConversation = conversations.selectedID
         progressPrivate = conversations.isPrivate
-        start(request, mode: mode, target: target, followUp: bridge, notes: notes,
+        start(request, mode: requestMode, target: target, followUp: bridge, notes: notes,
               localReview: requiredReviewTarget != nil,
               resumeID: continuation ? resumeID : nil, correction: correction, confirmedResume: confirmedResume,
               routed: routedTarget != nil, typed: typed && bridge == nil)
@@ -281,7 +284,8 @@ extension LiveSessionController {
                 }
                 let scope: ContinuityScope.Observation
                 if followUp != nil {
-                    guard await conn.authenticatedLocalSession, connection === conn, requestedGeneration == generation,
+                    guard mode == .guide || mode == .dryRun, requestedGrant == nil,
+                          await conn.authenticatedLocalSession, connection === conn, requestedGeneration == generation,
                           currentTurn === requestedTurn, grant == requestedGrant, authority === conn.authority,
                           authority?.activeRevision == turn else { throw CancellationError() }
                     scope = .destination

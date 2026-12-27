@@ -78,7 +78,7 @@ final class LiveSessionController: ObservableObject {
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
     var currentTurn: ConversationTurn?
-    var continuity: ContinuityScope?
+    var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
     var tracingTextEdit = false
@@ -559,7 +559,7 @@ final class LiveSessionController: ObservableObject {
     var takeoverDetector: HumanTakeoverDetector?
     @Published var boundTarget: DesktopTarget? {
         didSet {
-            if oldValue != boundTarget { continuity = nil }
+            if boundTarget == nil || oldValue != boundTarget { continuity = nil }
             if boundTarget != nil { pairedObservationAllowsWindowlessTask = false }
         }
     }
