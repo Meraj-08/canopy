@@ -628,6 +628,7 @@ extension InterruptRedirectTests {
         }
         #expect(!gate.commitWrite() && !move.transfer.ready)
         #expect(session.pendingApproval == nil && executor.paragraphWrite == nil)
+        if let detector = session.takeoverDetector { #expect(detector.isArmed) }
         if stage == "before" { session.recordCreatedDocument(old.editor, for: move) }
         await session.handleServerEvent(.taskPaused(resumeID: id, uncertain: stage == "server"))
         #expect(session.pausedTask == nil && session.paragraph == nil)
@@ -812,7 +813,7 @@ extension InterruptRedirectTests {
 }
 
 extension InterruptRedirectTests {
-    @Test(arguments: ["Use this document", "इस दस्तावेज़ में डालो", "is document mein daalo", "unlisted", "single", "typed", "off"])
+    @Test(arguments: ["Use this document", "इस दस्तावेज़ में डालो", "is document mein daalo", "unlisted", "single", "typed", "off", "escape"])
     func chooseParkedDocument(_ choice: String) async throws {
         let old = document(120002, "Old")
         let other = document(120003, "Other")
@@ -822,6 +823,9 @@ extension InterruptRedirectTests {
         try await running(foreground: {
             DesktopTarget(pid: focus.identity.pid, bundle: "com.apple.TextEdit", window: focus.editor)
         }) { session, gate, id in
+            let detector = HumanTakeoverDetector(revoking: gate)
+            detector.arm()
+            session.takeoverDetector = detector
             let move = try await pauseMove(session, gate, id, stage: "approval", old: old)
             var options = choice == "single" ? [old, other] : [old, other, third]
             session.paragraphCaret = { _ in NSRange(location: 0, length: 0) }
@@ -842,6 +846,14 @@ extension InterruptRedirectTests {
             try #require(session.correctionPhase == .parked && session.micEnabled && session.isLiveStreaming)
             #expect(!gate.isActive && !gate.commitWrite() && session.grant == nil)
             #expect(session.statusLine.contains("Canopy, use this document"))
+            try #require(session.takeoverDetector === detector)
+            if choice == "escape" {
+                #expect(detector.observeKeyDown(keyCode: 53, nowMs: 1000) == nil)
+                #expect(detector.observeKeyDown(keyCode: 53, nowMs: 1100)?.kind == .doubleEscape)
+                return
+            }
+            try #require(detector.observeMouseClick(at: CGPoint(x: 100, y: 100)) == nil)
+            #expect(!detector.isArmed && !gate.commitWrite())
             options.append(extra)
             focus = choice == "unlisted" ? extra : other
             let command = ["single", "unlisted"].contains(choice) ? "Use this document" : choice

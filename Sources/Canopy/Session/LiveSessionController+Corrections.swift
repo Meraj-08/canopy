@@ -274,6 +274,9 @@ extension LiveSessionController {
             taskStarted = false
             isRunning = false
             correctionPhase = .parked
+            // The writer has drained. Allow the user to focus a document while
+            // the live monitor still handles double Escape.
+            if heldParagraph != nil { takeoverDetector?.disarm() }
             release(stopped: true)
             statusLine = message
             companion.finishTask(status: "stopped", text: message, listening: true)
