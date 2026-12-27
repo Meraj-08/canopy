@@ -115,54 +115,79 @@ class PartialInputSessionTests(GeneralActFixture):
 
 
 class MissingObservationTests(VoiceSessionFixture):
-    """Real connection framing. The Mac's result arrives without its window observation."""
+    """Real connection framing, with a fresh server and journal for each case."""
     options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started"]}
+    canvas_stroke = "canvas draw 80 100 100 125 230 240"
 
     async def result(self, plan, **data):
         s = self.session
         s.enable_general_act()
         s.active_app = APP
         s.update_elements([button()])
-        s.pending_effect = None
         bind_image(s)
         running = asyncio.create_task(s.process_command(parse_command(plan)))
         command = (await self.read("action.execute")).data
         self.submit("action.result", cmd_id=command["cmd_id"], **{**PARTIAL, "retryable": True, **data})
         return command["cmd_id"], await asyncio.wait_for(running, 2)
 
-    async def test_partial_stroke_is_reported_with_the_missing_observation(self):
-        for plan in ("canvas draw 80 100 100 125 230 240",
-                     'cross_drag -410 100 90 150 Finder Finder expect="New Item"',
-                     'visual_act drag 80 100 230 240 "Custom swatch"'):
-            with self.subTest(plan=plan):
-                cmd_id, result = await self.result(plan)
-                self.assertIs(result.get("partial_change"), True, result)
-                self.assertEqual((result["ok"], result["status"], result["retryable"], result["dispatch_certainty"]),
-                                 (False, "failed", False, "possibly_sent"))
-                self.assertIn("No matching window observation", result["reason"])
-                self.assertIn(PARTIAL["message"], result["reason"])
-                self.assertEqual(self.session.pending_effect.command_id, cmd_id)
-                self.assertFalse(self.session.undo_stack)
-                blocked = await self.session.process_command(parse_command("ax_press #1"))
-                self.assertEqual(blocked["status"], "handoff", blocked)
+    async def assert_partial_stroke(self, plan):
+        cmd_id, result = await self.result(plan)
+        self.assertIs(result.get("partial_change"), True, result)
+        self.assertEqual((result["ok"], result["status"], result["retryable"], result["dispatch_certainty"]),
+                         (False, "failed", False, "possibly_sent"))
+        self.assertIn("No matching window observation", result["reason"])
+        self.assertIn(PARTIAL["message"], result["reason"])
+        self.assertEqual(self.session.pending_effect.command_id, cmd_id)
+        self.assertFalse(self.session.undo_stack)
+        blocked = await self.session.process_command(parse_command("ax_press #1"))
+        self.assertEqual(blocked["status"], "handoff", blocked)
 
-    async def test_contradiction_or_plain_click_gains_nothing(self):
-        for plan, bad in (("canvas draw 80 100 100 125 230 240", {"ok": True, "verified": True}),
-                          ('visual_act click 80 100 "Custom swatch"', {})):
-            with self.subTest(plan=plan):
-                _, result = await self.result(plan, **bad)
-                self.assertFalse(result["ok"])
-                self.assertNotIn("partial_change", result)
-                self.assertEqual(result["dispatch_certainty"], "possibly_sent")
-                self.assertIsNotNone(self.session.pending_effect)
+    async def test_canvas_stroke_is_reported(self):
+        await self.assert_partial_stroke(self.canvas_stroke)
 
-    async def test_placement_is_still_rewritten(self):
-        for plan in ("move_window Finder left", "maximize Finder"):
-            with self.subTest(plan=plan):
-                _, result = await self.result(plan)
-                self.assertNotIn("partial_change", result)
-                self.assertEqual(result["reason"], "No correlated window observation")
-                self.assertFalse(self.session.undo_stack)
+    async def test_cross_drag_is_reported(self):
+        await self.assert_partial_stroke('cross_drag -410 100 90 150 Finder Finder expect="New Item"')
+
+    async def test_visual_drag_is_reported(self):
+        await self.assert_partial_stroke('visual_act drag 80 100 230 240 "Custom swatch"')
+
+    async def test_partial_stroke_is_reported_and_journal_blocks_next_write(self):
+        _, result = await self.result(self.canvas_stroke)
+        self.assertIs(result.get("partial_change"), True, result)
+        self.assertIn("No matching window observation", result["reason"])
+        journal_id = self.session.pending_effect.journal_id
+        # Drop the session-local fence to exercise the retained journal entry.
+        self.session.pending_effect = None
+        blocked = await self.session.process_command(parse_command("ax_press #1"))
+        self.assertEqual((blocked["ok"], blocked["status"]), (False, "handoff"), blocked)
+        self.assertIsNotNone(self.session.history_offer)
+        self.assertEqual(self.session.history_offer.action_id, journal_id)
+        self.assertTrue(self.socket.sent.empty())
+
+    async def assert_rejected_partial(self, plan, **bad):
+        _, result = await self.result(plan, **bad)
+        self.assertFalse(result["ok"])
+        self.assertNotIn("partial_change", result)
+        self.assertEqual(result["dispatch_certainty"], "possibly_sent")
+        self.assertIsNotNone(self.session.pending_effect)
+
+    async def test_contradiction_gains_nothing(self):
+        await self.assert_rejected_partial(self.canvas_stroke, ok=True, verified=True)
+
+    async def test_plain_click_gains_nothing(self):
+        await self.assert_rejected_partial('visual_act click 80 100 "Custom swatch"')
+
+    async def assert_placement_rewritten(self, plan):
+        _, result = await self.result(plan)
+        self.assertNotIn("partial_change", result)
+        self.assertEqual(result["reason"], "No correlated window observation")
+        self.assertFalse(self.session.undo_stack)
+
+    async def test_move_window_is_still_rewritten(self):
+        await self.assert_placement_rewritten("move_window Finder left")
+
+    async def test_maximize_is_still_rewritten(self):
+        await self.assert_placement_rewritten("maximize Finder")
 
 
 if __name__ == "__main__":

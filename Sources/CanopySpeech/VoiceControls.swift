@@ -379,10 +379,28 @@ package final class VoiceSession: ObservableObject {
     /// Non-nil only inside the synchronous, reviewed draft callback.
     package private(set) var deliveringTake: VoiceTake?
 
+    package var identifyPointer: ((VoicePointer) -> (any VoicePointerWitness)?)?
+
+    package func currentPointer(
+        read: @MainActor () -> VoicePointer? = { VoicePointer.current() },
+        now: () -> TimeInterval = { AVAudioTime.seconds(forHostTime: mach_absolute_time()) }
+    ) -> (pointer: VoicePointer?, time: TimeInterval) {
+        // A slow AX lookup must never shift a pre-cue read into the cue.
+        let time = now()
+        guard var pointer = read() else { return (nil, time) }
+        if let identifyPointer {
+            let witness = identifyPointer(pointer)
+            // Compare raw samples before attaching the witness. Record a gap on change.
+            guard read() == pointer else { return (nil, time) }
+            pointer.witness = witness
+        }
+        return (pointer, time)
+    }
+
     private func startCapture(_ engine: AVAudioEngine, token: UUID) throws {
         // A segment can begin at the first buffer, before the sampling task runs.
-        let baseline = VoicePointer.current()
-        take = VoiceTake(id: token, baseline: baseline, at: AVAudioTime.seconds(forHostTime: mach_absolute_time()))
+        let baseline = currentPointer()
+        take = VoiceTake(id: token, baseline: baseline.pointer, at: baseline.time)
         try engine.start()
     }
 
@@ -391,8 +409,8 @@ package final class VoiceSession: ObservableObject {
             while !Task.isCancelled {
                 guard let self, self.state.id == token, self.state.phase == .recording else { return }
                 guard self.validContext?() == true else { return }
-                let pointer = VoicePointer.current()
-                self.take?.sample(pointer, at: AVAudioTime.seconds(forHostTime: mach_absolute_time()))
+                let sample = currentPointer()
+                self.take?.sample(sample.pointer, at: sample.time)
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
             }
         }

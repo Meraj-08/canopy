@@ -13,14 +13,15 @@ struct NativeGateTests {
     private static let refusal = "Unsupported action or protected target."
 
     func signed(_ kind: String, args: [String: Any], bundle: String, bound: Bool = false,
-                id: String = "c") throws -> DesktopAction {
+                id: String = "c", element: Int? = nil, generation: UInt64 = 1,
+                window: UInt32 = 51, display: UInt32 = 101) throws -> DesktopAction {
         func hmac(_ data: Data) -> String {
             HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: Data("token".utf8)))
                 .map { String(format: "%02x", $0) }.joined()
         }
         let now = Date().timeIntervalSince1970.rounded(.down), expires = now + 8
         var payload = ["permit-" + id, "ss", id, bundle, "1", String(format: "%.3f", expires)].joined(separator: "|")
-        if bound { payload += "|1|51|101|2.00" }
+        if bound { payload += "|\(generation)|\(window)|\(display)|2.00" }
         let signature = hmac(Data(payload.utf8))
         func decode(_ proof: String) throws -> DesktopAction {
             var permit: [String: Any] = [
@@ -28,14 +29,14 @@ struct NativeGateTests {
                 "issued_at": now, "expires_at": expires, "frame_seq": 1, "signature": signature,
             ]
             if bound {
-                permit["capture_generation"] = 1
-                permit["window_id"] = 51
-                permit["display_id"] = 101
+                permit["capture_generation"] = generation
+                permit["window_id"] = window
+                permit["display_id"] = display
                 permit["display_scale"] = 2.0
             }
             return try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: [
                 "kind": kind, "cmd_id": id, "args": args, "action_proof": proof,
-                "permit": permit,
+                "permit": permit, "element": element as Any,
             ]))
         }
         return try decode(hmac(decode("").signedContent(signature: signature)))
