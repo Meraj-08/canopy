@@ -1,5 +1,29 @@
 import CoreGraphics
 
+package enum ConversationBubbleTargetSource: Equatable {
+    case overlay(CGRect)
+    case passive
+    case none
+
+    package init(overlayFrame: CGRect?, hasBoundTarget: Bool) {
+        if let overlayFrame {
+            self = .overlay(overlayFrame)
+        } else {
+            self = hasBoundTarget ? .passive : .none
+        }
+    }
+
+    package var tracksPassively: Bool { self == .passive }
+
+    package func frame(primaryTop: CGFloat?, readAXFrame: () -> CGRect?) -> CGRect? {
+        switch self {
+        case .overlay(let frame): frame
+        case .passive: ConversationBubblePlacement.appKitTargetFrame(readAXFrame(), primaryTop: primaryTop)
+        case .none: nil
+        }
+    }
+}
+
 @MainActor
 package enum ConversationBubbleTargetTracking {
     /// The compact HUD owns this task, so hiding, expanding or dismissing it

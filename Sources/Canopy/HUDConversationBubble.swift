@@ -37,15 +37,22 @@ extension LiveSessionController {
     }
 
     func compactConversationBubble(dismissed: UUID?) -> HUDConversationBubble? {
+        let isStreaming = streamingReply != nil
         guard hudVisible != false, !conversations.isPrivate, pipWatch.screen == nil,
               executor?.hasSensitiveContent != true,
+              !hudActivity().hidesConversationBubble(isStreaming: isStreaming),
               let id = activeEntryID, id != dismissed, id != hiddenConversationReplyID,
               companion.state != .stopped,
               let text = conversationBubbleText,
               currentTurn?.entryID == id || conversations.selectedConversation?.entries.contains(where: {
                   $0.id == id && ($0.status == .completed || $0.status == .preview)
               }) == true else { return nil }
-        return HUDConversationBubble(id: id, text: text, isStreaming: streamingReply != nil)
+        return HUDConversationBubble(id: id, text: text, isStreaming: isStreaming)
+    }
+
+    var conversationBubbleTargetSource: ConversationBubbleTargetSource {
+        ConversationBubbleTargetSource(overlayFrame: overlayController.conversationTargetFrame,
+                                       hasBoundTarget: boundTarget?.window != nil)
     }
 
     /// Recheck the already bound window without refreshing its observation or granting authority.

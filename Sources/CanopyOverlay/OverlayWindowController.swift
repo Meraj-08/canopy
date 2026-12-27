@@ -388,11 +388,11 @@ public final class OverlayWindowController {
     ) {
         monitor?.cancel()
         monitor = nil
+        conversationTargetFrame = nil
         state.stopOrTakeover(reason: reason, detail: detail)
         invalidateGuidance()
         if autoHide {
             state.placement = .hidden
-            conversationTargetFrame = nil
             panel.hide()
         } else if let display = state.placement.display {
             panel.present(frame: display.frame, orderFront: false, state: state)
@@ -633,7 +633,7 @@ public final class OverlayWindowController {
         state.refresh(on: screens, primaryTop: screens.first?.frame.maxY, axWindow: current?.frame,
                       identity: current?.identity, show: show, fallback: fallback, screensChanged: screensChanged,
                       invalidateGuidance: invalidateGuidance)
-        let targetFrame = state.placement.display == nil ? nil
+        let targetFrame = state.placement.display == nil || (!show && monitor == nil) ? nil
             : OverlayPlacement.cocoaFrame(current?.frame, primaryTop: screens.first?.frame.maxY)
         if targetFrame != conversationTargetFrame { conversationTargetFrame = targetFrame }
         guard let display = state.placement.display else {

@@ -1,4 +1,6 @@
+import ApplicationServices
 import CanopyBrainClient
+import CanopyOverlay
 import Foundation
 import SwiftUI
 import Testing
@@ -102,6 +104,40 @@ struct HUDConversationBubbleTests {
         session.conversations.setPrivate(true)
         try await finishPreview("A private reply fixture.", on: session)
         #expect(try render(session, editor: editor, maximumBubbleSize: nil).height == idle.height)
+    }
+
+    @Test func restoringGuideAfterAPlanOnlyReplyKeepsPassivePlacement() async throws {
+        let session = LiveSessionController(foreground: { nil })
+        let pid: pid_t = 100_001
+        let window = AXUIElementCreateApplication(pid)
+        let target = try #require(DesktopTarget(pid: pid, bundle: "test.bubble.fixture", window: window))
+        session.boundTarget = target
+        session.activeMode = .guide
+        session.enterPlanOnly()
+        session.overlayController.hide()
+        try await finishPreview("A plan-only reply.", on: session)
+
+        #expect(session.activeMode == .guide)
+        #expect(session.overlayController.conversationTargetFrame == nil)
+        #expect(session.compactConversationBubble(dismissed: nil) != nil)
+        #expect(session.conversationBubbleTargetSource == .passive)
+    }
+
+    @Test func transcriptReviewHidesThePreviousPreviewAndItsCompletionCue() async throws {
+        let session = LiveSessionController(foreground: { nil })
+        let editor = HUDEditor()
+        try await finishPreview("A finished example.\nA second line.", on: session)
+        let preview = try #require(session.compactConversationBubble(dismissed: nil))
+
+        session.draft.pendingTranscript = "A transcript fixture"
+        #expect(session.hudActivity() == .reviewing)
+        #expect(session.compactConversationBubble(dismissed: nil) == nil)
+        let roomy = try render(session, editor: editor)
+        let tight = try render(session, editor: editor, maximumBubbleSize: nil)
+        #expect(roomy.height == tight.height)
+
+        session.draft.pendingTranscript = nil
+        #expect(session.compactConversationBubble(dismissed: nil)?.id == preview.id)
     }
 
     @Test func previewRedactsSyntheticSecretsAndRejectsUnsafeOrOversizedInput() throws {

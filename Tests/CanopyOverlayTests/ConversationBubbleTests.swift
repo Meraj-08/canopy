@@ -83,9 +83,44 @@ struct ConversationBubbleTests {
         frame = CGRect(x: 80, y: 40, width: 160, height: 140)
         controller.refreshTarget()
         #expect(controller.conversationTargetFrame == CGRect(x: 80, y: 520, width: 160, height: 140))
-        controller.stopAndClear()
+        controller.stopAndClear(autoHide: false)
+        #expect(controller.activeDisplayID == screen.id)
         controller.refreshTarget()
         #expect(controller.conversationTargetFrame == nil)
+        controller.show(on: nil)
+        #expect(controller.conversationTargetFrame != nil)
+        controller.hide()
+        #expect(controller.conversationTargetFrame == nil)
+    }
+
+    @Test func hiddenOverlayUsesTheSamePassiveSourceForPlacementAndTracking() throws {
+        let display = CGRect(x: -800, y: 900, width: 800, height: 700)
+        let overlayFrame = CGRect(x: -700, y: 950, width: 400, height: 400)
+        let fullScreenAXFrame = CGRect(x: -800, y: -700, width: 800, height: 700)
+        var passiveReads = 0
+        func frame(for source: ConversationBubbleTargetSource) -> CGRect? {
+            source.frame(primaryTop: 900) {
+                passiveReads += 1
+                return fullScreenAXFrame
+            }
+        }
+        let shown = ConversationBubbleTargetSource(overlayFrame: overlayFrame, hasBoundTarget: true)
+        #expect(!shown.tracksPassively)
+        #expect(frame(for: shown) == overlayFrame)
+        #expect(passiveReads == 0)
+
+        let hidden = ConversationBubbleTargetSource(overlayFrame: nil, hasBoundTarget: true)
+        #expect(hidden.tracksPassively)
+        let target = try #require(frame(for: hidden))
+        #expect(target == display)
+        #expect(passiveReads == 1)
+        #expect(ConversationBubblePlacement.resolve(display: display, visible: display,
+                                                    safeTopInset: 0, target: target) == nil)
+
+        let unbound = ConversationBubbleTargetSource(overlayFrame: nil, hasBoundTarget: false)
+        #expect(!unbound.tracksPassively)
+        #expect(frame(for: unbound) == nil)
+        #expect(passiveReads == 1)
     }
 
     @MainActor

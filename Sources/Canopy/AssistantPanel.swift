@@ -338,7 +338,11 @@ final class AssistantPanelController: NSObject, ObservableObject {
         )
         if state.maximumExpandedSize != available { state.maximumExpandedSize = available }
         let reply = expanded ? nil : liveSession.compactConversationBubble(dismissed: state.editor.dismissedReply)
-        let bubblePlacement = reply == nil ? nil : compactBubblePlacement(on: screen)
+        let targetSource = reply == nil ? .none : liveSession.conversationBubbleTargetSource
+        if state.tracksPassiveReplyTarget != targetSource.tracksPassively {
+            state.tracksPassiveReplyTarget = targetSource.tracksPassively
+        }
+        let bubblePlacement = reply == nil ? nil : compactBubblePlacement(on: screen, targetSource: targetSource)
         let bubbleSize = bubblePlacement?.bubbleSize
         if state.maximumCompactBubbleSize != bubbleSize { state.maximumCompactBubbleSize = bubbleSize }
         host.layoutSubtreeIfNeeded()
@@ -373,14 +377,10 @@ final class AssistantPanelController: NSObject, ObservableObject {
         }
     }
 
-    private func compactBubblePlacement(on screen: NSScreen) -> ConversationBubblePlacement? {
-        let target: CGRect?
-        if liveSession.activeMode == .guide || liveSession.boundTarget == nil {
-            target = liveSession.overlayController.conversationTargetFrame
-        } else {
-            target = ConversationBubblePlacement.appKitTargetFrame(
-                liveSession.conversationBubbleTargetAXFrame, primaryTop: NSScreen.screens.first?.frame.maxY
-            )
+    private func compactBubblePlacement(on screen: NSScreen, targetSource: ConversationBubbleTargetSource)
+        -> ConversationBubblePlacement? {
+        let target = targetSource.frame(primaryTop: NSScreen.screens.first?.frame.maxY) {
+            liveSession.conversationBubbleTargetAXFrame
         }
         return ConversationBubblePlacement.resolve(display: screen.frame, visible: screen.visibleFrame,
                                                    safeTopInset: screen.safeAreaInsets.top, target: target)
@@ -392,6 +392,7 @@ private final class AssistantPanelState: ObservableObject {
     @Published var expanded = false
     @Published var maximumExpandedSize = CGSize(width: 446, height: 600)
     @Published var maximumCompactBubbleSize: CGSize?
+    @Published var tracksPassiveReplyTarget = false
     let editor = HUDEditor()
 }
 
@@ -429,7 +430,8 @@ private struct AssistantHUDHost: View {
         ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor,
            hideAssistant: hideAssistant, openSetup: openSetup,
            maximumExpandedSize: state.maximumExpandedSize,
-           maximumCompactBubbleSize: state.maximumCompactBubbleSize, openHistory: openHistory,
+           maximumCompactBubbleSize: state.maximumCompactBubbleSize,
+           tracksPassiveReplyTarget: state.tracksPassiveReplyTarget, openHistory: openHistory,
            compactReplyGeometryChanged: compactReplyGeometryChanged)
     }
 }

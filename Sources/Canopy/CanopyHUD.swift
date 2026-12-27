@@ -34,6 +34,7 @@ struct CanopyHUD: View {
     let hideAssistant: () -> Void
     let maximumExpandedSize: CGSize
     let maximumCompactBubbleSize: CGSize?
+    let tracksPassiveReplyTarget: Bool
     let openHistory: (() -> Void)?
     let compactReplyGeometryChanged: () -> Void
 
@@ -58,6 +59,7 @@ struct CanopyHUD: View {
          openSetup: @escaping () -> Void = {},
          maximumExpandedSize: CGSize = CGSize(width: 446, height: 600),
          maximumCompactBubbleSize: CGSize? = CGSize(width: 328, height: 146),
+         tracksPassiveReplyTarget: Bool = false,
          openHistory: (() -> Void)? = nil,
          compactReplyGeometryChanged: @escaping () -> Void = {}) {
         self.liveSession = liveSession
@@ -69,6 +71,7 @@ struct CanopyHUD: View {
         self.hideAssistant = hideAssistant
         self.maximumExpandedSize = maximumExpandedSize
         self.maximumCompactBubbleSize = maximumCompactBubbleSize
+        self.tracksPassiveReplyTarget = tracksPassiveReplyTarget
         self.draft = liveSession.draft
         self.appNotes = liveSession.appNotes
         self.pipWatch = liveSession.pipWatch
@@ -107,15 +110,10 @@ struct CanopyHUD: View {
         return status
     }
 
-    private var liveMic: Bool { liveSession.micEnabled && liveSession.isLiveStreaming }
+    private var liveMic: Bool { liveSession.hudLiveMic }
 
     private var phase: HUDActivity {
-        HUDActivity.resolve(companion: liveSession.companion, running: liveSession.isRunning,
-                            voice: voice.activity, hasSound: voice.hasSound,
-                            reviewing: draft.pendingTranscript != nil || draft.reviewingVoice,
-                            liveMic: liveMic, sharing: liveSession.screenCaptureEnabled,
-                            requesting: liveSession.micEnabled && !liveMic,
-                            reduceMotion: reduceMotion)
+        liveSession.hudActivity(reduceMotion: reduceMotion)
     }
 
     private var activity: (title: String, icon: String)? {
@@ -183,6 +181,7 @@ struct CanopyHUD: View {
     private var hudLayout: some View {
         let reply = expanded ? nil : liveSession.compactConversationBubble(dismissed: editor.dismissedReply)
         let replyID = reply?.id
+        let trackedReplyID = tracksPassiveReplyTarget ? replyID : nil
         let bubbleSize = reply == nil ? nil : maximumCompactBubbleSize
         return VStack(spacing: expanded ? 5 : 2) {
             cloudButton
@@ -247,15 +246,13 @@ struct CanopyHUD: View {
             }
         }
         .fixedSize()
-        .task(id: replyID) {
-            if replyID != nil, liveSession.activeMode != .guide, liveSession.boundTarget != nil {
-                await ConversationBubbleTargetTracking.watch(
-                    read: { liveSession.conversationBubbleTargetAXFrame },
-                    changed: compactReplyGeometryChanged
-                )
-            } else {
-                compactReplyGeometryChanged()
-            }
+        .onChange(of: replyID, initial: true) { _, _ in compactReplyGeometryChanged() }
+        .task(id: trackedReplyID) {
+            guard trackedReplyID != nil else { return }
+            await ConversationBubbleTargetTracking.watch(
+                read: { liveSession.conversationBubbleTargetAXFrame },
+                changed: compactReplyGeometryChanged
+            )
         }
     }
 
