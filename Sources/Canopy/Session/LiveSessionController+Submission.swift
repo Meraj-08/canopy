@@ -69,6 +69,13 @@ extension LiveSessionController {
         }
         guard hudVisible != false, correctionPhase == .idle, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }
+        if notes == nil, resuming == nil, requiredReviewTarget == nil, routedTarget == nil,
+           !continuation, !Self.isMidTaskCorrection(trimmed) {
+            if let handled = routeLocalMemoryQuery(trimmed, mode: mode, typed: typed) { return handled }
+        } else if HistoricalTaskQuery(trimmed) != nil {
+            // Never send a history lookup as a routed task, lesson or notes preview.
+            return false
+        }
         if micEnabled && (!isLiveStreaming || mode != activeMode || continuation) {
             emergencyStop(reason: "Switched to typed input")
         }

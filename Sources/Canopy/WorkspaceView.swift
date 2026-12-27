@@ -557,8 +557,17 @@ private struct WorkspaceComposer: View {
             }
             if !session.isRunning && !session.statusLine.isEmpty && session.statusLine != "Ready"
                 && (session.activeEntryID == nil || store.selectedConversation?.entries.last?.status == .running) {
-                Text(verbatim: session.statusLine).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(2).textSelection(.enabled)
+                if session.localMemoryDisplay != nil, session.taskState == .ended(.reply(session.statusLine)) {
+                    ScrollView {
+                        Text(verbatim: session.statusLine).font(.callout).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 140)
+                    .scrollBounceBehavior(.basedOnSize)
+                } else {
+                    Text(verbatim: session.statusLine).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(2).textSelection(.enabled)
+                }
             }
             if capturing && !presentation.voiceOpen {
                 Text(verbatim: voice.status).font(.caption).foregroundStyle(.secondary)

@@ -61,7 +61,7 @@ extension LiveSessionController {
               activeMode == .drive, !external, lesson == nil, lessonResume == nil, correctionPhase == .idle,
               interruptedEdit == nil, !correctionControlAvailable(text),
               WatchSubmission.classify(text, mode: activeMode)?.isStop != true else { return false }
-        return LiveView.isQuestion(text)
+        return HistoricalTaskQuery(text) == nil && LiveView.isQuestion(text)
     }
 
     func askLiveView(_ text: String) {
