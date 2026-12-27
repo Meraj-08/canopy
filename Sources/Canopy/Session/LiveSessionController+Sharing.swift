@@ -187,6 +187,7 @@ extension LiveSessionController {
 
     private func retireObservation() {
         guard taskStarted, let connection else { return }
+        retireTurnObservation()
         Task {
             do { try await connection.invalidateAXObservation() } catch {
                 guard self.connection === connection else { return }

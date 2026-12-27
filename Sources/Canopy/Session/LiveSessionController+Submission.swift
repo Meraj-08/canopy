@@ -117,6 +117,19 @@ extension LiveSessionController {
                 return true
             }
         }
+        let bridge: ContinuityScope.Intent?
+        if ContinuityScope.requested(trimmed) {
+            guard typed, notes == nil, resuming == nil, requiredReviewTarget == nil, routedTarget == nil,
+                  let intent = takeContinuity(to: target, mode: mode) else {
+                draft.notice = "Focus a different window and ask the full question again. Nothing was sent."
+                statusLine = draft.notice
+                return false
+            }
+            bridge = intent
+        } else {
+            bridge = nil
+        }
+        let request = bridge?.rawValue ?? trimmed
         let textEditEntry = Self.isNewTextEditSubmission(trimmed)
         if textEditEntry {
             textEditFirstFailure = nil
@@ -149,33 +162,42 @@ extension LiveSessionController {
                 return false
             }
         }
-        guard canStart(mode, target: target) else {
-            if beginTurn(goal: trimmed, target: target, mode: mode, arrivedMs: arrived) {
+        // Act follow-ups use the existing single-turn preview. Never reserve
+        // a writer, even if the destination planner proposes an action.
+        let requestMode: BrainExecutionMode = bridge != nil && mode == .drive ? .dryRun : mode
+        guard canStart(requestMode, target: target) else {
+            if beginTurn(goal: request, target: target, mode: requestMode, arrivedMs: arrived) {
                 finishTurn(.blocked, summary: statusLine)
-                if target == nil && (mode != .drive || preferences.effective.driveConsent) {
+                if target == nil && (requestMode != .drive || preferences.effective.driveConsent) {
                     taskView.blocker = .noWindow
                 }
             }
             return false
         }
-        selectMode(mode)
+        // A new window gets a new Brain session, executor, sharing snapshot and
+        // authority. Do this before reserving the new task or pinning its turn.
+        if bridge != nil {
+            invalidateGuidance()
+            detachSession()
+        }
+        selectMode(requestMode)
         // A refused start never reaches the end of a run, which restores the user's mode.
         defer { if !isRunning { leavePlanOnly() } }
         // A general connection never negotiated lesson.v1. Retire it while
         // idle, before reserving this request or capturing its generation.
-        prepareForTeaching(goal: trimmed)
+        prepareForTeaching(goal: request)
         prepareForLiveView()
-        guard beginTurn(goal: trimmed, target: target, mode: mode, transientReply: notes != nil,
+        guard beginTurn(goal: request, target: target, mode: requestMode, transientReply: notes != nil,
                         arrivedMs: arrived) else { return false }
         if continuation { taskView.steps = Self.visibleSteps(taskSteps, running: false) }
         tracingTextEdit = textEditEntry
-        guard reserve(trimmed, mode: mode) else {
+        guard reserve(request, mode: requestMode) else {
             noteTextEditFailure("entry.writer")
             companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
             finishTurn(.refused, summary: statusLine)
             return false
         }
-        beginHandoffProgress(goal: notes == nil ? trimmed : "", mode: mode)
+        beginHandoffProgress(goal: notes == nil ? request : "", mode: requestMode)
         lessonResume = resuming
         let correction = continuation ? pendingCorrection : nil
         awaitingCorrection = correction != nil
@@ -194,9 +216,10 @@ extension LiveSessionController {
         taskSteps = []
         progressConversation = conversations.selectedID
         progressPrivate = conversations.isPrivate
-        start(trimmed, mode: mode, target: target, notes: notes, localReview: requiredReviewTarget != nil,
+        start(request, mode: requestMode, target: target, followUp: bridge, notes: notes,
+              localReview: requiredReviewTarget != nil,
               resumeID: continuation ? resumeID : nil, correction: correction, confirmedResume: confirmedResume,
-              routed: routedTarget != nil, typed: typed)
+              routed: routedTarget != nil, typed: typed && bridge == nil)
         return true
     }
 
@@ -229,6 +252,7 @@ extension LiveSessionController {
     }
 
     func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?,
+                       followUp: ContinuityScope.Intent? = nil,
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
                        correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false,
                        typed: Bool = false, modelReview: ModelSwitchReview? = nil) {
@@ -241,6 +265,7 @@ extension LiveSessionController {
         statusLine = "Looking at your request…"
         companion.transition(to: .thinking, text: statusLine)
 
+        let requestedGrant = grant
         let requestedGeneration = generation
         let requestedTurn = currentTurn
         Task { @MainActor [self, notesRevision = appNotes.revision] in
@@ -273,7 +298,21 @@ extension LiveSessionController {
                           takeoverDetector?.isArmed == true
                     else { throw CancellationError() }
                 }
-                try await observeTarget(on: conn, target: target, routed: routed)
+                let scope: ContinuityScope.Observation
+                if followUp != nil {
+                    guard mode == .guide || mode == .dryRun, requestedGrant == nil,
+                          await conn.authenticatedLocalSession, connection === conn, requestedGeneration == generation,
+                          currentTurn === requestedTurn, grant == requestedGrant, authority === conn.authority,
+                          authority?.activeRevision == turn else { throw CancellationError() }
+                    scope = .destination
+                } else if typed, !routed, !localReview, notes == nil, resumeID == nil, correction == nil,
+                          let intent = ContinuityScope.Intent(question: trimmed) {
+                    scope = .source(intent)
+                } else {
+                    scope = .ordinary
+                }
+                let expectedObservation = observationGeneration &+ 1
+                try await observeTarget(on: conn, target: target, routed: routed, continuity: scope)
                 guard requestedGeneration == generation, currentTurn === requestedTurn, connection === conn, !taskStarted,
                       authority?.activeRevision == turn else { return }
                 let current = routed
@@ -310,6 +349,16 @@ extension LiveSessionController {
                     }
                 } else if let resumeID {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
+                } else if let followUp {
+                    guard let replyID = replyTurn?.id else { throw CancellationError() }
+                    try await conn.sendLocalFollowUp(followUp.rawValue, revision: turn, replyID: replyID) { [weak self] in
+                        guard let self, self.isRunning, !self.taskStarted, self.hudVisible != false,
+                              self.replyTurn?.id == replyID,
+                              self.connection === conn, self.authority === conn.authority,
+                              self.generation == requestedGeneration, self.currentTurn === requestedTurn,
+                              self.activeMode == mode, self.grant == requestedGrant else { return false }
+                        return self.continuityDestinationIsCurrent(target, observation: expectedObservation)
+                    }
                 } else {
                     if typed, mode == .drive, !external, !liveEnabled, !micEnabled, !localReview,
                        !conversations.isPrivate, notes == nil, correction == nil, let target, let grant {
@@ -378,6 +427,8 @@ extension LiveSessionController {
                     statusLine = "Pip couldn’t start noticing your own mouse and keys, so it didn’t begin. Nothing was changed. Try again."
                 } else if blocker == .noWindow {
                     statusLine = "Target changed or unavailable. Focus the intended window and try again."
+                } else if followUp != nil {
+                    statusLine = "Pip couldn’t verify this window for a local follow-up. Ask the full question again."
                 } else {
                     statusLine = "Pip couldn’t connect. Try again."
                 }
@@ -388,6 +439,7 @@ extension LiveSessionController {
                     finishTurn(.failed, summary: statusLine)
                     settleCorrection(accepted: false)
                     release(stopped: true)
+                    if followUp != nil { detachSession() }
                 }
             }
         }

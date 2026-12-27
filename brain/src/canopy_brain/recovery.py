@@ -24,7 +24,7 @@ from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, Check
 from .workflows import BrowserHandoff
 from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
                             repeats, target_changed, target_context, unconditional_sequence)
-from .guardrails import PromptInjectionGuard, normalize_obfuscated_text
+from .guardrails import PrivacyShieldScrubber, PromptInjectionGuard, normalize_obfuscated_text
 from .instant import APP_ALIASES, open_conflicts_with_request
 from .protocol import AXElement
 from .providers import (
@@ -196,6 +196,7 @@ ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCU
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT, K.PIXEL_CLICK, *REVIEWED_GESTURES}
 GUARD = PromptInjectionGuard()
+_ANSWER_SCRUBBER = PrivacyShieldScrubber()
 # A reply may arrive in a code fence. The fence itself is never a command.
 FENCE = re.compile(r"\s*```\w*\s*")
 # Longer than a native 30s question and its 35s permit.
@@ -208,6 +209,31 @@ def challenge_visible(elements: dict[int, AXElement]) -> bool:
     # A row is content, such as the subject of a mail. It does not stand in the way.
     return any(CHALLENGE.search(" ".join(e.label.split())) for e in elements.values()
                if not e.secure and e.role != ROW)
+
+
+# Only complete read-only questions qualify for local continuity.
+# Keep the vocabulary aligned with ContinuityScope.Intent.
+_READ_ONLY_QUESTION = re.compile(
+    r"(?:summari[sz]e this(?: window)?|summarize this (?:page|document)|explain this(?: window)?|what can i do here"
+    r"|where is (?:search|the search field|settings|save|the save button|export|the export button)"
+    r"|show me search|where are (?:the )?settings|where are the failed (?:pull request notifications|pr emails)"
+    r"|find failed pr (?:emails|notifications))[?!.]?", re.ASCII | re.IGNORECASE,
+)
+
+
+def local_question(session: BrainSession, goal: str) -> bool:
+    return (session.local_only and len(goal) <= 128 and goal.isascii() and goal.isprintable()
+            and _READ_ONLY_QUESTION.fullmatch(" ".join(goal.split())) is not None)
+
+
+def planner_answer(cmd: Command, *, question: bool) -> tuple[str, str]:
+    """Only continuity questions get a bounded response. Preserve checked handoffs."""
+    answer = cmd.args["markdown"] if cmd.kind == K.ANSWER else cmd.args["text"]
+    if _ANSWER_SCRUBBER.scrub(answer).count:
+        return "blocked", "Pip withheld private text."
+    if question:
+        return "response", answer[:240]
+    return "handoff", answer
 
 
 def user_handoff(session: BrainSession, goal: str) -> str | None:
@@ -1674,16 +1700,18 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     answer = cmd.args.get("text") or cmd.args.get("markdown", "")
                     if task.saw_directives or not session.reply_allowed() or not safe_reply(session.privacy, answer):
                         return finish("blocked", "Pip withheld private text.")
-                    task.reply_revision = revision, picture
-                    # A first, standalone answer to an admitted chat turn has no
-                    # desktop outcome to hand back. Never promote a resumed task,
-                    # a preliminary action, or an annotation to a successful reply.
-                    if (mode.value == "drive" and session.reply_stream is not None and speech_start_ns is None
-                            and turns == 1 and not resuming and not receipts
-                            and not task.commands_dispatched and not task.commands_blocked and not task.commands_verified
-                            and cmd.element_ref is None and "x" not in cmd.args):
-                        return finish("response", answer)
-                    return finish("handoff", answer)
+                    standalone = (
+                        mode.value == "drive" and speech_start_ns is None and turns == 1 and not resuming and not receipts
+                        and not task.commands_dispatched and not task.commands_blocked and not task.commands_verified
+                        and cmd.element_ref is None and "x" not in cmd.args
+                    )
+                    outcome, answer = planner_answer(cmd, question=standalone and local_question(session, goal))
+                    # Admitted chat can finish with a full answer without granting cross-app continuity.
+                    if outcome == "handoff" and standalone and session.reply_stream is not None:
+                        outcome = "response"
+                    if outcome in ("response", "handoff"):
+                        task.reply_revision = revision, picture
+                    return finish(outcome, answer)
                 if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES, *MANIPULATION_IMAGE_STEPS} and not frame:
                     return finish("blocked", "Visual targeting needs the current window image")
                 if (app == mail.APP and cmd.kind not in {K.MAIL, K.WAIT, K.INSPECT, K.VERIFY, K.OPEN}

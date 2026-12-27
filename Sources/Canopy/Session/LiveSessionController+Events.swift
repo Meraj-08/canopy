@@ -328,7 +328,10 @@ extension LiveSessionController {
             progressID = currentTurn?.usedAppNotes == true ? nil : id
             taskSteps = steps
             taskView.steps = Self.visibleSteps(steps, running: true)
-        case .taskUpdated(let status, let summary):
+        case .taskUpdated(let reportedStatus, let reportedSummary):
+            let stalePreview = reportedStatus == "preview" && currentTurn?.previewObservationRetired == true
+            let status = stalePreview ? "stale" : reportedStatus
+            let summary = stalePreview ? "The window changed. Ask again in the current window." : reportedSummary
             executor?.clearReferences()
             guard !stopIfNotesPreviewChanged() else { return }
             drivePause.resumed()

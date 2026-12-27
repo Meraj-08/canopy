@@ -24,7 +24,7 @@ else:
 
 class WrittenReplies(unittest.IsolatedAsyncioTestCase):
     async def start(self, *packets, enabled=True, mode="dry-run", valid_id=True, controls=None,
-                    provider="ollama:fixture", goal="Explain the current document"):
+                    provider="ollama:fixture", local_only=False, goal="Explain the current document"):
         self.enterContext(patch.dict(os.environ, {}, clear=True))
         if provider == "openai:fixture":
             os.environ["OPENAI_API_KEY"] = "fixture"
@@ -37,7 +37,7 @@ class WrittenReplies(unittest.IsolatedAsyncioTestCase):
         self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
         self.addAsyncCleanup(self.close)
         self.sid = None
-        self.submit("session.create", mode=mode, confirmations=True, drive_consent=mode == "drive",
+        self.submit("session.create", mode=mode, confirmations=True, drive_consent=mode == "drive", local_only=local_only,
                     capabilities=["task.started", "capture.invalidation"] + ([CAPABILITY] if enabled else []),
                     owner_nonce="n" * 32, owner_proof=make_owner_proof(TOKEN, "n" * 32))
         created = await self.receive("session.created")
@@ -120,6 +120,21 @@ class WrittenReplies(unittest.IsolatedAsyncioTestCase):
         await self.start(delta('say "Check the editor"'), DONE, mode="drive", valid_id=False)
         task = (await self.receive("task.updated")).data["task"]
         self.assertEqual(task["status"], "handoff")
+
+    async def test_local_drive_answer_survives_stream_completion_as_response(self):
+        await self.start(delta('answer "The title is'), delta(' Paris."'), DONE, mode="drive", local_only=True)
+        await self.partial(1, "The title")
+        await self.partial(2, "The title is")
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual((task["status"], task["summary"], task["commands_dispatched"]),
+                         ("response", "The title is Paris.", 0))
+
+    async def test_admitted_local_chat_outside_continuity_keeps_full_answer(self):
+        words = "Equal keys keep their original order. " * 8 + "This sort is stable."
+        self.assertGreater(len(words), 240)
+        await self.start(delta(f'answer "{words}"'), DONE, mode="drive", local_only=True, goal="Explain sorting")
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual((task["status"], task["summary"], task["commands_dispatched"]), ("response", words, 0))
 
     async def test_drive_line_without_stream_completion_is_not_a_handoff(self):
         await self.start(delta('say "The title is'), delta(' Paris."\n'), mode="drive")
@@ -233,6 +248,25 @@ class WrittenReplies(unittest.IsolatedAsyncioTestCase):
         task = (await self.receive("task.updated")).data["task"]
         self.assertEqual(task["summary"], "Window detail")
 
+    async def test_local_guide_question_needs_admitted_turn_for_markdown(self):
+        await self.start(delta('answer "Old toolbar"'), DONE, mode="guide", local_only=True,
+                         goal="Where is Search?", valid_id=False,
+                         controls=[dict(ref=1, role="AXButton", label="Search")])
+        outcome = (await self.receive("task.updated")).data
+        self.assertEqual(outcome["task"]["summary"], "Preview only: 1 command(s)")
+        self.assertEqual(outcome["results"], [])
+        self.assertNotIn("Old toolbar", str(outcome))
+
+    async def test_local_guide_question_bounds_admitted_reply_without_command_arguments(self):
+        words = "Toolbar " * 35
+        await self.start(delta(f'answer "{words}"'), DONE, mode="guide", local_only=True,
+                         goal="Where is Search?", controls=[dict(ref=1, role="AXButton", label="Search")])
+        outcome = (await self.receive("task.updated")).data
+        self.assertEqual(outcome["task"]["status"], "preview")
+        self.assertEqual(outcome["task"]["summary"], words[:240])
+        self.assertEqual(outcome["task"]["commands_dispatched"], 0)
+        self.assertEqual(outcome["results"], [])
+
     async def test_windowless_dry_run_can_show_final_answer_without_stream(self):
         await self.start(delta('answer "An example"'), DONE, enabled=False)
         task = (await self.receive("task.updated")).data["task"]
@@ -297,7 +331,7 @@ class PreviewPictures(VisionFixture):
         self.arrived.set()
         return httpx.Response(200, stream=Body(delta('answer "Old picture"'), DONE))
 
-    async def begin_preview(self, mode, *, press=False):
+    async def begin_preview(self, mode, *, press=False, local_goal="Where is Search?"):
         capabilities = ["task.started", "capture.invalidation", "vision.continuous.v1", CAPABILITY]
         local_question = mode == "drive" and not press
         if press:
@@ -308,7 +342,7 @@ class PreviewPictures(VisionFixture):
         elif local_question:
             self.server.providers = [parse_provider_spec("ollama:llava")]
             self.server.transport = httpx.MockTransport(self.local_answer)
-            goal = "Where is Search?"
+            goal = local_goal
         else:
             self.decide = lambda _: 'answer "Old picture"'
             goal = "Explain the current document"
@@ -339,7 +373,7 @@ class PreviewPictures(VisionFixture):
         self.assertEqual((task.status, task.summary), ("stale", outcome.data["task"]["summary"]))
         return task
 
-    async def hold_completed_preview(self, mode="guide", *, press=False):
+    async def hold_completed_preview(self, mode="guide", *, press=False, **options):
         # Let the socket reader change the evidence after planning and before task.updated.
         run_task = BrainSession.run_task
         completed = asyncio.get_running_loop().create_future()
@@ -352,7 +386,7 @@ class PreviewPictures(VisionFixture):
             return outcome
 
         self.enterContext(patch.object(BrainSession, "run_task", run_then_wait))
-        await self.begin_preview(mode, press=press)
+        await self.begin_preview(mode, press=press, **options)
         outcome = await asyncio.wait_for(completed, 3)
         self.assertIn("Old picture", outcome["task"]["summary"])
         if mode == "guide":
@@ -385,6 +419,13 @@ class PreviewPictures(VisionFixture):
         task = outcome["task"]
         self.assertEqual(task["status"], "response")
         self.assertEqual((task["summary"], task["commands_dispatched"]), ("Old picture", 0))
+        await self.replace_picture()
+        publish.set()
+        await self.assert_stale()
+
+    async def test_new_picture_retires_drive_markdown_response_before_publication(self):
+        publish, outcome = await self.hold_completed_preview("drive", local_goal="Explain the current document")
+        self.assertEqual((outcome["task"]["status"], outcome["task"]["summary"]), ("response", "Old picture"))
         await self.replace_picture()
         publish.set()
         await self.assert_stale()

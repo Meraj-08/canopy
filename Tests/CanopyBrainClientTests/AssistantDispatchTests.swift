@@ -27,6 +27,28 @@ struct AssistantDispatchTests {
     }
 
     @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"))
+    func continuityRechecksAuthorityAfterWindowValidation() async throws {
+        try await withBrain(localOnly: true) { url, token in
+            let gate = LiveExecutionAuthority(mode: .guide)
+            try #require(gate.admit(detector: nil))
+            let revision = try #require(gate.activeRevision)
+            let client = BrainConnection(url: url, ownerToken: token, authority: gate)
+            try await client.connect(mode: .guide, localOnly: true, integrationMode: .canopyUsesPlanner)
+            do {
+                let replyID = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+                try await client.sendLocalFollowUp("Where is Search?", revision: revision, replyID: replyID) {
+                    gate.revoke()
+                    return true
+                }
+                Issue.record("The follow-up survived Stop")
+            } catch is CancellationError {
+                #expect(!gate.isActive)
+            }
+            await client.stopAndDisconnect()
+        }
+    }
+
+    @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"))
     func previewAndSignedLocalDispatch() async throws {
         try await withBrain(localOnly: true, exercise: exerciseDesktop)
     }

@@ -84,6 +84,7 @@ final class LiveSessionController: ObservableObject {
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
     var currentTurn: ConversationTurn?
+    var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
     var tracingTextEdit = false
@@ -266,6 +267,7 @@ final class LiveSessionController: ObservableObject {
         localMemoryDisplay = nil
         backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
+        continuity = nil
         progressID = nil
         discardPausedTask()
         progressConversation = nil
@@ -297,6 +299,7 @@ final class LiveSessionController: ObservableObject {
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
+        continuity = nil
         guard admitRequest(goal) else { return false }
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         targetBundle = target?.bundle
@@ -334,6 +337,10 @@ final class LiveSessionController: ObservableObject {
         switch taskState {
         case .idle, .ended: active = false
         case .asking, .looking, .working: active = true
+        }
+        if unresolved || currentTurn?.uncertain == true || currentTurn?.usedAppNotes == true ||
+            (status != .completed && status != .preview) {
+            continuity = nil
         }
         if currentTurn != nil || active || isRunning || unresolved {
             endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
@@ -588,6 +595,7 @@ final class LiveSessionController: ObservableObject {
     var takeoverDetector: HumanTakeoverDetector?
     @Published var boundTarget: DesktopTarget? {
         didSet {
+            if boundTarget == nil || oldValue != boundTarget { continuity = nil }
             if boundTarget != nil { pairedObservationAllowsWindowlessTask = false }
         }
     }
