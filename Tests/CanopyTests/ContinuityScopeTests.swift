@@ -68,6 +68,28 @@ struct ContinuityScopeTests {
         live.isRunning = false
     }
 
+    @Test(arguments: ["response", "handoff", "blocked", "unverified"])
+    func onlyAnAnsweredPlannerQuestionSurvives(_ status: String) throws {
+        let focus = Focus(), live = session(focus)
+        let event = BrainServerEvent.plannerResult(status: status, summary: "In the toolbar")
+        guard case let .taskUpdated(result, _) = event.lifecycleEvent else {
+            Issue.record("Expected a planner lifecycle result")
+            return
+        }
+        try source(live, focus: focus, status: ConversationTurn.status(result))
+        focus.target = try window(100002, "test.destination")
+        let intent = live.takeContinuity(to: focus.target, mode: .guide)
+        #expect(intent == (status == "response" ? .failures : nil))
+    }
+
+    @Test func detachingTheSourceDropsTheReference() throws {
+        let focus = Focus(), live = session(focus)
+        try source(live, focus: focus)
+        try #require(live.continuity != nil)
+        live.detachSession()
+        #expect(live.continuity == nil && live.boundTarget == nil && live.authority == nil)
+    }
+
     @Test func unrelatedTurnClearsTheReferenceAtAdmission() throws {
         let focus = Focus(), live = session(focus)
         try source(live, focus: focus)

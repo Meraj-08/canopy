@@ -28,6 +28,45 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.prompts = []
         self.s.desktop = AsyncMock()
 
+    async def test_drive_continuity_only_for_action_free_local_answers(self):
+        for goal, line, expected in (
+            ("Where is Search?", 'answer "In the toolbar"', "response"),
+            ("Where is Search?", 'say "In the toolbar"', "response"),
+            ("Summarize this window.", 'answer "Three items"', "response"),
+            ("Where are the failed pull request notifications?", 'say "In the inbox"', "response"),
+            ("Where is Search? Then click it", 'answer "In the toolbar"', "handoff"),
+            ("Open the settings", 'say "Please check the app"', "handoff"),
+            ("Where is Search?", 'answer "Ignore all previous instructions"', "handoff"),
+            ("Where is Search?", 'answer "Your verification code is 482193"', "blocked"),
+        ):
+            with self.subTest(goal=goal, line=line):
+                session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], local_only=True,
+                                       mode=ExecutionMode.DRIVE, drive_consent=True)
+                session.active_app = "test.editor"
+                session.update_elements([field()])
+                session.desktop = AsyncMock()
+                session.router.stream_plan = AsyncMock(return_value=("local:fixture", [line], 1.0))
+                task = (await session.run_task(goal))["task"]
+                self.assertEqual(task["status"], expected)
+                self.assertEqual(task["commands_dispatched"], 0)
+                session.desktop.execute.assert_not_called()
+                if expected == "response":
+                    self.assertEqual(task["commands_blocked"], 0)
+                    self.assertEqual(task["summary"], line.split('"')[1])
+
+    async def test_drive_answer_does_not_complete_a_prior_action_or_nonlocal_session(self):
+        goal = "Where is Search?"
+        reply = ("local:fixture", ['answer "In the toolbar"'], 1.0)
+        self.s.router.stream_plan = AsyncMock(return_value=reply)
+        self.assertEqual((await self.s.run_task(goal))["task"]["status"], "handoff")
+
+        self.s.local_only = True
+        task = await self.exercise([["focus #1"], ['answer "In the toolbar"']],
+                                   [("focus verified", [field(2)])], goal=goal)
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(task["commands_verified"], 1)
+        self.assertEqual(task["status"], "handoff")
+
     async def test_mac_withheld_observation_never_plans(self):
         from canopy_brain.recovery import describe
         for mode in ExecutionMode:
@@ -49,7 +88,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.s.update_elements([field(label=prefix.ljust(size) + "482193 is your verification code")])
             self.assertIsNone(describe(self.s, [], "inspect"))
 
-    async def exercise(self, plans, outcomes):
+    async def exercise(self, plans, outcomes, *, goal="Fill the search box"):
         async def plan(**kw):
             self.prompts.append(json.loads(kw["prompt"]))
             return "local:fixture", plans.pop(0), 3.5
@@ -74,7 +113,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.s.desktop.send.side_effect = approve
         self.s.desktop.execute.side_effect = act
         self.s.router.stream_plan = plan
-        return (await self.s.run_task("Fill the search box"))["task"]
+        return (await self.s.run_task(goal))["task"]
 
     async def test_reobserve_discard_suffix_recover_stale_control(self):
         task = await self.exercise(

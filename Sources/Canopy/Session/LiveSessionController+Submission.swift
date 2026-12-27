@@ -201,9 +201,10 @@ extension LiveSessionController {
         taskSteps = []
         progressConversation = conversations.selectedID
         progressPrivate = conversations.isPrivate
-        start(request, mode: mode, target: target, notes: notes, localReview: requiredReviewTarget != nil,
+        start(request, mode: mode, target: target, followUp: bridge, notes: notes,
+              localReview: requiredReviewTarget != nil,
               resumeID: continuation ? resumeID : nil, correction: correction, confirmedResume: confirmedResume,
-              routed: routedTarget != nil, typed: typed, followUp: bridge)
+              routed: routedTarget != nil, typed: typed && bridge == nil)
         return true
     }
 
@@ -236,9 +237,10 @@ extension LiveSessionController {
     }
 
     func start(_ trimmed: String, mode: BrainExecutionMode, target: DesktopTarget?,
+                       followUp: ContinuityScope.Intent? = nil,
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
                        correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false,
-                       typed: Bool = false, followUp: ContinuityScope.Intent? = nil) {
+                       typed: Bool = false) {
         isRunning = true
         taskView.state = .looking
         statusLine = "Looking at your request…"
@@ -319,7 +321,9 @@ extension LiveSessionController {
                 }
                 statusLine = "Sent"
                 predicate = "entry.send_request"
-                if let followUp {
+                if let resumeID {
+                    try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
+                } else if let followUp {
                     try await conn.sendLocalFollowUp(followUp.rawValue, revision: turn) { [weak self] in
                         guard let self, self.isRunning, !self.taskStarted, self.hudVisible != false,
                               self.connection === conn, self.authority === conn.authority,
@@ -327,8 +331,6 @@ extension LiveSessionController {
                               self.activeMode == mode, self.grant == requestedGrant else { return false }
                         return self.continuityDestinationIsCurrent(target, observation: expectedObservation)
                     }
-                } else if let resumeID {
-                    try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else {
                     if typed, mode == .drive, !external, !liveEnabled, !micEnabled, !localReview,
                        !conversations.isPrivate, notes == nil, correction == nil, let target, let grant {

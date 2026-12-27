@@ -23,7 +23,7 @@ from .goal_check import (_FIXED_EVIDENCE, CheckNeedsText, ReviewGap, advance_ste
 from .workflows import BrowserHandoff
 from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
                             repeats, target_changed, target_context, unconditional_sequence)
-from .guardrails import PromptInjectionGuard, normalize_obfuscated_text
+from .guardrails import PrivacyShieldScrubber, PromptInjectionGuard, normalize_obfuscated_text
 from .instant import APP_ALIASES, open_conflicts_with_request
 from .protocol import AXElement
 from .providers import (
@@ -186,6 +186,7 @@ ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCU
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT, K.PIXEL_CLICK, *REVIEWED_GESTURES}
 GUARD = PromptInjectionGuard()
+_ANSWER_SCRUBBER = PrivacyShieldScrubber()
 # A reply may arrive in a code fence. The fence itself is never a command.
 FENCE = re.compile(r"\s*```\w*\s*")
 # Longer than a native 30s question and its 35s permit.
@@ -198,6 +199,16 @@ def challenge_visible(elements: dict[int, AXElement]) -> bool:
     # A row is content, such as the subject of a mail. It does not stand in the way.
     return any(CHALLENGE.search(" ".join(e.label.split())) for e in elements.values()
                if not e.secure and e.role != ROW)
+
+
+# Only a complete read-only question can end with an answer instead of
+# handing control back. Keep the vocabulary aligned with ContinuityScope.Intent.
+_READ_ONLY_QUESTION = re.compile(
+    r"(?:summari[sz]e this(?: window)?|summarize this (?:page|document)|explain this(?: window)?|what can i do here"
+    r"|where is (?:search|the search field|settings|save|the save button|export|the export button)"
+    r"|show me search|where are (?:the )?settings|where are the failed (?:pull request notifications|pr emails)"
+    r"|find failed pr (?:emails|notifications))[?!.]?", re.ASCII | re.IGNORECASE,
+)
 
 
 def user_handoff(session: BrainSession, goal: str) -> str | None:
@@ -1644,10 +1655,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     active_turn_recorded = True
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
-                    answer, sensitive = session.privacy.scrub_area(cmd.args.get("text", ""))
-                    if sensitive:
+                    raw = cmd.args["markdown" if cmd.kind == K.ANSWER else "text"]
+                    answer, sensitive = session.privacy.scrub_area(raw)
+                    if sensitive or _ANSWER_SCRUBBER.scrub(raw).count:
                         return finish("blocked", "Pip withheld private text.")
-                    return finish("handoff", GUARD.quarantine(answer)[0][:240])
+                    answer, findings = GUARD.quarantine(answer)
+                    if (mode.value == "drive" and session.local_only and turns == 1 and not resuming
+                            and not receipts and not task.commands_dispatched and not task.commands_blocked
+                            and not task.commands_verified
+                            and answer.strip() and not findings and _READ_ONLY_QUESTION.fullmatch(" ".join(goal.split()))):
+                        return finish("response", answer[:240])
+                    return finish("handoff", answer[:240])
                 if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES, *MANIPULATION_IMAGE_STEPS} and not frame:
                     return finish("blocked", "Visual targeting needs the current window image")
                 if cmd.kind not in ALLOWED and not (session.general_act and cmd.kind in MANIPULATION_STEPS):

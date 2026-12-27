@@ -311,14 +311,14 @@ final class LiveSessionController: ObservableObject {
         case .idle, .ended: active = false
         case .asking, .looking, .working: active = true
         }
-        if currentTurn != nil || active || isRunning || unresolved {
-            endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
-        }
-        settleLiveAnswer()
         if unresolved || currentTurn?.uncertain == true || currentTurn?.usedAppNotes == true ||
             (status != .completed && status != .preview) {
             continuity = nil
         }
+        if currentTurn != nil || active || isRunning || unresolved {
+            endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
+        }
+        settleLiveAnswer()
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
         tracingTextEdit = false
         currentTurn = nil
@@ -559,6 +559,7 @@ final class LiveSessionController: ObservableObject {
     var takeoverDetector: HumanTakeoverDetector?
     @Published var boundTarget: DesktopTarget? {
         didSet {
+            if oldValue != boundTarget { continuity = nil }
             if boundTarget != nil { pairedObservationAllowsWindowlessTask = false }
         }
     }
