@@ -10,7 +10,7 @@ import httpx
 from canopy_brain.protocol import Envelope, make_owner_proof
 from canopy_brain.providers import parse_provider_spec
 from canopy_brain.reply_stream import CAPABILITY
-from canopy_brain.server import CanopyBrainServer
+from canopy_brain.server import BrainSession, CanopyBrainServer
 
 if __package__:
     from .test_continuous_vision import Socket, TOKEN, VisionFixture
@@ -230,10 +230,10 @@ class VoiceWrittenReplies(VoiceSessionFixture):
 
 
 class PreviewPictures(VisionFixture):
-    async def begin_preview(self, mode, *extra):
+    async def begin_preview(self, mode):
         self.decide = lambda _: 'answer "Old picture"'
-        await self.connect(mode=mode, drive_consent=False, capabilities=[
-            "task.started", "capture.invalidation", "vision.continuous.v1", CAPABILITY, *extra])
+        await self.connect(mode=mode, drive_consent=False,
+                           capabilities=["task.started", "capture.invalidation", "vision.continuous.v1", CAPABILITY])
         self.observe(1, "initial")
         self.submit("input.text.append", text="Explain the current document", reply_id=uuid.uuid4().hex)
         await self.read("task.started")
@@ -253,42 +253,41 @@ class PreviewPictures(VisionFixture):
         task = self.session.tasks[outcome.data["task"]["task_id"]]
         self.assertEqual((task.status, task.summary), ("stale", outcome.data["task"]["summary"]))
 
-    async def queue_switch(self):
-        probing, release_probe = asyncio.Event(), asyncio.Event()
+    async def hold_completed_preview(self):
+        # Let the socket reader change the evidence after planning and before task.updated.
+        run_task = BrainSession.run_task
+        completed = asyncio.get_running_loop().create_future()
+        publish = asyncio.Event()
 
-        async def probe(_adapter, *, managed_billing):
-            probing.set()
-            await release_probe.wait()
+        async def run_then_wait(session, *args, **kwargs):
+            outcome = await run_task(session, *args, **kwargs)
+            completed.set_result(outcome)
+            await publish.wait()
+            return outcome
 
-        self.enterContext(patch("canopy_brain.server.SubscriptionPlannerAdapter.probe", probe))
-        self.release.clear()
-        await self.begin_preview("guide", "planner.model.switch")
-        await asyncio.wait_for(self.arrived.wait(), 3)
-        self.submit("planner.model.switch", request_id=str(uuid.uuid4()),
-                    provider="codex-acp:model", subscription_allow_cloud=True)
-        self.assertEqual((await self.read("planner.model.switch.result")).data["status"], "pending")
-        self.release.set()
-        await asyncio.wait_for(probing.wait(), 3)
-        self.assertEqual(next(iter(self.session.tasks.values())).summary, "Old picture")
-        return release_probe
+        self.enterContext(patch.object(BrainSession, "run_task", run_then_wait))
+        await self.begin_preview("guide")
+        outcome = await asyncio.wait_for(completed, 3)
+        self.assertEqual(outcome["task"]["summary"], "Old picture")
+        self.assertTrue(outcome["results"])
+        return publish
 
-    async def test_new_picture_during_queued_switch_retires_guide_answer(self):
-        release_probe = await self.queue_switch()
+    async def test_new_picture_before_publication_retires_guide_answer(self):
+        publish = await self.hold_completed_preview()
         await self.replace_picture()
-        release_probe.set()
+        publish.set()
         await self.assert_stale()
 
-    async def test_invalidation_during_queued_switch_retires_guide_answer(self):
-        release_probe = await self.queue_switch()
+    async def test_invalidation_before_publication_retires_guide_answer(self):
+        publish = await self.hold_completed_preview()
         self.submit("ax.invalidated")
         await asyncio.wait_for(self.session.observation_invalidated.wait(), 3)
-        release_probe.set()
+        publish.set()
         await self.assert_stale()
 
-    async def test_queued_switch_preserves_current_guide_answer(self):
-        release_probe = await self.queue_switch()
-        release_probe.set()
-        self.assertEqual((await self.read("planner.model.switch.result")).data["status"], "applied")
+    async def test_delayed_publication_preserves_current_guide_answer(self):
+        publish = await self.hold_completed_preview()
+        publish.set()
         task = (await self.read("task.updated")).data["task"]
         self.assertEqual((task["status"], task["summary"]), ("preview", "Old picture"))
 
