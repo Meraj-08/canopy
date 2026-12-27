@@ -160,22 +160,26 @@ struct SelectionReading<Handle: Hashable>: Equatable {
         complete && fresh.complete && self == fresh
     }
 
-    /// Try another representation only if this attribute is unsupported. A failed
-    /// read is not evidence for an empty selection, even if a fallback would answer.
+    /// No selected rows can still mean selected cells. Require an explicit
+    /// empty array and no failed reads before reporting an empty selection.
     static func selectedItems(role: String, read: (String) -> (AXError, [Handle]?)) -> [Handle]? {
         var keys = AXSelection.attributes(for: role).map(\.name)
         // Some tables expose only selected children, and some lists only rows.
         if role == "AXTable" || role == "AXOutline" { keys.append(kAXSelectedChildrenAttribute) }
         if role == "AXList" { keys.append(kAXSelectedRowsAttribute) }
+        var sawEmpty = false
         for key in keys {
             let (status, items) = read(key)
             switch status {
-            case .success: return items
+            case .success:
+                guard let items else { return nil }
+                if !items.isEmpty { return items }
+                sawEmpty = true
             case .attributeUnsupported: continue
             default: return nil
             }
         }
-        return nil
+        return sawEmpty ? [] : nil
     }
 
     /// Check the whole action surface, not just the controls sent to the planner.

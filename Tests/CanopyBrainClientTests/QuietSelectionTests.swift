@@ -135,6 +135,14 @@ struct QuietSelectionTests {
             }
             #expect(items == nil)
         }
+        let empty = Reading.selectedItems(role: "AXTable") { key in
+            key == kAXSelectedRowsAttribute ? (.success, []) : (.attributeUnsupported, nil)
+        }
+        #expect(empty == [])
+        let failedCells = Reading.selectedItems(role: "AXTable") { key in
+            key == kAXSelectedRowsAttribute ? (.success, []) : (.cannotComplete, nil)
+        }
+        #expect(failedCells == nil)
         let fallback = Reading.selectedItems(role: "AXOutline") { key in
             key == kAXSelectedChildrenAttribute ? (.success, [11]) : (.attributeUnsupported, nil)
         }
@@ -182,6 +190,14 @@ struct QuietSelectionTests {
         let unnamed = reading([(1, [10])])
         let known = reading([(1, [10])], names: [10: "Trip"])
         let many = reading([(1, Array(0...16))])
+        func sidebarAndCell(_ cell: Int) -> SelectionReading<Int> {
+            let selected = SelectionReading<Int>.selectedItems(role: "AXTable") { key in
+                (.success, key == kAXSelectedCellsAttribute ? [cell] : [])
+            }
+            return reading([(1, [10]), (2, selected)], names: [10: "Sidebar", 20: "A", 21: "B"])
+        }
+        try await dispatch(sidebarAndCell(20), sidebarAndCell(21))
+        try await dispatch(sidebarAndCell(20), sidebarAndCell(20), sends: true)
         try await dispatch(unknown, unknown)
         try await dispatch(unknown, empty)
         try await dispatch(empty, unknown)
