@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -28,10 +29,7 @@ CANVAS = "canvas draw 10 20 100 120"
 ARCHIVE = 'mail archive Work Inbox "disposable message" 5'
 
 
-def connect(brain, app, writes, reply=None, private=False):
-    nonce = secrets.token_hex()
-    s, _ = brain._create(dict(private_history=private, mode="drive", drive_consent=True, owner_nonce=nonce,
-                              owner_proof=make_owner_proof(brain.owner_token, nonce)), SimpleNamespace(send=None))
+def observe(s, app):
     s.active_app = app
     s.update_elements([AXElement(1, "AXTextArea", "Editor", (0, 0, 30, 30), focused=True)], window_id=700)
     s.scope_id = "private scope"
@@ -44,6 +42,13 @@ def connect(brain, app, writes, reply=None, private=False):
     s.latest_frame_seq = 12
     s.latest_frame_jpeg = b"\xff\xd8\xff\xd9"
     s.frame_observation = s.observation_id
+
+
+def connect(brain, app, writes, reply=None, private=False):
+    nonce = secrets.token_hex()
+    s, _ = brain._create(dict(private_history=private, mode="drive", drive_consent=True, owner_nonce=nonce,
+                              owner_proof=make_owner_proof(brain.owner_token, nonce)), SimpleNamespace(send=None))
+    observe(s, app)
 
     async def send(raw):
         data = Envelope.from_json(raw).data
@@ -296,6 +301,106 @@ class JournalPrivacy(unittest.IsolatedAsyncioTestCase):
                                         else "Mail archive verified 3, kept 5")
                     result = await s.process_command(parse_command(line))
                     self.assertTrue(result["ok"], result)
+
+    async def start_stroke(self, plan):
+        socket = Socket()
+        handler = asyncio.create_task(self.brain.handle_connection(socket))
+
+        async def close():
+            socket.inbox.put_nowait(None)
+            await asyncio.wait_for(handler, 2)
+
+        self.addAsyncCleanup(close)
+        sid = None
+
+        def post(kind, **data):
+            socket.inbox.put_nowait(Envelope(kind, data, session=sid).to_json())
+
+        async def read(kind):
+            event = await asyncio.wait_for(socket.sent.get(), 2)
+            self.assertEqual(event.type, kind, event.data)
+            return event
+
+        nonce = secrets.token_hex()
+        post("session.create", mode="drive", drive_consent=True, history_controls=True,
+             owner_nonce=nonce, owner_proof=make_owner_proof(self.brain.owner_token, nonce))
+        sid = (await read("session.created")).session
+        session = self.brain.sessions[sid]
+        observe(session, "com.figma.Desktop")
+        session.enable_general_act()
+
+        plans = iter([plan, 'done "Finished"'])
+
+        async def scripted(**kwargs):
+            return "local:fixture", [next(plans)], 1.0
+
+        session.router.stream_plan = scripted
+        post("input.text.append", text="Draw a short stroke on the canvas")
+        return session, post, read, close
+
+    async def test_lost_stop_notice_is_offered_again_after_refusal(self):
+        _, post, read, close = await self.start_stroke(CANVAS)
+        await read("action.execute")
+        post("task.dismiss")
+        old = (await read("history.check")).data
+        await read("task.updated")
+        await close()
+        self.assertEqual(self.brain.journal.unresolved_count(), 1)
+        _, retry, blocked, _ = await self.start_stroke("canvas draw 30 40 200 230")
+        other = (await blocked("history.check")).data
+        await blocked("task.updated")
+        await blocked("budget.update")
+        self.assertNotEqual(other["token"], old["token"])
+        for token, expected in [(old["token"], False), (other["token"], True)]:
+            retry("history.checked", token=token)
+            self.assertEqual((await blocked("history.result")).data["released"], expected)
+
+    async def test_expired_stop_token_does_not_release(self):
+        session, post, read, _ = await self.start_stroke(CANVAS)
+        await read("action.execute")
+        post("task.dismiss")
+        notice = (await read("history.check")).data
+        await read("task.updated")
+        session.history_offer = replace(session.history_offer, expires_at=0)
+        post("history.checked", token=notice["token"])
+        self.assertFalse((await read("history.result")).data["released"])
+        self.assertEqual(self.brain.journal.unresolved_count(), 1)
+
+    async def test_dismiss_during_stroke(self):
+        session, post, read, _ = await self.start_stroke(CANVAS)
+        first = (await read("action.execute")).data
+        post("task.dismiss")
+        notice = (await read("history.check")).data
+        self.assertEqual(set(notice), {"kind", "app", "token"})
+        self.assertEqual(notice["kind"], "canvas")
+        self.assertEqual((await read("task.updated")).data["task"]["status"], "stopped")
+        self.assertTrue(session.stopped)
+        self.assertFalse(session.mic_authorized or session.screen_authorized)
+        corrected = "canvas draw 30 40 200 230"
+        for kind, data in [
+            ("input.text.append", dict(text=notice["token"])), ("task.resume", dict(resume_id="old")),
+            ("confirm.reply", dict(approved=True)), ("live.start", {}),
+            ("ax.elements", dict(active_app=TEXT, elements=[], screen_authorized=True)),
+        ]:
+            post(kind, **data)
+            self.assertEqual((await read("error")).data["code"], "inactive")
+        self.assertEqual(self.brain.journal.unresolved_count(), 1)
+        for token, expected in [("wrong", False), (notice["token"], True), (notice["token"], False)]:
+            post("history.checked", token=token)
+            self.assertEqual((await read("history.result")).data["released"], expected)
+        self.assertEqual(self.brain.journal.unresolved_count(), 0)
+        fresh, finish, next_event, _ = await self.start_stroke(corrected)
+        second = (await next_event("action.execute")).data
+        self.assertNotEqual(first["permit"]["permit_id"], second["permit"]["permit_id"])
+        self.assertNotEqual(first["cmd_id"], second["cmd_id"])
+        self.assertEqual(second["kind"], "canvas")
+        self.assertEqual(second["args"]["points"], "30,40;200,230")
+        fresh.update_elements(list(fresh.elements.values()), window_id=700)
+        finish("action.result", cmd_id=second["cmd_id"], ok=True, verified=False, evidence="Sent",
+               dispatch_certainty="dispatched", change_observed=True)
+        task = (await next_event("task.updated")).data["task"]
+        self.assertEqual(task["commands_dispatched"], 1)
+        await next_event("budget.update")
 
     async def test_direct_notice_releases_only_one_without_dispatch(self):
         for app in (TEXT, "com.apple.Notes"):
