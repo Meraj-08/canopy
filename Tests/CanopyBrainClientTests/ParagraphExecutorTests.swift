@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -49,12 +50,15 @@ struct ParagraphExecutorTests {
     }
 
     @Test func reviewedSelectionAndPanelObservations() async throws {
-        let result = try await select("exact")
-        try #require(result.ok && result.verified && result.dispatchCertainty == .observedEffect)
-        var receipt = result.wire(id: "c")
-        receipt.removeValue(forKey: "cmd_id")
-        receipt.removeValue(forKey: "app_response_ms")
-        var fixtures: [String: Any] = ["press": receipt]
+        var fixtures: [String: Any] = [:]
+        for kind in ["press", "type", "bold"] {
+            let result = kind == "press" ? try await select("exact") : try await edit(kind, change: "exact")
+            try #require(result.ok && result.verified && result.dispatchCertainty == .observedEffect)
+            var receipt = result.wire(id: "c")
+            receipt.removeValue(forKey: "cmd_id")
+            receipt.removeValue(forKey: "app_response_ms")
+            fixtures[kind] = receipt
+        }
         for (name, roles) in [("panel", ["AXWindow"]), ("sheet", ["AXWindow", "AXSheet"]),
                               ("nested", ["AXWindow", "AXWindow"]), ("menu", ["AXWindow", "AXMenu"])] {
             func transient(_ node: Int) -> Bool {
@@ -155,5 +159,86 @@ extension ParagraphExecutorTests {
         #expect(editor.reviews == 1)
         #expect(editor.writes == (change == "same" ? 1 : 0))
         if change != "same" { #expect(receipt.dispatchCertainty == .notSent) }
+    }
+}
+
+extension ParagraphExecutorTests {
+    private func edit(_ kind: String, change: String) async throws -> DesktopResult {
+        let typing = kind == "type"
+        let editor = Editor()
+        let approved = "Heading"
+        let original = typing ? "" : editor.text
+        let range = typing ? NSRange(location: 0, length: 0) : NSRange(location: 6, length: 7)
+        editor.text = original
+        editor.selection = range
+        var boldRange = NSRange(location: 0, length: 0)
+        func contents() -> NSAttributedString {
+            let key = NSAttributedString.Key("AXFont")
+            let name = "AXFontName"
+            let value = NSMutableAttributedString(string: editor.text, attributes: [key: [name: "Helvetica"]])
+            if boldRange.length > 0 { value.addAttribute(key, value: [name: "Helvetica-Bold"], range: boldRange) }
+            return value
+        }
+        let proof = typing ? nil : ParagraphBoldProof(before: contents(), range: range)
+        if !typing { try #require(proof != nil) }
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let now = Date().timeIntervalSince1970
+        let revision = try #require(authority.activeRevision)
+        try #require(authority.beginCommand(revision: revision, expiresAt: now + 60))
+        let args = typing ? ["text": "canopy-selection-" + String(repeating: "a", count: 24),
+                             "expect": "new_document", "review": "required"]
+                          : ["target": "Format", "value": "Font > Bold", "review": "required"]
+        let wire: [String: Any] = ["cmd_id": "paragraph-c", "kind": typing ? "type" : "menu", "args": args,
+            "permit": ["permit_id": "p", "session_id": "s", "cmd_id": "paragraph-c", "target_app": "com.apple.TextEdit",
+                       "issued_at": now, "expires_at": now + 60, "frame_seq": 0, "signature": String(repeating: "0", count: 64)]]
+        let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+        let result = await GeneralAction.perform(action, authority: authority, risk: .run,
+            confirm: { _ in editor.reviews += 1; return true },
+            current: { editor.text == original && editor.selection == range }, recheck: { .run },
+            requireVerification: true, write: {
+                editor.writes += 1
+                if change == "editor" { editor.focused = 2 }
+                if typing {
+                    switch change {
+                    case "wrong": editor.text = "Changed"
+                    case "partial": editor.text = "Head"
+                    case "unchanged": break
+                    default: editor.text = approved
+                    }
+                } else {
+                    switch change {
+                    case "wrong": boldRange = NSRange(location: 14, length: 4)
+                    case "partial": boldRange = NSRange(location: 6, length: 4)
+                    case "extra": boldRange = NSRange(location: 5, length: 8)
+                    case "unchanged": break
+                    default: boldRange = range
+                    }
+                    if change == "text" { editor.text = "First\nChanged\nBody" }
+                    if change == "selection" { editor.selection = NSRange(location: 14, length: 4) }
+                }
+                return .delivered
+            }, effect: {
+                if typing {
+                    return ParagraphWrite.readback(editor: 1, focused: editor.focused, expected: approved, text: editor.text)
+                }
+                return proof?.readback(editor: 1, focused: editor.focused, selected: editor.selection,
+                                       after: contents(), mark: change == "unmarked" ? nil : "✓") ?? .none
+            }, evidence: "Edit", timing: .init(settle: .milliseconds(10), interval: .milliseconds(2)))
+        #expect(editor.reviews == 1 && editor.writes == 1)
+        return authority.endCommand(result)
+    }
+
+    @Test(arguments: ["wrong", "partial", "unchanged", "editor"])
+    func newDocumentRequiresExactTyping(_ change: String) async throws {
+        let result = try await edit("type", change: change)
+        #expect(!result.ok && !result.verified && result.dispatchCertainty != .observedEffect)
+    }
+
+    @Test(arguments: ["wrong", "partial", "extra", "unchanged", "editor", "text", "selection", "unmarked"])
+    func boldRequiresOnlyApprovedRange(_ change: String) async throws {
+        let result = try await edit("bold", change: change)
+        #expect(!result.ok && !result.verified && result.dispatchCertainty != .observedEffect)
     }
 }

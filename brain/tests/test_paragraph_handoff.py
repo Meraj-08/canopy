@@ -105,7 +105,9 @@ class ParagraphProtocolTests(ReviewFixture):
             self.post("ax.elements", active_app=app, elements=[dict(self.field, secure=secure)],
                       cmd_id=action["cmd_id"], scope_id=opened if kind == "open" else destination, scan_status="complete",
                       transient_layer=open_layer if kind == "open" else created_layer)
-            if kind == "open" and unverified:
+            if kind == "type":
+                self.post("action.result", cmd_id=action["cmd_id"], **EXECUTOR["type"])
+            elif kind == "open" and unverified:
                 self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=False,
                           dispatch_certainty="dispatched", evidence="No readback")
             else:
@@ -131,7 +133,9 @@ class ParagraphProtocolTests(ReviewFixture):
                 self.assertTrue(action["cmd_id"].startswith("paragraph-"))
                 self.assertEqual(action["args"].get("review"), "required", action["args"])
                 self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
-                if step == "press":
+                if step == "menu":
+                    self.post("action.result", cmd_id=action["cmd_id"], **EXECUTOR["bold"])
+                elif step == "press":
                     self.assertEqual(action["args"]["keys"], "option+shift+up")
                     self.post("action.result", cmd_id=action["cmd_id"], **EXECUTOR["press"])
                 else:
@@ -176,7 +180,7 @@ class ParagraphProtocolTests(ReviewFixture):
         self.assertEqual(action["kind"], "menu")
         self.assertEqual(action["args"], {"target": "Format", "value": "Font > Bold", "review": "required"})
         self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
-        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX matched")
+        self.post("action.result", cmd_id=action["cmd_id"], **EXECUTOR["bold"])
         await self.status("completed")
 
     async def test_redirect_uses_reviewed_reference_only(self):

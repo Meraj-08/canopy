@@ -3785,6 +3785,10 @@ public final class DesktopActionExecutor {
                 }
                 return .delivered
             }, effect: {
+                if paragraph != nil {
+                    return ParagraphWrite.readback(editor: field, focused: context.root.element(kAXFocusedUIElementAttribute),
+                                                   expected: expected, text: field.editorText)
+                }
                 guard let now = field.editorText else { return .none }
                 if now.utf8.elementsEqual(expected.utf8) {
                     return .verified(inserting ? "AX selection replacement matched" : "AX field value matched")
@@ -4664,7 +4668,8 @@ public final class DesktopActionExecutor {
         let bold = paragraphBold
         let makingBold = bold != nil
         let boldText = bold?.preview
-        if makingBold && (boldText == nil || !ParagraphBold.unmarked(command)) {
+        let boldProof = bold?.proof()
+        if makingBold && (boldText == nil || boldProof == nil || !ParagraphBold.unmarked(command)) {
             return .refused("Check the selection and whether Bold is already on.")
         }
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
@@ -4687,7 +4692,7 @@ public final class DesktopActionExecutor {
                 return now.command == command && now.parents == parents && command.rawLabel == label
             },
             recheck: reviewed, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
-            requireVerification: !generalActions || quietView != nil,
+            requireVerification: makingBold || !generalActions || quietView != nil,
             requestDeadline: quietView?.deadline,
             grounded: { opening.grounded(context.groundedWindows()) && (quietView == nil || viewInFront()) },
             openedWindow: { context.openedWindow(opening) },
@@ -4704,6 +4709,11 @@ public final class DesktopActionExecutor {
                 pressed = Date()
                 return command.pressOnce()
             }, effect: {
+                if let bold {
+                    guard let boldProof, find()?.command == command else { return .none }
+                    return bold.readback(boldProof, root: context.root,
+                                         mark: command.read(kAXMenuItemMarkCharAttribute) as? String)
+                }
                 if let view = quietView {
                     guard viewItem(view, after: true) != nil else { return .none }
                     return .verified("AX menu changed to its inverse")
@@ -4711,10 +4721,6 @@ public final class DesktopActionExecutor {
                 if let inverse, find() == nil,
                    AXPresentationControls.child(menu, role: kAXMenuItemRole, title: inverse) != nil {
                     return .verified("AX menu changed to its inverse")
-                }
-                if makingBold, let mark = command.read(kAXMenuItemMarkCharAttribute) as? String,
-                   !mark.isEmpty, find()?.command == command {
-                    return .verified("AX menu checkmark changed")
                 }
                 if let initialMark, let mark = command.read(kAXMenuItemMarkCharAttribute) as? String,
                    mark != initialMark, find()?.command == command {
