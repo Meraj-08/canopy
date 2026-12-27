@@ -707,6 +707,8 @@ public final class LiveCGEventDriver {
         verifyTarget: @MainActor () -> InputTargetIdentity?,
         confirm: ((String) async -> Bool)? = nil,
         verifyReadback: (@MainActor () -> DragDropReadback)? = nil,
+        prepareCanvas: @MainActor () async -> Bool = { true },
+        postedPoint: @MainActor (CGPoint, Bool) -> Void = { _, _ in },
         verifyPoint: @MainActor (CGPoint) -> Bool = { _ in true }
     ) async -> NativeInputOutcome {
         if case .failure(let err) = request.validate(in: displays) {
@@ -746,6 +748,11 @@ public final class LiveCGEventDriver {
         }
         if let err = verifyLive() { return .refused(err) }
 
+        guard await prepareCanvas(), authority.isActive, !Task.isCancelled else {
+            return .refused(.authorityRevoked)
+        }
+        if let err = verifyLive() { return .refused(err) }
+
         switch request.operation {
         case .drawStrokes(_, let modifiers, let speed), .dragDraw(_, let modifiers, let speed):
             guard !request.requireVerification || verifyReadback != nil else {
@@ -762,7 +769,7 @@ public final class LiveCGEventDriver {
             }
             let drawn = await executeRevisableStrokes(
                 plan, modifiers: modifiers, speed: speed, authority: authority,
-                verifyLive: verifyLive, verifyPoint: verifyPoint)
+                verifyLive: verifyLive, verifyPoint: verifyPoint, postedPoint: postedPoint)
             guard drawn.ok else { return drawn }
             let steps = drawn.stepsExecuted
             // Every step was sent, so losing the target now leaves the result unknown, not partway.
@@ -896,7 +903,8 @@ public final class LiveCGEventDriver {
         speed: CursorSpeedPreset,
         authority: LiveExecutionAuthority,
         verifyLive: () -> NativeInputError?,
-        verifyPoint: (CGPoint) -> Bool
+        verifyPoint: (CGPoint) -> Bool,
+        postedPoint: (CGPoint, Bool) -> Void
     ) async -> NativeInputOutcome {
         guard let parsedMods = MacKeyMapper.parseModifiers(modifiers) else {
             return .refused(.unsupportedControl("Unsupported canvas modifier keys."))
@@ -943,12 +951,14 @@ public final class LiveCGEventDriver {
                 plan.advance(step)
                 tracker.mouseDown("left")
                 postMouseDown(button: "left", point: start, clickState: 1, flagsRaw: flagsRaw)
+                postedPoint(start, true)
                 steps += 1
             case .drag(let point):
                 if let error = live(point) { return fail(error) }
                 guard authority.commitWrite() else { return fail(.authorityRevoked) }
                 plan.advance(step)
                 postMouseDragged(button: "left", point: point, flagsRaw: flagsRaw)
+                postedPoint(point, false)
                 steps += 1
                 if stepSleepMs > 0 { try? await Task.sleep(for: .milliseconds(stepSleepMs)) }
             case .penUp(let end):
