@@ -77,11 +77,7 @@ extension LiveSessionController {
             memoryMutationExpiry = Task { [weak self, expires = preview.expires] in
                 do { try await Task.sleep(until: expires, clock: .continuous) }
                 catch { return }
-                guard let self, self.memoryMutationPreview?.expires == expires else { return }
-                let message = self.memoryMutationPreview?.message
-                self.memoryMutationPreview = nil
-                guard let message, self.taskView.state == .ended(.reply(message)), self.canRecord else { return }
-                self.showLocalMemoryReply("Memory change expired. Nothing changed.")
+                self?.expireMemoryMutation(at: expires)
             }
             return true
         case .confirm(let suffix):
@@ -94,6 +90,17 @@ extension LiveSessionController {
             showLocalMemoryReply(previous.replacement == nil ? "Forgot the saved fact." : "Updated the saved fact.")
             return true
         }
+    }
+
+    func expireMemoryMutation(at deadline: ContinuousClock.Instant) {
+        guard let preview = memoryMutationPreview, preview.expires == deadline else { return }
+        memoryMutationPreview = nil
+        let message = preview.message
+        guard taskView.state == .ended(.reply(message)), canRecord else {
+            clearLocalMemoryReply(matching: message)
+            return
+        }
+        showLocalMemoryReply("Memory change expired. Nothing changed.")
     }
 
     private func memoryMutationSource(_ scope: MemoryMutation.Scope, matching target: String,

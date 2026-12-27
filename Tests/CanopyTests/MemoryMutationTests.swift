@@ -105,6 +105,41 @@ struct MemoryMutationTests {
         #expect(session.taskState == .idle)
     }
 
+    @Test func expiryWhileVoiceReviewBlocksRepliesClearsOnlyThePreview() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store)
+        try #require(type(edit, in: session))
+        let preview = try #require(session.memoryMutationPreview)
+        session.draft.pendingTranscript = "Review this draft"
+        session.companion.statusText = "Reviewing voice input"
+        try #require(!session.canRecord)
+        session.expireMemoryMutation(at: preview.expires)
+        #expect(session.memoryMutationPreview == nil && session.memoryMutationExpiry == nil)
+        #expect(session.taskState == .idle && session.localMemoryDisplay == nil)
+        #expect(session.statusLine == "Ready")
+        #expect(session.companion.statusText == "Reviewing voice input")
+        #expect(session.draft.pendingTranscript == "Review this draft")
+        session.draft.pendingTranscript = nil
+        #expect(!type(preview.confirmation, in: session))
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+    }
+
+    @Test func onlyTheCurrentDeadlineCanExpireAPreview() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store)
+        try #require(type(forget, in: session))
+        let preview = try #require(session.memoryMutationPreview)
+        session.expireMemoryMutation(at: preview.expires.advanced(by: .seconds(-1)))
+        #expect(session.memoryMutationPreview?.confirmation == preview.confirmation)
+        #expect(session.taskState == .ended(.reply(preview.message)))
+        session.expireMemoryMutation(at: preview.expires)
+        #expect(session.memoryMutationPreview == nil && session.memoryMutationExpiry == nil)
+        #expect(session.taskState == .ended(.reply("Memory change expired. Nothing changed.")))
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+    }
+
     @Test func typedPreviewCorrectionForgetAndReopen() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
