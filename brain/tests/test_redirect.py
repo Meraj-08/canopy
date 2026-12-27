@@ -42,14 +42,20 @@ class RedirectTests(GeneralActFixture):
         self.assertEqual(saved[0].text, GOAL.split(", ")[1] + " while keeping the newest 5")
         self.assertTrue(saved[0].redirected)
 
-    async def test_nested_cue_cannot_drop_scope(self):
+    async def assert_scoped_correction(self, correction):
         saved = self.saved()
         self.outcomes = [(verified("Inspected"), [], MAIL, 41), (refused(), None)]
         self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["press cmd+a"], 1))
-        result = await self.s.resume_task(saved, "Instead, actually keep the latest five")
+        result = await self.s.resume_task(saved, correction)
         self.assertEqual(saved[0].text, GOAL.split(", ")[1] + " while keeping the newest 5")
         self.assertIn("revised Mail scope", result["task"]["summary"])
         self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
+
+    async def test_nested_cue_cannot_drop_scope(self):
+        await self.assert_scoped_correction("Instead, actually keep the latest five")
+
+    async def test_polite_correction_binds_scope_before_planning(self):
+        await self.assert_scoped_correction("Instead, please keep the latest five")
 
     async def test_verified_focus_exposes_archive_and_blocks_generic_input(self):
         # Mail also forbids generic focus inside its own window. Exercise the
@@ -99,6 +105,8 @@ class RedirectTests(GeneralActFixture):
             ("Organize my inbox", CHANGE),
             (GOAL + " then archive another folder", CHANGE),
             (GOAL, "Instead, keep the latest five or six"),
+            (GOAL, "Instead, please keep the latest five then press Tab"),
+            ("Organize my inbox", "Instead, please keep the latest five"),
             (GOAL, "Instead, actually keep the latest five or six"),
             ("Organize my inbox", "Instead, actually, keep the latest five"),
             (GOAL, "Actually, keep the newest 0"),
@@ -150,6 +158,16 @@ class RedirectTests(GeneralActFixture):
 
 
 class ArchiveScopeTests(unittest.TestCase):
+    def test_task_prefixes_are_only_removed_for_exclusion_matching(self):
+        remaining = GOAL.split(", ")[1]
+        for cue in ("first", "Next please", "then", "finally", "and", "फिर", "और", "phir", "aur",
+                    "actually, please", "please, actually", "please   instead, first"):
+            with self.subTest(cue=cue):
+                revised = revise_remaining(MAIL, remaining, f"{cue} keep the latest five")
+                self.assertEqual(revised, remaining + " while keeping the newest 5")
+        literal = 'please type "keep the latest five"'
+        self.assertEqual(revise_remaining(MAIL, remaining, literal), literal)
+
     def test_repeated_corrections_preserve_quoted_scope(self):
         goal = GOAL.replace("failed PR", "Monday and Friday")
         for count in ("three", "5", "twelve"):

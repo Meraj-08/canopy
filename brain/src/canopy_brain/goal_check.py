@@ -504,7 +504,8 @@ _NEW_DOCUMENT = re.compile(
 
 
 _DICTATION = re.compile(r"(?:type|लिखो|likho) ([\w\-]+(?: [\w\-]+){0,12})", re.I)
-_PREFIX = re.compile(r"^(?:(?:please|first|next|then|finally|and|फिर|और|phir|aur) )+", re.I)
+TASK_PREFIX = r"(?:please|first|next|then|finally|and|फिर|और|phir|aur)"
+_PREFIX = re.compile(rf"^(?:{TASK_PREFIX} )+", re.I)
 _WRITE_TARGET = re.compile(r"(?:^| )(?:in|into|to) (?:the )?(" + _NAMED.pattern + ")")
 _DOCUMENT_INSERT = re.compile(r"(?:type|insert|enter|write|append|लिखो|likho) (.+)", re.I)
 _LAYOUT = {"move_window", "maximize"}

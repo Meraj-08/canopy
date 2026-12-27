@@ -5,9 +5,11 @@ import re
 from dataclasses import dataclass
 
 from .commands import Command, CommandKind
+from .goal_check import TASK_PREFIX
 
 MAIL = "com.apple.mail"
 _NUMBERS = "one two three four five six seven eight nine ten eleven twelve".split()
+_CORRECTION_PREFIX = re.compile(rf"^(?:(?:actually|instead|{TASK_PREFIX})[,\s]+)+", re.I)
 _KEEP = re.compile(r"keep(?:ing)? (?:the )?(?:latest|newest|most recent) ", re.I)
 # task_steps splits the original comma-separated request into clauses. Match
 # the unfinished scope as a whole, never quoted dictation or a second action.
@@ -32,8 +34,9 @@ def _count(text: str) -> int | None:
 
 def revise_remaining(app: str, remaining: str, change: str) -> str | None:
     """A relative exclusion must not replace the goal or expand an ambiguous scope."""
-    # A client may wrap an already cued transcript in "Instead, ...".
-    exclusion = re.sub(r"^(?:(?:actually|instead)[,\s]+)+", "", change, flags=re.I)
+    # Match task_steps prefixes and nested correction cues before deciding
+    # whether this is a new goal. Preserve the original text for other edits.
+    exclusion = _CORRECTION_PREFIX.sub("", change.strip())
     if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", exclusion, re.I):
         return change
     count = _count(exclusion)
