@@ -147,14 +147,18 @@ final class LiveSessionController: ObservableObject {
             // A topic like “export .mat files” can trigger Watch clarification.
             // Leave local queries to the dispatcher without recording a Watch turn.
             case _ where LiveSessionController.isLocalMemoryQuery(text): return nil
-            case .propose where mode == .dryRun, .clarify where mode == .dryRun:
+            case .propose where mode == .dryRun, .clarify where mode == .dryRun, .clarifyText where mode == .dryRun:
                 return .explain("Choose an active mode, then use the Watch picker to review and start watching.")
-            case .propose where !enabled, .clarify where !enabled:
+            case .propose where !enabled, .clarify where !enabled, .clarifyText where !enabled:
                 return .explain("Use the Watch picker to choose a job and start watching.")
             case .propose(let kind, let notification, let language):
                 return .offer(kind, notification, language)
             case .clarify:
                 return .explain("Which visible export, build, upload, render or download should I watch?")
+            case .clarifyText(let language):
+                return .explain(language.choose("Which exact text should I watch for? Focus the window you want to watch.",
+                                                "कौन-सा सटीक टेक्स्ट देखूँ? चुनी हुई विंडो सामने लाएँ।",
+                                                "Kaunsa exact text dekhun? Apni window saamne laayein."))
             }
         }
 

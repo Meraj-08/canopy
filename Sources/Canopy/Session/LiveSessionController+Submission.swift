@@ -60,9 +60,7 @@ extension LiveSessionController {
                 }
                 let target = pipWatchTarget()
                 pipWatch.prepare(target, kind: kind, notification: notification, language: language)
-                let message = target?.window == nil
-                    ? "Focus the intended app and open the Watch picker to review the job."
-                    : "Review the job and choose Start watching."
+                let message = notification.reviewMessage(hasWindow: target?.window != nil, language: language)
                 showWatchMessage(message, goal: trimmed, mode: mode)
             }
             return true

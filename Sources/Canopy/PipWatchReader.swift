@@ -3,6 +3,10 @@ import CanopyBrainClient
 import CoreGraphics
 import Foundation
 
+enum PipWatchStop: Error, Equatable {
+    case unavailable, windowClosed, windowMinimized, appQuit, ambiguousText
+}
+
 // Immutable AX identity only. Reads run serially off the UI actor; no AX writes or actions.
 struct PipWatchHandle: @unchecked Sendable, Equatable {
     let element: AXUIElement
@@ -44,6 +48,8 @@ struct PipWatchReading: Sendable {
     var document: String?
     var verb: PipWatchKind.Verb?
     var diskFull = false
+    var namedMatch: PipWatchHandle?
+    var windowTitle: String?
 
     // Share the card's whole-percent scale across title and numeric AX readings.
     var displayedPercent: Int? { percent ?? fraction.map { Int(($0 * 100).nextUp) } }
@@ -63,10 +69,10 @@ struct PipWatchReading: Sendable {
 actor PipWatchSampling {
     static let shared = PipWatchSampling()
 
-    func sample(pid: pid_t, window: PipWatchHandle, kind: PipWatchKind,
-                until end: ContinuousClock.Instant) -> PipWatchReading? {
+    func sample(pid: pid_t, window: PipWatchHandle, kind: PipWatchKind, namedText: String?,
+                until end: ContinuousClock.Instant) throws(PipWatchStop) -> PipWatchReading? {
         guard !Task.isCancelled, ContinuousClock.now < end else { return nil }
-        return PipWatchReader(pid: pid, window: window, kind: kind, until: end).sample()
+        return try PipWatchReader(pid: pid, window: window, kind: kind, namedText: namedText, until: end).sample()
     }
 }
 
@@ -74,19 +80,21 @@ struct PipWatchReader: Sendable {
     let pid: pid_t
     let window: PipWatchHandle
     let kind: PipWatchKind
+    let namedText: String?
     private let deadline: ContinuousClock.Instant
 
-    init(pid: pid_t, window: PipWatchHandle, kind: PipWatchKind,
+    init(pid: pid_t, window: PipWatchHandle, kind: PipWatchKind, namedText: String? = nil,
          until end: ContinuousClock.Instant = .now + .seconds(1)) {
         self.pid = pid
         self.window = window
         self.kind = kind
+        self.namedText = namedText
         deadline = min(end, ContinuousClock.now + .seconds(1))
     }
 
-    private enum Failure: Error { case unavailable }
+    private typealias Failure = PipWatchStop
 
-    func sample() -> PipWatchReading? {
+    func sample() throws(PipWatchStop) -> PipWatchReading? {
         do {
             let app = AXUIElementCreateApplication(pid)
             let identity = try validate(app)
@@ -96,7 +104,8 @@ struct PipWatchReader: Sendable {
             match?.document = identity.1
             try check(window.element)
             return match
-        } catch { return nil }
+        } catch let reason as PipWatchStop { throw reason }
+        catch { throw .unavailable }
     }
 
     /// Reads the window's tree only. `sample()` adds the visibility and identity checks around it.
@@ -104,6 +113,14 @@ struct PipWatchReader: Sendable {
         var remaining = 256
         var match: PipWatchReading?
         try visit(window.element, depth: 0, clip: .infinite, remaining: &remaining, match: &match)
+        if namedText != nil {
+            // The user selected the window. A label may not exist at the start.
+            let root = try control(window.element, role: kAXWindowRole)
+            let (title, _) = try safeLabels(window.element, role: kAXWindowRole)
+            return .init(handle: .init(window.element, lineage: [root]),
+                         signal: match == nil ? .running : .completed,
+                         namedMatch: match?.handle, windowTitle: Self.wholeLabel(title))
+        }
         return match
     }
 
@@ -132,11 +149,14 @@ struct PipWatchReader: Sendable {
         let root = window.element
         guard AXIsProcessTrusted(), AXUIElementSetMessagingTimeout(app, 0.12) == .success,
               AXUIElementSetMessagingTimeout(root, 0.12) == .success,
-              let windows = try attribute(app, kAXWindowsAttribute) as? [AXUIElement],
-              windows.filter({ CFEqual($0, root) }).count == 1,
+              let windows = try attribute(app, kAXWindowsAttribute) as? [AXUIElement] else { throw Failure.unavailable }
+        let count = windows.filter { CFEqual($0, root) }.count
+        guard count != 0 else { throw Failure.windowClosed }
+        guard count == 1,
               try attribute(root, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
-              try attribute(root, kAXMinimizedAttribute) as? Bool == false,
-              try attribute(root, kAXModalAttribute) as? Bool == false else { throw Failure.unavailable }
+              let minimized = try attribute(root, kAXMinimizedAttribute) as? Bool else { throw Failure.unavailable }
+        guard !minimized else { throw Failure.windowMinimized }
+        guard try attribute(root, kAXModalAttribute) as? Bool == false else { throw Failure.unavailable }
         _ = try safeLabels(root, role: kAXWindowRole)
         if let sheets = try attribute(root, "AXSheets"), (sheets as? [AXUIElement])?.isEmpty != true {
             throw Failure.unavailable
@@ -166,6 +186,20 @@ struct PipWatchReader: Sendable {
         if let text = value as? String { return text }
         if let text = value as? NSAttributedString { return text.string }
         throw Failure.unavailable
+    }
+
+    static func wholeLabel(_ text: String) -> String? {
+        guard text.utf8.count <= 96, text.rangeOfCharacter(from: .controlCharacters) == nil,
+              text.rangeOfCharacter(from: .newlines) == nil else { return nil }
+        let label = text.trimmingCharacters(in: .whitespaces)
+        return label.isEmpty ? nil : label
+    }
+
+    static func matchesNamedText(_ expected: String, labels: [String], alreadyMatched: Bool) throws -> Bool {
+        let fields = labels.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard fields.contains(where: { wholeLabel($0) == expected }) else { return false }
+        guard !alreadyMatched, fields.allSatisfy({ wholeLabel($0) == expected }) else { throw Failure.ambiguousText }
+        return true
     }
 
     private func safeLabels(_ node: AXUIElement, role: String) throws -> (String, String) {
@@ -332,6 +366,16 @@ struct PipWatchReader: Sendable {
         return Self.isZoomButtonDecoration(role: role, subrole: subrole, childRoles: [childRole], childIsEmpty: empty)
     }
 
+    private func validateVisibleLabel(_ frame: CGRect, clip: CGRect,
+                                      lineage: [PipWatchHandle.Control]) throws {
+        var display = CGDirectDisplayID()
+        var count: UInt32 = 0
+        guard clip.contains(frame),
+              CGGetDisplaysWithPoint(CGPoint(x: frame.midX, y: frame.midY), 1, &display, &count) == .success,
+              count == 1, CGDisplayBounds(display).contains(frame),
+              !lineage.contains(where: { Self.isRecyclable($0.role) }) else { throw Failure.unavailable }
+    }
+
     private func visit(_ node: AXUIElement, depth: Int, clip: CGRect, statusParent: Bool = false,
                        ancestors: [PipWatchHandle.Control] = [],
                        remaining: inout Int,
@@ -359,19 +403,21 @@ struct PipWatchReader: Sendable {
         guard try attribute(node, "AXVisible") as? Bool != false else { throw Failure.unavailable }
         let lineage = try ancestors + [control(node, role: role)]
         if leaf, let frame {
+            if let namedText {
+                guard role == kAXStaticTextRole else { return }
+                let labels = try [title, description, Self.text(attribute(node, kAXValueAttribute))]
+                if try Self.matchesNamedText(namedText, labels: labels, alreadyMatched: match != nil) {
+                    try validateVisibleLabel(frame, clip: clip, lineage: lineage)
+                    match = .init(handle: .init(node, lineage: lineage), signal: .completed)
+                }
+                return
+            }
             let linked = try role == kAXStaticTextRole ? linkedProgress(node) : nil
             guard Self.acceptsStatus(role: role, statusParent: statusParent, titlesProgress: linked != nil) else { return }
             let (candidate, labels, fraction) = try readStatus(node, labels: [title, description],
                                                  progress: role == kAXProgressIndicatorRole, alreadyMatched: match != nil)
             if let signal = candidate {
-                var display = CGDirectDisplayID()
-                var count: UInt32 = 0
-                guard clip.contains(frame),
-                      CGGetDisplaysWithPoint(CGPoint(x: frame.midX, y: frame.midY), 1, &display, &count) == .success,
-                      count == 1, CGDisplayBounds(display).contains(frame) else { throw Failure.unavailable }
-                guard !lineage.contains(where: { Self.isRecyclable($0.role) }) else {
-                    throw Failure.unavailable
-                }
+                try validateVisibleLabel(frame, clip: clip, lineage: lineage)
                 var measured = fraction
                 let linkedLineage: [PipWatchHandle.Control]
                 if let linked {
