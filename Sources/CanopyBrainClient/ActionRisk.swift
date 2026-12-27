@@ -44,6 +44,7 @@ struct RiskControl: Equatable, Sendable {
     var url: String?
     /// The address of the page that holds this control.
     var page: String?
+    var frameSite = WebFrameSite([])
     var form = Form.unknown
     /// Native structure shows that a press only selects a tab or opens a section.
     var proven = false
@@ -370,7 +371,7 @@ extension ActionRisk {
     // MARK: - Press
 
     static func press(_ control: RiskControl) -> Self {
-        let decision = known(control)
+        let decision = control.frameSite.review(known(control))
         return control.sensitiveWord ? decision.raised(to: .ask("This mentions a password or private content.")) : decision
     }
 
@@ -578,7 +579,7 @@ extension ActionRisk {
     /// Typed characters stay editable until something submits them. `replaces`
     /// means existing characters would be lost, which only the user can judge.
     static func text(_ text: String, into field: RiskControl, replaces: Bool) -> Self {
-        let decision = textDecision(text, into: field, replaces: replaces)
+        let decision = field.frameSite.review(textDecision(text, into: field, replaces: replaces))
         let development = developmentWarning(field)
         guard live(field) || development != nil else { return decision }
         let reason: String
@@ -595,7 +596,7 @@ extension ActionRisk {
     /// True when the text itself and its target field pass every non-live
     /// safety check (not secure, not credential, no newline/control, not replacing).
     static func isRoutineEditableText(_ text: String, into field: RiskControl, replaces: Bool) -> Bool {
-        developmentWarning(field) == nil && textDecision(text, into: field, replaces: replaces) == .run
+        field.frameSite.review(.run) == .run && developmentWarning(field) == nil && textDecision(text, into: field, replaces: replaces) == .run
     }
 
     private static func textDecision(_ text: String, into field: RiskControl, replaces: Bool) -> Self {

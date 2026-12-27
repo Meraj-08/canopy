@@ -86,9 +86,16 @@ package final class ActiveStrokePlan {
         self.commandID = commandID
     }
 
+    /// Runs synchronously before the driver can return to the next command.
+    package var onFinish: (() -> Void)?
+
     func finish() {
+        guard !isFinished else { return }
         isFinished = true
         onsetRevision = nil
+        let finish = onFinish
+        onFinish = nil
+        finish?()
     }
 
     /// VAD starts monotonically numbered utterances. A final cannot establish its own

@@ -218,7 +218,7 @@ enum GeneralAction {
                              createdBlankDocument: Bool = false,
                              quiet: QuietEdit = QuietEdit()) -> ActionRisk {
         guard RequestGuard.allows(text) else { return .refuse(RequestGuard.refusal) }
-        if quiet.allows(text, into: field, replaces: replaces) { return .run }
+        if quiet.allows(text, into: field, replaces: replaces) { return field.frameSite.review(.run) }
         let base = ActionRisk.text(text, into: field, replaces: replaces)
         let id = field.bundle.lowercased()
         if id == "com.apple.finder", field.role == "AXTextField", !field.web,
@@ -508,7 +508,11 @@ extension RiskControl {
             choiceOf = owner.rawLabel
         }
         if let top = roles.firstIndex(of: "AXWebArea") {
-            page = (ancestors[top].read(kAXURLAttribute) as? URL)?.absoluteString
+            let addresses = roles.indices.reversed().filter { roles[$0] == "AXWebArea" }.map {
+                WebFrameReferences.address(ancestors[$0].read(kAXURLAttribute))
+            }
+            frameSite = WebFrameSite(addresses)
+            page = addresses.last.flatMap { $0.isEmpty ? nil : $0 }
             if role == kAXButtonRole { form = Self.form(around: element, ancestors[..<top].filter { $0 != element }) }
         } else {
             switch role {

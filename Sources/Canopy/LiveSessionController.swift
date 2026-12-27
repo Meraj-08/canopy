@@ -88,6 +88,7 @@ final class LiveSessionController: ObservableObject {
     static let voiceDraftRetry = "I couldn’t verify the words. Repeat after “Canopy” or type your request."
     var interruptedEdit: InterruptedEdit?
     var voiceWatch: Task<Void, Never>?
+    var localVoicePause = LocalVoicePause()
     var lastAudio = ContinuousClock.now
     var confirmedVoice: VoiceRoute? { isLiveStreaming ? requestedVoice : nil }
     var workspaceRecording = false

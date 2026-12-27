@@ -177,7 +177,7 @@ extension LiveSessionController {
             : "Check the unfinished action before submitting the revised request."
     }
 
-    func beginLiveCorrection(on conn: BrainConnection) {
+    func beginLiveCorrection(on conn: BrainConnection, at now: ContinuousClock.Instant = .now) {
         guard connection === conn, correctionPhase == .idle else { return }
         // Speech onset can arrive before the final transcript or any typed control.
         guard !conversations.isPrivate, !progressPrivate else {
@@ -185,6 +185,8 @@ extension LiveSessionController {
             return
         }
         authority?.pauseForCorrection()
+        settleLiveAnswer()
+        livePartialTranscript = ""
         clearStreamingReply()
         correctionPhase = .draining
         correctionScreenTarget = screenCaptureEnabled ? boundTarget : nil
@@ -202,14 +204,15 @@ extension LiveSessionController {
         overlayController.clearGuidance()
         statusLine = "Pausing…"
         correctionTimeout = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            do { try await Task.sleep(until: now + .seconds(5), clock: .continuous) } catch { return }
             guard let self, self.connection === conn, self.correctionPhase == .draining else { return }
-            self.emergencyStop(reason: "Couldn’t confirm the pause. Check the window.", interrupted: true)
+            self.emergencyStop(reason: "Paused. Pip didn’t hear back. Check the window before starting again.", interrupted: true)
         }
     }
 
     func completeLiveCorrectionPause(resumeID: UUID?, uncertain: Bool) {
         guard correctionPhase == .draining, !nativeActionPending else { return }
+        localVoicePause.park()
         correctionTimeout?.cancel()
         correctionTimeout = nil
         let unresolved = uncertain || authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true

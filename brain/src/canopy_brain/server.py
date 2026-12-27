@@ -3233,6 +3233,7 @@ class CanopyBrainServer:
 
         # Only an opted-in local recording can revise a dispatched drawing. Bind speech
         # at VAD onset, before STT can yield to a different command or a new target.
+        correction_sequences = False
         stroke_changes = False
         stroke_command: str | None = None
         stroke_sequence = 0
@@ -3246,7 +3247,8 @@ class CanopyBrainServer:
                 return desktop.drawing_command
             return None
 
-        async def settled_correction(text: str, context: VoiceContext) -> bool:
+        async def settled_correction(text: str, context: VoiceContext, packets: tuple[int, int] | None) -> bool:
+            bounds = {"first_seq": packets[0], "last_seq": packets[1]} if correction_sequences and packets else {}
             # While awaiting the first write, the Mac can pause after speech onset.
             # Route that final through the ordinary paused correction checks below.
             if stroke_command is not None and not correction_paused:
@@ -3258,7 +3260,7 @@ class CanopyBrainServer:
                 if (addressed and command.strip() and not context.evidence.rejection_reason()
                         and len(text.encode()) <= 200 and not session.privacy.scrub_request(text)[1]):
                     await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
-                                               "text": text.strip()})
+                                               "text": text.strip(), **bounds})
                 else:
                     await voice_feedback("Start with Canopy and repeat, or type the change.")
                 return True
@@ -3272,7 +3274,7 @@ class CanopyBrainServer:
                 command, addressed = split_wake_prefix(text)
                 if (addressed and not context.evidence.rejection_reason() and len(text) <= 2000
                         and command.strip() and not session.privacy.scrub_request(text)[1]):
-                    await emit("live.correction", {"text": text.strip()})
+                    await emit("live.correction", {"text": text.strip(), **bounds})
                 else:
                     await voice_feedback("Start with Canopy and repeat, or type the correction.")
             return True
@@ -3468,7 +3470,7 @@ class CanopyBrainServer:
                 preparation = None
 
         async def begin_voice(data: dict) -> None:
-            nonlocal voice, preparation, stroke_changes
+            nonlocal voice, preparation, stroke_changes, correction_sequences
             selected = None
             try:
                 if self.host not in LOOPBACK_HOSTS:
@@ -3510,6 +3512,7 @@ class CanopyBrainServer:
                                and data.get("review_draft") is True and session.local_only
                                and session.mode != ExecutionMode.DRIVE)
             can_preliminary = refresh_voice and isinstance(recognizer, (LocalWhisperSTT, WhisperCppServerSTT))
+            correction_sequences = data.get("correction_sequences") is True
             stroke_changes = bool(selected and data.get("live_corrections") is True
                                   and data.get("stroke_revisions") is True)
             interrupt_task = correction_interrupt if selected and data.get("live_corrections") is True else interrupt

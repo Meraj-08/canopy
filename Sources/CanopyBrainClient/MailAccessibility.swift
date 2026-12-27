@@ -222,6 +222,65 @@ struct MailAccessibility {
                      favoriteRows: favorites, favorite: favorite, undo: undo)
     }
 
+    func makeHold(
+        _ input: Workflow.Write, menuScope: AXUIElement?,
+        takeStale: @escaping () -> Bool,
+        contains: @escaping (AXUIElement, AXUIElement) -> Bool
+    ) -> () -> DesktopResult? {
+        let targets: [(element: AXUIElement, isList: Bool)]
+        switch input {
+        case .select(let list, _): targets = [(list, true)]
+        case .press(let command):
+            // A closed menu item has no usable hit point. Check its list as well.
+            targets = (menuScope.map { [($0, true)] } ?? []) + [(command, false)]
+        }
+        let observed = targets.map { element, isList in
+            (element: element, role: element.string(kAXRoleAttribute),
+             frame: DesktopActionExecutor.recordedFrame(element), isList: isList)
+        }
+        return {
+            for target in observed {
+                if target.isList {
+                    guard target.frame.count == 4, target.frame.allSatisfy(\.isFinite),
+                          target.frame[2] > 0, target.frame[3] > 0 else {
+                        return .refused("Mail list position is unavailable.", refresh: true)
+                    }
+                }
+                let stale = takeStale()
+                let current = AXTreeCrawler.frameAttribute(target.element)
+                let frame = current ?? .zero
+                let moved = ReferenceCovering.boundsChanged(observed: target.frame, current: current)
+                let needsHit = !stale && ReferenceCovering.needsMidpoint(
+                    drive: true, kind: "mail", role: target.role, frame: frame,
+                    windowFrame: nil, boundsChanged: moved
+                )
+                let covered = needsHit && !hits(target.element, at: CGPoint(x: frame.midX, y: frame.midY),
+                                               isList: target.isList, contains: contains)
+                if let refusal = ReferenceCovering.hold(
+                    stale: stale, drive: true, kind: "mail", role: target.role, frame: frame,
+                    windowFrame: nil, boundsChanged: moved, midpointCovered: covered
+                ) { return refusal }
+            }
+            return nil
+        }
+    }
+
+    private func hits(_ target: AXUIElement, at point: CGPoint, isList: Bool,
+                      contains: (AXUIElement, AXUIElement) -> Bool) -> Bool {
+        var found: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y),
+                                               &found) == .success, let found else { return false }
+        if found == target { return true }
+        // The hit on a list is often a cell. Only follow ancestry in the pinned Mail process.
+        var owner: pid_t = 0
+        return isList && AXUIElementGetPid(found, &owner) == .success && owner == pid && contains(target, found)
+    }
+
+    func readSelectedRows(_ container: AXUIElement) -> [AXUIElement]? {
+        guard AXUIElementSetMessagingTimeout(container, 0.04) == .success else { return nil }
+        return container.read(kAXSelectedRowsAttribute) as? [AXUIElement]
+    }
+
     func write(_ input: Workflow.Write) -> GeneralAction.Delivery {
         switch input {
         case .select(let container, let rows):

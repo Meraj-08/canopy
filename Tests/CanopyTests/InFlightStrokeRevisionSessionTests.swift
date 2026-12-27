@@ -36,6 +36,98 @@ struct InFlightStrokeRevisionSessionTests {
         #expect(!session.draft.notice.isEmpty)
     }
 
+    @Test(arguments: ["outlasts", "quieter", "stop", "revision", "straddles", "sameLevel", "cooldown", "room",
+                      "late", "pending", "missing"])
+    func meterDuringStroke(_ scenario: String) throws {
+        let (session, cleanup) = try session()
+        defer { session.emergencyStop(); cleanup() }
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        session.authority = gate
+        session.connection = BrainConnection(authority: gate)
+        session.requestedVoice = VoiceRoute(selection: UUID(), language: "en")
+        session.isLiveStreaming = true
+        session.micEnabled = true
+        let plan = ActiveStrokePlan(strokes: [wave], safeRect: target.windowBounds, commandID: "a")
+        gate.strokePlan = plan
+        let start = ContinuousClock.now
+        session.lastAudio = start
+        func level(_ i: Int, _ rms: Double) {
+            session.observeVoiceLevel(rms, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
+        }
+        if scenario == "cooldown" {
+            // A quick Resume starts a fresh recording with the prior cooldown.
+            var prior = LocalVoicePause()
+            for i in 1...3 {
+                _ = prior.observe(0.18, samples: 960, seq: UInt32(i), running: true,
+                                  now: start - .milliseconds(580 - i * 40))
+            }
+            prior.startRecording()
+            session.localVoicePause = prior
+        }
+        if ["sameLevel", "cooldown", "room"].contains(scenario) {
+            // One second of speech must not raise the floor, but quiet room
+            // noise should raise it enough to ignore a small increase to 0.11.
+            for i in 1...25 { level(i, scenario == "room" ? 0.06 : 0.18) }
+            level(26, 0)
+            plan.finish()
+            gate.strokePlan = nil
+            try #require(gate.isActive && session.correctionPhase == .idle)
+            var first = 27
+            if scenario == "room" {
+                for i in 27...29 { level(i, 0.11) }
+                try #require(gate.isActive)
+                level(30, 0)
+                first = 31
+            }
+            for i in first...first + 2 {
+                level(i, 0.18)
+                #expect(gate.isActive == (i < first + 2))
+            }
+            #expect(session.correctionPhase == .draining)
+            #expect(!gate.commitWrite())
+            return
+        }
+        session.receiveStrokeTranscript(command: "a", sequence: 1, final: nil)
+        level(1, 0.35)
+        level(2, 0.35)
+        if scenario != "straddles" { level(3, 0.35) }
+        try #require(gate.isActive && session.correctionPhase == .idle)
+        switch scenario {
+        case "stop":
+            session.receiveStrokeTranscript(command: "a", sequence: 1, final: "Canopy, Stop")
+            #expect(!gate.isActive && !session.isRunning)
+            return
+        case "revision", "late", "pending", "missing":
+            if scenario == "late" || scenario == "pending" {
+                level(4, 0)
+                level(5, 0.35)
+                if scenario == "pending" { level(6, 0.35); level(7, 0.35) }
+            }
+            session.receiveStrokeTranscript(command: "a", sequence: 1, final: "Canopy, a bit lower",
+                                            packets: scenario == "missing" ? nil : 1...3)
+            #expect(plan.revision == 1)
+            if scenario == "late" { level(6, 0.35); level(7, 0.35) }
+            if scenario == "revision" { level(4, 0.35) }
+        case "quieter": level(4, 0)
+        default: break
+        }
+        plan.finish()
+        if scenario == "revision" {
+            #expect(gate.isActive && session.correctionPhase == .idle)
+            return
+        }
+        if scenario == "quieter" {
+            try #require(gate.isActive)
+            for i in 5...7 { level(i, 0.11) }
+        } else if scenario == "straddles" {
+            try #require(gate.isActive)
+            level(3, 0.35)
+        }
+        #expect(session.correctionPhase == .draining)
+        #expect(!gate.commitWrite())
+    }
+
     @Test func replayTranscriptDuringRealDriverDispatch() async throws {
         let (session, cleanup) = try session()
         defer { cleanup() }
@@ -43,19 +135,26 @@ struct InFlightStrokeRevisionSessionTests {
         try #require(gate.admit { { true } })
         session.authority = gate
         session.isLiveStreaming = true
-        defer { session.isLiveStreaming = false }
+        session.connection = BrainConnection(authority: gate)
+        session.requestedVoice = VoiceRoute(selection: UUID(), language: "en")
+        session.micEnabled = true
+        defer { session.emergencyStop() }
         let transport = RecordingEventTransport()
         let driver = LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false)
         let surface = CanvasSurface(target: target, canvasBounds: target.windowBounds)
         let request = CanvasRequest(surface: surface, operation: .drawStrokes(strokes: [wave]))
         let onset = #"{"type":"live.stroke","session":"s","data":{"cmd_id":"a","seq":1}}"#
-        let final = #"{"type":"live.stroke","session":"s","data":{"cmd_id":"a","seq":1,"text":"Canopy, a bit lower"}}"#
+        let final = #"{"type":"live.stroke","session":"s","data":{"cmd_id":"a","seq":1,"first_seq":1,"last_seq":3,"text":"Canopy, a bit lower"}}"#
         #expect(BrainServerEvent.parse(jsonString: final, expectedSession: "other") == nil)
         #expect(BrainServerEvent.parse(jsonString: final) == nil)
+        for invalid in ["false", "0", "3.5", "4294967296"] {
+            let wire = final.replacingOccurrences(of: #""last_seq":3"#, with: #""last_seq":"# + invalid)
+            #expect(BrainServerEvent.parse(jsonString: wire, expectedSession: "s") == nil)
+        }
         func deliver(_ wire: String) {
-            guard case .strokeTranscript(let id, let seq, let text) = BrainServerEvent.parse(
+            guard case .strokeTranscript(let id, let seq, let text, let packets) = BrainServerEvent.parse(
                 jsonString: wire, expectedSession: "s") else { Issue.record("Missing stroke event"); return }
-            session.receiveStrokeTranscript(command: id, sequence: seq, final: text)
+            session.receiveStrokeTranscript(command: id, sequence: seq, final: text, packets: packets)
         }
         var drags = 0
         transport.onPost = { event, _ in
@@ -63,7 +162,14 @@ struct InFlightStrokeRevisionSessionTests {
             drags += 1
             switch drags {
             case 1: deliver(final) // No onset
-            case 2: deliver(onset)
+            case 2:
+                deliver(onset)
+                let start = ContinuousClock.now
+                session.lastAudio = start
+                for i in 1...3 {
+                    session.observeVoiceLevel(0.18, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
+                }
+                #expect(session.admitsInFlightStrokeRevision && gate.isActive)
             case 3:
                 #expect(gate.strokePlan?.revision == 0)
                 deliver(final)

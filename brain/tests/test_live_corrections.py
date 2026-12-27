@@ -26,6 +26,53 @@ class TestLiveCorrections(VoiceSessionFixture):
         await self.read("task.started")
         return (await self.read("task.progress")).data["id"]
 
+    async def test_resume_starts_at_first_sample_of_successful_attack(self):
+        async def pending(**kw):
+            await asyncio.Future()
+
+        self.submit("live.start", **request(), live_corrections=True, correction_sequences=True)
+        await self.read("live.state")
+        await self.start_blocked_plan(pending)
+        self.submit("task.pause")
+        await self.read("task.pausing")
+        await self.read("task.paused")
+        self.stt.canned_text = "Canopy, resume"
+        for seq, split in ((1, 960), (6, 240)):
+            with self.subTest(split=split):
+                # An isolated voiced frame followed by silence is not the attack.
+                self.feed(seq, SPEECH[:960] + bytes(3 * 960))
+                self.feed(seq + 1, SPEECH[:split])
+                self.feed(seq + 2, SPEECH[split:split + 240])
+                self.feed(seq + 3, SPEECH[split + 240:1920])
+                self.feed(seq + 4, SPEECH[1920:] + bytes(26 * 960))
+                self.assertEqual((await self.read("live.correction")).data,
+                                 {"text": self.stt.canned_text, "first_seq": seq + 1, "last_seq": seq + 4})
+
+    async def test_pause_final_identifies_speech_even_after_trailing_silence(self):
+        async def pending(**kw):
+            await asyncio.Future()
+
+        self.submit("live.start", **request(), live_corrections=True, correction_sequences=True)
+        await self.read("live.state")
+        token = await self.start_blocked_plan(pending)
+        self.submit("task.pause")
+        await self.read("task.pausing")
+        self.assertEqual((await self.read("task.paused")).data["resume_id"], token)
+        self.stt.canned_text = "Canopy, actually use Saturday"
+        self.feed(1, SPEECH)
+        self.feed(2, SPEECH)
+        self.feed(3, bytes(26 * 960))
+        self.assertEqual((await self.read("live.correction")).data,
+                         {"text": self.stt.canned_text, "first_seq": 1, "last_seq": 2})
+        self.stt.canned_text = ""
+        self.feed(4)
+        self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+        self.assertIn(token, self.server.paused)
+        self.stt.canned_text = "Stop"
+        self.feed(5)
+        self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        self.assertNotIn(token, self.server.paused)
+
     async def test_barge_in_fences_before_final_speech_and_discards_old_turn(self):
         entered = asyncio.Event()
         cancelled = asyncio.Event()
@@ -118,8 +165,9 @@ class TestLiveCorrections(VoiceSessionFixture):
         await self.read("task.updated")
         self.assertFalse(self.server.paused)
 
-    async def start_drawing(self, op="draw", *, enabled=True, drain=None):
-        self.submit("live.start", **request(), live_corrections=True, stroke_revisions=enabled)
+    async def start_drawing(self, op="draw", *, enabled=True, drain=None, sequences=False):
+        self.submit("live.start", **request(), live_corrections=True, stroke_revisions=enabled,
+                    correction_sequences=sequences)
         await self.read("live.state")
 
         async def drawing(**kw):
@@ -134,6 +182,43 @@ class TestLiveCorrections(VoiceSessionFixture):
 
         await self.start_blocked_plan(drawing)
         self.assertEqual((await self.read("action.execute")).data["cmd_id"], "a")
+
+    async def test_drawing_final_includes_only_its_voiced_packets(self):
+        await self.start_drawing(sequences=True)
+        self.stt.canned_text = "Canopy, a bit lower"
+        self.feed(1, SPEECH)
+        self.assertEqual((await self.read("live.stroke")).data, {"cmd_id": "a", "seq": 1})
+        self.feed(2, SPEECH)
+        self.feed(3, bytes(26 * 960))
+        self.assertEqual((await self.read("live.stroke")).data,
+                         {"cmd_id": "a", "seq": 1, "text": self.stt.canned_text, "first_seq": 1, "last_seq": 2})
+
+    async def test_later_onset_cannot_relabel_recognition_in_progress(self):
+        from canopy_brain.server import VoiceInput
+
+        entered = asyncio.Event()
+        snapshots = []
+
+        async def delayed(voice, *args, **kwargs):
+            try:
+                entered.set()
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                snapshots.append(kwargs.get("packets"))
+                raise
+
+        with patch.object(VoiceInput, "_recognize", delayed):
+            await self.start_drawing(sequences=True)
+            self.feed(1)
+            await self.read("live.stroke")
+            await asyncio.wait_for(entered.wait(), 1)
+            self.feed(2, SPEECH)
+            self.assertEqual((await self.read("live.stroke")).data, {"cmd_id": "a", "seq": 2})
+            self.assertEqual(snapshots, [(1, 1)])
+        self.stt.canned_text = "Canopy, bigger"
+        self.feed(3, bytes(26 * 960))
+        self.assertEqual((await self.read("live.stroke")).data,
+                         {"cmd_id": "a", "seq": 2, "text": self.stt.canned_text, "first_seq": 2, "last_seq": 2})
 
     async def test_drawing_binds_addressed_final_to_onset_without_pausing(self):
         await self.start_drawing()
@@ -177,9 +262,9 @@ class TestLiveCorrections(VoiceSessionFixture):
         def observe_final(*args, **kwargs):
             settled = kwargs["on_settled"]
 
-            async def report_final(text, context):
+            async def report_final(text, context, packets):
                 final_arrived.set()
-                return await settled(text, context)
+                return await settled(text, context, packets)
 
             return VoiceInput(*args, **{**kwargs, "on_settled": report_final})
 

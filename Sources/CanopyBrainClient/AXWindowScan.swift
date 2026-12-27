@@ -11,6 +11,12 @@ public struct AXSameLabel: Codable, Sendable, Equatable {
     public let context: String?
     /// False means Canopy cannot tell it from another one, so it always asks.
     public let distinct: Bool
+    public var acrossFrames: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case position, count, context, distinct
+        case acrossFrames = "across_frames"
+    }
 
     var place: String {
         let place = position.map { "Number \($0) of \(count) with this name, from the top" }
@@ -87,6 +93,7 @@ struct AXWindowScan<Node: Hashable> {
             let role: String
             let frame: CGRect?
             let context: String?
+            var areas: [Node] = []
         }
 
         /// Whether every control was seen. An unseen one could share the name.
@@ -108,8 +115,11 @@ struct AXWindowScan<Node: Hashable> {
                 guard let mine = member.context else { return true }
                 return other.context.map(ActionRisk.normalized) == ActionRisk.normalized(mine)
             }
-            return AXSameLabel(position: readable ? position : nil, count: members.count, context: member.context,
-                               distinct: complete && readable && !others.contains(where: same))
+            let across = others.contains { $0.areas != member.areas }
+            return AXSameLabel(position: readable ? position : nil, count: members.count,
+                               context: across ? nil : member.context,
+                               distinct: !across && complete && readable && !others.contains(where: same),
+                               acrossFrames: across ? true : nil)
         }
     }
 
@@ -203,7 +213,8 @@ struct AXWindowScan<Node: Hashable> {
             groups[name] = Group(complete: status == .complete, members: nodes.map { node in
                 .init(node: node, role: reader.role(node), frame: reader.frame(node),
                       context: general && withinBudget()
-                        ? Self.context(node, named: name, holders: holders, chains: chains, texts: texts, reader: reader) : nil)
+                        ? Self.context(node, named: name, holders: holders, chains: chains, texts: texts, reader: reader) : nil,
+                      areas: (chains[node] ?? []).filter { reader.role($0) == "AXWebArea" })
             })
         }
     }

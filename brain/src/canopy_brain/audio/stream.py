@@ -122,7 +122,7 @@ class VoiceInput:
         on_dictation: Callable[[str, VoiceContext], Awaitable[None]] | None = None,
         on_partial: Callable[[str], Awaitable[None]] | None = None,
         on_partial_clear: Callable[[], Awaitable[None]] | None = None,
-        on_settled: Callable[[str, VoiceContext], Awaitable[bool]] | None = None,
+        on_settled: Callable[[str, VoiceContext, tuple[int, int] | None], Awaitable[bool]] | None = None,
         on_early: Callable[[str], Awaitable[bool]] | None = None,
         on_early_retract: Callable[[str], Awaitable[None]] | None = None,
         on_preliminary: Callable[[PreliminaryAction], Awaitable[bool]] | None = None,
@@ -175,11 +175,16 @@ class VoiceInput:
         )
         self._vad = AdaptiveVAD(VADConfig(hangover_frames=25))
         self._partial = bytearray()
+        self._partial_seq: int | None = None
+        self._attack_seq: int | None = None
         self._preroll: deque[bytes] = deque(maxlen=8)
         self._utterance = bytearray()
         self._discard = False
         self._quiet_frames = 0
         self._last_seq: int | None = None
+        # Original microphone packet numbers, excluding the trailing silence
+        # and any later packets received while recognition was running.
+        self.speech_packets: tuple[int, int] | None = None
         self._enabled = False
         self._language = "auto"
         self._dictating = False
@@ -262,6 +267,8 @@ class VoiceInput:
 
     def _reset_buffers(self) -> None:
         self._partial.clear()
+        self._partial_seq = self._attack_seq = None
+        self.speech_packets = None
         self._preroll.clear()
         self._utterance.clear()
         self._discard = False
@@ -348,20 +355,34 @@ class VoiceInput:
             self._gap()
             return
         self._arm_audio_deadline(self.AUDIO_GAP_TIMEOUT)
+        # A 20 ms window may span several microphone packets.
+        first_seq = self._partial_seq if self._partial_seq is not None else seq
         self._partial.extend(pcm_bytes)
         end = len(self._partial) // _WINDOW_BYTES * _WINDOW_BYTES
         for pos in range(0, end, _WINDOW_BYTES):
-            self._window(bytes(self._partial[pos:pos + _WINDOW_BYTES]))
+            self._window(bytes(self._partial[pos:pos + _WINDOW_BYTES]), first_seq, seq)
+            first_seq = seq
         del self._partial[:end]
+        self._partial_seq = first_seq if self._partial else None
 
-    def _window(self, frame: bytes) -> None:
+    def _window(self, frame: bytes, first_seq: int, last_seq: int) -> None:
         result = self._vad.process_frame(frame)
         if self._discard:
             self._quiet_frames = self._quiet_frames + 1 if result.rms < self._vad.config.min_rms else 0
             if result.speech_ended or self._quiet_frames >= self._vad.config.hangover_frames:
                 self._discard = False
             return
+        # The VAD confirms onset only after consecutive voiced frames. A
+        # rejected attack must not backdate the next successful utterance.
+        if not result.is_speech:
+            if not result.is_voiced:
+                self._attack_seq = None
+            elif self._attack_seq is None:
+                self._attack_seq = first_seq
         if result.speech_started:
+            start = self._attack_seq if self._attack_seq is not None else first_seq
+            self.speech_packets = (start, last_seq)
+            self._attack_seq = None
             self._epoch += 1
             if self._recognition is not None and not self._recognition.cancelling():
                 self._recognition.cancel()
@@ -386,6 +407,8 @@ class VoiceInput:
             else:
                 self._utterance.extend(frame)
                 if result.is_voiced:
+                    if self.speech_packets:
+                        self.speech_packets = (self.speech_packets[0], last_seq)
                     self._voiced_energy += result.rms ** 2
                     self._voiced_frames += 1
                     self._pause_frames = 0
@@ -407,7 +430,9 @@ class VoiceInput:
             self._utterance.clear()
             rms = math.sqrt(self._voiced_energy / self._voiced_frames) if self._voiced_frames else 0.0
             early, self._early_task = self._early_task, None
-            self._recognition = self._schedule(self._recognize(clip, self._epoch, rms, self._noise_floor, early))
+            # Bind the immutable range before recognition can yield to another onset.
+            self._recognition = self._schedule(self._recognize(
+                clip, self._epoch, rms, self._noise_floor, early, packets=self.speech_packets))
         else:
             self._preroll.append(frame)
 
@@ -666,7 +691,8 @@ class VoiceInput:
         )
 
     async def _recognize(self, clip: bytes, epoch: int, speech_rms: float, noise_floor: float,
-                         early: asyncio.Task[STTResult | None] | None = None) -> None:
+                         early: asyncio.Task[STTResult | None] | None = None, *,
+                         packets: tuple[int, int] | None = None) -> None:
         assert self.stt is not None
         try:
             if not self._current(epoch):
@@ -714,7 +740,7 @@ class VoiceInput:
         if not self._current(epoch):
             return
         try:
-            if self.on_settled and await self.on_settled(result.text, context):
+            if self.on_settled and await self.on_settled(result.text, context, packets):
                 self._preliminary_action = None
                 self._preliminary_tracker.reset()
                 return

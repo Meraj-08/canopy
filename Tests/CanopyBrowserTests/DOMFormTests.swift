@@ -267,7 +267,8 @@ struct DOMFormTests {
     }
 
     @Test func framesAndCustomWidgetsMakeTheListIncomplete() async throws {
-        for extra in ["<iframe srcdoc='<input>'></iframe>", "<div role=checkbox tabindex=0>Agree</div>",
+        for extra in ["<iframe srcdoc='<label>Name <input></label><iframe></iframe>'></iframe>",
+                      "<iframe srcdoc='<input>'></iframe>", "<div role=checkbox tabindex=0>Agree</div>",
                       "<div contenteditable>Bio</div>", "<input type=file>"] {
             let page = await open("<label>Name <input></label>" + extra)
             defer { page.reset() }
