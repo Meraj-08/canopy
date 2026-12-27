@@ -11,7 +11,12 @@ preserving the existing developer bundle workflow.
 | **Dev bundle** (default) | `./scripts/bundle.sh` | Repo `.venv/bin/python3` + checkout `brain/` | Local development in the checkout |
 | **Brain-staged bundle** | `./scripts/bundle.sh --stage-brain` | `Canopy.app/Contents/Resources/brain/` + external Python 3.11+ | Staging verification without a portable Python build |
 - **Self-contained clean-Mac bundle**: `./scripts/bundle.sh --python-runtime <dir> [--site-packages <dir>]` — stages `Contents/Resources/python/bin/python3` + `Contents/Resources/brain/` for clean macOS 14+ without checkout or developer Python.
-- **Mock-free release verification**: pass `--check-no-mocks` to `scripts/bundle.sh` (automatically enabled by `scripts/dmg.sh --mode release`) to fail if `fake:demo` defaults, user-visible mock/simulation/dry-run strings, or missing `Freefall-LICENSE.txt` appear. Test fixtures, sample data files, `tests/`, and `CanopySmoke` / `CanopyLiveSmoke` binaries are rejected unconditionally during verification and runtime staging.
+- **Mock-free release verification**: pass `--check-no-mocks` to `scripts/bundle.sh` (automatically enabled by `scripts/dmg.sh --mode release`) to reject `fake:demo` defaults and user-visible mock/simulation/dry-run strings. Test fixtures, sample data files, `tests/`, and `CanopySmoke` / `CanopyLiveSmoke` binaries are rejected unconditionally during verification and runtime staging.
+
+The app ships [ThirdPartyNotices.txt](../Resources/ThirdPartyNotices.txt) in
+`Contents/Resources/`. About shows the Freefall onboarding credit and complete MIT
+license under Licences. Developer verification warns if the file is missing or
+empty. Release verification and doctor checks block on that condition.
 
 Nothing in `scripts/bundle.sh` or `scripts/bundle-stage-runtime.sh` downloads
 packages from the internet, installs tools globally, or modifies system Python.
@@ -90,7 +95,7 @@ then falls back to parent directories and `cwd` for dev checkouts.
 
 `scripts/bundle.sh`, `scripts/bundle-stage-runtime.sh`, `scripts/dmg.sh`, and `scripts/canopy-doctor.py` fail closed with plain-language messages (without touching Keychain or the network) when:
 
-- **Missing bundled parts**: `Info.plist`, `Canopy`, `Canopy.icns`, `hindi.gbnf`, `Freefall-LICENSE.txt`, `brain/`, `python/bin/python3`, `runtime-manifest.json`, `SHA256SUMS`, or incomplete `whisper-cli` helper artifacts are absent.
+- **Missing bundled parts**: `Info.plist`, `Canopy`, `Canopy.icns`, `hindi.gbnf`, `ThirdPartyNotices.txt`, `brain/`, `python/bin/python3`, `runtime-manifest.json`, `SHA256SUMS`, or incomplete `whisper-cli` helper artifacts are absent.
 - **Wrong processor type**: bundled Mach-O binaries (`Canopy`, `whisper-cli`, `python3`) or `runtime-manifest.json` do not match the Mac's processor architecture (`arm64` vs `x86_64`).
 - **Low disk space**: free space on the target volume is below the required threshold before staging, building, packaging a DMG, or running `canopy-doctor.py` (warning below 8 GB; blocked below 1 GB in doctor/build).
 - **No internet**: all packaging and doctor checks run completely offline (`network_calls_made: false`); `canopy-doctor.py` states clearly that direct Mac commands and local models work without internet while online models, manual update checks, and Whisper downloads stop with an offline message.

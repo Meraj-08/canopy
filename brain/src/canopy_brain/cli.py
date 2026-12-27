@@ -130,17 +130,26 @@ def _default_signing_probe(bundle_path: Path) -> dict[str, Any]:
     }
 
 
+def missing_bundle_parts(bundle_path: Path) -> list[str]:
+    required = (
+        "Contents/Info.plist",
+        "Contents/MacOS/Canopy",
+        "Contents/Resources/Canopy.icns",
+        "Contents/Resources/hindi.gbnf",
+    )
+    missing = [rel for rel in required if not (bundle_path / rel).exists()]
+    notices = "Contents/Resources/ThirdPartyNotices.txt"
+    try:
+        info = (bundle_path / notices).lstat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            missing.append(notices)
+    except OSError:
+        missing.append(notices)
+    return missing
+
+
 def _check_bundle_layout(bundle_path: Path) -> tuple[bool, list[str]]:
-    issues: list[str] = []
-    required = [
-        bundle_path / "Contents" / "Info.plist",
-        bundle_path / "Contents" / "MacOS" / "Canopy",
-        bundle_path / "Contents" / "Resources" / "Canopy.icns",
-        bundle_path / "Contents" / "Resources" / "hindi.gbnf",
-    ]
-    for path in required:
-        if not path.exists():
-            issues.append(f"missing {path.relative_to(bundle_path)}")
+    issues = [f"missing {rel}" for rel in missing_bundle_parts(bundle_path)]
     w_bin = bundle_path / "Contents" / "MacOS" / "whisper-cli"
     w_model = bundle_path / "Contents" / "Resources" / "ggml-base.bin"
     bin_present = os.path.lexists(w_bin)
