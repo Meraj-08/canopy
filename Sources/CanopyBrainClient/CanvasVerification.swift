@@ -91,14 +91,28 @@ struct CanvasVerification: Sendable {
                 for i in 0..<count {
                     let t = (CGFloat(i) + 0.5) / CGFloat(count)
                     let x = a.x + t * dx, y = a.y + t * dy
-                    func hit(_ offset: CGFloat) -> Bool {
-                        changed(CGPoint(x: x - offset * dy / distance, y: y + offset * dx / distance))
+                    func offset(_ distanceFromLine: CGFloat) -> CGPoint {
+                        CGPoint(x: x - distanceFromLine * dy / distance, y: y + distanceFromLine * dx / distance)
                     }
-                    guard near(CGPoint(x: x, y: y)) || hit(-1) || hit(1) else { continue }
                     let flank = max(4, sx * 4)
-                    if edge ? hit(-flank) != hit(flank) : !(hit(-flank) && hit(flank)) {
-                        seen += distance / CGFloat(count)
+                    let left = offset(-flank), right = offset(flank)
+                    if edge {
+                        guard near(offset(0)), changed(left) != changed(right) else { continue }
+                    } else {
+                        // New ink creates a contrast against stable neighbors.
+                        // Removing or recoloring an existing line is ambiguous.
+                        guard let l = index(left), let r = index(right), !differs(l, l), !differs(r, r) else { continue }
+                        func newInk(_ p: CGPoint) -> Bool {
+                            guard let i = index(p), differs(i, i) else { return false }
+                            return !contrast(before, i, before, l) && !contrast(before, i, before, r) &&
+                                contrast(after, i, after, l) && contrast(after, i, after, r)
+                        }
+                        guard newInk(offset(0)) || newInk(offset(-1)) || newInk(offset(1)) ||
+                            newInk(CGPoint(x: x - 1, y: y)) || newInk(CGPoint(x: x + 1, y: y)) ||
+                            newInk(CGPoint(x: x, y: y - 1)) || newInk(CGPoint(x: x, y: y + 1))
+                        else { continue }
                     }
+                    seen += distance / CGFloat(count)
                 }
             }
             return (seen, length)
@@ -156,15 +170,20 @@ struct CanvasVerification: Sendable {
                 return nil
             }
             let directions = [CGPoint(x: 1, y: 0), CGPoint(x: -1, y: 0), CGPoint(x: 0, y: 1), CGPoint(x: 0, y: -1)]
-            let resized = directions.contains { axis in
-                let delta = axis.x == 0 ? b.y - a.y : b.x - a.x
-                guard abs(delta) >= 3 else { return false }
+            let movingAxes = [CGPoint(x: 1, y: 0), CGPoint(x: 0, y: 1)].filter { axis in
+                abs(axis.x == 0 ? b.y - a.y : b.x - a.x) >= 3
+            }
+            func retainedBoundary(_ axis: CGPoint) -> Bool {
                 return [-12.0, 12.0].contains { distance in
                     let inset = CGPoint(x: axis.y * distance, y: axis.x * distance)
                     guard let old = boundary(before, a, axis, inset), let new = boundary(after, b, axis, inset)
                     else { return false }
                     return abs(old - new) <= 1
                 }
+            }
+            // For a corner drag both dimensions must retain their opposite edge.
+            let resized = !movingAxes.isEmpty && movingAxes.allSatisfy { axis in
+                retainedBoundary(axis) || retainedBoundary(CGPoint(x: -axis.x, y: -axis.y))
             }
             return Result(verified: resized && [a, b].allSatisfy { p in
                 directions.contains { axis in
@@ -175,7 +194,7 @@ struct CanvasVerification: Sendable {
         case .pan(let start, let end, _, _):
             // Changed texture must follow the requested displacement across the viewport.
             let dx = ((end.x - start.x) * sx).rounded(), dy = ((end.y - start.y) * sy).rounded()
-            var changedCount = 0, matches = 0, regions = Set<Int>()
+            var changedCount = 0, matches = 0, stable = 0, regions = Set<Int>()
             var firstMatch: Int?
             var displacedTexture = false
             for y in 0..<32 {
@@ -187,7 +206,10 @@ struct CanvasVerification: Sendable {
                     // leaves its predicted destination unchanged, which is a miss.
                     let predicted = contrast(before, i, before, j)
                     let observed = differs(j, j)
-                    guard predicted || observed else { continue }
+                    guard predicted || observed else {
+                        stable += 1
+                        continue
+                    }
                     changedCount += 1
                     if predicted && observed && !differs(i, j) {
                         // A uniform background alone cannot establish displacement
@@ -202,7 +224,8 @@ struct CanvasVerification: Sendable {
                     }
                 }
             }
-            return Result(verified: displacedTexture && matches >= 32 && regions.count >= 4 &&
+            // A global palette swap can mimic a shift of repeating stripes.
+            return Result(verified: stable >= 16 && displacedTexture && matches >= 32 && regions.count >= 4 &&
                           matches * 10 >= changedCount * 9)
         case .zoom: return Result(verified: false)
         }
