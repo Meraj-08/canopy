@@ -6,8 +6,10 @@ import CoreGraphics
 /// and offscreen scroll targets are not hit targets, so a miss there is not covering.
 enum ReferenceCovering {
     /// True when the write must stop if the midpoint is not this control.
-    /// Frame changes stay with `resolveMovedControl`, which already hit-tests.
-    /// Reviewed click and visual press hit-test the point they are about to use.
+    /// A moved referenced control stays with `resolveMovedControl`, which already
+    /// hit-tests. An unnamed scrollbar never takes that path, so a move does not
+    /// skip its current on-screen midpoint. Reviewed click and visual press
+    /// hit-test the point they are about to use.
     static func needsMidpoint(
         drive: Bool,
         kind: String,
@@ -16,7 +18,8 @@ enum ReferenceCovering {
         windowFrame: CGRect?,
         boundsChanged: Bool
     ) -> Bool {
-        guard drive, !boundsChanged, !reads.contains(kind), !hitTestedAtWrite.contains(kind) else { return false }
+        guard drive, !reads.contains(kind), !hitTestedAtWrite.contains(kind) else { return false }
+        if boundsChanged, kind != "scroll" { return false }
         guard frame.width > 0, frame.height > 0, frame.minX.isFinite, frame.minY.isFinite else { return false }
         if role == (kAXMenuItemRole as String) || role == (kAXMenuBarItemRole as String) { return false }
         if role == (kAXRowRole as String) { return false }

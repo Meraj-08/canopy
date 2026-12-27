@@ -2576,6 +2576,16 @@ public final class DesktopActionExecutor {
                                       windowClear: windowIsClear(window)) == .run,
                       el.editable, stillCurrent(), context.owns(el), grounded()
                 else { return .refused("Cannot focus element") }
+                // Approval is an await, and this write does not go through GeneralAction.
+                // The check is the last step before the focus attribute is set.
+                if repeated || action.args.review != nil {
+                    let frame = AXTreeCrawler.frameAttribute(el) ?? .zero
+                    if let refusal = coverHold(
+                        el, role: snapshots[ref]?.role ?? el.string(kAXRoleAttribute),
+                        observed: [frame.minX, frame.minY, frame.width, frame.height],
+                        kind: action.kind, mode: mode, window: window
+                    ) { return refusal }
+                }
                 guard el.set(kAXFocusedAttribute, kCFBooleanTrue, authority: authority) else { return .failure("Focus change unverified") }
                 return await verify("AX focus matched") {
                     sameWindow() && root.element(kAXFocusedUIElementAttribute) == el && context.owns(el) && grounded()
@@ -4661,8 +4671,18 @@ public final class DesktopActionExecutor {
                     guard case .abandoned = closed, await ask(reason) else { return closed }
                     guard !Task.isCancelled, context.target.isActive, observationCurrent(identity),
                           context.stillCurrent(), context.grounded(), GeneralAction.same(seen, facts()),
-                          unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context),
-                          let permit = action.permit,
+                          unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context)
+                    else {
+                        return .abandoned("Opened and closed the menu. The window changed before the choice.")
+                    }
+                    // The menu is closed. This approval is another await before the popup is pressed again.
+                    if let refusal = coverHold(
+                        control, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
+                        mode: context.mode, window: window
+                    ) {
+                        return .abandoned("Opened and closed the menu. " + refusal.message)
+                    }
+                    guard let permit = action.permit,
                           permit.expiresAt > Date().timeIntervalSince1970, context.authority.commitWrite() else {
                         return .abandoned("Opened and closed the menu. The window changed before the choice.")
                     }

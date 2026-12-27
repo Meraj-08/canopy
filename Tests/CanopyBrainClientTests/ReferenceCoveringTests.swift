@@ -109,6 +109,32 @@ struct ReferenceCoveringTests {
             frame: below, windowFrame: window, boundsChanged: false, midpointCovered: true
         ) == nil)
     }
+
+    @Test func aMovedOnScreenScrollbarIsStillRefused() {
+        // No element reference, so a moved bar never reaches resolveMovedControl.
+        // Its current on-screen midpoint still has to be the bar. Offscreen stays exempt.
+        let bar = CGRect(x: 770, y: 40, width: 14, height: 500)
+        let covered = ReferenceCovering.hold(
+            stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
+            frame: bar, windowFrame: window, boundsChanged: true, midpointCovered: true
+        )
+        #expect(covered?.message == TargetRefusal.covered.message)
+        #expect(covered?.canLookAgain == true)
+        #expect(covered?.dispatchCertainty == .notSent)
+        #expect(ReferenceCovering.hold(
+            stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
+            frame: bar, windowFrame: window, boundsChanged: true, midpointCovered: false
+        ) == nil)
+        let below = CGRect(x: 20, y: 900, width: 14, height: 40)
+        #expect(ReferenceCovering.hold(
+            stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
+            frame: below, windowFrame: window, boundsChanged: true, midpointCovered: true
+        ) == nil)
+        #expect(ReferenceCovering.hold(
+            stale: false, drive: true, kind: "ax_press", role: kAXButtonRole as String,
+            frame: button, windowFrame: window, boundsChanged: true, midpointCovered: true
+        ) == nil)
+    }
 }
 
 @MainActor
@@ -238,6 +264,33 @@ struct PauseCoveringTests {
         #expect(result.message == TargetRefusal.covered.message)
         #expect(result.canLookAgain)
         #expect(result.dispatchCertainty == .notSent)
+    }
+
+    @Test func aScrollbarThatMovesUnderACoverDuringThePauseIsNotWritten() async throws {
+        let (authority, action) = try admit("scroll")
+        #expect(action.element == nil)
+        var covered = false
+        var wrote = false
+        let result = await AXDesktopEffect.scroll(
+            action, authority: authority, pace: .calm,
+            sleep: { _ in covered = true },
+            current: { true },
+            hold: {
+                ReferenceCovering.hold(
+                    stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
+                    frame: CGRect(x: 770, y: 48, width: 14, height: 500),
+                    windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                    boundsChanged: covered, midpointCovered: covered
+                )
+            },
+            read: { 0.4 },
+            write: { _ in wrote = true; return true }
+        )
+        #expect(wrote == false)
+        #expect(result.message == TargetRefusal.covered.message)
+        #expect(result.canLookAgain)
+        #expect(result.dispatchCertainty == .notSent)
+        #expect(!authority.hasUnresolvedWrite)
     }
 }
 
