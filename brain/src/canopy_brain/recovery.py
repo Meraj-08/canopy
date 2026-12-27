@@ -773,6 +773,8 @@ class _LiveTurn:
         for line in lines:
             if head is None:
                 head = self.parse(line)
+            elif head.kind in (K.SAY, K.ANSWER):
+                raise InterruptedPlannerReply("Unexpected content after written reply")
             elif not FENCE.fullmatch(line):
                 parse_command(line)
         return head
@@ -1650,6 +1652,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     active_turn_recorded = True
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
+                    if session.transient_layer:
+                        # Hand back a modal without repeating model or dialog text.
+                        return finish("handoff", "Please check the current dialog.")
                     answer = cmd.args.get("text") or cmd.args.get("markdown", "")
                     if task.saw_directives or not session.reply_allowed() or not safe_reply(session.privacy, answer):
                         return finish("blocked", "Pip withheld private text.")

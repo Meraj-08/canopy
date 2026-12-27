@@ -26,7 +26,7 @@ QUESTION = "Describe the layout and explain the visible choices"
 
 def reply(**details):
     usage = dict(prompt_tokens=17, completion_tokens=3, prompt_tokens_details=details)
-    return httpx.Response(200, stream=Body(delta('answer "secret reply"\nanswer "second"\n'),
+    return httpx.Response(200, stream=Body(delta('answer "sample planner reply"\nanswer "second"\n'),
                                           event(dict(usage=usage)), DONE))
 
 
@@ -51,7 +51,7 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
             data = json.loads(usage.read_bytes())
             self.assertEqual(data["trace_sha256"], hashlib.sha256(trace.read_bytes()).hexdigest())
             self.assertNotIn(QUESTION, usage.read_text())
-            self.assertNotIn("secret reply", usage.read_text())
+            self.assertNotIn("sample planner reply", usage.read_text())
             return list(data["attempts"].values())
 
     async def test_multi_step_fallback(self):

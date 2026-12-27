@@ -1931,7 +1931,13 @@ class BrainSession:
             task.status, task.summary = "blocked", self.sharing_needed()
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
+        picture_revision = self.vision.revision
         snapshot_ready_ns = now_monotonic_ns()
+
+        def reply_superseded() -> bool:
+            # A later picture changes the planner's evidence without changing the AX observation.
+            return entry_revision != self.observation_id or picture_revision != self.vision.revision
+
         if hasattr(self.router, "last_timing"):
             self.router.last_timing = None
         usage_plan = self.telemetry.begin(self) if isinstance(self.telemetry, UsageRecorder) else None
@@ -2051,8 +2057,10 @@ class BrainSession:
                      (CommandKind.SAY, CommandKind.ANSWER) and commands[0].element_ref is None
                      and "x" not in commands[0].args else None)
             words = (reply.args.get("text") or reply.args.get("markdown", "")) if reply else ""
-            if reply and (entry_revision != self.observation_id or not self.reply_allowed()
-                          or not safe_reply(self.privacy, words)):
+            if reply and reply_superseded():
+                task.status, task.summary = "stale", "The window changed."
+                results = []
+            elif reply and (not self.reply_allowed() or not safe_reply(self.privacy, words)):
                 task.status, task.summary = "blocked", "Pip withheld the reply."
                 results = []
             elif any(self.hides_control_name(cmd.element_ref, provider_used) for cmd in commands):
@@ -2061,8 +2069,9 @@ class BrainSession:
             else:
                 results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
                 if reply and task.status == "preview":
-                    if entry_revision != self.observation_id or not self.reply_allowed():
+                    if reply_superseded() or not self.reply_allowed():
                         task.status, task.summary = "stale", "The window changed."
+                        results = []  # Preview command arguments also contain the superseded reply.
                     else:
                         task.summary = words
         return {
