@@ -10,8 +10,8 @@ from unittest.mock import patch
 import ci_scope
 from ci_readiness import JOBS as REPORTED_JOBS
 from ci_scope import (ALL, BRIDGE, BRIDGE_TESTS, BRIDGE_TEST_SUPPORT, JOBS, MACOS_INSTALLER, MACOS_PROTOCOL,
-                      PR_SCOPED, choose, files_between, for_main, for_pull_request, last_passes, on_main, outputs,
-                      pull_request_files, rule_for, safe_macos_filter, summary)
+                      PR_PYTHON_ONLY, PR_SCOPED, choose, files_between, for_main, for_pull_request, last_passes,
+                      on_main, outputs, pull_request_files, rule_for, safe_macos_filter, summary)
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -19,7 +19,7 @@ SWIFT, BRAIN, DOCS = "Sources/Canopy/A.swift", "brain/src/canopy_brain/server.py
 
 
 def pr(*paths):
-    return set(for_pull_request(list(paths))) - {PR_SCOPED, MACOS_PROTOCOL, MACOS_INSTALLER}
+    return set(for_pull_request(list(paths))) - {PR_SCOPED, PR_PYTHON_ONLY, MACOS_PROTOCOL, MACOS_INSTALLER}
 
 
 def selected(*paths):
@@ -51,9 +51,14 @@ class PullRequestRuleTests(unittest.TestCase):
             self.assertEqual(pr(path), {"rust", "windows"}, path)
 
     def test_isolated_python_tests_skip_macos_but_bridge_support_does_not(self):
-        isolated = selected("brain/tests/test_cross_feature_heldout.py")
+        path = "brain/tests/test_cross_feature_heldout.py"
+        isolated = selected(path)
         self.assertEqual((isolated["python"], isolated["macos"], isolated["macos_protocol"],
                           isolated["macos_installer"]), ("true", "false", "false", "false"))
+        pushed = outputs(for_main("B", dict.fromkeys(ALL, "A"), lambda *_: [path]))
+        self.assertEqual((pushed["python"], pushed["macos"], pushed["macos_filter"],
+                          pushed["macos_protocol"], pushed["macos_installer"]),
+                         ("true", "true", "", "true", "true"))
         for path in BRIDGE_TEST_SUPPORT:
             support = selected(path)
             self.assertEqual(support["macos"], "true", path)

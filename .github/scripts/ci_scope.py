@@ -36,6 +36,7 @@ MACOS_PROTOCOL = "macos_protocol"
 MACOS_INSTALLER = "macos_installer"
 MACOS_STAGES = (MACOS_PROTOCOL, MACOS_INSTALLER)
 PR_SCOPED = "pr_scoped"
+PR_PYTHON_ONLY = "pr_python_only"
 
 # Swift bridge tests import these Python test helpers directly or transitively.
 # RepositoryGuardTests follows their local imports so this list cannot silently
@@ -61,7 +62,9 @@ RULES = (
     ("brain/tests/fixtures/target-lookalikes.json", ("python", "macos")),
     ("brain/pyproject.toml", ("python", "macos", *MACOS_STAGES)),
     *((path, ("python", BRIDGE)) for path in BRIDGE_TEST_SUPPORT),
-    ("brain/tests/*", ("python",)),
+    # Python unittests are PR-only exemptions. On main BRIDGE widens back to a
+    # complete, unfiltered macOS run so skipped work remains due until it passes.
+    ("brain/tests/*", ("python", BRIDGE, PR_PYTHON_ONLY)),
     ("brain/src/*", ("python", BRIDGE, *MACOS_STAGES)),
     ("brain/*", ("python", BRIDGE, *MACOS_STAGES)),
     ("clients/*.md", ()),
@@ -154,7 +157,10 @@ def for_pull_request(files):
         return dict.fromkeys((*ALL, *MACOS_STAGES, PR_SCOPED), "could not list the changed files")
     reasons = {PR_SCOPED: "pull request paths were classified"}
     for path in files:
-        for job in rule_for(path):
+        jobs = rule_for(path)
+        if PR_PYTHON_ONLY in jobs:
+            jobs = tuple(job for job in jobs if job not in (BRIDGE, PR_PYTHON_ONLY))
+        for job in jobs:
             reasons.setdefault(job, path)
     if ({"macos", BRIDGE} & reasons.keys()) and ({"rust", "windows"} & reasons.keys()):
         for stage in MACOS_STAGES:
