@@ -143,6 +143,7 @@ final class ConversationSummaryPresentation: ObservableObject {
     private weak var observedStore: ConversationStore?
     private var changes: AnyCancellable?
     private var snapshot = Snapshot.stale
+    @Published var showsEarlierTurns = false
 
     func current(for store: ConversationStore) -> ConversationSummary? {
         if observedStore !== store {
@@ -164,5 +165,10 @@ final class ConversationSummaryPresentation: ObservableObject {
         objectWillChange.send()
         snapshot = .current(summary)
         return summary
+    }
+
+    func toggleEarlierTurns(for store: ConversationStore, conversationID: UUID) {
+        let summary = revalidate(for: store)
+        showsEarlierTurns = !showsEarlierTurns && summary?.conversationID == conversationID
     }
 }

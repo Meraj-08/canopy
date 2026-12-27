@@ -4,7 +4,6 @@ import SwiftUI
 private final class TranscriptPosition: ObservableObject {
     @Published var atEnd = true
     @Published var viewportHeight: CGFloat = 0
-    @Published var showsEarlierTurns = false
     var pendingSource: UUID?
 }
 
@@ -42,7 +41,7 @@ struct WorkspaceTranscript: View {
     var body: some View {
         let allEntries = store.selectedConversation?.entries ?? []
         let summary = summaryPresentation.current(for: store)
-        let visibleEntries = position.showsEarlierTurns ? allEntries : Array(allEntries.dropFirst(summary?.compactedCount ?? 0))
+        let visibleEntries = summaryPresentation.showsEarlierTurns ? allEntries : Array(allEntries.dropFirst(summary?.compactedCount ?? 0))
         if visibleEntries.isEmpty {
             ScrollView {
                 emptyState
@@ -56,19 +55,18 @@ struct WorkspaceTranscript: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 15) {
                         if let summary {
-                            WorkspaceConversationSummary(summary: summary, expanded: position.showsEarlierTurns) { source in
+                            WorkspaceConversationSummary(summary: summary, expanded: summaryPresentation.showsEarlierTurns) { source in
                                 guard let current = summaryPresentation.revalidate(for: store),
                                       current.conversationID == summary.conversationID,
                                       current.sections.contains(where: { $0.items.contains { $0.id == source } })
                                 else { return }
                                 reveal(proxy, source, visibleEntries: visibleEntries)
                             } toggle: {
-                                if !position.showsEarlierTurns {
-                                    guard summaryPresentation.revalidate(for: store)?.conversationID == summary.conversationID
-                                    else { return }
+                                summaryPresentation.toggleEarlierTurns(for: store, conversationID: summary.conversationID)
+                                if !summaryPresentation.showsEarlierTurns,
+                                   summaryPresentation.current(for: store)?.conversationID == summary.conversationID {
+                                    proxy.scrollTo(earlierTurns, anchor: .top)
                                 }
-                                position.showsEarlierTurns.toggle()
-                                if !position.showsEarlierTurns { proxy.scrollTo(earlierTurns, anchor: .top) }
                             }
                             .id(earlierTurns)
                         }
@@ -138,7 +136,7 @@ struct WorkspaceTranscript: View {
                 .onChange(of: summary?.conversationID) { _, current in
                     if current == nil {
                         position.pendingSource = nil
-                        position.showsEarlierTurns = false
+                        summaryPresentation.showsEarlierTurns = false
                     }
                 }
                 .onChange(of: visibleEntries.last?.updatedAt) { _, _ in
@@ -213,7 +211,7 @@ struct WorkspaceTranscript: View {
             jump(proxy, to: id)
         } else {
             position.pendingSource = id
-            position.showsEarlierTurns = true
+            summaryPresentation.showsEarlierTurns = true
         }
     }
 }

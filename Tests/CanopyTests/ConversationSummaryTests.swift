@@ -158,6 +158,34 @@ struct ConversationSummaryTests {
         #expect(store.failure == nil)
     }
 
+    @Test func collapsingEarlierTurnsRechecksSavedRevision() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("history.json")
+        let store = ConversationStore(fileURL: url)
+        let presentation = ConversationSummaryPresentation()
+        let chat = store.newConversation()
+        let id = try append("Remember that navy is the accent", to: store)
+        try fill(store, count: 13)
+        let memory = try #require(store.selectedMemory.first { $0.entryID == id })
+        #expect(try store.updateMemory(memory, fact: "coral is the accent", revision: store.taskRevision()))
+
+        presentation.toggleEarlierTurns(for: store, conversationID: chat)
+        #expect(presentation.showsEarlierTurns)
+        presentation.toggleEarlierTurns(for: store, conversationID: chat)
+        #expect(!presentation.showsEarlierTurns)
+        let summary = try #require(presentation.current(for: store))
+        #expect(renderedText(summary).contains("coral is the accent"))
+
+        presentation.toggleEarlierTurns(for: store, conversationID: chat)
+        #expect(presentation.showsEarlierTurns)
+        try FileManager.default.removeItem(at: url)
+        presentation.toggleEarlierTurns(for: store, conversationID: chat)
+        #expect(!presentation.showsEarlierTurns)
+        #expect(presentation.current(for: store) == nil)
+        #expect(store.failure == nil)
+    }
+
     private func items(_ category: ConversationSummary.Category, in summary: ConversationSummary)
         -> [ConversationSummary.Item] {
         summary.sections.first { $0.id == category }?.items ?? []
