@@ -1,3 +1,4 @@
+import CanopyBrainClient
 import AppKit
 import Carbon
 import Combine
@@ -99,12 +100,13 @@ struct ShortcutGesture {
 
 @MainActor
 extension GoalDraft {
-    func reviewShortcut(_ transcript: String) {
+    func reviewShortcut(_ transcript: String, take: VoiceTake? = nil) {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             load(transcript, voiceDerived: true)
         } else {
             pendingTranscript = transcript
         }
+        voiceHints.stage(take.flatMap { VoiceHint(transcript, take: $0) }, pendingReview: pendingTranscript != nil)
     }
 }
 
@@ -171,7 +173,7 @@ final class AssistantShortcutController: NSObject, ObservableObject {
                         && self.assistant.isVisible && !self.session.isRunning && !self.session.liveEnabled
                 }) { [weak self] text in
                     guard let self, self.available, self.holdEnabled else { return }
-                    self.session.draft.reviewShortcut(text)
+                    self.session.draft.reviewShortcut(text, take: self.session.reviewedVoice.deliveringTake)
                     self.assistant.showExpanded()
                 }
             }
@@ -356,5 +358,73 @@ extension AssistantShortcutController {
             active: active?.rawValue,
             status: state
         )
+    }
+}
+
+/// Local evidence for GoalDraft at submitDraft(). Never serialize or authorize
+/// from it. Re-identify against the authorized frame, or ask to point again.
+struct VoiceHint {
+    enum Timing: Equatable {
+        case unavailable
+        case segments(origin: TimeInterval, [VoiceSegment])
+    }
+
+    let recording: UUID
+    let revision: UUID
+    let cues: [PointingReference]
+    let timing: Timing
+    let points: [VoicePointer]?
+    let expires = ContinuousClock.now + .seconds(30)
+
+    init?(_ text: String, take: VoiceTake) {
+        let cues = PointingReference.cues(in: text)
+        guard !cues.isEmpty else { return nil }
+        self.cues = cues
+        recording = take.id
+        revision = take.revision
+        let matches = take.segments.flatMap { segment in
+            PointingReference.cues(in: segment.text).map { ($0, segment) }
+        }
+        guard take.text == text, let origin = take.origin, origin.isFinite, matches.map({ $0.0 }) == cues,
+              matches.allSatisfy({ $0.1.start >= 0 && $0.1.end > $0.1.start && $0.1.end <= 30 }) else {
+            timing = .unavailable
+            points = nil
+            return
+        }
+        let segments = matches.map { $0.1 }
+        timing = .segments(origin: origin, segments)
+        let resolved = segments.compactMap { take.pointer(during: $0) }
+        guard resolved.count == cues.count,
+              cues.count == 1 || (cues.count == 2 && cues[0] != .moveItHere && cues[1] == .moveItHere
+                && segments[0].end <= segments[1].start && resolved[0] != resolved[1]) else {
+            points = nil
+            return
+        }
+        points = resolved
+    }
+}
+
+/// Read synchronously during submitDraft, before clearSubmittedDraft resets the editor.
+@MainActor
+final class VoiceHintStore {
+    var staged: VoiceHint?
+    var pending: VoiceHint?
+    private var expiry: Task<Void, Never>?
+
+    func current(at now: ContinuousClock.Instant = .now) -> VoiceHint? {
+        if let staged, staged.expires <= now { self.staged = nil }
+        if let pending, pending.expires <= now { self.pending = nil }
+        return staged
+    }
+
+    func stage(_ hint: VoiceHint?, pendingReview: Bool) {
+        staged = pendingReview ? nil : hint
+        pending = pendingReview ? hint : nil
+        expiry?.cancel()
+        guard let deadline = hint?.expires else { return }
+        expiry = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            _ = self?.current()
+        }
     }
 }

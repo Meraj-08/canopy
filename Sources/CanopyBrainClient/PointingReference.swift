@@ -6,6 +6,18 @@ package enum PointingReference: String, Sendable {
     case thisOne = "this one"
     case moveItHere = "move it here"
 
+    /// Ordered mentions only. Leave command interpretation and app aliases alone.
+    package static func cues(in text: String) -> [Self] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "_" }.compactMap {
+            switch $0 {
+            case "that": .that
+            case "this", "यह", "इसे", "इसको", "yeh", "ise", "isko": .thisOne
+            case "here", "यहाँ", "yahan": .moveItHere
+            default: nil
+            }
+        }
+    }
+
     package init?(phrase: String) {
         let words = phrase.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
         self.init(rawValue: words.split(whereSeparator: \.isWhitespace).joined(separator: " "))
