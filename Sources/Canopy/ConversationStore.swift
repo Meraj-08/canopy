@@ -105,13 +105,17 @@ final class ConversationStore: ObservableObject {
 
     /// Oldest first within the current saved selection. Read at point of use:
     /// navigation, private mode, deletion and recovery all invalidate context.
-    var selectedMemory: [ConversationMemory] {
-        guard !isPrivate, ownsHistory, loadState == .readable, failure == nil, !unsavedFinish,
-              let conversation = selectedConversation else { return [] }
+    var selectedMemory: [ConversationMemory] { selectedMemorySnapshot ?? [] }
+
+    /// A search must distinguish an unavailable history from a valid empty selection.
+    var selectedMemorySnapshot: [ConversationMemory]? {
+        guard !isPrivate, ownsHistory, loadState == .readable || loadState == .empty,
+              failure == nil, !unsavedFinish else { return nil }
         do {
             guard try recoveryArchive?.hasPendingClear() != true,
-                  try matchingRevision() != nil else { return [] }
-        } catch { return [] }
+                  try matchingRevision() != nil else { return nil }
+        } catch { return nil }
+        guard let conversation = selectedConversation else { return [] }
         return conversation.entries.compactMap { ConversationMemory(conversationID: conversation.id, entry: $0) }
     }
 

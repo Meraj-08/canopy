@@ -39,7 +39,15 @@ enum LocalTaskRetrieval {
             let tokens = text.lowercased().replacing("’", with: "'")
                 .replacing("n't", with: " not").split { !$0.isLetter && !$0.isNumber }.map(String.init)
             negated = tokens.contains { negatives.contains($0) }
-            words = tokens.filter { !filler.contains($0) }
+            words = tokens.enumerated().compactMap { index, word in
+                // Keep the noun searchable on its own and bind the label to it.
+                // “Project B in folder A” must not satisfy “Project A”.
+                if word == "a", index > 0 {
+                    let noun = aliases[tokens[index - 1]] ?? tokens[index - 1]
+                    if labelNouns.contains(noun) { return noun + " a" }
+                }
+                return filler.contains(word) ? nil : word
+            }
             var mapped: [String] = []
             var rest = words[...]
             while let word = rest.popFirst() {
@@ -60,6 +68,10 @@ enum LocalTaskRetrieval {
 
     // Small, inspectable English task vocabulary. Unknown terms stay literal.
     private static let filler: Set<String> = ["a", "an", "the", "my", "our", "please", "for", "of", "about"]
+    private static let labelNouns: Set<String> = [
+        "project", "folder", "file", "document", "option", "plan", "version", "group", "team",
+        "column", "row", "section", "appendix", "sheet", "tab", "client",
+    ]
     private static let negatives: Set<String> = ["not", "no", "never", "without", "dont", "didnt", "cannot"]
 
     private static let aliases: [String: String] = {

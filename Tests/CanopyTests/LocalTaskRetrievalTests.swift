@@ -56,6 +56,21 @@ struct LocalTaskRetrievalTests {
         }
     }
 
+    @Test func aLabelMustMatchTheRequestedProject() throws {
+        let store = ConversationStore(inMemory: true)
+        let query = try #require(LocalTaskRetrieval.topic(in: "Search my history for Project A"))
+        try save("Open Project B", in: store)
+        #expect(LocalTaskRetrieval.rank(query, in: store.selectedMemory).isEmpty)
+        let expected = try save("Open Project A notes", in: store)
+        let other = try save("Open Project B in folder A", in: store)
+        for _ in 0..<4 { try save("Open Project B", in: store) }
+        let records = store.selectedMemory
+        #expect(LocalTaskRetrieval.rank(query, in: records, limit: 3).map(\.entryID) == [expected])
+        #expect(LocalTaskRetrieval.rank("launch project a", in: records).map(\.entryID) == [expected])
+        #expect(LocalTaskRetrieval.rank("directory A", in: records).map(\.entryID) == [other])
+        #expect(!LocalTaskRetrieval.rank("open a project", in: records).isEmpty)
+    }
+
     @Test func literalThenParaphraseThenRecencyWithStableTies() throws {
         var now = Date(timeIntervalSince1970: 42)
         let store = ConversationStore(inMemory: true, now: { now })

@@ -6,6 +6,62 @@ import Testing
 
 @MainActor
 struct LocalTaskSearchSubmissionTests {
+    @Test func topicSearchPrecedesWatchClarificationWithoutRecordingATurn() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let store = ConversationStore(inMemory: true)
+        let goal = "Export .mat files from June"
+        let id = try #require(store.begin(goal: goal, mode: "guide"))
+        store.finish(id, status: .completed)
+        let before = store.conversations
+        let live = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
+        live.activeMode = .guide
+        live.setHUDVisible(true)
+        let query = "Search my history for export .mat files"
+        live.draft.editorText.wrappedValue = query
+        #expect(live.reviewedWatchSubmission == nil)
+        live.pendingApproval = "Review"
+        #expect(!live.submitDraft() && live.draft.text == query)
+        live.pendingApproval = nil
+        try #require(live.submitDraft())
+        #expect(live.statusLine.contains(goal) && live.draft.text.isEmpty)
+        #expect(store.conversations == before && live.currentTurn == nil)
+        #expect(live.pipWatch.phase == .closed && live.connection == nil)
+    }
+
+    @Test func staleFileAsksForReloadAndEmptyHistoryReportsNoMatches() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(domain)
+        defer {
+            defaults.removePersistentDomain(forName: domain)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let url = folder.appendingPathComponent("history.json")
+        let store = ConversationStore(fileURL: url)
+        let goal = "Find travel invoices"
+        let id = try #require(store.begin(goal: goal, mode: "guide"))
+        store.finish(id, status: .completed)
+        let live = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
+        live.activeMode = .guide
+        live.setHUDVisible(true)
+        func search() throws {
+            live.draft.editorText.wrappedValue = "Search history for trip bills"
+            try #require(live.submitDraft())
+        }
+        try search()
+        #expect(live.statusLine.contains(goal))
+        try FileManager.default.removeItem(at: url)
+        try search()
+        #expect(live.statusLine.contains("Reload History") && !live.statusLine.contains(goal))
+        #expect(store.selectedMemorySnapshot == nil && store.selectedMemory.isEmpty)
+        store.reload()
+        try search()
+        #expect(store.selectedMemorySnapshot == [] && live.statusLine.contains("no matching"))
+        #expect(store.conversations.isEmpty && live.connection == nil)
+    }
+
     @Test func topicSearchUsesOnlySelectedMemoryAndLeavesNoTurnOrStaleReply() throws {
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))

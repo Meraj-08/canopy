@@ -9,7 +9,11 @@ extension LiveSessionController {
             showLocalMemoryReply("Saved history is unavailable in Private mode.")
             return true
         }
-        let matches = LocalTaskRetrieval.rank(topic, in: conversations.selectedMemory, limit: 3)
+        guard let records = conversations.selectedMemorySnapshot else {
+            showLocalMemoryReply("I couldn’t check saved history. Reload History and try again.")
+            return true
+        }
+        let matches = LocalTaskRetrieval.rank(topic, in: records, limit: 3)
         guard !matches.isEmpty else {
             showLocalMemoryReply("I found no matching saved requests in this conversation.")
             return true

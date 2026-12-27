@@ -124,11 +124,16 @@ final class LiveSessionController: ObservableObject {
         case explain(String)
         case offer(PipWatchKind, PipWatchNotification, PipWatchLanguage)
 
+        @MainActor
         static func classify(_ text: String, mode: BrainExecutionMode,
                              enabled: Bool = PipWatchIntent.isEnabled) -> Self? {
             switch PipWatchIntent.reviewed(text, enabled: true) {
             case .globalStop: return .stopAll
             case .stopWatching: return .stopWatch
+            case nil: return nil
+            // A topic like “export .mat files” can trigger Watch clarification.
+            // Leave local queries to the dispatcher without recording a Watch turn.
+            case _ where LiveSessionController.isLocalMemoryQuery(text): return nil
             case .propose where mode == .dryRun, .clarify where mode == .dryRun:
                 return .explain("Choose an active mode, then use the Watch picker to review and start watching.")
             case .propose where !enabled, .clarify where !enabled:
@@ -137,7 +142,6 @@ final class LiveSessionController: ObservableObject {
                 return .offer(kind, notification, language)
             case .clarify:
                 return .explain("Which visible export, build, upload, render or download should I watch?")
-            case nil: return nil
             }
         }
 
