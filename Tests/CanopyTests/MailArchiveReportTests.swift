@@ -155,7 +155,14 @@ struct MailArchiveReportTests {
             let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: goal,
                                                      target: "com.apple.mail", mode: .drive,
                                                      liveVoice: source == "live voice", transientReply: source == "preview"))
-            if source == "app notes" { turn.useAppNotes(for: "Mail") }
+            if source == "app notes" {
+                let suite = "MailArchiveReportTests." + UUID().uuidString
+                let defaults = try #require(UserDefaults(suiteName: suite))
+                defer { defaults.removePersistentDomain(forName: suite) }
+                let live = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
+                live.markAppNotesAttached(to: turn, appName: "Mail")
+                try #require(turn.usedAppNotes)
+            }
             turn.record(id: "step", kind: "mail_archive", result: result)
             turn.finish(.completed, summary: "Done")
             let step = try #require(store.selectedConversation?.entries.last?.steps.last)
