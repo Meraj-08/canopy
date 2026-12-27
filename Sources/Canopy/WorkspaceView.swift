@@ -177,11 +177,12 @@ private struct ConversationWorkspace: View {
                         .padding(12)
                         .background(.orange.opacity(0.12))
                 }
-                WorkspaceTranscript(session: session, conversation: store.selectedConversation,
+                WorkspaceTranscript(session: session, store: store,
                                     scrollRequest: presentation.scrollRequest, scrollEntry: presentation.scrollEntry,
                                     stageDraft: stageDraft,
                                     reuse: reuse,
                                     openDiagnostics: { presentation.sheet = .diagnostics })
+                    .id(store.selectedID)
                     .frame(maxHeight: .infinity)
                 composerArea
             }
