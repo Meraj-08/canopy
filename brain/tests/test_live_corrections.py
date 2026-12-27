@@ -26,6 +26,28 @@ class TestLiveCorrections(VoiceSessionFixture):
         await self.read("task.started")
         return (await self.read("task.progress")).data["id"]
 
+    async def test_resume_starts_at_first_sample_of_successful_attack(self):
+        async def pending(**kw):
+            await asyncio.Future()
+
+        self.submit("live.start", **request(), live_corrections=True, correction_sequences=True)
+        await self.read("live.state")
+        await self.start_blocked_plan(pending)
+        self.submit("task.pause")
+        await self.read("task.pausing")
+        await self.read("task.paused")
+        self.stt.canned_text = "Canopy, resume"
+        for seq, split in ((1, 960), (6, 240)):
+            with self.subTest(split=split):
+                # An isolated voiced frame followed by silence is not the attack.
+                self.feed(seq, SPEECH[:960] + bytes(3 * 960))
+                self.feed(seq + 1, SPEECH[:split])
+                self.feed(seq + 2, SPEECH[split:split + 240])
+                self.feed(seq + 3, SPEECH[split + 240:1920])
+                self.feed(seq + 4, SPEECH[1920:] + bytes(26 * 960))
+                self.assertEqual((await self.read("live.correction")).data,
+                                 {"text": self.stt.canned_text, "first_seq": seq + 1, "last_seq": seq + 4})
+
     async def test_pause_final_identifies_speech_even_after_trailing_silence(self):
         async def pending(**kw):
             await asyncio.Future()
