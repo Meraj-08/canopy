@@ -53,17 +53,23 @@ struct LocalCapabilityQuestionTests {
         live.draft.editorText.wrappedValue = "Hi, are you listening?"
         try #require(live.submitDraft())
         #expect(live.statusLine.contains("not listening"))
-        live.draft.load("Can you remember facts about me?", voiceDerived: true)
+        live.draft.editorText.wrappedValue = "Can you remember things about me?"
         try #require(live.submitDraft())
         #expect(live.statusLine.contains("Saving history is on"))
+        #expect(live.statusLine.contains("selected saved conversation") && live.statusLine.contains("never grant permission"))
         #expect(!live.statusLine.contains("fixture-only"))
-        live.draft.editorText.wrappedValue = "Where is your memory stored?"
+        let memoryReply = live.statusLine
+        live.draft.editorText.wrappedValue = "How do you store your memory?"
         try #require(live.submitDraft())
         #expect(live.statusLine.contains("locally on this Mac"))
+        #expect(live.statusLine.contains("leaves the original history entry"))
         #expect(live.statusLine.contains("\(ConversationStore.conversationLimit) saved conversations"))
         #expect(live.statusLine.contains("\(ConversationStore.entryLimit) tasks"))
         #expect(live.statusLine.contains("Delete history") && live.statusLine.contains("separately"))
         #expect(!live.statusLine.contains("fixture-only"))
+        live.draft.load("Can you remember facts about me?", voiceDerived: true)
+        try #require(live.submitDraft())
+        #expect(live.statusLine == memoryReply)
         #expect(live.taskState == .ended(.reply(live.statusLine)))
         #expect(live.draft.text.isEmpty && live.currentTurn == nil && live.connection == nil)
         #expect(live.grant == nil && live.authority == nil && !live.liveEnabled && !live.isRunning)
@@ -79,6 +85,7 @@ struct LocalCapabilityQuestionTests {
         live.draft.editorText.wrappedValue = "Can you remember things?"
         try #require(live.submitDraft())
         #expect(live.statusLine.contains("remember") && live.statusLine.contains("Private mode"))
+        #expect(live.statusLine.contains("can’t save or recall"))
         try #require(choices.setSaveHistory(false))
         live.draft.editorText.wrappedValue = "How does your memory work?"
         try #require(live.submitDraft())

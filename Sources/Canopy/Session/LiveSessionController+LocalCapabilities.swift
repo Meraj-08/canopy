@@ -52,11 +52,13 @@ extension LiveSessionController {
         case .listening:
             showLocalMemoryReply(listeningStatus)
         case .memory:
-            showLocalMemoryReply("Canopy can remember details from saved conversations. " + historyStatus)
+            showLocalMemoryReply("Canopy can remember some details you type in the selected saved conversation. "
+                + historyStatus + " Remembered details never grant permission to act.")
         case .storage:
             showLocalMemoryReply("Canopy keeps saved conversation history locally on this Mac across restarts. "
                 + historyStatus + " Older items drop out beyond \(ConversationStore.conversationLimit) saved conversations "
-                + "or \(ConversationStore.entryLimit) tasks in total. Settings → Privacy → Delete history also covers "
+                + "or \(ConversationStore.entryLimit) tasks in total. Forgetting a fact leaves the original history entry. "
+                + "Settings → Privacy → Delete history also covers "
                 + "Previous History. Delete app notes separately.")
         }
         return true
@@ -77,7 +79,7 @@ extension LiveSessionController {
             return "Saving conversation history is off. New conversations are temporary. Earlier history isn’t deleted."
         }
         if conversations.isPrivate {
-            return "Private mode is on. This conversation is cleared when you leave Private mode or quit."
+            return "Private mode is on. I can’t save or recall memories here. This chat clears when you leave Private mode or quit."
         }
         guard conversations.persistentHistoryAvailable else {
             return "Saved history is unavailable right now. I can’t confirm that new tasks will be saved."
