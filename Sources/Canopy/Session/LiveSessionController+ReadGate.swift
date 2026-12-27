@@ -7,6 +7,9 @@ extension LiveSessionController {
     /// are still the same task. A blocked request never gets here, so it cannot
     /// clear the gate of a task that is still paused.
     func enterTask(resuming: Bool, lessonHandoff: Bool = false) {
+        pendingSpokenPoints = nil
+        draft.voiceHints.stage(nil, pendingReview: false)
+        executor?.resetSpokenTurn()
         if resuming {
             drivePause.beginResume()
             return

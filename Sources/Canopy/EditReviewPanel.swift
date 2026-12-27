@@ -97,30 +97,58 @@ final class EditReviewPanel {
         pointer.allow(deadline: deadline) { ready in reply(ready && .now < deadline) }
     }
 
+    private func outlineControl(_ mark: CGRect) -> NSPanel? {
+        guard let screen = NSScreen.screens.first, !mark.isEmpty else { return nil }
+        let rect = CGRect(x: mark.minX, y: screen.frame.maxY - mark.maxY,
+                          width: mark.width, height: mark.height).insetBy(dx: -3, dy: -3)
+        guard NSScreen.screens.contains(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) else { return nil }
+        let ring = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                           backing: .buffered, defer: false)
+        ring.backgroundColor = .clear
+        ring.isOpaque = false
+        ring.hasShadow = false
+        ring.ignoresMouseEvents = true
+        ring.sharingType = .none
+        ring.level = .floating
+        ring.hidesOnDeactivate = false
+        ring.contentView = NSHostingView(rootView: RoundedRectangle(cornerRadius: 4).strokeBorder(.orange, lineWidth: 3))
+        ring.orderFrontRegardless()
+        outlineID = UInt32(exactly: ring.windowNumber)
+        return ring
+    }
+
+    func clarifyPoint(_ candidate: SpokenCandidate, pointer: @MainActor (Int?) -> any ApprovalWait,
+                      current: @MainActor () -> Bool) async -> Bool {
+        guard canPresentAction, current(), let ring = outlineControl(candidate.mark) else { return false }
+        defer { ring.orderOut(nil); outlineID = nil }
+        var answer: Bool?
+        present(title: "Pip · Check the target", size: CGSize(width: 400, height: 210),
+                pointer: pointer, reply: { answer = $0 }) { finish in
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Did you mean the outlined item?").font(.headline)
+                Text(verbatim: ApprovalText.exact(candidate.name)).lineLimit(3)
+                Text(candidate.canConfirm ? "This only identifies the item. You’ll review the action separately."
+                                          : "I couldn’t verify this item. Point again and repeat the request.")
+                HStack {
+                    Button("Point again") { finish(false) }
+                    Spacer()
+                    if candidate.canConfirm { allowButton("Yes, this item", finish: finish) }
+                }
+            }.padding()
+        }
+        let original = panel
+        defer { if panel === original { dismiss() } }
+        while panel === original && answer == nil && !Task.isCancelled && current() {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        return answer == true && current() && !Task.isCancelled
+    }
+
     func confirmAction(_ request: ActionConfirmation, pointer: @MainActor (Int?) -> any ApprovalWait,
                        current: @MainActor () -> Bool) async -> Bool {
         guard canPresentAction, current(), let card = ApprovalCard.native(request) else { return false }
-        // Outline the actual AX target while the one-use question is visible.
-        let outline: NSPanel?
-        if let mark = request.mark {
-            guard let screen = NSScreen.screens.first, !mark.isEmpty else { return false }
-            let rect = CGRect(x: mark.minX, y: screen.frame.maxY - mark.maxY,
-                              width: mark.width, height: mark.height).insetBy(dx: -3, dy: -3)
-            guard NSScreen.screens.contains(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) else { return false }
-            let ring = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
-                               backing: .buffered, defer: false)
-            ring.backgroundColor = .clear
-            ring.isOpaque = false
-            ring.hasShadow = false
-            ring.ignoresMouseEvents = true
-            ring.sharingType = .none
-            ring.level = .floating
-            ring.hidesOnDeactivate = false
-            ring.contentView = NSHostingView(rootView: RoundedRectangle(cornerRadius: 4).strokeBorder(.orange, lineWidth: 3))
-            ring.orderFrontRegardless()
-            outlineID = UInt32(exactly: ring.windowNumber)
-            outline = ring
-        } else { outline = nil }
+        let outline = request.mark.flatMap(outlineControl)
+        guard request.mark == nil || outline != nil else { return false }
         defer { outline?.orderOut(nil); outlineID = nil }
         var answer: Bool?
         let deadline = ContinuousClock.now + .seconds(30)
