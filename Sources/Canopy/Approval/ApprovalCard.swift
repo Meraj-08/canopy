@@ -32,6 +32,7 @@ struct ApprovalCard: Equatable, Sendable {
         case type(String, isPrivate: Bool)
         case steps(StepList)
         case rename(from: String?, to: String)
+        case everyday(step: String, text: String?)
         case mail(step: String, plan: String)
         case unclear
         case position(Picture)

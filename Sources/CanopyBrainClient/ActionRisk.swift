@@ -392,6 +392,13 @@ extension ActionRisk {
             return .refuse("Complete human verification yourself.")
         }
         let label = phrase(control.label)
+        if control.bundle == "com.apple.finder",
+           ["empty trash", "empty bin", "delete immediately", "delete permanently"].contains(label) {
+            return .refuse("Canopy cannot permanently delete items.")
+        }
+        if control.bundle == "com.apple.Notes", names.contains(where: { words($0).contains("locked") }) {
+            return .refuse("This note is locked.")
+        }
         let settings = settingsBundles.contains(control.bundle.lowercased())
 
         // Window controls carry their meaning in the subrole, not in a title.
@@ -729,6 +736,10 @@ extension ActionRisk {
         guard !systemKeys.contains(keys) else { return .refuse("Canopy does not use system-wide shortcuts.") }
         let id = bundle.lowercased()
         let key = keys.split(separator: "+").last
+        if id == "com.apple.finder", key == "backspace", keys.contains("cmd+"),
+           keys.contains("shift+") || keys.contains("alt+") {
+            return .refuse("Canopy cannot permanently delete items.")
+        }
         if key == "return" || (key == "tab" && editsWithKey(keys)) {
             if ["tab", "shift+tab"].contains(keys), field == nil, tabMovesFocus(nativeFocusRole),
                !isBrowser(bundle), !terminalBundles.contains(id), selection == nil { return .run }
@@ -792,7 +803,7 @@ extension ActionRisk {
 
 extension ActionRisk {
     enum Route {
-        case text, button, shortcut, menu, choice, pixel, navigation, manipulation, mail
+        case text, button, shortcut, menu, choice, pixel, navigation, manipulation, mail, everyday
         case activate, newDocument, window, slider, reviewedGesture, visual, inspection
     }
 
@@ -806,6 +817,10 @@ extension ActionRisk {
         switch action.kind {
         case "type", "ax_set": return general || reviewedEdit ? .text : nil
         case "click", "ax_press": return .button
+        case "everyday":
+            guard general, action.element == nil, let intent = EverydayIntent(signed: action.args),
+                  bundle == (intent.finder ? "com.apple.finder" : "com.apple.Notes") else { return nil }
+            return .everyday
         case "mail": return general && bundle == "com.apple.mail" ? .mail : nil
         case "menu": return .menu
         case "press": return .shortcut

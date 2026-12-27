@@ -275,7 +275,9 @@ extension LiveSessionController {
             let watch = observeAction(action, on: conn, executor: executor, probe: actionProbe,
                                       previousWrite: previousWrite)
             defer { watch?.stop() }
-            result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant)
+            let request = localGoal && activeEntryID == conversation?.entryID ? activeRequest : nil
+            result = await executor.execute(action, sessionID: sid, mode: activeMode, grant: grant,
+                                            localRequest: request)
         }
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate else { return }

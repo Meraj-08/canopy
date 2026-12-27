@@ -2070,7 +2070,7 @@ public final class DesktopActionExecutor {
     }
 
     static func requiresEditDestination(_ action: DesktopAction, focusedRole: @autoclosure () -> String?) -> Bool {
-        if ["type", "ax_set"].contains(action.kind) { return true }
+        if ["type", "ax_set", "everyday"].contains(action.kind) { return true }
         if action.kind == "menu" {
             // Localized and app-specific edit commands need not say "Paste".
             // Only known reversible View toggles are independent of the document.
@@ -2333,7 +2333,7 @@ public final class DesktopActionExecutor {
     }
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
-                        grant: ExecutionBroker.Grant? = nil) async -> DesktopResult {
+                        grant: ExecutionBroker.Grant? = nil, localRequest: String? = nil) async -> DesktopResult {
         let isArchive = action.kind == "mail" && action.args.operation == "archive"
         if !isArchive { clearMailReview() }
         defer { if isArchive { clearMailReview() } }
@@ -2383,7 +2383,7 @@ public final class DesktopActionExecutor {
         approvedActionID = nil
         manipulationDestination = nil
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated,
-                                        askAboutTwin: askAboutTwin, authority: authority, requestedView: view)
+                                        askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest)
         var result = authority.endCommand(dispatched)
         result.approved = approvedActionID == action.id
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
@@ -2409,7 +2409,7 @@ public final class DesktopActionExecutor {
 
     private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode, repeated: Bool,
                           askAboutTwin: Bool, authority: LiveExecutionAuthority,
-                          requestedView: QuietMenu.RequestedView?) async -> DesktopResult {
+                          requestedView: QuietMenu.RequestedView?, localRequest: String?) async -> DesktopResult {
         let approval = approvedLesson
         approvedLesson = nil
         preparedLesson = nil
@@ -2452,6 +2452,10 @@ public final class DesktopActionExecutor {
         // Every peer, including a paired client, goes through native policy.
         guard let route = ActionRisk.route(action, bundle: bundle, general: generalActions, reviewedEdit: lease != nil) else {
             return .refused("Unsupported action or protected target.")
+        }
+        if let intent = localRequest.flatMap(CommandIntentParser.everyday), bundle == (intent.finder ? "com.apple.finder" : "com.apple.Notes"),
+           route != .everyday && route != .inspection {
+            return .refused("Use the exact Notes or Finder action.")
         }
         if isolated, route == .mail, let isolatedMail {
             return await performMail(action, using: isolatedMail, authority: authority, repeated: repeated)
@@ -2714,6 +2718,35 @@ public final class DesktopActionExecutor {
         // Only typing its name and Return may follow a new folder.
         if route != .text, route != .shortcut { madeFolder = nil }
         switch route {
+        case .everyday:
+            guard let intent = EverydayIntent.checked(signed: action.args, local: localRequest),
+                  mode == .drive, !fromBehind, target.isActive, isAppleSigned(target, bundle: bundle),
+                  windowIsClear(window), !hasSensitiveContent, readsText, !repeated,
+                  let readGate, readGate.isConnected(to: self) else {
+                return .refused("Use one exact request in a clear Notes or Finder window.")
+            }
+            let identity = binding, task = readGate.task
+            let adapter = EverydayAccessibility(root: root, window: window, controls: { [self] in
+                let budget = AXReadBudget(deadline: .now + .milliseconds(350))
+                let scan = AXTraversal.scan([window], limit: Self.generalScanLimit,
+                    withinBudget: { budget.available }, children: children)
+                return scan.status == .complete ? scan.nodes : nil
+            }, name: { [self] row in
+                AXScreenReading.name(of: row, focused: focused, reader: reader(.window()))
+            }, native: { [self] node in
+                guard context.owns(node), let chain = path(node, through: window) else { return false }
+                return ReadContentGate.Place(roles: chain.map { $0.string(kAXRoleAttribute) }) == .native
+            })
+            return await adapter.run(intent, action: action, authority: authority, pace: actionPace, sleep: paceSleep,
+                confirm: { step in confirmation(action, title: step.title, detail: step.detail, text: step.text, in: context) },
+                current: context.stillCurrent, selectionReady: context.selectionReady,
+                grounded: { [self] in
+                    observationCurrent(identity) && readsText && readGate.task == task && windowIsClear(window) &&
+                        readGate.isConnected(to: self) && !hasSensitiveContent && generalConsent?() == true &&
+                        context.grounded() && target.isActive
+                }, hold: { [self] node, role, frame in
+                    coverHold(node, role: role, observed: frame, kind: action.kind, mode: mode, window: window)
+                })
         case .mail:
             guard mode == .drive, target.isActive, isAppleSigned(target, bundle: bundle),
                   windowIsClear(window), !hasSensitiveContent, readsText,
@@ -3219,7 +3252,7 @@ public final class DesktopActionExecutor {
                 isLink: link?.role == "AXLink", address: link?.url,
                 controlName: controlName, before: before, repeated: context.repeated,
                 counted: action.args.hasRepeat, index: action.args.repeat_index?.number,
-                total: action.args.repeat_total?.number)
+                total: action.args.repeat_total?.number, everyday: action.kind == "everyday")
             let approved = await confirmAction(request) { [weak self] in
                 guard let self, let permit = action.permit else { return false }
                 return revision != nil && context.authority.activeRevision == revision &&

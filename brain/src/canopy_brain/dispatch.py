@@ -138,6 +138,12 @@ class DesktopDispatch:
         timing = {"app_response_ms": float(seen)} if type(seen) in (int, float) and 0 <= seen <= 60_000 else {}
         approval = {"approved": True} if general and (
             data.get("approved") is True or command.get("args", {}).get("review") == "required") else {}
+        if command["kind"] == "everyday":
+            proof = {"com.apple.finder": "Finder result verified.", "com.apple.Notes": "Notes result verified."}
+            if (not general or data.get("approved") is not True or certainty != DispatchCertainty.OBSERVED_EFFECT
+                    or not evidence or evidence != proof.get(permit["target_app"])):
+                return {"ok": False, "status": "unverified", "reason": "Check the result in the app.",
+                        "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         if command["kind"] == "mail":
             op = command["args"]["operation"]
             keep = command["args"].get("count")
