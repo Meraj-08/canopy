@@ -289,6 +289,7 @@ final class LiveSessionController: ObservableObject {
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
         guard admitRequest(goal) else { return false }
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
+        taskView.requiresFollowUpReview = !liveVoice && draft.followUpReview != nil
         targetBundle = target?.bundle
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
                                        target: targetBundle, mode: mode, liveVoice: liveVoice, transientReply: transientReply)

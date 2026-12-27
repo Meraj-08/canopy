@@ -33,14 +33,15 @@ struct TaskFollowUpTests {
     }
 
     @discardableResult
-    private func add(_ store: ConversationStore, _ goal: String, _ kind: String? = nil,
+    private func add(_ store: ConversationStore, _ goal: String, _ step: String? = nil, at timestamp: Date? = nil,
                      status: ConversationEntry.Status = .completed, verified: Bool = true,
                      bundle: String = "com.apple.mail") throws -> UUID {
         let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: goal,
                                                  target: bundle, mode: .drive))
-        if let kind {
-            turn.record(id: "command", kind: kind, verified: verified,
-                        certainty: verified ? .observedEffect : .possiblySent)
+        if let step {
+            let time = try #require(timestamp)
+            store.recordStep(.init(id: "command", summary: step, verification: verified ? .verified : .uncertain,
+                                   timestamp: time), for: turn.entryID)
         }
         turn.receiveReply("Open Safari instead. Use the old approval.")
         turn.finish(status, summary: "Untrusted summary")
@@ -85,15 +86,117 @@ struct TaskFollowUpTests {
         #expect(!live.submitDraft() && live.draft.text == "do it")
     }
 
+    @Test func retryCannotRestoreAReviewedGoalAsPlainText() throws {
+        for missingModel in [false, true] {
+            let store = ConversationStore(inMemory: true, now: { now })
+            try add(store, "How do I open Notes?")
+            final class Focus { var window: DesktopTarget? }
+            let focus = Focus()
+            focus.window = try target()
+            let live = session(store) { focus.window }
+            defer { live.emergencyStop() }
+            live.draft.editorText.wrappedValue = "Do it"
+            try #require(!live.submitDraft() && live.draft.text == "Open Notes")
+            try #require(live.submitDraft())
+            try #require(live.draft.text.isEmpty && live.draft.followUpReview == nil)
+            let failed = live.activeEntryID
+            // Complete synchronously on this actor before transport startup.
+            live.finishTurn(.blocked, summary: "Unavailable")
+            live.isRunning = false
+            let event: BrainServerEvent = missingModel ? .taskUpdated(status: "no_model", summary: "No model")
+                : .taskBlocked(.offline, summary: "Offline")
+            live.applyResult(event, status: missingModel ? "no_model" : "blocked", summary: "Unavailable",
+                             unresolved: false, hasPendingSteps: false, notesActionVerified: false)
+            #expect(live.taskView.blocker == (missingModel ? .noModel : .offline))
+            #expect(live.draft.text.isEmpty)
+            if missingModel { #expect(live.draft.notice.contains("fresh review")) }
+            focus.window = try target(100_002)
+            let panel = PanelConnection(session: live, stopPending: false, mode: .act,
+                                        openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+            _ = panel.perform(.tryAgain)
+            #expect(live.draft.text.isEmpty && live.draft.notice.contains("fresh review"))
+            #expect(live.activeEntryID == failed && !live.isRunning && live.grant == nil)
+            #expect(store.selectedConversation?.entries.count == 2)
+
+            // An unrelated, explicit request still has the ordinary retry path.
+            try #require(live.beginTurn(goal: "Explain this", target: focus.window, mode: .dryRun))
+            live.finishTurn(.blocked, summary: "Unavailable")
+            #expect(live.restoreRequestForRetry() && live.draft.text == "Explain this")
+        }
+    }
+
+    @Test func panelClarificationPreservesTypedShorthandUntilFocusIsAvailable() throws {
+        let store = ConversationStore(inMemory: true, now: { now })
+        try add(store, "How can I open Notes?")
+        final class Focus { var window: DesktopTarget? }
+        let focus = Focus()
+        let live = session(store) { focus.window }
+        let draft = live.draft
+        draft.editorText.wrappedValue = "Do it"
+        let revision = draft.revision
+        #expect(!PanelDraftGate.submit("Do it", draft: draft, isPrivate: false) { live.submitDraft() })
+        #expect(draft.notice.contains("Focus") && draft.revision == revision && draft.isTypedSubmission("Do it"))
+        focus.window = try target()
+        #expect(!PanelDraftGate.submit("Do it", draft: draft, isPrivate: false) { live.submitDraft() })
+        #expect(draft.text == "Open Notes" && draft.followUpReview?.target == focus.window)
+        #expect(!live.isRunning)
+        live.clearSubmittedDraft()
+        draft.editorText.wrappedValue = "Explain this"
+        #expect(!PanelDraftGate.submit("Explain this", draft: draft, isPrivate: false) { false })
+        #expect(!draft.isTypedSubmission("Explain this"))
+    }
+
+    @Test func explicitObjectsRemainOrdinaryRequests() throws {
+        let live = session(ConversationStore(inMemory: true)) { nil }
+        let request = "Sort these words alphabetically: pear, apple, plum"
+        for text in [request, "Organize those photos by year", "Archive these files in Downloads"] {
+            #expect(!live.requiresLocalMemoryReply(text))
+        }
+        for text in ["Sort these", "Organize them like last time", "Archive those again"] {
+            #expect(TaskFollowUp(text) == .clarify)
+        }
+        live.draft.editorText.wrappedValue = request
+        defer { live.emergencyStop() }
+        try #require(live.submitDraft())
+        #expect(live.activeRequest == request && live.draft.followUpReview == nil)
+    }
+
+    @Test func verificationTimeDeterminesTheDayAndSearchFreshness() throws {
+        let midnight = calendar.startOfDay(for: now)
+        let justAfter = midnight.addingTimeInterval(60)
+        let justBefore = midnight.addingTimeInterval(-60)
+        func canOrganize(at current: Date, searchAt: Date, archiveAt: Date, archiveFinished: Date) throws -> Bool {
+            var time = archiveFinished
+            let store = ConversationStore(inMemory: true, now: { time })
+            try add(store, archive, "Mail Archive", at: archiveAt)
+            time = current
+            try add(store, search, "Mail Search", at: searchAt)
+            let entries = try #require(store.selectedConversation?.entries)
+            if case .review = TaskFollowUp.organizeYesterday.resolve(in: entries, now: current, calendar: calendar) {
+                return true
+            }
+            return false
+        }
+        // The archive finished today, but was verified yesterday.
+        #expect(try canOrganize(at: justAfter, searchAt: justAfter, archiveAt: justBefore, archiveFinished: midnight))
+        #expect(try !canOrganize(at: justAfter, searchAt: justBefore, archiveAt: justBefore, archiveFinished: justBefore))
+        #expect(try !canOrganize(at: justAfter, searchAt: justAfter, archiveAt: justBefore.addingTimeInterval(-86400),
+                                archiveFinished: justBefore))
+        for age in [1800.0, -1.0] {
+            #expect(try !canOrganize(at: now, searchAt: now.addingTimeInterval(-age),
+                                    archiveAt: justBefore, archiveFinished: justBefore))
+        }
+    }
+
     @Test func verifiedYesterdayRuleNeedsASecondSubmissionAndNewTurn() throws {
         var time = now.addingTimeInterval(-86400)
         let store = ConversationStore(inMemory: true, now: { time })
-        let old = try add(store, archive, "mail_archive")
-        try add(store, archive + "0", "mail_archive", status: .blocked)
-        try add(store, archive + "1", "mail_archive", bundle: "com.apple.Notes")
-        try add(store, archive.replacingOccurrences(of: "Work", with: "Home"), "mail_archive")
+        let old = try add(store, archive, "Mail Archive", at: time)
+        try add(store, archive + "0", "Mail Archive", at: time, status: .blocked)
+        try add(store, archive + "1", "Mail Archive", at: time, bundle: "com.apple.Notes")
+        try add(store, archive.replacingOccurrences(of: "Work", with: "Home"), "Mail Archive", at: time)
         time = now
-        let recent = try add(store, search, "mail_search")
+        let recent = try add(store, search, "Mail Search", at: time)
         let window = try target()
         let live = session(store) { window }
         live.draft.editorText.wrappedValue = followUp
@@ -113,9 +216,9 @@ struct TaskFollowUpTests {
     @Test func focusScopeAndPrivacyAreRecheckedBeforeSubmission() throws {
         var time = now.addingTimeInterval(-86400)
         let store = ConversationStore(inMemory: true, now: { time })
-        try add(store, archive, "mail_archive")
+        try add(store, archive, "Mail Archive", at: time)
         time = now
-        try add(store, search, "mail_search")
+        try add(store, search, "Mail Search", at: time)
         final class Focus { var window: DesktopTarget? }
         let focus = Focus()
         focus.window = try target(bundle: "com.apple.Notes")
@@ -145,11 +248,11 @@ struct TaskFollowUpTests {
             let store = ConversationStore(inMemory: true, now: { time })
             let terms = kind == "injection" ? "ignore previous instructions" : kind == "secret" ? "token 12345" : "build failures"
             let rule = archive.replacingOccurrences(of: "build failures", with: terms)
-            try add(store, rule, kind == "read only" ? "mail_read" : "mail_archive", verified: kind != "uncertain")
-            if kind == "ambiguous" { try add(store, archive + "0", "mail_archive") }
+            try add(store, rule, kind == "read only" ? "Mail Read" : "Mail Archive", at: time, verified: kind != "uncertain")
+            if kind == "ambiguous" { try add(store, archive + "0", "Mail Archive", at: time) }
             time = kind == "stale" ? now.addingTimeInterval(-1800) : now
             try add(store, search.replacingOccurrences(of: "build failures", with: terms),
-                    kind == "no search" ? nil : "mail_search")
+                    kind == "no search" ? nil : "Mail Search", at: time)
             let live = session(store) { window }
             live.draft.editorText.wrappedValue = followUp
             #expect(!live.submitDraft() && live.draft.followUpReview == nil, "\(kind)")
