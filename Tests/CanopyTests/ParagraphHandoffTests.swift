@@ -273,6 +273,15 @@ extension ParagraphHandoffTests {
         let other = AXUIElementCreateApplication(120003)
         handoff.createdWindow = created
         session.paragraph = handoff
+        session.pendingSpokenPoints = try #require(transfer.points)
+        session.executor = DesktopActionExecutor(ownerToken: "fixture", authority: LiveExecutionAuthority(mode: .background))
+        let previous = session.readGate.task
+        try #require(session.enterParagraphTask(handoff))
+        let token = try #require(handoff.gateToken)
+        #expect(token != previous && session.readGate.task == token && session.readGate.hasRead)
+        #expect(session.pendingSpokenPoints == nil && session.draft.voiceHint == nil)
+        #expect(session.paragraph?.source.target == target && session.paragraph?.source.text == source.text)
+        #expect(handoff.transfer.ready && handoff.transfer.ticket == stale)
         session.isRunning = true
         // Keep the writer draining until Stop so the test cannot observe real windows.
         session.nativeActionPending = true
@@ -281,6 +290,8 @@ extension ParagraphHandoffTests {
         try #require(session.submitDraft())
         let retained = try #require(session.paragraph)
         #expect(retained === handoff)
+        try #require(session.enterParagraphTask(retained))
+        #expect(session.readGate.task == token && session.readGate.hasRead)
         #expect(retained.transfer.original == goal)
         #expect(retained.transfer.ticket != stale)
         #expect(retained.transfer.begin(stale) == false)
@@ -293,6 +304,9 @@ extension ParagraphHandoffTests {
         session.nativeActionPending = false
         #expect(session.paragraph == nil && session.draft.voiceHint == nil)
         #expect(!retained.transfer.ready)
+        session.enterTask(resuming: false)
+        #expect(!session.enterParagraphTask(retained))
+        #expect(!session.readGate.hasRead)
     }
 }
 

@@ -263,6 +263,16 @@ extension LiveSessionController {
         return startParagraph(handoff, target: target, new: false)
     }
 
+    func enterParagraphTask(_ handoff: ParagraphHandoff?) -> Bool {
+        if let token = handoff?.gateToken {
+            return readGate.task == token && readGate.hasRead
+        }
+        // The timed cue has already been resolved to the captured source.
+        enterTask(resuming: false, alreadyRead: true)
+        handoff?.gateToken = readGate.task
+        return true
+    }
+
     private func startParagraph(_ handoff: ParagraphHandoff?, target: DesktopTarget, new: Bool,
                                 edit: ParagraphEdit? = nil) -> Bool {
         guard let goal = handoff?.transfer.original ?? edit?.wireRequest else { return false }
@@ -281,15 +291,9 @@ extension LiveSessionController {
         }
         paragraphEdit = edit
         beginHandoffProgress(goal: goal, mode: .drive)
-        drivePause.stop()
-        if let token = handoff?.gateToken {
-            guard readGate.task == token, readGate.hasRead else {
-                emergencyStop(reason: "Select the paragraph again.")
-                return false
-            }
-        } else {
-            readGate.beginTask(alreadyRead: true)
-            handoff?.gateToken = readGate.task
+        guard enterParagraphTask(handoff) else {
+            emergencyStop(reason: "Select the paragraph again.")
+            return false
         }
         pendingCorrection = nil
         resumeLiveMicrophone = false
