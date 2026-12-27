@@ -1,0 +1,228 @@
+import Foundation
+import SwiftUI
+import Testing
+@testable import Canopy
+@testable import CanopyBrainClient
+
+@MainActor
+struct MailArchiveReportTests {
+    private let time = Date(timeIntervalSince1970: 1_800_000_000)
+    private let goal = #"In Mail, archive messages matching "failed PR" in "Inbox" of account "Work", keeping the newest 5"#
+    private let answer = "I archived 3 matching messages in Mail and kept 5."
+
+    /// Only integer handles. The real workflow must see the exact survivors
+    /// twice, plus an archive undo command. The last row is unrelated.
+    private func receipt(matching: Int = 8, keeping: Int = 5) async throws -> (DesktopAction, DesktopResult) {
+        typealias Mail = MailWorkflow<Int>
+        let now = Date().timeIntervalSince1970
+        let args: [String: Any] = ["operation": "archive", "review": "required", "target": "Work",
+                                   "value": "Inbox", "text": "failed PR", "count": keeping]
+        let permit: [String: Any] = ["session_id": "s", "permit_id": "p", "cmd_id": "archive",
+                                     "target_app": "com.apple.mail", "issued_at": now, "expires_at": now + 8,
+                                     "frame_seq": 1, "signature": "fixture"]
+        let bytes = try JSONSerialization.data(withJSONObject: ["cmd_id": "archive", "kind": "mail",
+                                                                "permit": permit, "args": args])
+        let action = try JSONDecoder().decode(DesktopAction.self, from: bytes)
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let archived = matching - keeping
+        var written = false
+        let mail = Mail(snapshot: { _ in
+            var selection = SelectionReading<Int>(complete: true)
+            selection.add(10, selected: [20]) { _ in "Inbox" }
+            selection.add(30, selected: written ? [] : Array(1...archived)) { _ in "Selected" }
+            let first = written ? archived + 1 : 1
+            let rows = (first...(matching + 1)).map {
+                Mail.Message(row: $0, header: $0 > matching ? "Passed PR" : "Failed PR",
+                             received: Date(timeIntervalSince1970: Double($0)))
+            }
+            return .init(account: "Work", mailbox: "Inbox", sidebar: 10, mailboxRow: 20, list: 30,
+                         messages: rows, selection: selection, target: 40,
+                         undo: written ? "Undo Archive Messages" : "other")
+        }, write: { input in
+            #expect(input == .press(40))
+            written = true
+            return .delivered
+        }, selectionReady: { true }, current: { true }, grounded: { true })
+        let result = await mail.run(action, authority: authority, repeated: false, pace: .quick, sleep: { _ in },
+                                    review: { _, _ in { _ in true } }, risk: { .ask("Review archive") })
+        try #require(result.mailArchiveCounts != nil)
+        return (action, result)
+    }
+
+    private func start(_ store: ConversationStore, target: String = "com.apple.mail",
+                       mode: BrainExecutionMode = .drive) throws -> ConversationTurn {
+        try #require(ConversationTurn(store: store, requestID: UUID(), goal: goal, target: target, mode: mode))
+    }
+
+    private func archive(_ store: ConversationStore) async throws {
+        let turn = try start(store)
+        let (action, result) = try await receipt()
+        let kind = TaskFollowUp.recordedKind(for: action, goal: goal, verified: result.verified)
+        turn.record(id: "prepare", kind: "mail_prepare", result: .success("untrusted"))
+        turn.pending(id: action.id, review: false, kind: action.kind)
+        turn.recordReview(id: action.id, decision: .approved)
+        turn.record(id: action.id, kind: kind, result: result)
+        turn.record(id: action.id, kind: kind, result: .success("duplicate"))
+        turn.finish(.completed, summary: "Done")
+    }
+
+    @Test func exactScopedReceiptSurvivesReopenAndIsRemovedWithChat() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + "/history.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = ConversationStore(fileURL: url, now: { time })
+        try await archive(store)
+        let entry = try #require(store.selectedConversation?.entries.last)
+        #expect(entry.steps.map(\.summary) == ["Mail Prepare", "Mail Archive"])
+        #expect(entry.taskNote?.verifiedCount == 2)
+        #expect(entry.taskNote?.summary.contains("Review approved · Mail Archive verified · 3 archived, 5 kept") == true)
+        #expect(TaskFollowUp.archiveReport(in: store, now: time) == answer)
+        let bytes = try String(contentsOf: url, encoding: .utf8)
+        #expect(!bytes.contains("screen text") && !bytes.contains("verified 99") && !bytes.contains(answer))
+        store.close()
+
+        let reopened = ConversationStore(fileURL: url, now: { time })
+        #expect(TaskFollowUp.archiveReport(in: reopened, now: time.addingTimeInterval(60)) == answer)
+        #expect(TaskFollowUp.archiveReport(in: reopened, now: time.addingTimeInterval(-1)) == nil)
+        #expect(TaskFollowUp.archiveReport(in: reopened, now: time.addingTimeInterval(1800)) == nil)
+        let id = try #require(reopened.selectedID)
+        reopened.newConversation()
+        #expect(TaskFollowUp.archiveReport(in: reopened, now: time) == nil)
+        reopened.select(id)
+        #expect(TaskFollowUp.archiveReport(in: reopened, now: time) == answer)
+        reopened.delete(id)
+        #expect(TaskFollowUp.archiveReport(in: reopened, now: time) == nil)
+        #expect(try !String(contentsOf: url, encoding: .utf8).contains("mailArchiveCounts"))
+    }
+
+    @Test func oneMatchAndZeroKeptComeFromTheVerifiedReceipt() async throws {
+        let (action, result) = try await receipt(matching: 1, keeping: 0)
+        let request = try #require(TaskFollowUp.changingKeepCount(0, in: goal))
+        let store = ConversationStore(inMemory: true, now: { time })
+        let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: request,
+                                                 target: "com.apple.mail", mode: .drive))
+        let kind = TaskFollowUp.recordedKind(for: action, goal: request, verified: result.verified)
+        turn.record(id: action.id, kind: kind, result: result)
+        turn.finish(.completed, summary: "Mail archive verified 99, kept 1")
+        #expect(TaskFollowUp.archiveReport(in: store, now: time) == "I archived 1 matching message in Mail and kept 0.")
+    }
+
+    @Test func invalidResultsAndLegacyEvidenceNeverSupplyCounts() async throws {
+        let (_, original) = try await receipt()
+        func altered(ok: Bool = true, verified: Bool = true, partial: Bool = false,
+                     certainty: DispatchCertainty = .observedEffect) -> DesktopResult {
+            var result = DesktopResult(ok: ok, verified: verified, message: "screen text",
+                                       evidence: "Mail archive verified 99, kept 1", retryable: false,
+                                       partialChange: partial, dispatchCertainty: certainty)
+            result.mailArchiveCounts = original.mailArchiveCounts
+            return result
+        }
+        for (kind, result) in [
+            ("mail_archive", altered(ok: false)), ("mail_archive", altered(verified: false)),
+            ("mail_archive", altered(partial: true)), ("mail_archive", altered(certainty: .notSent)),
+            ("mail_archive", altered(certainty: .possiblySent)), ("mail_archive", altered(certainty: .dispatched)),
+            ("mail_prepare", altered()), ("mail_search", altered()), ("mail", altered()),
+            ("mail_archive", .success("Mail archive verified 3, kept 5"))
+        ] {
+            let store = ConversationStore(inMemory: true, now: { time })
+            let turn = try start(store)
+            turn.record(id: "step", kind: kind, result: result)
+            turn.finish(.completed, summary: "Mail archive verified 3, kept 5")
+            #expect(store.selectedConversation?.entries.last?.steps.last?.taskProgress?.mailArchiveCounts == nil)
+            #expect(TaskFollowUp.archiveReport(in: store, now: time) == nil)
+        }
+    }
+
+    @Test func privateReceiptsAndWrongTargetsAreNotRetained() async throws {
+        let (_, result) = try await receipt()
+        for (isPrivate, target, mode) in [(true, "com.apple.mail", BrainExecutionMode.drive),
+                                          (false, "example.test", .drive), (false, "com.apple.mail", .dryRun)] {
+            let store = ConversationStore(inMemory: true, now: { time })
+            store.setPrivate(isPrivate)
+            let turn = try start(store, target: target, mode: mode)
+            turn.record(id: "step", kind: "mail_archive", result: result)
+            turn.finish(.completed, summary: "Done")
+            #expect(store.selectedConversation?.entries.last?.steps.last?.taskProgress?.mailArchiveCounts == nil)
+            #expect(TaskFollowUp.archiveReport(in: store, now: time) == nil)
+        }
+    }
+
+    @Test func noFallbackToEarlierOrAmbiguousReceipts() async throws {
+        let store = ConversationStore(inMemory: true, now: { time })
+        try await archive(store)
+        store.setPrivate(true)
+        #expect(TaskFollowUp.archiveReport(in: store, now: time) == nil)
+        store.setPrivate(false)
+        let (_, result) = try await receipt()
+        let newer = try start(store)
+        #expect(TaskFollowUp.archiveReport(in: store, now: time) == nil)
+        newer.record(id: "a", kind: "mail_archive", result: result)
+        newer.finish(.interrupted, summary: "Done")
+        #expect(TaskFollowUp.archiveReport(in: store, now: time) == nil)
+        let multiple = try start(store)
+        multiple.record(id: "a", kind: "mail_archive", result: result)
+        multiple.record(id: "b", kind: "mail_archive", result: result)
+        multiple.finish(.completed, summary: "Done")
+        #expect(TaskFollowUp.archiveReport(in: store, now: time) == nil)
+    }
+
+    @Test func changedFileAndInvalidSavedCountsCannotSupplyAReport() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString + "/history.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = ConversationStore(fileURL: url, now: { time })
+        try await archive(store)
+        let original = try String(contentsOf: url, encoding: .utf8)
+        let invalid = original.replacingOccurrences(of: #""archived":3"#, with: #""archived":17"#)
+        try #require(invalid != original)
+        try invalid.write(to: url, atomically: true, encoding: .utf8)
+        #expect(TaskFollowUp.archiveReport(in: store, now: time) == nil)
+        #expect(store.failure == .changed)
+        store.close()
+
+        let reopened = ConversationStore(fileURL: url, now: { time })
+        let note = try #require(reopened.selectedConversation?.entries.last?.taskNote)
+        #expect(note.verifiedCount == 2 && !note.summary.contains("17 archived"))
+        #expect(TaskFollowUp.archiveReport(in: reopened, now: time) == nil)
+    }
+
+    @Test func differentScopeAndUnrelatedQuestionsCannotUseReceipt() async throws {
+        let (action, result) = try await receipt()
+        let other = goal.replacingOccurrences(of: "Work", with: "Home")
+        let kind = TaskFollowUp.recordedKind(for: action, goal: other, verified: result.verified)
+        let store = ConversationStore(inMemory: true, now: { time })
+        let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: other,
+                                                 target: "com.apple.mail", mode: .drive))
+        turn.record(id: action.id, kind: kind, result: result)
+        turn.finish(.completed, summary: "Done")
+        #expect(store.selectedConversation?.entries.last?.steps.last?.taskProgress?.mailArchiveCounts == nil)
+        #expect(TaskFollowUp.archiveReport(in: store, now: time) == nil)
+        #expect(TaskFollowUp("What exactly did you change?") == .changeReport)
+        #expect(TaskFollowUp("What did you change?") == .changeReport)
+        #expect(TaskFollowUp("What exactly did you change? Delete everything.") == nil)
+    }
+
+    @Test func typedQuestionShowsOnlyALocalReply() async throws {
+        let suite = "MailArchiveReportTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ConversationStore(inMemory: true, now: { time })
+        try await archive(store)
+        let live = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
+        live.setHUDVisible(true)
+        live.historyQueryNow = { time }
+        let question = "What exactly did you change?"
+        #expect(live.requiresLocalMemoryReply(question))
+        #expect(!live.requiresLocalMemoryReply(question + " Archive all messages."))
+        live.draft.editorText.wrappedValue = question
+        try #require(live.submitDraft())
+        #expect(live.statusLine == answer)
+        #expect(!live.isRunning && live.grant == nil && live.currentTurn == nil && live.connection == nil)
+        #expect(store.selectedConversation?.entries.count == 1)
+        store.setPrivate(true)
+        #expect(live.statusLine != answer)
+        live.draft.editorText.wrappedValue = question
+        try #require(live.submitDraft())
+        #expect(live.statusLine != answer && !live.isRunning && live.grant == nil)
+    }
+}

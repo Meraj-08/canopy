@@ -254,7 +254,8 @@ extension LiveSessionController {
         }
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate else { return }
-        let historyKind = TaskFollowUp.recordedKind(for: action, goal: localGoal ? activeRequest : nil,
+        let goal = localGoal && activeEntryID == conversation?.entryID ? activeRequest : nil
+        let historyKind = TaskFollowUp.recordedKind(for: action, goal: goal,
                                                      verified: result.ok && result.verified && !result.partialChange &&
                                                         actionTarget?.bundle == "com.apple.mail")
         conversation?.record(id: action.id, kind: historyKind, result: result)

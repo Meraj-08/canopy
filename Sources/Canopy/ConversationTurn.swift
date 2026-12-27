@@ -70,10 +70,16 @@ final class ConversationTurn {
 
     func record(id: String, kind: String, result: DesktopResult) {
         record(id: id, kind: kind, verified: result.ok && result.verified && !result.partialChange,
-               certainty: result.partialChange ? .possiblySent : result.dispatchCertainty)
+               certainty: result.partialChange ? .possiblySent : result.dispatchCertainty,
+               counts: TaskProgressNote.ArchiveCounts(kind: kind, result: result))
     }
 
     func record(id: String, kind: String, verified: Bool, certainty: DispatchCertainty) {
+        record(id: id, kind: kind, verified: verified, certainty: certainty, counts: nil)
+    }
+
+    private func record(id: String, kind: String, verified: Bool, certainty: DispatchCertainty,
+                        counts: TaskProgressNote.ArchiveCounts?) {
         guard !finished else { return }
         if pendingAction?.id == id { pendingAction = nil }
         // A successful zero-input readback (including an already matching
@@ -88,7 +94,7 @@ final class ConversationTurn {
         let recorded: TaskProgressNote.Operation = confirmed && inspection ? .check : operation
         let label = TaskProgressNote.MailStep(kind: kind)?.rawValue ?? recorded.rawValue
         store.recordStep(ConversationStep(id: id, summary: label, verification: state),
-                         for: entryID, operation: recorded)
+                         for: entryID, operation: recorded, mailArchiveCounts: counts)
     }
 
     func confirmInterruptedEdit(_ id: String) {

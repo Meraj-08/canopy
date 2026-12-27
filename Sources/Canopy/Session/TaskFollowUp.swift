@@ -1,10 +1,10 @@
 import CanopyBrainClient
 import Foundation
 
-/// Interpret a short request locally. History can suggest a *new draft* only.
+/// Interpret a short request locally. History can answer a question or suggest a new draft.
 /// Never use replies, window text, action arguments or saved task IDs as instructions.
 enum TaskFollowUp: Equatable {
-    case proceed, organizeYesterday, clarify
+    case proceed, organizeYesterday, clarify, changeReport
     case continuation(UUID?)
     case keepNewest(Int)
 
@@ -13,6 +13,8 @@ enum TaskFollowUp: Equatable {
             .trimmingCharacters(in: CharacterSet(charactersIn: " .!?"))
             .replacing(#/^(?:please |go ahead and )/#, with: "")
         switch phrase {
+        case "what exactly did you change", "what did you change":
+            self = .changeReport
         case "continue", "can we continue", "continue the task", "continue where we left off", "keep going", "resume the task":
             self = .continuation(nil)
         case "do it", "go ahead", "do that", "let's do it", "do it now":
@@ -48,7 +50,7 @@ enum TaskFollowUp: Equatable {
 
     func resolve(in entries: [ConversationEntry], now: Date, calendar: Calendar) -> Resolution {
         let specify = Resolution.ask("Which task and app do you mean? Describe what you want me to do next.")
-        guard self != .clarify, let last = entries.last else { return specify }
+        guard self != .clarify, self != .changeReport, let last = entries.last else { return specify }
         // A count edit never resolves a new task from history on its own.
         if case .keepNewest = self { return specify }
         let entry: ConversationEntry
@@ -122,6 +124,25 @@ enum TaskFollowUp: Equatable {
             return .review(mail.search, "From your Mail plan. Review a fresh search before making any changes.")
         }
         return specify
+    }
+
+    /// Only the immediately preceding task in this chat can answer “what changed?”.
+    /// Never look back past a newer task, or extract a count from a request or reply.
+    @MainActor
+    static func archiveReport(in store: ConversationStore, now: Date) -> String? {
+        guard !store.isPrivate, store.ownsHistory, store.failure == nil, !store.unsavedFinish,
+              store.loadState == .readable, (try? store.taskRevision()) != nil,
+              let entry = store.selectedConversation?.entries.last,
+              entry.target == MailGoal.bundle, entry.mode == BrainExecutionMode.drive.rawValue,
+              entry.status == .completed, entry.unresolvedResultAt == nil, entry.updatedAt <= now,
+              let step = entry.steps.last, step.timestamp >= entry.createdAt, step.timestamp <= entry.updatedAt,
+              now.timeIntervalSince(step.timestamp) < freshness,
+              entry.steps.allSatisfy({ $0.verification == .verified }),
+              entry.steps.dropLast().allSatisfy({ ["Mail Search", "Mail Read", "Mail Prepare"].contains($0.summary) }),
+              let counts = step.verifiedMailArchiveCounts,
+              MailGoal(entry.goal)?.keep == counts.kept else { return nil }
+        let messages = counts.archived == 1 ? "message" : "messages"
+        return "I archived \(counts.archived) matching \(messages) in Mail and kept \(counts.kept)."
     }
 
     /// A generic verified "Mail" step might be a read, a selection or a

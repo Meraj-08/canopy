@@ -1,3 +1,4 @@
+import CanopyBrainClient
 import Foundation
 
 /// The note is stored on the existing history steps. Their IDs, times and outcomes
@@ -71,11 +72,29 @@ struct TaskProgressNote: Equatable {
         let timestamp: Date
     }
 
+    /// A data-only copy of the native receipt. No account, query, headers or permit.
+    struct ArchiveCounts: Codable, Equatable {
+        let archived: Int
+        let kept: Int
+
+        init?(kind: String, result: DesktopResult) {
+            guard kind == "mail_archive", result.ok, result.verified, !result.partialChange,
+                  result.dispatchCertainty == .observedEffect, let counts = result.mailArchiveCounts else { return nil }
+            archived = counts.archived
+            kept = counts.kept
+            guard isValid else { return nil }
+        }
+
+        // Recheck decoded values against the native selection and list limits.
+        var isValid: Bool { (1...16).contains(archived) && (0...(128 - archived)).contains(kept) }
+    }
+
     /// Persist only the facts missing from ConversationStep. Optional on old
     /// records, paired observation audits and private turns.
     struct Progress: Codable, Equatable {
         let operation: Operation
         var review: Review?
+        var mailArchiveCounts: ArchiveCounts?
     }
 
     struct Item: Equatable {
@@ -91,7 +110,10 @@ struct TaskProgressNote: Equatable {
             case .refused: "not sent"
             case .uncertain: "unconfirmed"
             }
-            let result = "\(mailStep?.rawValue ?? progress.operation.rawValue) \(outcome)"
+            var result = "\(mailStep?.rawValue ?? progress.operation.rawValue) \(outcome)"
+            if let counts = progress.mailArchiveCounts {
+                result += " · \(counts.archived) archived, \(counts.kept) kept"
+            }
             guard let review = progress.review else { return result }
             return "\(review.decision.rawValue) · \(result)"
         }
@@ -105,7 +127,7 @@ struct TaskProgressNote: Equatable {
     var verifiedCount: Int { items.count { $0.verification == .verified } }
     var unresolvedCount: Int { items.count { $0.verification == .uncertain || $0.verification == .pending } }
 
-    /// Counts are of recorded steps, never inferred numbers of affected objects.
+    /// Step totals and counts of affected messages are distinct.
     /// A completed turn alone says nothing about what happened in the target.
     var summary: String {
         var parts = [String]()
@@ -135,10 +157,21 @@ struct TaskProgressNote: Equatable {
     }
 }
 
+extension ConversationStep {
+    var verifiedMailArchiveCounts: TaskProgressNote.ArchiveCounts? {
+        guard verification == .verified, summary == TaskProgressNote.MailStep.archive.rawValue,
+              let progress = taskProgress, progress.operation == .action,
+              progress.review == nil || progress.review?.decision == .approved,
+              let counts = progress.mailArchiveCounts, counts.isValid else { return nil }
+        return counts
+    }
+}
+
 extension ConversationEntry {
     var taskNote: TaskProgressNote? {
         let items = steps.compactMap { step -> TaskProgressNote.Item? in
-            guard let progress = step.taskProgress else { return nil }
+            guard var progress = step.taskProgress else { return nil }
+            progress.mailArchiveCounts = step.verifiedMailArchiveCounts
             return .init(timestamp: step.timestamp, verification: step.verification, progress: progress,
                          mailStep: TaskProgressNote.MailStep(rawValue: step.summary))
         }

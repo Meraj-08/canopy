@@ -32,6 +32,12 @@ extension LiveSessionController {
               draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text else {
             return declineFollowUp("Type the task you want to continue in this chat.")
         }
+        if request == .changeReport {
+            defer { leavePlanOnly() }
+            let report = canReviewFollowUp ? TaskFollowUp.archiveReport(in: conversations, now: historyQueryNow()) : nil
+            showLocalMemoryReply(report ?? "I couldn’t verify exact changes for the last task in this chat.")
+            return true
+        }
         _ = stageFollowUp(request)
         // Preserve both the replacement draft and any clarification. In
         // particular, do not recursively submit the expansion.
