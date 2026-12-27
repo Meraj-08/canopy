@@ -7,6 +7,7 @@ extension LiveSessionController {
     /// normal desktop admission on its next, explicit submission.
     static func isLocalMemoryQuery(_ text: String) -> Bool {
         HistoricalTaskQuery(text) != nil || LocalTaskRetrieval.topic(in: text) != nil
+            || LocalCapabilityQuestion(text) != nil
     }
 
     func requiresLocalMemoryReply(_ text: String) -> Bool {
@@ -22,7 +23,7 @@ extension LiveSessionController {
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
         if let handled = routeLocalTaskSearch(text, mode: mode, typed: typed) { return handled }
-        return nil
+        return routeLocalCapabilityQuestion(text)
     }
 
     private func routeHistoricalTaskQuery(_ text: String) -> Bool? {

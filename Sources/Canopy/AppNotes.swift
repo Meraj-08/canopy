@@ -233,7 +233,7 @@ final class AppNotes: ObservableObject {
                            revision: revision, company: company)
     }
 
-    func sendTask(_ goal: String, on connection: BrainConnection, target: DesktopTarget?,
+    func sendTask(_ goal: String, on connection: BrainConnection, replyID: String? = nil, target: DesktopTarget?,
                   revision expectedRevision: UUID, providers: [String],
                   selection: (Review, Set<UUID>)?,
                   onlineAllowed: @escaping @MainActor (String) -> Bool,
@@ -248,7 +248,7 @@ final class AppNotes: ObservableObject {
             if expectedNotes {
                 taskNotice = "Your notes were not used for this task."
             }
-            try await connection.sendTextRequest(goal)
+            try await connection.sendTextRequest(goal, replyID: replyID)
         }
         guard let target, selection != nil || library?.normalTasksEnabled == true else {
             return try await sendWithoutNotes()

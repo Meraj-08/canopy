@@ -6,6 +6,37 @@ import Testing
 
 @MainActor
 struct LocalTaskSearchSubmissionTests {
+    @Test func capabilityQuestionAndSearchForItsWordsStayLocal() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let store = ConversationStore(inMemory: true)
+        let question = "How does memory work?"
+        let goal = "Draft FAQ: " + question
+        let id = try #require(store.begin(goal: goal, mode: "guide"))
+        store.finish(id, status: .completed)
+        let before = store.conversations
+        let live = LiveSessionController(defaults: defaults, foreground: { nil }, conversations: store)
+        live.activeMode = .guide
+        live.setHUDVisible(true)
+
+        let storage = "locally on this Mac"
+        for (query, expected, excluded) in [(question, storage, goal), ("Search my history for " + question, goal, storage)] {
+            live.draft.editorText.wrappedValue = "What did we do today?"
+            try #require(live.submitDraft())
+            #expect(live.historyQueryDay != nil)
+            #expect(live.requiresLocalMemoryReply(query))
+            live.draft.editorText.wrappedValue = query
+            live.pendingApproval = "Review"
+            #expect(!live.submitDraft() && live.draft.text == query)
+            live.pendingApproval = nil
+            try #require(live.submitDraft())
+            #expect(live.historyQueryDay == nil)
+            #expect(live.statusLine.contains(expected) && !live.statusLine.contains(excluded))
+            #expect(store.conversations == before && live.currentTurn == nil && live.connection == nil)
+        }
+    }
+
     @Test func topicSearchPrecedesWatchClarificationWithoutRecordingATurn() throws {
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
