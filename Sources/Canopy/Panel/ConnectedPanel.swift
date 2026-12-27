@@ -62,7 +62,7 @@ struct PanelConnection {
         var mode = mode
         switch action {
         case .fillCommand(let text):
-            session.draft.text = text
+            session.draft.load(text)
         case .submit(let text):
             if mode != .watch { submitReviewed(text) }
         case .correct(let text):
@@ -96,7 +96,7 @@ struct PanelConnection {
         case .tryAgain:
             if mode == .watch { break }
             if session.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                session.draft.text = session.taskView.request
+                guard session.restoreRequestForRetry() else { break }
             }
             submitReviewed(session.draft.text)
         case .guideInWriting:
@@ -279,9 +279,7 @@ struct MenuBarTranscriptReview: View {
                 Text(verbatim: text).font(.caption).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Use transcript") {
-                        draft.text = text
-                        draft.pendingTranscript = nil
-                        draft.reviewingVoice = true
+                        draft.loadTranscript(text)
                     }
                     Button("Discard transcript") { draft.pendingTranscript = nil }
                 }
@@ -354,6 +352,7 @@ struct ConnectedCommandPanel: View {
             LiveTranscriptLine(voice: session.reviewedVoice, continuousPartial: session.livePartialTranscript)
             VoiceFailureLine(voice: session.reviewedVoice)
             LessonPanelControls(session: session)
+            RestartRecoveryReview(session: session)
             CommandPanel(state: link.state, mode: panelMode, text: link.draftText,
                      notesLine: PanelNotesLine.sentence(session.appNotes.activeTaskAppName),
                      notesNotice: PanelNotesLine.notice(session.appNotes.taskNotice),
@@ -435,6 +434,7 @@ struct ConnectedMenuBar: View {
             MenuBarTranscriptReview(draft: session.draft)
             LiveTranscriptLine(voice: session.reviewedVoice, continuousPartial: session.livePartialTranscript)
             VoiceFailureLine(voice: session.reviewedVoice)
+            RestartRecoveryReview(session: session)
             MenuBarPanel(state: link.state, mode: panelMode, text: link.draftText, perform: { action in
             if handleVoice(action) { return }
             let next = link.perform(action)

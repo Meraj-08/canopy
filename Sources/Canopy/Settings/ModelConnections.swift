@@ -275,6 +275,21 @@ final class ModelConnections: ObservableObject {
         clearMessage(for: id)
         retryPurpose[id] = purpose
         let token = UUID(), before = entry.row.state
+        let generation = session.generation, context = session.contextRevision
+        let settings = session.preferences.effective.revision, entryID = session.activeEntryID
+        // A completion from an old task, chat or model may settle its cost,
+        // but cannot change the selection or retain a retry permission.
+        let stillCurrent = { @MainActor [weak self] in
+            guard let self, self.check?.id == token else { return false }
+            guard !Task.isCancelled, session.generation == generation, session.contextRevision == context,
+                  session.activeEntryID == entryID, session.preferences.effective.revision == settings else {
+                self.agreed.remove(id)
+                self.stopCheck()
+                self.show()
+                return false
+            }
+            return true
+        }
         failed = nil
         states[id] = .checking
         show()
@@ -288,7 +303,7 @@ final class ModelConnections: ObservableObject {
                     if !running && !session.isRunning { break }
                 }
             }
-            guard !Task.isCancelled, self?.check?.id == token else { return }
+            guard stillCurrent() else { return }
             let left = session.remainingAllowance
             let hold = entry.kind == .key ? min(left, Self.replyLimitUSD) : 0
             session.replyReservationsUSD += hold
@@ -304,7 +319,7 @@ final class ModelConnections: ObservableObject {
             case .success(let amount): session.replyReservationsUSD += amount
             case .failure(let error): session.replyReservationsUSD += (error as? ModelReplyCheckError)?.reservedUSD ?? 0
             }
-            guard let self, self.check?.id == token else { return }
+            guard stillCurrent(), let self else { return }
             self.check = nil
             switch result {
             case .success:

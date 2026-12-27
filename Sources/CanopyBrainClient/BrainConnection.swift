@@ -401,7 +401,6 @@ public actor BrainConnection {
     public private(set) var state: BrainConnectionState = .disconnected
     public private(set) var sessionID: String?
     public private(set) var routeHandshake: BrainRouteHandshake?
-    public private(set) var supportsPlannerSwitch = false
     package private(set) var supportsAppNotes = false
     private var supportsReplyStream = false
     package private(set) var supportsGeneralActions = false
@@ -544,7 +543,7 @@ public actor BrainConnection {
             "capabilities": [
                 "ax.query", "ax.elements", "ax.verify", "live",
                 "draw", "routines", "permits.hmac", "undo.window",
-                "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.switch"
+                "privacy.shield", "budget.guard", "capture.invalidation", "planner.model.active"
             ] + (lessons ? ["lesson.v1"] : []) + (reportTaskStarts ? ["task.started"] : []) + (refreshVoice ? ["voice.observe", "voice.route.v1"] : [])
         ]
         if productionE2EEvidence, reportTaskStarts, refreshVoice,
@@ -608,7 +607,7 @@ public actor BrainConnection {
                   var features = payload["capabilities"] as? [String] else {
                 throw BrainProtocolError.invalidEnvelope("Local planning requires general Drive with local models.")
             }
-            features.removeAll { $0 == "planner.model.switch" }
+            features.removeAll { $0 == "planner.model.active" }
             features.append(Self.localPlannerCapability)
             payload["capabilities"] = features
             payload["local_planner_consent"] = true
@@ -748,7 +747,6 @@ public actor BrainConnection {
             supportsContinuousVision = requestVision && capabilities.contains(Self.continuousVision)
             supportsActionVision = supportsContinuousVision && capabilities.contains("vision.action.v1")
             supportsLiveView = live && supportsActionVision
-            supportsPlannerSwitch = capabilities.contains("planner.model.switch")
             supportsReplyStream = requested.contains(AssistantPartial.capability)
                 && capabilities.contains(AssistantPartial.capability)
             supportsAppNotes = ownerToken?.isEmpty == false && capabilities.contains("app.notes.v1")
@@ -875,25 +873,6 @@ public actor BrainConnection {
         }
     }
 
-    public func switchPlannerModel(
-        _ request: PlannerSwitchState.Request,
-        fallback: PlannerModelSelection?,
-        allowSubscriptionCloud: Bool,
-        allowProviderManagedBilling: Bool = false
-    ) async throws {
-        guard !supportsLocalPlanner, state == .connected, sessionID != nil, ownerToken != nil, authority?.isActive == true else {
-            throw BrainProtocolError.invalidEnvelope("An authenticated Canopy session is required")
-        }
-        var data: [String: Any] = [
-            "request_id": request.id.uuidString.lowercased(),
-            "provider": request.model.providerSpec,
-            "subscription_allow_cloud": allowSubscriptionCloud,
-        ]
-        if let fallback { data["fallback_provider"] = fallback.providerSpec }
-        if allowProviderManagedBilling { data["allow_provider_managed_billing"] = true }
-        try await sendEnvelope(type: "planner.model.switch", data: data)
-    }
-
     package func resumeLesson() async throws {
         try await sendEnvelope(type: "lesson.resume", data: [:])
     }
@@ -932,6 +911,19 @@ public actor BrainConnection {
         var data = ["text": text]
         if supportsReplyStream, let replyID { data["reply_id"] = replyID }
         try await sendEnvelope(type: "input.text.append", data: data)
+    }
+
+    /// A reviewed request is for exactly one recipient. Recheck after
+    /// hopping back to the app for its current sharing and conversation scope.
+    package func sendReviewedRequest(_ text: String, to model: PlannerModelSelection,
+                                     authorized: @MainActor @Sendable () -> Bool) async throws {
+        guard state == .connected, let id = sessionID, authority?.mode == .dryRun,
+              ownerToken?.isEmpty == false, url.scheme == "ws",
+              let host = url.host, BrainProcessManager.isLoopbackHost(host),
+              routeHandshake?.providers == [model.providerSpec],
+              await authorized(), sessionID == id, state == .connected,
+              authority?.isActive == true, !Task.isCancelled else { throw CancellationError() }
+        try await sendTextRequest(text)
     }
 
     package func sendTextRequest(_ text: String, appNotesBundle: String, appNotes: [String],
@@ -1236,8 +1228,9 @@ public actor BrainConnection {
         }
         // Stop can revoke native authority before the disconnect reaches this actor.
         // Keep the pause, readback and result channels available for settlement.
-        if supportsLocalPlanner && ["input.text.append", "undo.request", "task.resume", "confirm.reply",
-                                    "ax.elements", "ax.result", "ax.text.pending", "ax.text.confirm"].contains(type) {
+        let scopedInput = authority != nil && type == "input.text.append"
+        if scopedInput || supportsLocalPlanner && ["input.text.append", "undo.request", "task.resume", "confirm.reply",
+                                                   "ax.elements", "ax.result", "ax.text.pending", "ax.text.confirm"].contains(type) {
             guard authority?.isActive == true, !Task.isCancelled else { throw CancellationError() }
         }
         try await task.send(.string(text))

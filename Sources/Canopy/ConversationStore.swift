@@ -152,6 +152,9 @@ final class ConversationStore: ObservableObject {
     private var ownership: ReceiptArchive.Ownership?
     private var loadedRevision: Data?
     private var pendingResults = Set<UUID>()
+    private var reopenedEntries: Set<UUID>?
+    var reopenedEntryIDs: Set<UUID> { reopenedEntries ?? [] }
+    var restartRecoveryTime: Date { now() }
     var unsavedFinish: Bool { !pendingResults.isEmpty }
     var ownsHistory: Bool { file == nil || ownership != nil }
     /// Last known storage state only. A status question must not open or inspect history.
@@ -276,14 +279,14 @@ final class ConversationStore: ObservableObject {
             failure = nil
             let bytes = try file?.read()
             loadedRevision = Self.revision(bytes)
-            guard let data = bytes else {
-                saved = History()
-                return destination
-            }
-            var loaded = try JSONDecoder().decode(History.self, from: data)
+            var loaded = try bytes.map { try JSONDecoder().decode(History.self, from: $0) } ?? History()
             guard loaded.version == 1 else { throw ConversationHistoryFile.Failure.invalidFile }
             for index in loaded.conversations.indices {
                 ConversationMemory.validateSources(in: &loaded.conversations[index])
+            }
+            // An empty successful load also establishes this process's starting point.
+            if file != nil, reopenedEntries == nil {
+                reopenedEntries = Set(loaded.conversations.flatMap(\.entries).map(\.id))
             }
             saved = loaded
             var recovered = loaded
@@ -471,15 +474,22 @@ final class ConversationStore: ObservableObject {
     }
 
     func recordStep(_ step: ConversationStep, for id: UUID,
-                    operation: TaskProgressNote.Operation? = nil) {
+                    operation: TaskProgressNote.Operation? = nil,
+                    mailArchiveCounts: TaskProgressNote.ArchiveCounts? = nil) {
         let key = Self.text(step.id, limit: 128)
         let summary = Self.text(step.summary, limit: 384)
         guard !key.isEmpty, !summary.isEmpty else { return }
         _ = update(id) { entry in
             var cleaned = ConversationStep(
-                id: key, summary: summary, verification: step.verification, timestamp: step.timestamp
+                id: key, summary: summary, verification: step.verification,
+                timestamp: mailArchiveCounts == nil ? step.timestamp : now()
             )
-            if !isPrivate, let operation { cleaned.taskProgress = .init(operation: operation) }
+            if !isPrivate, let operation {
+                cleaned.taskProgress = .init(operation: operation)
+                if entry.target == "com.apple.mail", entry.mode == BrainExecutionMode.drive.rawValue {
+                    cleaned.taskProgress?.mailArchiveCounts = mailArchiveCounts
+                }
+            }
             if let index = entry.steps.firstIndex(where: { $0.id == key }) {
                 let previous = entry.steps[index].verification
                 guard previous == .pending && step.verification != .pending ||

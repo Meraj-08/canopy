@@ -14,6 +14,7 @@ from .commands import (Command, CommandKind as K, CommandParseError, GENERAL_STE
                        MANIPULATION_IMAGE_STEPS, MANIPULATION_HANDOFF_STEPS, REVIEWED_GESTURES,
                        is_selection_shortcut, parse_command)
 from .decider import direct_only
+from .redirect import ArchiveRevision
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
@@ -211,8 +212,8 @@ def challenge_visible(elements: dict[int, AXElement]) -> bool:
                if not e.secure and e.role != ROW)
 
 
-# Only a complete read-only question can end with an answer instead of
-# handing control back. Keep the vocabulary aligned with ContinuityScope.Intent.
+# Only complete read-only questions qualify for local continuity.
+# Keep the vocabulary aligned with ContinuityScope.Intent.
 _READ_ONLY_QUESTION = re.compile(
     r"(?:summari[sz]e this(?: window)?|summarize this (?:page|document)|explain this(?: window)?|what can i do here"
     r"|where is (?:search|the search field|settings|save|the save button|export|the export button)"
@@ -1170,6 +1171,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             cursor += 1
             receipts.append(row)
             history.append(dict(action=row["action"], status="verified", after=row["after"]))
+
+    def remaining_archive() -> ArchiveRevision | None:
+        return ArchiveRevision.from_remaining(" then ".join(s["request"] for s in task.steps[cursor:]))
+
+    archive = remaining_archive() if resuming else None
     assignment_index = sum(edit.clause < cursor for edit in assignments)
     used = None
     inference = 0.0
@@ -1231,13 +1237,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     active_turn_ctx: dict | None = None
     active_turn_recorded = False
 
-    def record_turn_failure(status: str, message: str, *, ctx: dict | None = None,
-                            command: str = "plan") -> None:
+    def record_plan_attempt(status: str) -> None:
         nonlocal active_turn_recorded
         if active_turn_recorded:
             return
         active_turn_recorded = True
-        info = ctx or active_turn_ctx or {}
+        info = active_turn_ctx or {}
         trace = AttemptTrace(
             goal_id=task.task_id,
             revision=int(info.get("revision", session.observation_id)),
@@ -1263,11 +1268,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         session.telemetry.finalize_trace(
             trace,
             cmd_id=session.next_cmd_id(),
-            command=command,
+            command="plan",
             mode=session.mode.value,
             provider=used or "none",
-            ok=False,
-            failed_reason=status,
+            ok=status == "response",
+            failed_reason=None if status == "response" else status,
         )
 
     def unfinished(evidence):
@@ -1276,7 +1281,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         A menu, choice or image click is never matched to a step, so the step may have worked."""
         nonlocal reminders
         reminders += 1
-        record_turn_failure("incomplete", "Finished too early")
+        record_plan_attempt("incomplete")
         missing = [s["request"][:80] for s in named_steps()][:3]
         history.append(dict(action="done", status="incomplete", app=session.active_app, evidence=(
             f"No input sent. {evidence} " + (f"Not confirmed: {'; '.join(missing)}. " if missing else "")
@@ -1290,7 +1295,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         if replans > MAX_REPLANS:
             return False
         session.stream_guard.release(cmd)
-        record_turn_failure("stale", "Window image changed during planning")
+        record_plan_attempt("stale")
         history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="superseded",
                             app=session.active_app, evidence=SUPERSEDED))
         return True
@@ -1304,8 +1309,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         return [s for s in task.steps if s["state"] == "pending" and named(s["request"])]
 
     def finish(status, message):
-        if status not in {"completed", "response"}:
-            record_turn_failure(status, message)
+        if status != "completed":
+            record_plan_attempt(status)
         if status == "completed" and sent:
             status, message = "dispatched", sent_summary(sent)
         if status == "completed" and any(s["state"] == "skipped" for s in task.steps):
@@ -1360,7 +1365,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             return "Could not refresh the authorized target"
         if scoped and not scoped.can_refresh():
             return "Planner scope changed during refresh"
-        record_turn_failure("stale", "Layout changed during planning")
+        record_plan_attempt("stale")
         history.append(dict(action="observe", app=app, status="stale",
                             evidence="Layout changed. Use only current controls."))
         return None
@@ -1369,6 +1374,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         async with asyncio.timeout(deadline) as task_timeout, AsyncExitStack() as cleanup:
             if resuming and (not task.resumable or cursor >= len(task.steps)
                              or not await inspect(session.active_app, session.mode, session.scope_id)
+                             or task.checkpoint_target != (session.active_app, session.observed_window_id)
                              or session.has_secure_control() or session.scan_status != "complete"
                              or session.transient_layer or session.capture_held or session.scope_revoked
                              or challenge_visible(session.elements)
@@ -1521,7 +1527,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if (session._subscription_snapshot() == snapshot and session.vision.revision != picture
                             and replans < MAX_REPLANS):
                         replans += 1
-                        record_turn_failure("stale", "Window image changed during planning")
+                        record_plan_attempt("stale")
                         continue
                     return finish("stale", "Planner scope changed")
                 except CommandParseError:
@@ -1529,7 +1535,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if rejected >= 2 or session.stopped:
                         raise
                     rejected += 1
-                    record_turn_failure("parse_error", "Invalid planner output")
+                    record_plan_attempt("parse_error")
                     history.append(dict(action="reply", status="invalid", app=app,
                                         evidence="No input sent. That was not a command. Send one command line only."))
                     continue
@@ -1580,6 +1586,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("stale", "Capture binding changed during planning")
                 if cmd is None:
                     return finish("blocked", "Empty plan")
+                if resuming:
+                    if cmd.kind.value == "mail" and cmd.args.get("operation") in ("prepare", "archive"):
+                        if (task.checkpoint_target != (app, observed_window)
+                                or task.checkpoint_context != target_context(session.elements)):
+                            return finish("stale", "The Mail target changed after the pause.")
+                        if not archive:
+                            return finish("blocked", "The remaining request has no matching Mail archive scope.")
+                    if archive and not archive.permits(cmd, app):
+                        return finish("blocked", "Check the revised Mail scope and newest count before continuing.")
                 if not used.startswith("local:") and session.hides_control_name(cmd.element_ref, used):
                     return finish("blocked", session.sharing_needed(used))
                 seen = frame is not None and not used.startswith("local:")
@@ -1595,7 +1610,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # Deduplicate any step already verified during preliminary execution before activation/replay checks.
                 if (cmd.kind.value, cmd.fingerprint) in preliminary_fingerprints and rejected < 2:
                     rejected += 1
-                    record_turn_failure("blocked", "Preliminary step already verified")
+                    record_plan_attempt("blocked")
                     history.append(dict(
                         action=cmd.kind.value,
                         status="blocked",
@@ -1701,12 +1716,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     answer = cmd.args.get("text") or cmd.args.get("markdown", "")
                     if task.saw_directives or not session.reply_allowed() or not safe_reply(session.privacy, answer):
                         return finish("blocked", "Pip withheld private text.")
-                    question = (
+                    standalone = (
                         mode.value == "drive" and speech_start_ns is None and turns == 1 and not resuming and not receipts
                         and not task.commands_dispatched and not task.commands_blocked and not task.commands_verified
-                        and cmd.element_ref is None and "x" not in cmd.args and local_question(session, goal)
+                        and cmd.element_ref is None and "x" not in cmd.args
                     )
-                    outcome, answer = planner_answer(cmd, question=question)
+                    outcome, answer = planner_answer(cmd, question=standalone and local_question(session, goal))
+                    # Admitted chat can finish with a full answer without granting cross-app continuity.
+                    if outcome == "handoff" and standalone and session.reply_stream is not None:
+                        outcome = "response"
                     if outcome in ("response", "handoff"):
                         task.reply_revision = revision, picture
                     return finish(outcome, answer)
@@ -1752,7 +1770,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         if rejected >= 2:
                             return finish("blocked", "No verified new document for this edit")
                         rejected += 1
-                        record_turn_failure("blocked", "No verified new document for this edit")
+                        record_plan_attempt("blocked")
                         history.append(dict(action=cmd.kind.value, status="blocked",
                                             evidence="No input sent. First use new_document in TextEdit."))
                         continue
@@ -1880,7 +1898,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if rejected >= 2:
                         return finish("blocked", mismatch)
                     rejected += 1
-                    record_turn_failure("blocked", mismatch)
+                    record_plan_attempt("blocked")
                     history.append(dict(action=cmd.kind.value, status="blocked", app=app, evidence=mismatch))
                     continue
                 # Both scans can prove two buttons are distinct. Keep the
@@ -1899,7 +1917,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     replay_blocked |= replay
                     offered.add(key)
                     rejected += 1
-                    record_turn_failure("blocked", "Repeated step without an observed change")
+                    record_plan_attempt("blocked")
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="blocked", app=app,
                                         evidence="No input sent. That step already ran and may have worked. Choose "
                                                  "another, or finish. Repeating requires user approval."))
@@ -1916,7 +1934,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if rejected >= 2:
                         return finish("stale", "Planner referenced an unknown control")
                     rejected += 1
-                    record_turn_failure("stale", "Planner referenced an unknown control")
+                    record_plan_attempt("stale")
                     history.append(dict(action=cmd.kind.value, ref=cmd.element_ref, status="stale",
                                         app=app, evidence="No input sent. " + (
                                             "Several controls share this name. Only ax_press can pick one."
@@ -2115,6 +2133,18 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     # New verified text always counts as work for the following commit key (e.g. Return).
                     stalled = 0
                     work += 1
+                if verified and cmd.kind.value == "mail" and result.get("approved") is True:
+                    # Selection is a verified prerequisite, never an archive receipt.
+                    # Only the new target context survives a pause, not this approval.
+                    if cmd.args.get("operation") == "prepare":
+                        scope = archive or remaining_archive()
+                        if scope and scope.permits(cmd, app):
+                            task.checkpoint_context = target_context(session.elements)
+                            task.resumable = previously_safe
+                            scope.prepared = True
+                            archive = scope
+                    elif archive and cmd.args.get("operation") == "archive":
+                        archive.archived = True
                 if verified and cmd.kind == K.FOCUS:
                     work += 1
                 if result["ok"] and not text_step and not cmd.is_read_only:
@@ -2210,6 +2240,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     observation = session._subscription_snapshot()
                     if resuming and verified:
                         selection = target_context(session.elements, selection_only=True)
+                    # An already-matched placement also advances the checklist without a write.
+                    if resuming and archive is None:
+                        archive = remaining_archive()
                     await publish()
                     if redirected:
                         return finish("stale", "Focus changed after the edit. Check the remaining text.")
@@ -2239,7 +2272,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                     app_before=app, after=session.active_app, target=cmd.args.get("target") if cmd.kind == K.OPEN else None, evidence=safe))
     except asyncio.CancelledError:
         if isinstance(session.telemetry, UsageRecorder):
-            record_turn_failure("cancelled", "Cancelled")
+            record_plan_attempt("cancelled")
         raise
     except CommandParseError:
         return finish("parse_error", "Invalid planner output")

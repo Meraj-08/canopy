@@ -34,6 +34,7 @@ extension LiveSessionController {
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false,
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
                        transportLost: Bool = false) {
+        restartRecoveryOffer = nil
         backgroundSchedule = BackgroundSchedule()
         correctionTimeout?.cancel()
         correctionTimeout = nil
@@ -44,6 +45,7 @@ extension LiveSessionController {
             resumeLiveMicrophone = false
         }
         nativeExecution?.cancel()
+        nativeExecution = nil
         authority?.revoke()
         if takeover, !external, !conversations.isPrivate, let boundTarget {
             appExperience.takeover(in: boundTarget.bundle)
@@ -134,7 +136,6 @@ extension LiveSessionController {
         connection = nil
         connectionHealth.reset(transportLost: transportLost && hudVisible != false && !conversations.isPrivate)
         plannerSwitch.disconnect()
-        plannerSwitchSupported = false
         localPlannerConnected = false
         liveViewUse.launched = false
         liveViewUse.connected = false

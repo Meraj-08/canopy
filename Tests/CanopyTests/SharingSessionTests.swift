@@ -321,8 +321,59 @@ struct SharingSessionTests {
         }
     }
 
+    @Test(.enabled(if: python != nil))
+    func switchedRequestRechecksChoiceAndAuthorityAtTheSocket() async throws {
+        defer { clean() }
+        try await withRecordedBrain(answer: true) { url, token, requests in
+            let gate = LiveExecutionAuthority(mode: .dryRun)
+            try #require(gate.admit(detector: nil))
+            let conn = BrainConnection(url: url, ownerToken: token, authority: gate)
+            let selected = PlannerModelSelection(routeID: "gemini", modelID: "gemini-3.5-flash-lite")
+            try await conn.connect(reportTaskStarts: true, localOnly: false,
+                                   expectedProviders: [selected.providerSpec])
+            let events = await conn.eventStream()
+            let wrong = PlannerModelSelection(routeID: "ollama", modelID: "old")
+            do {
+                try await conn.sendReviewedRequest("WrongRecipient", to: wrong) { true }
+                Issue.record("Sent to a different model")
+            } catch is CancellationError {}
+            do {
+                try await conn.sendReviewedRequest("Withdrawn", to: selected) { false }
+                Issue.record("Sent after withdrawal")
+            } catch is CancellationError {}
+            let chat = session(provider: selected.providerSpec)
+            chat.setHUDVisible(true)
+            chat.activeMode = .dryRun
+            try #require(chat.beginTurn(goal: "Explain sorting", target: nil, mode: .dryRun))
+            chat.isRunning = true
+            try await conn.sendAXElements([])
+            try await conn.sendReviewedRequest("Explain sorting", to: selected) { true }
+            for await event in events {
+                await chat.handleServerEvent(event)
+                if case .taskUpdated = event.lifecycleEvent { break }
+            }
+            let entry = try #require(chat.conversations.selectedConversation?.entries.last)
+            #expect(entry.status == .preview && entry.reply == "ok")
+            #expect(entry.steps.isEmpty && !chat.isRunning)
+            do {
+                try await conn.sendReviewedRequest("Stopped", to: selected) {
+                    gate.revoke()
+                    return true
+                }
+                Issue.record("Sent after the session ended")
+            } catch is CancellationError {}
+            await conn.stopAndDisconnect()
+            let sent = try String(contentsOf: requests, encoding: .utf8)
+            #expect(sent.contains("Explain sorting"))
+            for denied in ["WrongRecipient", "Withdrawn", "Stopped"] {
+                #expect(!sent.contains(denied))
+            }
+        }
+    }
+
     /// The real brain on this Mac. Requests to companies are only written to a file.
-    private func withRecordedBrain(voice: Bool = false, _ body: (URL, String, URL) async throws -> Void) async throws {
+    private func withRecordedBrain(voice: Bool = false, answer: Bool = false,
+                                   _ body: (URL, String, URL) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
@@ -340,8 +391,9 @@ struct SharingSessionTests {
             server.environment?["PYTHONPATH"] = root.appending(path: "brain/src").path + ":" + root.appending(path: "brain/tests").path
             server.environment?["TEST_VOICE"] = "1"
         }
+        if answer { server.environment?["TEST_ANSWER"] = "1" }
         server.arguments = ["-B", "-s", "-c", """
-        import asyncio, os, signal, httpx, websockets
+        import asyncio, json, os, signal, httpx, websockets
         signal.alarm(60)
         from canopy_brain.decider import DecisionConfig
         from canopy_brain.providers import parse_provider_spec
@@ -350,6 +402,10 @@ struct SharingSessionTests {
         def record(request):
             with open("requests", "ab") as output:
                 output.write(request.content)
+            if os.getenv("TEST_ANSWER") and request.url.host == "generativelanguage.googleapis.com":
+                candidate = {"content": {"parts": [{"text": 'answer "ok"'}]}, "finishReason": "STOP"}
+                content = "data: " + json.dumps({"candidates": [candidate]}) + "\\n\\n"
+                return httpx.Response(200, content=content)
             return httpx.Response(503)
 
         async def serve():

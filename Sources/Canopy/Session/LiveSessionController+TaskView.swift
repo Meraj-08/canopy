@@ -55,6 +55,18 @@ extension LiveSessionController {
         taskView.state = .ended(end)
     }
 
+    /// The review and its target were consumed when the prior turn started.
+    /// Never turn a history-derived request into plain, retryable input.
+    @discardableResult
+    func restoreRequestForRetry() -> Bool {
+        guard !taskView.requiresFollowUpReview else {
+            draft.notice = "This follow-up needs a fresh review. Check the current window and describe the task again."
+            return false
+        }
+        draft.text = taskView.request
+        return true
+    }
+
     func applyResult(_ event: BrainServerEvent, status: String, summary: String, unresolved: Bool,
                      hasPendingSteps: Bool, notesActionVerified: Bool) {
         if case .plannerResult = event { taskView.usedModel = true }
@@ -67,8 +79,7 @@ extension LiveSessionController {
         case "preview", "response": taskView.state = .ended(.reply(summary))
         case "no_model":
             taskView.blocker = preferences.value.retiredModel.map(Blocker.modelRetired) ?? .noModel
-            // The request can be sent again once a model is connected.
-            if !external, draft.text.isEmpty { draft.text = taskView.request }
+            if !external, draft.text.isEmpty { restoreRequestForRetry() }
         case "dispatched", "sent": taskView.state = .ended(.sentNotChecked)
         case "partial", "partly": taskView.state = .ended(.partly)
         case "question": taskView.state = .ended(.question(summary))

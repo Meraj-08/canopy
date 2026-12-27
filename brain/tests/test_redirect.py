@@ -1,0 +1,278 @@
+"""Offline corrections through BrainSession, including the native Mail wire contract."""
+import asyncio
+import unittest
+from unittest.mock import AsyncMock
+
+if __package__:
+    from .test_general_act import GeneralActFixture, ReviewFixture, button, refused, verified
+else:
+    from test_general_act import GeneralActFixture, ReviewFixture, button, refused, verified
+
+from canopy_brain.commands import CommandKind, parse_command
+from canopy_brain.protocol import make_owner_proof
+from canopy_brain.goal_check import task_steps
+from canopy_brain.redirect import ArchiveRevision, MAIL, revise_remaining
+from canopy_brain.server import TaskRecord
+from canopy_brain.task_progress import target_context
+
+
+GOAL = 'In Mail, archive messages matching "failed PR" in "Inbox" of account "Work"'
+CHANGE = "Instead, keep the latest five"
+
+
+class RedirectTests(GeneralActFixture):
+    def saved(self, goal=GOAL, app=MAIL):
+        self.s.active_app = app
+        self.s.scope_id = "fresh"
+        self.s.scan_status = "complete"
+        self.s.update_elements([], window_id=41)
+        task = TaskRecord("fixture", goal, mode="drive", steps=task_steps(goal),
+                          checkpoint_target=(app, 41), checkpoint_context=target_context({}))
+        task, route, usage, _, *rest = self.s.checkpoint(task)
+        return task, route, usage, "previous", *rest
+
+    async def test_count_replaces_prior_limit_and_rejects_unscoped_write(self):
+        saved = self.saved(GOAL + ", keeping the newest 2")
+        self.outcomes = [(verified("Inspected"), [], MAIL, 41)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ['press cmd+a'], 1))
+        outcome = await self.s.resume_task(saved, CHANGE)
+        self.assertEqual(outcome["task"]["status"], "blocked")
+        self.assertIn("revised Mail scope", outcome["task"]["summary"])
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
+        self.assertEqual(saved[0].text, GOAL.split(", ")[1] + " while keeping the newest 5")
+        self.assertTrue(saved[0].redirected)
+
+    async def assert_scoped_correction(self, correction):
+        saved = self.saved()
+        self.outcomes = [(verified("Inspected"), [], MAIL, 41), (refused(), None)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["press cmd+a"], 1))
+        result = await self.s.resume_task(saved, correction)
+        self.assertEqual(saved[0].text, GOAL.split(", ")[1] + " while keeping the newest 5")
+        self.assertIn("revised Mail scope", result["task"]["summary"])
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
+
+    async def test_nested_cue_cannot_drop_scope(self):
+        await self.assert_scoped_correction("Instead, actually keep the latest five")
+
+    async def test_polite_correction_binds_scope_before_planning(self):
+        await self.assert_scoped_correction("Instead, please keep the latest five")
+
+    async def test_already_matched_placement_exposes_archive_without_sending_shortcut(self):
+        app = "com.apple.TextEdit"
+        goal = "move TextEdit left then " + GOAL.split(", ")[1] + " while keeping the newest 5"
+        saved = self.saved(goal, app)
+        placed = verified("AX placement already matched") | {"dispatch_certainty": "not_sent"}
+        self.outcomes = [(verified("Inspected"), [], app, 41), (placed, [], app, 41), (refused(), None)]
+        self.s.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ['move_window "TextEdit" left'], 1), ("local:fixture", ["press cmd+a"], 1)])
+        result = await self.s.resume_task(saved, "Resume")
+        self.assertEqual([step["done"] for step in result["task"]["steps"]], [True, False])
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "move_window"])
+        self.assertEqual(result["task"]["status"], "blocked")
+        self.assertIn("revised Mail scope", result["task"]["summary"])
+
+    async def test_verified_focus_exposes_archive_and_blocks_generic_input(self):
+        # Mail also forbids generic focus inside its own window. Exercise the
+        # resume guard independently, before switching into the target app.
+        app = "com.apple.TextEdit"
+        goal = 'focus "Search" then ' + GOAL.split(", ")[1] + " while keeping the newest 5"
+        saved = self.saved(goal, app)
+        search = button(1, "Search", "AXTextField")
+        focused = button(1, "Search", "AXTextField", focused=True)
+        self.outcomes = [(verified("Inspected"), [search], app, 41),
+                         (verified("AX focus matched"), [focused], app, 41),
+                         (refused(), None)]
+        self.s.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ["focus #1"], 1), ("local:fixture", ["press cmd+a"], 1)])
+        result = await self.s.resume_task(saved, "Resume")
+        self.assertIn("revised Mail scope", result["task"]["summary"])
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "focus"])
+
+    @unittest.skipUnless(hasattr(CommandKind, "MAIL"), "requires the P0.8 native Mail command")
+    async def test_verified_open_allows_matching_prepare_for_review(self):
+        app = "com.apple.TextEdit"
+        saved = self.saved("Open Mail then " + GOAL + " while keeping the newest 5", app)
+        self.outcomes = [(verified("Inspected"), [], app, 41),
+                         (verified("Foreground app verified"), [], MAIL, 42),
+                         (refused(), None)]
+        self.s.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ["open Mail"], 1),
+            ("local:fixture", ['mail prepare Work Inbox "failed PR" 5'], 1)])
+        await self.s.resume_task(saved, "Resume")
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "open", "mail"])
+        self.assertEqual(self.commands[-1]["args"]["review"], "required")
+        self.assertEqual(self.permits[-1]["window_id"], 42)
+
+    async def test_plain_resume_keeps_prior_exclusion_and_cannot_claim_success(self):
+        saved = self.saved(GOAL + " while keeping the newest 5")
+        saved[0].redirected = True
+        self.outcomes = [(verified("Inspected"), [], MAIL, 41)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["done finished"], 1))
+        outcome = await self.s.resume_task(saved, "Resume")
+        self.assertIn("revised Mail scope", outcome["task"]["summary"])
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
+
+    async def test_ambiguous_exclusion_cannot_turn_into_a_new_goal(self):
+        self.s.router.stream_plan = AsyncMock()
+        for goal, change in [
+            ('type "archive messages"', CHANGE),
+            ("Organize my inbox", CHANGE),
+            (GOAL + " then archive another folder", CHANGE),
+            (GOAL, "Instead, keep the latest five or six"),
+            (GOAL, "Instead, please keep the latest five then press Tab"),
+            ("Organize my inbox", "Instead, please keep the latest five"),
+            (GOAL, "Instead, actually keep the latest five or six"),
+            ("Organize my inbox", "Instead, actually, keep the latest five"),
+            (GOAL, "Actually, keep the newest 0"),
+            (GOAL, "Instead, keep the latest 1001"),
+        ]:
+            with self.subTest(goal=goal, change=change):
+                saved = self.saved(goal)
+                result = await self.s.resume_task(saved, change)
+                self.assertEqual(result["task"]["status"], "blocked")
+                self.assertEqual(saved[0].text, goal)
+        self.s.router.stream_plan.assert_not_awaited()
+        self.assertFalse(self.commands)
+
+    async def test_window_changed_during_fresh_inspection_blocks_redirect(self):
+        saved = self.saved()
+        self.outcomes = [(verified("Inspected"), [], MAIL, 53)]
+        self.s.router.stream_plan = AsyncMock()
+        self.assertEqual((await self.s.resume_task(saved, CHANGE))["task"]["status"], "blocked")
+        self.s.router.stream_plan.assert_not_awaited()
+
+    async def test_redirect_forces_fresh_review_even_for_a_reversible_control(self):
+        saved = self.saved()
+        self.outcomes = [(verified("Inspected"), [], MAIL, 41),
+                         (dict(ok=False, verified=False, dispatch_certainty="not_sent", message="Denied"), None)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["press tab"], 1))
+        await self.s.resume_task(saved, "Instead, press Tab")
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "press"])
+        self.assertEqual(self.commands[-1]["args"]["review"], "required")
+
+    @unittest.skipUnless(hasattr(CommandKind, "MAIL"), "requires the P0.8 native Mail command")
+    async def test_archive_cannot_follow_an_unrelated_redirect_or_changed_selection(self):
+        from canopy_brain.protocol import AXElement
+
+        for correction, expected in (("Instead, press Tab", "blocked"), (CHANGE, "stale")):
+            with self.subTest(correction=correction):
+                self.setUp()
+                saved = self.saved()
+                row = AXElement(1, "AXRow", "Other", (0, 0, 30, 10), selected=True)
+                self.outcomes = [(verified("Inspected"), [], MAIL, 41)]
+                plans = []
+                if correction == CHANGE:
+                    plans.append(("local:fixture", ["wait 50"], 1))
+                    self.outcomes.append((verified("Inspected"), [row], MAIL, 41))
+                plans.append(("local:fixture", ['mail prepare Work Inbox "failed PR" 5'], 1))
+                self.s.router.stream_plan = AsyncMock(side_effect=plans)
+                reply = await self.s.resume_task(saved, correction)
+                self.assertEqual(reply["task"]["status"], expected)
+                self.assertTrue(all(cmd["kind"] == "inspect" for cmd in self.commands))
+
+
+class ArchiveScopeTests(unittest.TestCase):
+    def test_task_prefixes_are_only_removed_for_exclusion_matching(self):
+        remaining = GOAL.split(", ")[1]
+        for cue in ("first", "Next please", "then", "finally", "and", "फिर", "और", "phir", "aur",
+                    "actually, please", "please, actually", "please   instead, first"):
+            with self.subTest(cue=cue):
+                revised = revise_remaining(MAIL, remaining, f"{cue} keep the latest five")
+                self.assertEqual(revised, remaining + " while keeping the newest 5")
+        literal = 'please type "keep the latest five"'
+        self.assertEqual(revise_remaining(MAIL, remaining, literal), literal)
+
+    def test_repeated_corrections_preserve_quoted_scope(self):
+        goal = GOAL.replace("failed PR", "Monday and Friday")
+        for count in ("three", "5", "twelve"):
+            remaining = " then ".join(s["request"] for s in task_steps(goal))
+            goal = revise_remaining(MAIL, remaining, f"Keep the most recent {count} messages.")
+        self.assertEqual(ArchiveRevision.from_remaining(goal), ArchiveRevision("Work", "Inbox", "Monday and Friday", 12))
+
+
+@unittest.skipUnless(hasattr(CommandKind, "MAIL"), "requires the P0.8 native Mail command")
+class MailInterruption(ReviewFixture):
+    options = dict(mode="drive", drive_consent=True, confirmations=True, revoked_tasks=[],
+                   capabilities=["task.started", "capture.invalidation", "act.general.v1", "task.progress"])
+
+    def test_corrected_plan_rejects_other_scopes_and_stale_approval(self):
+        plan = ArchiveRevision("Work", "Inbox", "failed PR", 5)
+        for line in ('mail prepare Other Inbox "failed PR" 5', 'mail prepare Work Archive "failed PR" 5',
+                     'mail prepare Work Inbox "PR" 5', 'mail prepare Work Inbox "failed PR" 0',
+                     'mail archive Work Inbox "failed PR" 5'):
+            self.assertFalse(plan.permits(parse_command(line), MAIL), line)
+        self.assertTrue(plan.permits(parse_command('mail search Work Inbox "failed PR"'), MAIL))
+
+    async def redirect_selection(self, *, duplicate):
+        scope = '"Work" "Inbox" "failed PR"'
+        target = dict(active_app=MAIL, elements=[], window_id=41, scan_status="complete",
+                      scope_id="11111111-1111-1111-1111-111111111111")
+
+        def settle(action, evidence):
+            self.post("ax.elements", **target, cmd_id=action["cmd_id"])
+            self.post("action.result", cmd_id=action["cmd_id"], approved=True, **verified(evidence))
+
+        self.post("ax.elements", **dict(target, active_app="com.apple.TextEdit"))
+        self.session.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ["open Mail"], 1),
+            ("local:fixture", [f"mail prepare {scope} 0"], 1),
+            ("local:fixture", [f"mail archive {scope} 0"], 1),
+        ])
+        self.post("input.text.append", text="Open Mail then " + GOAL)
+        await self.read("task.started")
+        token = (await self.read("task.progress")).data["id"]
+        opened = (await self.read("action.execute")).data
+        self.assertEqual(opened["kind"], "open")
+        settle(opened, "Foreground app verified")
+        self.assertTrue((await self.read("task.progress")).data["steps"][0]["done"])
+        first = (await self.read("action.execute")).data
+        self.assertEqual(first["args"]["operation"], "prepare")
+        settle(first, "Mail selection verified 8, kept 0")
+        pending = (await self.read("action.execute")).data
+        self.assertEqual(pending["args"]["operation"], "archive")
+        self.post("task.pause")
+        await self.read("task.pausing")
+        self.post("task.unsent", cmd_id=pending["cmd_id"])
+        self.assertEqual((await self.read("task.paused")).data, {"resume_id": token, "uncertain": False})
+        await self.close()
+
+        self.sid = None
+        self.handle = asyncio.create_task(self.server.handle_connection(self))
+        self.post("session.create", owner_nonce="fresh", owner_proof=make_owner_proof(self.owner_token, "fresh"),
+                  **self.options)
+        self.sid = (await self.read("session.created")).session
+        self.session = self.server.sessions[self.sid]
+        target["scope_id"] = "22222222-2222-2222-2222-222222222222"
+        self.post("ax.elements", **target)
+        plans = [f"mail prepare {scope} 5", f"mail archive {scope} 5"]
+        plans.extend([plans[-1]] if duplicate else ["done finished", "complete"])
+        self.session.router.stream_plan = AsyncMock(side_effect=[("local:fixture", [line], 1) for line in plans])
+        self.post("task.resume", text="resume", resume_id=token, correction=CHANGE)
+        await self.read("task.started")
+        inspect = (await self.read("action.execute")).data
+        self.assertEqual(inspect["kind"], "inspect")
+        settle(inspect, "Inspected")
+        progress = (await self.read("task.progress")).data
+        self.assertNotEqual(progress["id"], token)
+        self.assertEqual([s["done"] for s in progress["steps"]], [True, False])
+        for operation, proof in (("prepare", "selection"), ("archive", "archive")):
+            action = (await self.read("action.execute")).data
+            self.assertEqual(action["args"], dict(operation=operation, target="Work", value="Inbox",
+                                                  text="failed PR", count=5, review="required"))
+            self.assertNotEqual(action["permit"]["session_id"], pending["permit"]["session_id"])
+            settle(action, f"Mail {proof} verified 3, kept 5")
+        archived = (await self.read("task.progress")).data
+        self.assertEqual(archived["id"], progress["id"])
+        self.assertEqual([(s["state"], s["done"]) for s in archived["steps"]],
+                         [("verified", True), ("verified", True)])
+        self.assertNotIn(token, self.server.paused)
+
+    async def test_interrupted_selection_requires_new_preparation_and_one_archive(self):
+        await self.redirect_selection(duplicate=False)
+        await self.status("completed")
+        self.assertFalse(next(iter(self.session.tasks.values())).resumable)
+
+    async def test_verified_archive_cannot_repeat(self):
+        await self.redirect_selection(duplicate=True)
+        await self.status("blocked")  # No second archive, even with an identical proposal.
+        self.assertFalse(next(iter(self.session.tasks.values())).resumable)

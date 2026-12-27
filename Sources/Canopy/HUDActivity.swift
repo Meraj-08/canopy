@@ -45,6 +45,11 @@ enum HUDActivity: CaseIterable {
         }
     }
 
+    func hidesConversationBubble(isStreaming: Bool, voice: VoiceControlActivity,
+                                 localVoiceAvailable: Bool) -> Bool {
+        !isStreaming && (hidesSessionDetails || voice.hidesHUDSessionDetails(localVoiceAvailable: localVoiceAvailable))
+    }
+
     var expression: PipExpression {
         switch self {
         case .listening: .listening
@@ -75,5 +80,24 @@ enum HUDActivity: CaseIterable {
         case .requesting: ("Live capture requested", "circle.dotted")
         case .sharing: ("Sharing screen", "rectangle.inset.filled")
         }
+    }
+}
+
+extension VoiceControlActivity {
+    func hidesHUDSessionDetails(localVoiceAvailable: Bool) -> Bool {
+        localVoiceAvailable && (self == .blocked || self == .cancelled)
+    }
+}
+
+extension LiveSessionController {
+    var hudLiveMic: Bool { micEnabled && isLiveStreaming }
+    var hudLocalVoiceAvailable: Bool { !isRunning && !liveEnabled }
+
+    func hudActivity(reduceMotion: Bool = false) -> HUDActivity {
+        HUDActivity.resolve(companion: companion, running: isRunning,
+                            voice: reviewedVoice.activity, hasSound: reviewedVoice.hasSound,
+                            reviewing: draft.pendingTranscript != nil || draft.reviewingVoice,
+                            liveMic: hudLiveMic, sharing: screenCaptureEnabled,
+                            requesting: micEnabled && !hudLiveMic, reduceMotion: reduceMotion)
     }
 }

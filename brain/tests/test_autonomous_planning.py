@@ -279,9 +279,9 @@ class AutonomousPlanningTests(GeneralActFixture):
         app = self.s.active_app
         row = dict(action="focus", before=app, after=app, evidence="AX focus matched",
                    matched_steps=[0], control_literal_ids=[0])
-        task = TaskRecord("resume-focus", goal, verified_prefix=[row])
+        task = TaskRecord("resume-focus", goal, verified_prefix=[row], checkpoint_target=(app, 41))
         self.s.scan_status = "complete"
-        self.outcomes = [(verified("Inspected"), [button(2, "Other", "AXTextField", focused=True)])]
+        self.outcomes = [(verified("Inspected"), [button(2, "Other", "AXTextField", focused=True)], app, 41)]
         self.s.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
         result = await run_live_plan(self.s, task, goal, {}, resuming=True)
         self.assertEqual(result["task"]["status"], "stale")

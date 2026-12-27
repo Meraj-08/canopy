@@ -301,6 +301,22 @@ struct MemoryMutationTests {
         #expect(session.appNotes.library?.notes.map(\.text) == [original])
     }
 
+    @Test(arguments: ["Do it", "Go ahead"])
+    func pendingPreviewRefusesGenericTaskFollowUp(_ phrase: String) throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store, foreground: { Issue.record("Unexpected desktop lookup"); return nil })
+        try #require(TaskFollowUp(phrase) == .proceed)
+        try #require(type(edit, in: session))
+        let stale = try #require(session.memoryMutationPreview?.confirmation)
+        #expect(!type(phrase, in: session))
+        #expect(session.statusLine.contains("Quote one complete fact"))
+        #expect(session.memoryMutationPreview == nil && session.draft.followUpReview == nil)
+        #expect(session.currentTurn == nil && session.grant == nil && session.connection == nil)
+        #expect(!type(stale, in: session))
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+    }
+
     @Test func scopeChangeCancellationAndInterveningRequestsConsumeConfirmation() throws {
         let store = ConversationStore(inMemory: true)
         try remember(original, in: store)

@@ -100,6 +100,10 @@ struct PlannerModelPicker: View {
             if let status = session.plannerCatalogStatus {
                 Text(status).font(.caption).accessibilityAddTraits(.updatesFrequently)
             }
+            if session.canSelectPlannerModel && (session.isRunning || session.liveEnabled || session.pausedTask != nil) {
+                Text("Changing models stops this task and window sharing. Review your last request in the conversation before sending it again.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if !session.canSelectPlannerModel && (session.isRunning || session.liveEnabled) {
                 Text("Model selection is unavailable while the current operation is in progress.")
                     .font(.caption).foregroundStyle(.secondary)

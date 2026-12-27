@@ -3,6 +3,8 @@ import argparse
 import json
 import os
 
+from ci_scope import safe_macos_filter
+
 # Workflow job IDs, including the scope job. Missing jobs stay in the report.
 JOBS = ("changes", "python-brain", "rust-ubuntu", "rust-windows", "macos-swift6")
 
@@ -14,9 +16,24 @@ def report(needs):
         result = job.get("result", "missing")
         coverage = "none"
         if result == "success":
-            coverage = ("bridge-only" if name == "macos-swift6"
-                        and needs.get("changes", {}).get("outputs", {}).get("macos_filter")
-                        else "full")
+            if name == "macos-swift6":
+                outputs = needs.get("changes", {}).get("outputs", {})
+                if safe_macos_filter(outputs.get("macos_filter", "")):
+                    coverage = "bridge-only"
+                else:
+                    protocol = outputs.get("macos_protocol") != "false"
+                    installer = outputs.get("macos_installer") != "false"
+                    if protocol and installer:
+                        coverage = "full"
+                    else:
+                        stages = ["swift-tests", "product-build"]
+                        if protocol:
+                            stages.append("protocol")
+                        if installer:
+                            stages.append("installer")
+                        coverage = "+".join(stages)
+            else:
+                coverage = "full"
         rows.append(dict(job=name, result=result, coverage=coverage))
     return dict(ready=all(row["coverage"] == "full" for row in rows), jobs=rows)
 
