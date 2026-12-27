@@ -3726,10 +3726,17 @@ class CanopyBrainServer:
                     if env.data.get("partial_change") is True and (
                         not task_events or env.data.get("cmd_id") != last_observed_command
                     ):
-                        # Force failure with no undo entry. Legacy observations
-                        # carry no proof they belong to this command.
-                        env.data.update(partial_change=False, retryable=False, verified=False,
-                                        ok=False, message="No correlated window observation")
+                        effect = session.pending_effect
+                        if (effect and effect.command_id == env.data.get("cmd_id") and effect.kind in
+                                (CommandKind.CANVAS, CommandKind.CROSS_DRAG, CommandKind.VISUAL_ACT)):
+                            # A stroke has no undo entry to arm. Report it, and keep its write fence.
+                            env.data.update(retryable=False, message="No matching window observation arrived. "
+                                            + str(env.data.get("message", "Input stopped partway.")))
+                        else:
+                            # Force failure with no undo entry. Legacy observations
+                            # carry no proof they belong to this command.
+                            env.data.update(partial_change=False, retryable=False, verified=False,
+                                            ok=False, message="No correlated window observation")
                     if bind_observation and env.data.get("ok") is True and (
                         env.data.get("cmd_id") != last_observed_command or not session.active_app
                     ):

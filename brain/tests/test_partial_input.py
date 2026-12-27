@@ -12,12 +12,27 @@ from canopy_brain.protocol import Envelope, MediaRequirement
 
 if __package__:
     from .test_general_act import APP, GeneralActFixture, button, sent
+    from .test_voice_session import VoiceSessionFixture
 else:
     from test_general_act import APP, GeneralActFixture, button, sent
+    from test_voice_session import VoiceSessionFixture
 
 PARTIAL = dict(ok=False, verified=False, retryable=False, partial_change=True,
                dispatch_certainty="possibly_sent", message="Stopped partway after 5 input steps.")
 STROKES = [("canvas", {"canvas_op": "draw"}), ("cross_drag", {}), ("visual_act", {"operation": "drag"})]
+
+
+def bind_image(session):
+    """Everything a signed image step needs, set as a fresh observation would."""
+    session.media_requirement = MediaRequirement.IMAGE_REQUIRED
+    session.screen_authorized = True
+    session.bound_window_id = 51
+    session.bound_display_id = 101
+    session.bound_display_scale = 2.0
+    session.capture_generation = 1
+    session.latest_frame_seq = 1
+    session.latest_frame_jpeg = b"image"
+    session.frame_observation = session.observation_id
 
 
 class PartialInputTests(unittest.IsolatedAsyncioTestCase):
@@ -57,18 +72,7 @@ class PartialInputSessionTests(GeneralActFixture):
 
     async def step(self, goal, plan, *outcome):
         self.setUp()
-        # Everything a signed image step needs. Set as a fresh observation would.
-        self.s.media_requirement = MediaRequirement.IMAGE_REQUIRED
-        self.s.screen_authorized = True
-        self.s.bound_window_id = 51
-        self.s.bound_display_id = 101
-        self.s.bound_display_scale = 2.0
-        self.s.capture_generation = 1
-        self.s.latest_frame_seq = 1
-        self.s.latest_frame_jpeg = b"image"
-        self.s.latest_frame_time = asyncio.get_running_loop().time()
-        self.s.frame_observation = self.s.observation_id
-        self.s.image_size_px = (600, 500)
+        bind_image(self.s)
         return await self.run_goal([plan], [outcome], goal)
 
     async def test_interrupted_input_keeps_the_write_fence_and_adds_no_undo(self):
@@ -108,6 +112,57 @@ class PartialInputSessionTests(GeneralActFixture):
                 self.assertIs(result["partial_change"], True)
                 self.assertIsNone(self.s.pending_effect)
                 self.assertEqual([(e.cmd_id, e.bundle) for e in self.s.undo_stack], [(result["cmd_id"], APP)])
+
+
+class MissingObservationTests(VoiceSessionFixture):
+    """Real connection framing. The Mac's result arrives without its window observation."""
+    options = {"mode": "drive", "drive_consent": True, "capabilities": ["task.started"]}
+
+    async def result(self, plan, **data):
+        s = self.session
+        s.enable_general_act()
+        s.active_app = APP
+        s.update_elements([button()])
+        s.pending_effect = None
+        bind_image(s)
+        running = asyncio.create_task(s.process_command(parse_command(plan)))
+        command = (await self.read("action.execute")).data
+        self.submit("action.result", cmd_id=command["cmd_id"], **{**PARTIAL, "retryable": True, **data})
+        return command["cmd_id"], await asyncio.wait_for(running, 2)
+
+    async def test_partial_stroke_is_reported_with_the_missing_observation(self):
+        for plan in ("canvas draw 80 100 100 125 230 240",
+                     'cross_drag -410 100 90 150 Finder Finder expect="New Item"',
+                     'visual_act drag 80 100 230 240 "Custom swatch"'):
+            with self.subTest(plan=plan):
+                cmd_id, result = await self.result(plan)
+                self.assertIs(result.get("partial_change"), True, result)
+                self.assertEqual((result["ok"], result["status"], result["retryable"], result["dispatch_certainty"]),
+                                 (False, "failed", False, "possibly_sent"))
+                self.assertIn("No matching window observation", result["reason"])
+                self.assertIn(PARTIAL["message"], result["reason"])
+                self.assertEqual(self.session.pending_effect.command_id, cmd_id)
+                self.assertFalse(self.session.undo_stack)
+                blocked = await self.session.process_command(parse_command("ax_press #1"))
+                self.assertEqual(blocked["status"], "handoff", blocked)
+
+    async def test_contradiction_or_plain_click_gains_nothing(self):
+        for plan, bad in (("canvas draw 80 100 100 125 230 240", {"ok": True, "verified": True}),
+                          ('visual_act click 80 100 "Custom swatch"', {})):
+            with self.subTest(plan=plan):
+                _, result = await self.result(plan, **bad)
+                self.assertFalse(result["ok"])
+                self.assertNotIn("partial_change", result)
+                self.assertEqual(result["dispatch_certainty"], "possibly_sent")
+                self.assertIsNotNone(self.session.pending_effect)
+
+    async def test_placement_is_still_rewritten(self):
+        for plan in ("move_window Finder left", "maximize Finder"):
+            with self.subTest(plan=plan):
+                _, result = await self.result(plan)
+                self.assertNotIn("partial_change", result)
+                self.assertEqual(result["reason"], "No correlated window observation")
+                self.assertFalse(self.session.undo_stack)
 
 
 if __name__ == "__main__":
