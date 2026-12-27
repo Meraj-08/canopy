@@ -175,8 +175,10 @@ struct CanopyHUD: View {
                 .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
+                HUDConnectionIndicator(health: liveSession.connectionHealth)
                 FittedPanel(maxSize: maximumExpandedSize) {
                     VStack(alignment: .leading, spacing: 5) {
+                        if let title = liveSession.hudTaskTitle { HUDTaskTitleView(title: title) }
                         WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
@@ -216,6 +218,7 @@ struct CanopyHUD: View {
                 }
             }
             if !expanded {
+                HUDConnectionIndicator(health: liveSession.connectionHealth)
                 watchPanel
                     .frame(maxWidth: 340)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
@@ -262,6 +265,7 @@ struct CanopyHUD: View {
                     Label(activity.title, systemImage: activity.icon)
                 }
             }
+            if let title = liveSession.hudTaskTitle { HUDTaskTitleView(title: title) }
             if let voiceStatus, voiceStatus != activity?.title {
                 detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
             }

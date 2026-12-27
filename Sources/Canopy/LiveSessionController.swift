@@ -195,7 +195,11 @@ final class LiveSessionController: ObservableObject {
             guard submitCommand(command.text, mode: activeMode, notes: nil, requiredReviewTarget: binding.target)
             else { return false }
         } else {
+            let previous = currentTurn
             guard sendCommand(draft.text, mode: activeMode) else { return false }
+            if isRunning, !external, !liveEnabled, let currentTurn, currentTurn !== previous {
+                appNotes.preferenceLearning.begin(draft: draft, turn: currentTurn, in: conversations)
+            }
         }
         clearSubmittedDraft()
         return true
@@ -270,7 +274,8 @@ final class LiveSessionController: ObservableObject {
         writtenHints.cancel()
         pipWatch.dismiss()
         // Drop the previous brain's last-app shortcut and geometry undo stack too.
-        if connection != nil { detachSession() }
+        if connection != nil || connectionAttempt != nil { detachSession() }
+        else { connectionHealth.reset() }
         invalidateGuidance()
         // The workspace confirms discard before navigation. Never keep an old
         // draft, transcript or handoff around to be restored into another chat.
@@ -287,6 +292,7 @@ final class LiveSessionController: ObservableObject {
         taskView = TaskView()
         statusLine = "Ready"
         companion.transition(to: .idle, text: statusLine)
+        appNotes.preferenceLearning.setEnabled(false, in: conversations)
     }
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
@@ -329,6 +335,7 @@ final class LiveSessionController: ObservableObject {
         }
         settleLiveAnswer()
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
+        if let currentTurn { appNotes.preferenceLearning.finish(currentTurn, in: conversations) }
         tracingTextEdit = false
         currentTurn = nil
         if notifyProductionE2E, let productionTurnID {
@@ -438,6 +445,7 @@ final class LiveSessionController: ObservableObject {
     @Published var maxUSD: Double = 2.0
     @Published var redactionCount: Int = 0
     @Published var connectionState: BrainConnectionState = .disconnected
+    let connectionHealth: LiveConnectionHealth
 
     let plannerCatalog = PlannerModelCatalog()
     let claudeExternalAgent: ClaudeExternalAgentController
@@ -745,6 +753,7 @@ final class LiveSessionController: ObservableObject {
         // whose default arguments run on the main actor.
         pipWatch = PipWatchController()
         responseTiming = ResponseTiming()
+        connectionHealth = LiveConnectionHealth()
         let defaults = temporary.map { UserDefaults(suiteName: $0.name)! } ?? defaults
         let prior = production && FileManager.default.fileExists(
             atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)

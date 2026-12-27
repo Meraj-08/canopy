@@ -95,6 +95,9 @@ final class ConversationStore: ObservableObject {
         return saved.conversations.isEmpty ? .empty : .readable
     }
     let didFinishTask = PassthroughSubject<Void, Never>()
+    // Recovery can replace the selected chat without explicit navigation.
+    // Invalidate chat-scoped opt-ins without discarding an unsent draft.
+    let didReplaceSelectionOnReload = PassthroughSubject<Void, Never>()
     private var loading = true
     private let recoveryArchive: ReceiptArchive?
 
@@ -219,8 +222,12 @@ final class ConversationStore: ObservableObject {
     func reload() -> ResultDestination? {
         var destination: ResultDestination?
         guard !isPrivate, active.isEmpty, canChangeSelection() else { return destination }
+        let previousSelection = selectedID
         loading = true
-        defer { loading = false }
+        defer {
+            loading = false
+            if selectedID != previousSelection { didReplaceSelectionOnReload.send() }
+        }
         if let archive = recoveryArchive, ownership == nil {
             do { ownership = try archive.claimOwnership() }
             catch {
