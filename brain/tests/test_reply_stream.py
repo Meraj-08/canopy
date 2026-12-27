@@ -253,15 +253,29 @@ class VoiceWrittenReplies(VoiceSessionFixture):
 
 
 class PreviewPictures(VisionFixture):
+    async def local_answer(self, request):
+        self.assertIn(b"image_url", request.content)
+        self.arrived.set()
+        return httpx.Response(200, stream=Body(delta('answer "Old picture"'), DONE))
+
     async def begin_preview(self, mode, *, press=False):
-        plans = iter((["ax_press #1"] if press else []) + ['answer "Old picture"'])
-        self.decide = lambda _: next(plans)
         capabilities = ["task.started", "capture.invalidation", "vision.continuous.v1", CAPABILITY]
+        local_question = mode == "drive" and not press
         if press:
             capabilities.append("act.general.v1")
-        await self.connect(mode=mode, drive_consent=mode == "drive", capabilities=capabilities)
+            plans = iter(["ax_press #1", 'say "Old picture"'])
+            self.decide = lambda _: next(plans)
+            goal = "Press Next and explain the current document"
+        elif local_question:
+            self.server.providers = [parse_provider_spec("ollama:llava")]
+            self.server.transport = httpx.MockTransport(self.local_answer)
+            goal = "Where is Search?"
+        else:
+            self.decide = lambda _: 'answer "Old picture"'
+            goal = "Explain the current document"
+        await self.connect(mode=mode, drive_consent=mode == "drive", capabilities=capabilities,
+                           local_only=local_question)
         self.observe(1, "initial")
-        goal = "Press Next and explain the current document" if press else "Explain the current document"
         self.submit("input.text.append", text=goal, reply_id=uuid.uuid4().hex)
         await self.read("task.started")
         if press:
@@ -326,7 +340,12 @@ class PreviewPictures(VisionFixture):
         self.assertEqual((task["status"], task["summary"]), ("preview", "Old picture"))
 
     async def test_new_picture_before_publication_retires_drive_answer(self):
-        publish, _ = await self.hold_completed_preview("drive")
+        publish, outcome = await self.hold_completed_preview("drive")
+        self.assertTrue(self.session.local_only)
+        self.assertTrue(self.arrived.is_set())
+        task = outcome["task"]
+        self.assertIn(task["status"], ("handoff", "response"))
+        self.assertEqual((task["summary"], task["commands_dispatched"]), ("Old picture", 0))
         await self.replace_picture()
         publish.set()
         await self.assert_stale()
