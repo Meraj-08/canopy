@@ -74,14 +74,15 @@ struct ConversationSummary {
         })
         var evidence: [(Category, String)] = []
         if unresolved > 0 || [.blocked, .failed, .stopped, .interrupted, .uncertain].contains(memory.status) {
-            let status = memory.status == .uncertain ? "Uncertain" : entry.workspaceStatus
+            let uncertainty = note?.unresolvedResultAt == nil ? "Uncertain" : "Outcome unconfirmed"
+            let status = memory.status == .uncertain ? uncertainty : entry.workspaceStatus
             let count = unresolved > 0 ? "\(status) · \(unresolved) unconfirmed" : status
             evidence.append((.unresolved, withOperations(count, note: note, matching: [.pending, .uncertain])))
         }
         let reviews = note?.items.compactMap { $0.progress.review?.decision } ?? []
-        var choices: [String] = []
-        if reviews.contains(.approved) { choices.append("Approved a review") }
-        if reviews.contains(.notApproved) { choices.append("Declined a review") }
+        var choices = [TaskProgressNote.Review.Decision.approved, .notApproved]
+            .filter { reviews.contains($0) }
+            .map(\.rawValue)
         if let fact = memory.fact, let choice = safeText(fact, limit: choices.isEmpty ? textByteLimit : 128) {
             choices.append(choice)
         }
