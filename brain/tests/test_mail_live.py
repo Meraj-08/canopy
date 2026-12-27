@@ -32,6 +32,50 @@ CASES = [
 
 
 class LiveMailGrammar(unittest.TestCase):
+    def test_explicit_cutoff_or_all(self):
+        for base, suffixes, _ in CASES:
+            self.assertIsNone(mail.live_request(base))
+        for goal in ("archive old messages matching PR", "archive the old ones matching PR"):
+            self.assertIsNone(mail.live_request(goal))
+            self.assertIsNone(mail.live_request(goal + " keep the last zero"))
+            self.assertEqual(mail.live_request(goal + " keep the last five").keep, 5)
+        for goal in ("archive all messages matching PR", "PR से मेल खाते सभी संदेश आर्काइव करो",
+                     "PR se matching sab messages archive karo", "PR se matching saare messages archive karo"):
+            self.assertEqual(mail.live_request(goal).keep, 0)
+        for goal in ("search for", "search for in Inbox", "search for for", "search for unread",
+                     "archive those matches", "prepare messages matching PR for archive",
+                     "archive messages matching PR keep the newest 0",
+                     "keep the newest zero and archive the rest matching PR"):
+            self.assertIsNone(mail.live_request(goal), goal)
+
+    def test_unsupported_qualifiers_at_every_boundary(self):
+        sentences = [
+            "archive old messages matching PR keep the last five",
+            "archive the old ones matching PR keep the newest five",
+            "archive messages matching PR in Inbox of account Work keep the last two",
+            "search PR", "search for PR in Inbox of account Work", "Work खाते के Inbox में PR खोजो",
+            "Work account ke Inbox mein PR search karo", "prepare messages matching PR for archive keep the last five",
+            "PR से मेल खाते संदेश आर्काइव के लिए चुनो आखिरी पाँच रखो",
+            "PR se matching messages archive ke liye select karo last paanch rakho",
+            "archive those matches keep the last five", "खोज के परिणाम आर्काइव करो आखिरी पाँच रखो",
+            "search results archive karo last paanch rakho", "archive all messages matching PR",
+            "PR से मेल खाते सभी संदेश आर्काइव करो", "PR se matching sab messages archive karo",
+        ]
+        for base, suffixes, first in CASES:
+            sentences.extend([first, *(base + " " + suffix for suffix in suffixes)])
+        for sentence in sentences:
+            self.assertIsNotNone(mail.live_request(sentence), sentence)
+            words = sentence.split()
+            for extra in ("old", "the old ones", "unread", "from last week", "before Monday",
+                          "with attachments", "except", "only", "पुराने", "सिर्फ", "छोड़कर",
+                          "pichle hafte", "sirf", "ke alawa"):
+                for index in range(len(words) + 1):
+                    # “archive old messages … keep N” is supported syntax.
+                    if extra == "old" and index == 1 and sentence.startswith("archive messages matching"):
+                        continue
+                    changed = " ".join([*words[:index], extra, *words[index:]])
+                    self.assertIsNone(mail.live_request(changed), changed)
+
     def test_scope_and_names_are_whole_slots(self):
         for goal, account, mailbox in [
             ("Search for Inbox in Inbox of account Work", "Work", "Inbox"),
@@ -64,11 +108,11 @@ class LiveMailGrammar(unittest.TestCase):
 
     def test_ambiguous_correction_does_not_replace_the_goal(self):
         for change in ["keep the last few", "keep the last 5 or 6", "latest 2.5 rakho", "सबसे नए पाँच या छह रखो"]:
-            self.assertIsNone(revise_remaining(mail.APP, CASES[0][0], change))
+            self.assertIsNone(revise_remaining(mail.APP, CASES[0][2], change))
 
     def test_change_only_the_count(self):
         for base, suffixes, first in CASES:
-            for original in (base, first, base + " " + suffixes[0]):
+            for original in (first, *(base + " " + suffix for suffix in suffixes)):
                 for edit in ("keep the last seven", "सबसे नए सात रखो", "latest saat rakho"):
                     with self.subTest(original=original, edit=edit):
                         revised = revise_remaining(mail.APP, original, edit)
@@ -99,6 +143,8 @@ class LiveMailDispatch(GeneralActFixture):
 
     async def test_missing_filter_cannot_be_filled_by_planner(self):
         for goal in ("archive the old ones and keep the newest 5", "archive the rest",
+                     "search for", "search for in Inbox", "archive old messages matching PR",
+                     "archive messages matching PR", "archive messages matching PR keep the newest zero",
                      "archive messages matching PR but keep the newest 5 or 6"):
             self.setUp()
             self.s.active_app = mail.APP
@@ -106,6 +152,21 @@ class LiveMailDispatch(GeneralActFixture):
             self.assertEqual(task["status"], "blocked")
             self.assertIn("Try", task["summary"])
             self.assertFalse(self.prompts or self.commands)
+
+    async def test_archive_all_and_explicit_old_cutoff(self):
+        for goal, count in [
+            ("archive all messages matching PR", 0),
+            ("PR से मेल खाते सभी संदेश आर्काइव करो", 0),
+            ("PR se matching sab messages archive karo", 0),
+            ("archive the old ones matching PR keep the last five", 5),
+        ]:
+            with self.subTest(goal=goal):
+                self.setUp()
+                self.s.active_app = mail.APP
+                outcomes = [approved(f"{op} verified {8-count}, kept {count}") for op in ("selection", "archive")]
+                result = await self.run_goal(["complete"], outcomes, goal)
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual([cmd["args"]["count"] for cmd in self.commands], [count, count])
 
     async def test_signed_archive_for_each_wording(self):
         for base, endings, first in CASES:

@@ -1,10 +1,10 @@
 """Signed, offline Mail workflow. Neither a Mail process nor a provider is used."""
 if __package__:
     from .test_routine_scope import LocalPlanFixture
-    from .test_general_act import GeneralActFixture, button, verified, sent
+    from .test_general_act import GeneralActFixture, button, verified, sent, refused
 else:
     from test_routine_scope import LocalPlanFixture
-    from test_general_act import GeneralActFixture, button, verified, sent
+    from test_general_act import GeneralActFixture, button, verified, sent, refused
 
 from canopy_brain import mail_workflow as mail
 from canopy_brain.commands import CommandParseError, parse_command
@@ -213,6 +213,36 @@ class MailTests(GeneralActFixture):
             task = await self.run_goal([line], [], goal)
             self.assertEqual(task["status"], "blocked", task)
             self.assertEqual(self.commands, [])
+
+    async def test_organization_names_are_data(self):
+        for name in ("Archive", "Search", "Old", "Keep"):
+            for template, line, proof in [
+                ("Switch to the {} category in Mail", "mail category Work Inbox {}", "Mail category verified"),
+                ("Open the {} Smart Mailbox", "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
+                ("Open {} Smart Mailbox", "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
+                ('Open the "{}" Smart Mailbox', "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
+                ('Show the "{}" Smart Mailbox', "mail smart Work Inbox {}", "Mail Smart Mailbox verified"),
+                ("Add the {} Smart Mailbox to Favorites", 'mail favorite "Smart Mailboxes" {0} {0}', "Mail favorite verified"),
+            ]:
+                with self.subTest(name=name, template=template):
+                    self.setUp()
+                    task = await self.run_goal([line.format(name), "done finished", "complete"],
+                                               [(reviewed(proof), [button(2)])], template.format(name))
+                    self.assertEqual(task["status"], "completed", task)
+                    self.assertEqual(len(self.commands), 1)
+
+    async def test_unqualified_archive_cannot_get_a_planner_count(self):
+        for goal in ('archive messages matching "failed PR" in "Inbox" of account "Work"',
+                     'archive messages matching "failed PR" in "Inbox" of account "Work" keep the newest zero',
+                     'archive messages matching "all" in "Inbox" of account "Work"',
+                     '"Work" खाते के "Inbox" में "failed PR" से मेल खाते संदेश आर्काइव करो',
+                     '"Work" account ke "Inbox" mein "failed PR" se matching messages archive karo'):
+            for count in (0, 5):
+                self.setUp()
+                scope = SCOPE.replace("failed PR", "all") if '"all"' in goal else SCOPE
+                task = await self.run_goal([f"mail prepare {scope} {count}"], [(refused(), None)], goal)
+                self.assertEqual(task["status"], "blocked")
+                self.assertFalse(self.commands)
 
     async def test_management_needs_distinct_readback(self):
         for goal, line, proof in [

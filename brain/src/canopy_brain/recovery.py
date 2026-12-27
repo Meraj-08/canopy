@@ -1793,7 +1793,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("blocked", "Name one Mail category or Smart Mailbox for this change.")
                 if cmd.kind == K.MAIL and cmd.args["operation"] in {"prepare", "archive"}:
                     keep = live_mail.keep if live_mail else mail.requested_keep(clauses[0])
-                    if keep is not None and keep != cmd.args["count"]:
+                    if keep is None or (not live_mail and keep == 0 and not mail.explicit_all(clauses[0])):
+                        return finish("blocked", mail.scope_refusal(mail_goal, wrong_count=True))
+                    if keep != cmd.args["count"]:
                         return finish("blocked", mail.scope_refusal(mail_goal, wrong_count=True))
                     if (cmd.args["operation"] == "archive" and prepared_mail is not None
                             and prepared_mail != mail.archive_scope(cmd.args)):

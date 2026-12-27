@@ -92,7 +92,7 @@ class ArchiveRevision:
     account: str
     mailbox: str
     query: str
-    count: int
+    count: int | None
     prepared: bool = False
     archived: bool = False
     prepare_only: bool = False
@@ -104,7 +104,8 @@ class ArchiveRevision:
                 return None
             return cls(live.account, live.mailbox, live.query, live.keep, prepare_only=live.operation == "prepare")
         if "\ufffc" not in remaining and (parsed := mail.localized_request(_masked_goal(remaining))):
-            operation, match, keep = parsed
+            operation, match, _ = parsed
+            keep = mail.requested_keep(_masked_goal(remaining))
             literals = [m[0][1:-1] for m in _QUOTED.finditer(remaining)]
             if operation != "archive" or any('"' in value or not value for value in literals):
                 return None
@@ -112,8 +113,8 @@ class ArchiveRevision:
         match = _ARCHIVE.fullmatch(remaining)
         if not match:
             return None
-        count = _count(match["keep"]) if match["keep"] else 0
-        if count is None:
+        count = mail.requested_keep(_masked_goal(remaining))
+        if match["keep"] and _count(match["keep"]) is None:
             return None
         return cls(match["account"], match["mailbox"], match["query"], count)
 

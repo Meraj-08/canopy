@@ -380,8 +380,9 @@ struct MailWorkflow<Handle: Hashable> {
                 ActionConfirmation.quoted($0.header, limit: .max) + " · " +
                     $0.received!.formatted(date: .abbreviated, time: .standard)
             }
+            let preservation = request.keep == 0 ? "Keep none" : "Keep the newest \(request.keep)"
             plan = ([detail + " · Current list headers containing " + scope[2],
-                "Keep newest \(request.keep) of \(matches.count). Archive \(rows.count) messages. Archive rows \(positions). No deletion."] +
+                "\(preservation) of \(matches.count). Archive \(rows.count) messages. Archive rows \(positions). No deletion."] +
                 preview).joined(separator: "\n")
             if request.operation == .prepare {
                 prepared = binding

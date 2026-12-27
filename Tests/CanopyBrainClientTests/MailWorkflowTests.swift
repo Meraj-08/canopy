@@ -164,7 +164,7 @@ struct MailWorkflowTests {
         try #require(await app.execute("archive", keep: 5, live: pair).verified)
         #expect(app.questions.count == 2)
         for question in app.questions {
-            for text in ["Work", "Inbox", "failed PR", "Keep newest 5 of 8", "Archive 3 messages"] {
+            for text in ["Work", "Inbox", "failed PR", "Keep the newest 5 of 8", "Archive 3 messages"] {
                 #expect(question.detail.contains(text))
             }
         }
@@ -481,7 +481,7 @@ struct MailWorkflowTests {
         #expect(app.archived == [100, 2, 3, 1])
         #expect(app.inboxes == ["Work": [6, 8, 9, 5, 7, 4], "Personal": [1, 2, 3]])
         #expect(app.questions.count == 3)
-        #expect(app.questions.last?.detail.contains("Keep newest 5 of 8") == true)
+        #expect(app.questions.last?.detail.contains("Keep the newest 5 of 8") == true)
         #expect(!result.evidence.contains("PR"))
         let action = try #require(app.last)
         let replay = await app.executor.execute(action, sessionID: "ss", mode: .drive, grant: app.grant)
@@ -497,6 +497,7 @@ struct MailWorkflowTests {
         let app = try SyntheticMail()
         try #require(await app.execute("prepare", keep: 0).verified)
         let result = try await app.execute("archive", keep: 0)
+        #expect(app.questions.count == 2 && app.questions.allSatisfy { $0.detail.contains("Keep none of 8") })
         let counts = try #require(result.mailArchiveCounts)
         #expect(counts.archived == 8 && counts.kept == 0)
         #expect(app.inboxes["Work"] == [9])

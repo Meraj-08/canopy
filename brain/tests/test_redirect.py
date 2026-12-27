@@ -389,7 +389,7 @@ class MailInterruption(ReviewFixture):
             ("local:fixture", [f"mail prepare {scope} 0"], 1),
             ("local:fixture", [f"mail archive {scope} 0"], 1),
         ])
-        self.post("input.text.append", text="Open Mail then " + GOAL)
+        self.post("input.text.append", text="Open Mail then " + GOAL.replace("archive messages", "archive all messages"))
         await self.read("task.started")
         token = (await self.read("task.progress")).data["id"]
         opened = (await self.read("action.execute")).data
