@@ -186,6 +186,30 @@ struct AnswerProvenanceSessionTests {
         #expect(session.connection == nil && session.grant == nil)
     }
 
+    @Test(arguments: [("move_window", nil as String?), ("maximize", nil), ("mail", "read"), ("mail", "search")])
+    func verifiedReadbackWithoutInputExplainsTheAppResult(_ kind: String, _ operation: String?) async throws {
+        let session = LiveSessionController(foreground: { nil })
+        session.activeMode = .drive
+        let goal = "Check the fixture"
+        try #require(session.beginTurn(goal: goal, target: nil, mode: .drive))
+        session.beginHandoffProgress(goal: goal, mode: .drive)
+        session.isRunning = true
+        session.taskStarted = true
+
+        let action = try fixtureAction(kind, position: kind == "move_window" ? "left" : nil, operation: operation)
+        let receipt = DesktopResult.inspection(operation.map { "Mail \($0) matched 1" } ?? "AX placement already matched")
+        session.currentTurn?.record(id: action.id, kind: kind, result: receipt)
+        session.recordExecutedAction(action, result: receipt)
+        session.recordDeliveredAnswerObservation(receipt, for: action, at: recordedAt)
+        await session.handleServerEvent(.plannerResult(status: "completed", summary: "The result was checked."))
+        #expect(session.answerProvenance.verifiedAt == recordedAt)
+
+        try #require(session.submitCommand(sourceQuestion, mode: .drive, notes: nil))
+        #expect(session.statusLine.contains("verified a result in the app"))
+        #expect(!session.statusLine.contains(receipt.evidence))
+        #expect(session.connection == nil && session.grant == nil)
+    }
+
     @Test(arguments: [false, true])
     func localUndoExplainsOnlyAVerifiedRestoration(_ verified: Bool) async throws {
         let session = LiveSessionController(foreground: { nil })
@@ -211,9 +235,10 @@ struct AnswerProvenanceSessionTests {
         #expect(session.lastGoalText.isEmpty && session.connection == nil && session.grant == nil)
     }
 
-    private func fixtureAction(_ kind: String, position: String? = nil) throws -> DesktopAction {
+    private func fixtureAction(_ kind: String, position: String? = nil, operation: String? = nil) throws -> DesktopAction {
         var args = [String: String]()
         args["position"] = position
+        args["operation"] = operation
         let wire: [String: Any] = ["cmd_id": "fixture", "kind": kind, "args": args]
         let data = try JSONSerialization.data(withJSONObject: wire)
         return try JSONDecoder().decode(DesktopAction.self, from: data)
@@ -221,21 +246,36 @@ struct AnswerProvenanceSessionTests {
 
     @Test func falseVerificationAndUnresolvedEffectsStayUnknown() async throws {
         let session = LiveSessionController(foreground: { nil })
+        session.activeMode = .drive
         try #require(session.beginTurn(goal: "Check the fixture", target: nil, mode: .drive))
+        session.beginHandoffProgress(goal: "Check the fixture", mode: .drive)
         session.isRunning = true
         session.taskStarted = true
-        session.currentTurn?.recordVerifiedObservation(.inspection("Window identity only"), kind: "inspect")
-        session.currentTurn?.recordVerifiedObservation(.dispatched("Only sent", changed: true), kind: "verify")
-        session.currentTurn?.recordVerifiedObservation(.partialPlacement("Partial"), kind: "move_window")
+        let inspect = try fixtureAction("inspect", operation: "read")
+        let verify = try fixtureAction("verify")
+        let move = try fixtureAction("move_window", position: "left")
+        let undo = try fixtureAction("move_window", position: "undo")
+        let mailArchive = try fixtureAction("mail", operation: "archive")
+        let mailSearch = try fixtureAction("mail", operation: "search")
+        let inspection = DesktopResult.inspection("Synthetic readback")
+        for action in [inspect, undo, mailArchive] {
+            session.recordDeliveredAnswerObservation(inspection, for: action)
+            #expect(session.currentTurn?.observationVerifiedAt == nil)
+        }
+        session.recordDeliveredAnswerObservation(.dispatched("Only sent", changed: true), for: verify)
+        session.recordDeliveredAnswerObservation(.partialPlacement("Partial"), for: move)
+        session.recordDeliveredAnswerObservation(.refused("Review declined"), for: mailSearch)
         #expect(session.currentTurn?.observationVerifiedAt == nil)
         await session.handleServerEvent(.instantReply("Looks good."))
         try #require(session.submitCommand(sourceQuestion, mode: .drive, notes: nil))
         #expect(session.statusLine == AnswerProvenance().explanation)
 
         try #require(session.beginTurn(goal: "Check another fixture", target: nil, mode: .drive))
+        session.beginHandoffProgress(goal: "Check another fixture", mode: .drive)
         session.isRunning = true
         session.taskStarted = true
-        session.currentTurn?.recordVerifiedObservation(.inspection("Synthetic evidence"), kind: "verify")
+        session.recordDeliveredAnswerObservation(inspection, for: verify)
+        #expect(session.currentTurn?.observationVerifiedAt != nil)
         session.currentTurn?.record(id: "fixture", kind: "type", verified: false, certainty: .possiblySent)
         await session.handleServerEvent(.instantReply("Looks good."))
         try #require(session.submitCommand(sourceQuestion, mode: .drive, notes: nil))
@@ -248,7 +288,7 @@ struct AnswerProvenanceSessionTests {
         try #require(session.beginTurn(goal: "Check the fixture", target: nil, mode: .drive))
         session.isRunning = true
         session.taskStarted = true
-        session.currentTurn?.recordVerifiedObservation(.inspection("Synthetic evidence"), kind: "verify")
+        session.currentTurn?.recordVerifiedObservation(.inspection("Synthetic evidence"), for: try fixtureAction("verify"))
         #expect(session.currentTurn?.observationVerifiedAt == nil)
         await session.handleServerEvent(.instantReply("Checked."))
         #expect(session.answerProvenance == AnswerProvenance())

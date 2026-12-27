@@ -10,7 +10,7 @@ extension LiveSessionController {
         guard taskStarted, activeMode == .drive || activeMode == .background,
               !external, !conversations.isPrivate, lesson == nil, lessonResume == nil,
               !lastGoalText.isEmpty || undoesPlacement else { return }
-        currentTurn?.recordVerifiedObservation(result, kind: action.kind, at: date)
+        currentTurn?.recordVerifiedObservation(result, for: action, at: date)
     }
 
     func routeAnswerProvenance(_ text: String) -> Bool? {

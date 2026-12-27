@@ -103,10 +103,20 @@ final class ConversationTurn {
     }
 
     /// Called after the current, scoped native result has been delivered.
-    func recordVerifiedObservation(_ result: DesktopResult, kind: String, at date: Date = .now) {
+    func recordVerifiedObservation(_ result: DesktopResult, for action: DesktopAction, at date: Date = .now) {
         guard !finished, !store.isPrivate, result.ok, result.verified, !result.partialChange,
-              result.dispatchCertainty == .observedEffect ||
-                (kind == "verify" && result.dispatchCertainty == .notSent) else { return }
+              action.kind != "inspect" else { return }
+        if result.dispatchCertainty != .observedEffect {
+            guard result.dispatchCertainty == .notSent else { return }
+            switch (action.kind, action.args.operation) {
+            case ("verify", _), ("mail", "read"), ("mail", "search"):
+                break
+            case ("move_window", _), ("maximize", _):
+                guard action.args.position != "undo" else { return }
+            default:
+                return
+            }
+        }
         observationVerifiedAt = date
     }
 
