@@ -9,10 +9,11 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
-    func checkEditDestination(_ executor: DesktopActionExecutor) -> Bool {
+    func checkEditDestination(_ executor: DesktopActionExecutor, beforeStop: () -> Void = {}) -> Bool {
         guard activeMode == .drive, !external else { return true }
         guard editReviews.document.matches(entry: currentTurn?.entryID, current: executor.editDestination),
               let target = executor.observedTarget, worksBehind || foreground() == target else {
+            beforeStop()
             emergencyStop(reason: "Pip stopped because the original document changed or closed. Focus the document you want and start a new request.")
             return false
         }
