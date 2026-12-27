@@ -276,6 +276,28 @@ struct MailAccessibility {
         return isList && AXUIElementGetPid(found, &owner) == .success && owner == pid && contains(target, found)
     }
 
+    func liveMailbox(_ row: AXUIElement, focusedList: AXUIElement?) -> (account: String, mailbox: String)? {
+        // Read the row's own label only. AXScreenReading.name can also search descendants.
+        func label(_ element: AXUIElement) -> String? {
+            var value: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &value)
+            if status == .success, let title = value as? String, !title.isEmpty { return title }
+            guard status == .attributeUnsupported || status == .noValue ||
+                    (status == .success && value as? String == ""),
+                  let description = element.read(kAXDescriptionAttribute) as? String,
+                  !description.isEmpty else { return nil }
+            return description
+        }
+        guard AXUIElementSetMessagingTimeout(row, 0.04) == .success,
+              let parent = row.element(kAXDisclosedByRowAttribute),
+              AXUIElementSetMessagingTimeout(parent, 0.04) == .success,
+              let account = label(parent), let mailbox = label(row),
+              AXUIElementSetMessagingTimeout(root, 0.04) == .success,
+              root.element(kAXFocusedWindowAttribute) == window else { return nil }
+        if let focusedList, root.element(kAXFocusedUIElementAttribute) != focusedList { return nil }
+        return (account, mailbox)
+    }
+
     func readSelectedRows(_ container: AXUIElement) -> [AXUIElement]? {
         guard AXUIElementSetMessagingTimeout(container, 0.04) == .success else { return nil }
         return container.read(kAXSelectedRowsAttribute) as? [AXUIElement]

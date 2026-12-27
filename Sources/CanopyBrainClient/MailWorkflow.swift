@@ -168,6 +168,7 @@ struct MailWorkflow<Handle: Hashable> {
     let grounded: () -> Bool
     let reviewState: ReviewState
     let makeHold: (Write, Handle?) -> () -> DesktopResult?
+    let liveMailbox: (Handle, Handle?) -> (account: String, mailbox: String)?
     let readSelectedRows: (Handle) -> [Handle]?
 
     func run(_ action: DesktopAction, grant: UUID, authority: LiveExecutionAuthority, repeated: Bool,
@@ -329,12 +330,12 @@ struct MailWorkflow<Handle: Hashable> {
         }
         let decision = risk()
         guard case .ask = decision else { return .refused("Mail requires review.") }
-        let menuSelection: (container: Handle, rows: [Handle])? = switch request.operation {
-        case .archive: (before.list, selected)
-        case .favorite: (before.sidebar, [before.mailboxRow])
+        let menuScope: Handle? = switch request.operation {
+        case .archive: before.list
+        case .favorite: before.sidebar
         default: nil
         }
-        let hold = makeHold(input, menuSelection?.container)
+        let hold = makeHold(input, menuScope)
         var prior: Snapshot?
         var result = await GeneralAction.perform(action, authority: authority, risk: decision, repeated: repeated,
             pace: pace, sleep: sleep, confirm: review(title, plan),
@@ -345,10 +346,15 @@ struct MailWorkflow<Handle: Hashable> {
                     return .refused("Mail changed. Nothing was sent.", refresh: true)
                 }
                 if let refusal = hold() { return refusal }
-                // The menu command uses the live selection. Only local checks and commit separate this read from the press.
-                if let menuSelection {
-                    guard let rows = readSelectedRows(menuSelection.container), rows.count == menuSelection.rows.count,
-                          Set(rows) == Set(menuSelection.rows) else {
+                // AX reads aren't atomic. Mail can still change after a read or reuse message rows with new content.
+                guard let live = liveMailbox(before.mailboxRow, request.operation == .archive ? before.list : nil),
+                      live.account == before.account, live.mailbox == before.mailbox,
+                      readSelectedRows(before.sidebar) == [before.mailboxRow] else {
+                    return .refused("Mail changed. Nothing was sent.", refresh: true)
+                }
+                if request.operation == .archive {
+                    guard let rows = readSelectedRows(before.list), !rows.isEmpty,
+                          rows.count == selected.count, Set(rows) == Set(selected) else {
                         return .refused("Mail changed. Nothing was sent.", refresh: true)
                     }
                 }
