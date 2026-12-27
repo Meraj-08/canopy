@@ -11,8 +11,10 @@ extension LiveSessionController {
 
     func requiresLocalMemoryReply(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // An actual paused task owns Resume, including its review requirements.
-        if pausedTask != nil, trimmed.lowercased() == "resume" { return false }
+        // Keep all checkpoint resume commands on the live correction path for review and expiry.
+        if pausedTask != nil, LiveCorrectionCommand(trimmed, recognizesCorrection: Self.isMidTaskCorrection) == .resume {
+            return false
+        }
         return Self.isLocalMemoryQuery(trimmed)
     }
 
