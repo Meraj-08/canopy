@@ -247,6 +247,8 @@ extension EverydayActionTests {
 
     @Test func proofMatchesPythonSigner() throws {
         let vectors: [([String: String], String)] = [
+            (["operation": "replace_selection", "item": "Tea", "payload": "चाय"],
+             "234cd14aee915d3c49b938f7882ba97529cba8e04172e982e0d3e531b34234c6"),
             (["operation": "rename", "item": "Trip", "new_name": "Plan"],
              "54bec9b26e5502b687fe8651b8f7372b3525ac225d4bc6f5056d2ac124a261df"),
             (["operation": "append", "payload": "चाय"],
