@@ -202,7 +202,8 @@ struct AnswerProvenanceSessionTests {
         try #require(session.backgroundDestinations.contains { $0.target == target })
         #expect(!session.submitCommand(sourceQuestion, mode: .background, notes: nil, routedTarget: target))
         let gate = LiveExecutionAuthority(mode: .drive)
-        try #require(gate.admit(startMonitor: { { true } }))
+        let admitted = gate.admit(startMonitor: { { true } })
+        try #require(admitted)
         session.authority = gate
         let placeholder = try #require(URL(string: "ws://127.0.0.1:9/v1/session"))
         session.connection = BrainConnection(url: placeholder, authority: gate)
