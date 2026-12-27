@@ -1,5 +1,17 @@
 import Foundation
 
+/// Local-only totals for the verified matching rows in one mailbox.
+package struct MailArchiveCounts: Equatable, Sendable {
+    package let archived: Int
+    package let kept: Int
+
+    fileprivate init?(archived: Int, kept: Int) {
+        guard (1...16).contains(archived), (0...(MailRequest.rowLimit - archived)).contains(kept) else { return nil }
+        self.archived = archived
+        self.kept = kept
+    }
+}
+
 /// A request is reconstructed from the signed fields for every command. There
 /// are no saved plans, message identifiers or reusable confirmations.
 struct MailRequest {
@@ -7,6 +19,7 @@ struct MailRequest {
     let operation: Operation
     let account, mailbox, query: String
     let keep: Int
+    static let rowLimit = 128
     static let archiveUndo = ["Undo Archive", "Undo Archive Message", "Undo Archive Messages"]
 
     init?(_ action: DesktopAction) {
@@ -73,7 +86,7 @@ struct MailWorkflow<Handle: Hashable> {
             guard selection.complete, selection.judged, sidebar != list,
                   selection.bindings.filter({ $0.container == sidebar }).map({ $0.items.map(\.handle) }) == [[mailboxRow]],
                   selection.bindings.allSatisfy({ $0.container == sidebar || $0.container == list || $0.items.isEmpty }),
-                  messages.count <= 128, Set(messages.map(\.row)).count == messages.count else { return nil }
+                  messages.count <= MailRequest.rowLimit, Set(messages.map(\.row)).count == messages.count else { return nil }
             let lists = selection.bindings.filter { $0.container == list }
             guard lists.count == 1 else { return nil }
             let rows = lists[0].items.map(\.handle)
@@ -215,7 +228,7 @@ struct MailWorkflow<Handle: Hashable> {
         let decision = risk()
         guard case .ask = decision else { return .refused("Mail requires review.") }
         var prior: Snapshot?
-        return await GeneralAction.perform(action, authority: authority, risk: decision, repeated: repeated,
+        var result = await GeneralAction.perform(action, authority: authority, risk: decision, repeated: repeated,
             pace: pace, sleep: sleep, confirm: review(title, plan),
             selectionMatches: stable, selectionReady: selectionReady,
             current: current, recheck: risk, requireVerification: true, grounded: grounded,
@@ -228,5 +241,14 @@ struct MailWorkflow<Handle: Hashable> {
                       verified(after), prior == after else { return .none }
                 return .verified(evidence)
             }, evidence: evidence, timing: timing)
+        if request.operation == .archive, result.ok, result.verified, !result.partialChange,
+           result.dispatchCertainty == .observedEffect, let after = prior {
+            // The two identical readbacks proved the exact survivors. Count
+            // only the original matches, excluding unrelated rows in the list.
+            let survivors = Set(after.messages.map(\.row))
+            let kept = matches.filter { survivors.contains($0.row) }.count
+            result.mailArchiveCounts = MailArchiveCounts(archived: matches.count - kept, kept: kept)
+        }
+        return result
     }
 }
