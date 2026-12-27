@@ -110,8 +110,10 @@ extension CommandIntentParser {
                     "|शीर्षक बड़ा करो|heading (?:badi|bada) karo|heading ka size badhao") != nil {
             return .style(.headingSize)
         }
-        if let args = captures("replace (.+) with (.+) in (?:the )?(?:selection|selected text)" +
-                               "|चयन में (.+) को (.+) से बदलो|selection mein (.+) ko (.+) se badlo"), args.count == 2 {
+        let literal = #"("[^"]+"|[^"]+)"#
+        if let args = captures("replace \(literal) with \(literal) in (?:the )?(?:selection|selected text)" +
+                               "|चयन में \(literal) को \(literal) से बदलो" +
+                               "|selection mein \(literal) ko \(literal) se badlo"), args.count == 2 {
             return .replaceSelection(args[0], args[1])
         }
         if captures("(?:create (?:a )?)?new note|नया नोट बनाओ|naya note banao") != nil { return .newNote }

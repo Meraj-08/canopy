@@ -70,6 +70,11 @@ struct ParagraphBoldProof {
                 let trait: NSFontDescriptor.SymbolicTraits = style == .italic ? .italic : .bold
                 let traits = font.fontDescriptor.symbolicTraits
                 guard traits.contains(trait) == applied, let family = font.familyName else { return nil }
+                if style == .italic {
+                    guard let attributes = font.fontDescriptor.object(forKey: .traits) as? [NSFontDescriptor.TraitKey: Any],
+                          let weight = attributes[.weight] as? NSNumber, weight.doubleValue.isFinite else { return nil }
+                    info["weight"] = weight
+                }
                 info.removeValue(forKey: "AXFontName")
                 info.removeValue(forKey: "AXVisibleName")
                 info["family"] = family
@@ -136,6 +141,7 @@ struct TextEditReplacement {
               !ActionRisk.disguised(value) else { return nil }
         let result = NSMutableAttributedString(attributedString: before)
         result.replaceCharacters(in: range, with: NSAttributedString(string: value, attributes: attrs))
+        guard result.string.utf8.count <= TextEditSelection.documentByteLimit else { return nil }
         expected = result
     }
 

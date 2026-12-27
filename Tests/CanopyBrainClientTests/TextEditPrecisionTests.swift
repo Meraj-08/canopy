@@ -33,6 +33,33 @@ struct TextEditPrecisionTests {
         return value
     }
 
+    @Test func quotedReplacementSeparators() throws {
+        for (request, value) in [
+            (#"replace "Tea" with "Coffee with milk" in the selection"#, "Coffee with milk"),
+            (#"चयन में "Tea" को "दूध को गर्म करो" से बदलो"#, "दूध को गर्म करो"),
+            (#"selection mein Tea ko "doodh ko garam karo" se badlo"#, "doodh ko garam karo")
+        ] {
+            let fields = ["operation": "replace_selection", "item": "Tea", "payload": value]
+            let args = try JSONDecoder().decode(DesktopAction.Arguments.self, from: JSONEncoder().encode(fields))
+            #expect(EverydayIntent.checked(signed: args, local: request) == .replaceSelection("Tea", value))
+            #expect(EverydayIntent.checked(signed: args, local: request.replacingOccurrences(of: "Tea", with: "tea")) == nil)
+        }
+    }
+
+    @Test func predictedDocumentMustFitReadback() {
+        let before = sample(text: "X\nTea" + String(repeating: "a", count: 262144 - 5))
+        let fits = TextEditReplacement(before, range, "Tea", "च") != nil
+        let tooLarge = TextEditReplacement(before, range, "Tea", "Coffee") != nil
+        #expect(fits)
+        #expect(!tooLarge)
+    }
+
+    @Test func italicPreservesWeight() throws {
+        let proof = try #require(ParagraphBoldProof(before: sample("HelveticaNeue-Light"), range: range, style: .italic))
+        #expect(proof.matches(sample("HelveticaNeue-LightItalic")))
+        #expect(!proof.matches(sample("HelveticaNeue-Italic")))
+    }
+
     @Test func exactStyleOnly() throws {
         for style: TextEditStyle in [.italic, .underline, .headingSize] {
             func changed(_ span: NSRange) -> NSMutableAttributedString {

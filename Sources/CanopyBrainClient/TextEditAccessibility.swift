@@ -2,6 +2,8 @@ import AppKit
 import ApplicationServices
 
 struct TextEditSelection {
+    static let documentByteLimit = 262144
+
     let range: NSRange
     let text: String
 
@@ -68,7 +70,8 @@ extension EverydayAccessibility {
                   window.string(kAXTitleAttribute).utf8.elementsEqual(title.utf8),
                   window.paragraphReference?.utf8.elementsEqual(document.utf8) == true,
                   editor.element(kAXWindowAttribute) == window, root.element(kAXFocusedUIElementAttribute) == editor,
-                  richDocument() == rich, let text = editor.editorText, text.utf8.count <= 262144 else { return nil }
+                  richDocument() == rich, let text = editor.editorText,
+                  text.utf8.count <= TextEditSelection.documentByteLimit else { return nil }
             return editor.paragraphContents(text)
         }
 
