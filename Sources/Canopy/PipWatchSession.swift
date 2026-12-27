@@ -30,12 +30,12 @@ enum PipWatchSession {
         return eligible() ? eligible : nil
     }
 
-    static func install(pid: pid_t, changed: @escaping PipWatchFocus.Callback) -> PipWatchFocus.Callback? {
+    static func install(pid: pid_t, stopped: @escaping PipWatchEvents.Stop) -> PipWatchFocus.Callback? {
         // Standalone Watch has no Drive monitor. Never consume events or inspect characters.
         var escape: TimeInterval?
         let checkEscape: @MainActor (NSEvent) -> Void = { event in
             guard event.keyCode == 53, !event.isARepeat else { return }
-            if let last = escape, (0...1).contains(event.timestamp - last) { changed() }
+            if let last = escape, (0...1).contains(event.timestamp - last) { stopped(.unavailable) }
             escape = event.timestamp
         }
         let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -62,13 +62,15 @@ enum PipWatchSession {
                     guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                           app.processIdentifier == pid else { return }
                 }
-                MainActor.assumeIsolated { changed() }
+                MainActor.assumeIsolated {
+                    stopped(event == NSWorkspace.didTerminateApplicationNotification ? .appQuit : .unavailable)
+                }
             }
         }
         let distributed = DistributedNotificationCenter.default()
         let lock = distributed.addObserver(forName: Notification.Name("com.apple.screenIsLocked"),
                                            object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { changed() }
+            MainActor.assumeIsolated { stopped(.unavailable) }
         }
         return {
             NSEvent.removeMonitor(local)
@@ -84,24 +86,30 @@ enum PipWatchSession {
 enum PipWatchEvents {
     typealias Callback = PipWatchFocus.Callback
     typealias Install = @MainActor (pid_t, PipWatchHandle, @escaping Callback, @escaping Callback) -> Callback?
-    private static var handlers: [ObjectIdentifier: (Callback, Callback)] = [:]
+    typealias Stop = @MainActor @Sendable (PipWatchStop) -> Void
+    private static var handlers: [ObjectIdentifier: (Callback, Stop)] = [:]
 
     nonisolated static func revokes(_ name: CFString) -> Bool {
-        CFEqual(name, kAXUIElementDestroyedNotification as CFString)
-            || CFEqual(name, kAXWindowMiniaturizedNotification as CFString)
+        stopReason(name) != nil
     }
 
     private static let callback: AXObserverCallback = { observer, _, name, _ in
         let id = ObjectIdentifier(observer)
-        let lost = PipWatchEvents.revokes(name)
+        let reason = PipWatchEvents.stopReason(name)
         MainActor.assumeIsolated {
             guard let (wake, revoke) = PipWatchEvents.handlers[id] else { return }
-            if lost { revoke() } else { wake() }
+            if let reason { revoke(reason) } else { wake() }
         }
     }
 
+    nonisolated static func stopReason(_ name: CFString) -> PipWatchStop? {
+        if CFEqual(name, kAXUIElementDestroyedNotification as CFString) { return .windowClosed }
+        if CFEqual(name, kAXWindowMiniaturizedNotification as CFString) { return .windowMinimized }
+        return nil
+    }
+
     static func install(pid: pid_t, handle: PipWatchHandle, wake: @escaping Callback,
-                        revoke: @escaping Callback) -> Callback? {
+                        revoke: @escaping Stop) -> Callback? {
         guard let root = handle.lineage.first?.element else { return nil }
         var result: AXObserver?
         guard AXObserverCreate(pid, callback, &result) == .success, let observer = result else { return nil }
@@ -121,6 +129,7 @@ enum PipWatchEvents {
         subscribe(root, kAXWindowMiniaturizedNotification)
         subscribe(root, kAXMovedNotification)
         subscribe(root, kAXResizedNotification)
+        if CFEqual(root, handle.element) { subscribe(root, kAXLayoutChangedNotification) }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         return {
             handlers[id] = nil

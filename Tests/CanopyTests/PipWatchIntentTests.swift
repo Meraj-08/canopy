@@ -3,6 +3,35 @@ import Testing
 
 struct PipWatchIntentTests {
     @Test(arguments: [
+        ("Tell me when this says Approved", "Approved", PipWatchLanguage.english),
+        ("Let me know when the status says “Ready, set.”", "Ready, set.", .english),
+        ("Watch for “Ready for review”", "Ready for review", .english),
+        ("jab status Done ho jaye to batana", "Done", .hinglish),
+        ("जब यह पूरा हो जाए तो बताना", "पूरा", .hindi),
+    ])
+    @MainActor
+    func namedStatusRequestsReachTheConsentPicker(text: String, label: String, language: PipWatchLanguage) {
+        #expect(LiveSessionController.WatchSubmission.classify(text, mode: .background, enabled: true)
+                == .offer(.export, .named(label), language))
+        #expect(PipWatchIntent.reviewed(text, enabled: false) == nil)
+    }
+
+    @Test(arguments: [
+        "Tell me when this says",
+        "Tell me when the other window says Approved",
+        "Tell me when this says Approved or Ready",
+        "Tell me when this says “Approved” and “Ready”",
+        "Tell me when this says Approved, then send that to the team",
+        "jab status ho jaye to batana",
+        "जब यह हो जाए तो बताना",
+    ])
+    @MainActor
+    func unclearNamedWatchRequestsAskForTextAndWindow(text: String) {
+        guard case .explain = LiveSessionController.WatchSubmission.classify(text, mode: .background, enabled: true)
+        else { Issue.record("Expected a clarification for \(text)"); return }
+    }
+
+    @Test(arguments: [
         ("Tell me when the upload finishes", PipWatchIntent.propose(.upload, .completionOrFailure, .english)),
         ("जब अपलोड पूरा हो जाए तो बताना", .propose(.upload, .completionOrFailure, .hindi)),
         ("jab upload complete ho jaye toh bata dena", .propose(.upload, .completionOrFailure, .hinglish)),

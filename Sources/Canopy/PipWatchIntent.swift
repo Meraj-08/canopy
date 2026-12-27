@@ -2,6 +2,7 @@ import Foundation
 
 enum PipWatchIntent: Equatable, Sendable {
     case propose(PipWatchKind, PipWatchNotification, PipWatchLanguage)
+    case clarifyText(PipWatchLanguage)
     case clarify
     case stopWatching
     case globalStop
@@ -49,7 +50,56 @@ enum PipWatchIntent: Equatable, Sendable {
                 return .propose(kind, outcome, .hinglish)
             }
         }
+        if let named = namedStatus(text) { return named }
         return needsClarification(phrase) ? .clarify : nil
+    }
+
+    private static func namedStatus(_ text: String) -> Self? {
+        let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(
+            of: #"^(?:pip,\s*)?(?:please\s+)?"#, with: "", options: [.regularExpression, .caseInsensitive]
+        )
+        let forms: [(PipWatchLanguage, String, String, String)] = [
+            (.english, #"^watch for(?: the text)?(?:\s+|$)"#, "", ""),
+            (.english,
+             #"^(?:tell me|let me know|notify me)\s+(?:when|if)\s+"#,
+             #"(?:this(?: window)?|the window|it|(?:the )?status)\s+(?:says|reads|shows)(?:\s+|$)"#, ""),
+            (.hinglish, #"^(?:jab|agar)\s+"#, #"(?:(?:yeh?|is window|(?:the )?status)\s+)"#,
+             #"\s+ho\s+jaa?ye\s+toh?\s+(?:mujhe\s+)?(?:batana|bata dena)"#),
+            (.hindi, #"^(?:जब|अगर|यदि)\s+"#, #"(?:यह|ये|इस विंडो में|स्थिति|स्टेटस)\s+"#,
+             #"\s+हो\s+जाए\s+तो\s+(?:मुझे\s+)?(?:बताना|बताओ)"#)
+        ]
+        for (language, lead, subject, reply) in forms {
+            let pattern = lead + subject + #"(.*?)"# + reply + #"[.!।]?$"#
+            if let expression = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+               let match = expression.firstMatch(in: phrase, range: NSRange(phrase.startIndex..., in: phrase)),
+               let range = Range(match.range(at: 1), in: phrase) {
+                if let label = exactText(String(phrase[range])) { return .propose(.export, .named(label), language) }
+                return .clarifyText(language)
+            }
+            // Recognize a named Watch request with an unclear subject or label.
+            let cue = language == .english ? #".*(?:\b(?:says|reads|shows)\b|\b(?:this|it)\s+is\b)"#
+                : #"(?:status|स्थिति|स्टेटस|yeh?|यह|ये)\b"#
+            if phrase.range(of: lead + cue, options: [.regularExpression, .caseInsensitive]) != nil {
+                return .clarifyText(language)
+            }
+        }
+        return nil
+    }
+
+    private static func exactText(_ text: String) -> String? {
+        let label = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quotes: [Character: Character] = ["\"": "\"", "“": "”", "'": "'", "‘": "’"]
+        if let first = label.first, let end = quotes[first], label.last == end, label.count > 2 {
+            let literal = label.dropFirst().dropLast()
+            guard !literal.contains(first), !literal.contains(end) else { return nil }
+            return PipWatchReader.wholeLabel(String(literal))
+        }
+        // Quotes distinguish literal punctuation or conjunctions from a second condition or action.
+        guard label.range(of: #"[,;.!?।"'“”‘’]|\b(?:and|or|then|anything|something|aur|ya|phir|instead|while)\b|(?:और|या|फिर)\s|^(?:this|that)\s"#,
+                          options: [.regularExpression, .caseInsensitive]) == nil,
+              !["this", "that", "it", "the text", "the label", "यह", "वह", "वही", "yeh"].contains(label.lowercased())
+        else { return nil }
+        return PipWatchReader.wholeLabel(label)
     }
 
     private static func englishOutcome(_ phrase: String, job: String) -> PipWatchNotification? {
