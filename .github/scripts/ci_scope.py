@@ -81,6 +81,7 @@ RULES = (
     ("Sources/Canopy/Onboarding/OnboardingState.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/Canopy/ConversationHistoryFile.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/Canopy/TaskProgressNote.swift", ("python", "macos", MACOS_INSTALLER)),
+    ("Sources/Canopy/AnswerProvenance.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/Canopy/ConversationStore.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/Canopy/ConversationMemory.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/Canopy/ConversationTurn.swift", ("python", "macos", MACOS_INSTALLER)),
@@ -155,6 +156,9 @@ def for_pull_request(files):
     for path in files:
         for job in rule_for(path):
             reasons.setdefault(job, path)
+    if ({"macos", BRIDGE} & reasons.keys()) and ({"rust", "windows"} & reasons.keys()):
+        for stage in MACOS_STAGES:
+            reasons.setdefault(stage, "mixed macOS and Rust changes")
     if "macos" in reasons:
         reasons.pop(BRIDGE, None)
     return reasons
@@ -221,6 +225,12 @@ def choose(event, env):
     return dict.fromkeys(ALL, f"{event} runs everything")
 
 
+def safe_macos_filter(value):
+    """Only the audited bridge filter may narrow Swift tests; doubt is full."""
+    expected = "|".join(BRIDGE_TESTS)
+    return expected if value == expected else ""
+
+
 def outputs(reasons):
     bridge = BRIDGE in reasons and "macos" not in reasons
     result = {job: "true" if job in reasons else "false" for job in ALL}
@@ -230,7 +240,7 @@ def outputs(reasons):
     scoped = PR_SCOPED in reasons
     result["macos_protocol"] = "true" if macos and (not scoped or MACOS_PROTOCOL in reasons) else "false"
     result["macos_installer"] = "true" if macos and (not scoped or MACOS_INSTALLER in reasons) else "false"
-    result["macos_filter"] = "|".join(BRIDGE_TESTS) if bridge else ""
+    result["macos_filter"] = safe_macos_filter("|".join(BRIDGE_TESTS) if bridge else "")
     return result
 
 

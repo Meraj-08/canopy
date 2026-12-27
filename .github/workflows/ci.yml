@@ -143,14 +143,19 @@ jobs:
         env:
           PYTHONPATH: brain/src
           FILTER: ${{ needs.changes.outputs.macos_filter }}
+          EXPECTED_FILTER: AssistantDispatchTests|SharingSessionTests|LiveSessionRuntimeTests|ContinuousVisionTests|ContinuousVisionSessionTests
         run: |
           export CANOPY_TEST_BRAIN_PYTHON="$(python3 -c 'import sys; print(sys.executable)')"
-          swift test -j 1 --no-parallel ${FILTER:+--filter "$FILTER"}
+          if [[ -n "$FILTER" && "$FILTER" != "$EXPECTED_FILTER" ]]; then
+            echo "::warning title=Invalid Swift test filter::Running the full suite instead"
+            FILTER=""
+          fi
+          swift test --no-parallel ${FILTER:+--filter "$FILTER"}
       - name: Verify Swift and Python action signatures and missing-evidence handling
         if: ${{ needs.changes.outputs.macos_protocol != 'false' }}
         run: python3 scripts/smoke-live.py --protocol-only
       - name: Build Canopy macOS product
-        run: swift build -j 1 --product Canopy
+        run: swift build --product Canopy
       - name: Verify offline installer and upgrade readiness
         if: ${{ needs.changes.outputs.macos_installer != 'false' }}
         run: python3 scripts/installer_readiness.py

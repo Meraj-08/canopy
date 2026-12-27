@@ -11,7 +11,7 @@ import ci_scope
 from ci_readiness import JOBS as REPORTED_JOBS
 from ci_scope import (ALL, BRIDGE, BRIDGE_TESTS, BRIDGE_TEST_SUPPORT, JOBS, MACOS_INSTALLER, MACOS_PROTOCOL,
                       PR_SCOPED, choose, files_between, for_main, for_pull_request, last_passes, on_main, outputs,
-                      pull_request_files, rule_for, summary)
+                      pull_request_files, rule_for, safe_macos_filter, summary)
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -68,9 +68,19 @@ class PullRequestRuleTests(unittest.TestCase):
         self.assertEqual(selected("Sources/CanopyBrainClient/BrainConnection.swift")["macos_protocol"], "true")
         self.assertEqual(selected("protocol/secret-text-v1.json")["macos_protocol"], "true")
         self.assertEqual(selected("Sources/Canopy/ConversationStore.swift")["macos_installer"], "true")
+        self.assertEqual(selected("Sources/Canopy/AnswerProvenance.swift")["macos_installer"], "true")
         self.assertEqual(selected("Resources/Canopy.entitlements")["macos_installer"], "true")
         mixed = selected("Sources/Canopy/WorkspaceView.swift", "scripts/bundle.sh")
         self.assertEqual((mixed["macos_protocol"], mixed["macos_installer"]), ("false", "true"))
+        cross_platform = selected("Sources/Canopy/WorkspaceView.swift", "clients/windows/src/main.rs")
+        self.assertEqual((cross_platform["macos_protocol"], cross_platform["macos_installer"]),
+                         ("true", "true"))
+
+    def test_only_the_canonical_bridge_filter_can_narrow_swift(self):
+        expected = "|".join(BRIDGE_TESTS)
+        self.assertEqual(safe_macos_filter(expected), expected)
+        for value in ("", "BridgeTests", expected + "|NoTests", "-NoTests", None):
+            self.assertEqual(safe_macos_filter(value), "", value)
 
     def test_unknown_and_non_pr_runs_are_fail_safe_full(self):
         for label, decision in (
@@ -110,6 +120,7 @@ class PullRequestRuleTests(unittest.TestCase):
                    "Sources/Canopy/Session/LiveSessionController+Execution.swift",
                    "Sources/Canopy/Session/LiveSessionController+Lifecycle.swift",
                    "Sources/Canopy/Session/LiveSessionController+LocalMemory.swift",
+                   "Sources/Canopy/Session/LiveSessionController+LocalTaskSearch.swift",
                    "Tests/CanopyTests/AnswerProvenanceSessionTests.swift",
                    "Tests/CanopyTests/AnswerProvenanceTests.swift", "scripts/bundle-install-upgrade-test.sh"],
                   ("false", "true")),
@@ -250,8 +261,11 @@ class RepositoryGuardTests(unittest.TestCase):
             self.assertIn(f"      {key}: ${{{{ steps.scope.outputs.{key} }}}}\n", jobs["changes"])
         self.assertIn("if: ${{ needs.changes.outputs.macos_protocol != 'false' }}", jobs["macos-swift6"])
         self.assertIn("if: ${{ needs.changes.outputs.macos_installer != 'false' }}", jobs["macos-swift6"])
-        self.assertIn("swift test -j 1 --no-parallel", jobs["macos-swift6"])
-        self.assertIn("swift build -j 1 --product Canopy", jobs["macos-swift6"])
+        self.assertIn(f"EXPECTED_FILTER: {'|'.join(BRIDGE_TESTS)}", jobs["macos-swift6"])
+        self.assertIn('[[ -n "$FILTER" && "$FILTER" != "$EXPECTED_FILTER" ]]', jobs["macos-swift6"])
+        self.assertIn("swift test --no-parallel", jobs["macos-swift6"])
+        self.assertIn("swift build --product Canopy", jobs["macos-swift6"])
+        self.assertNotIn("-j 1", jobs["macos-swift6"])
         self.assertNotIn("continue-on-error", CI)
 
 
