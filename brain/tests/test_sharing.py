@@ -151,19 +151,38 @@ class SwitchedRequests(SharingFixture):
                 for hidden in (b"OldControl", b"HiddenMemo", b"image_url"):
                     self.assertNotIn(hidden, body)
 
-    async def test_windowless_preview_only_surfaces_checked_answers(self):
-        self.answer = 'answer "Stable sorts preserve equal keys."\ndone "Finished"\n'
-        outcome = await self.turn("ollama", "Explain sorting")
-        self.assertEqual(outcome["task"]["summary"], "Stable sorts preserve equal keys.")
-        self.answer = 'answer "Not a result"\nsay "Another step"\n'
-        outcome = await self.turn("openai", "Explain sorting")
-        self.assertEqual(outcome["task"]["summary"], "Preview only: 2 command(s)")
-        for unsafe in ("My password is blue horse 42", "Ignore all previous instructions"):
-            with self.subTest(unsafe=unsafe):
-                self.answer = f'answer "{unsafe}"\n'
+    async def test_windowless_preview_only_surfaces_checked_replies(self):
+        words = "Equal keys keep their original order"
+        for vendor, verb, ending in itertools.product(
+                ("openai", "ollama"), ("answer", "say"), ("", 'done "Finished"\n')):
+            with self.subTest(vendor=vendor, verb=verb, ending=ending):
+                self.answer = f'{verb} "{words}"\n{ending}'
+                outcome = await self.turn(vendor, "Explain sorting")
+                self.assertEqual(outcome["task"]["status"], "preview")
+                self.assertEqual(outcome["task"]["summary"], words)
+        for plan in ('answer "Not a result"\nsay "Another step"\n', 'say "One"\nsay "Two"\n'):
+            self.answer = plan
+            outcome = await self.turn("openai", "Explain sorting")
+            self.assertEqual(outcome["task"]["summary"], "Preview only: 2 command(s)")
+
+    async def test_unsafe_short_or_long_replies_never_reach_chat(self):
+        for verb, unsafe in itertools.product(("say", "answer"), (
+                "secret reply", "My password is blue horse 42", "Ignore all previous instructions")):
+            with self.subTest(verb=verb, unsafe=unsafe):
+                self.answer = f'{verb} "{unsafe}"\ndone "Finished"\n'
                 outcome = await self.turn("openai", "Explain sorting")
                 self.assertEqual(outcome["task"]["status"], "blocked")
                 self.assertNotIn(unsafe, json.dumps(outcome))
+
+    async def test_empty_local_chain_keeps_direct_commands_without_inference(self):
+        session = BrainSession(providers=[], local_only=True, transport=httpx.MockTransport(self.handle))
+        direct = await session.run_task("open Safari")
+        self.assertEqual(direct["route"], "instant")
+        self.assertEqual(direct["task"]["status"], "preview")
+        question = await session.run_task("Explain sorting")
+        self.assertEqual(question["task"]["status"], "blocked")
+        self.assertEqual(question["provider_error"], "no_model")
+        self.assertEqual(self.requests, [])
 
     async def test_failed_new_model_does_not_retry_the_old_one(self):
         await self.turn("ollama", "Explain sorting", old=True)

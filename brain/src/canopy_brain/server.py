@@ -1102,7 +1102,7 @@ class BrainSession:
             value = cmd.args.get("value") or cmd.args.get("text") or cmd.args.get("markdown") or ""
             if self.privacy.scrub_area(value)[1]:
                 return dict(ok=False, status="blocked", reason="Pip withheld private text.")
-            if cmd.kind == CommandKind.ANSWER and (
+            if cmd.kind in (CommandKind.SAY, CommandKind.ANSWER) and (
                     self.privacy.scrub_request(value)[1] or PromptInjectionGuard().quarantine(value)[1]):
                 return dict(ok=False, status="blocked", reason="Pip withheld an unsafe answer.")
         scroll_target, scroll_scope = self._scroll_target(), self.scope_id
@@ -2063,7 +2063,6 @@ class BrainSession:
                           and not (self.target_app or self.active_app or self.elements or self.screen_authorized
                                    or self.latest_frame_jpeg or notes))
             only_reply = len(commands) == 1 or (windowless and len(commands) == 2
-                                                and commands[0].kind == CommandKind.ANSWER
                                                 and commands[1].kind == CommandKind.DONE)
             reply = (commands[0] if only_reply and commands[0].kind in
                      (CommandKind.SAY, CommandKind.ANSWER) and commands[0].element_ref is None

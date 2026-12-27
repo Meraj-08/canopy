@@ -72,9 +72,8 @@ extension LiveSessionController {
     var routeRefusal: String? {
         let routes = plannerRoutes
         let selected = routes.route(pairedRequest: external)
-        let onlinePrimary = selected.first.map { !Preferences.PlannerRoutes.local($0) } ?? false
         if !routes.confirmed && selected.contains(where: { !Preferences.PlannerRoutes.local($0) }),
-           external || !plannerLocalOnly || onlinePrimary {
+           external || !plannerLocalOnly {
             return "Confirm the online companies in Settings before using this model."
         }
         return nil

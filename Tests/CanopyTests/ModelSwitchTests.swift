@@ -97,6 +97,27 @@ struct ModelSwitchTests {
         }
     }
 
+    @Test func pausedHostedModelStillAllowsLocalCommandsButCannotResend() throws {
+        try fixture { session in
+            try submit(session)
+            session.selectPlannerModel(hosted)
+            let online = try #require(session.onlineConfirmation)
+            try #require(session.confirmOnline(online))
+            try #require(session.setSharing(.text, company: "OpenAI", enabled: true))
+            let shown = try #require(session.modelSwitchReview)
+
+            try #require(session.preferences.update { $0.localOnly = true })
+            #expect(session.preferredPlannerModel == hosted && session.needsOnlineConfirmation)
+            #expect(session.modelSwitchReview == nil && !session.sendModelSwitchReview(shown))
+            let selected = session.plannerRoutes.route(pairedRequest: false)
+            #expect(selected == [hosted.providerSpec])
+            #expect(session.permittedChain(selected.joined(separator: ",")).isEmpty)
+            session.draft.editorText.wrappedValue = "open Safari"
+            try #require(session.submitDraft())
+            #expect(session.activeMode == .dryRun && session.activeRequest == "open Safari")
+        }
+    }
+
     @Test func subscriptionNeedsPlanAccessAfterConfirmingANewCompany() throws {
         try fixture { session in
             let codex = PlannerModelSelection(routeID: "codex-app-server", modelID: "chat")
