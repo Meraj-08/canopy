@@ -76,6 +76,8 @@ final class LiveSessionController: ObservableObject {
     var requestedVoice: VoiceRoute?
     @Published var voiceDraftReview = VoiceDraftReview()
     @Published var livePartialTranscript = ""
+    @Published var streamingReply: String?
+    var replyTurn: ReplyTurn?
     let preliminarySpeech = PreliminarySpeechCoordinator(clock: ResponseTiming.uptimeMs)
     var voiceDraftBinding: VoiceDraftBinding?
     var removeVoiceDraftFocus: (() -> Void)?
@@ -317,13 +319,16 @@ final class LiveSessionController: ObservableObject {
             companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
             return false
         }
+        clearStreamingReply()
         if liveVoice { beginSharingForTask() }
+        else if !transientReply { replyTurn = ReplyTurn() }
         responseTiming.begin(at: arrivedMs)
         return true
     }
 
     func finishTurn(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false,
                     notifyProductionE2E: Bool = true) {
+        clearStreamingReply()
         let productionTurnID = currentTurn?.entryID
         if agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
             agentCursor.dismiss(.hidden)

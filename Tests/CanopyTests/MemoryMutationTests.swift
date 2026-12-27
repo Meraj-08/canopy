@@ -211,6 +211,26 @@ struct MemoryMutationTests {
         #expect(store.selectedMemory.compactMap(\.fact) == [original, original.uppercased()])
     }
 
+    @Test func capabilityQuestionsReplacePreviewsAndInvalidateConfirmation() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store, foreground: { Issue.record("Unexpected desktop lookup"); return nil })
+        for (question, answer) in [("Can you remember things?", "never grant permission"),
+                                   ("Where are my memories saved?", "locally on this Mac"),
+                                   ("Are you listening?", "not listening")] {
+            try #require(type(forget, in: session))
+            let confirmation = try #require(session.memoryMutationPreview?.confirmation)
+            #expect(session.requiresLocalMemoryReply(question))
+            try #require(type(question, in: session))
+            #expect(session.statusLine.contains(answer) && !session.statusLine.contains(original))
+            #expect(session.memoryMutationPreview == nil && session.memoryMutationExpiry == nil)
+            #expect(!type(confirmation, in: session))
+            #expect(session.currentTurn == nil && session.grant == nil && session.connection == nil)
+        }
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+        #expect(store.selectedConversation?.entries.count == 1)
+    }
+
     @Test func scopeChangeCancellationAndInterveningRequestsConsumeConfirmation() throws {
         let store = ConversationStore(inMemory: true)
         try remember(original, in: store)
