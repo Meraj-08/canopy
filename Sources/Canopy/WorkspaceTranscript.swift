@@ -4,6 +4,8 @@ import SwiftUI
 private final class TranscriptPosition: ObservableObject {
     @Published var atEnd = true
     @Published var viewportHeight: CGFloat = 0
+    @Published var showsEarlierTurns = false
+    var pendingSource: UUID?
 }
 
 private struct TranscriptEndVisible: PreferenceKey {
@@ -13,7 +15,7 @@ private struct TranscriptEndVisible: PreferenceKey {
 
 struct WorkspaceTranscript: View {
     @ObservedObject var session: LiveSessionController
-    let conversation: Conversation?
+    @ObservedObject var store: ConversationStore
     let scrollRequest: UUID
     let scrollEntry: UUID?
     let stageDraft: (String) -> Void
@@ -23,8 +25,8 @@ struct WorkspaceTranscript: View {
     @StateObject private var position = TranscriptPosition()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var entries: [ConversationEntry] { conversation?.entries ?? [] }
     private var end: String { "canopy-workspace-end" }
+    private var earlierTurns: String { "canopy-workspace-earlier-turns" }
 
     private var stopAction: (() -> Void)? {
         guard session.isRunning || session.liveEnabled else { return nil }
@@ -37,7 +39,10 @@ struct WorkspaceTranscript: View {
     }
 
     var body: some View {
-        if entries.isEmpty {
+        let allEntries = store.selectedConversation?.entries ?? []
+        let summary = ConversationSummary.read(from: store)
+        let visibleEntries = position.showsEarlierTurns ? allEntries : Array(allEntries.dropFirst(summary?.compactedCount ?? 0))
+        if visibleEntries.isEmpty {
             ScrollView {
                 emptyState
                     .frame(maxWidth: 620)
@@ -49,8 +54,21 @@ struct WorkspaceTranscript: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 15) {
-                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                            if index > 0, WorkspaceMessageGrouping.startsNewGroup(at: entry.createdAt, after: entries[index - 1].updatedAt) {
+                        if let summary {
+                            WorkspaceConversationSummary(summary: summary, expanded: position.showsEarlierTurns) { source in
+                                guard let current = ConversationSummary.read(from: store),
+                                      current.conversationID == summary.conversationID,
+                                      current.sections.contains(where: { $0.items.contains { $0.id == source } })
+                                else { return }
+                                reveal(proxy, source, visibleEntries: visibleEntries)
+                            } toggle: {
+                                position.showsEarlierTurns.toggle()
+                                if !position.showsEarlierTurns { proxy.scrollTo(earlierTurns, anchor: .top) }
+                            }
+                            .id(earlierTurns)
+                        }
+                        ForEach(Array(visibleEntries.enumerated()), id: \.element.id) { index, entry in
+                            if index > 0, WorkspaceMessageGrouping.startsNewGroup(at: entry.createdAt, after: visibleEntries[index - 1].updatedAt) {
                                 Text(entry.createdAt, format: .dateTime.month(.abbreviated).day().hour().minute())
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -105,10 +123,20 @@ struct WorkspaceTranscript: View {
                     }
                 }
                 .onPreferenceChange(TranscriptEndVisible.self) { position.atEnd = $0 }
-                .onAppear { jump(proxy, to: scrollEntry) }
-                .onChange(of: conversation?.id) { _, _ in jump(proxy, to: scrollEntry) }
-                .onChange(of: scrollRequest) { _, _ in jump(proxy, to: scrollEntry) }
-                .onChange(of: entries.last?.updatedAt) { _, _ in
+                .onAppear { reveal(proxy, scrollEntry, visibleEntries: visibleEntries) }
+                .onChange(of: scrollRequest) { _, _ in reveal(proxy, scrollEntry, visibleEntries: visibleEntries) }
+                .onChange(of: visibleEntries.first?.id) { _, _ in
+                    guard let source = position.pendingSource else { return }
+                    position.pendingSource = nil
+                    jump(proxy, to: visibleEntries.contains { $0.id == source } ? source : nil)
+                }
+                .onChange(of: summary?.conversationID) { _, current in
+                    if current == nil {
+                        position.pendingSource = nil
+                        position.showsEarlierTurns = false
+                    }
+                }
+                .onChange(of: visibleEntries.last?.updatedAt) { _, _ in
                     if position.atEnd { proxy.scrollTo(end, anchor: .bottom) }
                 }
             }
@@ -167,6 +195,20 @@ struct WorkspaceTranscript: View {
     private func jump(_ proxy: ScrollViewProxy, to id: UUID?) {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.24)) {
             if let id { proxy.scrollTo(id, anchor: .top) } else { proxy.scrollTo(end, anchor: .bottom) }
+        }
+    }
+
+    private func reveal(_ proxy: ScrollViewProxy, _ id: UUID?, visibleEntries: [ConversationEntry]) {
+        guard let id, store.selectedConversation?.entries.contains(where: { $0.id == id }) == true else {
+            position.pendingSource = nil
+            jump(proxy, to: nil)
+            return
+        }
+        if visibleEntries.contains(where: { $0.id == id }) {
+            jump(proxy, to: id)
+        } else {
+            position.pendingSource = id
+            position.showsEarlierTurns = true
         }
     }
 }
