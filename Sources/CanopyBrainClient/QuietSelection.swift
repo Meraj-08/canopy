@@ -154,7 +154,7 @@ struct SelectionReading<Handle: Hashable>: Equatable {
     /// All relevant containers must answer, even if both reads fail in the same way.
     private(set) var complete: Bool
 
-    init(complete: Bool = true) { self.complete = complete }
+    init(complete: Bool = true) { self.complete = complete; judged = complete }
 
     func matches(_ fresh: Self) -> Bool {
         complete && fresh.complete && self == fresh
@@ -198,19 +198,21 @@ struct SelectionReading<Handle: Hashable>: Equatable {
     private(set) var judged = true
 
     /// `selected` is nil when the list did not answer.
-    mutating func add(_ container: Handle, selected: [Handle]?, name: (Handle) -> String?) {
-        guard let selected else {
-            complete = false
-            judged = false
-            bindings.append(.init(container: container, items: []))
+    mutating func add(_ container: Handle, selected: [Handle]?,
+                      withinBudget: () -> Bool = { !Task.isCancelled }, name: (Handle) -> String?) {
+        guard complete, let selected, withinBudget() else {
+            self = .init(complete: false)
             return
         }
-        let items = selected.enumerated().map { index, item in
-            let name = index < Self.limit ? name(item) ?? "" : ""
-            let blank = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            return SelectionBinding<Handle>.Item(handle: item, name: blank ? "" : name)
+        var items: [SelectionBinding<Handle>.Item] = []
+        for (index, item) in selected.enumerated() {
+            guard withinBudget() else { self = .init(complete: false); return }
+            let value = index < Self.limit ? name(item) ?? "" : ""
+            guard withinBudget() else { self = .init(complete: false); return }
+            let blank = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if blank { judged = false }
+            items.append(.init(handle: item, name: blank ? "" : value))
         }
-        if items.contains(where: \.name.isEmpty) { judged = false }
         bindings.append(.init(container: container, items: items))
     }
 

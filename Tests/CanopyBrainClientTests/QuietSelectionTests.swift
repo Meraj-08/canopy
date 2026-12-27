@@ -121,6 +121,39 @@ struct QuietSelectionTests {
         return found
     }
 
+    @Test func stopSelectionReadsAtCancellationOrMissingList() async {
+        await Task { @MainActor in
+            var calls = 0
+            var reading = SelectionReading<Int>()
+            reading.add(1, selected: Array(0..<16)) { _ in
+                calls += 1
+                withUnsafeCurrentTask { $0?.cancel() }
+                return "Partial"
+            }
+            #expect(calls == 1)
+            #expect(!reading.complete && reading.repeatKey == nil && reading.summary == nil)
+        }.value
+        var missing = SelectionReading<Int>()
+        missing.add(1, selected: nil) { _ in nil }
+        missing.add(2, selected: [10]) { _ in Issue.record("Read after missing list"); return nil }
+    }
+
+    @Test func selectionDeadlineDiscardsPartialNamesAcrossLists() {
+        var reading = SelectionReading<Int>()
+        var available = true
+        var calls = 0
+        for list in 1...3 {
+            reading.add(list, selected: [1, 2], withinBudget: { available }) { _ in
+                calls += 1
+                if calls == 3 { available = false }
+                return "Partial"
+            }
+        }
+        #expect(calls == 3)
+        #expect(!reading.complete && !reading.matches(reading))
+        #expect(reading.summary == nil && reading.repeatKey == nil)
+    }
+
     @Test func onlyExplicitEmptySelectionCountsAsEmpty() {
         typealias Reading = SelectionReading<Int>
         #expect(Reading.selectedItems(role: "AXList") { _ in (.success, []) } == [])

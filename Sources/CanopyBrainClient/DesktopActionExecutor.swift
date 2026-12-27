@@ -1440,10 +1440,12 @@ public final class DesktopActionExecutor {
         return budget.available && scan.keeps(before, named: name)
     }
 
-    private func path(_ element: AXUIElement?, through ancestor: AXUIElement? = nil) -> [AXUIElement]? {
+    private func path(_ element: AXUIElement?, through ancestor: AXUIElement? = nil,
+                      budget: AXReadBudget = .init(deadline: nil)) -> [AXUIElement]? {
         var current = element
         var chain: [AXUIElement] = []
         while let node = current, chain.count < AXAncestry.limit, !chain.contains(node) {
+            guard budget.available else { return nil }
             AXUIElementSetMessagingTimeout(node, 0.04)
             chain.append(node)
             if node == ancestor { return chain }
@@ -3280,7 +3282,7 @@ public final class DesktopActionExecutor {
         }
         let boundSelection = currentSelection(in: window)
         func selectionMatches() -> Bool {
-            boundSelection.matches(currentSelection(in: window))
+            boundSelection.complete && boundSelection.matches(currentSelection(in: window))
         }
         // A lease is the user's own answer to these exact words, so it needs no second question.
         func reviewed() -> ActionRisk { lease == nil ? boundSelection.review(risk()) : risk() }
@@ -3522,26 +3524,43 @@ public final class DesktopActionExecutor {
         guard scanStatus == .complete, layerStatus == .complete, self.window == window else {
             return .init(complete: false)
         }
+        // One deadline covers the entire reading, including all row descendants.
+        let budget = AXReadBudget(deadline: .now + .milliseconds(250))
+        let source = budget.limiting(reader(.window()))
+        func sensitive(_ node: AXUIElement, role: String) -> Bool {
+            AXTreeCrawler.isSecureField(role: role, subrole: source.text(node, kAXSubroleAttribute),
+                                         title: source.text(node, kAXTitleAttribute),
+                                         descriptionText: source.text(node, kAXDescriptionAttribute))
+        }
         var reading = SelectionReading<AXUIElement>()
         for container in selectionContainers {
-            let role = container.string(kAXRoleAttribute)
-            guard AXFormRank.collections.contains(role),
+            let role = source.role(container)
+            guard budget.available, AXFormRank.collections.contains(role),
                   container.element(kAXWindowAttribute) == window,
-                  path(container, through: activeLayer ?? window) != nil else { return .init(complete: false) }
-            let hidden = container.sensitive
+                  path(container, through: activeLayer ?? window, budget: budget) != nil else {
+                return .init(complete: false)
+            }
             let items = SelectionReading<AXUIElement>.selectedItems(role: role) { key in
+                guard budget.available else { return (.cannotComplete, nil) }
                 var value: CFTypeRef?
                 let status = AXUIElementCopyAttributeValue(container, key as CFString, &value)
                 return (status, value as? [AXUIElement])
             }
-            reading.add(container, selected: items) { item in
-                guard !hidden, !item.sensitive else { return nil }
-                let name = currentName(item, role: item.string(kAXRoleAttribute))
-                guard name.isEmpty, path(focused, through: window)?.contains(item) == true else { return name }
+            guard let items, budget.available else { return .init(complete: false) }
+            let hidden = !items.isEmpty && sensitive(container, role: role)
+            reading.add(container, selected: items, withinBudget: { budget.available }) { item in
+                guard !hidden else { return nil }
+                let itemRole = source.role(item)
+                guard !sensitive(item, role: itemRole) else { return nil }
+                let name = itemRole == kAXRowRole
+                    ? AXScreenReading.name(of: item, focused: focused, reader: source) ?? ""
+                    : source.rawLabel(item)
+                guard name.isEmpty, path(focused, through: window, budget: budget)?.contains(item) == true else { return name }
                 return "item being edited" // The focused field already identifies it.
             }
+            guard reading.complete else { return reading }
         }
-        return reading
+        return budget.available ? reading : .init(complete: false)
     }
 
     private func consumeListGrant(action: DesktopAction, target: NSRunningApplication, bundle: String,
@@ -3804,7 +3823,7 @@ public final class DesktopActionExecutor {
             ? Self.previewPageNumber(in: window) : nil
         let boundSelection = currentSelection(in: window)
         func selectionMatches() -> Bool {
-            boundSelection.matches(currentSelection(in: window))
+            boundSelection.complete && boundSelection.matches(currentSelection(in: window))
         }
         func reviewed() -> ActionRisk { boundSelection.review(risk()) }
         let stepRisk = reviewed()
@@ -4095,7 +4114,7 @@ public final class DesktopActionExecutor {
             recipients: mailRecipients(in: context.window))
         let boundSelection = currentSelection(in: context.window)
         func selectionMatches() -> Bool {
-            boundSelection.matches(currentSelection(in: context.window))
+            boundSelection.complete && boundSelection.matches(currentSelection(in: context.window))
         }
         func reviewed() -> ActionRisk { boundSelection.review(risk()) }
         let parent = parentTitles.isEmpty && QuietMenu.isNewFolder(seen) ? folder(shownIn: context.window) : nil
