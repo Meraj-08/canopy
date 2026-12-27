@@ -221,28 +221,18 @@ extension LiveSessionController {
             overlayController.clearGuidance(revision: revision)
 
         case .voiceObservation(let requestID, let admittedText):
-            discardVoiceDraft()
             guard let conn = connection, micEnabled, isLiveStreaming, !taskStarted else { return }
             do {
-                guard !isRunning, reserve(requestID, mode: activeMode) else {
-                    try await conn.replyToVoiceQuery(requestID, observation: nil)
+                guard let route = confirmedVoice, voiceChoice.liveRoute(recording: route.recording) == route,
+                      beginLiveVoiceTurn(requestID: requestID, on: conn) else {
+                    if connection === conn {
+                        emergencyStop(reason: "Voice request expired. Check the target and start listening again.")
+                    }
                     return
                 }
-                guard beginTurn(goal: "", target: boundTarget, mode: activeMode, liveVoice: true) else {
-                    release(stopped: true)
-                    try await conn.replyToVoiceQuery(requestID, observation: nil)
-                    return
-                }
-                replyTurn = ReplyTurn(id: requestID)
-                isRunning = true
                 if let turnID = currentTurn?.entryID {
                     productionE2EObserver?(.admittedVoice(turnID: turnID, text: admittedText))
                 }
-                progressConversation = conversations.selectedID
-                progressPrivate = conversations.isPrivate
-                beginHandoffProgress(goal: "", mode: activeMode)
-                statusLine = "Checking voice target…"
-                companion.transition(to: .thinking, text: statusLine)
                 try await observeTarget(on: conn, target: boundTarget, voiceQuery: requestID)
             } catch {
                 if connection === conn, correctionPhase == .idle {
@@ -323,13 +313,18 @@ extension LiveSessionController {
             let finalSteps = taskSteps
             taskSteps = []
             guard isRunning else {
-                if status == "stopped" { authority?.finishInterruption() }
+                if status == "stopped" {
+                    authority?.finishInterruption()
+                    if micEnabled { return emergencyStop(reason: "Voice stopped") }
+                }
                 if ["stopped", "completed", "verified", "failed", "refused", "blocked", "cancelled"].contains(status),
                    agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
                     agentCursor.dismiss(status == "stopped" ? .stopped : .hidden)
                 }
                 return
             }
+            let hasPendingSteps = finalSteps.contains { !$0.done && $0.state != "verified" }
+            let closeRecording = micEnabled && !canKeepListening(after: status, pendingSteps: hasPendingSteps)
             let queuedStep = backgroundSchedule.current
             let verifiedQueueTurn = queuedStep != nil && taskStarted && ["completed", "verified"].contains(status) &&
                 currentTurn?.hasVerifiedAction == true && currentTurn?.usedAppNotes == false &&
@@ -365,7 +360,7 @@ extension LiveSessionController {
             let productionTurnID = currentTurn?.entryID
             finishTurn(outcome, summary: message, unresolved: unresolved, notifyProductionE2E: false)
             applyResult(event, status: status, summary: message, unresolved: unresolved,
-                        hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" },
+                        hasPendingSteps: hasPendingSteps,
                         notesActionVerified: notesActionVerified)
             if let productionTurnID {
                 productionE2EObserver?(.taskEnded(
@@ -384,6 +379,14 @@ extension LiveSessionController {
             statusLine = unresolved ? "A desktop change may have occurred. Check the target before trying again." : message
             isRunning = false
             taskView.canUndo = canRequestUndo
+            if closeRecording {
+                return emergencyStop(reason: statusLine, interrupted: true)
+            }
+            if isLiveStreaming {
+                livePartialTranscript = ""
+                preliminarySpeech.reset()
+                responseTiming.finishSpeechUtterance()
+            }
             if unresolved {
                 companion.finishTask(status: "unverified", text: statusLine, listening: isLiveStreaming)
             } else if case .instantReply = event {

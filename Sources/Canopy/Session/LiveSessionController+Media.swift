@@ -11,10 +11,10 @@ import SwiftUI
 
 extension LiveSessionController {
     func setMicrophoneEnabled(_ enabled: Bool) {
-        guard !backgroundSchedule.running else { return }
         guard enabled != micEnabled else { return }
         guard enabled else { return emergencyStop(reason: "Microphone stopped") }
-        guard hudVisible != false, !reviewedVoice.isActive, correctionPhase == .idle else { return }
+        guard !backgroundSchedule.running, hudVisible != false, !reviewedVoice.isActive,
+              draft.pendingTranscript == nil, correctionPhase == .idle else { return }
         let joiningTask = isRunning
         if joiningTask {
             guard taskStarted, !external, lesson == nil, boundTarget != nil, connection != nil else { return }
@@ -232,7 +232,7 @@ extension LiveSessionController {
                     } else {
                         self.expireVoiceDraft(now: .now)
                     }
-                    guard self.lastAudio.duration(to: .now) < .seconds(3),
+                    guard self.liveAudioIsCurrent(),
                           self.voiceChoice.liveRoute(recording: route.recording) == route else {
                         self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
                         return
@@ -246,6 +246,12 @@ extension LiveSessionController {
                               current == self.mediaGeneration else { return }
                         guard self.inputMonitor.isCurrent else {
                             self.emergencyStop(reason: VoiceInputDeviceMonitor.interruptionMessage)
+                            return
+                        }
+                        // An overdue callback must not renew an expired recording
+                        // just because the main actor has not run the watchdog yet.
+                        guard self.liveAudioIsCurrent() else {
+                            self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
                             return
                         }
                         self.lastAudio = .now

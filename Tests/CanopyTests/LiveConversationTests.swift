@@ -1,0 +1,126 @@
+import CanopyBrainClient
+import CanopyOverlay
+import Foundation
+import Testing
+@testable import Canopy
+
+@MainActor
+struct LiveConversationTests {
+    // Supply the state after a verified handshake. The connection is never opened.
+    private func withRecording(isPrivate: Bool = false,
+                               _ test: (LiveSessionController, BrainConnection) async throws -> Void) async throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let target = try #require(DesktopTarget(pid: 100_001, bundle: "test.fixture", window: nil))
+        let choice = VoiceChoice(defaults: defaults, environment: [:], helper: nil, listMicrophones: { [] })
+        let session = LiveSessionController(defaults: defaults, foreground: { target }, voiceChoice: choice)
+        defer { session.emergencyStop() }
+        session.conversations.setPrivate(isPrivate)
+        session.setHUDVisible(true)
+        session.activeMode = .guide
+        let gate = LiveExecutionAuthority(mode: .guide)
+        try #require(gate.admit(detector: nil))
+        let conn = BrainConnection(authority: gate)
+        session.connection = conn
+        session.authority = gate
+        session.connectedMode = .guide
+        session.boundTarget = target
+        #expect(!session.beginLiveVoiceTurn(requestID: "unsolicited", on: conn))
+        session.micEnabled = true
+        session.requestedVoice = VoiceRoute(selection: UUID(), language: "en")
+        #expect(!session.beginLiveVoiceTurn(requestID: "unconfirmed", on: conn))
+        session.lastAudio = .now
+        session.isLiveStreaming = true
+        try await test(session, conn)
+    }
+
+    @Test(arguments: [false, true])
+    func oneRecordingCreatesSeparateTurnsWithoutSavingSpeech(isPrivate: Bool) async throws {
+        try await withRecording(isPrivate: isPrivate) { session, conn in
+            let route = try #require(session.confirmedVoice)
+            let generation = session.mediaGeneration
+            session.readGate.pictureSent()
+            for query in ["first", "second"] {
+                await session.handleServerEvent(.liveTranscript(text: "private partial", isFinal: false))
+                try #require(session.beginLiveVoiceTurn(requestID: query, on: conn))
+                #expect(!session.beginLiveVoiceTurn(requestID: "overlap", on: conn))
+                session.taskStarted = true
+                await session.handleServerEvent(.assistantText("private answer"))
+                await session.handleServerEvent(.taskUpdated(status: "response", summary: "private result"))
+                #expect(session.connection === conn && session.confirmedVoice == route)
+                #expect(session.mediaGeneration == generation && session.micEnabled && session.isLiveStreaming)
+                #expect(!session.isRunning && !session.taskStarted && session.currentTurn == nil)
+                #expect(session.livePartialTranscript.isEmpty && session.companion.state == .listening)
+                #expect(session.readGate.hasRead && session.grant == nil)
+                #expect(!session.beginLiveVoiceTurn(requestID: query, on: conn))
+            }
+            let entries = try #require(session.conversations.selectedConversation?.entries)
+            try #require(entries.count == 2)
+            #expect(entries[0].id != entries[1].id)
+            #expect(entries.allSatisfy {
+                $0.status == .completed && $0.goal == "Live voice request" && $0.reply == "Live voice request · Completed"
+            })
+            session.setMicrophoneEnabled(false)
+            await session.handleServerEvent(.taskUpdated(status: "completed", summary: "late"))
+            await session.handleServerEvent(.voiceObservation(requestID: "late", admittedText: nil))
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.liveVoiceQueries.isEmpty)
+            #expect(!session.beginLiveVoiceTurn(requestID: "late", on: conn))
+            if isPrivate {
+                session.conversations.setPrivate(false)
+                #expect(session.conversations.conversations.isEmpty)
+            }
+        }
+    }
+
+    @Test(arguments: ["stopped", "expired", "failed", "unverified", "partial", "cancelled", "stale", "blocked"])
+    func invalidOutcomeCannotContinue(status: String) async throws {
+        try await withRecording { session, conn in
+            try #require(session.beginLiveVoiceTurn(requestID: "first", on: conn))
+            session.taskStarted = true
+            await session.handleServerEvent(.taskUpdated(status: status, summary: "Completed"))
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)
+            #expect(!session.beginLiveVoiceTurn(requestID: "next", on: conn))
+        }
+    }
+
+    @Test(arguments: ["expired", "revoked", "uncertain", "pending", "neverStarted"])
+    func successCannotOverrideSafetyFences(fence: String) async throws {
+        try await withRecording { session, conn in
+            try #require(session.beginLiveVoiceTurn(requestID: "first", on: conn))
+            session.taskStarted = fence != "neverStarted"
+            switch fence {
+            case "expired": session.lastAudio = .now - .seconds(3)
+            case "revoked": session.authority?.revoke()
+            case "uncertain":
+                session.currentTurn?.record(id: "edit", kind: "type", verified: false, certainty: .possiblySent)
+            case "pending": session.pendingApproval = "Review"
+            default: break
+            }
+            await session.handleServerEvent(.taskUpdated(status: "completed", summary: "Done"))
+            #expect(!session.micEnabled && !session.isLiveStreaming)
+            #expect(!session.beginLiveVoiceTurn(requestID: "next", on: conn))
+        }
+    }
+
+    @Test func stoppedWhileIdleRetiresTheRecording() async throws {
+        try await withRecording { session, conn in
+            await session.handleServerEvent(.taskUpdated(status: "stopped", summary: "Stopped"))
+            #expect(session.connection == nil && !session.micEnabled)
+            #expect(!session.beginLiveVoiceTurn(requestID: "late", on: conn))
+        }
+    }
+
+    @Test func staleAudioAndParkedCorrectionsCannotStartATurn() async throws {
+        try await withRecording { session, conn in
+            #expect(session.liveAudioIsCurrent(at: session.lastAudio + .milliseconds(2999)))
+            #expect(!session.liveAudioIsCurrent(at: session.lastAudio + .seconds(3)))
+            session.correctionPhase = .parked
+            await session.handleServerEvent(.taskUpdated(status: "completed", summary: "late"))
+            #expect(session.correctionPhase == .parked && session.isLiveStreaming)
+            #expect(!session.beginLiveVoiceTurn(requestID: "parked", on: conn))
+            await session.handleServerEvent(.liveState("stopped"))
+            #expect(session.connection == nil && !session.micEnabled)
+        }
+    }
+}
