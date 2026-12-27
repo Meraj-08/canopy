@@ -48,11 +48,11 @@ extension LiveSessionController {
         switch request.resolve(in: chat.entries, now: historyQueryNow(), calendar: historyQueryCalendar ?? .current) {
         case .ask(let question): return declineFollowUp(question)
         case .review(let goal, let explanation):
-            guard let target = foreground(), target.window != nil else {
-                return declineFollowUp("Focus the intended window and ask again.")
-            }
-            if goal.hasPrefix("In Mail,"), target.bundle != "com.apple.mail" {
-                return declineFollowUp("Focus the intended Mail window and ask again.")
+            let needsMail = goal.hasPrefix("In Mail,")
+            guard let target = foreground(), target.window != nil, !needsMail || target.bundle == "com.apple.mail" else {
+                draft.needsFollowUpWindow = true
+                let window = needsMail ? "Mail window" : "window"
+                return declineFollowUp("Focus the intended \(window), then open Pip there and submit this draft for review.")
             }
             guard admitRequest(goal) else { return false }
             draft.load(goal)

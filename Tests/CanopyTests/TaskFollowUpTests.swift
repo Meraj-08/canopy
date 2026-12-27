@@ -86,6 +86,68 @@ struct TaskFollowUpTests {
         #expect(!live.submitDraft() && live.draft.text == "do it")
     }
 
+    @Test func workspaceHandsTypedFollowUpToPanelWithoutSelectingOrSubmitting() throws {
+        final class Focus { var window: DesktopTarget? }
+        let focus = Focus()
+        let store = ConversationStore(inMemory: true, now: { now })
+        try add(store, "How do I open Notes?")
+        let live = session(store) { focus.window }
+        let draft = live.draft
+        draft.editorText.wrappedValue = "Do it"
+        let revision = draft.revision
+        var openings = 0
+        let sent = WorkspaceDraftGate.submit(live, destination: nil) { openings += 1 }
+        #expect(!sent && openings == 1)
+        #expect(draft.isTypedSubmission("Do it") && draft.revision == revision)
+        #expect(draft.notice.contains("Pip") && draft.followUpReview == nil)
+        #expect(!live.isRunning && live.grant == nil && store.selectedConversation?.entries.count == 1)
+
+        focus.window = try target(bundle: "com.apple.Notes")
+        let panel = PanelConnection(session: live, stopPending: false, mode: .act,
+                                    openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        _ = panel.perform(.submit(draft.text))
+        #expect(draft.text == "Open Notes" && draft.followUpReview?.target == focus.window)
+        #expect(!live.isRunning && live.grant == nil && store.selectedConversation?.entries.count == 1)
+        focus.window = try target(100_002, bundle: "com.apple.Notes")
+        _ = panel.perform(.submit(draft.text))
+        #expect(!live.isRunning && live.grant == nil && store.selectedConversation?.entries.count == 1)
+
+        live.clearSubmittedDraft()
+        draft.editorText.wrappedValue = "Sort these"
+        let clarified = WorkspaceDraftGate.submit(live, destination: nil) { openings += 1 }
+        #expect(!clarified && openings == 1 && draft.isTypedSubmission("Sort these"))
+    }
+
+    @Test func backgroundQueueCannotStripMailReview() throws {
+        var time = now.addingTimeInterval(-86400)
+        let store = ConversationStore(inMemory: true, now: { time })
+        try add(store, archive, "Mail Archive", at: time)
+        time = now
+        try add(store, search, "Mail Search", at: time)
+        let mail = try target()
+        let other = try target(100_002, bundle: "fixture.other")
+        let live = session(store) { mail }
+        live.selectMode(.background)
+        live.appExperience.verified("type", in: other)
+        live.draft.editorText.wrappedValue = followUp
+        try #require(!live.submitDraft() && live.draft.text == archive)
+        let review = try #require(live.draft.followUpReview)
+        let route = try #require(live.queueDestinations.first { $0.target == other })
+        var lookups = 0
+        live.backgroundWindow = { _ in lookups += 1; return other }
+        live.backgroundDocument = { _ in lookups += 1; return Data([1]) }
+        live.queueDraft(route.id)
+        #expect(lookups == 0 && live.backgroundSchedule.steps.isEmpty)
+        #expect(live.draft.text == archive && live.draft.notice.contains("queued"))
+        #expect(live.draft.followUpReview?.target == mail && live.draft.followUpReview?.expires == review.expires)
+        #expect(!live.isRunning && live.grant == nil && store.selectedConversation?.entries.count == 2)
+
+        live.clearSubmittedDraft()
+        live.draft.editorText.wrappedValue = "Move left"
+        live.queueDraft(route.id)
+        #expect(live.backgroundSchedule.steps.map(\.goal) == ["Move left"] && live.draft.text.isEmpty)
+    }
+
     @Test func retryCannotRestoreAReviewedGoalAsPlainText() throws {
         for missingModel in [false, true] {
             let store = ConversationStore(inMemory: true, now: { now })

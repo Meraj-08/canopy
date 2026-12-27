@@ -126,8 +126,11 @@ extension LiveSessionController {
 
     func queueDraft(_ destination: UUID, repeatingEdit: Bool = false) {
         guard let route = queueDestinations.first(where: { $0.id == destination }),
+              // A queue step stores only text and cannot preserve the review binding.
+              draft.followUpReview == nil,
               backgroundWindow(route.target.pid) == route.target, let document = backgroundDocument(route.target) else {
-            draft.notice = "That window changed or is already queued."
+            draft.notice = draft.followUpReview == nil ? "That window changed or is already queued."
+                : "Submit this follow-up in the reviewed window. It can’t be queued."
             return
         }
         if !repeatingEdit {
