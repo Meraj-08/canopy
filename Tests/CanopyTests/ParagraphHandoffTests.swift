@@ -229,3 +229,69 @@ extension ParagraphHandoffTests {
         }
     }
 }
+
+extension ParagraphHandoffTests {
+    @MainActor @Test func clickThenRedirectTransferInOneSession() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: ConversationStore(inMemory: true))
+        session.setHUDVisible(true)
+        session.activeMode = .drive
+        try #require(session.preferences.update {
+            $0.driveConsent = true
+            $0.confirmations = true
+            $0.localOnly = true
+        })
+        func stage(_ text: String, at x: CGFloat) throws -> SpokenRequest {
+            let point = VoicePointer(point: CGPoint(x: x, y: 20), display: 1, window: 8, pid: 120001)
+            var take = VoiceTake(id: UUID(), baseline: point, at: 0)
+            take.sample(point, at: 0.08)
+            take.revise(text, origin: 0, segments: [.init(text: text, start: 0.02, end: 0.10)])
+            session.draft.text = ""
+            session.draft.reviewShortcut(text, take: take)
+            return try #require(session.draft.spokenRequest)
+        }
+        let click = try stage("click that", at: 14)
+        #expect(click.route == .gesture)
+        session.pendingSpokenPoints = try #require(click.points)
+        #expect(session.pendingSpokenPoints?.first?.point.x == 14)
+        let goal = "Take this paragraph and put it in a new document"
+        let transfer = try stage(goal, at: 80)
+        #expect(transfer.route == .paragraphSource)
+        #expect(transfer.points?.first?.point.x == 80)
+        let target = try #require(DesktopTarget(pid: 120001, bundle: "com.apple.Notes",
+                                               window: AXUIElementCreateApplication(120001)))
+        try #require(session.beginTurn(goal: goal, target: target, mode: .drive))
+        #expect(session.pendingSpokenPoints == nil)
+        let source = ParagraphSource(target: target, name: "Notes", text: "click that")
+        let handoff = ParagraphHandoff(source: source, request: goal)
+        handoff.plan(new: true)
+        let stale = handoff.transfer.ticket
+        let created = AXUIElementCreateApplication(120002)
+        let other = AXUIElementCreateApplication(120003)
+        handoff.createdWindow = created
+        session.paragraph = handoff
+        session.isRunning = true
+        // Keep the writer draining until Stop so the test cannot observe real windows.
+        session.nativeActionPending = true
+        session.clearSubmittedDraft()
+        session.draft.editorText.wrappedValue = "Wait, use the other document"
+        try #require(session.submitDraft())
+        let retained = try #require(session.paragraph)
+        #expect(retained === handoff)
+        #expect(retained.transfer.original == goal)
+        #expect(retained.transfer.ticket != stale)
+        #expect(retained.transfer.begin(stale) == false)
+        #expect(!retained.wireRequest.contains(source.text))
+        let inventory = ParagraphInventory(values: [created: "Draft", other: "Draft"])
+        let excluded = try #require(retained.createdWindow)
+        #expect(inventory.candidates(excluding: [excluded]) == [other])
+        #expect(session.pendingSpokenPoints == nil)
+        session.emergencyStop()
+        session.nativeActionPending = false
+        #expect(session.paragraph == nil && session.draft.voiceHint == nil)
+        #expect(!retained.transfer.ready)
+    }
+}
