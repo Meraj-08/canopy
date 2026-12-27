@@ -425,6 +425,7 @@ class RecoveryChanges(GeneralActFixture):
             task.steps = [dict(done=False)]
             task.notes_tie = ["openai"]
             task.saw_directives = True
+            task.redirected = True
             task.active_seconds = 239.5
             task.attempts = 29
             self.s.budget.max_calls = 3
@@ -434,6 +435,7 @@ class RecoveryChanges(GeneralActFixture):
             saved = CanopyBrainServer(**options)._resume_checkpoint(task.resume_id, False)
             self.assertEqual(saved[-1], "openai")
             self.assertTrue(saved[0].saw_directives)
+            self.assertTrue(saved[0].redirected)
             self.assertEqual((saved[0].attempts, saved[0].active_seconds), (29, 239.5))
             self.assertEqual((saved[2].max_calls, saved[2].calls), (3, 2))
             self.assertEqual(saved[2].reserved_tokens, self.s.budget.reserved_tokens)

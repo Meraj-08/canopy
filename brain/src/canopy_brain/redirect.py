@@ -1,0 +1,83 @@
+"""A keep-count correction narrows existing Mail work. It never grants archive access."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from .commands import Command, CommandKind
+from .goal_check import TASK_PREFIX
+
+MAIL = "com.apple.mail"
+_NUMBERS = "one two three four five six seven eight nine ten eleven twelve".split()
+_CORRECTION_PREFIX = re.compile(rf"^(?:(?:actually|instead|{TASK_PREFIX})[,\s]+)+", re.I)
+_KEEP = re.compile(r"keep(?:ing)? (?:the )?(?:latest|newest|most recent) ", re.I)
+# task_steps splits the original comma-separated request into clauses. Match
+# the unfinished scope as a whole, never quoted dictation or a second action.
+_ARCHIVE = re.compile(
+    r'(?:(?:in )?(?:apple )?mail (?:then )?)?'
+    r'archive (?:all )?(?:messages|emails) matching "(?P<query>[^"]+)" '
+    r'in "(?P<mailbox>[^"]+)" of account "(?P<account>[^"]+)"'
+    r'(?: (?:then |while )?(?P<keep>keep(?:ing)? .+))?', re.I)
+
+
+def _count(text: str) -> int | None:
+    text = " ".join(text.casefold().split()).rstrip(".!")
+    if not (prefix := _KEEP.match(text)):
+        return None
+    number = re.sub(r" (?:messages|emails|matches)$", "", text[prefix.end():])
+    if number in _NUMBERS:
+        return _NUMBERS.index(number) + 1
+    if re.fullmatch(r"0|[1-9][0-9]{0,2}|1000", number):
+        return int(number)
+    return None
+
+
+def revise_remaining(app: str, remaining: str, change: str) -> str | None:
+    """A relative exclusion must not replace the goal or expand an ambiguous scope."""
+    # Match task_steps prefixes and nested correction cues before deciding
+    # whether this is a new goal. Preserve the original text for other edits.
+    exclusion = _CORRECTION_PREFIX.sub("", change.strip())
+    if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", exclusion, re.I):
+        return change
+    count = _count(exclusion)
+    match = _ARCHIVE.fullmatch(remaining)
+    if app != MAIL or not count or not match or (match["keep"] and _count(match["keep"]) is None):
+        return None
+    return (f'archive messages matching "{match["query"]}" in "{match["mailbox"]}" '
+            f'of account "{match["account"]}" while keeping the newest {count}')
+
+
+@dataclass
+class ArchiveRevision:
+    """Reconstructed from the user's goal. Selection proof never crosses a pause."""
+    account: str
+    mailbox: str
+    query: str
+    count: int
+    prepared: bool = False
+    archived: bool = False
+
+    @classmethod
+    def from_remaining(cls, remaining: str) -> ArchiveRevision | None:
+        match = _ARCHIVE.fullmatch(remaining)
+        if not match:
+            return None
+        count = _count(match["keep"]) if match["keep"] else 0
+        if count is None:
+            return None
+        return cls(match["account"], match["mailbox"], match["query"], count)
+
+    def permits(self, cmd: Command, app: str) -> bool:
+        if cmd.kind == CommandKind.DONE:
+            return self.archived
+        if cmd.is_read_only:
+            return True
+        args = cmd.args
+        if (app != MAIL or self.archived or cmd.kind.value != "mail"
+                or args.get("target") != self.account or args.get("value") != self.mailbox
+                or args.get("text") != self.query):
+            return False
+        if args.get("operation") == "search":
+            return not self.prepared and "count" not in args
+        return (args.get("operation") == ("archive" if self.prepared else "prepare")
+                and type(args.get("count")) is int and args["count"] == self.count)

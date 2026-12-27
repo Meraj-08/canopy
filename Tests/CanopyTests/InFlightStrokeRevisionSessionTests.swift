@@ -23,12 +23,17 @@ struct InFlightStrokeRevisionSessionTests {
         return (session, { defaults.removePersistentDomain(forName: domain) })
     }
 
-    @Test func noActiveDrawingFallsBackToPauseReview() throws {
+    @Test(arguments: ["", "Keep my unfinished request"])
+    func noActiveDrawingFallsBackToPauseReview(existingDraft: String) throws {
         let (session, cleanup) = try session()
         defer { cleanup() }
+        session.draft.text = existingDraft
         #expect(!session.admitsInFlightStrokeRevision)
-        #expect(session.handleLiveCorrection("Actually, a bit left", mode: .drive) == .handled)
-        #expect(!session.isRunning) // Existing revise path: no connection, so it stops safely.
+        #expect(session.handleLiveCorrection("Actually, a bit left", mode: .drive) == .reviewDraft)
+        #expect(!session.isRunning && session.correctionPhase == .idle)
+        #expect(session.pausedTask == nil && session.pendingCorrection == nil)
+        #expect(session.draft.text == (existingDraft.isEmpty ? "a bit left" : existingDraft))
+        #expect(!session.draft.notice.isEmpty)
     }
 
     @Test func replayTranscriptDuringRealDriverDispatch() async throws {

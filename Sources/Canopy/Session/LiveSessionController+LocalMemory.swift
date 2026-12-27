@@ -7,7 +7,8 @@ extension LiveSessionController {
     /// normal desktop admission on its next, explicit submission.
     static func isLocalMemoryQuery(_ text: String) -> Bool {
         AnswerProvenance.isQuestion(text) || HistoricalTaskQuery(text) != nil ||
-            LocalTaskRetrieval.topic(in: text) != nil || LocalCapabilityQuestion(text) != nil || TaskFollowUp(text) != nil
+            LocalTaskRetrieval.topic(in: text) != nil || LocalCapabilityQuestion(text) != nil ||
+            TaskFollowUp(text) != nil || RestartRecoveryRequest(text) != nil
     }
 
     func requiresLocalMemoryReply(_ text: String) -> Bool {
@@ -16,12 +17,19 @@ extension LiveSessionController {
         if pausedTask != nil, LiveCorrectionCommand(trimmed, recognizesCorrection: Self.isMidTaskCorrection) == .resume {
             return false
         }
+        if let request = RestartRecoveryRequest(trimmed) {
+            return shouldOfferRestartRecovery(for: request) || TaskFollowUp(trimmed) != nil
+        }
         return Self.isLocalMemoryQuery(trimmed)
     }
 
     /// Ordered local handlers return nil to pass, true to consume or false to keep the draft.
     /// A local answer grants no task, observation, continuation or execution authority.
     func routeLocalMemoryQuery(_ text: String, mode: BrainExecutionMode, typed: Bool) -> Bool? {
+        if let handled = routeRestartRecoveryQuery(text, mode: mode, typed: typed) {
+            historyQueryDay = nil
+            return handled
+        }
         if let handled = routeAnswerProvenance(text) { return handled }
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
@@ -69,6 +77,8 @@ extension LiveSessionController {
         localMemoryDisplay = conversations.objectWillChange.first().sink { [weak self] _ in
             guard let self else { return }
             self.localMemoryDisplay = nil
+            // Drop recovery choices with the history-backed reply.
+            if self.restartRecoveryOffer != nil { self.restartRecoveryOffer = nil }
             self.answerProvenance = AnswerProvenance()
             if self.taskView.state == .ended(.reply(message)) { self.taskView = TaskView() }
             if self.statusLine == message { self.statusLine = "Ready" }

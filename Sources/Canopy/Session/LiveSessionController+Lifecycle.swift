@@ -34,6 +34,7 @@ extension LiveSessionController {
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false,
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
                        transportLost: Bool = false) {
+        restartRecoveryOffer = nil
         answerProvenance = AnswerProvenance()
         backgroundSchedule = BackgroundSchedule()
         correctionTimeout?.cancel()
