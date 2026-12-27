@@ -72,6 +72,34 @@ class RedirectTests(GeneralActFixture):
                         self.assertEqual(saved[0].text, GOAL.split(", ")[1] + " while keeping the newest 5")
                         self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
 
+    async def test_negative_cue_can_replace_a_mail_checkpoint_with_notes(self):
+        for goal in (GOAL, "Press Tab"):
+            for prefix, replacement in [("नहीं", "नोट्स में लिखो"), ("nahi", "open Notes"),
+                                        ("nahin", 'type "archive" in Notes')]:
+                with self.subTest(goal=goal, replacement=replacement):
+                    self.setUp()
+                    saved = self.saved(goal)
+                    self.outcomes = [(verified("Inspected"), [], MAIL, 41), (refused(), None)]
+                    command = "open Notes" if replacement == "open Notes" else "press tab"
+                    self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", [command], 1))
+                    await self.s.resume_task(saved, f"{prefix}, {replacement}")
+                    self.assertEqual(saved[0].text, replacement)
+                    self.assertTrue(saved[0].redirected)
+                    self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", command.split()[0]])
+                    if command == "press tab":
+                        self.assertEqual(self.commands[-1]["args"]["review"], "required")
+
+    async def test_negative_cue_never_grants_a_mail_operation_or_count_edit(self):
+        for change in (GOAL, "keep the latest five",
+                       '"Work" खाते के "Inbox" में "failed PR" से मेल खाते संदेश आर्काइव करो'):
+            with self.subTest(change=change):
+                self.setUp()
+                saved = self.saved()
+                self.s.router.stream_plan = AsyncMock()
+                await self.s.resume_task(saved, "नहीं, " + change)
+                self.s.router.stream_plan.assert_not_awaited()
+                self.assertFalse(self.commands)
+
     async def test_nested_cue_cannot_drop_scope(self):
         await self.assert_scoped_correction("Instead, actually keep the latest five")
 

@@ -41,7 +41,7 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
 from .pointing import run_pointing
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
-from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt, task_steps
+from .goal_check import APP_NAMES, _clauses, field_assignments, normalize_app, receipt, task_steps
 from .guardrails import PromptInjectionGuard
 from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
 from .instant import InstantMatch, direct_request, match_instant_command, only_refuses_open
@@ -1809,14 +1809,17 @@ class BrainSession:
                     return blocked()
             else:
                 correction = re.fullmatch(
-                    r"(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)(?:, *| +)(.+)",
+                    r"(?P<cue>actually|instead|darasal|nahi|nahin|दरअसल|नहीं)(?:, *| +)(?P<goal>.+)",
                     raw_correction,
                     re.I,
                 )
-                if not correction or (app == mail.APP and re.match(r"(?:nahi|nahin|नहीं)(?:,| )", raw_correction, re.I)):
+                if not correction:
                     return blocked()
-                change = revise_remaining(app, remaining, correction[1])
-                if not change:
+                change = revise_remaining(app, remaining, correction["goal"])
+                # Check the masked replacement after a keep edit expands to an archive goal.
+                negative = correction["cue"].casefold() in {"nahi", "nahin", "नहीं"}
+                if not change or (app == mail.APP and negative
+                                  and any(mail.requested_operation(part) for part in _clauses(change))):
                     return blocked()
                 if match := re.fullmatch(rf"use ({day})", change, re.I):
                     change, n = re.subn(rf"\b{day}\b", match[1], remaining, flags=re.I)
