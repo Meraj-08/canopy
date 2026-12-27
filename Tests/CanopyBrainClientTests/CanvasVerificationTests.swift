@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -19,6 +20,7 @@ struct CanvasVerificationTests {
         let path = [[a, CGPoint(x: b.x, y: a.y)]]
         let check = CanvasVerification(window: window, canvas: window, operation: .dragDraw(points: path[0]), paths: path)
         let blank = Self.frame()
+        #expect(check.compare(blank, CanvasPixels(width: 500, height: 600, bytes: blank.bytes)) == nil)
         let half = Self.frame { x, y in y == 100 && (80..<180).contains(x) }
         let full = Self.frame { x, y in y == 100 && (80..<280).contains(x) }
         #expect(check.compare(blank, full)?.verified == true)
@@ -30,10 +32,22 @@ struct CanvasVerificationTests {
             Self.frame { x, y in (75...285).contains(x) && (85...115).contains(y) },
             Self.frame { x, y in abs(y - 100) < 6 && (abs(x - 80) < 6 || abs(x - 280) < 6) }
         ] { #expect(check.compare(blank, other)?.verified == false) }
-        let writing = CanvasVerification(window: window, canvas: window, operation: .drawStrokes(strokes: path),
-            paths: path + [[b, CGPoint(x: a.x, y: b.y)]])
+        let strokes = path + [[b, CGPoint(x: a.x, y: b.y)]]
+        let writing = CanvasVerification(window: window, canvas: window, operation: .drawStrokes(strokes: strokes),
+                                         paths: strokes.map(CanvasStrokePlanner.streamingWaypoints))
         #expect(writing.compare(blank, full)?.verified == false)
         #expect(writing.compare(blank, Self.frame { x, y in (y == 100 || y == 220) && (80...280).contains(x) })?.verified == true)
+    }
+
+    @Test func missingTailAndCaretAreAmbiguous() {
+        let blank = Self.frame()
+        func verified(_ end: CGPoint, _ after: CanvasPixels) -> Bool {
+            let path = [a, end]
+            let check = CanvasVerification(window: window, canvas: window, operation: .dragDraw(points: path), paths: [path])
+            return check.compare(blank, after)?.verified == true
+        }
+        #expect(!verified(CGPoint(x: b.x, y: a.y), Self.frame { x, y in y == 100 && (80..<265).contains(x) }))
+        #expect(!verified(CGPoint(x: a.x, y: a.y + 16), Self.frame { x, y in x == 80 && (100..<132).contains(y) }))
     }
 
     @Test func gestureSpecificChanges() {
@@ -51,5 +65,34 @@ struct CanvasVerificationTests {
               Self.frame { x, y in x <= 80 && y <= 100 }, Self.frame { x, y in x <= 280 && y <= 220 })
         func pattern(_ x: Int, _ y: Int) -> Bool { (x / 7 + y / 9).isMultiple(of: 3) }
         check(.pan(start: a, end: b), Self.frame(pattern), Self.frame { pattern($0 - 200, $1 - 120) })
+    }
+
+    @Test func pipIsTheOnlyAllowedCover() {
+        let scope = WindowCaptureScope(pid: 123, bundle: "fixture", windowID: 51, bounds: window, display: nil)
+        func row(_ id: UInt32, _ pid: pid_t, _ frame: CGRect) -> [String: Any] {
+            [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid,
+             kCGWindowBounds as String: frame.dictionaryRepresentation]
+        }
+        let pip = row(42, ProcessInfo.processInfo.processIdentifier, CGRect(origin: a, size: CGSize(width: 12, height: 12)))
+        let target = row(51, 123, window)
+        func visible(_ rows: [[String: Any]]) -> Bool {
+            CanvasVerification.visible(window, rows: rows, scope: scope, overlay: 42)
+        }
+        #expect(visible([pip, target]))
+        #expect(!visible([row(42, 999, window), target]))
+        #expect(!visible([pip, row(87, 123, CGRect(origin: b, size: CGSize(width: 4, height: 4))), target]))
+        #expect(!visible([row(51, 123, window.offsetBy(dx: 1, dy: 0))]))
+        #expect(!visible([row(51, 123, window.insetBy(dx: 1, dy: 0))]))
+        #expect(!visible([pip]))
+    }
+
+    @MainActor @Test func stalledCaptureIsBounded() async {
+        let authority = LiveExecutionAuthority(mode: .drive)
+        #expect(authority.admit { { true } })
+        let result = await CanvasVerification.bounded(authority) {
+            try? await Task.sleep(for: .seconds(5))
+            return true
+        }
+        #expect(result == nil)
     }
 }

@@ -85,7 +85,8 @@ struct NativeGateTests {
         "stop", "stop_before_button", "display_drift", "ax_first", "image_drift", "wrong_display", "decline", "unsafe_url",
         "handwriting", "handwriting_stop", "handwriting_cancel", "handwriting_covered", "handwriting_declined",
         "handwriting_off_canvas", "handwriting_too_long", "bench_triangle", "bench_wave",
-        "draw_late", "draw_off_path", "draw_partial", "draw_covered_at_end", "draw_stopped_at_end", "draw_capture_refused", "draw_moved", "draw_resized", "draw_lost", "draw_scrolled", "draw_verify_stop"
+        "draw_late", "draw_off_path", "draw_partial", "draw_shortened", "draw_covered_at_end", "draw_stopped_at_end",
+        "draw_capture_refused", "draw_moved", "draw_resized", "draw_lost", "draw_scrolled", "draw_verify_stop"
     ])
     func signedManipulationUsesProductionDispatch(_ primitive: String) async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -132,6 +133,9 @@ struct NativeGateTests {
         }
         transport.onPost = { event, _ in
             if case .mouseDown = event { penDowns += 1 }
+            if case .mouseDragged = event, primitive == "draw_shortened" {
+                #expect(authority.strokePlan?.apply(.stopHere) == .applied)
+            }
             if case .mouseDragged = event, primitive == "draw_partial" { authority.revoke() }
             if case .mouseDragged = event, penDowns == 2 {
                 if primitive == "handwriting_stop" { authority.revoke() }
@@ -158,7 +162,7 @@ struct NativeGateTests {
             hit: { point in
                 if covered || (primitive == "handwriting_off_canvas" && point.y > 140) { return nil }
                 return .init(namedControl: primitive == "ax_first", canvas: bounds.insetBy(dx: 10, dy: 10),
-                             scroll: drop && primitive == "draw_scrolled" ? [0.3] : [])
+                             scroll: { drop && primitive == "draw_scrolled" ? [0.3] : [] })
             },
             containsLabel: { _ in false }, focus: { false })
         let destination = ManipulationBoundary.Window(
@@ -189,7 +193,7 @@ struct NativeGateTests {
                              }
                              if primitive == "draw_off_path" { return CanvasVerificationTests.frame { x, _ in x == 400 } }
                              return blank
-                         }, cachedCanvas: { _ in
+                         }, cachedCanvas: { _, _ in
                              (blank, CanvasVerificationTests.frame { x, y in
                                  (80...100).contains(x) && y == 100 + (x - 80) * 25 / 20
                              })
@@ -214,7 +218,8 @@ struct NativeGateTests {
         case "display_focus":
             kind = "display_focus"
             args = ["app": bundle, "display": "display 2"]
-        case "draw", "draw_late", "draw_off_path", "draw_partial", "draw_covered_at_end", "draw_stopped_at_end", "draw_capture_refused", "draw_moved", "draw_resized", "draw_lost", "draw_scrolled", "draw_verify_stop", "resize", "marquee", "zoom", "pan_space", "pan_middle", "pan_scroll", "stop", "stop_before_button":
+        case let name where name.hasPrefix("draw") || name.hasPrefix("pan_") ||
+            ["resize", "marquee", "zoom", "stop", "stop_before_button"].contains(name):
             kind = "canvas"
             args["canvas_op"] = primitive.hasPrefix("pan_") || primitive.hasPrefix("stop") ? "pan"
                 : primitive.hasPrefix("draw") ? "draw" : primitive
@@ -257,7 +262,7 @@ struct NativeGateTests {
         let ups = transport.events.count { if case .mouseUp = $0 { true } else { false } }
         if primitive.hasPrefix("handwriting") || primitive.hasPrefix("bench") { #expect(ups == penDowns) }
         // Only a gesture that began and did not finish is a partial change. It never reopens input.
-        let partial = ["draw_partial", "stop", "display_drift", "handwriting_stop", "handwriting_cancel", "handwriting_covered"].contains(primitive)
+        let partial = ["draw_partial", "draw_shortened", "stop", "display_drift", "handwriting_stop", "handwriting_cancel", "handwriting_covered"].contains(primitive)
         #expect(result.partialChange == partial, "\(result)")
         if partial { #expect(!result.retryable && authority.hasUnresolvedWrite) }
         switch primitive {
@@ -284,13 +289,14 @@ struct NativeGateTests {
             try await Task.sleep(for: .milliseconds(40))
             #expect(transport.events.count == count)
         case "draw_late":
-            #expect(result.verified && reads >= 3 && penDowns == 1)
-        case "draw_partial":
-            #expect(result.message.contains("%") && !result.verified && ups == 1)
+            #expect(result.verified && reads >= 3 && penDowns == 1, "\(result), reads \(reads)")
+        case "draw_partial", "draw_shortened":
+            #expect(result.message.contains("%") && !result.message.contains("100%") && !result.verified && ups == 1)
         case "draw", "draw_off_path":
             #expect(result.dispatchCertainty == .dispatched && !result.verified && !result.retryable)
             #expect(result.evidence.contains("couldn’t verify") && penDowns == 1)
-        case "draw_covered_at_end", "draw_stopped_at_end", "draw_capture_refused", "draw_moved", "draw_resized", "draw_lost", "draw_scrolled", "draw_verify_stop":
+        case "draw_covered_at_end", "draw_stopped_at_end",
+             "draw_capture_refused", "draw_moved", "draw_resized", "draw_lost", "draw_scrolled", "draw_verify_stop":
             // The last mouse-up was sent. The result is unknown, not partway.
             #expect(result.dispatchCertainty == .possiblySent && !result.ok && !result.verified, "\(result)")
             #expect(!result.retryable && authority.hasUnresolvedWrite && penDowns == 1 && ups == 1)

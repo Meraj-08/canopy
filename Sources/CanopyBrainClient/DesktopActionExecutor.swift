@@ -2906,6 +2906,32 @@ public final class DesktopActionExecutor {
                       appearance.matches(frame, revision: stream.currentLayoutRevision) else { return false }
                 return matchingTimestamp() != nil
             })
+            if action.kind == "canvas" {
+                func visible(_ area: CGRect) -> Bool {
+                    guard validScope(), self.observationCurrent(identity), self.generalConsent?() == true,
+                          !self.hasSensitiveContent,
+                          let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                              kCGNullWindowID) as? [[String: Any]] else { return false }
+                    return CanvasVerification.visible(area, rows: rows, scope: bound.scope,
+                                                      overlay: self.passiveOverlayID?())
+                }
+                image?.captureCanvas = { area in
+                    await CanvasPixels.capture(bound.scope) {
+                        context.authority.isActive && visible(area)
+                    }
+                }
+                image?.cachedCanvas = { area, cutoff in
+                    guard visible(area),
+                          let latest = stream.latest(since: cutoff),
+                          latest.scope == bound.scope, latest.captureGeneration == preview.captureGeneration,
+                          latest.imageSizePx == preview.imageSizePx, stream.isCurrent(latest) else { return nil }
+                    return await Task.detached {
+                        guard let before = CanvasPixels.cached(preview), let after = CanvasPixels.cached(latest)
+                        else { return nil }
+                        return (before, after)
+                    }.value
+                }
+            }
         }
         let os = ManipulationBoundary(source: source, image: image, displays: WindowDisplay.current,
             windowAt: { name, point in
@@ -3036,7 +3062,18 @@ public final class DesktopActionExecutor {
                      ["AXLink", "AXSlider", "AXScrollBar", "AXMenuItem", "AXButton", "AXCheckBox", "AXRadioButton",
                       "AXTextField", "AXTextArea", "AXComboBox", "AXPopUpButton", "AXTab"].contains(node.string(kAXRoleAttribute)))
             }
-            return .init(namedControl: control, canvas: canvas.flatMap(AXTreeCrawler.frameAttribute))
+            return .init(namedControl: control, canvas: canvas.flatMap(AXTreeCrawler.frameAttribute), scroll: {
+                var scroll: [Double] = []
+                for node in chain where node.string(kAXRoleAttribute) == "AXScrollArea" {
+                    for key in ["AXHorizontalScrollBar", "AXVerticalScrollBar"] {
+                        if let bar = node.element(key) {
+                            guard let value = bar.read(kAXValueAttribute) as? NSNumber else { return nil }
+                            scroll.append(value.doubleValue)
+                        }
+                    }
+                }
+                return scroll
+            })
         }, containsLabel: { expected in
             guard current(), let traversal = scan() else { return nil }
             let matches = traversal.nodes.filter {
