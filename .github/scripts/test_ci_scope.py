@@ -1,3 +1,4 @@
+import ast
 import os
 from pathlib import Path
 import re
@@ -8,8 +9,9 @@ from unittest.mock import patch
 
 import ci_scope
 from ci_readiness import JOBS as REPORTED_JOBS
-from ci_scope import (ALL, BRIDGE, BRIDGE_TESTS, JOBS, choose, files_between, for_main, for_pull_request, last_passes,
-                      on_main, outputs, pull_request_files, rule_for, summary)
+from ci_scope import (ALL, BRIDGE, BRIDGE_TESTS, BRIDGE_TEST_SUPPORT, JOBS, MACOS_INSTALLER, MACOS_PROTOCOL,
+                      PR_SCOPED, choose, files_between, for_main, for_pull_request, last_passes, on_main, outputs,
+                      pull_request_files, rule_for, summary)
 
 ROOT = Path(__file__).resolve().parents[2]
 CI = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -17,7 +19,11 @@ SWIFT, BRAIN, DOCS = "Sources/Canopy/A.swift", "brain/src/canopy_brain/server.py
 
 
 def pr(*paths):
-    return set(for_pull_request(list(paths)))
+    return set(for_pull_request(list(paths))) - {PR_SCOPED, MACOS_PROTOCOL, MACOS_INSTALLER}
+
+
+def selected(*paths):
+    return outputs(for_pull_request(list(paths)))
 
 
 class PullRequestRuleTests(unittest.TestCase):
@@ -44,12 +50,96 @@ class PullRequestRuleTests(unittest.TestCase):
                      "clients/core/Cargo.toml"):
             self.assertEqual(pr(path), {"rust", "windows"}, path)
 
+    def test_isolated_python_tests_skip_macos_but_bridge_support_does_not(self):
+        isolated = selected("brain/tests/test_cross_feature_heldout.py")
+        self.assertEqual((isolated["python"], isolated["macos"], isolated["macos_protocol"],
+                          isolated["macos_installer"]), ("true", "false", "false", "false"))
+        for path in BRIDGE_TEST_SUPPORT:
+            support = selected(path)
+            self.assertEqual(support["macos"], "true", path)
+            self.assertEqual(support["macos_filter"], "|".join(BRIDGE_TESTS), path)
+            self.assertEqual((support["macos_protocol"], support["macos_installer"]),
+                             ("false", "false"), path)
+
+    def test_macos_stages_run_only_for_proven_dependencies(self):
+        ordinary = selected("Sources/Canopy/WorkspaceView.swift")
+        self.assertEqual((ordinary["macos"], ordinary["macos_protocol"], ordinary["macos_installer"]),
+                         ("true", "false", "false"))
+        self.assertEqual(selected("Sources/CanopyBrainClient/BrainConnection.swift")["macos_protocol"], "true")
+        self.assertEqual(selected("protocol/secret-text-v1.json")["macos_protocol"], "true")
+        self.assertEqual(selected("Sources/Canopy/ConversationStore.swift")["macos_installer"], "true")
+        self.assertEqual(selected("Resources/Canopy.entitlements")["macos_installer"], "true")
+        mixed = selected("Sources/Canopy/WorkspaceView.swift", "scripts/bundle.sh")
+        self.assertEqual((mixed["macos_protocol"], mixed["macos_installer"]), ("false", "true"))
+
+    def test_unknown_and_non_pr_runs_are_fail_safe_full(self):
+        for label, decision in (
+            ("unknown path", selected("new-area/file.data")),
+            ("unreadable PR", selected()),
+            ("push", outputs(for_main("B", dict.fromkeys(ALL, "A"), lambda *_: [SWIFT]))),
+            ("daily", outputs(for_main("B", dict.fromkeys(ALL, "A"), None, daily=True))),
+            ("manual", outputs(choose("workflow_dispatch", {}))),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual((decision["macos"], decision["macos_protocol"], decision["macos_installer"]),
+                                 ("true", "true", "true"))
+
+    def test_representative_current_pull_requests(self):
+        cases = {
+            # #242: mixed Swift, BrainClient and production brain changes retain every stage.
+            242: (["Sources/Canopy/ConversationTurn.swift", "Sources/Canopy/LiveSessionController.swift",
+                   "Sources/Canopy/Session/ContinuityScope.swift",
+                   "Sources/Canopy/Session/LiveSessionController+Continuity.swift",
+                   "Sources/Canopy/Session/LiveSessionController+Events.swift",
+                   "Sources/Canopy/Session/LiveSessionController+Handoff.swift",
+                   "Sources/Canopy/Session/LiveSessionController+LocalMemory.swift",
+                   "Sources/Canopy/Session/LiveSessionController+Observation.swift",
+                   "Sources/Canopy/Session/LiveSessionController+Sharing.swift",
+                   "Sources/Canopy/Session/LiveSessionController+Submission.swift",
+                   "Sources/CanopyBrainClient/BrainConnection.swift",
+                   "Tests/CanopyBrainClientTests/AssistantDispatchTests.swift",
+                   "Tests/CanopyTests/ContinuityScopeTests.swift", "brain/src/canopy_brain/recovery.py",
+                   "brain/src/canopy_brain/server.py", "brain/tests/test_recovery.py",
+                   "brain/tests/test_reply_stream.py"],
+                  ("true", "true")),
+            # #245: the persistence probe and its packaging test must retain installer readiness.
+            245: (["Sources/Canopy/AnswerProvenance.swift", "Sources/Canopy/ConversationTurn.swift",
+                   "Sources/Canopy/LiveSessionController.swift",
+                   "Sources/Canopy/Session/LiveSessionController+AnswerProvenance.swift",
+                   "Sources/Canopy/Session/LiveSessionController+Events.swift",
+                   "Sources/Canopy/Session/LiveSessionController+Execution.swift",
+                   "Sources/Canopy/Session/LiveSessionController+Lifecycle.swift",
+                   "Sources/Canopy/Session/LiveSessionController+LocalMemory.swift",
+                   "Tests/CanopyTests/AnswerProvenanceSessionTests.swift",
+                   "Tests/CanopyTests/AnswerProvenanceTests.swift", "scripts/bundle-install-upgrade-test.sh"],
+                  ("false", "true")),
+            # #248: ConversationStore is an explicit persistence-probe dependency.
+            248: (["Sources/Canopy/ConversationStore.swift", "Sources/Canopy/History/LocalTaskRetrieval.swift",
+                   "Sources/Canopy/LiveSessionController.swift",
+                   "Sources/Canopy/Session/LiveSessionController+LocalMemory.swift",
+                   "Sources/Canopy/Session/LiveSessionController+LocalTaskSearch.swift",
+                   "Tests/CanopyTests/LocalTaskRetrievalTests.swift",
+                   "Tests/CanopyTests/LocalTaskSearchSubmissionTests.swift"],
+                  ("false", "true")),
+            # #257: ordinary app Swift still gets full tests/build, without unrelated stages.
+            257: (["Sources/Canopy/ConversationSummary.swift", "Sources/Canopy/WorkspaceTranscript.swift",
+                   "Sources/Canopy/WorkspaceConversationSummary.swift", "Sources/Canopy/WorkspaceView.swift",
+                   "Tests/CanopyTests/ConversationSummaryTests.swift"],
+                  ("false", "false")),
+        }
+        for number, (paths, stages) in cases.items():
+            with self.subTest(pr=number):
+                decision = selected(*paths)
+                self.assertEqual((decision["macos_protocol"], decision["macos_installer"]), stages)
+                self.assertEqual((decision["macos"], decision["macos_filter"]), ("true", ""))
+
     def test_full_macos_suite_replaces_bridge_tests(self):
         self.assertEqual(pr(BRAIN, SWIFT), {"python", "macos"})
         self.assertEqual(outputs(for_pull_request([BRAIN, SWIFT]))["macos_filter"], "")
         bridge = outputs(for_pull_request([BRAIN]))
         self.assertEqual((bridge["macos"], bridge["macos_filter"]), ("true", "|".join(BRIDGE_TESTS)))
         self.assertIn("bridge tests only", summary(for_pull_request([BRAIN])))
+        self.assertIn("| Protocol smoke | run |", summary(for_pull_request([BRAIN])))
 
     def test_main_widens_the_two_narrow_pull_request_checks(self):
         self.assertEqual(on_main(rule_for(BRAIN)), {"python", "macos"})
@@ -75,6 +165,11 @@ class RepositoryGuardTests(unittest.TestCase):
                         self.assertIn(job, rule_for(path), where)
                     elif (ROOT / path).is_dir() and job == "macos":
                         checked += 1
+                        if path == "brain/tests":
+                            # The bridge embeds Python that imports a small, audited
+                            # transitive closure from this directory; the next guard
+                            # checks those exact files rather than every unittest.
+                            continue
                         self.assertTrue({"macos", BRIDGE} & set(rule_for(path + "/file")), where)
         self.assertGreater(checked, 5)
 
@@ -86,6 +181,53 @@ class RepositoryGuardTests(unittest.TestCase):
                 found.add(source.stem)
                 self.assertRegex(text, rf"\b(struct|class) {source.stem}\b")
         self.assertEqual(found, set(BRIDGE_TESTS))
+
+    def test_python_support_imported_by_swift_bridge_tests_keeps_macos(self):
+        modules = {path.stem: path for path in (ROOT / "brain/tests").glob("*.py")}
+        roots = set()
+        for source in ROOT.glob("Tests/**/*.swift"):
+            if source.stem not in BRIDGE_TESTS:
+                continue
+            text = source.read_text(encoding="utf-8")
+            roots.update(name for name in re.findall(r"\b(?:from|import)\s+([A-Za-z_]\w*)", text)
+                         if name in modules)
+
+        found, pending = set(), list(roots)
+        while pending:
+            module = pending.pop()
+            if module in found:
+                continue
+            found.add(module)
+            tree = ast.parse(modules[module].read_text(encoding="utf-8"))
+            imported = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    imported.extend(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported.append(node.module.split(".")[0])
+            pending.extend(name for name in imported if name in modules and name not in found)
+
+        paths = {modules[module].relative_to(ROOT).as_posix() for module in found}
+        self.assertEqual(paths, set(BRIDGE_TEST_SUPPORT))
+        for path in paths:
+            self.assertIn(BRIDGE, rule_for(path), path)
+
+    def test_protocol_and_installer_swift_inputs_keep_their_stages(self):
+        for source in (ROOT / "Sources/CanopyBrainClient").rglob("*.swift"):
+            path = source.relative_to(ROOT).as_posix()
+            self.assertIn(MACOS_PROTOCOL, rule_for(path), path)
+            self.assertIn(MACOS_INSTALLER, rule_for(path), path)
+        for source in (ROOT / "Sources/CanopyEngine").rglob("*.swift"):
+            path = source.relative_to(ROOT).as_posix()
+            self.assertIn(MACOS_INSTALLER, rule_for(path), path)
+
+        probe = (ROOT / "scripts/bundle-install-upgrade-test.sh").read_text(encoding="utf-8")
+        probe_sources = set(re.findall(r"Sources/Canopy/[\w/+.-]+\.swift", probe))
+        self.assertGreater(len(probe_sources), 4)
+        for path in probe_sources:
+            self.assertIn(MACOS_INSTALLER, rule_for(path), path)
+
+        self.assertIn(MACOS_PROTOCOL, rule_for("scripts/ProtocolSmoke.swift"))
 
     def test_windows_only_rust_code_runs_on_windows(self):
         for source in ROOT.glob("clients/**/*.rs"):
@@ -106,6 +248,10 @@ class RepositoryGuardTests(unittest.TestCase):
         self.assertIn("if: ${{ github.event.action != 'closed' }}", jobs["changes"])
         for key in outputs({}):
             self.assertIn(f"      {key}: ${{{{ steps.scope.outputs.{key} }}}}\n", jobs["changes"])
+        self.assertIn("if: ${{ needs.changes.outputs.macos_protocol != 'false' }}", jobs["macos-swift6"])
+        self.assertIn("if: ${{ needs.changes.outputs.macos_installer != 'false' }}", jobs["macos-swift6"])
+        self.assertIn("swift test -j 1 --no-parallel", jobs["macos-swift6"])
+        self.assertIn("swift build -j 1 --product Canopy", jobs["macos-swift6"])
         self.assertNotIn("continue-on-error", CI)
 
 

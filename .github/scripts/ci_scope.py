@@ -30,21 +30,40 @@ ALL = tuple(JOBS)
 BRIDGE = "bridge"
 BRIDGE_TESTS = ("AssistantDispatchTests", "SharingSessionTests", "LiveSessionRuntimeTests",
                 "ContinuousVisionTests", "ContinuousVisionSessionTests")
+# Pull requests may omit these expensive stages only when every changed path is
+# classified. Main, daily, manual, unknown and error cases always run both.
+MACOS_PROTOCOL = "macos_protocol"
+MACOS_INSTALLER = "macos_installer"
+MACOS_STAGES = (MACOS_PROTOCOL, MACOS_INSTALLER)
+PR_SCOPED = "pr_scoped"
+
+# Swift bridge tests import these Python test helpers directly or transitively.
+# RepositoryGuardTests follows their local imports so this list cannot silently
+# become incomplete when a helper adds another dependency.
+BRIDGE_TEST_SUPPORT = (
+    "brain/tests/record_voice_sharing.py",
+    "brain/tests/test_continuous_vision.py",
+    "brain/tests/test_live_view.py",
+    "brain/tests/test_subscription_runtime.py",
+)
 
 # The first matching rule wins. `*` also matches `/`.
 RULES = (
-    (".github/workflows/ci.yml", ALL),
+    (".github/workflows/ci.yml", (*ALL, *MACOS_STAGES)),
     (".github/workflows/website.yml", ()),
     (".github/scripts/*", ()),  # Tested by the "Choose checks" job itself.
     (".github/*.md", ()),
-    ("protocol/*", ("python", "rust", "macos")),
+    ("protocol/*", ("python", "rust", "macos", MACOS_PROTOCOL)),
     # Swift tests outside the bridge suites reference these paths.
-    ("brain/src/canopy_brain/egress/catalog.py", ("python", "macos")),
-    ("brain/src/canopy_brain/installed_trial.py", ("python", "macos")),
-    ("brain/src/canopy_brain/screen_reading.py", ("python", "macos")),
+    ("brain/src/canopy_brain/egress/catalog.py", ("python", "macos", *MACOS_STAGES)),
+    ("brain/src/canopy_brain/installed_trial.py", ("python", "macos", *MACOS_STAGES)),
+    ("brain/src/canopy_brain/screen_reading.py", ("python", "macos", *MACOS_STAGES)),
     ("brain/tests/fixtures/target-lookalikes.json", ("python", "macos")),
-    ("brain/pyproject.toml", ("python", "macos")),
-    ("brain/*", ("python", BRIDGE)),
+    ("brain/pyproject.toml", ("python", "macos", *MACOS_STAGES)),
+    *((path, ("python", BRIDGE)) for path in BRIDGE_TEST_SUPPORT),
+    ("brain/tests/*", ("python",)),
+    ("brain/src/*", ("python", BRIDGE, *MACOS_STAGES)),
+    ("brain/*", ("python", BRIDGE, *MACOS_STAGES)),
     ("clients/*.md", ()),
     ("clients/windows/*", ("rust", "windows")),
     ("clients/tests/*", ("rust", "windows")),  # Included by the Windows crate's tests.
@@ -55,24 +74,34 @@ RULES = (
     ("clients/linux/src/lib.rs", ("rust", "windows")),  # Leaves out native.rs elsewhere.
     ("clients/*Cargo.*", ("rust", "windows")),
     ("clients/*", ("rust",)),
+    # Protocol smoke compiles every BrainClient source. The installer persistence
+    # probe compiles every BrainClient and Engine source plus the listed app files.
+    ("Sources/CanopyBrainClient/*", ("python", "macos", *MACOS_STAGES)),
+    ("Sources/CanopyEngine/*", ("python", "macos", MACOS_INSTALLER)),
+    ("Sources/Canopy/Onboarding/OnboardingState.swift", ("python", "macos", MACOS_INSTALLER)),
+    ("Sources/Canopy/ConversationHistoryFile.swift", ("python", "macos", MACOS_INSTALLER)),
+    ("Sources/Canopy/TaskProgressNote.swift", ("python", "macos", MACOS_INSTALLER)),
+    ("Sources/Canopy/ConversationStore.swift", ("python", "macos", MACOS_INSTALLER)),
+    ("Sources/Canopy/ConversationMemory.swift", ("python", "macos", MACOS_INSTALLER)),
+    ("Sources/Canopy/ConversationTurn.swift", ("python", "macos", MACOS_INSTALLER)),
     ("Sources/*", ("python", "macos")),  # A Python test scans every Swift file.
     ("Tests/*", ("python", "macos")),
-    ("Package.swift", ("macos",)),
-    ("scripts/*.swift", ("python", BRIDGE)),  # Compiled by smoke-live.py.
-    ("scripts/smoke-live.py", ("python", BRIDGE)),
-    ("scripts/bundle.sh", ("python", "macos")),
-    ("scripts/installer_readiness.py", ("python", "macos")),
-    ("scripts/*-test.sh", ("python", "macos")),
-    ("scripts/dmg.sh", ("python", "macos")),
-    ("scripts/bundle-stage-runtime.sh", ("python", "macos")),
-    ("scripts/canopy-doctor.py", ("python", "macos")),
-    ("install.sh", ("macos",)),
+    ("Package.swift", ("macos", MACOS_INSTALLER)),
+    ("scripts/*.swift", ("python", BRIDGE, MACOS_PROTOCOL)),  # Compiled by smoke-live.py.
+    ("scripts/smoke-live.py", ("python", BRIDGE, MACOS_PROTOCOL)),
+    ("scripts/bundle.sh", ("python", "macos", MACOS_INSTALLER)),
+    ("scripts/installer_readiness.py", ("python", "macos", MACOS_INSTALLER)),
+    ("scripts/*-test.sh", ("python", "macos", MACOS_INSTALLER)),
+    ("scripts/dmg.sh", ("python", "macos", MACOS_INSTALLER)),
+    ("scripts/bundle-stage-runtime.sh", ("python", "macos", MACOS_INSTALLER)),
+    ("scripts/canopy-doctor.py", ("python", "macos", MACOS_INSTALLER)),
+    ("install.sh", ("macos", MACOS_INSTALLER)),
     ("scripts/check-poster.py", ("python", "macos")),
-    ("scripts/fixtures/*", ("python", "macos")),
+    ("scripts/fixtures/*", ("python", "macos", MACOS_INSTALLER)),
     ("scripts/*", ("python",)),
     ("benchmarks/mail_journey/*.py", ("python", "macos")),
     ("benchmarks/*", ("python",)),
-    ("Resources/*", ("python",)),
+    ("Resources/*", ("python", "macos", MACOS_INSTALLER)),
     ("Makefile", ("python",)),
     ("docs/*", ()),
     ("README.md", ()),
@@ -81,7 +110,7 @@ RULES = (
 
 
 def rule_for(path):
-    return next((jobs for pattern, jobs in RULES if fnmatchcase(path, pattern)), ALL)
+    return next((jobs for pattern, jobs in RULES if fnmatchcase(path, pattern)), (*ALL, *MACOS_STAGES))
 
 
 def on_main(jobs):
@@ -91,7 +120,7 @@ def on_main(jobs):
         jobs = jobs - {BRIDGE} | {"macos"}
     if "rust" in jobs:
         jobs.add("windows")
-    return jobs
+    return jobs & set(ALL)
 
 
 def git(*args, cwd=None):
@@ -121,8 +150,8 @@ def pull_request_files(head_sha, cwd=None):
 def for_pull_request(files):
     """{job or "bridge": reason}. "bridge" is dropped when the full suite runs."""
     if not files:
-        return dict.fromkeys(ALL, "could not list the changed files")
-    reasons = {}
+        return dict.fromkeys((*ALL, *MACOS_STAGES, PR_SCOPED), "could not list the changed files")
+    reasons = {PR_SCOPED: "pull request paths were classified"}
     for path in files:
         for job in rule_for(path):
             reasons.setdefault(job, path)
@@ -197,6 +226,10 @@ def outputs(reasons):
     result = {job: "true" if job in reasons else "false" for job in ALL}
     if bridge:
         result["macos"] = "true"
+    macos = result["macos"] == "true"
+    scoped = PR_SCOPED in reasons
+    result["macos_protocol"] = "true" if macos and (not scoped or MACOS_PROTOCOL in reasons) else "false"
+    result["macos_installer"] = "true" if macos and (not scoped or MACOS_INSTALLER in reasons) else "false"
     result["macos_filter"] = "|".join(BRIDGE_TESTS) if bridge else ""
     return result
 
@@ -211,6 +244,20 @@ def summary(reasons):
         shown = "".join(c for c in reason or "" if c.isprintable() and c not in "`|<>")
         rows.append(f"| {name} | {decision} | `{shown}` |" if reason
                     else f"| {name} | **not run** | nothing that affects it changed |")
+    selected = outputs(reasons)
+    if selected["macos"] == "true":
+        bridge = bool(selected["macos_filter"])
+        rows.extend([
+            "", "| macOS stage | Decision | Because |", "| --- | --- | --- |",
+            f"| Swift tests | {'run bridge tests only' if bridge else 'run full suite'} | "
+            f"`{''.join(c for c in (reasons.get(BRIDGE) if bridge else reasons.get('macos', 'complete non-PR coverage')) if c.isprintable() and c not in '`|<>')}` |",
+            "| Product build | run | `selected macOS job always verifies the app product` |",
+        ])
+        for stage, label in ((MACOS_PROTOCOL, "Protocol smoke"), (MACOS_INSTALLER, "Installer readiness")):
+            run = selected[stage] == "true"
+            reason = reasons.get(stage, "complete non-PR coverage" if run else "changed paths do not affect this stage")
+            shown = "".join(c for c in reason if c.isprintable() and c not in "`|<>")
+            rows.append(f"| {label} | {'run' if run else '**not run**'} | `{shown}` |")
     return "\n".join(rows)
 
 
