@@ -1,0 +1,204 @@
+import ApplicationServices
+import CoreFoundation
+import Foundation
+
+/// AX notices for the one window pinned to an active task.
+/// A notice can only mark that window's references stale. It never refreshes
+/// them, never authorizes a write, and never decides the window is safe.
+final class PinnedWindowWatch: @unchecked Sendable {
+    enum Notice: Equatable {
+        case moved, resized, focusedElement, value, layout, ignored
+
+        init(_ name: CFString) {
+            if CFEqual(name, kAXMovedNotification as CFString) { self = .moved }
+            else if CFEqual(name, kAXResizedNotification as CFString) { self = .resized }
+            else if CFEqual(name, kAXFocusedUIElementChangedNotification as CFString) { self = .focusedElement }
+            else if CFEqual(name, kAXValueChangedNotification as CFString) { self = .value }
+            else if CFEqual(name, kAXLayoutChangedNotification as CFString) { self = .layout }
+            else { self = .ignored }
+        }
+
+        var retiresReference: Bool { self != .ignored }
+    }
+
+    let pinnedPID: pid_t
+    private let overlayPIDs: Set<pid_t>
+    private let ownAction: @Sendable () -> Bool
+    private let lock = NSLock()
+    private var pinnedWindow: AXUIElement?
+    private var tearDown: (() -> Void)?
+    private var stale = false
+    private var deferred = false
+    private var settling = false
+    private var stopped = false
+    private var generation = 0
+    /// Drops the burst caused by reading the window. A later notice still counts.
+    private var quietUntil: ContinuousClock.Instant?
+
+    init(pinnedPID: pid_t, overlayPIDs: Set<pid_t>, ownAction: @escaping @Sendable () -> Bool) {
+        self.pinnedPID = pinnedPID
+        self.overlayPIDs = overlayPIDs
+        self.ownAction = ownAction
+    }
+
+    deinit { stop() }
+
+    var isInstalled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return tearDown != nil && !stopped
+    }
+
+    func isWatching(_ window: AXUIElement) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return tearDown != nil && !stopped && pinnedWindow == window
+    }
+
+    /// Subscribe, then ignore the install burst. `subscribe` returns the removal closure.
+    @discardableResult
+    func install(_ subscribe: () -> (() -> Void)?) -> Bool {
+        stop()
+        guard let cancel = subscribe() else { return false }
+        lock.lock()
+        stopped = false
+        tearDown = cancel
+        lock.unlock()
+        rearm()
+        return true
+    }
+
+    /// Drop every notice from installing the observer. A later notice still counts.
+    func rearm() {
+        let token: Int = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !stopped else { return -1 }
+            stale = false
+            deferred = false
+            generation += 1
+            settling = true
+            quietUntil = ContinuousClock.now + .milliseconds(100)
+            return generation
+        }()
+        guard token >= 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.endSettling(token: token)
+        }
+    }
+
+    func endSettlingForTesting() { endSettling(token: nil) }
+
+    func note(_ notice: Notice, sourcePID: pid_t) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, notice.retiresReference else { return }
+        guard sourcePID == pinnedPID, !overlayPIDs.contains(sourcePID) else { return }
+        // Our own write must not refresh the task in a loop. Keep one mark for afterwards.
+        if ownAction() {
+            deferred = true
+            return
+        }
+        if settling || quietUntil.map({ ContinuousClock.now < $0 }) == true { return }
+        stale = true
+    }
+
+    /// One coalesced mark. Nothing is cleared while this task's own write is still in flight.
+    func takeStale(ownAction: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if stopped || settling || ownAction { return false }
+        let due = stale || deferred
+        if due {
+            stale = false
+            deferred = false
+        }
+        return due
+    }
+
+    func hasPendingStale(ownAction: Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if stopped || settling || ownAction { return false }
+        return stale || deferred
+    }
+
+    func stop() {
+        let cancel: (() -> Void)? = {
+            lock.lock()
+            defer { lock.unlock() }
+            stopped = true
+            stale = false
+            deferred = false
+            settling = false
+            generation += 1
+            let cancel = tearDown
+            tearDown = nil
+            return cancel
+        }()
+        guard let cancel else { return }
+        if Thread.isMainThread {
+            cancel()
+        } else {
+            DispatchQueue.main.sync(execute: cancel)
+        }
+    }
+
+    /// Watch the pinned application and window only. Canopy's overlay is another process.
+    static func install(
+        pid: pid_t,
+        window: AXUIElement,
+        overlayPIDs: Set<pid_t>,
+        ownAction: @escaping @Sendable () -> Bool
+    ) -> PinnedWindowWatch? {
+        let watch = PinnedWindowWatch(pinnedPID: pid, overlayPIDs: overlayPIDs, ownAction: ownAction)
+        watch.pinnedWindow = window
+        let installed = watch.install { watch.subscribe(pid: pid, window: window) }
+        return installed ? watch : nil
+    }
+
+    private func endSettling(token: Int?) {
+        lock.lock()
+        if !stopped, token == nil || token == generation {
+            settling = false
+            if token == nil { quietUntil = nil }
+        }
+        lock.unlock()
+    }
+
+    private func subscribe(pid: pid_t, window: AXUIElement) -> (() -> Void)? {
+        guard Thread.isMainThread else { return nil }
+        var created: AXObserver?
+        guard AXObserverCreate(pid, Self.callback, &created) == .success, let observer = created else { return nil }
+        let application = AXUIElementCreateApplication(pid)
+        let notes: [(AXUIElement, CFString)] = [
+            (window, kAXMovedNotification as CFString),
+            (window, kAXResizedNotification as CFString),
+            (window, kAXValueChangedNotification as CFString),
+            (window, kAXLayoutChangedNotification as CFString),
+            (application, kAXFocusedUIElementChangedNotification as CFString),
+        ]
+        var added: [(AXUIElement, CFString)] = []
+        for (node, name) in notes {
+            guard AXObserverAddNotification(observer, node, name, Unmanaged.passUnretained(self).toOpaque()) == .success else {
+                for (node, name) in added { AXObserverRemoveNotification(observer, node, name) }
+                return nil
+            }
+            added.append((node, name))
+        }
+        let source = AXObserverGetRunLoopSource(observer)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        return {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            for (node, name) in added { AXObserverRemoveNotification(observer, node, name) }
+        }
+    }
+
+    private static let callback: AXObserverCallback = { _, element, name, refcon in
+        guard let refcon else { return }
+        let watch = Unmanaged<PinnedWindowWatch>.fromOpaque(refcon).takeUnretainedValue()
+        var pid: pid_t = 0
+        let source = AXUIElementGetPid(element, &pid) == .success ? pid : watch.pinnedPID
+        watch.note(Notice(name), sourcePID: source)
+    }
+}

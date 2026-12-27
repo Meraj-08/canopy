@@ -259,6 +259,7 @@ enum GeneralAction {
                         ready: () -> Bool = { true }, requireVerification: Bool = false,
                         requestDeadline: ContinuousClock.Instant? = nil,
                         grounded: () -> Bool = { true }, openedWindow: () -> Bool = { false },
+                        precommit: () -> DesktopResult? = { nil },
                         write: () async -> Delivery, effect: () -> Effect,
                         evidence: String, timing: Timing = .init()) async -> DesktopResult {
         guard let turn = authority.activeRevision, !authority.hasUnresolvedWrite, current() else {
@@ -347,6 +348,9 @@ enum GeneralAction {
                 return .refused("The destination changed before the action. Nothing was sent.", refresh: !asked)
             }
         }
+        // Approval and the Calm pause are both awaits. A cover or a layout notice
+        // during either one is still a reason to look again, before any input.
+        if let refusal = precommit() { return refusal }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
               requestDeadline.map({ .now < $0 }) ?? true,

@@ -6,32 +6,39 @@ import Testing
 
 @MainActor
 struct MailArchiveReportTests {
+    private typealias Mail = MailWorkflow<Int>
     private let time = Date(timeIntervalSince1970: 1_800_000_000)
     private let goal = #"In Mail, archive messages matching "failed PR" in "Inbox" of account "Work", keeping the newest 5"#
     private let answer = "I archived 3 matching messages in Mail and kept the newest 5."
 
     /// Only integer handles. The real workflow must see the exact survivors
     /// twice, plus an archive undo command. The last row is unrelated.
-    private func receipt(matching: Int = 8, keeping: Int = 5) async throws -> (DesktopAction, DesktopResult) {
-        typealias Mail = MailWorkflow<Int>
+    private func mailActions(
+        matching: Int, keeping: Int,
+        afterPrepare: ((Mail, LiveExecutionAuthority) throws -> LiveExecutionAuthority)? = nil
+    ) async throws -> (DesktopAction, DesktopResult) {
         let now = Date().timeIntervalSince1970
-        let args: [String: Any] = ["operation": "archive", "review": "required", "target": "Work",
-                                   "value": "Inbox", "text": "failed PR", "count": keeping]
-        let permit: [String: Any] = ["session_id": "s", "permit_id": "p", "cmd_id": "archive",
-                                     "target_app": "com.apple.mail", "issued_at": now, "expires_at": now + 8,
-                                     "frame_seq": 1, "signature": "fixture"]
-        let bytes = try JSONSerialization.data(withJSONObject: ["cmd_id": "archive", "kind": "mail",
-                                                                "permit": permit, "args": args])
-        let action = try JSONDecoder().decode(DesktopAction.self, from: bytes)
-        let authority = LiveExecutionAuthority(mode: .drive)
+        func command(_ operation: String) throws -> DesktopAction {
+            let args: [String: Any] = ["operation": operation, "review": "required", "target": "Work",
+                                       "value": "Inbox", "text": "failed PR", "count": keeping]
+            let permit: [String: Any] = ["session_id": "s", "permit_id": operation, "cmd_id": operation,
+                                         "target_app": "com.apple.mail", "issued_at": now, "expires_at": now + 8,
+                                         "frame_seq": 1, "signature": "fixture"]
+            let bytes = try JSONSerialization.data(withJSONObject: ["cmd_id": operation, "kind": "mail",
+                                                                    "permit": permit, "args": args])
+            return try JSONDecoder().decode(DesktopAction.self, from: bytes)
+        }
+        let grant = UUID()
+        var authority = LiveExecutionAuthority(mode: .drive)
         let admitted = authority.admit(startMonitor: { { true } })
         try #require(admitted)
         let archived = matching - keeping
         var written = false
+        var selected: [Int] = []
         let mail = Mail(snapshot: { _ in
             var selection = SelectionReading<Int>(complete: true)
             selection.add(10, selected: [20]) { _ in "Inbox" }
-            selection.add(30, selected: written ? [] : Array(1...archived)) { _ in "Selected" }
+            selection.add(30, selected: selected) { _ in "Selected" }
             let first = written ? archived + 1 : 1
             let rows = (first...(matching + 1)).map {
                 Mail.Message(row: $0, header: $0 > matching ? "Passed PR" : "Failed PR",
@@ -41,14 +48,65 @@ struct MailArchiveReportTests {
                          messages: rows, selection: selection, target: 40,
                          undo: written ? "Undo Archive Messages" : "other")
         }, write: { input in
-            #expect(input == .press(40))
-            written = true
+            switch input {
+            case .select(30, let rows): selected = rows
+            case .press(40):
+                written = true
+                selected = []
+            default: Issue.record("Unexpected Mail input")
+            }
             return .delivered
-        }, selectionReady: { true }, current: { true }, grounded: { true })
-        let result = await mail.run(action, authority: authority, repeated: false, pace: .quick, sleep: { _ in },
-                                    review: { _, _ in { _ in true } }, risk: { .ask("Review archive") })
+        }, selectionReady: { true }, current: { true }, grounded: { true }, reviewState: .init())
+        func execute(_ action: DesktopAction) async throws -> DesktopResult {
+            let revision = try #require(authority.activeRevision)
+            let expiresAt = try #require(action.permit?.expiresAt)
+            try #require(authority.beginCommand(revision: revision, expiresAt: expiresAt))
+            let result = await mail.run(action, grant: grant, authority: authority, repeated: false, pace: .quick,
+                sleep: { _ in }, review: { _, _ in { _ in true } }, risk: { .ask("Review archive") })
+            return authority.endCommand(result)
+        }
+        try #require(await execute(command("prepare")).verified)
+        if let afterPrepare { authority = try afterPrepare(mail, authority) }
+        let action = try command("archive")
+        return (action, try await execute(action))
+    }
+
+    private func receipt(matching: Int = 8, keeping: Int = 5) async throws -> (DesktopAction, DesktopResult) {
+        let (action, result) = try await mailActions(matching: matching, keeping: keeping)
         try #require(result.mailArchiveCounts != nil)
         return (action, result)
+    }
+
+    @Test func detachClearsTheReviewBeforeReattach() async throws {
+        let suite = "MailDetach." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let live = LiveSessionController(defaults: defaults, foreground: { nil },
+                                         conversations: ConversationStore(inMemory: true))
+        let (_, result) = try await mailActions(matching: 8, keeping: 5) { mail, oldAuthority in
+            let prior = DesktopActionExecutor(ownerToken: "fixture", authority: oldAuthority)
+            prior.connect(to: live.readGate)
+            prior.isolatedMail = mail
+            live.authority = oldAuthority
+            live.executor = prior
+            live.detachSession()
+            try #require(live.executor == nil && oldAuthority.activeRevision == nil)
+
+            let authority = LiveExecutionAuthority(mode: .drive)
+            let admitted = authority.admit(startMonitor: { { true } })
+            try #require(admitted)
+            let reattached = DesktopActionExecutor(ownerToken: "fixture", authority: authority)
+            reattached.connect(to: live.readGate)
+            live.authority = authority
+            live.executor = reattached
+            // Retain the fixture's state and grant across the attach so
+            // clearing the review is what prevents the archive.
+            reattached.isolatedMail = mail
+            return authority
+        }
+        #expect(result.dispatchCertainty == .notSent)
+        #expect(result.message == "Review the messages before archiving.")
+        #expect(result.mailArchiveCounts == nil)
     }
 
     private func start(_ store: ConversationStore, target: String = "com.apple.mail",

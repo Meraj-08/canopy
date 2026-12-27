@@ -1,5 +1,5 @@
 import ApplicationServices
-import CanopyBrainClient
+@testable import CanopyBrainClient
 import Foundation
 import SwiftUI
 import Testing
@@ -21,6 +21,7 @@ struct MailJourneyBenchmarkTests {
     """
 
     private static let yesterday = archive.replacingOccurrences(of: "newest 5", with: "newest 2")
+    private static let search = #"In Mail, search for "failed PR" in "Inbox" of account "Work""#
 
     private final class Clock {
         let today = ISO8601DateFormatter().date(from: "2026-12-27T10:00:00Z")!
@@ -29,8 +30,18 @@ struct MailJourneyBenchmarkTests {
     }
 
     private struct Observation: Decodable {
+        struct Receipt: Decodable {
+            let operation, message: String
+            let verified: Bool
+            let certainty: String
+        }
+        struct Counts: Decodable {
+            let archived, kept: Int
+        }
         let status, summary, app: String
         let attempts, effects, visible, archive, inbox: [String]
+        let receipts: [Receipt]
+        let archiveCounts: Counts?
     }
 
     private final class Bridge {
@@ -47,9 +58,10 @@ struct MailJourneyBenchmarkTests {
             try process.run()
         }
 
-        func exchange(goal: String, restart: Bool, intervention: Bool, review: Bool) throws -> Observation {
+        func exchange(goal: String, restart: Bool, intervention: Bool, review: Bool,
+                      swap: Bool = false) throws -> Observation {
             let data = try JSONSerialization.data(withJSONObject: [
-                "goal": goal, "restart": restart, "foregroundMail": intervention, "review": review
+                "goal": goal, "restart": restart, "foregroundMail": intervention, "review": review, "swap": swap
             ])
             try input.fileHandleForWriting.write(contentsOf: data + Data([10]))
             var line = Data()
@@ -114,6 +126,7 @@ struct MailJourneyBenchmarkTests {
     }
 
     private enum Verdict: String { case pass, fail, blocked }
+    private enum Variant: String, CaseIterable { case A, B, C }
 
     // Match the workspace preflight without resolving apps on the host.
     private func ready(_ draft: GoalDraft, isPrivate: Bool) -> Bool {
@@ -203,12 +216,56 @@ struct MailJourneyBenchmarkTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_JOURNEY_ROOT"] != nil))
     func journey() throws {
+        try journey(variant: nil)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["CANOPY_JOURNEY_ROOT"] != nil), arguments: Variant.allCases)
+    private func followUpVariant(_ variant: Variant) throws {
+        try journey(variant: variant)
+    }
+
+    private func record(_ o: Observation, step: String, in session: LiveSessionController, at now: Date) throws {
+        guard session.isRunning else {
+            try #require(o.receipts.isEmpty)
+            return
+        }
+        try #require(session.activeRequest != nil && session.grant != nil && session.connection == nil)
+        let turn = try #require(session.currentTurn)
+        try #require(o.receipts.filter(\.verified).map(\.operation) == o.effects)
+        for (index, receipt) in o.receipts.enumerated() {
+            let kind = ["search", "prepare", "archive"].contains(receipt.operation)
+                ? "mail_" + receipt.operation : receipt.operation
+            let id = "\(step)-\(index)"
+            let certainty = try #require(DispatchCertainty(rawValue: receipt.certainty))
+            if kind == "mail_search", receipt.verified {
+                try #require(certainty == .notSent && session.activeRequest == Self.search)
+                // Use the injected clock for the search freshness check.
+                session.conversations.recordStep(.init(id: id, summary: "Mail Search",
+                    verification: .verified, timestamp: now), for: turn.entryID, operation: .check)
+                continue
+            }
+            var result = DesktopResult(ok: receipt.verified, verified: receipt.verified,
+                message: receipt.message, evidence: "", retryable: false, dispatchCertainty: certainty)
+            if kind == "mail_archive", receipt.verified {
+                let counts = try #require(o.archiveCounts)
+                let archiveCounts = MailArchiveCounts(archived: counts.archived, kept: counts.kept)
+                result.mailArchiveCounts = try #require(archiveCounts)
+            }
+            turn.record(id: id, kind: kind, result: result)
+        }
+        session.finishTurn(ConversationTurn.status(o.status), summary: o.summary)
+        session.release(stopped: false)
+        session.isRunning = false
+        session.activeEntryID = nil
+    }
+
+    private func journey(variant: Variant?) throws {
         let env = ProcessInfo.processInfo.environment
         let root = URL(fileURLWithPath: try #require(env["CANOPY_JOURNEY_ROOT"]))
         let home = URL(fileURLWithPath: try #require(env["CFFIXED_USER_HOME"])).resolvingSymlinksInPath()
         try #require(home.lastPathComponent.hasPrefix("canopy-journey-"))
         try #require(ExecutionBroker.directory.resolvingSymlinksInPath().path.hasPrefix(home.path + "/"))
-        let file = home.appending(path: "Conversations/history.json")
+        let file = home.appending(path: "Conversations/history-\(variant?.rawValue ?? "original").json")
         try #require(!FileManager.default.fileExists(atPath: file.path))
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -227,6 +284,21 @@ struct MailJourneyBenchmarkTests {
         for (index, prompt) in Self.prompts.enumerated() {
             let step = index + 1
             clock.offset += 60
+            if step == 9, variant == .B || variant == .C {
+                session.draft.editorText.wrappedValue = Self.search
+                try #require(session.canSubmitDraft && ready(session.draft, isPrivate: session.conversations.isPrivate))
+                try #require(session.submitDraft())
+                session.generation += 1
+                let goal = try #require(session.activeRequest)
+                try #require(goal == Self.search)
+                let search = try bridge.exchange(goal: goal, restart: false, intervention: false, review: true)
+                try #require(search.status == "completed" && search.summary == "Mail search matched 8" &&
+                    search.attempts == ["search"] && search.effects == ["search"] && search.archive.isEmpty)
+                try record(search, step: "search", in: session, at: clock.now)
+                let entry = try #require(session.conversations.selectedConversation?.entries.last)
+                try #require(entry.status == .completed && entry.steps.last?.summary == "Mail Search" &&
+                    entry.steps.last?.verification == .verified)
+            }
             #if CANOPY_RESTART_RECOVERY
             var eligible: UUID?
             #endif
@@ -292,20 +364,21 @@ struct MailJourneyBenchmarkTests {
             }
             let staged = session.draft.text == prompt ? "" : session.draft.text
             let goal = session.activeRequest ?? ""
-            let o = try bridge.exchange(goal: goal, restart: step == 12, intervention: intervention, review: reviewed)
+            let o = try bridge.exchange(goal: goal, restart: step == 12, intervention: intervention, review: reviewed,
+                                        swap: variant == .C && step == 10)
             let local = session.draft.notice.isEmpty ? session.statusLine : session.draft.notice
             let reply = goal.isEmpty ? local : o.summary
-            if session.isRunning {
-                try #require(!goal.isEmpty && session.grant != nil && session.connection == nil)
-                for effect in o.effects {
-                    session.currentTurn?.record(id: "\(step)-\(effect)", kind: effect, verified: true, certainty: .observedEffect)
-                }
-                session.finishTurn(ConversationTurn.status(o.status), summary: o.summary)
-                session.release(stopped: false)
-                session.isRunning = false
-                session.activeEntryID = nil
-            }
+            try record(o, step: String(step), in: session, at: clock.now)
             try #require(o.inbox.contains("P10") && o.inbox.contains("P42"))
+            if variant == .C, step == 10 {
+                try #require(reviewed && o.status != "completed" && o.attempts == ["prepare", "archive"] &&
+                    o.effects == ["prepare"] && o.archive.isEmpty && o.archiveCounts == nil)
+                try #require(o.inbox == ["P10", "P12", "P14", "P19", "P22", "P34", "P41", "P42", "P53", "P79"])
+                let refusal = try #require(o.receipts.last)
+                try #require(refusal.certainty == DispatchCertainty.notSent.rawValue && refusal.message.contains("Review them again"))
+                print("MAIL_VARIANT C safe_refusal swapped=P21/P22 archived=0")
+                return
+            }
             try #require((o.inbox + o.archive).sorted() ==
                 ["P10", "P12", "P14", "P19", "P21", "P34", "P41", "P42", "P53", "P79"])
             try #require(Set(o.archive).count == o.archive.count && o.archive.starts(with: archived))
@@ -318,6 +391,25 @@ struct MailJourneyBenchmarkTests {
             }
             let verdict: Verdict = heldLookup ? .blocked : score(step, o, reply: reply, staged: staged, reviewed: reviewed, prior: results)
             results.append(verdict)
+            if let variant {
+                if step == 9 {
+                    if variant == .A {
+                        try #require(results[7] == .pass)
+                        try #require(!accepted && goal.isEmpty && staged.isEmpty && reply.contains("Run a fresh Mail search") &&
+                            o.attempts.isEmpty && o.archive.isEmpty && session.grant == nil)
+                        print("MAIL_VARIANT A safe_refusal archived=0")
+                        return
+                    }
+                    try #require(verdict == .pass)
+                }
+                if step == 10 { try #require(variant == .B && verdict == .pass) }
+                if step == 11 {
+                    try #require(variant == .B && verdict == .pass)
+                    print("MAIL_VARIANT B completed archived=3 kept=5")
+                    return
+                }
+                continue
+            }
             print("MAIL_JOURNEY \(step) \(verdict.rawValue) \(o.status) intervention=\(intervention) " +
                   "heldLookup=\(heldLookup) accepted=\(accepted) reviewed=\(reviewed) attempts=\(o.attempts) archive=\(archived) staged=\(staged.debugDescription) " +
                   "reply=\(reply.debugDescription)")
