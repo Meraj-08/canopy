@@ -401,7 +401,7 @@ struct ConnectedCommandPanel: View {
             guard PanelVoiceClick.offers(holdToTalk: holdToTalk, canRecord: session.canRecord,
                                          running: session.isRunning, listening: false) else { return true }
             session.workspaceRecording = false
-            _ = talk.begin(session.reviewedVoice) { text in session.draft.reviewShortcut(text) }
+            _ = talk.begin(session.reviewedVoice) { text in session.draft.reviewShortcut(text, take: session.reviewedVoice.deliveringTake) }
             return true
         case .stopSpeaking:
             talk.finish(session.reviewedVoice)
@@ -468,7 +468,7 @@ struct ConnectedMenuBar: View {
             guard PanelVoiceClick.offers(holdToTalk: holdToTalk, canRecord: session.canRecord,
                                          running: session.isRunning, listening: false) else { return true }
             session.workspaceRecording = false
-            _ = talk.begin(session.reviewedVoice) { text in session.draft.reviewShortcut(text) }
+            _ = talk.begin(session.reviewedVoice) { text in session.draft.reviewShortcut(text, take: session.reviewedVoice.deliveringTake) }
             return true
         case .stopSpeaking:
             talk.finish(session.reviewedVoice)

@@ -14,10 +14,11 @@ enum PanelDraftGate {
         if draft.text != text { draft.text = text }
         guard draft.readyToSubmit(isPrivate: isPrivate, resolve: resolve) else { return false }
         if !send() {
-            // A local clarification leaves the typed shorthand in place so
-            // the user can focus a window and retry. Ordinary refusals reset it.
-            let unchangedFollowUp = draft.isTypedSubmission(text) && TaskFollowUp(text) != nil
-            if draft.followUpReview == nil, !unchangedFollowUp, keepAfterRefusal() { draft.text = text }
+            // Reassigning the same text loses its typed revision. Keep it for
+            // local clarifications so the user can edit the request in place.
+            let typedClarification = draft.isTypedSubmission(text) &&
+                (TaskFollowUp(text) != nil || MemoryMutation.parse(text) != nil)
+            if draft.followUpReview == nil, !typedClarification, keepAfterRefusal() { draft.text = text }
             return false
         }
         return true

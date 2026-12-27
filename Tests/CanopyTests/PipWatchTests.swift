@@ -12,6 +12,139 @@ struct PipWatchTests {
         try #require(DesktopTarget(pid: 100_001, bundle: "test.fixture", window: AXUIElementCreateApplication(id)))
     }
 
+    @Test func namedCommandWaitsForExplicitStart() throws {
+        let window = try target()
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = LiveSessionController(defaults: defaults, foreground: { window })
+        session.selectMode(.background)
+        let text = "Tell me when this says Approved"
+        try #require(LiveSessionController.WatchSubmission.classify(text, mode: .background) != nil)
+        #expect(session.sendCommand(text, mode: .background))
+        #expect(session.pipWatch.phase == .choosing(window.bundle))
+        #expect(session.pipWatch.notification == .named("Approved"))
+        #expect(session.statusLine == "Review the window and exact text, then choose Start watching.")
+    }
+
+    @Test(arguments: [false, true])
+    func namedWatchConfirmsMatchesInTheWindowAndDistinguishesAlreadyTrue(alreadyTrue: Bool) async throws {
+        let original = try target()
+        let different = try target(100_009)
+        let handle = PipWatchHandle(try #require(original.window))
+        let label = PipWatchHandle(AXUIElementCreateApplication(100_010))
+        var foreground = original
+        var reads = 0
+        var wake: PipWatchFocus.Callback?
+        var notices: [String] = []
+        let watch = PipWatchController(observeFocus: { _, _ in {} }, observeEvents: { _, _, changed, _ in
+            foreground = different
+            wake = changed
+            changed()
+            return {}
+        }, bind: { _ in { true } }, read: { target, _ in
+            #expect(target == original)
+            reads += 1
+            let found = alreadyTrue || reads > 1
+            return .init(handle: handle, signal: found ? .completed : .running, windowID: 7,
+                         namedMatch: found ? label : nil, windowTitle: "Review")
+        })
+        let listener = watch.$phase.sink { if case .notice(let text) = $0 { notices.append(text) } }
+        defer { listener.cancel() }
+        watch.prepare(original, notification: .named("Approved"))
+        #expect(reads == 0)
+        let started = watch.startBackground(hints: false, current: { foreground }, allowed: { true })
+        let task = try #require(started)
+        await task.value
+        wake?()
+        #expect(reads == (alreadyTrue ? 2 : 3))
+        #expect(notices.count == 1)
+        let notice = try #require(notices.first)
+        #expect(notice.contains("“Review”"))
+        #expect(notice.contains("“Approved”"))
+        #expect(notice.contains(" at "))
+        #expect(notice.contains("already showed") == alreadyTrue)
+    }
+
+    @Test(arguments: ["window", "label", "reverted", "expired", "access"])
+    func namedWatchRejectsAnUnconfirmedReading(change: String) async throws {
+        let original = try target()
+        let handle = PipWatchHandle(try #require(original.window))
+        let label = PipWatchHandle(AXUIElementCreateApplication(100_010))
+        var instant = ContinuousClock.now
+        var reads = 0
+        let watch = PipWatchController(now: { instant }, wait: {}, observeFocus: { _, _ in {} },
+                                       bind: { _ in { true } }, read: { _, _ in
+            reads += 1
+            switch reads {
+            case 1: return .init(handle: handle, signal: .running, windowID: 7)
+            case 2: return .init(handle: handle, signal: .completed, windowID: 7, namedMatch: label)
+            default:
+                if change == "expired" { instant += .seconds(600) }
+                if change == "access" { return nil }
+                let result = change == "label" ? PipWatchHandle(AXUIElementCreateApplication(100_011)) : label
+                return .init(handle: handle, signal: change == "reverted" ? .running : .completed,
+                             windowID: change == "window" ? 8 : 7, namedMatch: result)
+            }
+        })
+        watch.prepare(original, notification: .named("Approved"))
+        let started = watch.startBackground(hints: false, current: { original }, allowed: { true })
+        let task = try #require(started)
+        await task.value
+        #expect(reads == 3)
+        if change == "expired" {
+            guard case .timedOut = watch.screen?.phase else { Issue.record("Expected timeout"); return }
+        } else {
+            guard case .lost = watch.screen?.phase else { Issue.record("Expected loss"); return }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func namedWatchStopsOnWindowClosureOrCancel(closed: Bool) async throws {
+        let original = try target()
+        let handle = PipWatchHandle(try #require(original.window))
+        var reads = 0
+        var stop: PipWatchFocus.Callback?
+        var removals = 0
+        var cancel: PipWatchFocus.Callback?
+        let watch = PipWatchController(observeFocus: { _, _ in {} }, observeEvents: { _, _, wake, revoke in
+            stop = revoke
+            wake()
+            return { removals += 1 }
+        }, bind: { _ in { true } }, read: { _, _ in
+            reads += 1
+            if reads == 1 { return .init(handle: handle, signal: .running) }
+            if reads == 3 {
+                if closed { stop?() } else { cancel?() }
+            }
+            return .init(handle: handle, signal: .completed, namedMatch: handle)
+        })
+        cancel = { [weak watch] in
+            watch?.receive(.stopWatching, hints: false, current: { original }, allowed: { true })
+        }
+        watch.prepare(original, notification: .named("Approved"))
+        let started = watch.startBackground(hints: false, current: { original }, allowed: { true })
+        let task = try #require(started)
+        await task.value
+        stop?()
+        #expect(reads == 3 && removals == 1)
+        if closed { #expect(watch.phase == .notice("Watch stopped. The selected window closed.")) }
+        else { #expect(watch.phase == .closed) }
+    }
+
+    @Test func namedWatchRequiresConsistentFieldsAndNoSubstrings() throws {
+        for label in ["Not approved", "Not Approved", "Approved by nobody yet", "Approved\nUnverified", "Approved."] {
+            #expect(try !PipWatchReader.matchesNamedText("Approved", labels: [label], alreadyMatched: false))
+        }
+        #expect(try PipWatchReader.matchesNamedText("Approved", labels: ["", "Approved"], alreadyMatched: false))
+        #expect(throws: PipWatchStop.ambiguousText) {
+            try PipWatchReader.matchesNamedText("Approved", labels: ["Approved", "Pending"], alreadyMatched: false)
+        }
+        #expect(throws: PipWatchStop.ambiguousText) {
+            try PipWatchReader.matchesNamedText("Approved", labels: ["Approved"], alreadyMatched: true)
+        }
+    }
+
     @Test func onlyOneUnambiguousWholeLabel() throws {
         for (kind, active, done) in [(PipWatchKind.build, "Building…", "Build succeeded"),
                                      (.upload, "Uploading 15%", "Upload complete"),

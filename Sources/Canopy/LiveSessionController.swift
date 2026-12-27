@@ -65,6 +65,13 @@ final class LiveSessionController: ObservableObject {
     var localMemoryDisplay: AnyCancellable?
     private var provenanceReloadObserver: AnyCancellable?
     let appNotes: AppNotes
+    var memoryMutationExpiry: Task<Void, Never>?
+    var memoryMutationPreview: MemoryMutationPreview? {
+        didSet {
+            memoryMutationExpiry?.cancel()
+            memoryMutationExpiry = nil
+        }
+    }
     let reviewedVoice = VoiceSession()
     let voiceChoice: VoiceChoice
     var requestedVoice: VoiceRoute?
@@ -131,6 +138,8 @@ final class LiveSessionController: ObservableObject {
         @MainActor
         static func classify(_ text: String, mode: BrainExecutionMode,
                              enabled: Bool = PipWatchIntent.isEnabled) -> Self? {
+            // Words in a quoted fact or note are data, never a Watch request.
+            guard MemoryMutation.parse(text) == nil else { return nil }
             switch PipWatchIntent.reviewed(text, enabled: true) {
             case .globalStop: return .stopAll
             case .stopWatching: return .stopWatch
@@ -138,14 +147,18 @@ final class LiveSessionController: ObservableObject {
             // A topic like “export .mat files” can trigger Watch clarification.
             // Leave local queries to the dispatcher without recording a Watch turn.
             case _ where LiveSessionController.isLocalMemoryQuery(text): return nil
-            case .propose where mode == .dryRun, .clarify where mode == .dryRun:
+            case .propose where mode == .dryRun, .clarify where mode == .dryRun, .clarifyText where mode == .dryRun:
                 return .explain("Choose an active mode, then use the Watch picker to review and start watching.")
-            case .propose where !enabled, .clarify where !enabled:
+            case .propose where !enabled, .clarify where !enabled, .clarifyText where !enabled:
                 return .explain("Use the Watch picker to choose a job and start watching.")
             case .propose(let kind, let notification, let language):
                 return .offer(kind, notification, language)
             case .clarify:
                 return .explain("Which visible export, build, upload, render or download should I watch?")
+            case .clarifyText(let language):
+                return .explain(language.choose("Which exact text should I watch for? Focus the window you want to watch.",
+                                                "कौन-सा सटीक टेक्स्ट देखूँ? चुनी हुई विंडो सामने लाएँ।",
+                                                "Kaunsa exact text dekhun? Apni window saamne laayein."))
             }
         }
 
@@ -708,7 +721,14 @@ final class LiveSessionController: ObservableObject {
     }
     var connectedMode: BrainExecutionMode?
     var connectionAttempt: Task<Void, Error>?
-    var generation = 0
+    var generation = 0 {
+        didSet {
+            if let preview = memoryMutationPreview {
+                memoryMutationPreview = nil
+                clearLocalMemoryReply(matching: preview.message)
+            }
+        }
+    }
     @Published var taskStarted = false
     var mediaGeneration = 0
     var screenGeneration = 0
@@ -782,6 +802,7 @@ final class LiveSessionController: ObservableObject {
          brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765,
          conversations: ConversationStore? = nil, preferences: Preferences? = nil,
          voiceChoice: VoiceChoice? = nil,
+         appNotes: AppNotes? = nil,
          modelExists: @escaping (String) -> Bool = { _ in true }) {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
@@ -799,7 +820,7 @@ final class LiveSessionController: ObservableObject {
         self.preferences = store
         self.activeMode = store.value.lastMode == BrainExecutionMode.guide.rawValue ? .guide : Self.act(store)
         self.conversations = conversations ?? ConversationStore(inMemory: !production)
-        self.appNotes = AppNotes(storage: production
+        self.appNotes = appNotes ?? AppNotes(storage: production
             ? KeychainStore(service: "com.canopy.app-notes")
             : InMemorySecretStore())
         self.defaults = defaults
