@@ -258,3 +258,41 @@ extension ParagraphExecutorTests {
         }
     }
 }
+
+extension ParagraphExecutorTests {
+    @Test func onlyCompleteComparisonsCanConfirmUnchangedDocuments() {
+        func scan(_ failure: String?) -> [Int: String]? {
+            ParagraphDocuments.scan(windows: failure == "windows" ? nil : [1, 2],
+                subrole: { $0 == 2 && failure == "subrole" ? nil : "AXStandardWindow" },
+                minimized: { $0 == 2 && failure == "minimized" ? nil : $0 == 2 && failure == "hidden" },
+                children: { node -> [Int]? in
+                    switch node {
+                    case 1: return [3]
+                    case 2: return [4, 5]
+                    case 3: return [6]
+                    case 4: return [7]
+                    case 5: return failure == "children" ? nil : [8]
+                    default: return nil
+                    }
+                }, role: { node in
+                    if node == 5 && failure == "role" { return nil }
+                    if node == 8 { return failure == "field" ? nil : "AXScrollBar" }
+                    return node < 6 ? "AXScrollArea" : "AXTextArea"
+                }, stamp: { window, _, minimized in
+                    window == 2 && failure == "text" ? nil : (minimized ? "Minimized" : "Draft")
+                })
+        }
+        func confirmed(_ first: String?, _ second: String?) -> Bool {
+            guard let before = scan(first), let after = scan(second) else { return false }
+            return ParagraphInventory(values: before).unchanged(except: 1, current: after)
+        }
+        #expect(confirmed(nil, nil))
+        #expect(confirmed("hidden", "hidden"))
+        #expect(!confirmed(nil, "hidden"))
+        for failure in ["windows", "subrole", "minimized", "children", "role", "field", "text"] {
+            #expect(!confirmed(failure, nil))
+            #expect(!confirmed(nil, failure))
+            #expect(!confirmed(failure, failure))
+        }
+    }
+}

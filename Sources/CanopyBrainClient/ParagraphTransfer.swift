@@ -147,6 +147,7 @@ package struct ParagraphDocuments {
     package struct Stamp: Equatable {
         package let identity: EditDestination<AXUIElement>
         let editor: AXUIElement
+        let minimized: Bool
         let digest: SHA256.Digest
     }
 
@@ -166,38 +167,68 @@ package struct ParagraphDocuments {
         return documents
     }
 
+    static func scan<Node: Hashable, Value>(windows: [Node]?, subrole: (Node) -> String?,
+                                           minimized: (Node) -> Bool?, children: (Node) -> [Node]?,
+                                           role: (Node) -> String?, stamp: (Node, Node, Bool) -> Value?) -> [Node: Value]? {
+        guard let windows, windows.count <= 12, Set(windows).count == windows.count,
+              let documents = documentWindows(windows, subrole: subrole) else { return nil }
+        var values = [Node: Value]()
+        for window in documents {
+            guard let minimized = minimized(window), let nodes = children(window) else { return nil }
+            var editor: Node?
+            for node in nodes {
+                guard let kind = role(node), !kind.isEmpty else { return nil }
+                guard kind == kAXScrollAreaRole else { continue }
+                guard let contents = children(node) else { return nil }
+                for child in contents {
+                    guard let kind = role(child), !kind.isEmpty else { return nil }
+                    if kind == kAXTextAreaRole {
+                        guard editor == nil else { return nil }
+                        editor = child
+                    }
+                }
+            }
+            guard let editor, let value = stamp(window, editor, minimized) else { return nil }
+            values[window] = value
+        }
+        return values
+    }
+
     package static func observe() -> Self? {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit")
         guard apps.count <= 1, CapturePrivacyFilter().allowsWindow(bundleID: "com.apple.TextEdit") else { return nil }
-        var stamps = [AXUIElement: Stamp]()
-        if let app = apps.first {
-            guard AppleSignature.matches(pid: app.processIdentifier, bundle: "com.apple.TextEdit") else { return nil }
-            let root = AXUIElementCreateApplication(app.processIdentifier)
-            guard AXUIElementSetMessagingTimeout(root, 0.08) == .success,
-                  let windows = root.read(kAXWindowsAttribute) as? [AXUIElement], windows.count <= 12,
-                  let documents = documentWindows(windows, subrole: { $0.read(kAXSubroleAttribute) as? String })
-            else { return nil }
-            for window in documents {
-                guard !window.sensitive, window.bool(kAXModalAttribute) != true,
-                      let children = window.read(kAXChildrenAttribute) as? [AXUIElement] else { return nil }
-                let fields = children.filter { $0.string(kAXRoleAttribute) == kAXScrollAreaRole }
-                    .flatMap { $0.read(kAXChildrenAttribute) as? [AXUIElement] ?? [] }
-                    .filter { $0.string(kAXRoleAttribute) == kAXTextAreaRole }
-                guard fields.count == 1, let field = fields.first, field.element(kAXWindowAttribute) == window,
-                      !field.protectedParagraphField, let value = field.editorText, value.utf8.count <= 262144 else { return nil }
-                let identity = EditDestination(pid: app.processIdentifier, window: window,
-                    title: window.string(kAXTitleAttribute), document: window.documentReference)
-                guard let name = identity.name, WindowCaptureScope.allowsText(name) else { return nil }
-                stamps[window] = Stamp(identity: identity, editor: field, digest: SHA256.hash(data: Data(value.utf8)))
-            }
+        guard let app = apps.first else { return Self(inventory: .init(values: [:])) }
+        guard AppleSignature.matches(pid: app.processIdentifier, bundle: "com.apple.TextEdit") else { return nil }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        guard AXUIElementSetMessagingTimeout(root, 0.08) == .success else { return nil }
+        let stamps = scan(windows: root.read(kAXWindowsAttribute) as? [AXUIElement],
+            subrole: { $0.read(kAXSubroleAttribute) as? String },
+            minimized: { $0.bool(kAXMinimizedAttribute) },
+            children: { $0.read(kAXChildrenAttribute) as? [AXUIElement] },
+            role: { $0.read(kAXRoleAttribute) as? String }
+        ) { window, field, minimized -> Stamp? in
+            guard !window.protectedParagraphField, window.bool(kAXModalAttribute) == false,
+                  let title = window.read(kAXTitleAttribute) as? String,
+                  field.element(kAXWindowAttribute) == window, !field.protectedParagraphField,
+                  let value = field.editorText, value.utf8.count <= 262144 else { return nil }
+            var raw: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &raw)
+            let reference = (raw as? URL)?.absoluteString ?? (raw as? String)
+            guard status == .noValue || (status == .success && reference != nil) else { return nil }
+            let identity = EditDestination(pid: app.processIdentifier, window: window, title: title,
+                                           document: reference ?? "")
+            guard let name = identity.name, WindowCaptureScope.allowsText(name) else { return nil }
+            return Stamp(identity: identity, editor: field, minimized: minimized, digest: SHA256.hash(data: Data(value.utf8)))
         }
+        guard let stamps else { return nil }
         return Self(inventory: .init(values: stamps))
     }
 
     package func verified(_ destination: Stamp, text: String) -> Bool {
         let key = destination.identity.window
         guard let after = Self.observe()?.inventory.values, inventory.unchanged(except: key, current: after),
-              let current = after[key], current.identity == destination.identity, current.editor == destination.editor,
+              let current = after[key], !current.minimized, !destination.minimized,
+              current.identity == destination.identity, current.editor == destination.editor,
               !current.editor.protectedParagraphField, let value = current.editor.editorText,
               SHA256.hash(data: Data(value.utf8)) == current.digest else { return false }
         return ParagraphTransfer.once(text, in: value)
@@ -247,9 +278,20 @@ extension ParagraphDocuments.Stamp {
 
 private extension AXUIElement {
     var protectedParagraphField: Bool {
-        AXTreeCrawler.isSecureField(role: string(kAXRoleAttribute), subrole: string(kAXSubroleAttribute),
-            title: string(kAXTitleAttribute), descriptionText: string(kAXDescriptionAttribute),
-            identifier: string(kAXIdentifierAttribute), placeholder: string(kAXPlaceholderValueAttribute))
+        func optional(_ key: String) -> String? {
+            var raw: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(self, key as CFString, &raw) {
+            case .success: return raw as? String
+            case .noValue, .attributeUnsupported: return ""
+            default: return nil
+            }
+        }
+        guard let role = read(kAXRoleAttribute) as? String, !role.isEmpty,
+              let subrole = optional(kAXSubroleAttribute), let title = optional(kAXTitleAttribute),
+              let description = optional(kAXDescriptionAttribute), let identifier = optional(kAXIdentifierAttribute),
+              let placeholder = optional(kAXPlaceholderValueAttribute) else { return true }
+        return AXTreeCrawler.isSecureField(role: role, subrole: subrole, title: title, descriptionText: description,
+                                           identifier: identifier, placeholder: placeholder)
     }
 }
 
