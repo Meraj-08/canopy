@@ -157,6 +157,91 @@ package enum CommandIntentParser {
         return lowercase ? collapsed.lowercased() : collapsed
     }
 
+    /// Normalizes unquoted text (NFC, Devanagari digits, curly apostrophes, whitespace collapsing)
+    /// while preserving quoted spans (`"..."`, `“...”`, `«...»`) verbatim so literal revision payloads
+    /// keep exact spacing, Devanagari digits, and curly apostrophes.
+    private static func normalizePreservingQuotedSpans(_ raw: String, maxUTF8Length: Int = maxUTF8Length) -> String? {
+        guard !raw.isEmpty, raw.utf8.count <= maxUTF8Length else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F || (0x80...0x9F).contains(v)
+                || v == 0x200E || v == 0x200F || (0x202A...0x202E).contains(v)
+                || (0x2066...0x2069).contains(v) || v == 0xFEFF || v == 0xFFFD {
+                return nil
+            }
+        }
+
+        func normalizeUnquotedSegment(_ segment: Substring) -> String {
+            var mapped = String()
+            mapped.reserveCapacity(segment.count)
+            for scalar in String(segment).precomposedStringWithCanonicalMapping.unicodeScalars {
+                switch scalar.value {
+                case 0x0966...0x096F:
+                    mapped.unicodeScalars.append(UnicodeScalar(0x30 + (scalar.value - 0x0966))!)
+                case 0x2018, 0x2019:
+                    mapped.append("'")
+                default:
+                    mapped.unicodeScalars.append(scalar)
+                }
+            }
+            var result = String()
+            result.reserveCapacity(mapped.count)
+            var inSpace = false
+            for ch in mapped {
+                if ch.isWhitespace {
+                    if !inSpace {
+                        result.append(" ")
+                        inSpace = true
+                    }
+                } else {
+                    result.append(ch)
+                    inSpace = false
+                }
+            }
+            return result
+        }
+
+        var output = String()
+        output.reserveCapacity(trimmed.count)
+        var index = trimmed.startIndex
+        var segmentStart = index
+        var closingQuote: Character?
+
+        while index < trimmed.endIndex {
+            let ch = trimmed[index]
+            if let expectedClose = closingQuote {
+                if ch == expectedClose {
+                    let next = trimmed.index(after: index)
+                    output.append(contentsOf: trimmed[segmentStart..<next])
+                    segmentStart = next
+                    closingQuote = nil
+                    index = next
+                    continue
+                }
+            } else if ch == "\"" || ch == "“" || ch == "«" {
+                if segmentStart < index {
+                    output.append(normalizeUnquotedSegment(trimmed[segmentStart..<index]))
+                }
+                segmentStart = index
+                closingQuote = (ch == "“") ? "”" : (ch == "«" ? "»" : "\"")
+            }
+            index = trimmed.index(after: index)
+        }
+
+        if segmentStart < trimmed.endIndex {
+            if closingQuote != nil {
+                output.append(contentsOf: trimmed[segmentStart..<trimmed.endIndex])
+            } else {
+                output.append(normalizeUnquotedSegment(trimmed[segmentStart..<trimmed.endIndex]))
+            }
+        }
+
+        let final = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return final.isEmpty ? nil : final
+    }
+
     /// Fast O(1) bare stop check. Bare stop words stop immediately on every path.
     package static func isBareStop(_ raw: String) -> Bool {
         guard let normalized = normalizeText(raw), !isQuotedOrMetaSpeech(normalized) else { return false }
@@ -170,7 +255,7 @@ package enum CommandIntentParser {
     /// intentionally excluded here so idle standalone requests are not rejected by `submitCommand`;
     /// they are still parsed as `.correction` by `parse(_:)` when a task is active or paused.
     package static func isMidTaskCorrection(_ raw: String) -> Bool {
-        guard let original = normalizeText(raw, lowercase: false) else { return false }
+        guard let original = normalizePreservingQuotedSpans(raw) else { return false }
         let lower = original.lowercased()
         guard !isWrappedInQuotes(lower) else { return false }
         let stripped = stripWakeWord(original)
@@ -191,7 +276,7 @@ package enum CommandIntentParser {
 
     /// Parses English, Hindi, or Hinglish text into a typed `CommandIntent`.
     package static func parse(_ raw: String) -> CommandIntent {
-        guard let original = normalizeText(raw, lowercase: false) else { return .unclear }
+        guard let original = normalizePreservingQuotedSpans(raw) else { return .unclear }
         let lower = original.lowercased()
         guard !isWrappedInQuotes(lower) else { return .unclear }
         let stripped = stripWakeWord(original)
@@ -317,7 +402,7 @@ package enum CommandIntentParser {
     }
 
     private static func hasExplicitCorrectionOrControlLead(_ lower: String) -> Bool {
-        let pattern = nfc(#"^(?:actually|instead|no,|redirect(?:\s+to\s+|\s*[:,])|wait|hold on|pause|ruko|roko|ruk jao|ek minute|thoda ruko|darasal|nahi|nahin|balki|iske bajay|iski jagah|रुको|रोको|रुक जाओ|एक मिनट|थोड़ा रुको|दरअसल|नहीं|बल्कि|इसके बजाय|इसकी जगह)\b"#)
+        let pattern = nfc(#"^(?:no\s*,|redirect(?:\s+to\s+|\s*[:,])|(?:actually|instead|wait|hold on|pause|ruko|roko|ruk jao|ek minute|thoda ruko|darasal|nahi|nahin|balki|iske bajay|iski jagah|रुको|रोको|रुक जाओ|एक मिनट|थोड़ा रुको|दरअसल|नहीं|बल्कि|इसके बजाय|इसकी जगह)(?:\b|(?=\s|[,.:!—–\-।])))"#)
         return lower.range(of: pattern, options: .regularExpression) != nil
     }
 

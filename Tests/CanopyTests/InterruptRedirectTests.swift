@@ -177,6 +177,10 @@ struct InterruptRedirectTests {
 
             // Explicit correction leads (including opaque quoted payloads): always explicit corrections
             .init(text: "Actually, type \"Friday\" instead", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"Friday\" instead")),
+            .init(text: "Actually, type \"A  B\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"A  B\"")),
+            .init(text: "Actually, type \"It’s ५\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"It’s ५\"")),
+            .init(text: "No, type \"Friday\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"Friday\"")),
+            .init(text: "Redirect: type \"Friday\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"Friday\"")),
             .init(text: "Wait, type \"stop\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"stop\"")),
             .init(text: "Wait, \"Friday\" type karo", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, \"Friday\" type karo")),
             .init(text: "रुको, \"शुक्रवार\" लिखो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, \"शुक्रवार\" लिखो")),
