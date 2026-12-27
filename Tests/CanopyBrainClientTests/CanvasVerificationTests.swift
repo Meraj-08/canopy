@@ -16,6 +16,18 @@ struct CanvasVerificationTests {
     let a = CGPoint(x: -410, y: 100)
     let b = CGPoint(x: -310, y: 160)
 
+    @Test func fullFillNearCanvasTopIsNotInk() throws {
+        let canvas = window.insetBy(dx: 10, dy: 10)
+        let start = CGPoint(x: canvas.minX + 30, y: canvas.minY + 3)
+        let path = [start, CGPoint(x: start.x + 100, y: start.y)]
+        let check = CanvasVerification(window: window, canvas: canvas, operation: .dragDraw(points: path), paths: [path])
+        // At 2x the upper flank lands above the canvas, inside the untouched window margin.
+        let fill = Self.frame { x, y in (20..<580).contains(x) && (20..<480).contains(y) }
+        let result = try #require(check.compare(Self.frame(), fill))
+        #expect(!result.verified)
+        #expect(result.percent == 0)
+    }
+
     @Test func thinInkAndPartialCoverage() {
         let path = [[a, CGPoint(x: b.x, y: a.y)]]
         let check = CanvasVerification(window: window, canvas: window, operation: .dragDraw(points: path[0]), paths: path)
