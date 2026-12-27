@@ -126,13 +126,18 @@ enum TaskFollowUp: Equatable {
         return specify
     }
 
+    struct ArchiveReport {
+        let message: String
+        let source: AnswerProvenance.Record
+    }
+
     /// Only the immediately preceding task in this chat can answer “what changed?”.
     /// Never look back past a newer task, or extract a count from a request or reply.
     @MainActor
-    static func archiveReport(in store: ConversationStore, now: Date) -> String? {
+    static func archiveReport(in store: ConversationStore, now: Date) -> ArchiveReport? {
         guard !store.isPrivate, store.ownsHistory, store.failure == nil, !store.unsavedFinish,
               store.loadState == .readable, (try? store.taskRevision()) != nil,
-              let entry = store.selectedConversation?.entries.last,
+              let conversation = store.selectedConversation, let entry = conversation.entries.last,
               entry.target == MailGoal.bundle, entry.mode == BrainExecutionMode.drive.rawValue,
               entry.status == .completed, entry.unresolvedResultAt == nil, entry.updatedAt <= now,
               let step = entry.steps.last, step.timestamp >= entry.createdAt, step.timestamp <= entry.updatedAt,
@@ -143,7 +148,8 @@ enum TaskFollowUp: Equatable {
               MailGoal(entry.goal)?.keep == counts.kept else { return nil }
         let messages = counts.archived == 1 ? "message" : "messages"
         let kept = counts.kept == 0 ? "0" : "the newest \(counts.kept)"
-        return "I archived \(counts.archived) matching \(messages) in Mail and kept \(kept)."
+        return ArchiveReport(message: "I archived \(counts.archived) matching \(messages) in Mail and kept \(kept).",
+                             source: .init(conversationID: conversation.id, entryID: entry.id, date: entry.updatedAt))
     }
 
     /// A generic verified "Mail" step might be a read, a selection or a

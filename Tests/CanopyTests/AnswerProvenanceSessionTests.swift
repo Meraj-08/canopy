@@ -186,6 +186,44 @@ struct AnswerProvenanceSessionTests {
         #expect(session.connection == nil && session.grant == nil)
     }
 
+    @Test func replacingSelectionOnReloadClearsNativeAndAppNoteSourcesWithoutDiscardingDraft() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("history.json")
+        let history = ConversationStore(fileURL: url, now: { recordedAt })
+        defer { history.close() }
+        let session = LiveSessionController(foreground: { nil }, conversations: history)
+        session.activeMode = .drive
+        let goal = "Verify the fixture"
+        try #require(session.beginTurn(goal: goal, target: nil, mode: .drive))
+        session.beginHandoffProgress(goal: goal, mode: .drive)
+        session.isRunning = true
+        session.taskStarted = true
+        session.markAppNotesAttached(to: session.currentTurn, appName: "Fixture")
+        let action = try fixtureAction("verify")
+        let receipt = DesktopResult.inspection("Synthetic readback")
+        session.currentTurn?.record(id: action.id, kind: action.kind, result: receipt)
+        session.recordDeliveredAnswerObservation(receipt, for: action, at: recordedAt)
+        await session.handleServerEvent(.plannerResult(status: "completed", summary: "Checked the fixture."))
+        try #require(session.answerProvenance.verifiedAt == recordedAt)
+        try #require(session.answerProvenance.appNotes != nil)
+        #expect(session.localMemoryDisplay == nil)
+
+        let replacementURL = folder.appendingPathComponent("replacement/history.json")
+        let replacement = ConversationStore(fileURL: replacementURL)
+        let replacementID = replacement.newConversation()
+        replacement.close()
+        try ConversationHistoryFile(url: url).write(Data(contentsOf: replacementURL))
+        session.draft.load("Unsent fixture draft")
+        history.reload()
+
+        #expect(history.selectedID == replacementID)
+        #expect(session.draft.text == "Unsent fixture draft")
+        #expect(session.answerProvenance == AnswerProvenance())
+        try #require(session.submitCommand(sourceQuestion, mode: .drive, notes: nil))
+        #expect(session.statusLine == AnswerProvenance().explanation)
+    }
+
     @Test(arguments: [("move_window", nil as String?), ("maximize", nil), ("mail", "read"), ("mail", "search")])
     func verifiedReadbackWithoutInputExplainsTheAppResult(_ kind: String, _ operation: String?) async throws {
         let session = LiveSessionController(foreground: { nil })
@@ -327,7 +365,7 @@ struct AnswerProvenanceSessionTests {
         for liveConnected in [false, true] {
             session.liveViewUse.connected = liveConnected
             #expect(session.asksLiveView("What is happening?") == liveConnected)
-            for question in [sourceQuestion, "What’s your source?"] {
+            for question in [sourceQuestion, "What’s your source?", "How do you  know that?", "How do you\tknow that?"] {
                 #expect(!session.asksLiveView(question))
                 #expect(!session.submitCommand(question, mode: .drive, notes: nil))
                 _ = link.perform(.correct(question))
