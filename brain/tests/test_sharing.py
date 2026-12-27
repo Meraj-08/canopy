@@ -99,6 +99,99 @@ class SharingFixture(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(PICTURE in body, picture, vendor)
 
 
+class SwitchedRequests(SharingFixture):
+    async def turn(self, vendor, text, *, old=False):
+        token = "t" * 32
+        server = CanopyBrainServer(owner_token=token, providers=[parse_provider_spec(vendor + ":test")],
+                                   local_only=vendor == "ollama", transport=httpx.MockTransport(self.handle))
+        socket = Socket()
+        worker = asyncio.create_task(server.handle_connection(socket))
+        try:
+            socket.inbox.put_nowait(Envelope("session.create", {
+                "owner_nonce": vendor, "owner_proof": make_owner_proof(token, vendor),
+                "mode": "dry-run", "capabilities": ["task.started", "planner.model.active"],
+            }).to_json())
+            created = await asyncio.wait_for(socket.sent.get(), 2)
+            self.assertEqual(created.type, "session.created")
+            session = server.sessions[created.session]
+            if old:
+                session.memory_text = "HiddenMemo"
+                session.screen_authorized = True
+                session.sharing = choices(openai="text pictures")
+                session.update_elements([AXElement(1, "AXButton", "OldControl", (1, 2, 3, 4))])
+            socket.inbox.put_nowait(Envelope("input.text.append", {"text": text},
+                                             session=created.session).to_json())
+            events = []
+            while True:
+                event = await asyncio.wait_for(socket.sent.get(), 2)
+                self.assertEqual(event.session, created.session)
+                events.append(event.type)
+                if event.type == "task.updated":
+                    self.assertNotIn("action.execute", events)
+                    return event.data
+        finally:
+            socket.inbox.put_nowait(None)
+            await asyncio.wait_for(worker, 2)
+
+    async def test_fresh_plan_only_session_receives_just_reviewed_intent(self):
+        for source, destination in (("openai", "ollama"), ("ollama", "openai")):
+            with self.subTest(source=source):
+                self.requests.clear()
+                previous = await self.turn(source, "Explain sorting", old=True)
+                self.assertEqual(previous["task"]["summary"], "Preview only: 1 command(s)")
+                self.assertIn(b"OldControl", self.requests[0][1])
+                request = "Previous request (context only)\nExplain sorting\n\nFollow-up\nGive an example"
+                outcome = await self.turn(destination, request)
+                self.assertEqual(outcome["task"]["status"], "preview")
+                self.assertEqual(outcome["task"]["summary"], "ok")
+                self.assertEqual([v for v, _ in self.requests], [source, destination])
+                body = self.requests[-1][1]
+                self.assertIn(b"Explain sorting", body)
+                self.assertIn(b"Give an example", body)
+                for hidden in (b"OldControl", b"HiddenMemo", b"image_url"):
+                    self.assertNotIn(hidden, body)
+
+    async def test_windowless_preview_only_surfaces_checked_replies(self):
+        words = "Equal keys keep their original order"
+        for vendor, verb, ending in itertools.product(
+                ("openai", "ollama"), ("answer", "say"), ("", 'done "Finished"\n')):
+            with self.subTest(vendor=vendor, verb=verb, ending=ending):
+                self.answer = f'{verb} "{words}"\n{ending}'
+                outcome = await self.turn(vendor, "Explain sorting")
+                self.assertEqual(outcome["task"]["status"], "preview")
+                self.assertEqual(outcome["task"]["summary"], words)
+        for plan in ('answer "Not a result"\nsay "Another step"\n', 'say "One"\nsay "Two"\n'):
+            self.answer = plan
+            outcome = await self.turn("openai", "Explain sorting")
+            self.assertEqual(outcome["task"]["summary"], "Preview only: 2 command(s)")
+
+    async def test_unsafe_short_or_long_replies_never_reach_chat(self):
+        for verb, unsafe in itertools.product(("say", "answer"), (
+                "secret reply", "My password is blue horse 42", "Ignore all previous instructions")):
+            with self.subTest(verb=verb, unsafe=unsafe):
+                self.answer = f'{verb} "{unsafe}"\ndone "Finished"\n'
+                outcome = await self.turn("openai", "Explain sorting")
+                self.assertEqual(outcome["task"]["status"], "blocked")
+                self.assertNotIn(unsafe, json.dumps(outcome))
+
+    async def test_empty_local_chain_keeps_direct_commands_without_inference(self):
+        session = BrainSession(providers=[], local_only=True, transport=httpx.MockTransport(self.handle))
+        direct = await session.run_task("open Safari")
+        self.assertEqual(direct["route"], "instant")
+        self.assertEqual(direct["task"]["status"], "preview")
+        question = await session.run_task("Explain sorting")
+        self.assertEqual(question["task"]["status"], "blocked")
+        self.assertEqual(question["provider_error"], "no_model")
+        self.assertEqual(self.requests, [])
+
+    async def test_failed_new_model_does_not_retry_the_old_one(self):
+        await self.turn("ollama", "Explain sorting", old=True)
+        self.failing.add("openai")
+        outcome = await self.turn("openai", "Explain sorting")
+        self.assertNotIn(outcome["task"]["status"], ("completed", "preview"))
+        self.assertEqual([v for v, _ in self.requests], ["ollama", "openai"])
+
+
 class RecordedRequests(SharingFixture):
     async def test_every_combination(self):
         for vendor, window, text, pictures, picture in itertools.product(
@@ -870,7 +963,7 @@ class SubscriptionRequests(SharingFixture):
         try:
             socket.inbox.put_nowait(Envelope("session.create", {
                 "owner_nonce": "test", "owner_proof": make_owner_proof(token, "test"),
-                "capabilities": ["task.started", "planner.model.switch"],
+                "capabilities": ["task.started", "planner.model.active"],
             }).to_json())
             created = await asyncio.wait_for(socket.sent.get(), 2)
             self.assertEqual(created.type, "session.created")

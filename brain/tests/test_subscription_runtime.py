@@ -359,7 +359,7 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
             self.assertIs(status["no_paid_fallback"], False)
 
 
-    async def test_wire_switch_queues_during_work_and_changes_only_at_planner_boundary(self):
+    async def test_legacy_wire_switch_retires_work_without_forwarding_to_new_recipient(self):
         token = "t" * 32
         nonce = "fixture"
         request_id = str(uuid.uuid4())
@@ -403,26 +403,20 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
                        capabilities=["planner.model.switch", "task.started"])
                 created = await read("session.created")
                 sid = created.session
-                self.assertIn("planner.model.switch", created.data["capabilities"])
+                self.assertNotIn("planner.model.switch", created.data["capabilities"])
                 submit("input.text.append", sid, text="Continue from verified feedback")
                 await read("task.started")
                 await asyncio.wait_for(waiting.wait(), 2)
                 submit("planner.model.switch", sid, request_id=request_id,
                        provider=f"{SECONDARY}:model", subscription_allow_cloud=True,
                        allow_provider_managed_billing=True)
-                pending = await read("planner.model.switch.result")
-                self.assertEqual(pending.data, {"request_id": request_id, "status": "pending"})
-                create.assert_not_called()
+                failure = await read("error")
+                self.assertEqual(failure.data["code"], "reconnect_required")
                 release.set()
-                applied = await read("planner.model.switch.result")
-                self.assertEqual(applied.data["status"], "applied")
-                active = await read("planner.model.active")
-                self.assertEqual(active.data["provider"], f"{SECONDARY}:model")
-                outcome = await read("task.updated")
-                self.assertEqual(outcome.data["task"]["provider"], f"{SECONDARY}:model")
-                sub.complete.assert_awaited_once()
-                self.assertIs(sub.complete.await_args.kwargs["allow_provider_managed_billing"], True)
-                self.assertEqual(sub.complete.await_args.kwargs["user"], "Continue from verified feedback")
+                await asyncio.wait_for(connection, 2)
+                create.assert_not_called()
+                sub.complete.assert_not_awaited()
+                self.assertTrue(sent.empty())
             finally:
                 received.put_nowait(None)
                 await asyncio.wait_for(connection, 2)

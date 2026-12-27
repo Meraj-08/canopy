@@ -24,11 +24,14 @@ else:
 
 class WrittenReplies(unittest.IsolatedAsyncioTestCase):
     async def start(self, *packets, enabled=True, mode="dry-run", valid_id=True, controls=None,
-                    local_only=False, goal="Explain the current document"):
+                    provider="ollama:fixture", local_only=False, goal="Explain the current document"):
         self.enterContext(patch.dict(os.environ, {}, clear=True))
+        if provider == "openai:fixture":
+            os.environ["OPENAI_API_KEY"] = "fixture"
+            self.enterContext(patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {provider: (2.5, 10)}))
         self.body = Body(*packets)
         self.server = CanopyBrainServer(
-            providers=[parse_provider_spec("ollama:fixture")], owner_token=TOKEN,
+            providers=[parse_provider_spec(provider)], owner_token=TOKEN,
             transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=self.body)))
         self.socket = Socket()
         self.handler = asyncio.create_task(self.server.handle_connection(self.socket))
@@ -95,15 +98,43 @@ class WrittenReplies(unittest.IsolatedAsyncioTestCase):
         end.set()
         result = (await self.receive("task.updated")).data["task"]
         self.assertEqual((result["status"], result["summary"], result["commands_dispatched"]),
-                         ("handoff", "The title is Paris.", 0))
+                         ("response", "The title is Paris.", 0))
+        self.assertEqual(result["commands_blocked"], 0)
 
-    async def test_local_drive_answer_survives_stream_completion_as_handoff(self):
+    async def test_drive_one_shot_answer_is_a_reply_without_action_or_failure(self):
+        await self.start(delta('answer "Equal keys keep their original order"'), DONE, mode="drive",
+                         provider="openai:fixture", goal="Explain sorting")
+        outcome = (await self.receive("task.updated")).data
+        self.assertEqual(outcome["results"], [])
+        task = outcome["task"]
+        self.assertEqual((task["status"], task["summary"]), ("response", "Equal keys keep their original order"))
+        self.assertEqual((task["commands_dispatched"], task["commands_blocked"]), (0, 0))
+        self.assertTrue(self.session.telemetry.samples[-1].ok)
+
+    async def test_drive_window_annotation_is_not_a_text_only_response(self):
+        await self.start(delta('answer 12 34 "Look here"'), DONE, mode="drive")
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual(task["status"], "handoff")
+
+    async def test_drive_without_admitted_reply_turn_keeps_handoff(self):
+        await self.start(delta('say "Check the editor"'), DONE, mode="drive", valid_id=False)
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual(task["status"], "handoff")
+
+    async def test_local_drive_answer_survives_stream_completion_as_response(self):
         await self.start(delta('answer "The title is'), delta(' Paris."'), DONE, mode="drive", local_only=True)
         await self.partial(1, "The title")
         await self.partial(2, "The title is")
         task = (await self.receive("task.updated")).data["task"]
         self.assertEqual((task["status"], task["summary"], task["commands_dispatched"]),
-                         ("handoff", "The title is Paris.", 0))
+                         ("response", "The title is Paris.", 0))
+
+    async def test_admitted_local_chat_outside_continuity_keeps_full_answer(self):
+        words = "Equal keys keep their original order. " * 8 + "This sort is stable."
+        self.assertGreater(len(words), 240)
+        await self.start(delta(f'answer "{words}"'), DONE, mode="drive", local_only=True, goal="Explain sorting")
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual((task["status"], task["summary"], task["commands_dispatched"]), ("response", words, 0))
 
     async def test_drive_line_without_stream_completion_is_not_a_handoff(self):
         await self.start(delta('say "The title is'), delta(' Paris."\n'), mode="drive")
@@ -120,6 +151,20 @@ class WrittenReplies(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.receive("task.updated")).data["task"]["status"], "stopped")
         await self.close()
         self.assertTrue(self.body.closed)
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_model_switch_retires_partial_before_requiring_reconnect(self):
+        finish = asyncio.Event()
+        await self.start(delta('say "A safe preview'), finish, delta(' ends here."'), DONE)
+        await self.partial(1, "A safe")
+        draft = self.session.reply_stream
+        self.submit("planner.model.switch", request_id=str(uuid.uuid4()), provider="openai:fixture")
+        self.assertEqual((await self.receive("error")).data["code"], "reconnect_required")
+        self.assertTrue(self.body.closed)
+        self.assertEqual((draft.closed, draft.raw, draft.shown), (True, "", ""))
+        self.assertIsNone(self.session.reply_stream)
+        finish.set()
+        await self.close()
         self.assertTrue(self.socket.sent.empty())
 
     async def test_split_secret_withdraws_without_showing_value(self):
@@ -378,9 +423,9 @@ class PreviewPictures(VisionFixture):
         publish.set()
         await self.assert_stale()
 
-    async def test_new_picture_retires_drive_markdown_handoff_before_publication(self):
+    async def test_new_picture_retires_drive_markdown_response_before_publication(self):
         publish, outcome = await self.hold_completed_preview("drive", local_goal="Explain the current document")
-        self.assertEqual(outcome["task"]["status"], "handoff")
+        self.assertEqual((outcome["task"]["status"], outcome["task"]["summary"]), ("response", "Old picture"))
         await self.replace_picture()
         publish.set()
         await self.assert_stale()
