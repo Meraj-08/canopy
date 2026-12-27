@@ -521,8 +521,19 @@ def _masked_goal(goal: str) -> str:
 
 def _clauses(goal: str) -> list[str]:
     # Preserve case for literal comparison. Separators are case-insensitive.
-    parts = _SPLIT.split(_masked_goal(goal))
-    return [_PREFIX.sub("", part) for part in parts]
+    parts: list[str] = []
+    for clause in _SPLIT.split(_masked_goal(goal)):
+        part = _PREFIX.sub("", clause)
+        # A Mail qualifier and its preservation count describe one action.
+        # They have no separate receipt and must stay with that step on resume.
+        if parts and parts[-1].casefold() in {"in mail", "in apple mail"} and mail.requested_operation(part):
+            parts[-1] += " " + part
+        elif (parts and mail.requested_operation(parts[-1]) == "archive"
+              and re.match(r"^(?:keep(?:ing)?|preserv(?:e|ing)|except|excluding|but|without|not) ", part, re.I)):
+            parts[-1] += " " + part
+        else:
+            parts.append(part)
+    return parts
 
 
 def requests_document(goal: str) -> bool:
@@ -801,9 +812,7 @@ def _evidence_covers_goal(goal: str, receipts: list[dict], final_app: str | None
         target = _APPS[named[0]] if named else None
         if (target or scope or receipts[0]["before"]) == mail.APP:
             if op := mail.requested_operation(part):
-                keep = mail.requested_keep(_masked_goal(goal)) if op == "archive" else None
-                if not any(r["action"] == "mail" and r["after"] == mail.APP and
-                           mail.proof_matches(op, r["evidence"], keep) for r in remaining):
+                if not any(_mail_step_matches(r, op, part) for r in remaining):
                     return False
                 continue
         if _NEW_DOCUMENT.match(part):
@@ -1349,6 +1358,12 @@ def task_steps(goal: str) -> list[dict]:
     return steps
 
 
+def _mail_step_matches(row: dict, operation: str, masked_request: str) -> bool:
+    keep = mail.requested_keep(masked_request) if operation == "archive" else None
+    return (row["action"] == "mail" and row["before"] == row["after"] == mail.APP
+            and mail.proof_matches(operation, row["evidence"], keep))
+
+
 def advance_step(steps: list[dict], row: dict, index: int, *, edit: FieldEdit | None = None) -> bool:
     """Only exact local predicates can advance before the final independent review."""
     if index >= len(steps) or not has_independent_readback_evidence(row.get("evidence"), row.get("evidence_source")):
@@ -1358,6 +1373,10 @@ def advance_step(steps: list[dict], row: dict, index: int, *, edit: FieldEdit | 
     app = APP_NAMES.get(row["after"], "")
     if edit is not None:
         matched = edit.clause == index and edit.matches_receipt(row)
+    elif row["action"] == "mail":
+        request = _masked_goal(part)
+        operation = mail.requested_operation(request)
+        matched = operation is not None and _mail_step_matches(row, operation, request)
     elif name := requested_app(part):
         matched = row["action"] == "open" and app.casefold() == name.casefold()
     elif _NEW_DOCUMENT.match(part) and allows_textedit_creation(part):

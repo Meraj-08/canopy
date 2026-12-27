@@ -46,6 +46,10 @@ public enum OpenGoalReview: Sendable, Equatable {
             return quoted ? .refused : .unchanged
         }
         if !quoted {
+            // A named Smart Mailbox is a view in Mail. Let the native Mail
+            // workflow review it without resolving an installed application.
+            if key.range(of: #"^the [a-z][a-z0-9-]{0,95} smart mailbox$"#,
+                         options: .regularExpression) != nil { return .unchanged }
             if applications[key] != nil && key != "adobe photoshop" { return .unchanged }
             // Mask dictated literals before checking clause boundaries. Only
             // the validation copy changes, never the submitted goal or lookup.

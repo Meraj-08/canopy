@@ -15,10 +15,28 @@ _PROOF = {
 }
 FIXED_PROOF = "(?:" + "|".join(_PROOF.values()) + ")"
 _WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
+_ORDER = r"(?:newest|latest|most recent)"
+_COUNT = rf"(?:0|[1-9][0-9]{{0,2}}|1000|{'|'.join(_WORDS)})"
 _KEEP = re.compile(
-    r"\b(?:newest|latest|most recent)\s+([0-9]+|[a-z]+)\b|"
-    rf"\b([0-9]+|{'|'.join(_WORDS)})\s+(?:newest|latest|most recent)\b", re.I
+    rf"(?:^|\b(?:keep(?:ing)?|preserv(?:e|ing)|except) (?:the )?)"
+    rf"(?:{_ORDER} ({_COUNT})|({_COUNT}) {_ORDER})"
+    r"(?: (?:messages|emails|matches))?(?=$|(?:[,.;!?]| (?:and|then)) (?!\d))", re.I
 )
+_PREFIX = r"^(?:in (?:apple )?mail |(?:can|could|would) you (?:please )?)?"
+_LITERAL = r"\ufffc([0-9]{1,8})\ufffc"
+_SCOPE = rf"{_LITERAL} in {_LITERAL} of (?:the )?account {_LITERAL}"
+_FILTER = {
+    "search": r"(?:search(?: for)?|find) ",
+    "read": r"read selected (?:headers|messages) matching ",
+    "archive": r"archive (?:all )?(?:messages|emails) matching ",
+}
+_NAME = rf"(?:[a-z][a-z0-9-]{{0,95}}|{_LITERAL})"
+_VIEW = r"(?:open|show|select|switch to) (?:the )?"
+_ORGANIZE = {
+    "category": rf"{_VIEW}(?P<name>{_NAME}) category",
+    "smart": rf"{_VIEW}(?P<name>{_NAME}) smart mailbox",
+    "favorite": rf"add (?:the )?(?P<name>{_NAME}) smart mailbox to favorites",
+}
 
 
 def proof_matches(operation: str, evidence: str, keep: int | None = None) -> bool:
@@ -28,25 +46,25 @@ def proof_matches(operation: str, evidence: str, keep: int | None = None) -> boo
 
 
 def requested_keep(goal: str) -> int | None:
-    counts = _KEEP.findall(goal.casefold())
-    if not counts:
+    # A word boundary can split a grouped or fractional number. Accept only
+    # one complete count phrase. An ambiguous preservation request fails closed.
+    text = " ".join(goal.casefold().split()).rstrip(".!?।")
+    orders = re.findall(rf"\b{_ORDER}\b", text)
+    if not orders:
         return None
-    first, last = counts[-1]
-    token = first or last
-    if token.isdecimal() and len(token) <= 4:
-        return int(token)
-    return _WORDS.index(token) if token in _WORDS else -1
+    match = _KEEP.search(text)
+    if len(orders) != 1 or not match:
+        return -1
+    token = match[1] or match[2]
+    return int(token) if token.isdecimal() else _WORDS.index(token)
 
 
 def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
     """Only a scoped user clause may request message access, even before review."""
-    literal = r"\ufffc([0-9]{1,8})\ufffc"
-    scope = rf"{literal} in {literal} of account {literal}"
-    scopes = [(requested_operation(part), match) for part in clauses
-              for match in re.finditer(scope, part, re.I)]
+    scopes = [(requested_operation(part), part) for part in clauses if re.search(_SCOPE, part, re.I)]
     if len(scopes) != 1:
         return False
-    operation, match = scopes[0]
+    operation, part = scopes[0]
     # Search can preview an archive. Reading selected headers cannot authorize
     # searching the rest of the list, or vice versa.
     allowed = {
@@ -57,9 +75,37 @@ def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
     }
     if operation not in allowed.get(args["operation"], set()):
         return False
+    # Require an affirmative filter. A substring anywhere in a sentence
+    # cannot distinguish "matching" from "not matching" or an exclusion.
+    match = re.match(_PREFIX + _FILTER[operation] + _SCOPE, part, re.I)
+    if not match:
+        return False
+    suffix = part[match.end():]
+    if suffix and (operation != "archive" or not suffix.startswith(" ")
+                   or not _KEEP.fullmatch(suffix[1:].casefold().removeprefix("while "))):
+        return False
     indices = [int(i) for i in match.groups()]
     return (all(i < len(literals) for i in indices)
             and tuple(literals[i] for i in indices) == (args["text"], args["value"], args["target"]))
+
+
+def matches_organization(clauses: list[str], literals: list[str], args: dict) -> bool:
+    """Bind the named destination before any native review or signature."""
+    operation = args["operation"]
+    parts = [part for part in clauses if requested_operation(part) == operation]
+    if len(parts) != 1 or operation not in _ORGANIZE:
+        return False
+    match = re.fullmatch(_PREFIX + _ORGANIZE[operation] + r"(?: in (?:apple )?mail)?", parts[0], re.I)
+    if not match:
+        return False
+    name = match["name"]
+    if quoted := re.fullmatch(_LITERAL, name):
+        index = int(quoted[1])
+        if index >= len(literals):
+            return False
+        name = literals[index]
+    return args["text"] == name and (operation != "favorite" or
+                                     (args["target"] == "Smart Mailboxes" and args["value"] == name))
 
 
 def archive_scope(args: dict) -> tuple:
@@ -72,7 +118,7 @@ def requires_mail(goal: str) -> bool:
 
 def requested_operation(clause: str) -> str | None:
     """Use masked goal clauses, so search terms cannot grant a write."""
-    clause = re.sub(r"^(?:in (?:apple )?mail |(?:can|could|would) you (?:please )?)", "", clause.lower())
+    clause = re.sub(_PREFIX, "", clause.lower())
     if match := re.match(r"(archive|search|find|read)\b", clause):
         return "search" if match[1] == "find" else match[1]
     if re.match(r"(?:add|favorite)\b.*\bfavorites?\b", clause):

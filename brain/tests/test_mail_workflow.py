@@ -1,11 +1,13 @@
 """Signed, offline Mail workflow. Neither a Mail process nor a provider is used."""
 if __package__:
+    from .test_routine_scope import LocalPlanFixture
     from .test_general_act import GeneralActFixture, button, verified, sent
 else:
+    from test_routine_scope import LocalPlanFixture
     from test_general_act import GeneralActFixture, button, verified, sent
 
 from canopy_brain.commands import CommandParseError, parse_command
-from canopy_brain.goal_check import _evidence_covers_goal, normalize_app
+from canopy_brain.goal_check import _evidence_covers_goal, advance_step, normalize_app, task_steps
 from canopy_brain.protocol import ExecutionMode
 from canopy_brain.safety import SafetyDecision, SafetyGate
 
@@ -15,6 +17,16 @@ SCOPE = 'Work Inbox "failed PR"'
 
 def reviewed(proof, read=False):
     return {**verified(proof), "approved": True, "dispatch_certainty": "not_sent" if read else "observed_effect"}
+
+
+class DirectMailLaunch(LocalPlanFixture):
+    async def test_open_mail_without_providers(self):
+        self.assertFalse(self.s.router.specs)
+        self.outcomes = [(verified("Foreground app verified"), [], MAIL)]
+        result = await self.s.run_task("Open Mail.")
+        self.assertEqual(result["route"], "instant")
+        self.assertEqual(result["task"]["status"], "completed", result)
+        self.assertEqual([(c["kind"], c["args"]["target"]) for c in self.commands], [("open", "Mail")])
 
 
 class MailTests(GeneralActFixture):
@@ -86,6 +98,7 @@ class MailTests(GeneralActFixture):
         for goal, line, proof in [
             ("Switch to the Primary category in Mail", "mail category Work Inbox Primary", "Mail category verified"),
             ("Open the Builds Smart Mailbox", "mail smart Work Inbox Builds", "Mail Smart Mailbox verified"),
+            ('Show the "CI Builds" Smart Mailbox', 'mail smart Work Inbox "CI Builds"', "Mail Smart Mailbox verified"),
             ("Add the Builds Smart Mailbox to Favorites", 'mail favorite "Smart Mailboxes" Builds Builds',
              "Mail favorite verified"),
         ]:
@@ -95,6 +108,33 @@ class MailTests(GeneralActFixture):
             self.assertFalse(_evidence_covers_goal(goal, [
                 dict(action="mail", before=MAIL, after=MAIL, evidence="Mail search matched 1")
             ], MAIL))
+
+    async def test_only_one_named_organization_target_can_be_signed(self):
+        for goal, line in [
+            ("Switch to the Primary category in Mail", "mail category Work Inbox Promotions"),
+            ("Select the Primary or Promotions category", "mail category Work Inbox Primary"),
+            ("Switch to a category in Mail", "mail category Work Inbox Primary"),
+            ("Open the Builds Smart Mailbox", "mail smart Work Inbox Releases"),
+            ("Open the Builds Smart Mailbox then open the CI Smart Mailbox", "mail smart Work Inbox Builds"),
+            ("Add the Builds Smart Mailbox to Favorites", 'mail favorite "Smart Mailboxes" CI CI'),
+            ("Add the Builds Smart Mailbox to Favorites", 'mail favorite "Smart Mailboxes" CI Builds'),
+        ]:
+            self.setUp()
+            task = await self.run_goal([line], [], goal)
+            self.assertEqual(task["status"], "blocked", task)
+            self.assertEqual(self.commands, [])
+
+    async def test_excluded_messages_cannot_be_previewed_selected_or_archived(self):
+        scope = '"failed PR" in "Inbox" of account "Work"'
+        for request in [f"Archive messages not matching {scope}", f"Archive all messages except {scope}",
+                        f"Archive messages matching {scope} except unread messages",
+                        f"Archive messages matching {scope}, except unread messages"]:
+            for operation in ["search", "prepare", "archive"]:
+                self.setUp()
+                count = "" if operation == "search" else " 0"
+                task = await self.run_goal([f"mail {operation} {SCOPE}{count}"], [], request)
+                self.assertEqual(task["status"], "blocked", task)
+                self.assertEqual(self.commands, [])
 
     async def test_generic_questions_and_missing_scope_cannot_dispatch_mail(self):
         scope = '"failed PR" in "Inbox" of account "Work"'
@@ -139,6 +179,56 @@ class MailTests(GeneralActFixture):
                 task = await self.run_goal([cmd], [], goal)
                 self.assertEqual(task["status"], "blocked", task)
                 self.assertEqual(self.commands, [])
+
+    async def test_account_article_binds_every_literal(self):
+        goal = 'Archive messages matching "failed PR" in "Inbox" of the account "Work", keeping the newest 5'
+        for other in ['Personal Inbox "failed PR"', 'Work Other "failed PR"', 'Work Inbox PR']:
+            self.setUp()
+            task = await self.run_goal([f"mail prepare {other} 5"], [], goal)
+            self.assertEqual(task["status"], "blocked")
+            self.assertEqual(self.commands, [])
+        self.setUp()
+        task = await self.run_goal(
+            [f"mail prepare {SCOPE} 5", f"mail archive {SCOPE} 5", "done finished", "complete"],
+            [(reviewed("Mail selection verified 3, kept 5"), [button(2)]),
+             (reviewed("Mail archive verified 3, kept 5"), [button(3)])], goal)
+        self.assertEqual(task["status"], "completed", task)
+
+    async def test_partial_preservation_counts_are_not_authorized_or_verified(self):
+        scope = 'In Mail, archive messages matching "failed PR" in "Inbox" of account "Work"'
+        for phrase, partial in [("1,000 newest", 0), ("newest 1,000", 1), ("1.000 latest", 0),
+                                ("latest 1.5", 1), ("-2 most recent", 2), ("newest 1 or 2", 1)]:
+            goal = f"{scope}, keeping the {phrase}"
+            row = dict(action="mail", before=MAIL, after=MAIL, evidence=f"Mail archive verified 8, kept {partial}")
+            self.assertFalse(_evidence_covers_goal(goal, [row], MAIL), goal)
+            for op in ("prepare", "archive"):
+                self.setUp()
+                task = await self.run_goal([f"mail {op} {SCOPE} {partial}"], [], goal)
+                self.assertEqual(task["status"], "blocked", task)
+                self.assertEqual(self.commands, [])
+
+    async def test_read_then_open_notes_advances_both_steps(self):
+        goal = 'In Mail, read selected headers matching "failed PR" in "Inbox" of account "Work" then open Notes'
+        task = await self.run_goal(
+            [f"mail read {SCOPE}", "open Notes", "done finished", "complete"],
+            [(reviewed("Mail read matched 2", True), [button(2)]),
+             (verified("Foreground app verified"), [], "com.apple.Notes")], goal)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([s["state"] for s in next(iter(self.s.tasks.values())).steps], ["verified", "verified"])
+
+    def test_verified_progress_requires_mail_operation_and_keep_count(self):
+        for goal, evidence in [
+            ("Read selected headers in Mail then open Notes", "Mail read matched 1"),
+            ("In Mail, archive matching messages, keeping the newest five then open Notes",
+             "Mail archive verified 3, kept 5"),
+            ("Open the Builds Smart Mailbox", "Mail Smart Mailbox verified"),
+        ]:
+            steps = task_steps(goal)
+            row = dict(action="mail", before=MAIL, after=MAIL, evidence=evidence)
+            for wrong in ("Mail selection verified 3, kept 5", "Mail archive verified 8, kept 0", "Mail search matched 1"):
+                self.assertFalse(advance_step(steps, dict(row, evidence=wrong), 0), goal)
+            self.assertFalse(advance_step(steps, dict(row, after="com.apple.Notes"), 0))
+            self.assertTrue(advance_step(steps, row, 0), goal)
 
     async def test_wrong_count_or_scope_after_selection(self):
         goal = 'Archive messages matching "failed PR" in "Inbox" of account "Work", keeping the latest five.'

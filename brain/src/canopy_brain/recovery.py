@@ -1671,12 +1671,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("blocked", "Use scoped Mail actions only. No substitute input was sent.")
                 if cmd.kind == K.MAIL:
                     operation = cmd.args["operation"]
+                    literals = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
                     if operation in {"read", "search", "prepare", "archive"}:
-                        literals = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
                         if "\ufffc" in goal or not mail.matches_scope(mail_clauses, literals, cmd.args):
-                            return finish("blocked", "Specify the Mail action, query, mailbox and account together.")
-                    elif not any(mail.requested_operation(part) == operation for part in mail_clauses):
-                        return finish("blocked", "This Mail change needs an explicit request.")
+                            return finish("blocked", "Specify a positive Mail filter, mailbox and account together.")
+                    elif "\ufffc" in goal or not mail.matches_organization(mail_clauses, literals, cmd.args):
+                        return finish("blocked", "Name one Mail category or Smart Mailbox for this change.")
                 if cmd.kind == K.MAIL and cmd.args["operation"] in {"prepare", "archive"}:
                     keep = mail.requested_keep(mail_goal)
                     if keep is not None and keep != cmd.args["count"]:
@@ -2125,7 +2125,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         # Preserve unresolved prerequisites for independent review.
                         if expected_edit.clause == cursor:
                             cursor += 1
-                    if verified or already_placed:
+                    # Mail reads have reviewed, operation-specific proof but
+                    # deliberately report no input. Never count them as writes.
+                    mail_read = (cmd.kind == K.MAIL and cmd.args["operation"] in {"read", "search"}
+                                 and result.get("approved") is True
+                                 and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
+                                 and mail.proof_matches(cmd.args["operation"], safe))
+                    if verified or already_placed or mail_read:
                         if expected_edit is None:
                             cursor = account(task.steps, cursor, receipts[-1])
                         if cursor > prior_cursor and not cmd.is_read_only:
@@ -2134,7 +2140,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             task.verified_prefix.append(receipts[-1])
                             task.verified_inputs.append(effect)
                             # An editor binding cannot survive a new Drive connection.
-                            task.resumable = previously_safe and not document_action
+                            # A completed archive cannot become a resumable write.
+                            archived = cmd.kind == K.MAIL and cmd.args["operation"] == "archive"
+                            task.resumable = previously_safe and not document_action and not archived
                 # Creating and filling a note is one clause. Pin its newly verified
                 # editor before typing, without advancing the checklist or granting a pause.
                 if (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and app == "com.apple.Notes"
