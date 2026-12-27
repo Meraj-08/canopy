@@ -12,9 +12,11 @@ final class GoalDraft: ObservableObject {
     @Published var voice = MascotExpression.VoiceActivity.idle
     private(set) var revision = UUID()
     private var typedRevision: UUID?
+    var followUpReview: TaskFollowUpReview?
     @Published var text = "" {
         didSet {
             revision = UUID()
+            if text.isEmpty { followUpReview = nil }
             if openLookup != nil {
                 openLookup?.cancel()
                 openLookup = nil
@@ -80,6 +82,7 @@ final class GoalDraft: ObservableObject {
     }
 
     func load(_ source: String, voiceDerived: Bool = false) {
+        followUpReview = nil
         reviewingVoice = voiceDerived
         text = source
         notice = "Review the goal and mode before submitting. Nothing has been sent."

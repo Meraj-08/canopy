@@ -15,7 +15,8 @@ enum PanelDraftGate {
         guard draft.readyToSubmit(isPrivate: isPrivate, resolve: resolve) else { return false }
         if !send() {
             // A discarded voice suggestion must stay cleared. An ordinary refusal keeps the typed text.
-            if keepAfterRefusal() { draft.text = text }
+            // A local follow-up replaced the shorthand with an explicit review draft.
+            if draft.followUpReview == nil, keepAfterRefusal() { draft.text = text }
             return false
         }
         return true

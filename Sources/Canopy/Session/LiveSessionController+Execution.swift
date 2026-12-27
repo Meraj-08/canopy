@@ -251,8 +251,10 @@ extension LiveSessionController {
         }
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate else { return }
+        let historyKind = TaskFollowUp.recordedKind(for: action, goal: localGoal ? activeRequest : nil,
+                                                     verified: result.verified && actionTarget?.bundle == "com.apple.mail")
         guard correctionPhase == .idle else {
-            conversation?.record(id: action.id, kind: action.kind, verified: result.verified,
+            conversation?.record(id: action.id, kind: historyKind, verified: result.verified,
                                  certainty: result.dispatchCertainty)
             return
         }
@@ -260,7 +262,7 @@ extension LiveSessionController {
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp
         let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)
-        conversation?.record(id: action.id, kind: action.kind, verified: result.verified, certainty: result.dispatchCertainty)
+        conversation?.record(id: action.id, kind: historyKind, verified: result.verified, certainty: result.dispatchCertainty)
         if localGoal && handoffRunID == runID && generation == actionGeneration {
             if canKeepHandoffProgress { recordExecutedAction(action, result: result) }
             if !result.verified {

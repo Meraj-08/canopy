@@ -21,7 +21,7 @@ extension LiveSessionController {
     func routeLocalMemoryQuery(_ text: String, mode: BrainExecutionMode, typed: Bool) -> Bool? {
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
-        return nil
+        return routeTaskFollowUp(text, mode: mode, typed: typed)
     }
 
     private func routeHistoricalTaskQuery(_ text: String) -> Bool? {
