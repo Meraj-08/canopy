@@ -97,7 +97,7 @@ extension LiveSessionController {
                 emergencyStop(reason: "Voice stopped. The previous edit was verified. No new action was sent.",
                               interrupted: true)
             case .error, .disconnected, .liveState, .voiceUnavailable, .observationHeld:
-                emergencyStop(reason: "Voice stopped")
+                emergencyStop(reason: "Voice stopped", transportLost: event == .disconnected)
             default: break
             }
             return
@@ -493,7 +493,7 @@ extension LiveSessionController {
             isRunning = taskStarted
 
         case .disconnected:
-            emergencyStop(reason: "Disconnected from Canopy Brain", interrupted: true)
+            emergencyStop(reason: "Disconnected from Canopy Brain", interrupted: true, transportLost: true)
             connectionState = .disconnected
         }
     }

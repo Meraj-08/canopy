@@ -258,6 +258,7 @@ final class LiveSessionController: ObservableObject {
         pipWatch.dismiss()
         // Drop the previous brain's last-app shortcut and geometry undo stack too.
         if connection != nil { detachSession() }
+        else { connectionHealth.reset() }
         invalidateGuidance()
         // The workspace confirms discard before navigation. Never keep an old
         // draft, transcript or handoff around to be restored into another chat.
@@ -422,6 +423,7 @@ final class LiveSessionController: ObservableObject {
     @Published var maxUSD: Double = 2.0
     @Published var redactionCount: Int = 0
     @Published var connectionState: BrainConnectionState = .disconnected
+    let connectionHealth: LiveConnectionHealth
 
     let plannerCatalog = PlannerModelCatalog()
     let claudeExternalAgent: ClaudeExternalAgentController
@@ -729,6 +731,7 @@ final class LiveSessionController: ObservableObject {
         // whose default arguments run on the main actor.
         pipWatch = PipWatchController()
         responseTiming = ResponseTiming()
+        connectionHealth = LiveConnectionHealth()
         let defaults = temporary.map { UserDefaults(suiteName: $0.name)! } ?? defaults
         let prior = production && FileManager.default.fileExists(
             atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)
