@@ -166,15 +166,19 @@ package enum CommandIntentParser {
     }
 
     /// Returns whether the text is an explicit mid-task correction (English, Hindi, or Hinglish).
+    /// Implicit replacement phrases like "Open another tab" or "use the other document" are
+    /// intentionally excluded here so idle standalone requests are not rejected by `submitCommand`;
+    /// they are still parsed as `.correction` by `parse(_:)` when a task is active or paused.
     package static func isMidTaskCorrection(_ raw: String) -> Bool {
-        guard let original = normalizeText(raw, lowercase: false),
-              !isQuotedOrMetaSpeech(original.lowercased()) else { return false }
+        guard let original = normalizeText(raw, lowercase: false) else { return false }
+        let lower = original.lowercased()
+        guard !isWrappedInQuotes(lower) else { return false }
         let stripped = stripWakeWord(original)
-        guard !stripped.isEmpty, !isQuotedOrMetaSpeech(stripped.lowercased()) else { return false }
-        if matchesExplicitCorrection(stripped) != nil { return true }
-        if parseWaitOrRuko(stripped) != nil {
-            if case .correction = parseWaitOrRuko(stripped) { return true }
-        }
+        guard !stripped.isEmpty else { return false }
+        let strippedLower = stripped.lowercased()
+        guard !isWrappedInQuotes(strippedLower), !isUnledQuotedOrMetaSpeech(strippedLower) else { return false }
+        if matchesExplicitCorrection(stripped, includeImplicitReplacement: false) != nil { return true }
+        if case .correction = parseWaitOrRuko(stripped) { return true }
         return false
     }
 
@@ -187,13 +191,18 @@ package enum CommandIntentParser {
 
     /// Parses English, Hindi, or Hinglish text into a typed `CommandIntent`.
     package static func parse(_ raw: String) -> CommandIntent {
-        guard let original = normalizeText(raw, lowercase: false),
-              !isQuotedOrMetaSpeech(original.lowercased()) else { return .unclear }
+        guard let original = normalizeText(raw, lowercase: false) else { return .unclear }
+        let lower = original.lowercased()
+        guard !isWrappedInQuotes(lower) else { return .unclear }
         let stripped = stripWakeWord(original)
-        guard !stripped.isEmpty, !isQuotedOrMetaSpeech(stripped.lowercased()) else { return .unclear }
+        guard !stripped.isEmpty else { return .unclear }
+        let strippedLower = stripped.lowercased()
+        guard !isWrappedInQuotes(strippedLower), !isUnledQuotedOrMetaSpeech(strippedLower) else { return .unclear }
 
         // 1. Bare stop fast path
-        if matchesBareStop(stripped.lowercased()) { return .stop }
+        if !containsQuotes(strippedLower), !isMetaSpeech(strippedLower), matchesBareStop(strippedLower) {
+            return .stop
+        }
 
         // 2. Single-clause intent
         let single = parseSingleClause(stripped)
@@ -210,16 +219,19 @@ package enum CommandIntentParser {
     private static func parseSingleClause(_ text: String) -> CommandIntent {
         let lower = text.lowercased()
         let cleaned = lower.trimmingCharacters(in: trailingPunctuation)
-        guard !cleaned.isEmpty, !isQuotedOrMetaSpeech(lower) else { return .unclear }
+        guard !cleaned.isEmpty, !isWrappedInQuotes(lower), !isUnledQuotedOrMetaSpeech(lower) else { return .unclear }
 
-        if matchesBareStop(lower) { return .stop }
-        if pausePhrases.contains(cleaned) { return .pause }
-        if resumePhrases.contains(cleaned) { return .resume }
+        let hasQuotesOrMeta = containsQuotes(lower) || isMetaSpeech(lower)
+        if !hasQuotesOrMeta {
+            if matchesBareStop(lower) { return .stop }
+            if pausePhrases.contains(cleaned) { return .pause }
+            if resumePhrases.contains(cleaned) { return .resume }
 
-        // Reject negated non-correction commands before checking continueHere / stroke.
-        if isNegatedControl(cleaned) { return .unclear }
+            // Reject negated non-correction commands before checking continueHere / stroke.
+            if isNegatedControl(cleaned) { return .unclear }
 
-        if continueHerePhrases.contains(cleaned) { return .continueHere }
+            if continueHerePhrases.contains(cleaned) { return .continueHere }
+        }
 
         // Wait / Ruko + follow-on (with or without punctuation)
         if let waitIntent = parseWaitOrRuko(text) { return waitIntent }
@@ -227,16 +239,18 @@ package enum CommandIntentParser {
         // Redirect
         if let redirectMatch = text.firstMatch(of: #/^redirect(?:\s+to\s+|\s*[:,]\s*)(\S.*)$/#.ignoresCase()) {
             let tail = String(redirectMatch.1).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tail.isEmpty, !isQuotedOrMetaSpeech(tail.lowercased()) {
+            if !tail.isEmpty, !isWrappedInQuotes(tail.lowercased()) {
                 return .correction(tail)
             }
         }
 
-        // Strict stroke edit (must come before generic "actually, ..." so "Actually, a little higher" parses as .stroke)
-        if let stroke = parseStroke(lower) { return .stroke(stroke) }
+        // Strict stroke edit (never accepts quoted text or meta-speech)
+        if !hasQuotesOrMeta, let stroke = parseStroke(lower) { return .stroke(stroke) }
 
         // Explicit mid-task correction ("Actually, ...", "Darasal ...", "use the other document", etc.)
-        if let revised = matchesExplicitCorrection(text) { return .correction(revised) }
+        if let revised = matchesExplicitCorrection(text, includeImplicitReplacement: !hasQuotesOrMeta) {
+            return .correction(revised)
+        }
 
         return .unclear
     }
@@ -276,22 +290,46 @@ package enum CommandIntentParser {
         return false
     }
 
-    private static func isQuotedOrMetaSpeech(_ lower: String) -> Bool {
+    private static func isWrappedInQuotes(_ lower: String) -> Bool {
+        let trimmed = lower.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.unicodeScalars.first else { return false }
+        return quoteEdges.contains(first)
+    }
+
+    private static func containsQuotes(_ lower: String) -> Bool {
         let trimmed = lower.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        // Wrapped in or containing double/curly quotes
         if trimmed.contains("\"") || trimmed.contains("“") || trimmed.contains("”")
             || trimmed.contains("«") || trimmed.contains("»") {
             return true
         }
-        if let first = trimmed.unicodeScalars.first, quoteEdges.contains(first) { return true }
-        if let last = trimmed.unicodeScalars.last, quoteEdges.contains(last) { return true }
-        // Meta-typing or reported speech
+        return isWrappedInQuotes(trimmed)
+    }
+
+    private static func isMetaSpeech(_ lower: String) -> Bool {
+        let trimmed = lower.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
         let metaLead = nfc(#"^(?:type|say|he said|she said|they said|i said|someone said|likho|bolo|usne kaha|type karo|लिखो|बोलो|उसने कहा|टाइप करो)\s+"#)
         if trimmed.range(of: metaLead, options: .regularExpression) != nil { return true }
         let metaTail = nfc(#"\s+(?:likho|type karo|लिखो|टाइप करो)[.!।॥?]*$"#)
         if trimmed.range(of: metaTail, options: .regularExpression) != nil { return true }
         return false
+    }
+
+    private static func hasExplicitCorrectionOrControlLead(_ lower: String) -> Bool {
+        let pattern = nfc(#"^(?:actually|instead|no,|redirect(?:\s+to\s+|\s*[:,])|wait|hold on|pause|ruko|roko|ruk jao|ek minute|thoda ruko|darasal|nahi|nahin|balki|iske bajay|iski jagah|रुको|रोको|रुक जाओ|एक मिनट|थोड़ा रुको|दरअसल|नहीं|बल्कि|इसके बजाय|इसकी जगह)\b"#)
+        return lower.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// Rejects quoted commands and meta-speech unless introduced by an unquoted explicit correction lead
+    /// (e.g. `Actually, type "Friday" instead`), whose payload remains opaque to control matching.
+    private static func isUnledQuotedOrMetaSpeech(_ lower: String) -> Bool {
+        if hasExplicitCorrectionOrControlLead(lower) { return false }
+        return containsQuotes(lower) || isMetaSpeech(lower)
+    }
+
+    private static func isQuotedOrMetaSpeech(_ lower: String) -> Bool {
+        containsQuotes(lower) || isMetaSpeech(lower)
     }
 
     private static func stripWakeWord(_ text: String) -> String {
@@ -322,11 +360,14 @@ package enum CommandIntentParser {
                 return nil
             }
             var tail = String(text[prefixRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !tail.isEmpty, !isQuotedOrMetaSpeech(tail.lowercased()) else { return nil }
+            guard !tail.isEmpty, !isWrappedInQuotes(tail.lowercased()) else { return nil }
             let tailLower = tail.lowercased()
             let tailClean = tailLower.trimmingCharacters(in: trailingPunctuation)
-            if matchesBareStop(tailLower) { return .stop }
-            if pausePhrases.contains(tailClean) || resumePhrases.contains(tailClean) { return .pause }
+            let tailOpaque = containsQuotes(tailLower) || isMetaSpeech(tailLower)
+            if !tailOpaque {
+                if matchesBareStop(tailLower) { return .stop }
+                if pausePhrases.contains(tailClean) || resumePhrases.contains(tailClean) { return .pause }
+            }
             // Preserve existing "Wait, actually keep ..." -> "keep ..." normalization
             if let keepRange = tail.range(of: #"^(?:actually|instead)[,\s]+(?=keep\s+)"#,
                                           options: [.regularExpression, .caseInsensitive]) {
@@ -342,15 +383,18 @@ package enum CommandIntentParser {
             return nil
         }
         var tail = String(text[prefixRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !tail.isEmpty, !isQuotedOrMetaSpeech(tail.lowercased()) else { return nil }
+        guard !tail.isEmpty, !isWrappedInQuotes(tail.lowercased()) else { return nil }
         let tailLower = tail.lowercased()
         let tailClean = tailLower.trimmingCharacters(in: trailingPunctuation)
 
         // Reject non-command continuations like "wait for the download", "wait a moment", "ruko mat", "रुको ज़रा"
         let nonCommandLead = nfc(#"^(?:for|until|till|a|an|the|here|there|mat|zara|jara|thoda|मत|ज़रा|जरा|थोड़ा)\b"#)
         if tailLower.range(of: nonCommandLead, options: .regularExpression) != nil { return nil }
-        if pausePhrases.contains(tailClean) || resumePhrases.contains(tailClean) { return nil }
-        if matchesBareStop(tailLower) { return .stop }
+        let tailOpaque = containsQuotes(tailLower) || isMetaSpeech(tailLower)
+        if !tailOpaque {
+            if pausePhrases.contains(tailClean) || resumePhrases.contains(tailClean) { return nil }
+            if matchesBareStop(tailLower) { return .stop }
+        }
 
         // Check if tail is a clear command/correction clause
         let correctionLead = nfc(#"^(?:actually|instead|darasal|nahi|nahin|balki|दरअसल|नहीं|बल्कि)\s+\S"#)
@@ -359,7 +403,7 @@ package enum CommandIntentParser {
             tailLower.range(of: correctionLead, options: .regularExpression) != nil
             || tailLower.range(of: imperativeLead, options: .regularExpression) != nil
             || tailLower.range(of: hindiActionTailPattern, options: .regularExpression) != nil
-            || parseStroke(tailLower) != nil
+            || (!tailOpaque && parseStroke(tailLower) != nil)
 
         guard isClearTail else { return nil }
         if let keepRange = tail.range(of: #"^(?:actually|instead)[,\s]+(?=keep\s+)"#,
@@ -371,7 +415,8 @@ package enum CommandIntentParser {
 
     // MARK: - Explicit Mid-Task Corrections
 
-    private static func matchesExplicitCorrection(_ text: String) -> String? {
+    private static func matchesExplicitCorrection(_ text: String,
+                                                  includeImplicitReplacement: Bool = true) -> String? {
         let lower = text.lowercased()
         let cleaned = lower.trimmingCharacters(in: trailingPunctuation)
         guard !cleaned.isEmpty, !isNegatedStop(cleaned) else { return nil }
@@ -379,7 +424,7 @@ package enum CommandIntentParser {
         // "no, <tail>" -> return tail so LiveCorrectionCommand prefixes "Instead, "
         if let noRange = text.range(of: #"^no,\s*"#, options: [.regularExpression, .caseInsensitive]) {
             let tail = String(text[noRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !tail.isEmpty, !isQuotedOrMetaSpeech(tail.lowercased()) { return tail }
+            if !tail.isEmpty, !isWrappedInQuotes(tail.lowercased()) { return tail }
         }
 
         // Explicit lead with comma: "Actually, ...", "Darasal, ...", "दरअसल, ...", "नहीं, ..."
@@ -400,7 +445,9 @@ package enum CommandIntentParser {
             return text
         }
 
-        // Replacement phrasing without lead word:
+        guard includeImplicitReplacement else { return nil }
+
+        // Replacement phrasing without lead word (only gated on active/paused task at submission):
         // "use the other document", "dusra document use karo", "दूसरा डॉक्यूमेंट यूज़ करो"
         let englishReplace = #"^(?:use|open|select|pick|choose|try|switch to|take)\s+(?:the\s+)?(?:other|another|previous|next|different)\s+\S"#
         if lower.range(of: englishReplace, options: .regularExpression) != nil {

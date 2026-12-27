@@ -49,11 +49,29 @@ struct CommandIntentParserTests {
         ("रुको दूसरा डॉक्यूमेंट यूज़ करो", "दूसरा डॉक्यूमेंट यूज़ करो"),
         ("ruko dusra document use karo", "dusra document use karo"),
         ("Actually, use Friday", "Actually, use Friday"),
+        ("Actually, type \"Friday\" instead", "Actually, type \"Friday\" instead"),
+        ("Wait, type \"stop\"", "type \"stop\""),
+        ("दरअसल, \"शुक्रवार\" लिखो", "दरअसल, \"शुक्रवार\" लिखो"),
         ("दरअसल, शुक्रवार वाला कर दो", "दरअसल, शुक्रवार वाला कर दो"),
         ("Darasal, Friday wala kar do", "Darasal, Friday wala kar do"),
     ])
     func correctionsMatchAcrossAllThreeForms(input: String, expectedPayload: String) {
         #expect(CommandIntentParser.parse(input) == .correction(expectedPayload.precomposedStringWithCanonicalMapping))
+    }
+
+    @Test func implicitReplacementsDoNotBlockIdleSubmissionsWhileExplicitCorrectionsDo() {
+        // Implicit replacements parse as .correction (for active/paused tasks) but are not
+        // treated as explicit mid-task corrections when idle.
+        for standalone in ["Open another tab", "Select the next row", "use the other document",
+                           "दूसरा डॉक्यूमेंट यूज़ करो", "dusra document use karo"] {
+            #expect(CommandIntentParser.parse(standalone) == .correction(standalone.precomposedStringWithCanonicalMapping))
+            #expect(!CommandIntentParser.isMidTaskCorrection(standalone))
+        }
+        // Explicit corrections (including those with quoted literal payloads) remain mid-task corrections.
+        for explicit in ["Actually, type \"Friday\" instead", "Wait, type \"stop\"",
+                         "wait use the other document", "दरअसल, \"शुक्रवार\" लिखो"] {
+            #expect(CommandIntentParser.isMidTaskCorrection(explicit))
+        }
     }
 
     // MARK: - Negatives: Quoted Text, Negation, Mixed App Names, Ambient Speech
