@@ -284,7 +284,7 @@ struct PanelTaskRunner: FirstTaskRunning {
     let lastApp: () -> NSRunningApplication?
 
     func start(_ request: OnboardingRequest) async -> Bool {
-        guard !Task.isCancelled, !session.isRunning else { return false }
+        guard canSubmit(request) else { return false }
         session.selectMode(request.mode == .guide ? .guide : .drive)
         showPanel()
         // Canopy's own window is in front, and Pip never works in Canopy.
@@ -298,11 +298,16 @@ struct PanelTaskRunner: FirstTaskRunning {
     }
 
     func submit(_ request: OnboardingRequest) -> Bool {
-        guard !Task.isCancelled, !session.isRunning else { return false }
+        guard canSubmit(request) else { return false }
         let typed = session.draft.text
         defer { session.draft.text = typed }
         session.draft.text = request.text
         return session.draft.readyToSubmit(isPrivate: session.conversations.isPrivate) && session.submitDraft()
+    }
+
+    private func canSubmit(_ request: OnboardingRequest) -> Bool {
+        // Onboarding waits for a task, while the composer also accepts local replies.
+        !Task.isCancelled && !session.isRunning && !LiveSessionController.isLocalMemoryQuery(request.text)
     }
 
     func stop() { session.emergencyStop(reason: "Stopped") }
