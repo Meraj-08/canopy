@@ -17,9 +17,11 @@ enum MemoryMutation: Equatable {
             of: #"(?i)^(?:(?:hey +)?(?:pip|canopy)[, ]+)?(?:(?:can|could|would) +you +)?(?:please +)?"#, with: "", options: .regularExpression
         )
         if reviewing {
+            // A generic follow-up must not stage an unrelated task from history.
+            if TaskFollowUp(body) == .proceed { return .invalid }
             switch body.lowercased() {
             case "cancel", "no": return .cancel
-            case "yes", "confirm", "go ahead", "do it": return .invalid
+            case "yes", "confirm": return .invalid
             default: break
             }
         }

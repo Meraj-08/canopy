@@ -320,20 +320,36 @@ struct MemoryMutationTests {
         #expect(store.selectedMemory.compactMap(\.fact) == [original])
     }
 
-    @Test(arguments: ["Do it", "Go ahead"])
+    @Test(arguments: ["Do it", "Go ahead", "Do it!", "Do that", "Let's do it.", "DO  IT NOW?",
+                      "Please go ahead!", "Go ahead and do that."])
     func pendingPreviewRefusesGenericTaskFollowUp(_ phrase: String) throws {
         let store = ConversationStore(inMemory: true)
         try remember(original, in: store)
-        let session = controller(store, foreground: { Issue.record("Unexpected desktop lookup"); return nil })
+        let discussion = try #require(store.begin(goal: "How can I open Mail?", mode: "Guide"))
+        store.finish(discussion, status: .completed)
+        let window = try #require(DesktopTarget(pid: 100_001, bundle: "example.editor",
+                                               window: AXUIElementCreateApplication(100_001)))
+        let session = controller(store, foreground: { window })
+        func submitFollowUp() -> Bool {
+            session.draft.editorText.wrappedValue = phrase
+            return PanelDraftGate.submit(phrase, draft: session.draft, isPrivate: false) { session.submitDraft() }
+        }
         try #require(TaskFollowUp(phrase) == .proceed)
-        try #require(type(edit, in: session))
+        try #require(type(forget, in: session))
         let stale = try #require(session.memoryMutationPreview?.confirmation)
-        #expect(!type(phrase, in: session))
+        #expect(!submitFollowUp())
         #expect(session.statusLine.contains("Quote one complete fact"))
+        #expect(session.draft.text == phrase)
         #expect(session.memoryMutationPreview == nil && session.draft.followUpReview == nil)
         #expect(session.currentTurn == nil && session.grant == nil && session.connection == nil)
         #expect(!type(stale, in: session))
         #expect(store.selectedMemory.compactMap(\.fact) == [original])
+
+        // Outside the preview the same words can stage the discussion for review.
+        #expect(!submitFollowUp())
+        #expect(session.draft.text == "Open Mail" && session.draft.followUpReview != nil)
+        #expect(!session.isRunning && session.grant == nil && session.connection == nil)
+        #expect(store.selectedConversation?.entries.count == 2)
     }
 
     @Test func scopeChangeCancellationAndInterveningRequestsConsumeConfirmation() throws {
