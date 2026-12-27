@@ -1510,7 +1510,12 @@ class BrainSession:
                 if partial or result.get("evidence") == "AX position and size matched":
                     self.undo_stack.append(UndoEntry(cmd_id, target))
                     self.undo_stack = self.undo_stack[-32:]
-            elif not cmd.is_read_only:
+            # Mail always requires review before dispatch. Only the verified
+            # no-input receipt can establish that the window inverse survives.
+            elif not cmd.is_read_only and not (
+                cmd.kind == CommandKind.MAIL and cmd.args.get("operation") in ("read", "search")
+                and not partial and result["ok"] and result.get("approved") is True and certainty == "not_sent"
+            ):
                 self.undo_stack.clear()
         elif not cmd.is_read_only and result.get("dispatch_certainty") != "not_sent":
             self.undo_stack.clear()

@@ -25,7 +25,7 @@ package struct FrontStep {
 
     static func need(_ facts: Facts) -> Need {
         switch facts.route {
-        case .text, .menu, .navigation, .slider, .window, .inspection: .none
+        case .text, .menu, .mail, .navigation, .slider, .window, .inspection: .none
         case .button: facts.opensMenu || (facts.needsOutline && !facts.isVisible) ? .front : .none
         case .shortcut: facts.hasQuietRoute ? .none : .front
         case .choice, .pixel, .newDocument, .reviewedGesture, .visual, .manipulation: .front

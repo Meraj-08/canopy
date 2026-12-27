@@ -1,0 +1,232 @@
+import Foundation
+
+/// A request is reconstructed from the signed fields for every command. There
+/// are no saved plans, message identifiers or reusable confirmations.
+struct MailRequest {
+    enum Operation: String { case read, search, prepare, archive, category, smart, favorite }
+    let operation: Operation
+    let account, mailbox, query: String
+    let keep: Int
+    static let archiveUndo = ["Undo Archive", "Undo Archive Message", "Undo Archive Messages"]
+
+    init?(_ action: DesktopAction) {
+        let args = action.args
+        guard action.kind == "mail", action.element == nil, !args.hasRepeat, args.review == "required",
+              args.keys == nil, args.app == nil, args.position == nil, args.button == nil,
+              args.expect == nil, args.x == nil, args.y == nil, args.dx == nil, args.dy == nil, args.ms == nil,
+              args.modifiers == nil, args.dest_app == nil, args.display == nil, args.dest_display == nil,
+              args.points == nil, args.canvas_op == nil,
+              let operation = Operation(rawValue: args.operation ?? ""),
+              let account = args.target, let mailbox = args.value, let query = args.text,
+              [account, mailbox, query].allSatisfy(Self.safe),
+              (operation == .prepare || operation == .archive) == (args.count != nil),
+              (0...1000).contains(args.count ?? 0) else { return nil }
+        self.operation = operation
+        self.account = account
+        self.mailbox = mailbox
+        self.query = query
+        self.keep = args.count ?? 0
+    }
+
+    private static func safe(_ value: String) -> Bool {
+        guard (1...96).contains(value.unicodeScalars.count),
+              value.split(whereSeparator: \.isWhitespace).joined(separator: " ") == value,
+              !ActionRisk.disguised(value), !AXControlPolicy.humanCheck(in: value),
+              !ScreenSecrets.blocksLabel(value, words: true) else { return false }
+        let scan = PromptInjectionFilter().scanAndQuarantine(value)
+        return !scan.detected && scan.sanitizedText == value
+    }
+}
+
+/// The adapter exposes only the currently scoped list. All handles are local,
+/// including the actual selected AX rows and the exact native command to press.
+@MainActor
+struct MailWorkflow<Handle: Hashable> {
+    struct Message: Equatable {
+        let row: Handle
+        let header: String
+        let received: Date?
+
+        var safeHeader: Bool {
+            guard !header.isEmpty, header.utf8.count <= 1024, !header.contains("…"),
+                  !ScreenSecrets.blocksLabel(header, words: true),
+                  !AXControlPolicy.humanCheck(in: header) else { return false }
+            let checked = PromptInjectionFilter().scanAndQuarantine(header)
+            return !checked.detected && checked.sanitizedText == header
+        }
+    }
+
+    struct Snapshot: Equatable {
+        let account, mailbox: String
+        let sidebar, mailboxRow, list: Handle
+        var messages: [Message]
+        var selection: SelectionReading<Handle>
+        /// Unique native category, Smart Mailbox row or Message > Archive.
+        var target: Handle?
+        var categorySelected = false
+        var favoriteRows: [Handle]?
+        var favorite: Handle?
+        /// The Edit menu must acquire an archive-specific undo item.
+        var undo: String?
+
+        var selected: [Handle]? {
+            guard selection.complete, selection.judged, sidebar != list,
+                  selection.bindings.filter({ $0.container == sidebar }).map({ $0.items.map(\.handle) }) == [[mailboxRow]],
+                  selection.bindings.allSatisfy({ $0.container == sidebar || $0.container == list || $0.items.isEmpty }),
+                  messages.count <= 128, Set(messages.map(\.row)).count == messages.count else { return nil }
+            let lists = selection.bindings.filter { $0.container == list }
+            guard lists.count == 1 else { return nil }
+            let rows = lists[0].items.map(\.handle)
+            guard Set(rows).count == rows.count, Set(rows).isSubset(of: Set(messages.map(\.row))) else { return nil }
+            return rows
+        }
+    }
+
+    enum Write: Equatable {
+        case select(Handle, [Handle])
+        case press(Handle)
+    }
+
+    let snapshot: (MailRequest) -> Snapshot?
+    let write: (Write) -> GeneralAction.Delivery
+    let selectionReady: () -> Bool
+    let current: () -> Bool
+    let grounded: () -> Bool
+
+    func run(_ action: DesktopAction, authority: LiveExecutionAuthority, repeated: Bool,
+             pace: CursorSpeedPreset, sleep: (Duration) async throws -> Void,
+             review: (String, String) -> ((String) async -> Bool)?,
+             risk: () -> ActionRisk, timing: GeneralAction.Timing = .init()) async -> DesktopResult {
+        guard let request = MailRequest(action), authority.mode == .drive,
+              let revision = authority.activeRevision, !authority.hasUnresolvedWrite,
+              current(), grounded(), selectionReady(), let before = snapshot(request),
+              before.account == request.account, before.mailbox == request.mailbox,
+              let selected = before.selected else {
+            return .refused("Unsupported Mail scope. Show one account and a complete, readable message list.")
+        }
+        var matches: [Message] = []
+        if [.read, .search, .prepare, .archive].contains(request.operation) {
+            let scoped = request.operation == .read ? before.messages.filter { selected.contains($0.row) } : before.messages
+            guard scoped.allSatisfy(\.safeHeader) else {
+                return .refused("Mail headers are incomplete or sensitive.")
+            }
+            matches = scoped.filter { $0.header.range(of: request.query, options: .caseInsensitive) != nil }
+        }
+        let scope = [request.account, request.mailbox, request.query].map { ActionConfirmation.quoted($0) }
+        let detail = "Account \(scope[0]) · Mailbox \(scope[1])"
+        func stable() -> Bool {
+            guard current(), grounded(), authority.activeRevision == revision, !Task.isCancelled,
+                  let fresh = snapshot(request) else { return false }
+            return before.selection.matches(fresh.selection) && fresh == before
+        }
+        let input: Write
+        let title, plan, evidence: String
+        let verified: (Snapshot) -> Bool
+        switch request.operation {
+        case .read, .search:
+            guard request.operation != .read || !selected.isEmpty else {
+                return .refused("Select messages in this mailbox first.")
+            }
+            let area = request.operation == .read ? "selected headers" : "headers in the current list"
+            func valid() -> Bool {
+                guard let permit = action.permit, permit.cmdID == action.id,
+                      current(), selectionReady(), stable(), current(), grounded(),
+                      authority.activeRevision == revision, !Task.isCancelled else { return false }
+                return permit.expiresAt > Date().timeIntervalSince1970
+            }
+            let preview = matches.prefix(16).map { ActionConfirmation.quoted($0.header, limit: 160) }
+            let extra = matches.count > preview.count ? ["Additional matches omitted from preview."] : []
+            let summary = [detail + " · Contains " + scope[2], "Matches in the current list"] + preview + extra
+            guard case .ask(let reason) = risk(), valid(),
+                  let confirm = review("Count matching \(area)?", summary.joined(separator: "\n")),
+                  await confirm(reason), valid() else {
+                return .refused("Mail read declined, stopped or changed.")
+            }
+            return .inspection("Mail \(request.operation.rawValue) matched \(matches.count)")
+        case .favorite:
+            guard before.account == "Smart Mailboxes", before.mailbox == request.query,
+                  let target = before.target, let existing = before.favoriteRows, before.favorite == nil else {
+                return .refused("Select one Smart Mailbox that is not already in Favorites.")
+            }
+            title = "Add this Smart Mailbox to Favorites?"
+            plan = detail
+            input = .press(target)
+            evidence = "Mail favorite verified"
+            verified = { after in
+                guard let new = after.favorite, let rows = after.favoriteRows else { return false }
+                return !existing.contains(new) && rows.count == existing.count + 1 &&
+                    rows.filter { $0 != new } == existing
+            }
+        case .category:
+            guard let target = before.target, !before.categorySelected else {
+                return .refused("Mail category unavailable or already selected.")
+            }
+            title = "Switch Mail category to \(scope[2])?"
+            plan = detail
+            input = .press(target)
+            evidence = "Mail category verified"
+            verified = { $0.mailboxRow == before.mailboxRow && $0.mailbox == request.mailbox &&
+                $0.account == request.account && $0.target == target && $0.categorySelected }
+        case .smart:
+            guard let target = before.target, target != before.mailboxRow else {
+                return .refused("Choose a unique existing Smart Mailbox. Creation and rule edits are unsupported.")
+            }
+            title = "Open Smart Mailbox \(scope[2]) across accounts?"
+            plan = detail + " · This view may include other accounts."
+            input = .select(before.sidebar, [target])
+            evidence = "Mail Smart Mailbox verified"
+            verified = { $0.target == target && $0.mailboxRow == target &&
+                $0.mailbox == request.query && $0.account == "Smart Mailboxes" }
+        case .prepare, .archive:
+            guard matches.count > request.keep else {
+                return .refused("No older matching messages to archive. Nothing was sent.")
+            }
+            guard matches.count - request.keep <= SelectionReading<Handle>.limit,
+                  matches.allSatisfy({ $0.received != nil }) else {
+                return .refused("Mail needs exact received dates and at most 16 older matches.")
+            }
+            let ordered = matches.sorted { $0.received! > $1.received! }
+            guard request.keep == 0 || ordered[request.keep - 1].received != ordered[request.keep].received else {
+                return .refused("The newest messages tie at the cutoff. Nothing was sent.")
+            }
+            let older = Set(ordered.dropFirst(request.keep).map(\.row))
+            let rows = before.messages.filter { older.contains($0.row) }.map(\.row)
+            let remaining = before.messages.filter { !older.contains($0.row) }
+            let positions = before.messages.indices.filter { older.contains(before.messages[$0].row) }
+                .map { String($0 + 1) }.joined(separator: ", ")
+            plan = detail + " · Current list headers containing " + scope[2] +
+                "\nKeep newest \(request.keep) of \(matches.count). Archive rows \(positions). No deletion."
+            if request.operation == .prepare {
+                title = "Select \(rows.count) for archive? This may mark them read."
+                input = .select(before.list, rows)
+                evidence = "Mail selection verified \(rows.count), kept \(request.keep)"
+                verified = { $0.messages == before.messages && Set($0.selected ?? []) == older }
+            } else {
+                guard Set(selected) == older, let command = before.target,
+                      let undo = before.undo, !MailRequest.archiveUndo.contains(undo) else {
+                    return .refused("Mail needs the exact older selection and a verifiable Archive command.")
+                }
+                title = "Archive \(rows.count) selected messages?"
+                input = .press(command)
+                evidence = "Mail archive verified \(rows.count), kept \(request.keep)"
+                verified = { $0.messages == remaining && MailRequest.archiveUndo.contains($0.undo ?? "") }
+            }
+        }
+        let decision = risk()
+        guard case .ask = decision else { return .refused("Mail requires review.") }
+        var prior: Snapshot?
+        return await GeneralAction.perform(action, authority: authority, risk: decision, repeated: repeated,
+            pace: pace, sleep: sleep, confirm: review(title, plan),
+            selectionMatches: stable, selectionReady: selectionReady,
+            current: current, recheck: risk, requireVerification: true, grounded: grounded,
+            write: { write(input) }, effect: {
+                let after = snapshot(request)
+                defer { prior = after }
+                guard let after, after.selected != nil, after.sidebar == before.sidebar, after.list == before.list,
+                      request.operation == .smart || (after.account == before.account &&
+                        after.mailbox == before.mailbox && after.mailboxRow == before.mailboxRow),
+                      verified(after), prior == after else { return .none }
+                return .verified(evidence)
+            }, evidence: evidence, timing: timing)
+    }
+}

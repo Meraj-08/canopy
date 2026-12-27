@@ -222,6 +222,12 @@ class SafetyGate:
                     or (named and observed and cmd.kind not in (CommandKind.OPEN, CommandKind.CROSS_DRAG, CommandKind.DISPLAY_FOCUS) and named != observed)
                     or "*" in relevant):
                 return RiskAssessment(SafetyDecision.DENY, "off_target_window: application scope changed")
+            if cmd.kind == CommandKind.MAIL:
+                if (not self.general or mode != ExecutionMode.DRIVE or active_app != "com.apple.mail"
+                        or not self.confirmations_enabled or cmd.element_ref is not None
+                        or any(e.secure for e in (elements or {}).values())):
+                    return RiskAssessment(SafetyDecision.DENY, "unsupported_mail_scope")
+                return RiskAssessment(SafetyDecision.CONFIRM, "review_mail_scope", risk_score=0.85, countdown_s=30)
             if cmd.kind == CommandKind.CROSS_DRAG:
                 if mode != ExecutionMode.DRIVE or any(e.secure for e in (elements or {}).values()):
                     return RiskAssessment(SafetyDecision.DENY, "cross_drag_requires_drive_and_no_secure_fields")
