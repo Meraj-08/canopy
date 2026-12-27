@@ -247,6 +247,10 @@ class MailInterruption(ReviewFixture):
                                                   text="failed PR", count=5, review="required"))
             self.assertNotEqual(action["permit"]["session_id"], pending["permit"]["session_id"])
             settle(action, f"Mail {proof} verified 3, kept 5")
+        archived = (await self.read("task.progress")).data
+        self.assertEqual(archived["id"], progress["id"])
+        self.assertEqual([(s["state"], s["done"]) for s in archived["steps"]],
+                         [("verified", True), ("verified", True)])
         self.assertNotIn(token, self.server.paused)
 
     async def test_interrupted_selection_requires_new_preparation_and_one_archive(self):
