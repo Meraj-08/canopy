@@ -28,13 +28,24 @@ struct NoteState: Equatable {
         guard titles.filter({ $0 == selected }).count == 1,
               text.components(separatedBy: "\n").first == selected,
               let r = Range(range, in: text) else { return false }
+        func distinctTitle(_ result: String) -> Bool {
+            let title = result.components(separatedBy: "\n")[0]
+            return title == selected || !titles.contains(title)
+        }
         switch intent {
-        case .append(let value): return !value.isEmpty
-        case .insert(let value): return !value.isEmpty && r.isEmpty && (text.isEmpty || range.location > selected.utf16.count)
+        case .append(let value): return !value.isEmpty && distinctTitle(text + value)
+        case .insert(let value):
+            return !value.isEmpty && r.isEmpty && (text.isEmpty || range.location > selected.utf16.count) &&
+                distinctTitle(text.replacingCharacters(in: r, with: value))
         case .heading, .bold:
             return !r.isEmpty && style != intent && !fonts.isEmpty &&
                 (intent != .bold || fonts.allSatisfy { !$0.bold })
-        case .checklist: return !r.isEmpty && !text[r].contains("\n") && items[String(text[r])] == nil
+        case .checklist:
+            guard !r.isEmpty else { return false }
+            var start = 0, end = 0
+            (text as NSString).getParagraphStart(&start, end: nil, contentsEnd: &end,
+                                                 for: NSRange(location: range.location, length: 0))
+            return range.location == start && NSMaxRange(range) == end && items[String(text[r])] == nil
         case .tick(let title): return !ActionRisk.disguised(title) && items[title] == false
         default: return false
         }
@@ -50,10 +61,10 @@ struct NoteState: Equatable {
                 titles.sorted() == after.titles.sorted()
         }
         guard shared == after.shared else { return false }
-        if selected != after.selected {
-            guard text.isEmpty, after.selected == after.text, after.titles.filter({ $0 == after.selected }).count == 1
-            else { return false }
-        }
+        // The editor's first line is also the title shown in the list.
+        let title = after.text.components(separatedBy: "\n")[0]
+        let expected = titles.map { $0 == selected ? title : $0 }
+        guard after.selected == title, after.titles.sorted() == expected.sorted() else { return false }
         switch intent {
         case .append(let value): return after.text.utf8.elementsEqual((text + value).utf8)
         case .insert(let value):

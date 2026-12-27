@@ -110,7 +110,8 @@ final class FinderPlan {
         case .move(let name, let folder), .copy(let name, let folder):
             input = try resolve(name)
             let directory = try resolve(folder)
-            guard directory != input, try Self.inspect(directory).isDirectory == true else { throw Self.unavailable }
+            guard directory != input, try Self.inspect(directory).isDirectory == true,
+                  PrivatePlace.isPrivate(PrivatePlace.facts(directory, home: home)) else { throw Self.unavailable }
             output = directory.appendingPathComponent(input.lastPathComponent)
             verb = intent == .move(name, folder) ? "Move" : "Copy"
         default: throw Self.unavailable
@@ -139,9 +140,10 @@ final class FinderPlan {
     }
 
     func apply(select: (URL) throws -> Void, trash: (URL) throws -> URL, authorize: () -> Bool = { true }) throws {
+        // Authorization reads the window and may block while the file or either folder changes.
         guard receipt == nil, current(view) else { throw Self.unavailable }
         if let move {
-            guard move.current, authorize() else { throw Self.unavailable }
+            guard move.current, authorize(), Identity(view.folder) == parent else { throw Self.unavailable }
             try move.perform()
             receipt = (URL(fileURLWithPath: move.destination), original)
             return
@@ -152,18 +154,24 @@ final class FinderPlan {
         defer { close(from) }
         var info = stat()
         guard fstat(from, &info) == 0, Identity(info) == parent else { throw Self.unavailable }
-        if source.path != view.folder.path {
-            guard fstatat(from, source.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0,
-                  Identity(info) == original else { throw Self.unavailable }
+        func authorizeAndCheckEndpoints() throws {
+            guard authorize(), Identity(view.folder) == parent,
+                  Identity(destination?.deletingLastPathComponent() ?? view.folder) == target else {
+                throw Self.unavailable
+            }
+            if source.path != view.folder.path {
+                guard fstatat(from, source.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                      Identity(info) == original else { throw Self.unavailable }
+            }
         }
         let result: URL
         switch intent {
         case .select:
-            guard authorize() else { throw Self.unavailable }
+            try authorizeAndCheckEndpoints()
             try select(source)
             result = source
         case .trash:
-            guard authorize() else { throw Self.unavailable }
+            try authorizeAndCheckEndpoints()
             result = try trash(source)
         default:
             guard let destination else { throw Self.unavailable }
@@ -172,7 +180,7 @@ final class FinderPlan {
             defer { close(to) }
             guard fstat(to, &info) == 0, Identity(info) == target else { throw Self.unavailable }
             let name = destination.lastPathComponent
-            guard authorize() else { throw Self.unavailable }
+            try authorizeAndCheckEndpoints()
             let status: Int32
             switch intent {
             case .folder: status = mkdirat(to, name, 0o755)

@@ -321,3 +321,87 @@ extension EverydayActionTests {
         }
     }
 }
+
+extension EverydayActionTests {
+    @Test func appendUpdatesTitleAndOnlyItsOwnRow() {
+        let before = NoteState(folder: "Work", titles: ["Home", "Trip"], selected: "Trip",
+                               text: "Trip", range: NSRange(), items: [:])
+        var after = before
+        after.text += "!"
+        #expect(!before.proves(.append("!"), after))
+        after.selected = "Trip!"
+        #expect(!before.proves(.append("!"), after))
+        after.titles = ["Trip!", "Home"]
+        #expect(before.proves(.append("!"), after))
+        after.titles = ["Trip!", "Other"]
+        #expect(!before.proves(.append("!"), after))
+        var collision = before
+        collision.titles.append("Trip!")
+        #expect(!collision.allows(.append("!")))
+    }
+
+    @Test func checklistNeedsOneWholeUncheckedParagraph() {
+        var note = NoteState(folder: "Work", titles: ["Trip"], selected: "Trip",
+                             text: "Trip\nBuy Tea\nLater", range: NSRange(location: 9, length: 3),
+                             items: ["Buy Tea": false])
+        #expect(!note.allows(.checklist))
+        note.range = NSRange(location: 5, length: 7)
+        #expect(!note.allows(.checklist))
+        note.items = [:]
+        #expect(note.allows(.checklist))
+        note.range.length = 3
+        #expect(!note.allows(.checklist))
+        note.range.length = 13
+        #expect(!note.allows(.checklist))
+    }
+
+    @Test(arguments: ["Sync", "Dropbox"])
+    func rejectsSharedTransferFolder(name: String) throws {
+        let home = try temporaryHome()
+        let root = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("Trip")
+        try Data("test".utf8).write(to: source)
+        let view = FinderView(folder: root, rows: [source, folder])
+        for intent in [EverydayIntent.move("Trip", name), .copy("Trip", name)] {
+            #expect(throws: EverydayFailure.self) { try FinderPlan(intent, view, home: home) }
+        }
+    }
+
+    @Test(arguments: [EverydayIntent.rename("Trip", "Plan"), .copy("Trip", "Work"),
+                      .move("Trip", "Work"), .trash("Trip"), .folder("New")])
+    func rejectsReplacementDuringAuthorization(intent: EverydayIntent) throws {
+        let fm = FileManager.default
+        let home = try temporaryHome()
+        let base = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: base) }
+        let root = base.appendingPathComponent("Project", isDirectory: true)
+        let work = root.appendingPathComponent("Work", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("Trip")
+        try Data("old".utf8).write(to: source)
+        let plan = try FinderPlan(intent, FinderView(folder: root, rows: [source, work]), home: home)
+        let moved = base.appendingPathComponent("Moved", isDirectory: true)
+        var attemptedTrash = false
+        #expect(throws: Error.self) {
+            try plan.apply(select: { _ in }, trash: { attemptedTrash = true; return $0 }, authorize: {
+                do {
+                    if case .folder = intent {
+                        try fm.moveItem(at: root, to: moved)
+                        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+                    } else {
+                        try Data("replacement".utf8).write(to: source, options: .atomic)
+                    }
+                    return true
+                } catch { Issue.record(error); return false }
+            })
+        }
+        #expect(!attemptedTrash)
+        #expect(!fm.fileExists(atPath: moved.appendingPathComponent("New").path))
+        if case .folder = intent { return }
+        #expect(try Data(contentsOf: source) == Data("replacement".utf8))
+        #expect(!fm.fileExists(atPath: work.appendingPathComponent("Trip").path))
+    }
+}
