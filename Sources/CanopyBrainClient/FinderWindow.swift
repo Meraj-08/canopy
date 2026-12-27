@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Foundation
 
@@ -83,5 +84,47 @@ struct FinderTransfer {
         guard visible() else { return changed }
         if let refusal = hold() { return refusal }
         return plan.checkTransfer(windowsMatch: windowsMatch) ? nil : changed
+    }
+}
+
+// AX-only scope for the matched Finder window. It stays behind the source.
+// Its title is private comparison data and never supplies a file or folder name.
+struct FinderDestinationScope: Equatable {
+    let scope: WindowCaptureScope
+    private let title: Data
+
+    init?(owner: pid_t, pid: pid_t, signed: Bool, title: String, bounds: CGRect, display: DisplayGeometry?) {
+        let bundle = "com.apple.finder"
+        guard owner > 0, pid == owner, signed, CapturePrivacyFilter().allowsWindow(bundleID: bundle),
+              !bounds.isEmpty, !bounds.isNull, !bounds.isInfinite,
+              !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              WindowCaptureScope.allowsText(title),
+              WindowCaptureScope.pairedWindowRestriction(role: kAXWindowRole, subrole: kAXStandardWindowSubrole,
+                                                          title: title, description: "") == nil else { return nil }
+        self.scope = WindowCaptureScope(pid: pid, bundle: bundle, bounds: bounds, display: display)
+        self.title = Data(title.utf8)
+    }
+
+    @MainActor static func read(_ node: AXUIElement, root: AXUIElement) -> Self? {
+        var owner: pid_t = 0, pid: pid_t = 0
+        guard AXUIElementGetPid(root, &owner) == .success, AXUIElementGetPid(node, &pid) == .success,
+              pid == owner, let app = NSRunningApplication(processIdentifier: pid),
+              !app.isTerminated, !app.isHidden, app.bundleIdentifier == "com.apple.finder",
+              node.string(kAXRoleAttribute) == kAXWindowRole,
+              node.string(kAXSubroleAttribute) == kAXStandardWindowSubrole,
+              node.bool(kAXModalAttribute) == false, node.bool(kAXMinimizedAttribute) == false,
+              let bounds = AXTreeCrawler.frameAttribute(node) else { return nil }
+        let display = DisplayGeometry.containing(windowBounds: bounds, in: WindowDisplay.currentDisplayGeometries())
+        return Self(owner: owner, pid: pid, signed: AppleSignature.matches(pid: pid, bundle: "com.apple.finder"),
+                    title: node.string(kAXTitleAttribute), bounds: bounds, display: display)
+    }
+
+    @MainActor func unchanged(_ node: AXUIElement) -> Bool {
+        AXTreeCrawler.frameAttribute(node) == scope.bounds && node.string(kAXTitleAttribute).utf8.elementsEqual(title)
+    }
+
+    func allowsCover<ID: Equatable>(_ hit: ID?, source: ID, destination: ID) -> Bool {
+        guard let hit else { return false }
+        return hit == source || hit == destination
     }
 }

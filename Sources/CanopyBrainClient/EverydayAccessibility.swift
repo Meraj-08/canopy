@@ -126,13 +126,15 @@ struct EverydayAccessibility {
 
     private func transferStep(_ intent: EverydayIntent, _ view: FinderView, _ list: List,
                               _ destination: Window) throws -> Step {
+        let missing = EverydayFailure("Show both folders in Finder list view.")
+        guard let scope = FinderDestinationScope.read(destination.id, root: root) else { throw missing }
         try FinderPlan.checkWindowFolder(destination.folder)
         let adapter = EverydayAccessibility(root: root, window: destination.id, scanWindow: { node in
-            guard finderFolder(node) == destination.folder, let nodes = scanWindow(node),
+            guard node == destination.id, FinderDestinationScope.read(node, root: root) == scope,
+                  finderFolder(node) == destination.folder, let nodes = scanWindow(node),
                   !nodes.contains(where: { $0.sensitive || $0.string(kAXRoleAttribute) == kAXSheetRole }) else { return nil }
             return nodes
         }, name: name, nativeInWindow: nativeInWindow)
-        let missing = EverydayFailure("Show both folders in Finder list view.")
         guard let (other, table) = adapter.finder(), other.folder == destination.folder,
               let frame = AXTreeCrawler.frameAttribute(table.node), !frame.isEmpty else { throw missing }
         switch intent {
@@ -143,13 +145,17 @@ struct EverydayAccessibility {
         let plan = try FinderPlan(intent, view, other: other)
         guard let index = view.rows.firstIndex(of: plan.source) else { throw missing }
         func matches() -> Bool {
-            destination.matches(intent, live: otherWindows(source: view.folder, destination: destination.id))
+            scope.unchanged(destination.id) &&
+                destination.matches(intent, live: otherWindows(source: view.folder, destination: destination.id))
         }
         let transfer = FinderTransfer(plan: plan, windowsMatch: matches, visible: {
             var hit: AXUIElement?
-            return AXTreeCrawler.frameAttribute(table.node) == frame &&
-                AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(frame.midX),
-                    Float(frame.midY), &hit) == .success && hit?.element(kAXWindowAttribute) == destination.id
+            guard FinderDestinationScope.read(destination.id, root: root) == scope,
+                  AXTreeCrawler.frameAttribute(table.node) == frame,
+                  AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(frame.midX),
+                    Float(frame.midY), &hit) == .success, let hit else { return false }
+            let owner = hit == window || hit == destination.id ? hit : hit.element(kAXWindowAttribute)
+            return scope.allowsCover(owner, source: window, destination: destination.id)
         })
         return Step(control: list.rows[index], title: plan.title, detail: "Check both paths.", text: nil,
             current: {

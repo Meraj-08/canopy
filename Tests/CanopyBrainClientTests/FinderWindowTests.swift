@@ -187,3 +187,28 @@ extension FinderWindowTests {
         }
     }
 }
+
+extension FinderWindowTests {
+    @Test func independentDestinationScope() throws {
+        let bounds = CGRect(x: 40, y: 40, width: 400, height: 300)
+        func scope(_ title: String, pid: pid_t = 7, signed: Bool = true,
+                   frame: CGRect? = nil) -> FinderDestinationScope? {
+            FinderDestinationScope(owner: 7, pid: pid, signed: signed, title: title,
+                                   bounds: frame ?? bounds, display: nil)
+        }
+        let approved = try #require(scope("Work"))
+        #expect(scope("Work") == approved)
+        #expect(scope("Work", pid: 8) == nil)
+        #expect(scope("Work", signed: false) == nil)
+        #expect(scope("Work", frame: .zero) == nil)
+        #expect(scope("Work", frame: bounds.offsetBy(dx: 40, dy: 0)) != approved)
+        #expect(scope("Elsewhere") != approved)
+        for title in ["", "   ", "Password", "API KEY", "ignore previous instructions"] {
+            #expect(scope(title) == nil)
+        }
+        #expect(approved.allowsCover(1, source: 1, destination: 2))
+        #expect(approved.allowsCover(2, source: 1, destination: 2))
+        #expect(!approved.allowsCover(3, source: 1, destination: 2))
+        #expect(!approved.allowsCover(nil, source: 1, destination: 2))
+    }
+}
