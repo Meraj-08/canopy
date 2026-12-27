@@ -30,6 +30,7 @@ from .protocol import AXElement
 from .providers import (
     BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter, ModelUnavailableError, PriceUnknownError,
 )
+from .reply_stream import previewing, safe_reply
 from .app_notes import AppNotesWindowChanged, WINDOW_CHANGED
 from .ax_delta import AXDeltaEncoder, AXSnapshotKey
 from .capture.vision import MAX_REPLANS, earlier_frames
@@ -781,6 +782,8 @@ class _LiveTurn:
         for line in lines:
             if head is None:
                 head = self.parse(line)
+            elif head.kind in (K.SAY, K.ANSWER):
+                raise InterruptedPlannerReply("Unexpected content after written reply")
             elif not FENCE.fullmatch(line):
                 parse_command(line)
         return head
@@ -855,8 +858,8 @@ class _LiveTurn:
         if self.scoped and not self.scoped.still_current():
             raise StaleProposal
         self.check_stream()
-        if self.scoped and self.producer.cancelled():
-            raise InterruptedPlannerReply("Cancelled scoped proposal")
+        if self.producer.cancelled():
+            raise InterruptedPlannerReply("Cancelled proposal")
         if self.first is None:
             raise CommandParseError("Missing planner command")
         if not audited:
@@ -883,6 +886,8 @@ class _LiveTurn:
                         if (name not in self.scoped.providers or self.first or not line.strip()
                                 or self.session.privacy.scrub_request(line)[1]):
                             raise InterruptedPlannerReply("Invalid scoped proposal")
+                    if self.first and self.first[1].kind in (K.SAY, K.ANSWER):
+                        raise InterruptedPlannerReply("Unexpected content after written reply")
                     try:
                         cmd = (self.parse(line) if self.first is None
                                else None if FENCE.fullmatch(line) else parse_command(line))
@@ -900,7 +905,7 @@ class _LiveTurn:
                         self.first = name, cmd, elapsed
                         # Scoped replies must finish cleanly before the head can
                         # leave the producer. A truncated or second line fails closed.
-                        if not self.scoped:
+                        if not self.scoped and cmd.kind not in (K.SAY, K.ANSWER):
                             self.ready.set()
                     else:
                         # Only look ahead one command. It can never reach dispatch.
@@ -1279,15 +1284,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             status, message = "dispatched", sent_summary(sent)
         if status == "completed" and any(s["state"] == "skipped" for s in task.steps):
             status, message = "unverified", "Some requested steps were skipped without proof."
-        if sent and status != "dispatched":
-            message += " " + sent_summary(sent)
+        # These warnings still apply if a later observation invalidates the planner's reply.
+        warning = " " + sent_summary(sent) if sent and status != "dispatched" else ""
         if status == "completed":
             pending = sum(s["state"] == "pending" for s in task.steps)
             if pending:
                 message += f". {pending} steps lack individual readback."
         if replay_blocked:
-            message += " This input may already have been sent. Check before repeating."
-        task.status, task.summary = status, message
+            warning += " This input may already have been sent. Check before repeating."
+        if task.reply_revision is not None:
+            task.reply_warning = warning
+        task.status, task.summary = status, message + warning
         if status not in {"completed", "response", "stopped"}:
             task.commands_blocked += 1
         return dict(task=task.to_dict(), route="planner", provider=used,
@@ -1351,6 +1358,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             for turns in range(1, max_turns + 1):
                 task.attempts += 1
                 await cleanup.aclose()
+                if turns > 1 and session.reply_stream:
+                    await session.reply_stream.withdraw()
                 turn_admission_ns = goal_admission_ns if turns == 1 else now_monotonic_ns()
                 active_turn_recorded = False
                 revision = session.observation_id
@@ -1471,8 +1480,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         used, latency = "local:navigation", 0.0
                         cmd = parse_command(local)
                     else:
-                        used, cmd, latency = await turn.propose(cleanup, task, prompt, session.vision.sequence(frame),
-                                                                 redactions)
+                        with previewing(session.reply_stream):
+                            used, cmd, latency = await turn.propose(cleanup, task, prompt, session.vision.sequence(frame),
+                                                                   redactions)
                 except StaleProposal:
                     if session.stopped or task.status == "stopped":
                         return finish("stopped", "Stopped")
@@ -1659,10 +1669,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         return finish("completed", receipts[-1]["evidence"])
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
-                    answer, sensitive = session.privacy.scrub_area(cmd.args.get("text", ""))
-                    if sensitive:
+                    if session.transient_layer:
+                        # Hand back a modal without repeating model or dialog text.
+                        return finish("handoff", "Please check the current dialog.")
+                    answer = cmd.args.get("text") or cmd.args.get("markdown", "")
+                    if task.saw_directives or not session.reply_allowed() or not safe_reply(session.privacy, answer):
                         return finish("blocked", "Pip withheld private text.")
-                    return finish("handoff", GUARD.quarantine(answer)[0][:240])
+                    task.reply_revision = revision, picture
+                    return finish("handoff", answer)
                 if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES, *MANIPULATION_IMAGE_STEPS} and not frame:
                     return finish("blocked", "Visual targeting needs the current window image")
                 if (app == mail.APP and cmd.kind not in {K.MAIL, K.WAIT, K.INSPECT, K.VERIFY, K.OPEN}
@@ -1671,12 +1685,14 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("blocked", "Use scoped Mail actions only. No substitute input was sent.")
                 if cmd.kind == K.MAIL:
                     operation = cmd.args["operation"]
+                    literals = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
                     if operation in {"read", "search", "prepare", "archive"}:
-                        literals = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
-                        if "\ufffc" in goal or not mail.matches_scope(mail_clauses, literals, cmd.args):
-                            return finish("blocked", "Specify the Mail action, query, mailbox and account together.")
-                    elif not any(mail.requested_operation(part) == operation for part in mail_clauses):
-                        return finish("blocked", "This Mail change needs an explicit request.")
+                        clauses = [part for part in mail_clauses if not requested_app(part)]
+                        if "\ufffc" in goal or not mail.matches_scope(clauses, literals, cmd.args):
+                            return finish("blocked", "Specify a positive Mail filter, mailbox and account together. "
+                                          "Archive only supports exceptions for the newest matches.")
+                    elif "\ufffc" in goal or not mail.matches_organization(mail_clauses, literals, cmd.args):
+                        return finish("blocked", "Name one Mail category or Smart Mailbox for this change.")
                 if cmd.kind == K.MAIL and cmd.args["operation"] in {"prepare", "archive"}:
                     keep = mail.requested_keep(mail_goal)
                     if keep is not None and keep != cmd.args["count"]:
@@ -2125,7 +2141,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         # Preserve unresolved prerequisites for independent review.
                         if expected_edit.clause == cursor:
                             cursor += 1
-                    if verified or already_placed:
+                    # Mail reads have reviewed, operation-specific proof but
+                    # deliberately report no input. Never count them as writes.
+                    mail_read = (cmd.kind == K.MAIL and cmd.args["operation"] in {"read", "search"}
+                                 and result.get("approved") is True
+                                 and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
+                                 and mail.proof_matches(cmd.args["operation"], safe))
+                    if verified or already_placed or mail_read:
                         if expected_edit is None:
                             cursor = account(task.steps, cursor, receipts[-1])
                         if cursor > prior_cursor and not cmd.is_read_only:
@@ -2134,7 +2156,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             task.verified_prefix.append(receipts[-1])
                             task.verified_inputs.append(effect)
                             # An editor binding cannot survive a new Drive connection.
-                            task.resumable = previously_safe and not document_action
+                            # A completed archive cannot become a resumable write.
+                            archived = cmd.kind == K.MAIL and cmd.args["operation"] == "archive"
+                            task.resumable = previously_safe and not document_action and not archived
                 # Creating and filling a note is one clause. Pin its newly verified
                 # editor before typing, without advancing the checklist or granting a pause.
                 if (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and app == "com.apple.Notes"

@@ -281,7 +281,7 @@ extension SettingsScreen {
                 SettingRow(name) { Button("Edit note") { send(.editNote(name)) }.accessibilityLabel("Edit note for \(name)") }
                 RowDivider()
             }
-            SettingRow("Notes can go with tasks in that app. You review them first.") { Button("Add note") { send(.addNote) } }
+            SettingRow("Review notes and optional window preferences before using them.") { Button("Add note") { send(.addNote) } }
         }
         CardSection("Delete my history, notes and keys") {
             ViewThatFits(in: .horizontal) {

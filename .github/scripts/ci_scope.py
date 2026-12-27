@@ -70,6 +70,7 @@ RULES = (
     ("scripts/check-poster.py", ("python", "macos")),
     ("scripts/fixtures/*", ("python", "macos")),
     ("scripts/*", ("python",)),
+    ("benchmarks/mail_journey/*.py", ("python", "macos")),
     ("benchmarks/*", ("python",)),
     ("Resources/*", ("python",)),
     ("Makefile", ("python",)),

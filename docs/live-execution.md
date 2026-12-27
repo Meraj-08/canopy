@@ -98,7 +98,9 @@ A generic question or an earlier conversation cannot supply this scope.
 
 * Search matches a literal substring, ignoring case, in the current message
   list’s Subject and optional From columns. Read restricts results to selected
-  rows. The local review shows up to 16 matching header previews. The action
+  rows. Use “read selected headers matching” for a selection. Adding extra
+  filters to a search or read stops the request before preview.
+  The local review shows up to 16 matching header previews. The action
   result carries a count. Normal observation and text-sharing controls still apply.
 * An archive plan lists the scope, number of matches, newest count and row
   positions. Selection may mark messages as read. Selection and Archive each
@@ -106,14 +108,18 @@ A generic question or an earlier conversation cannot supply this scope.
   expose received dates with times, ungrouped messages and a focused list.
   A tie at the cutoff, incomplete list, changed rows or extra selection stops
   the action. Limits are 128 rows and 16 moves. A keep count of zero means all
-  matches. A new request cannot reuse an approval.
+  matches. “Archive all” requires zero unless you explicitly ask to keep the
+  newest matches. Other restrictions, such as skipping flagged messages,
+  stop the request before preview or selection. A new request cannot reuse
+  an approval.
 * Verification requires two matching observations of every remaining row
   and a newly enabled archive-specific Undo entry. Disappearance alone cannot
   prove archive. This checks the current view, without confirming server sync
   or the destination folder. Check Mail manually after an uncertain result.
 * Supported organization actions switch a category, open an existing named
   Smart Mailbox or add the selected Smart Mailbox to an expanded Favorites
-  section. Each needs a unique target and matching readback. A Smart Mailbox
+  section. Quote names containing spaces, as in “Open the "CI Builds" Smart
+  Mailbox”. Each needs a unique target and matching readback. A Smart Mailbox
   can span accounts. It cannot be used as an archive source.
 
 The adapter requires a complete English Accessibility layout with recognizable

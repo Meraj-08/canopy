@@ -295,6 +295,23 @@ class SubscriptionRuntime(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*(use(name) for name in ("turn", "status", "reply check")))
             self.assertEqual(sorted(order), ["reply check", "status", "turn"])
 
+    async def test_drive_will_not_publish_a_reply_from_a_mixed_batch(self):
+        for line in ('answer "Ready"\nclick #1', 'say "Ready"\nmalformed'):
+            with self.subTest(line=line):
+                primary = adapter(PRIMARY)
+                primary.complete.return_value = line
+                session = BrainSession(providers=SPECS[:1], mode=ExecutionMode.DRIVE,
+                                       drive_consent=True, subscription_allow_cloud=True)
+                session.active_app = "example.editor"
+                session.update_elements([AXElement(1, "AXButton", "Next", (1, 2, 3, 4))])
+                session.desktop = AsyncMock()
+                with patch("canopy_brain.subscription.make_adapter", return_value=primary):
+                    result = await session.run_task("Explain the current document")
+                primary.complete.assert_awaited_once()
+                session.desktop.execute.assert_not_awaited()
+                self.assertEqual(result["task"]["status"], "failed")
+                self.assertNotIn("Ready", result["task"]["summary"])
+
     async def test_switch_keeps_verified_context_and_prevents_replay(self):
         first = adapter(PRIMARY)
         second = adapter(SECONDARY)

@@ -7,6 +7,7 @@ struct TaskFollowUpReview {
     let request: TaskFollowUp
     let target: DesktopTarget
     let conversationID: UUID
+    let latestEntryID: UUID
     let revision: Data
     let mode: BrainExecutionMode
     let expires: ContinuousClock.Instant
@@ -15,6 +16,18 @@ struct TaskFollowUpReview {
 extension LiveSessionController {
     func routeTaskFollowUp(_ text: String, mode: BrainExecutionMode, typed: Bool) -> Bool? {
         guard let request = TaskFollowUp(text) else { return nil }
+        if case .keepNewest(let count) = request {
+            guard draft.editedFollowUp, canReviewFollowUp, draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text,
+                  let review = draft.followUpReview, review.request == .organizeYesterday,
+                  let proposed = reviewedGoal(review, target: foreground(), mode: mode),
+                  let corrected = TaskFollowUp.changingKeepCount(count, in: proposed), admitRequest(corrected) else {
+                return declineFollowUp("I need a current Mail proposal in the same window. Review the search and try again.")
+            }
+            // Preserve the original deadline and window. This is never a submit.
+            draft.text = corrected
+            draft.notice = "Review the updated number to keep, search and account. Nothing has been sent."
+            return false
+        }
         guard typed, draft.isTypedSubmission(draft.text), mode == activeMode,
               draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text else {
             return declineFollowUp("Type the task you want to continue in this chat.")
@@ -42,25 +55,35 @@ extension LiveSessionController {
 
     private func stageFollowUp(_ request: TaskFollowUp) -> Bool {
         guard canReviewFollowUp, let chat = conversations.selectedConversation,
-              let revision = try? conversations.taskRevision() else {
+              let latestEntryID = chat.entries.last?.id, let revision = try? conversations.taskRevision() else {
             return declineFollowUp("I need a saved chat and an idle session. Describe the next task explicitly.")
         }
         switch request.resolve(in: chat.entries, now: historyQueryNow(), calendar: historyQueryCalendar ?? .current) {
         case .ask(let question): return declineFollowUp(question)
         case .review(let goal, let explanation):
-            guard let target = foreground(), target.window != nil else {
-                return declineFollowUp("Focus the intended window and ask again.")
-            }
-            if goal.hasPrefix("In Mail,"), target.bundle != "com.apple.mail" {
-                return declineFollowUp("Focus the intended Mail window and ask again.")
+            let needsMail = goal.hasPrefix("In Mail,")
+            guard let target = foreground(), target.window != nil, !needsMail || target.bundle == "com.apple.mail" else {
+                draft.needsFollowUpWindow = true
+                let window = needsMail ? "Mail window" : "window"
+                return declineFollowUp("Focus the intended \(window), then open Pip there and submit this draft for review.")
             }
             guard admitRequest(goal) else { return false }
             draft.load(goal)
             draft.followUpReview = TaskFollowUpReview(request: request, target: target, conversationID: chat.id,
-                revision: revision, mode: activeMode, expires: .now.advanced(by: .seconds(300)))
+                latestEntryID: latestEntryID, revision: revision, mode: activeMode, expires: .now.advanced(by: .seconds(300)))
             draft.notice = explanation + " Nothing has been sent."
             return true
         }
+    }
+
+    private func reviewedGoal(_ review: TaskFollowUpReview, target: DesktopTarget?, mode: BrainExecutionMode) -> String? {
+        guard canReviewFollowUp, mode == review.mode, mode == activeMode,
+              target == review.target, ContinuousClock.now < review.expires,
+              let chat = conversations.selectedConversation, chat.id == review.conversationID,
+              chat.entries.last?.id == review.latestEntryID, (try? conversations.taskRevision()) == review.revision,
+              case .review(let goal, _) = review.request.resolve(in: chat.entries, now: historyQueryNow(),
+                                                               calendar: historyQueryCalendar ?? .current) else { return nil }
+        return goal
     }
 
     /// Check against the exact target about to enter normal admission and
@@ -68,12 +91,7 @@ extension LiveSessionController {
     func acceptsFollowUp(_ text: String, target: DesktopTarget?, mode: BrainExecutionMode,
                          ordinarySubmission: Bool) -> Bool {
         guard let review = draft.followUpReview else { return true }
-        guard ordinarySubmission, canReviewFollowUp, mode == review.mode, mode == activeMode,
-              target == review.target, ContinuousClock.now < review.expires,
-              let chat = conversations.selectedConversation, chat.id == review.conversationID,
-              (try? conversations.taskRevision()) == review.revision,
-              case .review(let goal, _) = review.request.resolve(in: chat.entries, now: historyQueryNow(),
-                                                               calendar: historyQueryCalendar ?? .current),
+        guard ordinarySubmission, let goal = reviewedGoal(review, target: target, mode: mode),
               draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text,
               review.request.accepts(text, proposed: goal) else {
             return declineFollowUp("The reviewed task, window or chat changed. Clear the draft and ask again.")

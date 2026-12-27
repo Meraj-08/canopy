@@ -85,6 +85,12 @@ private struct MenuBarHost: View {
                 set: { liveSession.setMicrophoneEnabled($0) }
             ))
             .padding(.horizontal, 14)
+            Text("The mic stays on between requests. Say “Canopy” before each request or “Stop” to end listening.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
             Toggle("Share window", isOn: Binding(
                 get: { liveSession.screenCaptureEnabled },
                 set: { liveSession.setScreenCaptureEnabled($0) }

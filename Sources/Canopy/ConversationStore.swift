@@ -20,6 +20,7 @@ struct ConversationEntry: Codable, Equatable, Identifiable {
     let id: UUID
     fileprivate let requestID: UUID
     let goal: String
+    var memorySource: ConversationMemorySource?
     let createdAt: Date
     var updatedAt: Date
     var reply: String?
@@ -27,7 +28,19 @@ struct ConversationEntry: Codable, Equatable, Identifiable {
     let target: String?
     let mode: String
     var receiptID: String?
+    /// An unresolved terminal result can arrive without a corresponding step.
+    var unresolvedResultAt: Date?
     var steps: [ConversationStep]
+
+    /// History and memory must agree when step evidence contradicts a terminal result.
+    var statusWithStepEvidence: Status {
+        guard status != .running else { return .running }
+        if steps.contains(where: {
+            $0.verification == .pending || $0.verification == .uncertain ||
+                (status == .completed && $0.verification != .verified)
+        }) { return .uncertain }
+        return status
+    }
 }
 
 struct ConversationStep: Codable, Equatable, Identifiable {
@@ -37,8 +50,9 @@ struct ConversationStep: Codable, Equatable, Identifiable {
 
     let id: String
     let summary: String
-    let verification: Verification
+    var verification: Verification
     let timestamp: Date
+    var taskProgress: TaskProgressNote.Progress?
 
     init(id: String, summary: String, verification: Verification, timestamp: Date = Date()) {
         self.id = id
@@ -58,8 +72,8 @@ final class ConversationStore: ObservableObject {
         var selectedID: UUID?
     }
 
-    private static let conversationLimit = 30
-    private static let entryLimit = 100
+    static let conversationLimit = 30
+    static let entryLimit = 100
     private static let stepLimit = 24
     private static let requestLimit = 512
 
@@ -84,6 +98,9 @@ final class ConversationStore: ObservableObject {
         return saved.conversations.isEmpty ? .empty : .readable
     }
     let didFinishTask = PassthroughSubject<Void, Never>()
+    // Recovery can replace the selected chat without explicit navigation.
+    // Invalidate chat-scoped opt-ins without discarding an unsent draft.
+    let didReplaceSelectionOnReload = PassthroughSubject<Void, Never>()
     private var loading = true
     private let recoveryArchive: ReceiptArchive?
 
@@ -102,11 +119,41 @@ final class ConversationStore: ObservableObject {
     var selectedID: UUID? { history.selectedID }
     var selectedConversation: Conversation? { conversations.first { $0.id == selectedID } }
 
+    /// Oldest first within the current saved selection. Read at point of use:
+    /// navigation, private mode, deletion and recovery all invalidate context.
+    var selectedMemory: [ConversationMemory] {
+        guard !isPrivate, ownsHistory, loadState == .readable, failure == nil, !unsavedFinish,
+              let conversation = selectedConversation else { return [] }
+        do {
+            guard try recoveryArchive?.hasPendingClear() != true,
+                  try matchingRevision() != nil else { return [] }
+        } catch { return [] }
+        return conversation.entries.compactMap { ConversationMemory(conversationID: conversation.id, entry: $0) }
+    }
+
+    /// Only for an explicit user edit of a reviewed fact. Passing nil forgets
+    /// the memory. The original history and task outcome remain unchanged.
+    func updateMemory(_ expected: ConversationMemory, fact: String?, revision: Data) -> Bool {
+        guard active.isEmpty, canChangeSelection(), expected.fact != nil,
+              selectedMemory.contains(expected), (try? taskRevision()) == revision,
+              let chat = saved.conversations.firstIndex(where: { $0.id == expected.conversationID }),
+              let entry = saved.conversations[chat].entries.firstIndex(where: { $0.id == expected.entryID })
+        else { return false }
+        if let fact, !ConversationMemory.validCorrection(fact) { return false }
+        var next = saved
+        next.conversations[chat].entries[entry].memorySource = fact.map { ConversationMemorySource(correction: $0) }
+        return commit(next)
+    }
+
     private var ownership: ReceiptArchive.Ownership?
     private var loadedRevision: Data?
     private var pendingResults = Set<UUID>()
     var unsavedFinish: Bool { !pendingResults.isEmpty }
     var ownsHistory: Bool { file == nil || ownership != nil }
+    /// Last known storage state only. A status question must not open or inspect history.
+    var persistentHistoryAvailable: Bool {
+        file != nil && !isPrivate && ownsHistory && !loading && !unreadable && failure == nil && !unsavedFinish
+    }
     var recoveryFolder: URL? { recoveryArchive?.directoryURL }
 
     init(fileURL: URL? = nil, inMemory: Bool = false, archive: ReceiptArchive? = nil,
@@ -138,10 +185,16 @@ final class ConversationStore: ObservableObject {
         Data(SHA256.hash(data: data ?? Data()))
     }
 
-    func taskRevision() throws -> Data {
+    // SwiftUI can read memory during rendering. Validate the file without
+    // publishing a storage error from a computed property.
+    private func matchingRevision() throws -> Data? {
         guard ownsHistory else { throw ReceiptArchive.Failure.busy }
         let actual = Self.revision(try file?.read())
-        guard file == nil || actual == loadedRevision else {
+        return file == nil || actual == loadedRevision ? actual : nil
+    }
+
+    func taskRevision() throws -> Data {
+        guard let actual = try matchingRevision() else {
             failure = .changed
             throw ReceiptArchive.Failure.busy
         }
@@ -172,8 +225,12 @@ final class ConversationStore: ObservableObject {
     func reload() -> ResultDestination? {
         var destination: ResultDestination?
         guard !isPrivate, active.isEmpty, canChangeSelection() else { return destination }
+        let previousSelection = selectedID
         loading = true
-        defer { loading = false }
+        defer {
+            loading = false
+            if selectedID != previousSelection { didReplaceSelectionOnReload.send() }
+        }
         if let archive = recoveryArchive, ownership == nil {
             do { ownership = try archive.claimOwnership() }
             catch {
@@ -219,8 +276,11 @@ final class ConversationStore: ObservableObject {
                 saved = History()
                 return destination
             }
-            let loaded = try JSONDecoder().decode(History.self, from: data)
+            var loaded = try JSONDecoder().decode(History.self, from: data)
             guard loaded.version == 1 else { throw ConversationHistoryFile.Failure.invalidFile }
+            for index in loaded.conversations.indices {
+                ConversationMemory.validateSources(in: &loaded.conversations[index])
+            }
             saved = loaded
             var recovered = loaded
             if interruptRunning(in: &recovered) {
@@ -266,6 +326,7 @@ final class ConversationStore: ObservableObject {
                     entry.reply?.localizedStandardContains(term) == true ||
                     entry.target?.localizedStandardContains(term) == true ||
                     entry.receiptID?.localizedStandardContains(term) == true ||
+                    entry.taskNote?.summary.localizedStandardContains(term) == true ||
                     entry.steps.contains { $0.summary.localizedStandardContains(term) }
             }
         }
@@ -357,8 +418,10 @@ final class ConversationStore: ObservableObject {
     }
 
     @discardableResult
-    func begin(goal: String, target: String? = nil, mode: String, requestID: UUID = UUID()) -> UUID? {
-        let cleaned = Self.text(goal, limit: 4_096)
+    func begin(goal: String, target: String? = nil, mode: String, requestID: UUID = UUID(),
+               excludeFromMemory: Bool = false) -> UUID? {
+        let bounded = Self.text(goal, limit: 4_096)
+        let cleaned = ConversationMemory.needsRedaction(bounded) ? "[redacted]" : bounded
         var next = history
         guard !cleaned.isEmpty, !recentRequests.contains(requestID),
               !saved.conversations.contains(where: { $0.entries.contains { $0.requestID == requestID } }),
@@ -378,7 +441,10 @@ final class ConversationStore: ObservableObject {
         }
         conversation.updatedAt = time
         conversation.entries.append(ConversationEntry(
-            id: id, requestID: requestID, goal: cleaned, createdAt: time, updatedAt: time,
+            id: id, requestID: requestID, goal: cleaned,
+            memorySource: !isPrivate && !excludeFromMemory && cleaned == goal && ConversationMemory.allows(cleaned)
+                ? ConversationMemorySource() : nil,
+            createdAt: time, updatedAt: time,
             reply: nil, status: .running, target: target.map { Self.text($0, limit: 256) },
             mode: Self.text(mode, limit: 80), receiptID: nil, steps: []
         ))
@@ -400,23 +466,38 @@ final class ConversationStore: ObservableObject {
         }
     }
 
-    func recordStep(_ step: ConversationStep, for id: UUID) {
+    func recordStep(_ step: ConversationStep, for id: UUID,
+                    operation: TaskProgressNote.Operation? = nil) {
         let key = Self.text(step.id, limit: 128)
         let summary = Self.text(step.summary, limit: 384)
         guard !key.isEmpty, !summary.isEmpty else { return }
         _ = update(id) { entry in
-            let cleaned = ConversationStep(
+            var cleaned = ConversationStep(
                 id: key, summary: summary, verification: step.verification, timestamp: step.timestamp
             )
+            if !isPrivate, let operation { cleaned.taskProgress = .init(operation: operation) }
             if let index = entry.steps.firstIndex(where: { $0.id == key }) {
                 let previous = entry.steps[index].verification
                 guard previous == .pending && step.verification != .pending ||
                         previous == .uncertain && step.verification == .verified else { return false }
+                cleaned.taskProgress?.review = entry.steps[index].taskProgress?.review
                 entry.steps[index] = cleaned
             } else {
                 guard entry.steps.count < Self.stepLimit else { return false }
                 entry.steps.append(cleaned)
             }
+            return true
+        }
+    }
+
+    func recordReview(_ decision: TaskProgressNote.Review.Decision, stepID: String, for id: UUID) {
+        guard !isPrivate else { return }
+        let key = Self.text(stepID, limit: 128)
+        _ = update(id) { entry in
+            guard let index = entry.steps.firstIndex(where: { $0.id == key }),
+                  entry.steps[index].verification == .pending,
+                  let progress = entry.steps[index].taskProgress, progress.review == nil else { return false }
+            entry.steps[index].taskProgress?.review = .init(decision: decision, timestamp: now())
             return true
         }
     }
@@ -453,12 +534,17 @@ final class ConversationStore: ObservableObject {
         }
     }
 
-    func finish(_ id: UUID, status: ConversationEntry.Status, receiptID: String? = nil) {
+    func finish(_ id: UUID, status: ConversationEntry.Status, receiptID: String? = nil,
+                excludeFromMemory: Bool = false) {
         guard status != .running else { return }
         if update(id, terminal: true, change: { entry in
+            if excludeFromMemory { entry.memorySource = nil }
             entry.status = status
             entry.receiptID = receiptID.map { Self.text($0, limit: 160) }
             Self.resolvePendingSteps(in: &entry)
+            if !isPrivate, status == .uncertain, !entry.steps.contains(where: { $0.verification == .uncertain }) {
+                entry.unresolvedResultAt = now()
+            }
             return true
         }) {
             active.remove(id)
@@ -500,6 +586,7 @@ final class ConversationStore: ObservableObject {
         for index in history.conversations.indices {
             for entry in history.conversations[index].entries.indices
                 where history.conversations[index].entries[entry].status == .running {
+                history.conversations[index].entries[entry].memorySource = nil
                 history.conversations[index].entries[entry].status = .interrupted
                 history.conversations[index].entries[entry].updatedAt = time
                 Self.resolvePendingSteps(in: &history.conversations[index].entries[entry])
@@ -569,9 +656,8 @@ final class ConversationStore: ObservableObject {
     }
 
     private static func resolvePendingSteps(in entry: inout ConversationEntry) {
-        entry.steps = entry.steps.map { step in
-            guard step.verification == .pending else { return step }
-            return ConversationStep(id: step.id, summary: step.summary, verification: .uncertain, timestamp: step.timestamp)
+        for index in entry.steps.indices where entry.steps[index].verification == .pending {
+            entry.steps[index].verification = .uncertain
         }
     }
 

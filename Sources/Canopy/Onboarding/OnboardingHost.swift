@@ -299,10 +299,9 @@ struct PanelTaskRunner: FirstTaskRunning {
 
     func submit(_ request: OnboardingRequest) -> Bool {
         guard !Task.isCancelled, !session.isRunning else { return false }
-        let typed = session.draft.text
-        defer { session.draft.text = typed }
-        session.draft.text = request.text
-        return session.draft.readyToSubmit(isPrivate: session.conversations.isPrivate) && session.submitDraft()
+        return session.draft.withIntroductionRequest(request.text) {
+            session.draft.readyToSubmit(isPrivate: session.conversations.isPrivate) && session.submitDraft()
+        }
     }
 
     func stop() { session.emergencyStop(reason: "Stopped") }

@@ -9,7 +9,45 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
-    func handleServerEvent(_ event: BrainServerEvent) async {
+    private func recordBudget(_ report: BudgetReport) -> Bool {
+        guard report.spentUSD.isFinite, report.remainingUSD.isFinite, report.maxUSD.isFinite,
+              report.spentUSD >= 0, report.remainingUSD >= 0, report.remainingUSD <= report.maxUSD else {
+            emergencyStop(reason: "Pip couldn’t confirm the cost.", interrupted: true)
+            return false
+        }
+        unreportedReservationGeneration = nil
+        spentUSD = previousSpendUSD + report.spentUSD
+        committedUSD = previousSpendUSD + max(report.spentUSD, report.maxUSD - report.remainingUSD)
+        maxUSD = min(preferences.effective.maxSpendUSD, previousSpendUSD + connectionOffsetUSD + report.maxUSD)
+        return true
+    }
+
+    private func stopAtSpendingLimit() {
+        emergencyStop(reason: "You reached your spending limit.")
+        taskView.blocker = .spendingLimit(Decimal(maxUSD))
+    }
+
+    func handleServerEvent(_ incoming: BrainServerEvent) async {
+        // At the cap, settle first and allow only the matching terminal result
+        // through normal interruption and verification checks before teardown.
+        let event: BrainServerEvent
+        let atLimit: Bool
+        if case .terminalBudget(let report, let result) = incoming {
+            let expected = unreportedReservationGeneration == generation
+            guard recordBudget(report) else { return }
+            guard expected, isRunning, taskStarted, micEnabled, report.remainingUSD == 0,
+                  case .taskUpdated = result.lifecycleEvent else { return stopAtSpendingLimit() }
+            event = result
+            atLimit = true
+        } else {
+            event = incoming
+            atLimit = false
+        }
+        defer {
+            // A privacy or interruption check may already have retired this connection.
+            if atLimit, connection != nil { stopAtSpendingLimit() }
+        }
+
         if localPlannerConnected {
             guard !stopIfLocalPlannerWithdrawn() else { return }
             if case .budgetReservation = event {
@@ -31,7 +69,7 @@ extension LiveSessionController {
                 return
             }
             committedUSD = max(spentUSD, previousSpendUSD + amount)
-            unreportedReservation = true
+            unreportedReservationGeneration = generation
             guard let conn = connection else { return }
             do { try await conn.acknowledgeReservation(id) }
             catch {
@@ -40,9 +78,11 @@ extension LiveSessionController {
             return
         }
         switch event {
+        case .assistantPartial(let partial): return receiveStreamingReply(partial)
         case .liveReply(let reply): return receiveLiveReply(reply)
         case .liveView(let report): return noteLiveView(report)
         case .taskPausing:
+            clearStreamingReply()
             preliminarySpeech.cancel(reason: "task_pausing")
             responseTiming.finishSpeechUtterance()
             if let conn = connection { beginLiveCorrection(on: conn) }
@@ -75,6 +115,7 @@ extension LiveSessionController {
         // Bind an accepted picture before the next event, which may be an action based on it.
         // The correction filter runs first, so a paused task never binds one.
         if case .visionFrame(let seq, let accepted, let reason) = event {
+            if accepted, streamingReply != nil { clearStreamingReply() }
             visionPump?.receive(seq: seq, accepted: accepted, reason: reason)
             return
         }
@@ -97,7 +138,7 @@ extension LiveSessionController {
                 emergencyStop(reason: "Voice stopped. The previous edit was verified. No new action was sent.",
                               interrupted: true)
             case .error, .disconnected, .liveState, .voiceUnavailable, .observationHeld:
-                emergencyStop(reason: "Voice stopped")
+                emergencyStop(reason: "Voice stopped", transportLost: event == .disconnected)
             default: break
             }
             return
@@ -158,7 +199,9 @@ extension LiveSessionController {
         case .appNotesBypassed:
             guard isRunning, taskStarted else { return }
             markAppNotesBypassed()
+        case .assistantPartial: return // Consumed above.
         case .assistantText(let text):
+            clearStreamingReply()
             guard !stopIfNotesPreviewChanged() else { return }
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             currentTurn?.receiveReply(text)
@@ -216,27 +259,18 @@ extension LiveSessionController {
             overlayController.clearGuidance(revision: revision)
 
         case .voiceObservation(let requestID, let admittedText):
-            discardVoiceDraft()
             guard let conn = connection, micEnabled, isLiveStreaming, !taskStarted else { return }
             do {
-                guard !isRunning, reserve(requestID, mode: activeMode) else {
-                    try await conn.replyToVoiceQuery(requestID, observation: nil)
+                guard let route = confirmedVoice, voiceChoice.liveRoute(recording: route.recording) == route,
+                      beginLiveVoiceTurn(requestID: requestID, on: conn) else {
+                    if connection === conn {
+                        emergencyStop(reason: "Voice request expired. Check the target and start listening again.")
+                    }
                     return
                 }
-                guard beginTurn(goal: "", target: boundTarget, mode: activeMode, liveVoice: true) else {
-                    release(stopped: true)
-                    try await conn.replyToVoiceQuery(requestID, observation: nil)
-                    return
-                }
-                isRunning = true
                 if let turnID = currentTurn?.entryID {
                     productionE2EObserver?(.admittedVoice(turnID: turnID, text: admittedText))
                 }
-                progressConversation = conversations.selectedID
-                progressPrivate = conversations.isPrivate
-                beginHandoffProgress(goal: "", mode: activeMode)
-                statusLine = "Checking voice target…"
-                companion.transition(to: .thinking, text: statusLine)
                 try await observeTarget(on: conn, target: boundTarget, voiceQuery: requestID)
             } catch {
                 if connection === conn, correctionPhase == .idle {
@@ -245,6 +279,7 @@ extension LiveSessionController {
             }
 
         case .review(let review):
+            clearStreamingReply()
             guard authority?.isActive == true, validateVisualPlan() else { return }
             guard taskStarted, boundTarget != nil, targetIsCurrent else {
                 noteTextEditFailure("review.original_target")
@@ -260,6 +295,7 @@ extension LiveSessionController {
             presentReview(review)
 
         case .execute(let action):
+            clearStreamingReply()
             guard takeoverDetector?.reviewPending != true else {
                 return emergencyStop(reason: "Pip stopped because an action arrived before approval was complete.")
             }
@@ -315,13 +351,18 @@ extension LiveSessionController {
             let finalSteps = taskSteps
             taskSteps = []
             guard isRunning else {
-                if status == "stopped" { authority?.finishInterruption() }
+                if status == "stopped" {
+                    authority?.finishInterruption()
+                    if micEnabled { return emergencyStop(reason: "Voice stopped") }
+                }
                 if ["stopped", "completed", "verified", "failed", "refused", "blocked", "cancelled"].contains(status),
                    agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
                     agentCursor.dismiss(status == "stopped" ? .stopped : .hidden)
                 }
                 return
             }
+            let hasPendingSteps = finalSteps.contains { !$0.done && $0.state != "verified" }
+            let closeRecording = micEnabled && !canKeepListening(after: status, pendingSteps: hasPendingSteps)
             let queuedStep = backgroundSchedule.current
             let verifiedQueueTurn = queuedStep != nil && taskStarted && ["completed", "verified"].contains(status) &&
                 currentTurn?.hasVerifiedAction == true && currentTurn?.usedAppNotes == false &&
@@ -357,7 +398,7 @@ extension LiveSessionController {
             let productionTurnID = currentTurn?.entryID
             finishTurn(outcome, summary: message, unresolved: unresolved, notifyProductionE2E: false)
             applyResult(event, status: status, summary: message, unresolved: unresolved,
-                        hasPendingSteps: finalSteps.contains { !$0.done && $0.state != "verified" },
+                        hasPendingSteps: hasPendingSteps,
                         notesActionVerified: notesActionVerified)
             if let productionTurnID {
                 productionE2EObserver?(.taskEnded(
@@ -376,6 +417,15 @@ extension LiveSessionController {
             statusLine = unresolved ? "A desktop change may have occurred. Check the target before trying again." : message
             isRunning = false
             taskView.canUndo = canRequestUndo
+            if atLimit { return }
+            if closeRecording {
+                return emergencyStop(reason: statusLine, interrupted: true)
+            }
+            if isLiveStreaming {
+                livePartialTranscript = ""
+                preliminarySpeech.reset()
+                responseTiming.finishSpeechUtterance()
+            }
             if unresolved {
                 companion.finishTask(status: "unverified", text: statusLine, listening: isLiveStreaming)
             } else if case .instantReply = event {
@@ -394,21 +444,11 @@ extension LiveSessionController {
         case .taskPausing, .taskPaused, .liveCorrection, .liveReply, .liveView: return
         case .budgetReservation: return // Handled before task-specific filtering.
         case .budgetUpdate(let report):
-            guard report.spentUSD.isFinite, report.remainingUSD.isFinite, report.maxUSD.isFinite,
-                  report.spentUSD >= 0, report.remainingUSD >= 0, report.remainingUSD <= report.maxUSD else {
-                emergencyStop(reason: "Pip couldn’t confirm the cost.", interrupted: true)
-                return
-            }
-            unreportedReservation = false
-            spentUSD = previousSpendUSD + report.spentUSD
-            committedUSD = previousSpendUSD + max(report.spentUSD, report.maxUSD - report.remainingUSD)
-            maxUSD = min(preferences.effective.maxSpendUSD, previousSpendUSD + connectionOffsetUSD + report.maxUSD)
-            if report.remainingUSD <= 0 {
-                emergencyStop(reason: "You reached your spending limit.")
-                taskView.blocker = .spendingLimit(Decimal(maxUSD))
-            }
+            if recordBudget(report), report.remainingUSD == 0 { stopAtSpendingLimit() }
+        case .terminalBudget: return // Unwrapped before task-specific filtering.
 
         case .privacyRedacted(let count):
+            if count > 0 { clearStreamingReply() }
             redactionCount += count
 
         case .voiceReady(let route):
@@ -435,6 +475,7 @@ extension LiveSessionController {
             emergencyStop(reason: "Unexpected live voice state.")
 
         case .observationHeld:
+            clearStreamingReply()
             revokeVoiceDraftRecovery()
             overlayController.clearGuidance()
             observationGeneration &+= 1
@@ -476,6 +517,7 @@ extension LiveSessionController {
             livePartialTranscript = text
 
         case .error:
+            clearStreamingReply()
             if backgroundSchedule.running { return emergencyStop(reason: "Background request failed. Queue stopped.") }
             livePartialTranscript = ""
             if awaitingCorrection {
@@ -493,7 +535,7 @@ extension LiveSessionController {
             isRunning = taskStarted
 
         case .disconnected:
-            emergencyStop(reason: "Disconnected from Canopy Brain", interrupted: true)
+            emergencyStop(reason: "Disconnected from Canopy Brain", interrupted: true, transportLost: true)
             connectionState = .disconnected
         }
     }
