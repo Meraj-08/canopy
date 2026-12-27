@@ -97,6 +97,14 @@ class WrittenReplies(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["status"], result["summary"], result["commands_dispatched"]),
                          ("handoff", "The title is Paris.", 0))
 
+    async def test_local_drive_answer_survives_stream_completion_as_handoff(self):
+        await self.start(delta('answer "The title is'), delta(' Paris."'), DONE, mode="drive", local_only=True)
+        await self.partial(1, "The title")
+        await self.partial(2, "The title is")
+        task = (await self.receive("task.updated")).data["task"]
+        self.assertEqual((task["status"], task["summary"], task["commands_dispatched"]),
+                         ("handoff", "The title is Paris.", 0))
+
     async def test_drive_line_without_stream_completion_is_not_a_handoff(self):
         await self.start(delta('say "The title is'), delta(' Paris."\n'), mode="drive")
         await self.partial(1, "The title")
@@ -278,7 +286,7 @@ class PreviewPictures(VisionFixture):
         self.arrived.set()
         return httpx.Response(200, stream=Body(delta('answer "Old picture"'), DONE))
 
-    async def begin_preview(self, mode, *, press=False):
+    async def begin_preview(self, mode, *, press=False, local_goal="Where is Search?"):
         capabilities = ["task.started", "capture.invalidation", "vision.continuous.v1", CAPABILITY]
         local_question = mode == "drive" and not press
         if press:
@@ -289,7 +297,7 @@ class PreviewPictures(VisionFixture):
         elif local_question:
             self.server.providers = [parse_provider_spec("ollama:llava")]
             self.server.transport = httpx.MockTransport(self.local_answer)
-            goal = "Where is Search?"
+            goal = local_goal
         else:
             self.decide = lambda _: 'answer "Old picture"'
             goal = "Explain the current document"
@@ -320,7 +328,7 @@ class PreviewPictures(VisionFixture):
         self.assertEqual((task.status, task.summary), ("stale", outcome.data["task"]["summary"]))
         return task
 
-    async def hold_completed_preview(self, mode="guide", *, press=False):
+    async def hold_completed_preview(self, mode="guide", *, press=False, **options):
         # Let the socket reader change the evidence after planning and before task.updated.
         run_task = BrainSession.run_task
         completed = asyncio.get_running_loop().create_future()
@@ -333,7 +341,7 @@ class PreviewPictures(VisionFixture):
             return outcome
 
         self.enterContext(patch.object(BrainSession, "run_task", run_then_wait))
-        await self.begin_preview(mode, press=press)
+        await self.begin_preview(mode, press=press, **options)
         outcome = await asyncio.wait_for(completed, 3)
         self.assertIn("Old picture", outcome["task"]["summary"])
         if mode == "guide":
@@ -366,6 +374,13 @@ class PreviewPictures(VisionFixture):
         task = outcome["task"]
         self.assertEqual(task["status"], "response")
         self.assertEqual((task["summary"], task["commands_dispatched"]), ("Old picture", 0))
+        await self.replace_picture()
+        publish.set()
+        await self.assert_stale()
+
+    async def test_new_picture_retires_drive_markdown_handoff_before_publication(self):
+        publish, outcome = await self.hold_completed_preview("drive", local_goal="Explain the current document")
+        self.assertEqual(outcome["task"]["status"], "handoff")
         await self.replace_picture()
         publish.set()
         await self.assert_stale()

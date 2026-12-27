@@ -218,13 +218,13 @@ def local_question(session: BrainSession, goal: str) -> bool:
 
 
 def planner_answer(cmd: Command, *, question: bool) -> tuple[str, str]:
-    """Bound a reply only after safe_reply has checked the complete text."""
-    if not question and cmd.kind == K.ANSWER:
-        return "handoff", "Please check the current window."
+    """Only continuity questions get a bounded response. Preserve checked handoffs."""
     answer = cmd.args["markdown"] if cmd.kind == K.ANSWER else cmd.args["text"]
     if _ANSWER_SCRUBBER.scrub(answer).count:
         return "blocked", "Pip withheld private text."
-    return ("response" if question else "handoff"), answer[:240]
+    if question:
+        return "response", answer[:240]
+    return "handoff", answer
 
 
 def user_handoff(session: BrainSession, goal: str) -> str | None:
@@ -1687,12 +1687,12 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if task.saw_directives or not session.reply_allowed() or not safe_reply(session.privacy, answer):
                         return finish("blocked", "Pip withheld private text.")
                     question = (
-                        mode.value == "drive" and turns == 1 and not resuming and not receipts
+                        mode.value == "drive" and speech_start_ns is None and turns == 1 and not resuming and not receipts
                         and not task.commands_dispatched and not task.commands_blocked and not task.commands_verified
-                        and local_question(session, goal)
+                        and cmd.element_ref is None and "x" not in cmd.args and local_question(session, goal)
                     )
                     outcome, answer = planner_answer(cmd, question=question)
-                    if outcome == "response" or (outcome == "handoff" and cmd.kind == K.SAY):
+                    if outcome in ("response", "handoff"):
                         task.reply_revision = revision, picture
                     return finish(outcome, answer)
                 if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES, *MANIPULATION_IMAGE_STEPS} and not frame:
