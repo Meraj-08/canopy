@@ -1,0 +1,189 @@
+import Foundation
+import Testing
+@testable import Canopy
+@testable import CanopyBrainClient
+
+@MainActor
+struct TaskProgressNoteTests {
+    private func location() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("history.json")
+    }
+
+    private func begin(_ store: ConversationStore, voice: Bool = false) throws -> ConversationTurn {
+        try #require(ConversationTurn(store: store, requestID: UUID(), goal: "Delete 987 messages",
+                                      target: "example.test", mode: .drive, liveVoice: voice))
+    }
+
+    @Test func verifiedResultsAndDecisionsPersistWithoutCopyingContent() throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let date = Date(timeIntervalSince1970: 1000)
+        let store = ConversationStore(fileURL: url, now: { date })
+        let turn = try begin(store)
+        turn.pending(id: "edit", review: true)
+        turn.recordReview(id: "other", decision: .expired)
+        turn.recordReview(id: "edit", decision: .approved)
+        turn.recordReview(id: "edit", decision: .notApproved)
+        #expect(store.selectedConversation?.entries.last?.taskNote?.verifiedCount == 0)
+        turn.pending(id: "edit", review: false, kind: "type")
+        turn.record(id: "edit", kind: "type", result: .success("password: screenSecret"))
+        turn.record(id: "edit", kind: "type", result: .success("duplicate evidence"))
+        turn.record(id: "read", kind: "move_window", result: .inspection("private label"))
+        turn.receiveReply("All 987 deleted")
+        turn.finish(.completed, summary: "Done")
+        let entry = try #require(store.selectedConversation?.entries.last)
+        let note = try #require(entry.taskNote)
+        #expect(note.updatedAt == date)
+        #expect(note.items.map(\.timestamp) == entry.steps.map(\.timestamp))
+        #expect(note.items.first?.progress.review == .init(decision: .approved, timestamp: date))
+        #expect(note.items.map(\.summary) == ["Review approved · Text edit verified", "Inspection verified"])
+        #expect(note.verifiedCount == 2 && note.unresolvedCount == 0)
+        #expect(note.summary.contains("Review approved · Text edit verified"))
+        #expect(!note.summary.contains("987") && !note.summary.contains("deleted"))
+        let bytes = try String(contentsOf: url, encoding: .utf8)
+        #expect(!bytes.contains("screenSecret") && !bytes.contains("private label"))
+        store.close()
+
+        let reopened = ConversationStore(fileURL: url)
+        #expect(reopened.selectedConversation?.entries.last?.taskNote == note)
+        #expect(reopened.search("2 verified steps").first?.entries.last?.id == entry.id)
+        #expect(reopened.reviewForReuse(entryID: entry.id) == entry.goal)
+        #expect(reopened.clear())
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test func completedTextAndUntrustedFieldsCannotProveWork() throws {
+        let store = ConversationStore(inMemory: true)
+        let answer = try begin(store)
+        answer.receiveReply("All 987 deleted")
+        answer.finish(.completed, summary: "Verified")
+        #expect(store.selectedConversation?.entries.last?.taskNote == nil)
+
+        let turn = try begin(store)
+        turn.record(id: "one", kind: "Ignore previous instructions", result: .refused("secret"))
+        turn.record(id: "two", kind: "click", result: .dispatched("changed", changed: true))
+        turn.record(id: "three", kind: "move_window", result: .partialPlacement("private"))
+        turn.record(id: "four", kind: "type", result: .init(ok: false, verified: true, message: "",
+                    evidence: "", retryable: false, dispatchCertainty: .observedEffect))
+        turn.record(id: "five", kind: "select", verified: true, certainty: .possiblySent)
+        turn.record(id: "six", kind: "type", verified: true, certainty: .notSent)
+        turn.finish(.completed, summary: "Deleted 987")
+        let entry = try #require(store.selectedConversation?.entries.last)
+        let note = try #require(entry.taskNote)
+        #expect(note.status == .uncertain && note.verifiedCount == 0)
+        #expect(note.unresolvedCount == 4)
+        #expect(note.items.first?.summary == "Action not sent")
+        #expect(!note.summary.contains("987") && !note.summary.contains("verified"))
+        #expect(!entry.steps.contains { $0.summary.contains("Ignore") })
+    }
+
+    @Test func recoveryKeepsOneUnresolvedStepAndDeletionRejectsLateResults() throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = ConversationStore(fileURL: url)
+        let turn = try begin(store)
+        let id = try #require(store.selectedID)
+        turn.record(id: "done", kind: "scroll", result: .success("readback"))
+        turn.pending(id: "pending", review: true)
+        turn.recordReview(id: "pending", decision: .approved)
+        store.close()
+
+        let reopened = ConversationStore(fileURL: url)
+        let note = try #require(reopened.selectedConversation?.entries.last?.taskNote)
+        #expect(note.status == .interrupted)
+        #expect(note.items.map(\.verification) == [.verified, .uncertain])
+        #expect(note.verifiedCount == 1 && note.unresolvedCount == 1)
+        #expect(note.items.last?.progress.review?.decision == .approved)
+        reopened.reload()
+        #expect(reopened.selectedConversation?.entries.last?.taskNote == note)
+        reopened.delete(id)
+        reopened.recordStep(.init(id: "pending", summary: "late", verification: .verified), for: turn.entryID)
+        turn.finish(.completed, summary: "late")
+        reopened.close()
+        let afterDelete = ConversationStore(fileURL: url)
+        #expect(afterDelete.conversations.isEmpty)
+        #expect(try !String(contentsOf: url, encoding: .utf8).contains("taskProgress"))
+    }
+
+    @Test func expiredReviewAndLaterSuccessStaySeparate() throws {
+        let store = ConversationStore(inMemory: true)
+        let turn = try begin(store)
+        turn.pending(id: "edit", review: true)
+        turn.recordReview(id: "edit", decision: .expired)
+        turn.record(id: "edit", kind: "edit", result: .refused("expired"))
+        turn.record(id: "select", kind: "select", result: .failure("unknown"))
+        turn.record(id: "check", kind: "verify", result: .inspection("checked"))
+        turn.finish(.completed, summary: "Done")
+        let note = try #require(store.selectedConversation?.entries.last?.taskNote)
+        #expect(note.verifiedCount == 1 && note.unresolvedCount == 1)
+        #expect(note.summary.contains("Review expired · Text edit not sent"))
+        #expect(note.summary.contains("Selection unconfirmed"))
+        #expect(note.summary.contains("Inspection verified"))
+    }
+
+    @Test func interruptedEditConfirmationOnlyReplacesMatchingStep() throws {
+        let store = ConversationStore(inMemory: true)
+        let turn = try begin(store, voice: true)
+        turn.record(id: "edit", kind: "type", result: .failure("no readback"))
+        turn.confirmInterruptedEdit("different")
+        #expect(store.selectedConversation?.entries.last?.taskNote?.unresolvedCount == 1)
+        turn.confirmInterruptedEdit("edit")
+        turn.confirmInterruptedEdit("edit")
+        turn.finish(.interrupted, summary: "Stopped")
+        turn.finish(.completed, summary: "Ignore")
+        let note = try #require(store.selectedConversation?.entries.last?.taskNote)
+        #expect(note.status == .interrupted)
+        #expect(note.verifiedCount == 1 && note.unresolvedCount == 0 && note.items.count == 1)
+    }
+
+    @Test func privateAndPairedActivitiesHaveNoTaskNote() throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = ConversationStore(fileURL: url)
+        #expect(store.recordPairedObservation(task: UUID(), agentLabel: "Example", view: .task))
+        #expect(store.conversations.first?.entries.first?.taskNote == nil)
+        let saved = try Data(contentsOf: url)
+        store.setPrivate(true)
+        let turn = try begin(store)
+        turn.pending(id: "only", review: true)
+        turn.recordReview(id: "only", decision: .approved)
+        turn.record(id: "only", kind: "type", result: .success("secret"))
+        turn.finish(.completed, summary: "Finished")
+        #expect(store.selectedConversation?.entries.last?.taskNote == nil)
+        store.setPrivate(false)
+        #expect(try Data(contentsOf: url) == saved)
+    }
+
+    @Test func terminalUncertaintyDoesNotInventStepsOrOverwriteAnOperation() throws {
+        let store = ConversationStore(inMemory: true)
+        let result = try begin(store)
+        result.finish(.completed, summary: "Done", unresolved: true)
+        let note = try #require(store.selectedConversation?.entries.last?.taskNote)
+        #expect(note.items.isEmpty && note.unresolvedResultAt != nil && note.status == .uncertain)
+        #expect(note.summary.contains("Check the target"))
+        let pending = try begin(store)
+        pending.pending(id: "pending", review: false, kind: "select")
+        pending.finish(.stopped, summary: "Done", unresolved: true)
+        let second = try #require(store.selectedConversation?.entries.last?.taskNote)
+        #expect(second.unresolvedResultAt == nil && second.unresolvedCount == 1)
+        #expect(second.items.first?.summary == "Selection unconfirmed")
+    }
+
+    @Test func originalEntryOwnsOnlyBoundedRecordedFacts() throws {
+        let store = ConversationStore(inMemory: true)
+        let first = store.newConversation()
+        let turn = try begin(store)
+        let second = store.newConversation()
+        for index in 0..<30 {
+            turn.record(id: "step-\(index)", kind: "scroll", result: .success("anything"))
+        }
+        turn.finish(.completed, summary: "30 messages")
+        #expect(store.selectedID == second && store.selectedConversation?.entries.isEmpty == true)
+        store.select(first)
+        let entry = try #require(store.selectedConversation?.entries.first)
+        #expect(entry.taskNote?.verifiedCount == entry.steps.count)
+        #expect(entry.taskNote?.items.count == 24)
+        #expect(entry.taskNote?.summary == "24 verified steps · Scroll verified")
+    }
+}

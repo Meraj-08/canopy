@@ -129,7 +129,7 @@ extension LiveSessionController {
         let gate = authority
         let revision = gate?.activeRevision
         pendingApproval = nil
-        conversation?.pending(id: action.id, review: false)
+        conversation?.pending(id: action.id, review: false, kind: action.kind)
         let localGoal = !external && !lastGoalText.isEmpty
         let superseded = visualPlanSuperseded(action)
         guard superseded || validateVisualPlan() else { return }
@@ -187,6 +187,7 @@ extension LiveSessionController {
                 }) {
                     executor.gestureConsent?() == true
                 }
+                conversation?.recordReview(id: action.id, decision: approved ? .approved : .notApproved)
                 if approved { self.showAgentCursor(for: action) }
                 return approved
             }
@@ -227,6 +228,7 @@ extension LiveSessionController {
                 }) {
                     executor.generalConsent?() == true && valid()
                 }
+                conversation.recordReview(id: action.id, decision: approved ? .approved : .notApproved)
                 if approved && !manipulationPointer { self.showAgentCursor(for: action) }
                 return approved
             }
@@ -251,16 +253,12 @@ extension LiveSessionController {
         }
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate else { return }
-        guard correctionPhase == .idle else {
-            conversation?.record(id: action.id, kind: action.kind, verified: result.verified,
-                                 certainty: result.dispatchCertainty)
-            return
-        }
+        conversation?.record(id: action.id, kind: action.kind, result: result)
+        guard correctionPhase == .idle else { return }
         dismissAgentCursorIfNotSent(result)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp
         let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)
-        conversation?.record(id: action.id, kind: action.kind, verified: result.verified, certainty: result.dispatchCertainty)
         if localGoal && handoffRunID == runID && generation == actionGeneration {
             if canKeepHandoffProgress { recordExecutedAction(action, result: result) }
             if !result.verified {

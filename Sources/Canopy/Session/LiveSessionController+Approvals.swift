@@ -89,6 +89,12 @@ extension LiveSessionController {
             let driveAllowed = self.activeMode != .drive || self.preferences.effective.driveConsent
             let fresh = decision == .approve && enabled && safe && driveAllowed
                 ? executor.approveReview(review, mode: self.activeMode) : nil
+            let outcome: TaskProgressNote.Review.Decision = switch decision {
+            case .approve: fresh == nil ? .invalidated : .approved
+            case .decline: .notApproved
+            case .expired: .expired
+            }
+            conversation?.recordReview(id: review.command.id, decision: outcome)
             if fresh == nil {
                 executor.clearReview()
                 switch decision {
@@ -96,7 +102,7 @@ extension LiveSessionController {
                 case .decline: self.noteTextEditFailure("review.declined")
                 case .expired: self.noteTextEditFailure("review.expired")
                 }
-                conversation?.record(id: review.command.id, kind: "Edit declined or target changed",
+                conversation?.record(id: review.command.id, kind: "edit",
                                      verified: false, certainty: .notSent)
             }
             let binding = executor.currentCaptureBinding
