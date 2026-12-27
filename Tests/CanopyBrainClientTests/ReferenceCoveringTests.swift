@@ -83,6 +83,110 @@ struct ReferenceCoveringTests {
         #expect(refusal(kind: "verify") == nil)
         #expect(refusal(drive: false) == nil)
     }
+
+    @Test func aStaleNoticeAfterThePauseRefusesWithAReread() {
+        let result = ReferenceCovering.hold(
+            stale: true, drive: true, kind: "ax_press", role: kAXButtonRole as String,
+            frame: button, windowFrame: window, boundsChanged: false, midpointCovered: false
+        )
+        #expect(result?.message == "Observed layout changed")
+        #expect(result?.canLookAgain == true)
+        #expect(result?.dispatchCertainty == .notSent)
+    }
+
+    @Test func aCoveredScrollbarWithoutAnElementReferenceIsRefused() {
+        // scroll X Y DX DY names no element. The sole on-screen bar is still a write.
+        let bar = CGRect(x: 770, y: 40, width: 14, height: 500)
+        let covered = ReferenceCovering.hold(
+            stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
+            frame: bar, windowFrame: window, boundsChanged: false, midpointCovered: true
+        )
+        #expect(covered?.message == TargetRefusal.covered.message)
+        #expect(covered?.canLookAgain == true)
+        let below = CGRect(x: 20, y: 900, width: 14, height: 40)
+        #expect(ReferenceCovering.hold(
+            stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
+            frame: below, windowFrame: window, boundsChanged: false, midpointCovered: true
+        ) == nil)
+    }
+}
+
+@MainActor
+@Suite("A pause cannot outrun a cover")
+struct PauseCoveringTests {
+    private func admit(_ kind: String, id: String = "act-1") throws -> (LiveExecutionAuthority, DesktopAction) {
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let now = Date().timeIntervalSince1970
+        let args: [String: Any] = kind == "scroll" ? ["dx": 0, "dy": -200] : [:]
+        var dict: [String: Any] = [
+            "cmd_id": id, "kind": kind, "args": args,
+            "permit": [
+                "permit_id": "p-\(id)", "session_id": "sess-1", "cmd_id": id,
+                "target_app": "com.apple.TextEdit", "frame_seq": 1,
+                "issued_at": now, "expires_at": now + 15, "signature": "sig",
+            ],
+        ]
+        if kind != "scroll" { dict["element"] = 1 }
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        let action = try JSONDecoder().decode(DesktopAction.self, from: data)
+        let revision = try #require(authority.activeRevision)
+        let permit = try #require(action.permit)
+        #expect(authority.beginCommand(revision: revision, expiresAt: permit.expiresAt))
+        return (authority, action)
+    }
+
+    @Test func aCoverDuringTheCalmPauseRefusesThePress() async throws {
+        let (authority, action) = try admit("ax_press")
+        var covered = false
+        var wrote = false
+        let result = await GeneralAction.perform(
+            action, authority: authority, risk: .run, pace: .calm,
+            sleep: { _ in covered = true },
+            confirm: nil, current: { true }, recheck: { .run },
+            precommit: {
+                ReferenceCovering.hold(
+                    stale: false, drive: true, kind: "ax_press", role: kAXButtonRole as String,
+                    frame: CGRect(x: 40, y: 80, width: 120, height: 32),
+                    windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                    boundsChanged: false, midpointCovered: covered
+                )
+            },
+            write: { wrote = true; return .delivered },
+            effect: { .verified("ok") }, evidence: "done"
+        )
+        #expect(wrote == false)
+        #expect(result.message == TargetRefusal.covered.message)
+        #expect(result.canLookAgain)
+        #expect(result.dispatchCertainty == .notSent)
+        #expect(!authority.hasUnresolvedWrite)
+    }
+
+    @Test func aCoveredUnnamedScrollbarIsNotWrittenAfterThePause() async throws {
+        let (authority, action) = try admit("scroll")
+        var covered = false
+        var wrote = false
+        let result = await AXDesktopEffect.scroll(
+            action, authority: authority, pace: .calm,
+            sleep: { _ in covered = true },
+            current: { true },
+            hold: {
+                ReferenceCovering.hold(
+                    stale: false, drive: true, kind: "scroll", role: kAXScrollBarRole as String,
+                    frame: CGRect(x: 770, y: 40, width: 14, height: 500),
+                    windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                    boundsChanged: false, midpointCovered: covered
+                )
+            },
+            read: { 0.4 },
+            write: { _ in wrote = true; return true }
+        )
+        #expect(wrote == false)
+        #expect(result.message == TargetRefusal.covered.message)
+        #expect(result.canLookAgain)
+        #expect(result.dispatchCertainty == .notSent)
+    }
 }
 
 @MainActor

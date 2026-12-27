@@ -672,6 +672,22 @@ public final class DesktopActionExecutor {
         return .refused(TargetRefusal.covered.message, refresh: true)
     }
 
+    /// After approval and pacing, before input. A stale notice or a cover refuses with a fresh look.
+    private func coverHold(
+        _ element: AXUIElement, role: String, observed: [Double], kind: String,
+        mode: BrainExecutionMode, window: AXUIElement
+    ) -> DesktopResult? {
+        let stale = applyPinnedStale()
+        let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
+        let boundsChanged = observed != [frame.minX, frame.minY, frame.width, frame.height]
+        let covered = !hit(element, point: CGPoint(x: frame.midX, y: frame.midY))
+        return ReferenceCovering.hold(
+            stale: stale, drive: mode == .drive, kind: kind, role: role, frame: frame,
+            windowFrame: AXTreeCrawler.frameAttribute(window), boundsChanged: boundsChanged,
+            midpointCovered: covered
+        )
+    }
+
     private static func canopyOverlayPIDs() -> Set<pid_t> {
         Set(["dev.canopy.Canopy", "dev.canopy.FieldNotes"].flatMap {
             NSRunningApplication.runningApplications(withBundleIdentifier: $0).map(\.processIdentifier)
@@ -2574,12 +2590,20 @@ public final class DesktopActionExecutor {
                   bar.accepts(kAXValueAttribute) else {
                 return .refused("No unambiguous, writable vertical AX scrollbar")
             }
+            let barRole = snapshots[ref]?.role ?? (kAXScrollBarRole as String)
+            let barFrame = snapshots[ref]?.frame ?? {
+                let frame = AXTreeCrawler.frameAttribute(bar) ?? .zero
+                return [frame.minX, frame.minY, frame.width, frame.height]
+            }()
             return await AXDesktopEffect.scroll(action, authority: authority,
                                                 pace: actionPace, sleep: paceSleep, current: {
                 stillCurrent() && bar.element(kAXWindowAttribute) == window &&
                     path(bar, through: activeLayer ?? window) == chain && !bar.sensitive &&
                     bar.bool(kAXEnabledAttribute) != false &&
                     bar.string(kAXOrientationAttribute) == kAXVerticalOrientationValue && grounded()
+            }, hold: {
+                self.coverHold(bar, role: barRole, observed: barFrame, kind: action.kind,
+                               mode: mode, window: window)
             }, read: {
                 (bar.read(kAXValueAttribute) as? NSNumber)?.doubleValue
             }, write: {
@@ -3301,7 +3325,12 @@ public final class DesktopActionExecutor {
                 sameTwins = sameLabelUnchanged(snapshot.ref, bundle: context.bundle, window: window)
             },
             ready: context.stillCurrent, requireVerification: !generalActions,
-            grounded: context.grounded, write: {
+            grounded: context.grounded,
+            precommit: {
+                self.coverHold(control, role: role, observed: snapshot.frame, kind: action.kind,
+                               mode: context.mode, window: window)
+            },
+            write: {
                 guard field else { return control.pressOnce() }
                 return AXUIElementSetAttributeValue(control, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
                     ? .delivered : .unknown

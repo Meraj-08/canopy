@@ -38,6 +38,24 @@ enum ReferenceCovering {
         return midpointCovered ? TargetRefusal.covered.message : nil
     }
 
+    /// Last check before a write. A notice or a cover only refuses; it never authorizes.
+    static func hold(
+        stale: Bool,
+        drive: Bool,
+        kind: String,
+        role: String,
+        frame: CGRect,
+        windowFrame: CGRect?,
+        boundsChanged: Bool,
+        midpointCovered: Bool
+    ) -> DesktopResult? {
+        if stale { return .refused("Observed layout changed", refresh: true) }
+        guard let message = refusal(drive: drive, kind: kind, role: role, frame: frame,
+                                    windowFrame: windowFrame, boundsChanged: boundsChanged,
+                                    midpointCovered: midpointCovered) else { return nil }
+        return .refused(message, refresh: true)
+    }
+
     private static let reads: Set<String> = ["inspect", "verify"]
     /// These writes already require the system hit-test at their own point.
     private static let hitTestedAtWrite: Set<String> = [
