@@ -214,16 +214,31 @@ extension EverydayActionTests {
 }
 
 extension EverydayActionTests {
-    @Test func onlyLocalArgumentsAreAccepted() throws {
+    @Test func localRequestCanOnlyRestrictSignedIntent() {
+        for (signed, local) in [("trash Trip", "select Trip"), ("trash Trip", "trash Plan"),
+                                ("move Trip to Work", "move Trip to Home"), ("append Tea", "append Coffee"),
+                                ("open note Trip", "open note Plan"), ("trash Café", "trash Cafe\u{301}")] {
+            #expect(EverydayIntent.checked(signed: signed, local: local) == nil)
+            #expect(EverydayIntent.checked(signed: nil, local: local) == nil)
+            #expect(EverydayIntent.checked(signed: signed, local: nil) == nil)
+            #expect(EverydayIntent.checked(signed: signed, local: signed) == CommandIntentParser.everyday(signed))
+        }
+    }
+
+    @Test func requiresSignedRequest() throws {
         func route(_ args: String, bundle: String = "com.apple.finder", general: Bool = true) throws -> ActionRisk.Route? {
             let json = #"{"cmd_id":"c","kind":"everyday","args":\#(args)}"#
             let action = try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8))
             return ActionRisk.route(action, bundle: bundle, general: general)
         }
-        #expect(try route("{}") == .everyday)
-        #expect(try route("{}", bundle: "com.apple.Notes") == .everyday)
-        #expect(try route("{}", general: false) == nil)
-        #expect(try route("{}", bundle: "com.apple.mail") == nil)
+        let finder = #"{"text":"trash Report"}"#
+        #expect(try route("{}") == nil)
+        #expect(try route(finder) == .everyday)
+        #expect(try route(#"{"text":"open note Trip"}"#, bundle: "com.apple.Notes") == .everyday)
+        #expect(try route(finder, bundle: "com.apple.Notes") == nil)
+        #expect(try route(finder, general: false) == nil)
+        #expect(try route(finder, bundle: "com.apple.mail") == nil)
+        #expect(try route(#"{"text":"trash Report","target":"Trip"}"#) == nil)
         #expect(try route(#"{"target":"Report"}"#) == nil)
         #expect(try route(#"{"operation":"trash"}"#) == nil)
     }
@@ -243,5 +258,28 @@ extension EverydayActionTests {
         #expect(status(3)?.shared == true)
         #expect(status(3)?.locked == false)
         #expect(status(8) == nil)
+    }
+}
+
+extension EverydayActionTests {
+    @MainActor @Test func rewordingDoesNotAllowAnotherWrite() throws {
+        let path = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let broker = try ExecutionBroker(directory: path)
+        guard case .accepted(let grant) = try broker.admit(caller: "local", request: "1", body: "goal") else {
+            Issue.record("Expected a local grant")
+            return
+        }
+        func action(_ id: String, _ text: String) throws -> DesktopAction {
+            let json = #"{"cmd_id":"\#(id)","kind":"everyday","args":{"text":"\#(text)"}}"#
+            return try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8))
+        }
+        try broker.consumeDesktopAction(grant, action: action("1", "trash Trip"), sessionID: "s",
+                                        sourceBundle: "com.apple.finder")
+        broker.returned(grant, result: .success("Verified"))
+        #expect(throws: ExecutionBroker.Failure.revoked) {
+            try broker.consumeDesktopAction(grant, action: action("2", "Trip ko trash mein dalo"),
+                                            sessionID: "s", sourceBundle: "com.apple.finder")
+        }
     }
 }

@@ -4,6 +4,11 @@ enum EverydayIntent: Equatable {
     case newNote, open(String), append(String), insert(String), heading, bold, checklist, tick(String)
     case select(String), rename(String, String), folder(String), move(String, String), copy(String, String), trash(String)
 
+    static func checked(signed: String?, local: String?) -> EverydayIntent? {
+        guard let signed, let local, signed.utf8.elementsEqual(local.utf8) else { return nil }
+        return CommandIntentParser.everyday(signed)
+    }
+
     var finder: Bool {
         switch self {
         case .select, .rename, .folder, .move, .copy, .trash: true
@@ -13,7 +18,7 @@ enum EverydayIntent: Equatable {
 }
 
 extension CommandIntentParser {
-    // Parse the local request only. No names, content or paths come from the planner.
+    // Parse the user instruction. No names, content or paths come from the planner.
     static func everyday(_ request: String) -> EverydayIntent? {
         guard request.utf8.count <= 1024, !request.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
         else { return nil }

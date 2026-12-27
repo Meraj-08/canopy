@@ -818,9 +818,10 @@ extension ActionRisk {
         case "click", "ax_press": return .button
         case "everyday":
             let a = action.args
-            guard general, action.element == nil, ["com.apple.finder", "com.apple.Notes"].contains(bundle),
+            guard general, action.element == nil, let intent = a.text.flatMap(CommandIntentParser.everyday),
+                  bundle == (intent.finder ? "com.apple.finder" : "com.apple.Notes"),
                   !a.hasRepeat, !a.hasExtendedManipulation,
-                  [a.text, a.value, a.keys, a.target, a.app, a.position, a.button, a.expect].allSatisfy({ $0 == nil }),
+                  [a.value, a.keys, a.target, a.app, a.position, a.button, a.expect].allSatisfy({ $0 == nil }),
                   [a.x, a.y, a.dx, a.dy, a.count, a.ms].allSatisfy({ $0 == nil }) else { return nil }
             return .everyday
         case "mail": return general && bundle == "com.apple.mail" ? .mail : nil

@@ -4,7 +4,7 @@ from canopy_brain.commands import CommandParseError, GENERAL_STEPS, parse_comman
 from canopy_brain.safety import ExecutionMode, SafetyDecision, SafetyGate
 
 
-def test_only_local_request_supplies_arguments():
+def test_planner_cannot_supply_arguments():
     cmd = parse_command("everyday")
     assert cmd.kind in GENERAL_STEPS and not cmd.args
     with pytest.raises(CommandParseError):
@@ -39,6 +39,8 @@ class EverydayTests(GeneralActFixture):
         self.assertEqual(task["status"], "completed", task)
         self.assertEqual(len(self.commands), 1)
 
+        self.assertEqual(self.commands[0]["args"]["text"], "rename Trip to Plan")
+
     async def test_no_substitute(self):
         task = await self.run_goal(["everyday", "ax_press #1"], [(sent(), [button()])], "trash Trip")
         self.assertNotEqual(task["status"], "completed")
@@ -69,5 +71,6 @@ class EverydayTests(GeneralActFixture):
         receipt = dict(verified("Notes result verified."), approved=True)
         task = await self.run_goal(["everyday"], [(receipt, [button()])], "Trip नोट खोलो")
         self.assertEqual(task["status"], "completed", task)
+        self.assertEqual(self.commands[0]["args"]["text"], "Trip नोट खोलो")
         self.assertTrue(task["steps"][0]["done"])
         self.assertEqual([c["kind"] for c in self.commands], ["everyday"])

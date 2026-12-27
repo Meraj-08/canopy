@@ -2430,8 +2430,7 @@ public final class DesktopActionExecutor {
         guard let route = ActionRisk.route(action, bundle: bundle, general: generalActions, reviewedEdit: lease != nil) else {
             return .refused("Unsupported action or protected target.")
         }
-        let intent = localRequest.flatMap(CommandIntentParser.everyday)
-        if let intent, bundle == (intent.finder ? "com.apple.finder" : "com.apple.Notes"),
+        if let intent = localRequest.flatMap(CommandIntentParser.everyday), bundle == (intent.finder ? "com.apple.finder" : "com.apple.Notes"),
            route != .everyday && route != .inspection {
             return .refused("Use the exact Notes or Finder action.")
         }
@@ -2695,7 +2694,7 @@ public final class DesktopActionExecutor {
         if route != .text, route != .shortcut { madeFolder = nil }
         switch route {
         case .everyday:
-            guard let intent, bundle == (intent.finder ? "com.apple.finder" : "com.apple.Notes"),
+            guard let intent = EverydayIntent.checked(signed: action.args.text, local: localRequest),
                   mode == .drive, !fromBehind, target.isActive, isAppleSigned(target, bundle: bundle),
                   windowIsClear(window), !hasSensitiveContent, readsText, !repeated,
                   let readGate, readGate.isConnected(to: self) else {

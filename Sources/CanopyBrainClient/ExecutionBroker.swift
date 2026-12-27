@@ -267,7 +267,9 @@ public final class ExecutionBroker {
             self.bundle = bundle
             self.target = target
             let args = action.args
-            var common: [String?] = [target == nil ? action.element.map(String.init) : nil, args.text, args.value,
+            // One everyday action per goal. Keep the signed request out of in-memory retry keys.
+            let text = action.kind == "everyday" ? nil : args.text
+            var common: [String?] = [target == nil ? action.element.map(String.init) : nil, text, args.value,
                        args.keys.map { ActionRisk.canonicalKeys($0) ?? $0 }, args.target] +
                 [args.x, args.y, args.dx, args.dy].map { $0.map(String.init) }
             if action.kind == "mail" { common += [args.operation, args.count.map(String.init)] }
