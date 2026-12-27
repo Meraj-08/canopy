@@ -90,49 +90,59 @@ struct CanvasVerification: Sendable {
             guard let p = path.first else { return false }
             if near(p) { return true }
             guard let tip = index(p) else { return false }
-            // An incoming stroke may occupy one pair of probes. Require an
-            // opposing pair of stable background pixels on another axis.
-            let axes = [CGPoint(x: flank, y: 0), CGPoint(x: 0, y: flank),
-                        CGPoint(x: flank, y: flank), CGPoint(x: flank, y: -flank)]
-            guard let background = axes.compactMap({ axis -> Int? in
-                guard let l = index(CGPoint(x: p.x - axis.x, y: p.y - axis.y)),
-                      let r = index(CGPoint(x: p.x + axis.x, y: p.y + axis.y)),
-                      !differs(l, l), !differs(r, r), !contrast(before, l, before, r),
-                      contrast(before, tip, before, l), contrast(before, tip, before, r) else { return nil }
-                return l
-            }).first else { return false }
-
-            // A surrounding outline can fool both probes. Reach new ink within
-            // one flank, then confirm the background on the adjoining stroke.
-            var remaining = 2 * flank
-            var joined = false
+            // Look one flank beyond the maximum overlap. The covered stroke,
+            // not an outline surrounding the endpoint, establishes the background.
+            var samples: [(i: Int, distance: CGFloat, left: Int, right: Int)] = []
+            var distance: CGFloat = 0
             for (a, b) in zip(path, path.dropFirst()) {
                 let dx = b.x - a.x, dy = b.y - a.y, length = hypot(dx, dy)
                 guard length > 0 else { continue }
-                let span = min(remaining, length)
+                let span = min(2 * flank - distance, length)
                 let steps = Int(ceil(span * 2))
+                let ox = flank * dy / length, oy = flank * dx / length
                 for step in 1...steps {
-                    let t = span * CGFloat(step) / CGFloat(steps) / length
-                    let x = a.x + dx * t, y = a.y + dy * t
+                    let offset = span * CGFloat(step) / CGFloat(steps)
+                    let x = a.x + dx * (offset / length), y = a.y + dy * (offset / length)
                     guard let i = index(CGPoint(x: x, y: y)),
-                          contrast(after, i, after, background) else { return false }
-                    if remaining - length * t >= flank {
-                        if !contrast(before, i, before, background) { joined = differs(i, i) }
-                        continue
-                    }
-                    guard joined else { return false }
-                    let ox = flank * dy / length, oy = flank * dx / length
-                    guard let l = index(CGPoint(x: x - ox, y: y + oy)),
-                          let r = index(CGPoint(x: x + ox, y: y - oy)),
-                          !differs(l, l), !differs(r, r),
-                          !contrast(before, l, before, background), !contrast(before, r, before, background),
-                          newInk(i, l, r) else { continue }
-                    return true
+                          let left = index(CGPoint(x: x - ox, y: y + oy)),
+                          let right = index(CGPoint(x: x + ox, y: y - oy)),
+                          !differs(left, left), !differs(right, right) else { return false }
+                    samples.append((i, distance + offset, left, right))
                 }
-                remaining -= span
-                if remaining <= 0 { break }
+                distance += span
+                if distance >= 2 * flank { break }
             }
-            return false
+            guard let stroke = samples.last, stroke.distance > flank else { return false }
+            let l = stroke.left, r = stroke.right
+            guard !contrast(before, l, before, r), newInk(stroke.i, l, r) else { return false }
+
+            func ink(_ i: Int) -> Bool {
+                contrast(before, i, before, l) && contrast(before, i, before, r) &&
+                    contrast(after, i, after, l) && contrast(after, i, after, r)
+            }
+            guard ink(tip) else { return false }
+            // Once drawing starts every sample must have been background.
+            // Recolouring an old edge cannot establish the first new pixel.
+            var joined = false
+            for sample in samples {
+                // A corner may obscure one side. If both sides are occupied,
+                // only a continuous crossing of the original ink explains it.
+                let background = !contrast(before, sample.left, before, l) ||
+                    !contrast(before, sample.right, before, l)
+                if newInk(sample.i, l, r) {
+                    guard background else { return false }
+                    if !joined && sample.distance > flank { return false }
+                    joined = true
+                } else {
+                    guard !joined, ink(sample.i) else { return false }
+                    if !background {
+                        guard !contrast(before, sample.i, before, tip),
+                              !contrast(before, sample.left, before, tip),
+                              !contrast(before, sample.right, before, tip) else { return false }
+                    }
+                }
+            }
+            return joined
         }
         // Probe the centerline at native resolution. A broad repaint across both
         // flanks is ambiguous. Bound work even on a path that retraces the screen.

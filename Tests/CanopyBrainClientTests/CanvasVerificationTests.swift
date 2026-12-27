@@ -62,24 +62,69 @@ struct CanvasVerificationTests {
         }
     }
 
-    @Test func rectangleBorderCannotProveInkAtBlankStart() throws {
-        let path = [a, CGPoint(x: b.x, y: a.y)]
-        let check = CanvasVerification(window: window, canvas: window, operation: .dragDraw(points: path), paths: [path])
-        var bytes = Self.frame().bytes
-        func paint(_ x: Int, _ y: Int, _ shade: UInt8) {
-            let i = (y * 600 + x) * 4
-            for c in 0..<3 { bytes[i + c] = shade }
+    @Test(arguments: [1, 2], [false, true])
+    func joinBackground(scale: Int, vertical: Bool) throws {
+        let bounds = CGRect(x: 0, y: 0, width: 600 / scale, height: 500 / scale)
+        let flank = 4 * scale, length = 100 * scale
+        func point(_ x: Int, _ y: Int) -> CGPoint {
+            CGPoint(x: 40 * scale + (vertical ? y : x), y: 50 * scale + (vertical ? x : y))
         }
-        for y in 92...108 {
-            for x in 60...84 where x == 60 || x == 84 || y == 92 || y == 108 { paint(x, y, 128) }
+        let path = [0, length].map { distance in
+            let p = point(distance, 0)
+            return CGPoint(x: p.x / CGFloat(scale), y: p.y / CGFloat(scale))
         }
-        let before = CanvasPixels(width: 600, height: 500, bytes: bytes)
-        // Both vertical probes see gray, but the adjoining stroke is on white.
-        for x in 84...280 { paint(x, 100, 0) }
-        let after = CanvasPixels(width: 600, height: 500, bytes: bytes)
-        let result = try #require(check.compare(before, after))
-        #expect(result.percent >= 85)
-        #expect(!result.verified)
+        func check(_ name: String, drawFrom: Int, expected: Bool = false,
+                   shade: (Int, Int) -> UInt8) throws {
+            var bytes = Data(repeating: 255, count: 600 * 500 * 4)
+            func paint(_ x: Int, _ y: Int, _ value: UInt8) {
+                let p = point(x, y)
+                let i = (Int(p.y) * 600 + Int(p.x)) * 4
+                for c in 0..<3 { bytes[i + c] = value }
+            }
+            for y in -2 * flank...2 * flank {
+                for x in -3 * flank...3 * flank { paint(x, y, shade(x, y)) }
+            }
+            let before = CanvasPixels(width: 600, height: 500, bytes: bytes)
+            for x in drawFrom...length { paint(x, 0, 0) }
+            let after = CanvasPixels(width: 600, height: 500, bytes: bytes)
+            for points in [path, Array(path.reversed())] {
+                let verifier = CanvasVerification(window: bounds, canvas: bounds,
+                    operation: .dragDraw(points: points), paths: [points])
+                let result = try #require(verifier.compare(before, after))
+                #expect(result.percent >= 85, "\(name)")
+                #expect(result.verified == expected, "\(name) \(points)")
+            }
+        }
+        // At 2x the gray box spans (60,92)...(84,108), enclosing the blank (80,100).
+        try check("rectangle", drawFrom: flank / 2) { x, y in
+            let side = x == -10 * scale || x == flank / 2
+            let edge = abs(y) == flank && (-10 * scale...flank / 2).contains(x)
+            return (side && abs(y) <= flank) || edge ? 128 : 255
+        }
+        try check("circle", drawFrom: flank) { x, y in
+            abs(hypot(Double(x), Double(y)) - Double(flank)) < 0.5 ? 128 : 255
+        }
+        try check("C", drawFrom: flank / 2) { x, y in
+            (x == -flank && abs(y) <= flank) || (abs(y) == flank && abs(x) <= flank) ? 128 : 255
+        }
+        try check("parallel lines", drawFrom: flank / 2) { _, y in abs(y) == flank ? 128 : 255 }
+        try check("blank inside box", drawFrom: flank) { x, y in
+            abs(y) <= flank && (abs(x) <= 1 || x == flank || (abs(y) == flank && (0...flank).contains(x))) ? 128 : 255
+        }
+        try check("outward from box", drawFrom: 2, expected: true) { x, y in
+            abs(y) <= flank && (abs(x) <= 1 || x == -flank || (abs(y) == flank && (-flank...0).contains(x))) ? 0 : 255
+        }
+        try check("different fill across gap", drawFrom: flank) { x, _ in
+            if abs(x) <= 1 { return 0 }
+            return (2..<flank).contains(x) ? 180 : 255
+        }
+        for gradient in [false, true] {
+            try check(gradient ? "gradient" : "texture", drawFrom: 2) { x, _ in
+                if abs(x) <= 1 { return 0 }
+                guard (3...flank).contains(x) else { return 255 }
+                return gradient ? UInt8(180 + x) : (x.isMultiple(of: 2) ? 255 : 128)
+            }
+        }
     }
 
     @Test func joinsRequireContinuousNewInk() throws {
