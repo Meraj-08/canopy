@@ -90,6 +90,36 @@ assert_ok "bundle.sh --dry-run --json succeeds" \
     "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$TMP_ROOT/nonexistent-dist" --dry-run --json
 assert_ok "dry-run did not create bundle dir" test ! -d "$TMP_ROOT/nonexistent-dist"
 
+# Exercise the build path with stub products and a symlink left in an existing bundle.
+REBUILD="$TMP_ROOT/rebuild"
+REBUILD_RES="$REBUILD/Canopy.app/Contents/Resources"
+NOTICES="$REBUILD_RES/ThirdPartyNotices.txt"
+mkdir -p "$REBUILD_RES" "$TMP_ROOT/stub-build"
+printf 'keep this file intact\n' > "$TMP_ROOT/sentinel"
+cp "$TMP_ROOT/sentinel" "$TMP_ROOT/outside.txt"
+cp "$TMP_ROOT/sentinel" "$REBUILD_RES/Other-LICENSE.txt"
+printf '#!/bin/sh\ndirname "$0"\n' > "$TMP_ROOT/stub-build/swift"
+for name in Canopy FieldNotes; do
+    printf '#!/bin/sh\nexit 1\n' > "$TMP_ROOT/stub-build/$name"
+done
+chmod +x "$TMP_ROOT/stub-build/"*
+for entry in symlink dangling regular; do
+    case "$entry" in
+        symlink) ln -s "$TMP_ROOT/outside.txt" "$NOTICES" ;;
+        dangling) ln -s "$TMP_ROOT/absent.txt" "$NOTICES" ;;
+        regular) cp "$TMP_ROOT/sentinel" "$NOTICES" ;;
+    esac
+    assert_ok "rebuild with $entry notice succeeds" \
+        env -i PATH="$TMP_ROOT/stub-build:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$TMP_ROOT" TMPDIR="$TMP_ROOT/" \
+        "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$REBUILD" --check-no-mocks --json
+    assert_ok "$entry rebuild stages a non-link notice" test ! -L "$NOTICES"
+    assert_ok "$entry rebuild stages complete notices" cmp "$REPO_ROOT/Resources/ThirdPartyNotices.txt" "$NOTICES"
+    unlink "$NOTICES"
+done
+assert_ok "notice target is untouched" cmp "$TMP_ROOT/sentinel" "$TMP_ROOT/outside.txt"
+assert_ok "dangling target stays absent" test ! -e "$TMP_ROOT/absent.txt"
+assert_ok "unrelated notice is unchanged" cmp "$TMP_ROOT/sentinel" "$REBUILD_RES/Other-LICENSE.txt"
+
 # 7. Synthetic Canopy.app + FieldNotes.app verification with manifest + notary gates.
 SYNTH="$TMP_ROOT/synth-dist"
 for name in Canopy FieldNotes; do

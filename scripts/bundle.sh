@@ -1520,6 +1520,11 @@ PLIST
     if [[ "$name" == Canopy ]]; then
         mkdir -p "$bundle/Contents/Resources"
         stage_update_installer "$bundle"
+        # cp follows destination links, including dangling links, on incremental builds.
+        notices="$bundle/Contents/Resources/ThirdPartyNotices.txt"
+        if [[ -L "$notices" ]]; then
+            unlink "$notices"
+        fi
         cp Resources/hindi.gbnf Resources/ThirdPartyNotices.txt "$bundle/Contents/Resources/"
         # Incremental builds may still contain the standalone onboarding credit.
         for prior in "$bundle/Contents/Resources/"*-LICENSE.txt; do
