@@ -3835,6 +3835,7 @@ public final class DesktopActionExecutor {
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
             grounded: { opening.grounded(context.groundedWindows()) },
             openedWindow: { context.openedWindow(opening) }, write: {
+                opening.freezeBeforeWrite()
                 if let command { return command.pressOnce() }
                 // Always release the key, even if Stop arrives in between.
                 for event in events { event.postToPid(context.target.processIdentifier) }
@@ -4123,6 +4124,7 @@ public final class DesktopActionExecutor {
             requestDeadline: quietView?.deadline,
             grounded: { opening.grounded(context.groundedWindows()) && (quietView == nil || viewInFront()) },
             openedWindow: { context.openedWindow(opening) }, write: {
+                opening.freezeBeforeWrite()
                 pressed = Date()
                 return command.pressOnce()
             }, effect: {

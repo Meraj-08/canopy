@@ -122,17 +122,20 @@ enum GeneralAction {
 
     struct WindowOpening<Window: Equatable> {
         let command: WindowCommand?
+        private var latest: [Window]?
         private(set) var before: [Window]?
 
         init(_ item: RiskControl?) { command = WindowCommand(item) }
 
-        /// perform first calls grounded at the final pre-write check. Freeze
-        /// that membership snapshot across every subsequent readback.
+        /// A selection read may separate two grounding checks. Only the last
+        /// pre-write membership can distinguish a new window from an existing one.
         mutating func grounded(_ windows: [Window]?) -> Bool {
             guard let windows else { return false }
-            if command != nil, before == nil { before = windows }
+            if command != nil, before == nil { latest = windows }
             return true
         }
+
+        mutating func freezeBeforeWrite() { before = latest }
 
         func opened(_ focused: Window, in windows: [Window]) -> Bool {
             guard let before else { return false }

@@ -65,7 +65,7 @@ struct GeneralActionTests {
                 guard let focused = app.focused else { return false }
                 return app.opening.opened(focused, in: app.windows)
             },
-            write: { app.writes += 1; app.onWrite(); return app.delivery },
+            write: { app.opening.freezeBeforeWrite(); app.writes += 1; app.onWrite(); return app.delivery },
             effect: { app.onEffect(); return app.effect },
             evidence: "Pressed.", timing: .init(settle: .milliseconds(60), interval: .milliseconds(10)))
         return gate.endCommand(result)
@@ -141,9 +141,32 @@ struct GeneralActionTests {
         #expect(app.writes == 1 && result.dispatchCertainty == .possiblySent && !result.retryable)
     }
 
+    @Test(arguments: ["press", "menu"])
+    func composeWindowAppearingDuringSelectionIsAlreadyInBaseline(kind: String) async throws {
+        let app = App()
+        app.opening = .init(fileItem("com.apple.mail", "New Message"))
+        let gate = try gate()
+        try #require(gate.beginCommand(revision: #require(gate.activeRevision),
+                                       expiresAt: Date().timeIntervalSince1970 + 60))
+        var finalRead = false
+        let result = await GeneralAction.perform(try action(kind: kind), authority: gate, risk: .run,
+            confirm: nil, selectionMatches: {
+                if finalRead { app.windows.append(3) }
+                return true
+            }, selectionReady: { finalRead = true; return true },
+            current: { true }, recheck: { .run }, grounded: app.grounded,
+            openedWindow: { app.opening.opened(3, in: app.windows) },
+            write: { app.opening.freezeBeforeWrite(); app.writes += 1; app.focused = 3; return .delivered },
+            effect: { .none }, evidence: "")
+        #expect(app.opening.before == [1, 2, 3])
+        #expect(!app.opening.opened(3, in: app.windows))
+        #expect(result.dispatchCertainty == .possiblySent)
+    }
+
     @Test func ambiguousAdditionsCannotEstablishANewWindow() {
         var opening = GeneralAction.WindowOpening<Int>(fileItem("com.apple.mail", "New Message"))
         let initial = opening.grounded([1])
+        opening.freezeBeforeWrite()
         let readback = opening.grounded([1, 2])
         #expect(initial && readback)
         #expect(opening.before == [1])
