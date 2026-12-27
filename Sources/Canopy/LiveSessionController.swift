@@ -92,6 +92,10 @@ final class LiveSessionController: ObservableObject {
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
     var currentTurn: ConversationTurn?
+    var clarifyingParagraph = false
+    var paragraphEdit: ParagraphEdit?
+    var paragraph: ParagraphHandoff?
+    var paragraphReceipt: EditDestination<AXUIElement>?
     var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
@@ -281,6 +285,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        clearParagraph()
         historyQueryDay = nil
         localMemoryDisplay = nil
         restartRecoveryOffer = nil
@@ -319,6 +324,7 @@ final class LiveSessionController: ObservableObject {
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
+        clearParagraph()
         continuity = nil
         guard admitRequest(goal) else { return false }
         answerProvenance = AnswerProvenance()
@@ -352,6 +358,13 @@ final class LiveSessionController: ObservableObject {
         let productionTurnID = currentTurn?.entryID
         if agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
             agentCursor.dismiss(.hidden)
+        }
+        paragraphEdit = nil
+        if let paragraph {
+            let receipt = paragraph.transfer.reachedDocument ? paragraph.destination?.identity : nil
+            clearParagraph()
+            paragraphReceipt = receipt
+            clarifyingParagraph = paragraph.confirmed && paragraph.source.reorder != nil
         }
         editReviews.invalidate()
         pendingApproval = nil

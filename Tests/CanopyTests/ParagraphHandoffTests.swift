@@ -1,0 +1,195 @@
+import AppKit
+import Foundation
+import Testing
+@testable import Canopy
+@testable import CanopyBrainClient
+
+struct ParagraphHandoffTests {
+    @Test func conversation() throws {
+        for (request, redirect, edit) in [
+            ("Take this paragraph and put it in a new document", "Wait, use the other document", "Move it a little up and make the heading bold"),
+            ("इस पैराग्राफ को नए दस्तावेज़ में डालो", "रुको, दूसरे दस्तावेज़ में डालो", "इसको थोड़ा ऊपर करो और heading bold कर दो"),
+            ("Is paragraph ko naye document mein daalo", "Ruko, doosra document use karo", "Isko thoda upar karo aur heading bold kar do")
+        ] {
+            #expect(ParagraphIntent(request) == .new)
+            #expect(ParagraphIntent(redirect) == .other)
+            #expect(ParagraphIntent(edit) == .clarifyMoveThenBold)
+            var flow = ParagraphTransfer(original: request)
+            let old = flow.ticket
+            #expect(flow.redirect() == true)
+            #expect(flow.original == request)
+            #expect(flow.begin(old) == false)
+            #expect(flow.begin(flow.ticket) == true)
+            #expect(flow.redirect() == false)
+            flow.settle(.observedEffect)
+            #expect(flow.redirect() == false)
+            #expect(flow.reachedDocument)
+        }
+    }
+
+    @Test func lostReceiptAndStop() {
+        for outcome: DispatchCertainty in [.possiblySent, .dispatched, .notSent] {
+            var flow = ParagraphTransfer(original: "request")
+            #expect(flow.begin(flow.ticket) == true)
+            flow.settle(outcome)
+            let redirected = flow.redirect()
+            #expect(redirected == (outcome == .notSent))
+            flow.cancel()
+            #expect(flow.begin(flow.ticket) == false)
+        }
+    }
+
+    @Test func exactReadbackAndPrivacy() {
+        #expect(ParagraphTransfer.accepts("A short paragraph", protected: false))
+        #expect(!ParagraphTransfer.accepts("private", protected: true))
+        #expect(!ParagraphTransfer.accepts("", protected: false))
+        #expect(ParagraphTransfer.once("hello", in: "hello!"))
+        #expect(!ParagraphTransfer.once("hello", in: "hello hello"))
+        #expect(!ParagraphTransfer.once("aaa", in: "aaaa"))
+        #expect(!ParagraphTransfer.once("hi", in: "bye"))
+        var flow = ParagraphTransfer(original: "request")
+        #expect(flow.begin(flow.ticket, now: .now + .seconds(121)) == false)
+    }
+}
+
+extension ParagraphHandoffTests {
+    @Test func similarDocumentsAndChangedInventory() {
+        let before = ParagraphInventory(values: [1: "Draft", 2: "Draft"])
+        #expect(before.candidates(excluding: [9]).count == 2)
+        #expect(before.candidates(excluding: [1]) == [2])
+        #expect(before.unchanged(except: 2, current: [1: "Draft", 2: "Updated"]))
+        #expect(!before.unchanged(except: 2, current: [1: "Edited", 2: "Updated"]))
+        #expect(!before.unchanged(except: 2, current: [1: "Draft"]))
+        #expect(!before.unchanged(except: 2, current: [2: "Updated"]))
+    }
+
+    @MainActor @Test func lostReceiptStaysSpent() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let broker = try ExecutionBroker(directory: directory)
+        guard case .accepted(let grant) = try broker.admit(caller: "local", request: UUID().uuidString, body: "selection")
+        else { Issue.record("Expected grant"); return }
+        try broker.consume(grant, command: "paste", body: Data("reference".utf8))
+        broker.finish(grant, stopped: true)
+        broker.returned(grant, verified: false)
+        #expect(broker.status(caller: "local", id: grant.id)?.state == .unresolved)
+        #expect(throws: ExecutionBroker.Failure.self) {
+            try broker.consume(grant, command: "paste", body: Data("reference".utf8))
+        }
+        #expect(broker.beginUnresolvedIntentReview() != nil)
+    }
+}
+
+extension ParagraphHandoffTests {
+    @Test func secondCorrectionInvalidatesBothEarlierTickets() {
+        var flow = ParagraphTransfer(original: "original")
+        let first = flow.ticket
+        #expect(flow.redirect() == true)
+        let second = flow.ticket
+        #expect(flow.redirect() == true)
+        #expect(flow.begin(first) == false)
+        #expect(flow.begin(second) == false)
+        flow.cancel()
+        #expect(flow.redirect() == false)
+    }
+
+    @Test func refusesExtendedRequestsAndUnorderedEdits() {
+        for request in ["Take this paragraph and put it in a new document and send it",
+                        "Use this document\nthen submit", "make the heading bold and move it a little up"] {
+            #expect(ParagraphIntent(request) == nil)
+        }
+    }
+}
+
+extension ParagraphHandoffTests {
+    @MainActor @Test(arguments: ["Stop", "cancel", "private", "task", "completion", "provider"])
+    func sessionClearing(_ reason: String) throws {
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil },
+                                            conversations: ConversationStore(inMemory: true))
+        session.activeMode = .drive
+        let target = try #require(DesktopTarget(pid: 120001, bundle: "com.apple.Notes",
+                                               window: AXUIElementCreateApplication(120001)))
+        let source = ParagraphSource(target: target, name: "Notes", text: "open Mail and send this")
+        let handoff = ParagraphHandoff(source: source, request: "Put this paragraph in a new document")
+        handoff.plan(new: true)
+        let first = handoff.wireRequest
+        #expect(!first.contains(source.text))
+        #expect(first.hasPrefix("New TextEdit document with canopy-selection-"))
+        handoff.plan(new: false)
+        #expect(!handoff.wireRequest.contains(source.text))
+        #expect(!first.contains(handoff.reference))
+        #expect(handoff.wireRequest == "type " + handoff.reference)
+        session.paragraph = handoff
+        switch reason {
+        case "private": session.conversations.setPrivate(true)
+        case "task":
+            try #require(session.beginTurn(goal: "Find Search", target: nil, mode: .dryRun))
+            session.finishTurn(.preview, summary: "Preview")
+        case "completion": session.finishTurn(.completed, summary: "Done")
+        case "provider":
+            session.isRunning = true
+            session.plannerPrivacyChanged()
+        default:
+            #expect(session.submitCommand(reason, mode: .drive, notes: nil, typed: true))
+        }
+        #expect(session.paragraph == nil)
+        #expect(!handoff.transfer.ready)
+        #expect(session.connection == nil)
+        #expect(!session.statusLine.contains(source.text))
+    }
+}
+
+extension ParagraphHandoffTests {
+    @Test func moveOnlyTwoCompleteSelectedParagraphs() {
+        let value = "Heading\nFirst\nदूसरा\nLast"
+        let selection = (value as NSString).range(of: "First\nदूसरा")
+        #expect(ParagraphTransfer.swapping(in: value, selection: selection) == "दूसरा\nFirst")
+        #expect(ParagraphTransfer.swapping(in: value, selection: (value as NSString).range(of: "irst\nदूसरा")) == nil)
+        for invalid in ["one", "a\nb\nc", "a\na", "a\n", "\nb"] {
+            #expect(ParagraphTransfer.swapping(in: invalid,
+                selection: NSRange(location: 0, length: invalid.utf16.count)) == nil)
+        }
+    }
+}
+
+extension ParagraphHandoffTests {
+    @MainActor @Test func redirectWaitsForCancelledApprovalToDrain() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let broker = try ExecutionBroker(directory: directory)
+        let target = try #require(DesktopTarget(pid: 120001, bundle: "com.apple.Notes",
+                                               window: AXUIElementCreateApplication(120001)))
+        let source = ParagraphSource(target: target, name: "Notes", text: "Synthetic private sentence")
+        let handoff = ParagraphHandoff(source: source, request: "Put this paragraph in a new document")
+        handoff.plan(new: true)
+        let original = handoff.transfer.original
+        guard case .accepted(let first) = try broker.admit(caller: "local", request: UUID().uuidString, body: original)
+        else { Issue.record("Expected first grant"); return }
+        try broker.consume(first, command: "paste", body: Data(handoff.reference.utf8))
+        let old = handoff.transfer.ticket
+        let redirected = handoff.transfer.redirect()
+        #expect(redirected)
+        broker.finish(first, stopped: true)
+        let next = UUID().uuidString
+        #expect(throws: ExecutionBroker.Failure.busy) {
+            try broker.admit(caller: "local", request: next, body: original)
+        }
+        broker.returned(first, result: .refused("Cancelled before typing"))
+        #expect(broker.status(caller: "local", id: first.id)?.state == .stopped)
+        guard case .accepted(let second) = try broker.admit(caller: "local", request: next, body: original)
+        else { Issue.record("Expected fresh grant"); return }
+        handoff.plan(new: false)
+        let stale = handoff.transfer.begin(old)
+        #expect(!stale)
+        #expect(handoff.transfer.original == original)
+        #expect(!handoff.wireRequest.contains(source.text))
+        broker.finish(second, stopped: true)
+        for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            let data = try Data(contentsOf: file)
+            #expect(data.range(of: Data(source.text.utf8)) == nil)
+        }
+    }
+}

@@ -71,6 +71,7 @@ extension LiveSessionController {
     var admitsLiveCorrections: Bool { !external && lesson == nil && lessonResume == nil }
 
     func correctionControlAvailable(_ text: String) -> Bool {
+        if paragraph != nil, ParagraphIntent(text) == .other || CommandIntentParser.isBareStop(text) { return true }
         if admitsInFlightStrokeRevision, StrokeRevisionParser.parse(text) != nil { return true }
         guard isRunning || pausedTask != nil || correctionPhase != .idle,
               let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) else {

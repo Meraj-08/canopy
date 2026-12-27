@@ -1,0 +1,225 @@
+import AppKit
+import CryptoKit
+
+/// One ticket per proposed destination. Crossing the write boundary permanently
+/// spends it, even if the result never comes back.
+package struct ParagraphTransfer {
+    package let original: String
+    package let deadline = ContinuousClock.now + .seconds(90)
+    package private(set) var ticket = UUID()
+    private enum State { case ready, sending, received, uncertain, cancelled }
+    private var state = State.ready
+    package var uncertain: Bool { state == .sending || state == .uncertain }
+    package var reachedDocument: Bool { state == .received }
+    package var ready: Bool { state == .ready && .now < deadline }
+
+    package init(original: String) { self.original = original }
+
+    package mutating func redirect() -> Bool {
+        guard ready else { return false }
+        ticket = UUID()
+        return true
+    }
+
+    package mutating func begin(_ id: UUID, now: ContinuousClock.Instant = .now) -> Bool {
+        guard ready, now < deadline, ticket == id else { return false }
+        state = .sending
+        return true
+    }
+
+    package mutating func settle(_ outcome: DispatchCertainty) {
+        guard state == .sending else { return }
+        switch outcome {
+        case .observedEffect: state = .received
+        case .notSent: state = .ready
+        case .possiblySent, .dispatched: state = .uncertain
+        }
+    }
+
+    package mutating func cancel() { state = .cancelled }
+
+    package static func accepts(_ text: String, protected: Bool) -> Bool {
+        !protected && text.unicodeScalars.count <= 2048 &&
+            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            text.rangeOfCharacter(from: .controlCharacters) == nil &&
+            RequestGuard.allows(text) && WindowCaptureScope.allowsText(text)
+    }
+
+    /// The user selects the entire pair. Do not extend a selection into
+    /// neighboring text or guess which paragraph should move.
+    package static func swapping(in value: String, selection: NSRange) -> String? {
+        guard let range = Range(selection, in: value), selection.length <= 4096,
+              range.lowerBound == value.startIndex || value[value.index(before: range.lowerBound)] == "\n",
+              range.upperBound == value.endIndex || value[range.upperBound] == "\n" else { return nil }
+        let lines = value[range].components(separatedBy: "\n")
+        guard lines.count == 2, lines[0] != lines[1], lines.allSatisfy({ accepts($0, protected: false) }) else {
+            return nil
+        }
+        return lines[1] + "\n" + lines[0]
+    }
+
+    package static func once(_ text: String, in value: String) -> Bool {
+        guard !text.isEmpty, let first = value.range(of: text, options: .literal) else { return false }
+        return value.range(of: text, options: [.literal, .backwards]) == first
+    }
+}
+
+package struct ParagraphInventory<Key: Hashable, Value: Equatable> {
+    package let values: [Key: Value]
+    package init(values: [Key: Value]) { self.values = values }
+
+    package func candidates(excluding excluded: Set<Key>) -> [Key] {
+        values.keys.filter { !excluded.contains($0) }
+    }
+
+    package func unchanged(except destination: Key, current: [Key: Value]) -> Bool {
+        current[destination] != nil && current.keys == values.keys &&
+            values.allSatisfy { $0.key == destination || current[$0.key] == $0.value }
+    }
+}
+
+@MainActor
+package struct ParagraphSource {
+    package let target: DesktopTarget
+    package let name: String
+    package let text: String
+
+    package var reorder: NSRange? = nil
+
+    package static func capture(_ target: DesktopTarget, reorder: Bool = false) -> Self? {
+        guard ["com.apple.Notes", "com.apple.TextEdit"].contains(target.bundle),
+              CapturePrivacyFilter().allowsWindow(bundleID: target.bundle),
+              AppleSignature.matches(pid: target.pid, bundle: target.bundle),
+              let window = target.window, DesktopTarget.foreground() == target,
+              !window.sensitive, window.bool(kAXModalAttribute) != true else { return nil }
+        let root = AXUIElementCreateApplication(target.pid)
+        guard AXUIElementSetMessagingTimeout(root, 0.08) == .success,
+              let field = root.element(kAXFocusedUIElementAttribute), field.editable,
+              field.string(kAXRoleAttribute) == kAXTextAreaRole, !field.protectedParagraphField,
+              field.element(kAXWindowAttribute) == window, let range = field.selectedRange,
+              range.location >= 0, range.length >= 0 else { return nil }
+        let text: String
+        if reorder {
+            guard target.bundle == "com.apple.TextEdit", let value = field.editorText,
+                  let swapped = ParagraphTransfer.swapping(in: value, selection: range) else { return nil }
+            text = swapped
+        } else if range.length > 0 {
+            guard range.length <= 4096, let selected = field.read(kAXSelectedTextAttribute) as? String,
+                  selected.utf16.count == range.length else { return nil }
+            text = selected
+        } else {
+            // Only a direct hit on the focused field can supply a pointed paragraph.
+            guard let point = CGEvent(source: nil)?.location else { return nil }
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),
+                    Float(point.x), Float(point.y), &hit) == .success, hit == field,
+                  let character = field.character(at: point), character.length > 0,
+                  let value = field.editorText, value.utf8.count <= 262144,
+                  Range(character, in: value) != nil else { return nil }
+            let string = value as NSString
+            text = string.substring(with: string.paragraphRange(for: character)).trimmingCharacters(in: .newlines)
+        }
+        let title = window.string(kAXTitleAttribute)
+        guard !field.protectedParagraphField, reorder || ParagraphTransfer.accepts(text, protected: false),
+              WindowCaptureScope.allowsText(title), field.selectedRange == range,
+              root.element(kAXFocusedUIElementAttribute) == field, DesktopTarget.foreground() == target else { return nil }
+        let app = target.bundle == "com.apple.Notes" ? "Notes" : "TextEdit"
+        return Self(target: target, name: title.isEmpty ? app : app + " · " + title, text: text, reorder: reorder ? range : nil)
+    }
+}
+
+/// The inventory keeps no neighboring editor values, only in-memory comparisons.
+@MainActor
+package struct ParagraphDocuments {
+    package struct Stamp: Equatable {
+        package let identity: EditDestination<AXUIElement>
+        let editor: AXUIElement
+        let digest: SHA256.Digest
+    }
+
+    package let inventory: ParagraphInventory<AXUIElement, Stamp>
+
+    package static func observe() -> Self? {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit")
+        guard apps.count <= 1, CapturePrivacyFilter().allowsWindow(bundleID: "com.apple.TextEdit") else { return nil }
+        var stamps = [AXUIElement: Stamp]()
+        if let app = apps.first {
+            guard AppleSignature.matches(pid: app.processIdentifier, bundle: "com.apple.TextEdit") else { return nil }
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            guard AXUIElementSetMessagingTimeout(root, 0.08) == .success,
+                  let windows = root.read(kAXWindowsAttribute) as? [AXUIElement], windows.count <= 12 else { return nil }
+            for window in windows where window.string(kAXSubroleAttribute) == kAXStandardWindowSubrole {
+                guard !window.sensitive, window.bool(kAXModalAttribute) != true,
+                      let children = window.read(kAXChildrenAttribute) as? [AXUIElement] else { return nil }
+                let fields = children.filter { $0.string(kAXRoleAttribute) == kAXScrollAreaRole }
+                    .flatMap { $0.read(kAXChildrenAttribute) as? [AXUIElement] ?? [] }
+                    .filter { $0.string(kAXRoleAttribute) == kAXTextAreaRole }
+                guard fields.count == 1, let field = fields.first, field.element(kAXWindowAttribute) == window,
+                      !field.protectedParagraphField, let value = field.editorText, value.utf8.count <= 262144 else { return nil }
+                let identity = EditDestination(pid: app.processIdentifier, window: window,
+                    title: window.string(kAXTitleAttribute), document: window.documentReference)
+                guard let name = identity.name, WindowCaptureScope.allowsText(name) else { return nil }
+                stamps[window] = Stamp(identity: identity, editor: field, digest: SHA256.hash(data: Data(value.utf8)))
+            }
+        }
+        return Self(inventory: .init(values: stamps))
+    }
+
+    package func verified(_ destination: Stamp, text: String) -> Bool {
+        let key = destination.identity.window
+        guard let after = Self.observe()?.inventory.values, inventory.unchanged(except: key, current: after),
+              let current = after[key], current.identity == destination.identity, current.editor == destination.editor,
+              !current.editor.protectedParagraphField, let value = current.editor.editorText,
+              SHA256.hash(data: Data(value.utf8)) == current.digest else { return false }
+        return ParagraphTransfer.once(text, in: value)
+    }
+}
+
+/// Installed for one executor call. The signed command carries a unique reference,
+/// never a string that can be interpreted as another instruction.
+@MainActor
+package struct ParagraphWrite {
+    let source: ParagraphSource
+    let destination: ParagraphDocuments.Stamp
+    let reference: String
+    let current: @MainActor () -> Bool
+    let begin: @MainActor () -> Bool
+
+    package init(source: ParagraphSource, destination: ParagraphDocuments.Stamp, reference: String,
+                 current: @escaping @MainActor () -> Bool, begin: @escaping @MainActor () -> Bool) {
+        self.source = source
+        self.destination = destination
+        self.reference = reference
+        self.current = current
+        self.begin = begin
+    }
+
+    func matches(field: AXUIElement, destination identity: EditDestination<AXUIElement>?, prior: String) -> Bool {
+        current() && !field.protectedParagraphField && destination.identity == identity && destination.editor == field &&
+            (source.reorder.map { field.selectedRange == $0 && ParagraphTransfer.swapping(in: prior, selection: $0) == source.text }
+                ?? (field.selectedRange?.length == 0)) &&
+            SHA256.hash(data: Data(prior.utf8)) == destination.digest &&
+            !prior.contains(source.text) && DesktopTarget.foreground()?.window == destination.identity.window
+    }
+}
+
+extension ParagraphDocuments.Stamp {
+    @MainActor package var selection: NSRange? { editor.selectedRange }
+
+    @MainActor package func isCurrent(_ range: NSRange) -> Bool {
+        guard let target = DesktopTarget.foreground(), target.pid == identity.pid,
+              target.window == identity.window, target.bundle == "com.apple.TextEdit",
+              AXUIElementCreateApplication(target.pid).element(kAXFocusedUIElementAttribute) == editor,
+              !editor.protectedParagraphField, let text = editor.editorText, SHA256.hash(data: Data(text.utf8)) == digest,
+              editor.selectedRange == range else { return false }
+        return true
+    }
+}
+
+private extension AXUIElement {
+    var protectedParagraphField: Bool {
+        AXTreeCrawler.isSecureField(role: string(kAXRoleAttribute), subrole: string(kAXSubroleAttribute),
+            title: string(kAXTitleAttribute), descriptionText: string(kAXDescriptionAttribute),
+            identifier: string(kAXIdentifierAttribute), placeholder: string(kAXPlaceholderValueAttribute))
+    }
+}

@@ -1,0 +1,115 @@
+import unittest
+import uuid
+
+from unittest.mock import AsyncMock
+
+from canopy_brain.instant import match_instant_command
+
+if __package__:
+    from .test_edit_review import APP, ReviewFixture
+else:
+    from test_edit_review import APP, ReviewFixture
+
+
+class ParagraphRouteTests(unittest.TestCase):
+    def test_only_fixed_operations(self):
+        reference = "canopy-selection-" + "a" * 24
+        request = "New TextEdit document with " + reference
+        route = match_instant_command(request)
+        self.assertIsNotNone(route)
+        self.assertEqual([command.kind.value for command in route.commands], ["open", "new_document", "type"])
+        self.assertEqual(route.commands[-1].args, {"text": reference, "expect": "new_document", "review": "required"})
+        self.assertIsNone(match_instant_command(request + " and send"))
+
+
+class ParagraphProtocolTests(ReviewFixture):
+    options = dict(mode="drive", drive_consent=True, confirmations=True,
+                   capabilities=["task.started", "capture.invalidation", "act.general.v1"])
+
+    async def test_signed_sequence(self):
+        self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
+        reference = "canopy-selection-" + "a" * 24
+        self.post("ax.elements", active_app="com.apple.Notes", elements=[], scope_id=str(uuid.uuid4()), scan_status="complete")
+        self.post("input.text.append", text="New TextEdit document with " + reference)
+        await self.read("task.started")
+        destination = str(uuid.uuid4())
+        for kind in ("open", "new_document", "type"):
+            action = (await self.read("action.execute")).data
+            self.assertEqual(action["kind"], kind)
+            self.assertTrue(action["action_proof"])
+            if kind == "type":
+                self.assertEqual(action["args"]["text"], reference)
+                self.assertEqual(action["args"].get("review"), "required", action["args"])
+            self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"],
+                      scope_id=str(uuid.uuid4()) if kind == "open" else destination, scan_status="complete")
+            self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX matched")
+        await self.status("completed")
+        self.assertEqual((await self.read("budget.update")).data["calls"], 0)
+        self.session.router.stream_plan.assert_not_awaited()
+
+    async def test_ordered_edit_after_clarification(self):
+        self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
+        for first, kind in (("scroll", "scroll"), ("select", "press")):
+            self.post("input.text.append", text=f"TextEdit {first} then bold selection")
+            await self.read("task.started")
+            for step in (kind, "menu"):
+                action = (await self.read("action.execute")).data
+                self.assertEqual(action["kind"], step)
+                self.assertEqual(action["args"].get("review"), "required", action["args"])
+                self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
+                self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX matched")
+            self.assertEqual(action["args"]["value"], "Font > Bold")
+            await self.status("completed")
+            await self.read("budget.update")
+        self.session.router.stream_plan.assert_not_awaited()
+
+    async def test_unverified_creation_never_advances_to_type(self):
+        self.post("ax.elements", active_app=APP, elements=[self.field], scope_id=str(uuid.uuid4()), scan_status="complete")
+        self.post("input.text.append", text="New TextEdit document with canopy-selection-" + "b" * 24)
+        await self.read("task.started")
+        for kind in ("open", "new_document"):
+            action = (await self.read("action.execute")).data
+            self.assertEqual(action["kind"], kind)
+            self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"],
+                      scope_id=str(uuid.uuid4()), scan_status="complete")
+            self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=kind == "open",
+                      dispatch_certainty="observed_effect" if kind == "open" else "dispatched", evidence="fixture")
+        outcome = await self.read("task.updated")
+        self.assertNotEqual(outcome.data["task"]["status"], "completed")
+
+    async def test_creation_cannot_reuse_existing_window_scope(self):
+        scope = str(uuid.uuid4())
+        self.post("ax.elements", active_app=APP, elements=[self.field], scope_id=scope, scan_status="complete")
+        self.post("input.text.append", text="New TextEdit document with canopy-selection-" + "c" * 24)
+        await self.read("task.started")
+        for kind in ("open", "new_document"):
+            action = (await self.read("action.execute")).data
+            self.assertEqual(action["kind"], kind)
+            self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"],
+                      scope_id=scope, scan_status="complete")
+            self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="fixture")
+        await self.status("stale")
+
+    async def test_bold_only_after_explicit_heading_choice(self):
+        self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
+        self.post("input.text.append", text="TextEdit bold selection")
+        await self.read("task.started")
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["kind"], "menu")
+        self.assertEqual(action["args"], {"target": "Format", "value": "Font > Bold", "review": "required"})
+        self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
+        self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX matched")
+        await self.status("completed")
+
+    async def test_redirect_uses_reviewed_reference_only(self):
+        reference = "canopy-selection-" + "x" * 24
+        self.post("input.text.append", text="type " + reference)
+        await self.read("task.started")
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["kind"], "type")
+        self.assertEqual(action["args"], {"text": reference, "review": "required"})
+        self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
+        self.post("action.result", cmd_id=action["cmd_id"], ok=False, verified=False,
+                  dispatch_certainty="possibly_sent", evidence="Lost receipt")
+        outcome = await self.read("task.updated")
+        self.assertNotEqual(outcome.data["task"]["status"], "completed")

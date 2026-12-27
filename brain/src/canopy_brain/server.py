@@ -1372,6 +1372,9 @@ class BrainSession:
             # A redirect changes the user's intent, including for controls that
             # would ordinarily run without a question. A later pause keeps this restriction.
             needs_review = task and (task.redirected or (
+                provider_name == "instant:local" and task.text in {
+                    "TextEdit select then bold selection", "TextEdit scroll then bold selection",
+                }) or (
                 task.resumed and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)))
             if repeated or needs_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
@@ -1655,6 +1658,31 @@ class BrainSession:
             return False
         self.pending_effect = None
         return True
+
+    async def _create_for_selection(self, task: TaskRecord, plan: InstantMatch, trace: dict) -> list[dict]:
+        # Ordinary plans stay in one scope. Launch and creation each end a
+        # single-step plan. Only a verified transition can start the next one.
+        results = []
+        app = "com.apple.TextEdit"
+        for command in plan.commands:
+            before = self.observation_id, self.scope_id, self.mode, self.target_app
+            if not self.scope_id or self.scan_status != "complete" or self.active_app not in (app, "com.apple.Notes"):
+                task.status, task.summary = "stale", "I couldn’t verify the window."
+                break
+            step = await self._execute_plan(task, [command], "instant:local", trace_context=trace)
+            results.extend(step)
+            if not step or not step[-1]["ok"] or command.kind == CommandKind.TYPE:
+                break
+            if (step[-1]["status"] != "verified" or step[-1].get("dispatch_certainty") != "observed_effect"
+                    or self.observation_id != before[0] + 1 or not self.scope_id or self.active_app != app
+                    or (self.mode, self.target_app) != before[2:] or self.scan_status != "complete"
+                    or self.observation_invalidated.is_set() or self.stopped or self.capture_held
+                    or self.scope_revoked or self.transient_layer or self.has_secure_control()
+                    or challenge_visible(self.elements)
+                    or (command.kind == CommandKind.NEW_DOCUMENT and self.scope_id == before[1])):
+                task.status, task.summary = "stale", "I couldn’t confirm the new TextEdit window."
+                break
+        return results
 
     async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
                             summary: str = "", *, routine_target: str | None = None,
@@ -1940,6 +1968,11 @@ class BrainSession:
                 task.status, task.summary = "blocked", "I did not open an app. Please name only the app you want opened."
                 return dict(task=task.to_dict(), route="instant", results=[], budget=self.budget.report())
         if instant is not None:
+            if instant.intent in {"paragraph", "paragraph_edit"} and (
+                    not self.general_act or self.mode != ExecutionMode.DRIVE or
+                    (instant.intent == "paragraph_edit" and self.active_app != "com.apple.TextEdit")):
+                task.status, task.summary = "blocked", "Use Act with TextEdit."
+                return dict(task=task.to_dict(), results=[])
             ctx = {
                 "goal_id": task_id,
                 "revision": entry_revision,
@@ -1949,7 +1982,10 @@ class BrainSession:
                 **({"speech_start_ns": speech_start_ns} if speech_start_ns is not None else {}),
             }
             async with without_app_notes():
-                results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
+                if instant.intent == "paragraph":
+                    results = await self._create_for_selection(task, instant, ctx)
+                else:
+                    results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
