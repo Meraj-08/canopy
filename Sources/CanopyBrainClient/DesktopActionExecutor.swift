@@ -650,16 +650,10 @@ public final class DesktopActionExecutor {
         return (button, point)
     }
 
-    private func hit(_ control: AXUIElement, point: CGPoint, includingDescendants: Bool = false) -> Bool {
+    private func hit(_ control: AXUIElement, point: CGPoint) -> Bool {
         var found: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y),
-                                               &found) == .success, let found else { return false }
-        if found == control { return true }
-        var foundPID: pid_t = 0
-        var controlPID: pid_t = 0
-        guard includingDescendants, AXUIElementGetPid(found, &foundPID) == .success,
-              AXUIElementGetPid(control, &controlPID) == .success, foundPID == controlPID else { return false }
-        return path(found, through: control, budget: .init(deadline: .now + .milliseconds(150))) != nil
+        return AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y),
+                                                &found) == .success && found == control
     }
 
     /// Drive write to a referenced control whose frame has not moved.
@@ -692,14 +686,13 @@ public final class DesktopActionExecutor {
     /// After approval and pacing, before input. A stale notice or a cover refuses with a fresh look.
     private func coverHold(
         _ element: AXUIElement, role: String, observed: [Double], kind: String,
-        mode: BrainExecutionMode, window: AXUIElement, includingDescendants: Bool = false
+        mode: BrainExecutionMode, window: AXUIElement
     ) -> DesktopResult? {
         let stale = applyPinnedStale()
         let raw = AXTreeCrawler.frameAttribute(element)
         let frame = raw ?? .zero
         let boundsChanged = ReferenceCovering.boundsChanged(observed: observed, current: raw)
-        let covered = !hit(element, point: CGPoint(x: frame.midX, y: frame.midY),
-                           includingDescendants: includingDescendants)
+        let covered = !hit(element, point: CGPoint(x: frame.midX, y: frame.midY))
         return ReferenceCovering.hold(
             stale: stale, drive: mode == .drive, kind: kind, role: role, frame: frame,
             windowFrame: AXTreeCrawler.frameAttribute(window), boundsChanged: boundsChanged,
@@ -2587,10 +2580,10 @@ public final class DesktopActionExecutor {
                         readGate.isConnected(to: self) && !hasSensitiveContent && generalConsent?() == true &&
                         context.grounded() && target.isActive
                 }, reviewState: mailReview, makeHold: { input, menuScope in
-                    adapter.makeHold(input, menuScope: menuScope) { element, role, frame, isList in
-                        self.coverHold(element, role: role, observed: frame, kind: action.kind,
-                                       mode: mode, window: window, includingDescendants: isList)
-                    }
+                    adapter.makeHold(input, menuScope: menuScope, takeStale: { self.applyPinnedStale() },
+                        contains: { list, hit in
+                            self.path(hit, through: list, budget: .init(deadline: .now + .milliseconds(150))) != nil
+                        })
                 })
             return await performMail(action, using: workflow, authority: authority, repeated: repeated)
         case .manipulation:
