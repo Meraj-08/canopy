@@ -12,7 +12,7 @@ package enum PointingReference: String, Sendable {
             switch $0 {
             case "that": .that
             case "this", "यह", "इसे", "इसको", "yeh", "ise", "isko": .thisOne
-            case "here", "यहाँ", "yahan": .moveItHere
+            case "here", "यहाँ", "यहां", "yahan", "yaha": .moveItHere
             default: nil
             }
         }
@@ -157,7 +157,7 @@ struct PointingHistory {
     }
 }
 
-private extension AXElementSnapshot {
+extension AXElementSnapshot {
     var pointingBounds: CGRect? {
         guard frame.count == 4, frame.allSatisfy(\.isFinite), frame[2] > 0, frame[3] > 0 else { return nil }
         return CGRect(x: frame[0], y: frame[1], width: frame[2], height: frame[3])
