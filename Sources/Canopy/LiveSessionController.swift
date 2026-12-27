@@ -63,6 +63,7 @@ final class LiveSessionController: ObservableObject {
     var historyQueryCalendar: Calendar?
     var historyQueryDay: HistoricalTaskQuery.Day?
     var localMemoryDisplay: AnyCancellable?
+    private var provenanceReloadObserver: AnyCancellable?
     let appNotes: AppNotes
     let reviewedVoice = VoiceSession()
     let voiceChoice: VoiceChoice
@@ -270,6 +271,7 @@ final class LiveSessionController: ObservableObject {
         historyQueryDay = nil
         localMemoryDisplay = nil
         restartRecoveryOffer = nil
+        answerProvenance = AnswerProvenance()
         backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
         continuity = nil
@@ -306,6 +308,7 @@ final class LiveSessionController: ObservableObject {
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
         continuity = nil
         guard admitRequest(goal) else { return false }
+        answerProvenance = AnswerProvenance()
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         taskView.requiresFollowUpReview = !liveVoice && draft.followUpReview != nil
         targetBundle = target?.bundle
@@ -712,6 +715,7 @@ final class LiveSessionController: ObservableObject {
     var observationWatch: Task<Void, Never>?
     @Published var nativeActionPending = false
     var handoffRunID = UUID()
+    var answerProvenance = AnswerProvenance()
     var handoffMode: BrainExecutionMode?
     var handoffTarget: String?
     var handoffSummary = ""
@@ -731,7 +735,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     func markAppNotesAttached(to turn: ConversationTurn?, appName: String) {
-        turn?.useAppNotes(for: appName)
+        turn?.useAppNotes(for: appName, revision: appNotes.revision)
         handoffUsesAppNotes = true
         handoffSummary = ""
         verifiedActions = []
@@ -866,6 +870,9 @@ final class LiveSessionController: ObservableObject {
                 self?.emergencyStop(reason: "Screen locked")
             }
         self.conversations.onSelectionChange = { [weak self] in self?.resetConversationContext() }
+        provenanceReloadObserver = self.conversations.didReplaceSelectionOnReload.sink { [weak self] in
+            self?.answerProvenance = AnswerProvenance()
+        }
         if !configuredPairs.isEmpty {
             do {
                 let port = try ensureGoalPort()
