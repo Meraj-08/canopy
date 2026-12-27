@@ -57,6 +57,20 @@ class RedirectTests(GeneralActFixture):
     async def test_polite_correction_binds_scope_before_planning(self):
         await self.assert_scoped_correction("Instead, please keep the latest five")
 
+    async def test_already_matched_placement_exposes_archive_without_sending_shortcut(self):
+        app = "com.apple.TextEdit"
+        goal = "move TextEdit left then " + GOAL.split(", ")[1] + " while keeping the newest 5"
+        saved = self.saved(goal, app)
+        placed = verified("AX placement already matched") | {"dispatch_certainty": "not_sent"}
+        self.outcomes = [(verified("Inspected"), [], app, 41), (placed, [], app, 41), (refused(), None)]
+        self.s.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ['move_window "TextEdit" left'], 1), ("local:fixture", ["press cmd+a"], 1)])
+        result = await self.s.resume_task(saved, "Resume")
+        self.assertEqual([step["done"] for step in result["task"]["steps"]], [True, False])
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "move_window"])
+        self.assertEqual(result["task"]["status"], "blocked")
+        self.assertIn("revised Mail scope", result["task"]["summary"])
+
     async def test_verified_focus_exposes_archive_and_blocks_generic_input(self):
         # Mail also forbids generic focus inside its own window. Exercise the
         # resume guard independently, before switching into the target app.
