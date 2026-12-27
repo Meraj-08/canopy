@@ -133,6 +133,8 @@ final class LiveSessionController: ObservableObject {
 
         static func classify(_ text: String, mode: BrainExecutionMode,
                              enabled: Bool = PipWatchIntent.isEnabled) -> Self? {
+            // Words in a quoted fact or note are data, never a Watch request.
+            guard MemoryMutation.parse(text) == nil else { return nil }
             switch PipWatchIntent.reviewed(text, enabled: true) {
             case .globalStop: return .stopAll
             case .stopWatching: return .stopWatch
@@ -668,7 +670,12 @@ final class LiveSessionController: ObservableObject {
     var connectedMode: BrainExecutionMode?
     var connectionAttempt: Task<Void, Error>?
     var generation = 0 {
-        didSet { memoryMutationPreview = nil }
+        didSet {
+            if let preview = memoryMutationPreview {
+                memoryMutationPreview = nil
+                clearLocalMemoryReply(matching: preview.message)
+            }
+        }
     }
     @Published var taskStarted = false
     var mediaGeneration = 0

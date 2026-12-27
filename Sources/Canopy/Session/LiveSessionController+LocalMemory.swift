@@ -52,6 +52,7 @@ extension LiveSessionController {
     /// Display only. Saving another turn would preserve copies after source deletion
     /// and make the next history search find its own answer.
     func showLocalMemoryReply(_ message: String) {
+        if let preview = memoryMutationPreview, preview.message != message { memoryMutationPreview = nil }
         activeEntryID = nil
         targetBundle = nil
         taskView = TaskView(state: .ended(.reply(message)))
@@ -61,10 +62,14 @@ extension LiveSessionController {
         localMemoryDisplay = changes.first().sink { [weak self] _ in
             guard let self else { return }
             self.memoryMutationPreview = nil
-            self.localMemoryDisplay = nil
-            if self.taskView.state == .ended(.reply(message)) { self.taskView = TaskView() }
-            if self.statusLine == message { self.statusLine = "Ready" }
-            if self.companion.statusText == message { self.companion.transition(to: .idle, text: "Ready") }
+            self.clearLocalMemoryReply(matching: message)
         }
+    }
+
+    func clearLocalMemoryReply(matching message: String) {
+        localMemoryDisplay = nil
+        if taskView.state == .ended(.reply(message)) { taskView = TaskView() }
+        if statusLine == message { statusLine = "Ready" }
+        if companion.statusText == message { companion.transition(to: .idle, text: "Ready") }
     }
 }

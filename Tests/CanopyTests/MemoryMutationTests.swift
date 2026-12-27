@@ -42,10 +42,67 @@ struct MemoryMutationTests {
                      "Confirm memory change", "Forget “one” in the other conversation"] {
             #expect(MemoryMutation.parse(text) == .invalid)
         }
+        #expect(!LiveSessionController.isLocalMemoryQuery("Replace the selected text with “I have a good memory”"))
         for text in ["Delete the last file", "Remember that I like green", "Show my tasks from today",
-                     "Change the font to blue", "Edit my document"] {
+                     "Change the font to blue", "Edit my document",
+                     "Replace the selected text with “I have a good memory”",
+                     "Change the heading to Saved facts", "Edit the file called “app notes”"] {
             #expect(MemoryMutation.parse(text) == nil)
         }
+    }
+
+    @Test func watchWordsInsideAppNoteStayOutOfHistory() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("history.json")
+        let store = ConversationStore(fileURL: file)
+        store.newConversation()
+        let before = try Data(contentsOf: file)
+        let bundle = "example.editor"
+        let target = try #require(DesktopTarget(pid: 100_001, bundle: bundle, window: AXUIElementCreateApplication(100_001)))
+        let session = controller(store, foreground: { target })
+        let note = "Export the mat layer first"
+        try session.appNotes.save(note, id: nil, bundle: bundle, name: "Editor")
+        try session.appNotes.setEnabled(true)
+        let command = "Forget app note “\(note)”"
+        for enabled in [true, false] {
+            #expect(LiveSessionController.WatchSubmission.classify(command, mode: .guide, enabled: enabled) == nil)
+        }
+        try #require(type(command, in: session))
+        let confirmation = try #require(session.memoryMutationPreview?.confirmation)
+        #expect(session.statusLine.contains(note) && session.statusLine.contains(confirmation))
+        #expect(session.appNotes.library?.notes.first?.text == note)
+        #expect(try Data(contentsOf: file) == before)
+        try #require(type(confirmation, in: session))
+        #expect(session.appNotes.library == nil)
+        #expect(try Data(contentsOf: file) == before)
+        #expect(store.search(note).isEmpty)
+    }
+
+    @Test func changingModeClearsOnlyTheInvalidatedPreview() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store)
+        try #require(type(edit, in: session))
+        let preview = try #require(session.memoryMutationPreview)
+        #expect(session.taskState == .ended(.reply(preview.message)))
+        session.selectMode(.drive)
+        #expect(session.memoryMutationPreview == nil && session.memoryMutationExpiry == nil)
+        #expect(session.taskState == .idle && session.localMemoryDisplay == nil)
+        #expect(!session.statusLine.contains(original) && !session.companion.statusText.contains(original))
+        session.selectMode(.guide)
+        #expect(!type(preview.confirmation, in: session))
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+
+        try #require(type(forget, in: session))
+        let newer = "A newer local answer"
+        session.showLocalMemoryReply(newer)
+        session.generation += 1
+        #expect(session.taskState == .ended(.reply(newer)))
+        #expect(session.statusLine == newer && session.companion.statusText == newer)
+        #expect(session.localMemoryDisplay != nil)
+        store.newConversation()
+        #expect(session.taskState == .idle)
     }
 
     @Test func typedPreviewCorrectionForgetAndReopen() throws {

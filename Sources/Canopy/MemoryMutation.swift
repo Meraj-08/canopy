@@ -28,9 +28,13 @@ enum MemoryMutation: Equatable {
         }
         if body.wholeMatch(of: #/cancel memory change[.!]?/#.ignoresCase()) != nil { return .cancel }
         let control = #/^(?:forget\b|(?:cancel|confirm)\s+(?:the\s+)?memory\b)/#.ignoresCase()
-        let mutation = #/^(?:delete|remove|erase|clear|correct|edit|update|change|replace)\b/#.ignoresCase()
-        let subject = #/\b(?:memor(?:y|ies)|facts?|app\s+notes?|what you remember)\b/#.ignoresCase()
-        guard body.contains(control) || (body.contains(mutation) && body.contains(subject)) else { return nil }
+        // Inspect the object of the verb, never words in an editor's replacement text.
+        let mutation = #/^(?:delete|remove|erase|clear|correct|edit|update|change|replace)\s+/#.ignoresCase()
+        let subject = #/^(?:(?:all|of|my|the|this|that|saved|remembered)\s+)*(?:memor(?:y|ies)|facts?|app\s+notes?|what you remember)\b/#.ignoresCase()
+        if !body.contains(control) {
+            guard let action = body.prefixMatch(of: mutation),
+                  body[action.range.upperBound...].prefixMatch(of: subject) != nil else { return nil }
+        }
         guard body.utf8.count <= 8_192, !body.contains(where: \.isNewline) else { return .invalid }
 
         // Match smart quotes from the editor as well as straight quotes.
