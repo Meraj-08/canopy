@@ -75,6 +75,8 @@ class AXDispatchClosureTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(trace, ["plan", "hold", "inspect", "plan"])
                     self.assertEqual(uploads, [b"authorized fixture", None])
                     self.assertEqual(outcome["task"]["status"], "handoff")
+                    if change == "modal":
+                        self.assertNotIn("Please inspect the current window", outcome["task"]["summary"])
                 self.assertEqual(outcome["task"]["commands_verified"], 0)
 
     async def test_tab_or_profile_swap_cannot_rebind_old_proposal(self):

@@ -86,6 +86,107 @@ struct TaskFollowUpTests {
         #expect(!live.submitDraft() && live.draft.text == "do it")
     }
 
+    @Test func pausedActOwnsResumeAliasesButStillRequiresCheckpointReview() throws {
+        let steps = try JSONDecoder().decode([TaskStep].self, from: Data(
+            #"[{"request":"Choose date","condition":"Date selected","done":false}]"#.utf8))
+        for phrase in ["Continue", "Keep going", "Resume the task", "  CoNtInUe!  "] {
+            let store = ConversationStore(inMemory: true)
+            let live = session(store) { nil }
+            live.selectMode(.drive)
+            let panel = PanelConnection(session: live, stopPending: false, mode: .act,
+                                        openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+            #expect(live.requiresLocalMemoryReply(phrase))
+            let token = UUID()
+            live.progressConversation = store.selectedID
+            live.taskSteps = steps
+            live.drivePause.hold(token, now: .now - .seconds(301))
+            try #require(live.showsTaskSteps)
+            #expect(!live.requiresLocalMemoryReply(phrase))
+            #expect(live.requiresLocalMemoryReply("Continue where we left off"))
+            _ = panel.perform(.correct("Continue where we left off"))
+            #expect(!live.drivePause.reviewing && live.pendingCorrection == nil)
+            for _ in 0..<2 {
+                live.draft.editorText.wrappedValue = phrase
+                _ = panel.perform(.correct(phrase))
+                #expect(live.drivePause.reviewing && live.pausedTask == token)
+                #expect(live.statusLine == "Review the remaining steps before continuing.")
+                #expect(!live.isRunning && live.grant == nil && live.currentTurn == nil)
+            }
+            let expired = UUID()
+            live.drivePause.hold(expired, now: .now - DrivePause.lifetime)
+            _ = panel.perform(.correct(phrase))
+            #expect(live.pausedTask == nil && live.drivePause.revoked.contains(expired))
+            #expect(live.requiresLocalMemoryReply(phrase) && !live.isRunning)
+        }
+    }
+
+    @Test func localHistoryAndCapabilityAnswersLeaveTheUserGoalForReview() throws {
+        let store = ConversationStore(inMemory: true, now: { now })
+        try add(store, "How do I open Notes?")
+        let window = try target()
+        var lookups = 0
+        let live = session(store) { lookups += 1; return window }
+        live.draft.editorText.wrappedValue = "What did we do today?"
+        try #require(live.submitDraft())
+        #expect(live.historyQueryDay != nil && live.statusLine.contains("How do I open Notes?"))
+        live.draft.editorText.wrappedValue = "How does memory work?"
+        try #require(live.submitDraft())
+        #expect(live.historyQueryDay == nil && live.statusLine.contains("locally on this Mac"))
+        #expect(lookups == 0 && live.currentTurn == nil)
+        live.draft.editorText.wrappedValue = "Do it"
+        #expect(!live.submitDraft() && live.draft.text == "Open Notes")
+        #expect(live.draft.followUpReview?.target == window && !live.isRunning && live.grant == nil)
+        #expect(store.selectedConversation?.entries.count == 1)
+    }
+
+    @Test func introductionUsesItsOwnRequestAndRestoresTheBoundProposal() throws {
+        let store = ConversationStore(inMemory: true, now: { now })
+        try add(store, "How do I open Notes?")
+        let window = try target()
+        let live = session(store) { window }
+        defer { live.emergencyStop() }
+        let runner = PanelTaskRunner(session: live, showPanel: {}, lastApp: { nil })
+        let draft = live.draft
+        draft.editorText.wrappedValue = "Do it"
+        try #require(!live.submitDraft() && draft.text == "Open Notes")
+        let review = try #require(draft.followUpReview)
+        let notice = draft.notice
+
+        #expect(!runner.submit(.init(text: "Open example.com", mode: .act)))
+        #expect(draft.text == "Open Notes" && draft.notice == notice && !live.isRunning)
+        #expect(draft.followUpReview?.expires == review.expires && draft.followUpReview?.target == window)
+        #expect(live.acceptsFollowUp(draft.text, target: window, mode: .dryRun, ordinarySubmission: true))
+
+        try #require(runner.submit(.init(text: "Open Safari", mode: .act)))
+        #expect(live.activeRequest == "Open Safari" && !live.taskView.requiresFollowUpReview)
+        #expect(draft.text == "Open Notes" && draft.notice == notice && !draft.isTypedSubmission(draft.text))
+        #expect(draft.followUpReview?.expires == review.expires && draft.followUpReview?.target == window)
+        live.finishTurn(.preview, summary: "Preview")
+        live.isRunning = false
+        // Restoring the draft cannot refresh its history binding after Safari.
+        #expect(!live.acceptsFollowUp(draft.text, target: window, mode: .dryRun, ordinarySubmission: true))
+        #expect(store.selectedConversation?.entries.map(\.goal) == ["How do I open Notes?", "Open Safari"])
+    }
+
+    @Test func rejectedIntroductionPreservesPendingMailCountEdit() throws {
+        var time = now.addingTimeInterval(-86400)
+        let store = ConversationStore(inMemory: true, now: { time })
+        try add(store, archive, "Mail Archive", at: time)
+        time = now
+        try add(store, search, "Mail Search", at: time)
+        let window = try target()
+        let live = session(store) { window }
+        let runner = PanelTaskRunner(session: live, showPanel: {}, lastApp: { nil })
+        live.draft.editorText.wrappedValue = followUp
+        try #require(!live.submitDraft() && live.draft.text == archive)
+        let review = try #require(live.draft.followUpReview)
+        live.draft.editorText.wrappedValue = "Keep the latest six"
+        #expect(!runner.submit(.init(text: "Open example.com", mode: .act)))
+        #expect(live.draft.editedFollowUp && !live.draft.isTypedSubmission(live.draft.text))
+        #expect(!live.submitDraft() && live.draft.text == String(archive.dropLast()) + "6")
+        #expect(live.draft.followUpReview?.expires == review.expires && !live.isRunning && live.grant == nil)
+    }
+
     @Test func explicitReplacementsReleaseTheReviewButEditsAndRetriesDoNot() throws {
         let replacement = "Scroll down"
         for source in ["transcript", "shortcut", "history", "command"] {
@@ -178,7 +279,7 @@ struct TaskFollowUpTests {
         let existing = try #require(live.backgroundSchedule.steps.first)
         let nextRoute = try #require(live.queueDestinations.first { $0.target == next })
         lookups = 0
-        for shorthand in ["Do it", "  Continue!  ", followUp] {
+        for shorthand in ["Do it", "  Continue!  ", followUp, "What did we do yesterday?", "How does memory work?"] {
             live.draft.editorText.wrappedValue = shorthand
             let revision = live.draft.revision
             live.queueDraft(nextRoute.id)

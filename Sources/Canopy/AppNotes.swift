@@ -68,6 +68,7 @@ final class AppNotes: ObservableObject {
         }
     }
 
+    let preferenceLearning = PreferenceLearning()
     @Published private(set) var library: Library?
     @Published private(set) var storageUnavailable = false
     /// Set by the notes task while a normal task is using notes. Nil otherwise.
@@ -85,12 +86,34 @@ final class AppNotes: ObservableObject {
     init(storage: any SecretStoring) {
         self.storage = storage
         do {
-            if let value = try storage.getSecret(for: account) {
-                library = try JSONDecoder().decode(Library.self, from: Data(value.utf8))
-            }
+            library = try readLibrary()
         } catch {
             storageUnavailable = true
         }
+    }
+
+    private func readLibrary() throws -> Library? {
+        try storage.getSecret(for: account).map { try JSONDecoder().decode(Library.self, from: Data($0.utf8)) }
+    }
+
+    func savePreference(_ reviewed: PreferenceLearning.Suggestion, in store: ConversationStore) throws {
+        guard preferenceLearning.suggestion(in: store, notes: self) == reviewed,
+              (try? store.taskRevision()) != nil else { throw Failure.unavailable }
+        // The revision pins the in-memory library. Another process can still
+        // replace or delete the persisted copy without changing that revision.
+        let persisted: Library?
+        do {
+            persisted = try readLibrary()
+        } catch {
+            storageUnavailable = true
+            updateLibrary(nil)
+            throw Failure.unavailable
+        }
+        guard persisted == library else {
+            updateLibrary(persisted)
+            throw Failure.unavailable
+        }
+        try save(reviewed.text, id: nil, bundle: reviewed.bundle, name: reviewed.name)
     }
 
     func save(_ text: String, id: UUID?, bundle: String, name: String) throws {
@@ -112,9 +135,10 @@ final class AppNotes: ObservableObject {
 
     /// After the saved notes were deleted in Settings.
     func reload() {
+        preferenceLearning.forget()
         revision = UUID()
         do {
-            library = try storage.getSecret(for: account).map { try JSONDecoder().decode(Library.self, from: Data($0.utf8)) }
+            library = try readLibrary()
             storageUnavailable = false
         } catch {
             library = nil
@@ -169,6 +193,7 @@ final class AppNotes: ObservableObject {
     }
 
     private func updateLibrary(_ next: Library?) {
+        preferenceLearning.forget()
         revision = UUID()
         library = next
         activeTaskRevocation?()
@@ -208,7 +233,7 @@ final class AppNotes: ObservableObject {
                            revision: revision, company: company)
     }
 
-    func sendTask(_ goal: String, on connection: BrainConnection, target: DesktopTarget?,
+    func sendTask(_ goal: String, on connection: BrainConnection, replyID: String? = nil, target: DesktopTarget?,
                   revision expectedRevision: UUID, providers: [String],
                   selection: (Review, Set<UUID>)?,
                   onlineAllowed: @escaping @MainActor (String) -> Bool,
@@ -223,7 +248,7 @@ final class AppNotes: ObservableObject {
             if expectedNotes {
                 taskNotice = "Your notes were not used for this task."
             }
-            try await connection.sendTextRequest(goal)
+            try await connection.sendTextRequest(goal, replyID: replyID)
         }
         guard let target, selection != nil || library?.normalTasksEnabled == true else {
             return try await sendWithoutNotes()

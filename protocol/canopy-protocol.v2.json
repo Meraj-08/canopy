@@ -36,6 +36,7 @@
     "permits.hmac",
     "undo.window",
     "task.started",
+    "assistant.partial.v1",
     "privacy.shield",
     "budget.guard",
     "capture.invalidation",
@@ -44,6 +45,24 @@
     "realtime.live.v1",
     "realtime.local.planner.v1"
   ],
+  "allOf": [{
+    "if": {"properties": {"type": {"const": "assistant.partial"}}},
+    "then": {
+      "description": "Negotiated assistant.partial.v1. Ephemeral cumulative text for input.text.append reply_id or the voice query UUID. Empty text withdraws it. Only task.updated completes the turn.",
+      "required": ["session"],
+      "properties": {
+        "session": {"type": "string", "minLength": 1},
+        "data": {
+          "type": "object", "additionalProperties": false, "required": ["id", "seq", "text"],
+          "properties": {
+            "id": {"type": "string", "format": "uuid"},
+            "seq": {"type": "integer", "minimum": 1, "maximum": 128},
+            "text": {"type": "string", "maxLength": 4000}
+          }
+        }
+      }
+    }
+  }],
   "x-client-errors": [
     "stale_target",
     "permit_invalid",
@@ -114,6 +133,7 @@
         "say",
         "task.started",
         "task.updated",
+        "assistant.partial",
         "task.activate",
         "task.dismiss",
         "task.finish",
