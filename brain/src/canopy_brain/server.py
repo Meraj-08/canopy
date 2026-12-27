@@ -24,8 +24,7 @@ from typing import Any
 import websockets
 
 from . import adaptive, lesson, manual_lessons, screen_reading
-from . import mail_workflow as mail
-from .redirect import revise_remaining
+from .redirect import mail_negation_refusal, revise_remaining
 from .app_hints import AppHints
 from .app_notes import (AppNotes, AppNotesRouter, AppNotesWindowChanged, WINDOW_CHANGED,
                         current_app_notes, read_app_notes, task_app_notes, without_app_notes)
@@ -41,7 +40,7 @@ from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseErr
 from .pointing import run_pointing
 from .decider import DecisionConfig, DecisionEngine, DecisionKind, direct_only
 from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
-from .goal_check import APP_NAMES, _clauses, field_assignments, normalize_app, receipt, task_steps
+from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt, task_steps
 from .guardrails import PromptInjectionGuard
 from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
 from .instant import InstantMatch, direct_request, match_instant_command, only_refuses_open
@@ -1809,23 +1808,22 @@ class BrainSession:
                     return blocked()
             else:
                 correction = re.fullmatch(
-                    r"(?P<cue>actually|instead|darasal|nahi|nahin|दरअसल|नहीं)(?:, *| +)(?P<goal>.+)",
+                    r"(?P<cue>actually|instead|darasal|no|nahi|nahin|दरअसल|नहीं)(?: *, *| +)(?P<goal>.+)",
                     raw_correction,
                     re.I,
                 )
                 if not correction:
                     return blocked()
                 change = revise_remaining(app, remaining, correction["goal"])
-                # Check the masked replacement after a keep edit expands to an archive goal.
-                negative = correction["cue"].casefold() in {"nahi", "nahin", "नहीं"}
-                if not change or (app == mail.APP and negative
-                                  and any(mail.requested_operation(part) for part in _clauses(change))):
+                if not change:
                     return blocked()
                 if match := re.fullmatch(rf"use ({day})", change, re.I):
                     change, n = re.subn(rf"\b{day}\b", match[1], remaining, flags=re.I)
                     if n != 1:
                         return blocked()
             goal = " then ".join([*done, change])
+        if mail_negation_refusal(goal, request):
+            return blocked()
         screened, redactions = self.privacy.scrub_request(goal)
         if redactions:
             return self.private_request_stop()
@@ -1918,6 +1916,8 @@ class BrainSession:
 
         if any(e.role == "CanopyPrivateWindow" for e in self.elements.values()):
             return dict(task=dict(status="blocked", resumable=False, summary=PRIVATE_WINDOW), results=[])
+        if refusal := mail_negation_refusal(scrubbed_text):
+            return dict(task=dict(status="blocked", resumable=False, summary=refusal), results=[])
 
         notes = current_app_notes.get()
         instant = routine = None

@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 
 from .commands import Command, CommandKind
-from .goal_check import TASK_PREFIX, _masked_goal, _QUOTED
+from .goal_check import TASK_PREFIX, _clauses, _masked_goal, _QUOTED
 from . import mail_workflow as mail
 
 MAIL = "com.apple.mail"
@@ -19,6 +19,21 @@ _ARCHIVE = re.compile(
     r'archive (?:all )?(?:messages|emails) matching "(?P<query>[^"]+)" '
     r'in "(?P<mailbox>[^"]+)" of account "(?P<account>[^"]+)"'
     r'(?: (?:then |while )?(?P<keep>keep(?:ing)? .+))?', re.I)
+_NEGATIVE = re.compile(
+    r"(?:^|(?<=[\s,;.!?।]))(?:no|nahi|nahin|नहीं|मत|mat|do not|not|never|don't|dont)(?=$|[\s,;.!?।]),?", re.I)
+
+
+def mail_negation_refusal(goal: str, correction: str = "") -> str | None:
+    """Check the complete request before a verified step can split off the cue."""
+    masked = _masked_goal(goal)
+    if not (_NEGATIVE.search(masked) or _NEGATIVE.search(_masked_goal(correction))):
+        return None
+    # Remove cues only for classification. Never dispatch the resulting text.
+    for clause in _clauses(_NEGATIVE.sub(" ", masked)):
+        part = _CORRECTION_PREFIX.sub("", clause)
+        if mail.requested_operation(part) or mail.requested_keep(part) is not None:
+            return mail.scope_refusal(masked)
+    return None
 
 
 def _count(text: str) -> int | None:
