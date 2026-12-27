@@ -351,3 +351,30 @@ extension ParagraphHandoffTests {
         #expect(draft.spokenRequest?.points == nil)
     }
 }
+
+extension ParagraphHandoffTests {
+    @MainActor @Test func formattingNoticeOnApprovalUsesOriginalRequestLanguage() throws {
+        let target = try #require(DesktopTarget(pid: 120001, bundle: "com.apple.Notes",
+                                               window: AXUIElementCreateApplication(120001)))
+        let request = ActionConfirmation(app: "TextEdit", title: "Type?", detail: "Draft",
+                                         reason: "Review the selected paragraph.", text: "Synthetic text")
+        let baseline = try #require(ApprovalCard.native(request))
+        for (goal, loss, unreadable) in [
+            ("Put this paragraph in a new document",
+             "Only plain text is copied. Formatting stays in the original.", "Formatting may not be copied."),
+            ("इस पैराग्राफ को नए दस्तावेज़ में डालो",
+             "सिर्फ़ सादा टेक्स्ट कॉपी होगा। फ़ॉर्मैटिंग मूल दस्तावेज़ में रहेगी।", "फ़ॉर्मैटिंग शायद कॉपी न हो।"),
+            ("Is paragraph ko naye document mein daalo",
+             "Sirf plain text copy hoga. Formatting original document mein rahegi.", "Formatting shayad copy na ho.")
+        ] {
+            for (formatting, expected) in [(ParagraphFormatting.loss, loss), (.unreadable, unreadable), (.plain, nil)] {
+                let source = ParagraphSource(target: target, name: "Notes", text: "Synthetic text", formatting: formatting)
+                let handoff = ParagraphHandoff(source: source, request: goal)
+                let card = try #require(ApprovalCard.native(request, notice: handoff.formattingNotice))
+                #expect(card.warnings == baseline.warnings + (expected.map { [$0] } ?? []))
+                #expect(card.details == baseline.details)
+                #expect(card.situation == baseline.situation)
+            }
+        }
+    }
+}

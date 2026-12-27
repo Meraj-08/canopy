@@ -88,9 +88,20 @@ package struct ParagraphSource {
     package let name: String
     package let text: String
 
-    package var reorder: NSRange? = nil
+    package let formatting: ParagraphFormatting
+    package var reorder: NSRange?
     // Verify the original editor in place, even when TextEdit has taken focus.
-    package var isCurrent: @MainActor () -> Bool = { false }
+    package var isCurrent: @MainActor () -> Bool
+
+    package init(target: DesktopTarget, name: String, text: String, formatting: ParagraphFormatting = .unreadable,
+                 reorder: NSRange? = nil, isCurrent: @escaping @MainActor () -> Bool = { false }) {
+        self.target = target
+        self.name = name
+        self.text = text
+        self.formatting = formatting
+        self.reorder = reorder
+        self.isCurrent = isCurrent
+    }
 
     package static func capture(_ target: DesktopTarget, reorder: Bool = false, cue: SpokenPoint? = nil,
                                 requireSelection: Bool = false) -> Self? {
@@ -118,15 +129,18 @@ package struct ParagraphSource {
                   range.length == 0 || NSLocationInRange(hit.location, range) else { return nil }
         }
         let text: String
+        let formattingStart: Int?
         var pointedDigest: SHA256.Digest?
         if reorder {
             guard target.bundle == "com.apple.TextEdit", let value = field.editorText,
                   let swapped = ParagraphTransfer.swapping(in: value, selection: range) else { return nil }
             text = swapped
+            formattingStart = nil
         } else if range.length > 0 {
             guard range.length <= 4096, let selected = field.read(kAXSelectedTextAttribute) as? String,
                   selected.utf16.count == range.length else { return nil }
             text = selected
+            formattingStart = range.location
         } else {
             // Only a direct hit on the focused field can supply a pointed paragraph.
             guard let point = cue?.point ?? CGEvent(source: nil)?.location else { return nil }
@@ -138,7 +152,9 @@ package struct ParagraphSource {
                   Range(character, in: value) != nil else { return nil }
             pointedDigest = SHA256.hash(data: Data(value.utf8))
             let string = value as NSString
-            text = string.substring(with: string.paragraphRange(for: character)).trimmingCharacters(in: .newlines)
+            let paragraph = string.paragraphRange(for: character)
+            text = string.substring(with: paragraph).trimmingCharacters(in: .newlines)
+            formattingStart = string.range(of: text, options: .literal, range: paragraph).location
         }
         let title = window.string(kAXTitleAttribute)
         guard cue.map({ $0.expires > .now }) ?? true,
@@ -146,8 +162,13 @@ package struct ParagraphSource {
               WindowCaptureScope.allowsText(title), field.selectedRange == range,
               root.element(kAXFocusedUIElementAttribute) == field, DesktopTarget.foreground() == target else { return nil }
         let app = target.bundle == "com.apple.Notes" ? "Notes" : "TextEdit"
+        // Keep only the notice state. The attributed text is never part of the write or its proof.
+        let formatting = ParagraphFormatting.assess(formattingStart.flatMap { start in
+            guard start != NSNotFound, text.utf16.count <= TextEditSelection.rangeLimit else { return nil }
+            return field.paragraphContents(text, at: start)
+        })
         return Self(target: target, name: title.isEmpty ? app : app + " · " + title, text: text,
-                    reorder: reorder ? range : nil) { [pointedDigest] in
+                    formatting: formatting, reorder: reorder ? range : nil) { [pointedDigest] in
             guard CapturePrivacyFilter().allowsWindow(bundleID: target.bundle),
                   AppleSignature.matches(pid: target.pid, bundle: target.bundle),
                   !window.sensitive, window.bool(kAXModalAttribute) != true,
@@ -470,13 +491,16 @@ extension ParagraphBold {
 }
 
 extension AXUIElement {
-    func paragraphContents(_ text: String) -> NSAttributedString? {
-        var span = CFRange(location: 0, length: text.utf16.count)
+    func paragraphContents(_ text: String, at location: Int = 0) -> NSAttributedString? {
+        let length = text.utf16.count
+        guard location <= Int.max - length else { return nil }
+        var span = CFRange(location: location, length: length)
         var value: CFTypeRef?
         guard let parameter = AXValueCreate(.cfRange, &span),
               AXUIElementCopyParameterizedAttributeValue(self, kAXAttributedStringForRangeParameterizedAttribute as CFString,
                                                         parameter, &value) == .success,
-              let result = value as? NSAttributedString, result.string.utf8.elementsEqual(text.utf8) else { return nil }
+              let result = value as? NSAttributedString, result.length == length,
+              result.string.utf8.elementsEqual(text.utf8) else { return nil }
         return result
     }
 }

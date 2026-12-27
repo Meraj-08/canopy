@@ -798,7 +798,8 @@ extension InterruptRedirectTests {
             take.revise(goal, origin: 0, segments: [.init(text: goal, start: 0.02, end: 0.10)])
             session.captureParagraph = { target, cue, selectionOnly in
                 guard !selectionOnly, target == source, cue?.point == point.point else { return nil }
-                return ParagraphSource(target: source, name: "Notes", text: "Open Mail", isCurrent: { true })
+                return ParagraphSource(target: source, name: "Notes", text: "Open Mail", formatting: .loss,
+                                       isCurrent: { true })
             }
             session.draft.reviewShortcut(goal, take: take)
             try #require(session.submitDraft())
@@ -806,6 +807,7 @@ extension InterruptRedirectTests {
             session.generation += 1
             session.paragraphCaret = { _ in NSRange(location: 0, length: 0) }
             var move = try #require(session.paragraph)
+            let notice = try #require(move.formattingNotice)
             #expect(move.remaining == ["open", "new_document", "type"])
             move.destination = old
             for (index, destination) in [other, third].enumerated() {
@@ -839,6 +841,7 @@ extension InterruptRedirectTests {
                 session.generation += 1
                 let next = try #require(session.paragraph)
                 #expect(next.destination == destination && next.remaining == ["type"])
+                #expect(next.formattingNotice == notice)
                 #expect(next.reference != move.reference && !next.wireRequest.contains(next.source.text))
                 #expect(!move.transfer.ready && !gate.commitWrite())
                 #expect(session.heldParagraph == nil && session.resumeLiveMicrophone)
