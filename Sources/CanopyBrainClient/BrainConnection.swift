@@ -51,6 +51,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case sessionCreated(sessionID: String)
     case statusUpdate(String)
     case assistantText(String)
+    case assistantPartial(AssistantPartial)
     case instantReply(String)
     case drawElement(revision: UUID, ref: Int, kind: String)
     /// Handwriting or a freehand stroke anchored to an observed element.
@@ -149,6 +150,10 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "session.created":
             let sid = (data["session_id"] as? String) ?? (obj["session"] as? String) ?? "unknown"
             return .sessionCreated(sessionID: sid)
+
+        case "assistant.partial":
+            guard let expectedSession, !expectedSession.isEmpty else { return nil }
+            return AssistantPartial(wire: data).map(Self.assistantPartial)
 
         case "status", "task.status", "assistant.text":
             let msg = (data["text"] as? String) ?? (data["message"] as? String) ?? ""
@@ -389,6 +394,7 @@ public actor BrainConnection {
     public private(set) var routeHandshake: BrainRouteHandshake?
     public private(set) var supportsPlannerSwitch = false
     package private(set) var supportsAppNotes = false
+    private var supportsReplyStream = false
     package private(set) var supportsGeneralActions = false
     package private(set) var supportsActionVision = false
     package private(set) var supportsLiveView = false
@@ -396,6 +402,7 @@ public actor BrainConnection {
     private var actionFeedback: (@MainActor @Sendable (BrainServerEvent) async -> Bool)?
     package private(set) var supportsContinuousVision = false
     private var receiveLoopTask: Task<Void, Never>?
+    private var transportClosed: (@MainActor @Sendable () -> Void)?
     private var voiceRefreshUnavailable = true
     private var voiceGate = VoiceGate.idle
 
@@ -540,6 +547,10 @@ public actor BrainConnection {
         if reportTaskStarts, ownerToken?.isEmpty == false,
            var features = payload["capabilities"] as? [String] {
             features.append("app.notes.v1")
+            if mode != .background, integrationMode != .externalAgentUsesCanopy,
+               BrainProcessManager.isValidOwnerToken(ownerToken), BrainProcessManager.isLoopbackHost(url.host ?? "") {
+                features.append(AssistantPartial.capability)
+            }
             payload["capabilities"] = features
         }
         if trackReservations, var features = payload["capabilities"] as? [String] {
@@ -654,6 +665,7 @@ public actor BrainConnection {
         let requestGeneral = requested.contains("act.general.v1")
         let requestVision = requested.contains(Self.continuousVision)
         let requestLive = requested.contains(LiveView.capability)
+        closeTransportHealth()
         state = .connecting
         let ws = session.webSocketTask(with: url)
         self.task = ws
@@ -728,6 +740,8 @@ public actor BrainConnection {
             supportsActionVision = supportsContinuousVision && capabilities.contains("vision.action.v1")
             supportsLiveView = live && supportsActionVision
             supportsPlannerSwitch = capabilities.contains("planner.model.switch")
+            supportsReplyStream = requested.contains(AssistantPartial.capability)
+                && capabilities.contains(AssistantPartial.capability)
             supportsAppNotes = ownerToken?.isEmpty == false && capabilities.contains("app.notes.v1")
             voiceRefreshUnavailable = !refreshVoice || !capabilities.contains("voice.observe") ||
                 !capabilities.contains("voice.route.v1")
@@ -746,6 +760,18 @@ public actor BrainConnection {
         let key = SymmetricKey(data: Data(token.utf8))
         let expected = HMAC<SHA256>.authenticationCode(for: payload, using: key)
         return !token.isEmpty && expected.map { String(format: "%02x", $0) }.joined() == proof
+    }
+
+    package func transportHealthPing(onClose: @escaping @MainActor @Sendable () -> Void) -> BrainTransportPing? {
+        guard state == .connected, let task else { return nil }
+        transportClosed = onClose
+        return task.healthPing
+    }
+
+    private func closeTransportHealth() {
+        guard let transportClosed else { return }
+        self.transportClosed = nil
+        Task { @MainActor in transportClosed() }
     }
 
     /// Streams decoded text & binary server events until the WebSocket disconnects.
@@ -772,6 +798,7 @@ public actor BrainConnection {
                         case .string(let text):
                             if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
                                 if case .sessionCreated = event { continue }
+                                if case .assistantPartial = event, !supportsReplyStream { continue }
                                 // The ordered event consumer is awaiting the native result.
                                 if supportsLiveView, let immediate {
                                     switch event {
@@ -813,8 +840,11 @@ public actor BrainConnection {
                             break
                         }
                     } catch {
-                        if self.task === ws { self.state = .disconnected }
                         authority?.revoke()
+                        if self.task === ws {
+                            self.state = .disconnected
+                            self.closeTransportHealth()
+                        }
                         continuation.yield(.disconnected)
                         continuation.finish()
                         return
@@ -878,8 +908,10 @@ public actor BrainConnection {
         try await sendEnvelope(type: "realtime.say", data: ["id": id, "text": text])
     }
 
-    public func sendTextRequest(_ text: String) async throws {
-        try await sendEnvelope(type: "input.text.append", data: ["text": text])
+    public func sendTextRequest(_ text: String, replyID: String? = nil) async throws {
+        var data = ["text": text]
+        if supportsReplyStream, let replyID { data["reply_id"] = replyID }
+        try await sendEnvelope(type: "input.text.append", data: data)
     }
 
     package func sendTextRequest(_ text: String, appNotesBundle: String, appNotes: [String],
@@ -1135,6 +1167,7 @@ public actor BrainConnection {
     /// uses the same live authority, so Stop remains effective between sockets.
     package func discardGeneralHandshake() throws {
         guard state == .connected, receiveLoopTask == nil, let task else { throw CancellationError() }
+        closeTransportHealth()
         task.cancel(with: .normalClosure, reason: nil)
         self.task = nil
         state = .stopped
@@ -1143,6 +1176,7 @@ public actor BrainConnection {
     public func stopAndDisconnect(preservingTask: Bool = false) async {
         voiceGate = .closed
         authority?.revoke()
+        closeTransportHealth()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
         if !preservingTask { try? await sendEnvelope(type: "task.dismiss", data: [:]) }

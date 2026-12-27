@@ -267,15 +267,21 @@ class TestIncrementalExecution(IncrementalFixture):
         self.post("task.dismiss")
         await self.status("stopped")
 
-    async def assert_scope_transition(self, line, kind, evidence, window, *, expected="handoff"):
+    def action_then_reply(self, line):
         async def chunks():
-            yield delta((line if len(self.requests) == 1 else 'say "Ready"') + "\n")
-            await asyncio.Future()
+            if len(self.requests) == 1:
+                yield delta(line + "\n")
+                await asyncio.Future()  # Actions still start before EOF.
+            else:
+                yield delta('say "Ready"\n')
+                yield b"data: [DONE]\n\n"
+        return chunks
 
+    async def assert_scope_transition(self, line, kind, evidence, window, *, expected="handoff"):
         tab = dict(self.field, role="AXTab", label="Appearance", value="false")
         self.post("ax.elements", active_app=APP, window_id=41, scope_id="1"*36, elements=[tab], screen_authorized=True,
                   sharing={"openai": {"text": True}})
-        await self.start(chunks)
+        await self.start(self.action_then_reply(line))
         cmd_id = await self.action(kind)
         self.post("ax.elements", active_app=APP, window_id=window, scope_id="2"*36,
                   elements=[dict(tab, ref=2, value="true")], cmd_id=cmd_id)
@@ -358,12 +364,8 @@ class TestIncrementalExecution(IncrementalFixture):
         self.assertTrue(self.closed.is_set())
 
     async def check_ax_refresh(self, first, window, expected):
-        async def chunks():
-            yield delta((first if len(self.requests) == 1 else 'say "Ready"') + "\n")
-            await asyncio.Future()
-
         self.post("ax.elements", active_app=APP, window_id=41, scope_id="1"*36, elements=[self.field])
-        await self.start(chunks)
+        await self.start(self.action_then_reply(first))
         inspect = first.startswith("wait")
         cmd_id = await self.action("inspect" if inspect else "focus")
         self.post("ax.elements", active_app=APP, window_id=window, scope_id="1"*36, elements=[self.field],
@@ -507,7 +509,10 @@ class DecisionFixture(IncrementalFixture):
             yield delta(line + "\n")
             if suffix:
                 yield delta("focus #2\n")
-            await asyncio.Future()
+            if line.startswith('say "'):
+                yield b"data: [DONE]\n\n"
+            else:
+                await asyncio.Future()
 
         self.session.decider.transport = httpx.MockTransport(respond)
         if batch:

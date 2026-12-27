@@ -28,6 +28,41 @@ struct HistoricalTaskQueryTests {
         #expect(sameDay.calendar.timeZone == zone.timeZone)
     }
 
+    @Test func lastNightRefinementKeepsOnlyPreviousLocalEvening() throws {
+        let now = instant("2026-12-27T10:00:00Z")
+        let zone = calendar("UTC")
+        let query = try #require(HistoricalTaskQuery("What did we do last night?"))
+        let night = try #require(query.day(now: now, calendar: zone))
+        #expect(night.interval.start == instant("2026-12-26T18:00:00Z"))
+        #expect(night.interval.end == instant("2026-12-27T00:00:00Z"))
+        let india = try #require(query.day(now: now, calendar: calendar("Asia/Kolkata")))
+        #expect(india.interval.start == instant("2026-12-26T12:30:00Z"))
+        #expect(india.interval.end == instant("2026-12-26T18:30:00Z"))
+
+        var time = now
+        let store = ConversationStore(inMemory: true, now: { time })
+        func save(_ iso: String, _ goal: String, _ target: String, _ status: ConversationEntry.Status) throws {
+            time = instant(iso)
+            let id = try #require(store.begin(goal: goal, target: target, mode: "drive"))
+            store.finish(id, status: status)
+        }
+        try save("2026-12-25T21:00:00Z", "Earlier night", "Mail", .completed)
+        try save("2026-12-26T09:00:00Z", "Morning", "Mail", .completed)
+        try save("2026-12-26T18:00:00Z", "Open drafts", "Mail", .blocked)
+        try save("2026-12-26T21:00:00Z", "Move files", "com.apple.finder", .completed)
+        try save("2026-12-26T21:15:00Z", "Archive messages", "com.apple.mail", .uncertain)
+        try save("2026-12-27T00:00:00Z", "Midnight", "Mail", .completed)
+        let broad = try #require(query.answer(for: night, in: store))
+        #expect(broad.matches.compactMap(\.goal) == ["Archive messages", "Move files", "Open drafts"])
+        let followUp = try #require(HistoricalTaskQuery("Specifically what did we do in Mail?"))
+        let sameNight = try #require(followUp.day(now: now, calendar: zone, previous: night))
+        let mail = try #require(followUp.answer(for: sameNight, in: store))
+        #expect(mail.matches.compactMap(\.goal) == ["Archive messages", "Open drafts"])
+        #expect(mail.matches.map(\.outcome) == [.uncertain, .blocked])
+        #expect(mail.message.contains("Unverified") && mail.message.contains("Couldn’t start"))
+        #expect(mail.message.contains("to midnight"))
+    }
+
     @Test func asksForOneDayOrOneRefinement() throws {
         let now = instant("2026-12-27T10:00:00Z")
         let zone = calendar("Asia/Kolkata")

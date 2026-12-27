@@ -513,7 +513,7 @@ struct PersistenceProbe {
             }
             guard let turn = ConversationTurn(store: conversationStore, requestID: UUID(),
                                                goal: "Create the first verified task",
-                                               target: "TextEdit", mode: .background) else {
+                                               target: "TextEdit", mode: .background, typed: true) else {
                 fail("clean install could not admit its first task")
             }
             turn.record(id: "first-task", kind: "set_value", verified: true, certainty: .observedEffect)
@@ -524,6 +524,7 @@ struct PersistenceProbe {
             guard reopened.storageError == nil,
                   let first = reopened.conversations.first?.entries.first,
                   first.goal == "Create the first verified task",
+                  reopened.selectedMemory.first?.entryID == first.id,
                   first.status == .completed,
                   first.reply == "Done.",
                   first.steps.first?.verification == .verified else {
@@ -544,7 +545,8 @@ struct PersistenceProbe {
             guard conversationStore.storageError == nil else {
                 fail("upgraded ConversationStore reported storageError: \(conversationStore.storageError ?? "")")
             }
-            guard conversationStore.conversations.count == 1,
+            guard conversationStore.selectedMemory.isEmpty,
+                  conversationStore.conversations.count == 1,
                   let entry = conversationStore.conversations.first?.entries.first,
                   entry.goal == "Open TextEdit, create a new blank document, and type Canopy test",
                   entry.status == .completed,
@@ -578,6 +580,7 @@ SWIFT
         "$REPO_ROOT/Sources/Canopy/Onboarding/OnboardingState.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationHistoryFile.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationStore.swift" \
+        "$REPO_ROOT/Sources/Canopy/ConversationMemory.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationTurn.swift" \
         "$PROBE_SRC" -o "$PROBE_BIN"
     PROBE_PREFIX="canopy.install.upgrade.probe.$$"

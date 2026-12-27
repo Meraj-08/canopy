@@ -66,7 +66,7 @@ struct PanelConnection {
         case .submit(let text):
             if mode != .watch { submitReviewed(text) }
         case .correct(let text):
-            if mode == .act, session.admitsLiveCorrections {
+            if mode == .act, session.admitsLiveCorrections, !session.requiresLocalMemoryReply(text) {
                 let correction = session.correctionControlAvailable(text) || session.asksLiveView(text) ? text : "Instead, " + text
                 submitReviewed(correction)
             }

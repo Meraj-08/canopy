@@ -232,6 +232,7 @@ extension LiveSessionController {
             }
         }
         let actionTarget = executor.observedTarget
+        let sensitiveBeforeAction = executor.hasSensitiveContent
         let learningScope = allowHints && localGoal && AppOperationHint(rawValue: action.kind) != nil
             ? hintScope(for: actionTarget, executor: executor) : nil
         executor.actionPace = paceForTarget(actionTarget)
@@ -254,16 +255,12 @@ extension LiveSessionController {
         let historyKind = TaskFollowUp.recordedKind(for: action, goal: localGoal ? activeRequest : nil,
                                                      verified: result.ok && result.verified && !result.partialChange &&
                                                         actionTarget?.bundle == "com.apple.mail")
-        guard correctionPhase == .idle else {
-            conversation?.record(id: action.id, kind: historyKind, verified: result.verified,
-                                 certainty: result.dispatchCertainty)
-            return
-        }
+        conversation?.record(id: action.id, kind: historyKind, verified: result.verified, certainty: result.dispatchCertainty)
+        guard correctionPhase == .idle else { return }
         dismissAgentCursorIfNotSent(result)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp
         let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)
-        conversation?.record(id: action.id, kind: historyKind, verified: result.verified, certainty: result.dispatchCertainty)
         if localGoal && handoffRunID == runID && generation == actionGeneration {
             if canKeepHandoffProgress { recordExecutedAction(action, result: result) }
             if !result.verified {
@@ -302,6 +299,9 @@ extension LiveSessionController {
         }
         if localGoal, !external, !conversations.isPrivate, !executor.hasSensitiveContent,
            let actionTarget, actionTarget == boundTarget, executor.observedTarget == actionTarget {
+            if !sensitiveBeforeAction, activeMode == .drive, !liveEnabled {
+                appNotes.preferenceLearning.observe(action, result: result, target: actionTarget, turn: conversation)
+            }
             if backgroundSchedule.running {
                 backgroundSchedule.record(result, for: action.id, in: actionTarget)
             }

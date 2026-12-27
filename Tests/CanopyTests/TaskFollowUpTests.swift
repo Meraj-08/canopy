@@ -86,6 +86,25 @@ struct TaskFollowUpTests {
         #expect(!live.submitDraft() && live.draft.text == "do it")
     }
 
+    @Test func localHistoryAndCapabilityAnswersLeaveTheUserGoalForReview() throws {
+        let store = ConversationStore(inMemory: true, now: { now })
+        try add(store, "How do I open Notes?")
+        let window = try target()
+        var lookups = 0
+        let live = session(store) { lookups += 1; return window }
+        live.draft.editorText.wrappedValue = "What did we do today?"
+        try #require(live.submitDraft())
+        #expect(live.historyQueryDay != nil && live.statusLine.contains("How do I open Notes?"))
+        live.draft.editorText.wrappedValue = "How does memory work?"
+        try #require(live.submitDraft())
+        #expect(live.historyQueryDay == nil && live.statusLine.contains("locally on this Mac"))
+        #expect(lookups == 0 && live.currentTurn == nil)
+        live.draft.editorText.wrappedValue = "Do it"
+        #expect(!live.submitDraft() && live.draft.text == "Open Notes")
+        #expect(live.draft.followUpReview?.target == window && !live.isRunning && live.grant == nil)
+        #expect(store.selectedConversation?.entries.count == 1)
+    }
+
     @Test func introductionUsesItsOwnRequestAndRestoresTheBoundProposal() throws {
         let store = ConversationStore(inMemory: true, now: { now })
         try add(store, "How do I open Notes?")
@@ -226,7 +245,7 @@ struct TaskFollowUpTests {
         let existing = try #require(live.backgroundSchedule.steps.first)
         let nextRoute = try #require(live.queueDestinations.first { $0.target == next })
         lookups = 0
-        for shorthand in ["Do it", "  Continue!  ", followUp] {
+        for shorthand in ["Do it", "  Continue!  ", followUp, "What did we do yesterday?", "How does memory work?"] {
             live.draft.editorText.wrappedValue = shorthand
             let revision = live.draft.revision
             live.queueDraft(nextRoute.id)

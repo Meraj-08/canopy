@@ -84,6 +84,7 @@ struct CanopyHUD: View {
     private var compactActivity: Bool { !expanded && canStop && activity != nil }
     private var voiceAvailable: Bool { !liveSession.isRunning && !liveSession.liveEnabled }
     private var sessionStatus: String? {
+        if let reply = liveSession.streamingReply { return reply }
         if liveSession.companion.state == .stopped && phase == .reviewing {
             return liveSession.statusLine
         }
@@ -175,15 +176,19 @@ struct CanopyHUD: View {
                 .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
+                HUDConnectionIndicator(health: liveSession.connectionHealth)
                 FittedPanel(maxSize: maximumExpandedSize) {
                     VStack(alignment: .leading, spacing: 5) {
+                        if let title = liveSession.hudTaskTitle { HUDTaskTitleView(title: title) }
                         WrittenHintPanel(session: liveSession, hints: liveSession.writtenHints)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if let transcript = draft.pendingTranscript { transcriptReview(transcript) }
                         composer
                         watchPanel.frame(maxWidth: .infinity, alignment: .leading)
                         if let sessionStatus {
-                            Text(sessionStatus)
+                            Text(verbatim: sessionStatus)
+                                .lineLimit(liveSession.streamingReply == nil ? nil : 5)
+                                .truncationMode(liveSession.streamingReply == nil ? .tail : .head)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -216,6 +221,7 @@ struct CanopyHUD: View {
                 }
             }
             if !expanded {
+                HUDConnectionIndicator(health: liveSession.connectionHealth)
                 watchPanel
                     .frame(maxWidth: 340)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
@@ -262,11 +268,13 @@ struct CanopyHUD: View {
                     Label(activity.title, systemImage: activity.icon)
                 }
             }
+            if let title = liveSession.hudTaskTitle { HUDTaskTitleView(title: title) }
             if let voiceStatus, voiceStatus != activity?.title {
                 detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
             }
             if let sessionStatus {
                 detailPill(sessionStatus, icon: nil)
+                    .truncationMode(liveSession.streamingReply == nil ? .tail : .head)
             }
         }
     }
@@ -278,7 +286,8 @@ struct CanopyHUD: View {
 
     private var cloudButton: some View {
         Button { expanded.toggle() } label: {
-            CanopyHUDCloud(activity: phase, animatesPoses: true)
+            CanopyHUDCloud(activity: phase, animatesPoses: true,
+                           liveMicrophoneLevel: liveMic ? liveSession.companion.audioLevel : nil)
                 .scaleEffect(editor.hovering && !reduceMotion ? 1.035 : 1)
                 // Keep the overlapping lip decorative so Stop receives the entire press.
                 .contentShape(CloudOutline().intersection(Rectangle().offset(x: 0, y: compactActivity ? -8 : 0)))
@@ -287,7 +296,7 @@ struct CanopyHUD: View {
         .buttonStyle(.plain)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: editor.hovering)
         .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
-        .accessibilityValue(phase == .microphone ? "Listening, sound detected" : activity?.title ?? "Ready")
+        .accessibilityValue(activity?.title ?? "Ready")
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
         .accessibilityAction(named: "Open Setup") { openSetup() }
         .accessibilityAction(named: "Hide Assistant", hide)

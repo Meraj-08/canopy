@@ -397,6 +397,7 @@ extension LiveSessionController {
 
     /// Returns false when the Brain could not be told, which ends the session.
     func retireObservation(on conn: BrainConnection) async -> Bool {
+        clearStreamingReply()
         frameProbe = nil
         overlayController.clearGuidance()
         pendingApproval = nil
