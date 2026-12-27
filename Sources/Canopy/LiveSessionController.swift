@@ -281,8 +281,8 @@ final class LiveSessionController: ObservableObject {
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
         guard admitRequest(goal) else { return false }
-        continuity = nil
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
+        continuity = nil
         targetBundle = target?.bundle
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
                                        target: targetBundle, mode: mode, liveVoice: liveVoice, transientReply: transientReply)

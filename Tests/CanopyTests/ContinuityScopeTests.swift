@@ -68,6 +68,16 @@ struct ContinuityScopeTests {
         live.isRunning = false
     }
 
+    @Test func unrelatedTurnClearsTheReferenceAtAdmission() throws {
+        let focus = Focus(), live = session(focus)
+        try source(live, focus: focus)
+        try #require(live.continuity != nil)
+        try #require(live.beginTurn(goal: "Explain the toolbar", target: focus.target, mode: .guide))
+        #expect(live.continuity == nil)
+        live.finishTurn(.completed, summary: "Toolbar")
+        #expect(live.continuity == nil)
+    }
+
     @Test(arguments: [true, false])
     func typedTransitionRetiresOldAuthorityAndStartsCleanTurn(mail: Bool) throws {
         let focus = Focus(), live = session(focus)
