@@ -1,71 +1,77 @@
-import pytest
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from canopy_brain.commands import CommandParseError, GENERAL_STEPS, parse_command
 from canopy_brain.safety import ExecutionMode, PermitIssuer, SafetyDecision, SafetyGate
 from canopy_brain.storage.journal import ActionJournal, JournalStatus, UnresolvedWrite
 
 
-@pytest.mark.parametrize("line", ["everyday", "everyday delete Trip", "everyday rename Trip",
-                                  "everyday trash Trip extra", 'everyday append ""', "everyday new_note extra",
-                                  "everyday append " + "a" * 1025, "everyday select " + "a" * 256])
-def test_invalid(line):
-    with pytest.raises(CommandParseError):
-        parse_command(line)
+class EverydayCommandTests(unittest.TestCase):
+    def test_invalid(self):
+        for line in ("everyday", "everyday delete Trip", "everyday rename Trip",
+                     "everyday trash Trip extra", 'everyday append ""', "everyday new_note extra",
+                     "everyday append " + "a" * 1025, "everyday select " + "a" * 256):
+            with self.subTest(line=line), self.assertRaises(CommandParseError):
+                parse_command(line)
 
+    def test_fields(self):
+        operations = {
+            "com.apple.Notes": ("new_note", "open Trip", "append Tea", "insert Tea", "heading",
+                                "bold", "checklist", "tick Tea"),
+            "com.apple.finder": ("select Trip", "rename Trip Plan", "new_folder Trip",
+                                 "move Trip Work", "copy Trip Work", "trash Trip"),
+        }
+        gate = SafetyGate(general=True, drive_consent=True)
+        issuer = PermitIssuer(secret=b"k" * 32)
+        for app, lines in operations.items():
+            other = "com.apple.Notes" if app == "com.apple.finder" else "com.apple.finder"
+            for op in lines:
+                with self.subTest(op=op):
+                    cmd = parse_command("everyday " + op)
+                    self.assertIn(cmd.kind, GENERAL_STEPS)
+                    self.assertEqual(cmd.args["operation"], op.split()[0])
 
-@pytest.mark.parametrize("op", ["new_note", "open Trip", "append Tea", "insert Tea", "heading",
-                               "bold", "checklist", "tick Tea", "select Trip", "rename Trip Plan",
-                               "new_folder Trip", "move Trip Work", "copy Trip Work", "trash Trip"])
-def test_fields(op):
-    cmd = parse_command("everyday " + op)
-    assert cmd.kind in GENERAL_STEPS and cmd.args["operation"] == op.split()[0]
-    finder = op.split()[0] in {"select", "rename", "new_folder", "move", "copy", "trash"}
-    app, other = "com.apple.finder", "com.apple.Notes"
-    if not finder:
-        app, other = other, app
-    gate = SafetyGate(general=True, drive_consent=True)
+                    def decision(bundle, mode=ExecutionMode.DRIVE):
+                        return gate.evaluate(cmd, mode=mode, active_app=bundle).decision
 
-    def decision(bundle, mode=ExecutionMode.DRIVE):
-        return gate.evaluate(cmd, mode=mode, active_app=bundle).decision
+                    self.assertEqual(decision(app), SafetyDecision.CONFIRM)
+                    self.assertEqual(decision(other), SafetyDecision.DENY)
+                    self.assertEqual(decision(app, ExecutionMode.BACKGROUND), SafetyDecision.DENY)
+                    permit = issuer.issue(session_id="s", cmd_id="c", target_app=app, frame_seq=0)
+                    wire = cmd.to_wire("c")
+                    proof = issuer.action_proof(wire, permit)
+                    for key in list(cmd.args):
+                        changed = dict(wire, args={**cmd.args, key: "different"})
+                        self.assertNotEqual(issuer.action_proof(changed, permit), proof)
+                        value = cmd.args.pop(key)
+                        self.assertEqual(decision(app), SafetyDecision.DENY)
+                        cmd.args[key] = value
+                    cmd.args["target"] = "unexpected"
+                    self.assertEqual(decision(app), SafetyDecision.DENY)
 
-    assert decision(app) == SafetyDecision.CONFIRM
-    assert decision(other) == decision(app, ExecutionMode.BACKGROUND) == SafetyDecision.DENY
-    issuer = PermitIssuer(secret=b"k" * 32)
-    permit = issuer.issue(session_id="s", cmd_id="c", target_app=app, frame_seq=0)
-    wire = cmd.to_wire("c")
-    proof = issuer.action_proof(wire, permit)
-    for key in list(cmd.args):
-        changed = dict(wire, args={**cmd.args, key: "different"})
-        assert issuer.action_proof(changed, permit) != proof
-        value = cmd.args.pop(key)
-        assert decision(app) == SafetyDecision.DENY
-        cmd.args[key] = value
-    cmd.args["target"] = "unexpected"
-    assert decision(app) == SafetyDecision.DENY
+    def test_separator_in_name_cannot_change_field_boundaries(self):
+        first = parse_command('everyday rename "a|new_name=b" "c"')
+        second = parse_command('everyday rename "a" "b|new_name=c"')
+        self.assertNotEqual(first.fingerprint, second.fingerprint)
 
-
-def test_separator_in_name_cannot_change_field_boundaries():
-    first = parse_command('everyday rename "a|new_name=b" "c"')
-    second = parse_command('everyday rename "a" "b|new_name=c"')
-    assert first.fingerprint != second.fingerprint
-
-
-@pytest.mark.parametrize("app,op", [("com.apple.finder", "trash"), ("com.apple.Notes", "append")])
-def test_overlap(tmp_path, app, op):
-    first = parse_command(f'everyday {op} "Trip"').fingerprint
-    assert first == parse_command(f"everyday {op} Trip").fingerprint
-    different = parse_command(f"everyday {op} Plan").fingerprint
-    assert first != different
-    journal = ActionJournal(tmp_path / "journal.sqlite")
-    try:
-        key = journal.record_intent(session_id="one", permit_id="p", command_kind="everyday",
-                                    target_app=app, surface=1, live_task="first", live_input=first)
-        assert journal.mark(key, JournalStatus.DISPATCHED, reason="accepted")
-        journal.check_overlap("two", app, "everyday", 1, "second", different)
-        with pytest.raises(UnresolvedWrite):
-            journal.check_overlap("two", app, "everyday", 2, "reworded", first)
-    finally:
-        journal.close()
+    def test_overlap(self):
+        for app, op in (("com.apple.finder", "trash"), ("com.apple.Notes", "append")):
+            with self.subTest(app=app), TemporaryDirectory() as directory:
+                first = parse_command(f'everyday {op} "Trip"').fingerprint
+                self.assertEqual(first, parse_command(f"everyday {op} Trip").fingerprint)
+                different = parse_command(f"everyday {op} Plan").fingerprint
+                self.assertNotEqual(first, different)
+                journal = ActionJournal(Path(directory) / "journal.sqlite")
+                try:
+                    key = journal.record_intent(session_id="one", permit_id="p", command_kind="everyday",
+                                                target_app=app, surface=1, live_task="first", live_input=first)
+                    self.assertTrue(journal.mark(key, JournalStatus.DISPATCHED, reason="accepted"))
+                    journal.check_overlap("two", app, "everyday", 1, "second", different)
+                    with self.assertRaises(UnresolvedWrite):
+                        journal.check_overlap("two", app, "everyday", 2, "reworded", first)
+                finally:
+                    journal.close()
 
 
 if __package__:
