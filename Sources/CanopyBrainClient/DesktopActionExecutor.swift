@@ -180,6 +180,7 @@ public final class DesktopActionExecutor {
     private var manipulationDestination: DesktopTarget?
     package var paragraphWrite: ParagraphWrite?
     package var paragraphBold = false
+    package var paragraphSelection: ReviewedParagraphSelection?
     private var approvedActionID: String?
     /// Tests only. The shared broker owns the user's real writer lock and journal.
     var isolatedBroker: ExecutionBroker?
@@ -4215,7 +4216,17 @@ public final class DesktopActionExecutor {
         guard !context.behind || command != nil else {
             return .refused("The shortcut changed. Nothing was sent.", refresh: true)
         }
-        let events = command == nil ? KeyDelivery.events(keys) : []
+        let movement = paragraphSelection
+        if let movement {
+            guard context.bundle == "com.apple.TextEdit", action.args.review == "required",
+                  raw == "option+shift+up", !context.repeated, command == nil, activeLayer == nil,
+                  let field, isObservedEditor(field), field.selectedRange == movement.current,
+                  movement.matches(field.editorText),
+                  field.accepts(kAXSelectedTextRangeAttribute) else {
+                return .refused("Check the TextEdit selection.")
+            }
+        }
+        let events = command == nil && movement == nil ? KeyDelivery.events(keys) : []
         guard let events else {
             return .refused("This shortcut does not match the current keyboard layout.", refresh: true)
         }
@@ -4289,9 +4300,12 @@ public final class DesktopActionExecutor {
         func selectionMatches() -> Bool {
             boundSelection.complete && boundSelection.matches(currentSelection(in: window))
         }
-        func reviewed() -> ActionRisk { boundSelection.review(risk()) }
+        func reviewed() -> ActionRisk {
+            let decision = boundSelection.review(risk())
+            return movement == nil ? decision : decision.raised(to: .ask("Select the previous paragraph in TextEdit?"))
+        }
         let stepRisk = reviewed()
-        let listCovered = !context.repeated && consumeListGrant(action: action, target: context.target,
+        let listCovered = movement == nil && !context.repeated && consumeListGrant(action: action, target: context.target,
                                                                 bundle: context.bundle, window: window,
                                                                 control: field, currentText: field?.editorText, risk: stepRisk)
         var opening = GeneralAction.WindowOpening<AXUIElement>(menuItem)
@@ -4319,6 +4333,7 @@ public final class DesktopActionExecutor {
                 let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
+            requireVerification: movement != nil,
             grounded: { opening.grounded(context.groundedWindows()) },
             openedWindow: { context.openedWindow(opening) },
             precommit: {
@@ -4335,11 +4350,25 @@ public final class DesktopActionExecutor {
             },
             write: {
                 opening.freezeBeforeWrite()
+                if let movement {
+                    var range = CFRange(location: movement.expected.location, length: movement.expected.length)
+                    guard let field, let value = AXValueCreate(.cfRange, &range),
+                          AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value) == .success
+                    else { return .unknown }
+                    movement.didWrite()
+                    return .delivered
+                }
                 if let command { return command.pressOnce() }
                 // Always release the key, even if Stop arrives in between.
                 for event in events { event.postToPid(context.target.processIdentifier) }
                 return .delivered
             }, effect: {
+                if let movement {
+                    guard let field, context.sameWindow(), context.owns(field),
+                          context.root.element(kAXFocusedUIElementAttribute) == field,
+                          movement.verified(field.selectedRange), movement.matches(field.editorText) else { return .none }
+                    return .verified("AX selection range matched without changing text")
+                }
                 if naming, madeFolder?.folder.isNamed == true { return .verified("The new folder has its name") }
                 if let expectedNewline, let field, context.owns(field), let now = field.editorText,
                    now.utf8.elementsEqual(expectedNewline.utf8) {

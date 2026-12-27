@@ -138,6 +138,7 @@ extension LiveSessionController {
         defer {
             executor.paragraphWrite = nil
             executor.paragraphBold = false
+            executor.paragraphSelection = nil
         }
         let runID = handoffRunID
         let conversation = currentTurn

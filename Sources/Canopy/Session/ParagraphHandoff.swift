@@ -315,7 +315,8 @@ final class ParagraphEdit {
         self.selection = range
     }
 
-    var current: Bool { document.isCurrent(selection) }
+    private var movement: ReviewedParagraphSelection?
+    var current: Bool { document.isCurrent(movement?.current ?? selection) }
 
     func accepts(_ action: DesktopAction, executor: DesktopActionExecutor) -> Bool {
         guard executor.generalActions, !executor.hasSensitiveContent, action.args.review == "required",
@@ -329,6 +330,11 @@ final class ParagraphEdit {
         case .movement:
             guard scroll ? action.kind == "scroll" && action.args.dy == 210 && action.args.dx == 0 :
                 action.kind == "press" && action.args.keys == "option+shift+up" else { return false }
+            if !scroll {
+                guard let step = document.previousParagraph(from: selection) else { return false }
+                movement = step
+                executor.paragraphSelection = step
+            }
             phase = .moving
         case .moving, .finished:
             return false
@@ -339,7 +345,9 @@ final class ParagraphEdit {
     func advance(_ result: DesktopResult) {
         guard phase == .moving, result.verified, result.ok, result.dispatchCertainty == .observedEffect,
               let range = document.selection, range.length > 0,
-              scroll ? range == selection : NSMaxRange(range) == selection.location else { return }
+              document.isCurrent(range),
+              scroll ? range == selection : movement?.verified(range) == true else { return }
+        movement = nil
         selection = range
         phase = .bold
     }

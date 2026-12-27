@@ -236,3 +236,42 @@ private extension AXUIElement {
             identifier: string(kAXIdentifierAttribute), placeholder: string(kAXPlaceholderValueAttribute))
     }
 }
+
+/// Consent stays bound to the original caret until AX accepts the range write.
+/// Only the exact predicted range may then pass readback and unlock Bold.
+@MainActor
+package final class ReviewedParagraphSelection {
+    private let digest: SHA256.Digest
+    let expected: NSRange
+    package private(set) var current: NSRange
+    private var written = false
+
+    init?(text: String, caret: NSRange) {
+        guard caret.length == 0,
+              let range = AXPresentationPolicy.selection(keys: "option+shift+up", value: text, current: caret),
+              range.length > 0, NSMaxRange(range) == caret.location else { return nil }
+        digest = SHA256.hash(data: Data(text.utf8))
+        current = caret
+        expected = range
+    }
+
+    func didWrite() {
+        current = expected
+        written = true
+    }
+
+    package func verified(_ range: NSRange?) -> Bool { written && range == expected }
+
+    func matches(_ text: String?) -> Bool {
+        guard let text else { return false }
+        return SHA256.hash(data: Data(text.utf8)) == digest
+    }
+}
+
+extension ParagraphDocuments.Stamp {
+    @MainActor package func previousParagraph(from caret: NSRange) -> ReviewedParagraphSelection? {
+        guard isCurrent(caret), let text = editor.editorText,
+              SHA256.hash(data: Data(text.utf8)) == digest else { return nil }
+        return ReviewedParagraphSelection(text: text, caret: caret)
+    }
+}

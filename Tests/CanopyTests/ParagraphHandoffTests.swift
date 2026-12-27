@@ -295,3 +295,23 @@ extension ParagraphHandoffTests {
         #expect(!retained.transfer.ready)
     }
 }
+
+extension ParagraphHandoffTests {
+    @MainActor @Test func reviewedSelectionRequiresExactReadback() throws {
+        let text = "First\nHeading\nBody"
+        let caret = NSRange(location: 14, length: 0)
+        let expected = NSRange(location: 6, length: 8)
+        let step = try #require(ReviewedParagraphSelection(text: text, caret: caret))
+        #expect(step.current == caret)
+        #expect(!step.verified(expected))
+        step.didWrite()
+        #expect(step.current == expected)
+        #expect(step.verified(expected))
+        #expect(step.matches(text))
+        #expect(!step.matches("First\nChanged\nBody"))
+        #expect(!step.verified(NSRange(location: 7, length: 7)))
+        #expect(!step.verified(caret))
+        #expect(ReviewedParagraphSelection(text: text, caret: expected) == nil)
+        #expect(ReviewedParagraphSelection(text: text, caret: NSRange(location: 0, length: 0)) == nil)
+    }
+}
