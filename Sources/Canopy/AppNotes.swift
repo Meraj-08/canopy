@@ -86,12 +86,34 @@ final class AppNotes: ObservableObject {
     init(storage: any SecretStoring) {
         self.storage = storage
         do {
-            if let value = try storage.getSecret(for: account) {
-                library = try JSONDecoder().decode(Library.self, from: Data(value.utf8))
-            }
+            library = try readLibrary()
         } catch {
             storageUnavailable = true
         }
+    }
+
+    private func readLibrary() throws -> Library? {
+        try storage.getSecret(for: account).map { try JSONDecoder().decode(Library.self, from: Data($0.utf8)) }
+    }
+
+    func savePreference(_ reviewed: PreferenceLearning.Suggestion, in store: ConversationStore) throws {
+        guard preferenceLearning.suggestion(in: store, notes: self) == reviewed,
+              (try? store.taskRevision()) != nil else { throw Failure.unavailable }
+        // The revision pins the in-memory library. Another process can still
+        // replace or delete the persisted copy without changing that revision.
+        let persisted: Library?
+        do {
+            persisted = try readLibrary()
+        } catch {
+            storageUnavailable = true
+            updateLibrary(nil)
+            throw Failure.unavailable
+        }
+        guard persisted == library else {
+            updateLibrary(persisted)
+            throw Failure.unavailable
+        }
+        try save(reviewed.text, id: nil, bundle: reviewed.bundle, name: reviewed.name)
     }
 
     func save(_ text: String, id: UUID?, bundle: String, name: String) throws {
@@ -116,7 +138,7 @@ final class AppNotes: ObservableObject {
         preferenceLearning.forget()
         revision = UUID()
         do {
-            library = try storage.getSecret(for: account).map { try JSONDecoder().decode(Library.self, from: Data($0.utf8)) }
+            library = try readLibrary()
             storageUnavailable = false
         } catch {
             library = nil

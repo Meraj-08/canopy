@@ -170,6 +170,70 @@ struct PreferenceLearningTests {
             try fixture.notes.savePreference(review, in: fixture.store)
         }
         #expect(fixture.store.failure == .changed && fixture.notes.library == nil)
+        fixture.store.reload()
+        #expect(fixture.store.selectedID == nil && !fixture.learning.enabled)
+        try fixture.complete()
+        try fixture.complete()
+        #expect(fixture.suggestion == nil)
+    }
+
+    @Test func reloadingAReplacementChatRequiresNewOptIn() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("history.json")
+        let fixture = PreferenceLearningTests(store: ConversationStore(fileURL: file))
+        let other = fixture.store.newConversation()
+        let replacement = try Data(contentsOf: file)
+        fixture.store.newConversation()
+        fixture.learning.setEnabled(true, in: fixture.store)
+        try fixture.complete()
+        try fixture.complete()
+        fixture.store.reload()
+        #expect(fixture.learning.enabled && fixture.suggestion != nil)
+        try ConversationHistoryFile(url: file).write(replacement)
+        fixture.store.reload()
+        #expect(fixture.store.selectedID == other && !fixture.learning.enabled)
+        try fixture.complete()
+        try fixture.complete()
+        #expect(fixture.suggestion == nil)
+        fixture.learning.setEnabled(true, in: fixture.store)
+        try fixture.complete()
+        #expect(fixture.suggestion == nil)
+        try fixture.complete()
+        #expect(fixture.suggestion != nil)
+    }
+
+    @Test(arguments: [true, false]) func staleReviewCannotOverwriteOrRestoreNotes(deleted: Bool) throws {
+        let bundle = "com.apple.TextEdit"
+        try notes.save("Original", id: nil, bundle: bundle, name: "TextEdit")
+        learning.setEnabled(true, in: store)
+        try complete()
+        try complete()
+        let review = try #require(suggestion)
+        let other = AppNotes(storage: storage)
+        let note = try #require(other.library?.notes.first)
+        if deleted {
+            try other.remove(note.id)
+        } else {
+            try other.save("Edited elsewhere", id: note.id, bundle: bundle, name: "TextEdit")
+        }
+        #expect(throws: AppNotes.Failure.unavailable) { try notes.savePreference(review, in: store) }
+        #expect(suggestion == nil && notes.library == other.library)
+        #expect(AppNotes(storage: storage).library == other.library)
+    }
+
+    @Test func unreadableLibraryInvalidatesReviewWithoutWriting() throws {
+        learning.setEnabled(true, in: store)
+        try complete()
+        try complete()
+        let review = try #require(suggestion)
+        try storage.setSecret("unreadable", for: "app-notes-v1")
+        #expect(throws: AppNotes.Failure.unavailable) { try notes.savePreference(review, in: store) }
+        #expect(notes.storageUnavailable && suggestion == nil)
+        #expect(try storage.getSecret(for: "app-notes-v1") == "unreadable")
+        try storage.deleteSecret(for: "app-notes-v1")
+        notes.reload()
+        #expect(suggestion == nil)
     }
 
     @Test func cannotExpandAutomaticSharingOrExceedAppNotesLimit() throws {

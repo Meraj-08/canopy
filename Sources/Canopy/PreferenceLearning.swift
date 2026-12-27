@@ -82,10 +82,23 @@ final class PreferenceLearning: ObservableObject {
     @Published private(set) var enabled = false
     @Published private var recent: [Evidence] = []
     private var attempt: Attempt?
+    private var recoveryObserver: AnyCancellable?
 
     func setEnabled(_ value: Bool, in store: ConversationStore) {
-        enabled = value && available(store)
-        if !enabled { forget() }
+        guard value, available(store) else {
+            disable()
+            return
+        }
+        recoveryObserver = store.didReplaceSelectionOnReload.sink { [weak self] in
+            self?.disable()
+        }
+        enabled = true
+    }
+
+    private func disable() {
+        recoveryObserver = nil
+        enabled = false
+        forget()
     }
 
     func forget() {
@@ -153,13 +166,5 @@ final class PreferenceLearning: ObservableObject {
     func decline(_ suggestion: Suggestion) {
         guard suggestion.entries == recent.map(\.entry) else { return }
         forget()
-    }
-}
-
-extension AppNotes {
-    func savePreference(_ reviewed: PreferenceLearning.Suggestion, in store: ConversationStore) throws {
-        guard preferenceLearning.suggestion(in: store, notes: self) == reviewed,
-              (try? store.taskRevision()) != nil else { throw Failure.unavailable }
-        try save(reviewed.text, id: nil, bundle: reviewed.bundle, name: reviewed.name)
     }
 }
