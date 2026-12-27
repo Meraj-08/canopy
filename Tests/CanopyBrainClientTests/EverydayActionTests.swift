@@ -405,3 +405,93 @@ extension EverydayActionTests {
         #expect(!fm.fileExists(atPath: work.appendingPathComponent("Trip").path))
     }
 }
+
+extension EverydayActionTests {
+    @Test func headingRequiresWholeParagraphButBoldDoesNot() {
+        var note = NoteState(folder: "Work", titles: ["Trip"], selected: "Trip",
+                             text: "Trip\nBuy Tea", range: NSRange(location: 9, length: 3),
+                             items: [:], fonts: [.init(name: "Regular", size: 12)])
+        #expect(!note.allows(.heading))
+        #expect(note.allows(.bold))
+        note.range = NSRange(location: 5, length: 7)
+        #expect(note.allows(.heading))
+    }
+
+    @Test func mismatchedTrashReceiptStopsAndCannotRetry() throws {
+        let home = try temporaryHome()
+        let root = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("Trip")
+        let wrong = root.appendingPathComponent("Wrong")
+        try Data("original".utf8).write(to: source)
+        try Data("other".utf8).write(to: wrong)
+        let view = FinderView(folder: root, rows: [source])
+        let plan = try FinderPlan(.trash("Trip"), view, home: home)
+        var attempts = 0
+        for _ in 0..<2 {
+            #expect(throws: EverydayFailure.self) {
+                try plan.apply(select: { _ in }, trash: { _ in attempts += 1; return wrong })
+            }
+        }
+        #expect(attempts == 1)
+        #expect(!plan.proves(FinderView(folder: root, rows: [])))
+    }
+
+    @Test(arguments: [EverydayIntent.rename("Trip", "Plan"), .copy("Trip", "Work"),
+                      .move("Trip", "Work"), .trash("Trip"), .folder("New")])
+    func parentSwapKeepsOriginalFileButBlocksWrite(intent: EverydayIntent) throws {
+        let fm = FileManager.default
+        let home = try temporaryHome()
+        let base = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: base) }
+        let root = base.appendingPathComponent("Project", isDirectory: true)
+        let work = root.appendingPathComponent("Work", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("Trip")
+        try Data("old".utf8).write(to: source)
+        let view = FinderView(folder: root, rows: [source, work])
+        let plan = try FinderPlan(intent, view, home: home)
+        let parent = plan.destination?.deletingLastPathComponent() ?? root
+        let old = base.appendingPathComponent("Old", isDirectory: true)
+        #expect(throws: Error.self) {
+            try plan.apply(select: { _ in }, trash: { Issue.record("Unexpected Trash call"); return $0 }, authorize: {
+                do {
+                    try fm.moveItem(at: parent, to: old)
+                    try fm.createDirectory(at: parent, withIntermediateDirectories: false)
+                    if parent.path == root.path {
+                        try fm.moveItem(at: old.appendingPathComponent("Trip"), to: source)
+                    }
+                    return true
+                } catch { Issue.record(error); return false }
+            })
+        }
+        #expect(try Data(contentsOf: source) == Data("old".utf8))
+        if let output = plan.destination {
+            #expect(!fm.fileExists(atPath: output.path))
+            #expect(!fm.fileExists(atPath: old.appendingPathComponent(output.lastPathComponent).path))
+        }
+    }
+
+    @Test(arguments: [EverydayIntent.copy("Trip", "Work"), .move("Trip", "Work")])
+    func destinationBecomesShared(intent: EverydayIntent) throws {
+        let fm = FileManager.default
+        let home = try temporaryHome()
+        let root = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let work = root.appendingPathComponent("Work", isDirectory: true)
+        let sync = root.appendingPathComponent("Sync", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("Trip")
+        try Data("original".utf8).write(to: source)
+        let view = FinderView(folder: root, rows: [source, work])
+        let plan = try FinderPlan(intent, view, home: home)
+        try fm.moveItem(at: work, to: sync)
+        try fm.createSymbolicLink(at: work, withDestinationURL: sync)
+        #expect(!plan.current(view))
+        #expect(throws: Error.self) { try plan.apply(select: { _ in }, trash: { $0 }) }
+        #expect(try fm.contentsOfDirectory(atPath: sync.path).isEmpty)
+        #expect(fm.fileExists(atPath: source.path))
+    }
+}

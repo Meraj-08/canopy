@@ -330,7 +330,7 @@ extension EverydayAccessibility {
         }
         let proof = intent.finder ? "Finder result verified." : "Notes result verified."
         var matched = false
-        return await GeneralAction.perform(action, authority: authority, risk: risk, pace: pace, sleep: sleep,
+        let result = await GeneralAction.perform(action, authority: authority, risk: risk, pace: pace, sleep: sleep,
             confirm: confirm(step), selectionReady: selectionReady,
             current: { grounded() && step.current() && current() }, recheck: { risk },
             requireVerification: true, grounded: grounded, precommit: { hold(step.control, role, frame) },
@@ -342,5 +342,9 @@ extension EverydayAccessibility {
                 matched = true
                 return .changed
             }, evidence: proof)
+        if case .trash = intent, result.dispatchCertainty == .possiblySent {
+            return .failure("Could not verify the move. Check the Trash before continuing.")
+        }
+        return result
     }
 }

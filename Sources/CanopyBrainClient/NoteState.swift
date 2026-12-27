@@ -28,6 +28,13 @@ struct NoteState: Equatable {
         guard titles.filter({ $0 == selected }).count == 1,
               text.components(separatedBy: "\n").first == selected,
               let r = Range(range, in: text) else { return false }
+        func wholeParagraph() -> Bool {
+            guard !r.isEmpty else { return false }
+            var start = 0, end = 0
+            (text as NSString).getParagraphStart(&start, end: nil, contentsEnd: &end,
+                                                 for: NSRange(location: range.location, length: 0))
+            return range.location == start && NSMaxRange(range) == end
+        }
         func distinctTitle(_ result: String) -> Bool {
             let title = result.components(separatedBy: "\n")[0]
             return title == selected || !titles.contains(title)
@@ -38,14 +45,9 @@ struct NoteState: Equatable {
             return !value.isEmpty && r.isEmpty && (text.isEmpty || range.location > selected.utf16.count) &&
                 distinctTitle(text.replacingCharacters(in: r, with: value))
         case .heading, .bold:
-            return !r.isEmpty && style != intent && !fonts.isEmpty &&
+            return !r.isEmpty && (intent != .heading || wholeParagraph()) && style != intent && !fonts.isEmpty &&
                 (intent != .bold || fonts.allSatisfy { !$0.bold })
-        case .checklist:
-            guard !r.isEmpty else { return false }
-            var start = 0, end = 0
-            (text as NSString).getParagraphStart(&start, end: nil, contentsEnd: &end,
-                                                 for: NSRange(location: range.location, length: 0))
-            return range.location == start && NSMaxRange(range) == end && items[String(text[r])] == nil
+        case .checklist: return wholeParagraph() && items[String(text[r])] == nil
         case .tick(let title): return !ActionRisk.disguised(title) && items[title] == false
         default: return false
         }

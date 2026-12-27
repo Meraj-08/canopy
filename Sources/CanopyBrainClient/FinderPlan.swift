@@ -37,6 +37,7 @@ final class FinderPlan {
     private let original: Identity
     private let parent: Identity
     private let target: Identity
+    private var trashAttempted = false
     private var receipt: (URL, Identity)?
     private static let unavailable = EverydayFailure("Choose a writable, downloaded file or folder in Finder.")
     private static let collision = EverydayFailure("That name already exists. Choose another name.")
@@ -61,6 +62,18 @@ final class FinderPlan {
         return facts
     }
 
+    private static func requirePrivateDirectory(_ directory: URL, home: URL) throws {
+        guard directory.path.hasPrefix(home.path + "/"), PrivatePlace.isPrivate(PrivatePlace.facts(directory, home: home)),
+              !["Applications", "Public", "Library"].contains(directory.pathComponents[home.pathComponents.count]) else {
+            throw EverydayFailure("Choose a private folder inside your home folder.")
+        }
+        var ancestor = directory
+        while ancestor.path.count > home.path.count {
+            guard !NSWorkspace.shared.isFilePackage(atPath: ancestor.path) else { throw Self.unavailable }
+            ancestor.deleteLastPathComponent()
+        }
+    }
+
     init(_ intent: EverydayIntent, _ view: FinderView, home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
         self.home = home
         self.intent = intent
@@ -68,15 +81,7 @@ final class FinderPlan {
         let root = view.folder
         guard Set(view.rows.map(\.path)).count == view.rows.count, root.isFileURL, root.path != "/", !root.pathComponents.contains(".Trash"),
               try Self.inspect(root).isDirectory == true, let parent = Identity(root) else { throw Self.unavailable }
-        guard root.path.hasPrefix(home.path + "/"), PrivatePlace.isPrivate(PrivatePlace.facts(root, home: home)),
-              !["Applications", "Public", "Library"].contains(root.pathComponents[home.pathComponents.count]) else {
-            throw EverydayFailure("Choose a private folder inside your home folder.")
-        }
-        var ancestor = root
-        while ancestor.path.count > home.path.count {
-            guard !NSWorkspace.shared.isFilePackage(atPath: ancestor.path) else { throw Self.unavailable }
-            ancestor.deleteLastPathComponent()
-        }
+        try Self.requirePrivateDirectory(root, home: home)
         self.parent = parent
         func resolve(_ name: String) throws -> URL {
             guard Self.valid(name) else { throw Self.unavailable }
@@ -110,8 +115,8 @@ final class FinderPlan {
         case .move(let name, let folder), .copy(let name, let folder):
             input = try resolve(name)
             let directory = try resolve(folder)
-            guard directory != input, try Self.inspect(directory).isDirectory == true,
-                  PrivatePlace.isPrivate(PrivatePlace.facts(directory, home: home)) else { throw Self.unavailable }
+            guard directory != input, try Self.inspect(directory).isDirectory == true else { throw Self.unavailable }
+            try Self.requirePrivateDirectory(directory, home: home)
             output = directory.appendingPathComponent(input.lastPathComponent)
             verb = intent == .move(name, folder) ? "Move" : "Copy"
         default: throw Self.unavailable
@@ -141,13 +146,7 @@ final class FinderPlan {
 
     func apply(select: (URL) throws -> Void, trash: (URL) throws -> URL, authorize: () -> Bool = { true }) throws {
         // Authorization reads the window and may block while the file or either folder changes.
-        guard receipt == nil, current(view) else { throw Self.unavailable }
-        if let move {
-            guard move.current, authorize(), Identity(view.folder) == parent else { throw Self.unavailable }
-            try move.perform()
-            receipt = (URL(fileURLWithPath: move.destination), original)
-            return
-        }
+        guard receipt == nil, !trashAttempted, current(view) else { throw Self.unavailable }
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
         let from = open(view.folder.path, flags)
         guard from >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -172,7 +171,11 @@ final class FinderPlan {
             result = source
         case .trash:
             try authorizeAndCheckEndpoints()
+            trashAttempted = true
             result = try trash(source)
+            guard Identity(result) == original else { throw EverydayFailure("Check the Trash before continuing.") }
+            receipt = (result, original)
+            return
         default:
             guard let destination else { throw Self.unavailable }
             let to = open(destination.deletingLastPathComponent().path, flags)
@@ -181,6 +184,11 @@ final class FinderPlan {
             guard fstat(to, &info) == 0, Identity(info) == target else { throw Self.unavailable }
             let name = destination.lastPathComponent
             try authorizeAndCheckEndpoints()
+            if let move {
+                try move.perform()
+                receipt = (destination, original)
+                return
+            }
             let status: Int32
             switch intent {
             case .folder: status = mkdirat(to, name, 0o755)
