@@ -82,10 +82,13 @@ struct CommandIntentParserTests {
             #expect(CommandIntentParser.parse(standalone) == .correction(standalone.precomposedStringWithCanonicalMapping))
             #expect(!CommandIntentParser.isMidTaskCorrection(standalone))
         }
-        // Explicit corrections (including those with quoted literal payloads) remain mid-task corrections.
-        for explicit in ["Actually, type \"Friday\" instead", "Wait, type \"stop\"",
-                         "wait use the other document", "दरअसल, \"शुक्रवार\" लिखो"] {
+        // Explicit mid-task correction leads (including those with quoted literal payloads) remain mid-task corrections,
+        // while wait/ruko/no, leads stay out of isMidTaskCorrection so idle TaskFollowUp flows still work.
+        for explicit in ["Actually, type \"Friday\" instead", "दरअसल, \"शुक्रवार\" लिखो"] {
             #expect(CommandIntentParser.isMidTaskCorrection(explicit))
+        }
+        for activeOnly in ["Wait, keep the latest five.", "Wait, type \"stop\"", "wait use the other document"] {
+            #expect(!CommandIntentParser.isMidTaskCorrection(activeOnly))
         }
     }
 

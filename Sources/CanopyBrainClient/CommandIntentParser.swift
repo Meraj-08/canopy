@@ -194,22 +194,22 @@ package enum CommandIntentParser {
         return matchesBareStop(normalized)
     }
 
-    /// Returns whether the text is an explicit mid-task correction (English, Hindi, or Hinglish).
-    /// Implicit replacement phrases like "Open another tab" or "use the other document" are
-    /// intentionally excluded here so idle standalone requests are not rejected by `submitCommand`;
-    /// they are still parsed as `.correction` by `parse(_:)` when a task is active or paused.
+    /// Returns whether the text is an explicit mid-task correction (English, Hindi, or Hinglish)
+    /// that uses a mid-task revision lead (`actually`, `instead`, `darasal`, `nahi`, `nahin`,
+    /// `balki`, `दरअसल`, `नहीं`, `बल्कि`, `इसके बजाय`, `इसकी जगह`).
+    /// `wait`/`ruko`/`no,`/`redirect` and implicit replacement phrases are intentionally excluded
+    /// here so idle flows (such as `TaskFollowUp` count edits like `"Wait, keep the latest five."`
+    /// and standalone requests like `"Open another tab"`) route identically to `main`; all of them
+    /// are still parsed as `.correction` by `parse(_:)` when a task is active or paused.
     package static func isMidTaskCorrection(_ raw: String) -> Bool {
         guard let original = validatedOriginal(raw), !isWrappedInQuotes(original) else { return false }
         let command = stripWakeWord(original)
         guard !command.isEmpty, !isWrappedInQuotes(command) else { return false }
         let normalized = normalizeForMatch(command)
         guard !isUnledQuotedOrMetaSpeech(original: command, normalized: normalized) else { return false }
-        if matchesExplicitCorrection(original: command, normalized: normalized,
-                                     includeImplicitReplacement: false) != nil {
-            return true
-        }
-        if case .correction = parseWaitOrRuko(original: command) { return true }
-        return false
+        return matchesExplicitCorrection(original: command, normalized: normalized,
+                                         includeNoComma: false,
+                                         includeImplicitReplacement: false) != nil
     }
 
     /// Returns whether the text starts with an explicit correction lead word (e.g. "actually", "instead", "darasal").
@@ -494,12 +494,13 @@ package enum CommandIntentParser {
     // MARK: - Explicit Mid-Task Corrections (Matched on Normalized, Sliced from Original)
 
     private static func matchesExplicitCorrection(original: String, normalized: String,
+                                                  includeNoComma: Bool = true,
                                                   includeImplicitReplacement: Bool = true) -> String? {
         let cleaned = normalized.trimmingCharacters(in: trailingPunctuation)
         guard !cleaned.isEmpty, !isNegatedStop(cleaned) else { return nil }
 
         // "no, <tail>" -> slice tail from original so LiveCorrectionCommand prefixes "Instead, "
-        if let noRange = original.range(of: #"^no\s*,\s*"#, options: [.regularExpression, .caseInsensitive]) {
+        if includeNoComma, let noRange = original.range(of: #"^no\s*,\s*"#, options: [.regularExpression, .caseInsensitive]) {
             let tail = String(original[noRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !tail.isEmpty { return tail }
         }

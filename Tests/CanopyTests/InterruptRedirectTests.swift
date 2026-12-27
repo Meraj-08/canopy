@@ -182,15 +182,15 @@ struct InterruptRedirectTests {
             .init(text: "Actually, type \"Friday\" instead", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"Friday\" instead")),
             .init(text: "Actually, type \"A  B\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"A  B\"")),
             .init(text: "Actually, type \"It’s ५\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Actually, type \"It’s ५\"")),
-            .init(text: "No, type \"Friday\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"Friday\"")),
+            .init(text: "No, type \"Friday\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"Friday\"")),
             .init(text: "Redirect: type \"Friday\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"Friday\"")),
-            .init(text: "Wait, type \"stop\"", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"stop\"")),
-            .init(text: "Wait, \"Friday\" type karo", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, \"Friday\" type karo")),
-            .init(text: "रुको, \"शुक्रवार\" लिखो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, \"शुक्रवार\" लिखो")),
+            .init(text: "Wait, type \"stop\"", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, type \"stop\"")),
+            .init(text: "Wait, \"Friday\" type karo", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, \"Friday\" type karo")),
+            .init(text: "रुको, \"शुक्रवार\" लिखो", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, \"शुक्रवार\" लिखो")),
             .init(text: "दरअसल, \"शुक्रवार\" लिखो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("दरअसल, \"शुक्रवार\" लिखो")),
-            .init(text: "wait use the other document", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, use the other document")),
+            .init(text: "wait use the other document", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, use the other document")),
             .init(text: "नहीं, दूसरा डॉक्यूमेंट यूज़ करो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("नहीं, दूसरा डॉक्यूमेंट यूज़ करो")),
-            .init(text: "रुको दूसरा डॉक्यूमेंट यूज़ करो", idleMidTaskCorrection: true, activeOrPausedControl: true, activeCommand: .revise("Instead, दूसरा डॉक्यूमेंट यूज़ करो")),
+            .init(text: "रुको दूसरा डॉक्यूमेंट यूज़ करो", idleMidTaskCorrection: false, activeOrPausedControl: true, activeCommand: .revise("Instead, दूसरा डॉक्यूमेंट यूज़ करो")),
         ]
 
         // 1. Idle state
