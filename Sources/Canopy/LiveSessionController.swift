@@ -258,6 +258,7 @@ final class LiveSessionController: ObservableObject {
     private func resetConversationContext() {
         historyQueryDay = nil
         localMemoryDisplay = nil
+        restartRecoveryOffer = nil
         backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
         progressID = nil
@@ -332,9 +333,13 @@ final class LiveSessionController: ObservableObject {
 
     @Published var isRunning: Bool = false {
         didSet {
-            if isRunning { writtenHints.cancel() } else { leavePlanOnly() }
+            if isRunning {
+                restartRecoveryOffer = nil
+                writtenHints.cancel()
+            } else { leavePlanOnly() }
         }
     }
+    @Published var restartRecoveryOffer: RestartRecoveryOffer?
     @Published var isLiveStreaming: Bool = false
     /// Act is `.drive` and Guide is `.guide`. `.dryRun` lasts for one request that only plans.
     @Published var activeMode: BrainExecutionMode

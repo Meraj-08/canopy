@@ -6,19 +6,26 @@ extension LiveSessionController {
     /// Only terminal, local requests belong here. A staged action must go through
     /// normal desktop admission on its next, explicit submission.
     static func isLocalMemoryQuery(_ text: String) -> Bool {
-        HistoricalTaskQuery(text) != nil || TaskFollowUp(text) != nil
+        HistoricalTaskQuery(text) != nil || TaskFollowUp(text) != nil || RestartRecoveryRequest(text) != nil
     }
 
     func requiresLocalMemoryReply(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         // An actual paused task owns Resume, including its review requirements.
         if pausedTask != nil, trimmed.lowercased() == "resume" { return false }
+        if let request = RestartRecoveryRequest(trimmed) {
+            return shouldOfferRestartRecovery(for: request) || TaskFollowUp(trimmed) != nil
+        }
         return Self.isLocalMemoryQuery(trimmed)
     }
 
     /// Ordered local handlers return nil to pass, true to consume or false to keep the draft.
     /// A local answer grants no task, observation, continuation or execution authority.
     func routeLocalMemoryQuery(_ text: String, mode: BrainExecutionMode, typed: Bool) -> Bool? {
+        if let handled = routeRestartRecoveryQuery(text, mode: mode, typed: typed) {
+            historyQueryDay = nil
+            return handled
+        }
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
         return routeTaskFollowUp(text, mode: mode, typed: typed)

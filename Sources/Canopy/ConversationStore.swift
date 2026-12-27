@@ -105,6 +105,8 @@ final class ConversationStore: ObservableObject {
     private var ownership: ReceiptArchive.Ownership?
     private var loadedRevision: Data?
     private var pendingResults = Set<UUID>()
+    private(set) var reopenedEntryIDs: Set<UUID> = []
+    var restartRecoveryTime: Date { now() }
     var unsavedFinish: Bool { !pendingResults.isEmpty }
     var ownsHistory: Bool { file == nil || ownership != nil }
     var recoveryFolder: URL? { recoveryArchive?.directoryURL }
@@ -121,6 +123,9 @@ final class ConversationStore: ObservableObject {
             recoveryArchive = ReceiptArchive(directory: folder.lastPathComponent == "Conversations" ? run : folder)
         } else { recoveryArchive = ReceiptArchive() }
         reload()
+        if file != nil, loadState == .readable, failure == nil {
+            reopenedEntryIDs = Set(saved.conversations.flatMap(\.entries).map(\.id))
+        }
     }
 
     /// Release at shutdown. Any later use requires a full reload under a new lease.

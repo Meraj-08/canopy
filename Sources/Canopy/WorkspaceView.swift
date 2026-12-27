@@ -519,6 +519,7 @@ private struct WorkspaceComposer: View {
             if !session.backgroundSchedule.steps.isEmpty {
                 backgroundQueue
             }
+            RestartRecoveryReview(session: session)
             if session.showsTaskSteps {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 5) {
