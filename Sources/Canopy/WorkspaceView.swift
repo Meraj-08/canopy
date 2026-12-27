@@ -17,6 +17,7 @@ final class GoalDraft: ObservableObject {
     var needsFollowUpWindow = false
     @Published var text = "" {
         didSet {
+            voiceHints.staged = nil
             revision = UUID()
             needsFollowUpWindow = false
             if text.isEmpty { followUpReview = nil }
@@ -30,7 +31,15 @@ final class GoalDraft: ObservableObject {
     private(set) var openLookup: Task<Void, Never>?
     @Published var notice = ""
 
-    @Published var pendingTranscript: String?
+    @Published var pendingTranscript: String? {
+        didSet { voiceHints.pending = nil }
+    }
+    let voiceHints = VoiceHintStore()
+    var voiceHint: VoiceHint? {
+        guard pendingTranscript == nil, reviewingVoice else { return nil }
+        return voiceHints.current()
+    }
+
     @Published var reviewingVoice = false
 
     /// A resolved alias replaces the draft for review. Only a further explicit
@@ -79,11 +88,14 @@ final class GoalDraft: ObservableObject {
     }
 
     func loadTranscript(_ transcript: String) {
+        let hint = pendingTranscript == transcript ? voiceHints.pending : nil
         load(transcript, voiceDerived: true)
+        voiceHints.staged = hint
         pendingTranscript = nil
     }
 
     func resetVoiceReview() {
+        voiceHints.stage(nil, pendingReview: false)
         pendingTranscript = nil
         reviewingVoice = false
     }
@@ -808,15 +820,16 @@ private struct WorkspaceComposer: View {
     }
 
     private func stageTranscript(_ text: String) {
-        if draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            useTranscript(text)
-        } else {
-            draft.pendingTranscript = text
-        }
+        draft.reviewShortcut(text, take: voice.deliveringTake)
+        if draft.pendingTranscript == nil { focusTranscript() }
     }
 
     private func useTranscript(_ text: String) {
         draft.loadTranscript(text)
+        focusTranscript()
+    }
+
+    private func focusTranscript() {
         presentation.voiceOpen = false
         focused.wrappedValue = true
     }

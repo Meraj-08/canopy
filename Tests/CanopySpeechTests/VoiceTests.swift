@@ -366,7 +366,7 @@ struct VoiceTests {
             languageCode: "hi",
             audioPath: "/tmp/partial.wav",
             outputPrefix: "/tmp/partial"
-        ) == ["-m", "/models/base.bin", "-l", "hi", "-f", "/tmp/partial.wav", "-otxt", "-of", "/tmp/partial", "-nt", "-np"])
+        ) == ["-m", "/models/base.bin", "-l", "hi", "-f", "/tmp/partial.wav", "-otxt", "-of", "/tmp/partial", "-oj", "-np"])
     }
 
     @Test func whisperPartialPreviewSnapshotPatchesWavSizesIncludingPaddingChunk() throws {
