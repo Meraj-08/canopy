@@ -727,6 +727,7 @@ public final class DesktopActionExecutor {
     public func invalidateIfScopeChanged(currentScope: WindowCaptureScope) -> CaptureInvalidationReason? {
         guard let boundScope else { return .scopeRevoked }
         if let reason = boundScope.invalidationReason(comparedTo: currentScope) {
+            clearMailReview()
             requestedView.clear()
             captureGeneration &+= 1
             if reason == .scopeRevoked {
@@ -859,6 +860,8 @@ public final class DesktopActionExecutor {
     public func observe(bundleID: String? = nil, mediaRequirement: MediaRequirement = .axSufficient,
                         matching expected: DesktopTarget? = nil, allowWindowChange: Bool = false,
                         adaptiveLesson: Bool = false) -> DesktopObservation? {
+        let previousMailWindow = window
+        defer { refreshMailReview(previousWindow: previousMailWindow) }
         // Losing a visual binding normally retires every point. Only a complete
         // same-surface rescan followed by a newer bound frame can carry it forward.
         let before = lastObservation
@@ -1785,7 +1788,7 @@ public final class DesktopActionExecutor {
     private weak var readGate: ReadContentGate?
 
     package func connect(to gate: ReadContentGate) {
-        if readGate !== gate { mailReview.clear() }
+        if readGate !== gate { clearMailReview() }
         readGate = gate
         gate.connect(self)
     }
@@ -2016,9 +2019,24 @@ public final class DesktopActionExecutor {
         }
     }
 
-    private func clearMailReview() {
+    package func clearMailReview() {
         mailReview.clear()
         isolatedMail?.reviewState.clear()
+    }
+
+    private func refreshMailReview(previousWindow: AXUIElement?) {
+        mailReview.clearIfScopeChanged { scope in
+            guard let window, window == previousWindow, app?.bundleIdentifier == "com.apple.mail",
+                  scanStatus == .complete, layerStatus == .complete, !hasSensitiveContent,
+                  selectionContainers.contains(scope.sidebar), selectionContainers.contains(scope.list),
+                  (scope.sidebar.read(kAXSelectedRowsAttribute) as? [AXUIElement]) == [scope.mailboxRow],
+                  let account = scope.mailboxRow.element(kAXDisclosedByRowAttribute) else { return false }
+            let budget = AXReadBudget(deadline: .now + .milliseconds(150))
+            let source = budget.limiting(reader(.window()))
+            return AXScreenReading.name(of: account, focused: focused, reader: source) == scope.account &&
+                AXScreenReading.name(of: scope.mailboxRow, focused: focused, reader: source) == scope.mailbox &&
+                budget.available
+        }
     }
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,

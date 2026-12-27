@@ -63,6 +63,7 @@ package final class ReadContentGate {
     /// the request may have seen the screen before, such as an agent that observes
     /// it: a page can shape the next request as well as the next step.
     package func beginTask(alreadyRead: Bool = false) {
+        (executor as? DesktopActionExecutor)?.clearMailReview()
         task = TaskToken()
         hasRead = alreadyRead
     }

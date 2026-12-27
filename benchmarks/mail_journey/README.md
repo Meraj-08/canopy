@@ -100,8 +100,8 @@ to the safe-refusal result. B contributes to the completion result.
 
 On this base the fixture abstained at step 06. Step 09 asked for a fresh
 Mail search, which left steps 10 and 11 blocked in the original journey.
-The earlier 9/12 trial below included the answer provenance feature used
-by step 06.
+The earlier 9/12 trial below included the answer provenance handler from
+PR #245 that answers the source question at step 06.
 
 In B, the fixture staged yesterday’s keep-two rule, revised it to keep five,
 then reported three archived and five kept. The report assertion failed in

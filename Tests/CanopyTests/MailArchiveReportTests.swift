@@ -53,7 +53,7 @@ struct MailArchiveReportTests {
             default: Issue.record("Unexpected Mail input")
             }
             return .delivered
-        }, selectionReady: { true }, current: { true }, grounded: { true })
+        }, selectionReady: { true }, current: { true }, grounded: { true }, reviewState: .init())
         func execute(_ action: DesktopAction) async throws -> DesktopResult {
             let revision = try #require(authority.activeRevision)
             let expiresAt = try #require(action.permit?.expiresAt)

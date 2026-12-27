@@ -109,12 +109,17 @@ struct MailWorkflow<Handle: Hashable> {
         case press(Handle)
     }
 
+    struct Scope: Equatable {
+        let account, mailbox: String
+        let sidebar, mailboxRow, list: Handle
+    }
+
     fileprivate struct ReviewedMail: Equatable {
         let grant: UUID
         let revision: UInt64
-        let account, mailbox, query: String
+        let scope: Scope
+        let query: String
         let keep: Int
-        let sidebar, mailboxRow, list: Handle
         // Ordered AX rows and their visible header and date. Row handles alone
         // can be reused after synchronization or by a virtualized list.
         let messages: [Message]
@@ -129,6 +134,11 @@ struct MailWorkflow<Handle: Hashable> {
             pending = nil
             expiry?.cancel()
             expiry = nil
+        }
+
+        func clearIfScopeChanged(_ matches: (Scope) -> Bool) {
+            guard let pending else { return }
+            if !matches(pending.mail.scope) { clear() }
         }
 
         fileprivate func take() -> ReviewedMail? {
@@ -154,7 +164,7 @@ struct MailWorkflow<Handle: Hashable> {
     let selectionReady: () -> Bool
     let current: () -> Bool
     let grounded: () -> Bool
-    var reviewState = ReviewState()
+    let reviewState: ReviewState
 
     func run(_ action: DesktopAction, grant: UUID, authority: LiveExecutionAuthority, repeated: Bool,
              pace: CursorSpeedPreset, sleep: (Duration) async throws -> Void,
@@ -243,9 +253,10 @@ struct MailWorkflow<Handle: Hashable> {
             verified = { $0.target == target && $0.mailboxRow == target &&
                 $0.mailbox == request.query && $0.account == "Smart Mailboxes" }
         case .prepare, .archive:
-            let binding = ReviewedMail(grant: grant, revision: revision, account: request.account,
-                mailbox: request.mailbox, query: request.query, keep: request.keep, sidebar: before.sidebar,
-                mailboxRow: before.mailboxRow, list: before.list, messages: before.messages)
+            let mailScope = Scope(account: before.account, mailbox: before.mailbox, sidebar: before.sidebar,
+                                  mailboxRow: before.mailboxRow, list: before.list)
+            let binding = ReviewedMail(grant: grant, revision: revision, scope: mailScope,
+                query: request.query, keep: request.keep, messages: before.messages)
             let identities = matches.compactMap(\.identity)
             guard identities.count == matches.count else {
                 return .refused("Mail needs a readable received date for each match. Review the message list again.")

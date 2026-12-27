@@ -44,7 +44,7 @@ final class SyntheticMail {
         }
         executor.isolatedMail = Workflow(snapshot: { [unowned self] in snapshot($0) },
             write: { [unowned self] in write($0) }, selectionReady: { [unowned self] in ready },
-            current: { true }, grounded: { true })
+            current: { true }, grounded: { true }, reviewState: .init())
     }
 
     deinit { try? FileManager.default.removeItem(at: folder) }
@@ -105,6 +105,18 @@ final class SyntheticMail {
 
 @MainActor
 struct MailWorkflowTests {
+    @Test func startingANewReadTaskDiscardsTheMailReview() async throws {
+        let app = try SyntheticMail()
+        let gate = ReadContentGate()
+        app.executor.connect(to: gate)
+        try #require(await app.execute("prepare", keep: 5).verified)
+
+        gate.beginTask()
+        let result = try await app.execute("archive", keep: 5)
+        #expect(!result.ok && result.dispatchCertainty == .notSent)
+        #expect(app.archived.isEmpty && app.writes == [.select(30, [2, 3, 1])])
+    }
+
     @Test func sameCountSwapRequiresFreshReview() async throws {
         let app = try SyntheticMail()
         #expect(try await app.execute("prepare", keep: 5).verified)
