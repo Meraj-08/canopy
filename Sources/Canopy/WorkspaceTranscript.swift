@@ -319,12 +319,26 @@ private struct WorkspaceReceipt: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
+            if let note = entry.taskNote {
+                Label {
+                    Text(verbatim: note.summary).textSelection(.enabled)
+                    Text(note.updatedAt, format: .dateTime.month().day().hour().minute())
+                        .foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: "note.text")
+                }
+                .font(.callout)
+            }
             ForEach(entry.steps, id: \.id) { step in
                 VStack(alignment: .leading, spacing: 3) {
                     Label(step.verification.workspaceLabel, systemImage: step.verification.workspaceIcon)
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(step.verification == .uncertain ? Color.orange : Color.primary.opacity(0.8))
                     Text(verbatim: step.displaySummary).font(.callout).textSelection(.enabled)
+                    if let review = step.taskProgress?.review {
+                        Text("\(review.decision.rawValue) · \(review.timestamp, format: .dateTime.hour().minute())")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             if let receiptID = entry.receiptID {

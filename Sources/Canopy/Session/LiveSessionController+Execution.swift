@@ -9,10 +9,11 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
-    func checkEditDestination(_ executor: DesktopActionExecutor) -> Bool {
+    func checkEditDestination(_ executor: DesktopActionExecutor, beforeStop: () -> Void = {}) -> Bool {
         guard activeMode == .drive, !external else { return true }
         guard editReviews.document.matches(entry: currentTurn?.entryID, current: executor.editDestination),
               let target = executor.observedTarget, worksBehind || foreground() == target else {
+            beforeStop()
             emergencyStop(reason: "Pip stopped because the original document changed or closed. Focus the document you want and start a new request.")
             return false
         }
@@ -129,7 +130,7 @@ extension LiveSessionController {
         let gate = authority
         let revision = gate?.activeRevision
         pendingApproval = nil
-        conversation?.pending(id: action.id, review: false)
+        conversation?.pending(id: action.id, review: false, kind: action.kind)
         let localGoal = !external && !lastGoalText.isEmpty
         let superseded = visualPlanSuperseded(action)
         guard superseded || validateVisualPlan() else { return }
@@ -187,6 +188,7 @@ extension LiveSessionController {
                 }) {
                     executor.gestureConsent?() == true
                 }
+                conversation?.recordReview(id: action.id, decision: approved ? .approved : .notApproved)
                 if approved { self.showAgentCursor(for: action) }
                 return approved
             }
@@ -227,6 +229,7 @@ extension LiveSessionController {
                 }) {
                     executor.generalConsent?() == true && valid()
                 }
+                conversation.recordReview(id: action.id, decision: approved ? .approved : .notApproved)
                 if approved && !manipulationPointer { self.showAgentCursor(for: action) }
                 return approved
             }
@@ -252,16 +255,12 @@ extension LiveSessionController {
         }
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate else { return }
-        guard correctionPhase == .idle else {
-            conversation?.record(id: action.id, kind: action.kind, verified: result.verified,
-                                 certainty: result.dispatchCertainty)
-            return
-        }
+        conversation?.record(id: action.id, kind: action.kind, result: result)
+        guard correctionPhase == .idle else { return }
         dismissAgentCursorIfNotSent(result)
         let completed = Date().timeIntervalSince1970
         let lastWrite = gate?.lastWriteTimestamp
         let cutoff = lastWrite == previousWrite ? completed : (lastWrite ?? completed)
-        conversation?.record(id: action.id, kind: action.kind, verified: result.verified, certainty: result.dispatchCertainty)
         if localGoal && handoffRunID == runID && generation == actionGeneration {
             if canKeepHandoffProgress { recordExecutedAction(action, result: result) }
             if !result.verified {

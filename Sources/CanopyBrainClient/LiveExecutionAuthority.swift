@@ -137,7 +137,7 @@ public final class LiveExecutionAuthority: Sendable {
             }
         case .taskPausing:
             pauseForCorrection()
-        case .disconnected, .liveState, .voiceUnavailable:
+        case .disconnected, .liveState, .voiceUnavailable, .terminalBudget:
             revoke()
         case .taskUpdated("stopped", _):
             let now = ContinuousClock.now

@@ -59,3 +59,15 @@ struct EditReviewAdmission {
         pending = nil
     }
 }
+
+extension EditReviewAdmission.Decision {
+    @MainActor
+    func record(in turn: ConversationTurn?, commandID: String, revalidated: Bool) {
+        let outcome: TaskProgressNote.Review.Decision = switch self {
+        case .approve: revalidated ? .approved : .invalidated
+        case .decline: .notApproved
+        case .expired: .expired
+        }
+        turn?.recordReview(id: commandID, decision: outcome)
+    }
+}

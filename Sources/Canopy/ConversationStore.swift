@@ -28,6 +28,8 @@ struct ConversationEntry: Codable, Equatable, Identifiable {
     let target: String?
     let mode: String
     var receiptID: String?
+    /// An unresolved terminal result can arrive without a corresponding step.
+    var unresolvedResultAt: Date?
     var steps: [ConversationStep]
 
     /// History and memory must agree when step evidence contradicts a terminal result.
@@ -48,8 +50,9 @@ struct ConversationStep: Codable, Equatable, Identifiable {
 
     let id: String
     let summary: String
-    let verification: Verification
+    var verification: Verification
     let timestamp: Date
+    var taskProgress: TaskProgressNote.Progress?
 
     init(id: String, summary: String, verification: Verification, timestamp: Date = Date()) {
         self.id = id
@@ -323,6 +326,7 @@ final class ConversationStore: ObservableObject {
                     entry.reply?.localizedStandardContains(term) == true ||
                     entry.target?.localizedStandardContains(term) == true ||
                     entry.receiptID?.localizedStandardContains(term) == true ||
+                    entry.taskNote?.summary.localizedStandardContains(term) == true ||
                     entry.steps.contains { $0.summary.localizedStandardContains(term) }
             }
         }
@@ -462,23 +466,38 @@ final class ConversationStore: ObservableObject {
         }
     }
 
-    func recordStep(_ step: ConversationStep, for id: UUID) {
+    func recordStep(_ step: ConversationStep, for id: UUID,
+                    operation: TaskProgressNote.Operation? = nil) {
         let key = Self.text(step.id, limit: 128)
         let summary = Self.text(step.summary, limit: 384)
         guard !key.isEmpty, !summary.isEmpty else { return }
         _ = update(id) { entry in
-            let cleaned = ConversationStep(
+            var cleaned = ConversationStep(
                 id: key, summary: summary, verification: step.verification, timestamp: step.timestamp
             )
+            if !isPrivate, let operation { cleaned.taskProgress = .init(operation: operation) }
             if let index = entry.steps.firstIndex(where: { $0.id == key }) {
                 let previous = entry.steps[index].verification
                 guard previous == .pending && step.verification != .pending ||
                         previous == .uncertain && step.verification == .verified else { return false }
+                cleaned.taskProgress?.review = entry.steps[index].taskProgress?.review
                 entry.steps[index] = cleaned
             } else {
                 guard entry.steps.count < Self.stepLimit else { return false }
                 entry.steps.append(cleaned)
             }
+            return true
+        }
+    }
+
+    func recordReview(_ decision: TaskProgressNote.Review.Decision, stepID: String, for id: UUID) {
+        guard !isPrivate else { return }
+        let key = Self.text(stepID, limit: 128)
+        _ = update(id) { entry in
+            guard let index = entry.steps.firstIndex(where: { $0.id == key }),
+                  entry.steps[index].verification == .pending,
+                  let progress = entry.steps[index].taskProgress, progress.review == nil else { return false }
+            entry.steps[index].taskProgress?.review = .init(decision: decision, timestamp: now())
             return true
         }
     }
@@ -523,6 +542,9 @@ final class ConversationStore: ObservableObject {
             entry.status = status
             entry.receiptID = receiptID.map { Self.text($0, limit: 160) }
             Self.resolvePendingSteps(in: &entry)
+            if !isPrivate, status == .uncertain, !entry.steps.contains(where: { $0.verification == .uncertain }) {
+                entry.unresolvedResultAt = now()
+            }
             return true
         }) {
             active.remove(id)
@@ -634,9 +656,8 @@ final class ConversationStore: ObservableObject {
     }
 
     private static func resolvePendingSteps(in entry: inout ConversationEntry) {
-        entry.steps = entry.steps.map { step in
-            guard step.verification == .pending else { return step }
-            return ConversationStep(id: step.id, summary: step.summary, verification: .uncertain, timestamp: step.timestamp)
+        for index in entry.steps.indices where entry.steps[index].verification == .pending {
+            entry.steps[index].verification = .uncertain
         }
     }
 

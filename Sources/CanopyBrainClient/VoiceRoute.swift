@@ -37,7 +37,7 @@ public struct VoiceRoute: Equatable, Sendable {
 
 /// The socket reader closes the gate before forwarding a stop or mismatch to the UI.
 enum VoiceGate: Equatable {
-    case idle, pending(VoiceRoute), listening(VoiceRoute), closed
+    case idle, pending(VoiceRoute), listening(VoiceRoute), endingAtBudgetLimit, closed
 
     mutating func receive(_ event: BrainServerEvent) -> BrainServerEvent {
         switch event {
@@ -47,6 +47,8 @@ enum VoiceGate: Equatable {
                 return .voiceUnavailable("Voice confirmation mismatch")
             }
             self = .listening(route)
+        case .terminalBudget:
+            if self != .closed { self = .endingAtBudgetLimit }
         case .voiceStopped, .voiceUnavailable, .disconnected, .liveState:
             self = .closed
         default:

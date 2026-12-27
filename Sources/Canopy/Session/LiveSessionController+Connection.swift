@@ -95,6 +95,10 @@ extension LiveSessionController {
     // Do not share conversation state, reviews or undo history between clients.
     func detachSession() {
         clearStreamingReply()
+        // A capture cannot move to another connection, even between tasks.
+        if micEnabled || isLiveStreaming {
+            return emergencyStop(reason: "Voice session closed.", interrupted: true)
+        }
         stopPairedObservationWindow()
         editReviews = EditReviewAdmission()
         revokeVoiceDraftRecovery()

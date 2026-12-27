@@ -40,6 +40,7 @@ class CommandKind(str, Enum):
     TYPE = "type"
     PRESS = "press"
     MENU = "menu"
+    MAIL = "mail"
     SELECT = "select"
     HOLD = "hold"
     RELEASE = "release"
@@ -128,7 +129,7 @@ MANIPULATION_HANDOFF_STEPS = frozenset({CommandKind.OPEN_URL, CommandKind.OPEN_F
 # Steps the Mac classifies itself under act.general.v1. It may run them, ask the
 # user in place or refuse. The Brain can only ask for more care, never less.
 GENERAL_STEPS = frozenset({
-    CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT,
+    CommandKind.AX_PRESS, CommandKind.CLICK, CommandKind.MENU, CommandKind.SELECT, CommandKind.MAIL,
     CommandKind.TYPE, CommandKind.AX_SET, CommandKind.PRESS, CommandKind.PIXEL_CLICK,
     *MANIPULATION_STEPS,
 })
@@ -675,6 +676,19 @@ def parse_command(line: str) -> Command | None:
         if len(rest) != 1 or not re.fullmatch(r"[^\s+]+(?:\+[^\s+]+)*", rest[0]):
             raise CommandParseError("press expects: press KEY[+KEY] [x2..x20 for selection arrows]")
         return Command(CommandKind.PRESS, stripped, {"keys": keys})
+
+    if verb == "mail":
+        if len(rest) not in (4, 5) or rest[0] not in {"read", "search", "prepare", "archive", "category", "smart", "favorite"}:
+            raise CommandParseError('Expected mail OP "ACCOUNT" "MAILBOX" "QUERY" [KEEP]')
+        op, account, mailbox, query, *keep = rest
+        if not all(s.isprintable() and s.strip() == s and 0 < len(s) <= 96 for s in rest[1:4]):
+            raise CommandParseError("Mail requires explicit scope and literal text")
+        if (op in {"prepare", "archive"}) != bool(keep) or (keep and not re.fullmatch(r"0|[1-9][0-9]{0,2}|1000", keep[0])):
+            raise CommandParseError("Prepare and archive require the newest count to keep (0 to 1000)")
+        args = dict(operation=op, target=account, value=mailbox, text=query)
+        if keep:
+            args["count"] = int(keep[0])
+        return Command(CommandKind.MAIL, stripped, args)
 
     if verb in {"menu", "select"}:
         if len(rest) != 2 or any(not arg.strip() or len(arg) > 96 or not arg.isprintable() for arg in rest):
