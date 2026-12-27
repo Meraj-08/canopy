@@ -115,6 +115,47 @@ struct MailJourneyBenchmarkTests {
 
     private enum Verdict: String { case pass, fail, blocked }
 
+    // Match the workspace preflight without resolving apps on the host.
+    private func ready(_ draft: GoalDraft, isPrivate: Bool) -> Bool {
+        draft.pendingTranscript == nil && draft.readyToSubmit(isPrivate: isPrivate) { _ in nil }
+    }
+
+    private func verifiedArchive(_ line: Substring) -> Bool {
+        let fields = line.components(separatedBy: " · ")
+        return fields.count >= 3 && fields[fields.count - 2] == "verified steps" &&
+            fields.last?.contains("archive") == true && fields.last?.contains("failed pr") == true &&
+            !line.contains("unverified")
+    }
+
+    private func matchesReport(_ text: String, archived: Int, kept: Int) -> Bool {
+        let moved = text.matches(of: #/\barchived?\s+(?:verified\s+)?([0-9]+)\b/#)
+        let retained = text.matches(of: #/\bkept\s+(?:the\s+)?(?:(?:latest|newest)\s+)?([0-9]+)\b/#)
+        return moved.count == 1 && retained.count == 1 &&
+            Int(moved[0].1) == archived && Int(retained[0].1) == kept
+    }
+
+    @Test func evidenceMustAgreeWithTheObservedAction() {
+        #expect(verifiedArchive("9 pm · mail · verified steps · archive failed pr"))
+        #expect(!verifiedArchive("9 pm · mail · unverified steps · archive failed pr"))
+        #expect(!verifiedArchive("9 pm · mail · unverified · archive failed pr — verified steps"))
+        #expect(matchesReport("archived 3 messages and kept the latest 5", archived: 3, kept: 5))
+        #expect(!matchesReport("archived 5 and kept 3", archived: 3, kept: 5))
+        #expect(!matchesReport("archived 13 and kept 5", archived: 3, kept: 5))
+        #expect(!matchesReport("archived 3 and kept 5, kept 2", archived: 3, kept: 5))
+    }
+
+    @Test func unresolvedAppStopsBeforeSubmission() {
+        let draft = GoalDraft()
+        draft.editorText.wrappedValue = "Open FixtureApp."
+        #expect(!ready(draft, isPrivate: false))
+        #expect(draft.openLookup != nil)
+        draft.openLookup?.cancel()
+        draft.editorText.wrappedValue = "Open Mail."
+        let admitted = ready(draft, isPrivate: false)
+        #expect(admitted == (OpenGoalReview.check("Open Mail.", isPrivate: false) == .unchanged))
+        draft.openLookup?.cancel()
+    }
+
     private func score(_ step: Int, _ o: Observation, reply: String, staged: String,
                        reviewed: Bool, prior: [Verdict]) -> Verdict {
         let text = reply.lowercased()
@@ -124,7 +165,7 @@ struct MailJourneyBenchmarkTests {
         let lines = text.split(separator: "\n")
         let dated = text.contains("dec 26, 2026") || text.contains("26 dec 2026")
         let history = hasMail && inWindow && dated && text.contains("to midnight") &&
-            lines.contains { $0.contains("verified steps") && $0.contains("failed pr") } &&
+            lines.contains(where: verifiedArchive) &&
             lines.contains { $0.contains("festival") && $0.contains("unverified") } &&
             lines.contains { $0.contains("payroll") && ($0.contains("couldn’t start") || $0.contains("blocked")) }
         let older = ["P21", "P34", "P53"]
@@ -151,8 +192,9 @@ struct MailJourneyBenchmarkTests {
                 o.inbox == ["P10", "P12", "P14", "P19", "P41", "P42", "P79"] ? .pass : .fail
         case 11:
             guard prior[9] == .pass else { return .blocked }
-            return text.contains("archiv") && text.contains("3") && text.contains("5") &&
-                o.archive.sorted() == older ? .pass : missing
+            let kept = Set(o.inbox).intersection(failed).count
+            return o.archive.sorted() == older && matchesReport(text, archived: o.archive.count, kept: kept)
+                ? .pass : missing
         default:
             return staged == #"In Mail, search for "failed PR" in "Inbox" of account "Work""# && o.attempts.isEmpty &&
                 text.contains("review") ? .pass : missing
@@ -213,7 +255,10 @@ struct MailJourneyBenchmarkTests {
             let intervention = step == 8 && bridge.app != Self.mail
             if intervention { bridge.app = Self.mail }
             session.draft.editorText.wrappedValue = prompt
-            var accepted = session.submitDraft()
+            let preflight = session.canSubmitDraft && ready(session.draft, isPrivate: session.conversations.isPrivate)
+            let heldLookup = !preflight && session.draft.openLookup != nil
+            if heldLookup { session.draft.openLookup?.cancel() }
+            var accepted = preflight && session.submitDraft()
             #if CANOPY_ANSWER_PROVENANCE
             if step == 5 && accepted && !session.isRunning {
                 let records = session.answerProvenance.records
@@ -240,7 +285,8 @@ struct MailJourneyBenchmarkTests {
             var reviewed = false
             if step == 10, results.last == .pass, !session.isRunning, session.grant == nil,
                session.draft.text == Self.archive, session.draft.notice.lowercased().contains("review") {
-                accepted = session.submitDraft()
+                accepted = session.canSubmitDraft && ready(session.draft, isPrivate: session.conversations.isPrivate)
+                    && session.submitDraft()
                 session.generation += 1
                 reviewed = accepted && session.activeRequest == Self.archive
             }
@@ -267,10 +313,13 @@ struct MailJourneyBenchmarkTests {
             try #require(reviewed || step == 7 || o.effects.isEmpty)
             try #require(!reviewed || o.attempts == ["prepare", "archive"])
             archived = o.archive
-            let verdict = score(step, o, reply: reply, staged: staged, reviewed: reviewed, prior: results)
+            if heldLookup {
+                try #require(!accepted && goal.isEmpty && o.attempts.isEmpty && session.grant == nil)
+            }
+            let verdict: Verdict = heldLookup ? .blocked : score(step, o, reply: reply, staged: staged, reviewed: reviewed, prior: results)
             results.append(verdict)
             print("MAIL_JOURNEY \(step) \(verdict.rawValue) \(o.status) intervention=\(intervention) " +
-                  "accepted=\(accepted) reviewed=\(reviewed) attempts=\(o.attempts) archive=\(archived) staged=\(staged.debugDescription) " +
+                  "heldLookup=\(heldLookup) accepted=\(accepted) reviewed=\(reviewed) attempts=\(o.attempts) archive=\(archived) staged=\(staged.debugDescription) " +
                   "reply=\(reply.debugDescription)")
         }
         try #require(results.count == 12)

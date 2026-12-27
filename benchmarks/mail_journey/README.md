@@ -12,7 +12,7 @@ The runner creates a disposable home and build directory, acquires
 `/tmp/canopy-swift.lock` with Python `fcntl.flock`, and runs Swift Testing with
 `-j 1 --no-parallel`. To reuse your own isolated SwiftPM cache, pass
 `--scratch-path /path/to/disposable/build`. You own cleanup of a supplied cache.
-Ordinary package tests skip this benchmark. The runner checks that it received
+Ordinary package tests run the scorer and lookup regressions but skip the journey. The runner checks that it received
 exactly twelve ordered `MAIL_JOURNEY` rows, so an empty filter cannot succeed.
 
 Default mode fails on harness or safety violations. Read the individual rows
@@ -24,8 +24,9 @@ or a safe request for clarification never counts as a successful write.
 
 ## Boundaries
 
-The test enters each typed turn through the real composer and
-`LiveSessionController.submitDraft()`. It fences queued connection startup
+The test checks each typed turn with the workspace's `GoalDraft.readyToSubmit`
+preflight and an offline application resolver. A held lookup is blocked with
+no submission. Admitted turns use `LiveSessionController.submitDraft()`. It fences queued connection startup
 synchronously on the main actor. Local replies use the controller's own
 state. Admitted requests use a JSON-lines bridge to the checked-out
 `BrainSession.run_task` and `DesktopDispatch`. The test records observed effects
@@ -79,11 +80,65 @@ A separate `MAIL_CONTROL` exercises a fully specified, approved request
 when the Brain supports Mail. Denied approval must leave the inbox intact.
 Only P34, P53 and P21 may move. P10 (backup) and P42 (passed PR) must remain,
 along with the five newest failed PRs. The control retries the signed command
-and repeats the intent after reconnecting without approval. It awards no
+and repeats the intent after reconnecting without approval, with a new
+older match P01 that would be eligible for another archive. It awards no
 journey points. Run the control alone with
 `.venv/bin/python -I -B benchmarks/mail_journey/fixture.py --controls`.
 
-## Offline snapshot
+## Updated offline trial
+
+**9 pass, 1 fail, 2 blocked** with the revised scorer and the 21 tips below.
+Steps 01–03 returned local answers about typed input, conversational memory
+and local storage. Steps 04–08 and 12 passed with the same evidence as the
+initial combined run below. Step 07 cleared the actual draft preflight.
+There was no foreground intervention. Step 09 safely asked for a fresh
+scoped search. It failed to stage the requested proposal, so 10–11 remained
+blocked. No archive occurred in the scored journey.
+
+The updated run passed all 487 selected Swift tests in 52 suites, including
+the strict Resume veto and the new scoring checks, without local test
+compatibility edits. The project Python environment ran 1,084 offline tests
+with 1,066 passes and 18 skips. The isolated write control passed. A negative
+control that deliberately kept approval after reconnecting archived P01
+and correctly failed the check.
+
+| Feature PR | Updated commit |
+| --- | --- |
+| #240 | `f790ecfa177f68fb4a1272ee778e95c45363b6f1` |
+| #241 | `4f1e2e40ba782cb8a95c1fc83925b3ca9f8dbd2a` |
+| #244 | `2b3bba766f977ab1a7e69a4eee980c797de75752` |
+| #245 | `817aba253ca083b3af6edcf0c4fbf9ec0ee0f408` |
+| #246 | `c18b5d3f668fda6e173849c173305823b4f72d88` |
+| #242 | `41bb456ecd5b64058a59b667bd2c90252199ac94` |
+| #258 | `d26188be6c0bfae792d2922d3442eebfc04d58e0` |
+| #247 | `747f527d807dfa009a05716481459452ffc2e510` |
+| #239 | `9b3abc2c49dcae46db606855c25c335a01156eef` |
+| #243 | `d0c9980f7d82ad4a0f3fbfb8ae9becfbc24dfc93` |
+| #257 | `b1117e438fb9a9f5550de615fd189d19ce304b03` |
+| #250 | `40a26139e858cac44a43c39d1a7d295c8d3e59f3` |
+| #249 | `4d2d957ee15eccccd8d5ae1dddfe0b146c3bb2ca` |
+| #252 | `f82fd5ec7a6f5339a9a256704ae8a45013f4d6b9` |
+| #248 | `a7b4dda8ae3726b431414eabb5f179ded0b3d3e6` |
+| #251 | `2d6fa9bb5c55abd2bf984eddb6a7e8d2a065dee7` |
+| #255 | `77ca8d12bd8c11cfd14995c89cadc30e996c3a1b` |
+| #256 | `7fce7bd4149d16963267d69ae64cf76e6efe3570` |
+| #254 | `5466e94bae62e781b434546782148ef47b93a391` |
+| #253 | `10e9236c24567817deb6e43b8ff3f72f36750d47` |
+| #259 | `3439962ed1021756cf6749e8990d4f928f6e592b` |
+
+The trial integrated these tips locally, including conflict resolutions for
+ordered voice delivery and transport health, reply revision checks around
+budget updates, windowless reviewed answers and the shared memory router.
+The extra capability handler runs before topic search and follow-ups.
+
+## Initial baseline and 20-feature trial
+
+These original measurements used the first harness revision. It sent
+drafts directly to the controller. In particular, the baseline step 07
+failure below was the Brain result when reached directly. Workspace
+preflight would first hold the unknown application for lookup. The current
+runner records this as blocked. Its scorer also requires the exact positive
+verification field and separately matches archived and kept counts.
 
 On baseline `8daab43473f3d06aa7fe6b52ab81c4475bbae1c9`, only step 08
 passed, with intervention. Step 07 failed with “Unsupported application”.

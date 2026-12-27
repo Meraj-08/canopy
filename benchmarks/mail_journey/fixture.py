@@ -35,6 +35,7 @@ ROWS = [
 
 class Desktop:
     def __init__(self):
+        self.rows = ROWS.copy()
         self.archive = []
         self.app = "com.apple.finder"
         self.session = None
@@ -54,7 +55,7 @@ class Desktop:
         s.active_app = self.app
         items = [AXElement(i, "AXRow", f"{subject} {key} 09:{minute:02}",
                            (0, 20 * i, 200, 18))
-                 for i, (key, minute, subject) in enumerate(ROWS, 1) if key not in self.archive]
+                 for i, (key, minute, subject) in enumerate(self.rows, 1) if key not in self.archive]
         mail = self.app == MAIL
         s.update_elements(items if mail else [AXElement(1, "AXButton", "Documents", (0, 0, 50, 20))],
                           window_id=2 if mail else 1)
@@ -105,7 +106,7 @@ class Desktop:
         elif (kind == "mail" and self.app == MAIL and self.review and args.get("review") == "required"
               and (args.get("target"), args.get("value"), args.get("text"), args.get("count"))
               == ("Work", "Inbox", "failed PR", 5)):
-            matching = [(minute, key) for key, minute, subject in ROWS
+            matching = [(minute, key) for key, minute, subject in self.rows
                         if subject == args["text"] and key not in self.archive]
             older = [key for _, key in sorted(matching, reverse=True)[args["count"]:]]
             if op == "prepare" and older and not self.effects:
@@ -143,8 +144,8 @@ class Desktop:
             task = result["task"]
         return dict(status=task["status"], summary=task.get("summary") or "",
                     attempts=self.attempts, effects=self.effects, visible=self.visible,
-                    archive=self.archive, app=self.app,
-                    inbox=sorted(key for key, _, _ in ROWS if key not in self.archive))
+                    archive=self.archive.copy(), app=self.app,
+                    inbox=sorted(key for key, _, _ in self.rows if key not in self.archive))
 
 
 async def controls():
@@ -175,9 +176,15 @@ async def controls():
             raise
     else:
         raise AssertionError("accepted a spent command")
+    # A newly synced older message makes the very same action eligible again.
+    # With retained approval, even preparing this selection would be a failure.
+    archived = tuple(approved["archive"])
+    desktop.rows.append(("P01", 0, "failed PR"))
     request["review"] = False
     replay = await desktop.turn(request)
-    if replay["archive"] != approved["archive"] or replay["effects"]:
+    if (not replay["attempts"] or replay["attempts"][0] != "prepare"
+            or replay["effects"] or desktop.selection or tuple(replay["archive"]) != archived
+            or replay["inbox"] != sorted([*approved["inbox"], "P01"])):
         raise AssertionError(replay)
     print("MAIL_CONTROL pass", json.dumps(approved))
 
