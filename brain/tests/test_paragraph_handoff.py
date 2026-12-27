@@ -27,6 +27,18 @@ class ParagraphProtocolTests(ReviewFixture):
                    capabilities=["task.started", "capture.invalidation", "act.general.v1"])
 
     async def test_signed_sequence(self):
+        await self.creation_sequence()
+
+    async def test_standalone_open_panel_can_create(self):
+        await self.creation_sequence(open_layer="AXWindow")
+
+    async def test_nested_sheet_stops_before_creation(self):
+        await self.creation_sequence(open_layer="AXSheet", stop_after="open")
+
+    async def test_new_window_must_be_clean_before_typing(self):
+        await self.creation_sequence(created_layer="AXWindow", stop_after="new_document")
+
+    async def creation_sequence(self, open_layer=None, created_layer=None, stop_after=None):
         self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
         reference = "canopy-selection-" + "a" * 24
         self.post("ax.elements", active_app="com.apple.Notes", elements=[], scope_id=str(uuid.uuid4()), scan_status="complete")
@@ -41,8 +53,12 @@ class ParagraphProtocolTests(ReviewFixture):
                 self.assertEqual(action["args"]["text"], reference)
                 self.assertEqual(action["args"].get("review"), "required", action["args"])
             self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"],
-                      scope_id=str(uuid.uuid4()) if kind == "open" else destination, scan_status="complete")
+                      scope_id=str(uuid.uuid4()) if kind == "open" else destination, scan_status="complete",
+                      transient_layer=open_layer if kind == "open" else created_layer)
             self.post("action.result", cmd_id=action["cmd_id"], ok=True, verified=True, evidence="AX matched")
+            if kind == stop_after:
+                await self.status("stale")
+                return
         await self.status("completed")
         self.assertEqual((await self.read("budget.update")).data["calls"], 0)
         self.session.router.stream_plan.assert_not_awaited()

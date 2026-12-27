@@ -1680,7 +1680,11 @@ class BrainSession:
                     or self.observation_id != before[0] + 1 or not self.scope_id or self.active_app != app
                     or (self.mode, self.target_app) != before[2:] or self.scan_status != "complete"
                     or self.observation_invalidated.is_set() or self.stopped or self.capture_held
-                    or self.scope_revoked or self.transient_layer or self.has_secure_control()
+                    or self.scope_revoked or self.has_secure_control()
+                    # TextEdit can launch into a standalone Open dialog. Only
+                    # native new_document may validate and leave that panel.
+                    or (self.transient_layer and not (
+                        command.kind == CommandKind.OPEN and self.transient_layer == "AXWindow"))
                     or challenge_visible(self.elements)
                     or (command.kind == CommandKind.NEW_DOCUMENT and self.scope_id == before[1])):
                 task.status, task.summary = "stale", "I couldn’t confirm the new TextEdit window."
