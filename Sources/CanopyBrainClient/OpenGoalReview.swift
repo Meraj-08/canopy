@@ -11,7 +11,7 @@ public enum OpenGoalReview: Sendable, Equatable {
         "safari": "com.apple.Safari", "google chrome": "com.google.Chrome",
         "brave browser": "com.brave.Browser", "microsoft edge": "com.microsoft.edgemac",
         "firefox": "org.mozilla.firefox",
-        "finder": "com.apple.finder", "notes": "com.apple.Notes",
+        "mail": "com.apple.mail", "finder": "com.apple.finder", "notes": "com.apple.Notes",
         "preview": "com.apple.Preview", "calendar": "com.apple.iCal",
         "photos": "com.apple.Photos", "maps": "com.apple.Maps",
         "music": "com.apple.Music", "freeform": "com.apple.freeform",
@@ -36,9 +36,13 @@ public enum OpenGoalReview: Sendable, Equatable {
         let key = name.lowercased()
         // The native permit covers applications only. There is no reviewed web
         // or mail destination, including in preview. Do not fall back to a planner.
-        guard !isPrivate, name.first?.isLetter == true,
+        guard !isPrivate,
               key != "localhost", key != "terminal",
               name.rangeOfCharacter(from: .controlCharacters) == nil else { return .refused }
+        // A Smart Mailbox name may itself be quoted. Recognize only the
+        // complete Mail request before applying the installed-app name rules.
+        if !quoted && isSmartMailbox(key) { return .unchanged }
+        guard name.first?.isLetter == true else { return .refused }
         if let bundle = applications.values.first(where: { $0.lowercased() == key }) {
             return .lookup(bundle)
         }
@@ -64,6 +68,17 @@ public enum OpenGoalReview: Sendable, Equatable {
             }
         }
         return name.utf8.count <= 512 && safeName(name) ? .lookup(name) : .refused
+    }
+
+    private static func isSmartMailbox(_ key: String) -> Bool {
+        guard let match = key.wholeMatch(of: #/(?:the )?(.{1,98}) smart mailbox(?: in (?:apple )?mail)?/#)
+        else { return false }
+        let name = match.1
+        if name.wholeMatch(of: #/[a-z][a-z0-9-]{0,95}/#) != nil { return true }
+        guard let first = name.first, let last = name.last,
+              ["\"\"", "''", "“”", "‘’"].contains(String([first, last])) else { return false }
+        let literal = name.dropFirst().dropLast()
+        return literal.wholeMatch(of: #/[\p{L}\p{N}][\p{L}\p{N} _-]{0,95}/#) != nil
     }
 
     private static func safeName(_ name: String) -> Bool {

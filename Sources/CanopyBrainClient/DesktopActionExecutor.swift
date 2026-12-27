@@ -182,6 +182,10 @@ public final class DesktopActionExecutor {
     /// Tests only. The shared broker owns the user's real writer lock and journal.
     var isolatedBroker: ExecutionBroker?
     var isolatedManipulation: ManipulationBoundary?
+    var isolatedMail: MailWorkflow<Int>?
+    private var isolatedMailBundle: String? {
+        isolatedBroker != nil && isolatedMail != nil ? "com.apple.mail" : nil
+    }
     private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var createdDocument: (window: AXUIElement, field: AXUIElement)?
     /// The document this task made, for as long as every step in it could be read back.
@@ -2024,7 +2028,7 @@ public final class DesktopActionExecutor {
         }
         clearReferences()
         interruptedEdit = nil
-        let sourceBundle = app?.bundleIdentifier ?? isolatedManipulation?.source?.identity.bundleID
+        let sourceBundle = app?.bundleIdentifier ?? isolatedMailBundle ?? isolatedManipulation?.source?.identity.bundleID
         let repeated, askAboutTwin: Bool
         do {
             let input = inputTarget(action, grant: grant)
@@ -2100,7 +2104,7 @@ public final class DesktopActionExecutor {
         let isolated = isolatedBroker != nil
         let targeted = app?.bundleIdentifier
         #endif
-        guard let bundle = isolated ? (isolatedManipulation?.source?.identity.bundleID ?? "com.example.fixture") : targeted else {
+        guard let bundle = isolated ? (isolatedMailBundle ?? isolatedManipulation?.source?.identity.bundleID ?? "com.example.fixture") : targeted else {
             return .refused("Application no longer targeted")
         }
         guard !visualHold || action.kind == "inspect" else {
@@ -2117,6 +2121,9 @@ public final class DesktopActionExecutor {
         // Every peer, including a paired client, goes through native policy.
         guard let route = ActionRisk.route(action, bundle: bundle, general: generalActions, reviewedEdit: lease != nil) else {
             return .refused("Unsupported action or protected target.")
+        }
+        if isolated, route == .mail, let isolatedMail {
+            return await performMail(action, using: isolatedMail, authority: authority, repeated: repeated)
         }
         if isolated, route == .manipulation, let boundary = isolatedManipulation {
             let saved = binding
@@ -2366,6 +2373,35 @@ public final class DesktopActionExecutor {
         // Only typing its name and Return may follow a new folder.
         if route != .text, route != .shortcut { madeFolder = nil }
         switch route {
+        case .mail:
+            guard mode == .drive, target.isActive, isAppleSigned(target, bundle: bundle),
+                  windowIsClear(window), !hasSensitiveContent, readsText,
+                  let readGate, readGate.isConnected(to: self) else {
+                return .refused("Mail requires a clear foreground Apple Mail window with text sharing enabled.")
+            }
+            let identity = binding, task = readGate.task
+            let adapter = MailAccessibility(root: root, window: window, pid: target.processIdentifier,
+                containers: selectionContainers, selection: { [self] in currentSelection(in: window) },
+                name: { [self] row in
+                    AXScreenReading.name(of: row, focused: focused, reader: reader(.window()))
+                }, native: { [self] element in
+                    guard context.owns(element), let chain = path(element, through: window) else { return false }
+                    return ReadContentGate.Place(roles: chain.map { $0.string(kAXRoleAttribute) }) == .native
+                }, controls: { [self] in
+                    let budget = AXReadBudget(deadline: .now + .milliseconds(350))
+                    let scan = AXTraversal.scan([window], limit: Self.generalScanLimit,
+                                                withinBudget: { budget.available }, children: children)
+                    return scan.status == .complete ? scan.nodes : nil
+                })
+            let workflow = MailWorkflow(snapshot: adapter.snapshot, write: adapter.write,
+                selectionReady: context.selectionReady, current: { [self] in
+                    context.sameFocus() && observationCurrent(identity) && windowIsClear(window)
+                }, grounded: { [self] in
+                    observationCurrent(identity) && readsText && readGate.task == task &&
+                        readGate.isConnected(to: self) && !hasSensitiveContent && generalConsent?() == true &&
+                        context.grounded() && target.isActive
+                })
+            return await performMail(action, using: workflow, authority: authority, repeated: repeated)
         case .manipulation:
             return await performManipulation(action, in: context, repeated: repeated)
         case .button:
@@ -2822,8 +2858,10 @@ public final class DesktopActionExecutor {
         let revision = authority.activeRevision
         return { [weak self] reason in
             guard let self else { return false }
-            let approval = await confirmAction(.init(app: app, title: title, detail: ActionConfirmation.quoted(detail, limit: .max), reason: reason,
-                                                    picture: picture)) {
+            let mail = action.kind == "mail"
+            let approval = await confirmAction(.init(app: app, title: title,
+                detail: mail ? detail : ActionConfirmation.quoted(detail, limit: .max), reason: reason,
+                picture: picture, mailPlan: mail)) {
                 revision != nil && authority.activeRevision == revision &&
                     self.manipulationCurrent(action, authority: authority, identity: identity)
             }
@@ -4008,6 +4046,24 @@ public final class DesktopActionExecutor {
     ) -> Bool {
         generalActions && mode == .drive && active && frontmost == pid && focused == window &&
             generalConsent?() == true && confirmAction != nil
+    }
+
+    private func performMail<Handle>(_ action: DesktopAction, using workflow: MailWorkflow<Handle>,
+                                     authority: LiveExecutionAuthority, repeated: Bool) async -> DesktopResult {
+        guard generalActions, generalConsent?() == true, confirmAction != nil else {
+            return .refused("Mail needs Drive consent and local approval.")
+        }
+        let identity = binding
+        return await workflow.run(action, authority: authority, repeated: repeated, pace: actionPace, sleep: paceSleep,
+            review: { title, plan in
+                self.manipulationApproval(action, app: "Mail", title: title, detail: plan, picture: nil,
+                                          authority: authority, identity: identity)
+            }, risk: {
+                guard self.manipulationCurrent(action, authority: authority, identity: identity) else {
+                    return .refuse("Mail review expired.")
+                }
+                return self.gated(.ask("Review this Mail step and its scope."), .press, on: nil, roles: [])
+            })
     }
 
     private func menuGeneral(_ action: DesktopAction, in context: GeneralContext,
