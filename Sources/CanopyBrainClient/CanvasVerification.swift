@@ -79,6 +79,42 @@ struct CanvasVerification: Sendable {
             changed(p) || changed(CGPoint(x: p.x - 1, y: p.y)) || changed(CGPoint(x: p.x + 1, y: p.y)) ||
                 changed(CGPoint(x: p.x, y: p.y - 1)) || changed(CGPoint(x: p.x, y: p.y + 1))
         }
+        let flank = max(4, sx * 4)
+        // A round cap can already cover the endpoint. Follow only contiguous
+        // ink, up to the same width limit used by the coverage flanks.
+        func endpoint<C: Collection>(_ path: C) -> Bool where C.Element == CGPoint {
+            guard let p = path.first else { return false }
+            if near(p) { return true }
+            guard let tip = index(p) else { return false }
+            // An incoming stroke may occupy one pair of probes. Require an
+            // opposing pair of stable background pixels on another axis.
+            let axes = [CGPoint(x: flank, y: 0), CGPoint(x: 0, y: flank),
+                        CGPoint(x: flank, y: flank), CGPoint(x: flank, y: -flank)]
+            guard let background = axes.compactMap({ axis -> Int? in
+                guard let l = index(CGPoint(x: p.x - axis.x, y: p.y - axis.y)),
+                      let r = index(CGPoint(x: p.x + axis.x, y: p.y + axis.y)),
+                      !differs(l, l), !differs(r, r), !contrast(before, l, before, r),
+                      contrast(before, tip, before, l), contrast(before, tip, before, r) else { return nil }
+                return l
+            }).first else { return false }
+
+            var remaining = flank
+            for (a, b) in zip(path, path.dropFirst()) {
+                let dx = b.x - a.x, dy = b.y - a.y, length = hypot(dx, dy)
+                guard length > 0 else { continue }
+                let span = min(remaining, length)
+                let steps = Int(ceil(span * 2))
+                for step in 1...steps {
+                    let t = span * CGFloat(step) / CGFloat(steps) / length
+                    guard let i = index(CGPoint(x: a.x + dx * t, y: a.y + dy * t)),
+                          contrast(after, i, after, background) else { return false }
+                    if !contrast(before, i, before, background) { return differs(i, i) }
+                }
+                remaining -= span
+                if remaining <= 0 { break }
+            }
+            return false
+        }
         // Probe the centerline at native resolution. A broad repaint across both
         // flanks is ambiguous. Bound work even on a path that retraces the screen.
         func coverage(_ path: [CGPoint], edge: Bool = false) -> (seen: CGFloat, length: CGFloat) {
@@ -94,7 +130,6 @@ struct CanvasVerification: Sendable {
                     func offset(_ distanceFromLine: CGFloat) -> CGPoint {
                         CGPoint(x: x - distanceFromLine * dy / distance, y: y + distanceFromLine * dx / distance)
                     }
-                    let flank = max(4, sx * 4)
                     let left = offset(-flank), right = offset(flank)
                     if edge {
                         guard near(offset(0)), changed(left) != changed(right) else { continue }
@@ -122,14 +157,14 @@ struct CanvasVerification: Sendable {
             var total: CGFloat = 0, seen: CGFloat = 0, complete = !paths.isEmpty
             for path in paths {
                 let pixels = path.map(pixel)
-                guard let first = pixels.first, let last = pixels.last else { return nil }
+                guard let first = pixels.first else { return nil }
                 let line = coverage(pixels)
                 total += line.length
                 seen += line.seen
                 // A blinking insertion caret can coincide with a short vertical drag.
                 let caret = paths.count == 1 && line.length <= 24 * sy && pixels.allSatisfy { abs($0.x - first.x) <= 1 }
-                complete = complete && !caret && near(first) && near(last) &&
-                    line.length > 0 && line.seen >= line.length * 0.85
+                complete = complete && !caret && line.length > 0 && line.seen >= line.length * 0.85 &&
+                    endpoint(pixels) && endpoint(pixels.reversed())
             }
             if shortened, let plan = operation.drawingStrokes {
                 // Include unsent segments in the denominator. A revised stroke

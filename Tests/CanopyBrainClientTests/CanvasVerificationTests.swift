@@ -16,6 +16,95 @@ struct CanvasVerificationTests {
     let a = CGPoint(x: -410, y: 100)
     let b = CGPoint(x: -310, y: 160)
 
+    @Test(arguments: [1, 2]) func joinedEndpoints(scale: Int) {
+        let bounds = CGRect(x: 0, y: 0, width: 300, height: 270)
+        let start = CGPoint(x: 100, y: 125), end = CGPoint(x: 258, y: 240)
+        let size = 300 * scale, height = 270 * scale
+        func render(_ points: [CGPoint], width: CGFloat) -> CanvasPixels {
+            var data = Data(repeating: 255, count: size * height * 4)
+            // Round caps with a one-pixel antialiasing ramp, composited by darkest sample.
+            let radius = width * CGFloat(scale) / 2
+            for (a, b) in zip(points, points.dropFirst()) {
+                let dx = (b.x - a.x) * CGFloat(scale), dy = (b.y - a.y) * CGFloat(scale)
+                let steps = Int(ceil(hypot(dx, dy) * 2))
+                for step in 0...steps {
+                    let t = CGFloat(step) / CGFloat(steps)
+                    let x = a.x * CGFloat(scale) + dx * t, y = a.y * CGFloat(scale) + dy * t
+                    for row in Int(y - radius - 1)...Int(y + radius + 1) {
+                        for col in Int(x - radius - 1)...Int(x + radius + 1) {
+                            let distance = hypot(CGFloat(col) - x, CGFloat(row) - y)
+                            let shade = UInt8(255 * min(1, max(0, distance - radius + 0.5)))
+                            let i = (row * size + col) * 4
+                            data[i] = min(data[i], shade)
+                        }
+                    }
+                }
+            }
+            return CanvasPixels(width: size, height: height, bytes: data)
+        }
+        for width: CGFloat in [1, 4] {
+            for previous in [CGPoint(x: 80, y: 100), CGPoint(x: 40, y: 125), CGPoint(x: 100, y: 50)] {
+                let before = render([previous, start], width: width)
+                let after = render([previous, start, end], width: width)
+                for path in [[start, end], [end, start]] {
+                    let check = CanvasVerification(window: bounds, canvas: bounds,
+                        operation: .dragDraw(points: path), paths: [path])
+                    #expect(check.compare(before, after)?.verified == true, "width \(width), \(previous), \(path)")
+                }
+            }
+            let apex = CGPoint(x: 245, y: 60)
+            let check = CanvasVerification(window: bounds, canvas: bounds,
+                operation: .drawStrokes(strokes: [[start, end]]),
+                paths: [CanvasStrokePlanner.streamingWaypoints([start, end])])
+            let open = render([start, apex, end], width: width)
+            let closed = render([start, apex, end, start], width: width)
+            #expect(check.compare(open, closed)?.verified == true, "triangle width \(width)")
+        }
+    }
+
+    @Test func joinsRequireContinuousNewInk() throws {
+        let end = CGPoint(x: b.x, y: a.y)
+        let path = [a, end]
+        let check = CanvasVerification(window: window, canvas: window, operation: .dragDraw(points: path), paths: [path])
+        func ends(_ x: Int, _ y: Int) -> Bool { (abs(x - 80) <= 2 || abs(x - 280) <= 2) && abs(y - 100) <= 20 }
+        let before = Self.frame(ends)
+        func line(_ range: ClosedRange<Int>) -> CanvasPixels {
+            Self.frame { x, y in ends(x, y) || (y == 100 && range.contains(x)) }
+        }
+        let full = line(80...280)
+        #expect(check.compare(before, full)?.verified == true)
+        for partial in [line(84...280), line(80...276)] {
+            let result = try #require(check.compare(before, partial))
+            #expect(result.percent >= 85)
+            #expect(!result.verified)
+        }
+        let nearby = Self.frame { x, y in ends(x, y) && y != 100 }
+        #expect(check.compare(nearby, Self.frame { x, y in
+            (ends(x, y) && y != 100) || (y == 100 && (83...277).contains(x))
+        })?.verified == false)
+        for unchanged in [Self.frame(), before, full] {
+            #expect(check.compare(unchanged, unchanged)?.verified == false)
+        }
+        #expect(check.compare(full, before)?.verified == false)
+        #expect(check.compare(before, Self.frame { x, y in ends(x, y) || y < 15 })?.verified == false)
+        #expect(check.compare(before, Self.frame { x, y in ends(x, y) || y == 104 })?.verified == false)
+        // High coverage alone cannot bridge an arbitrarily long retrace.
+        let overlap = Self.frame { x, y in ends(x, y) || (y == 100 && (80...92).contains(x)) }
+        let retrace = try #require(check.compare(overlap, full))
+        #expect(retrace.percent >= 85)
+        #expect(!retrace.verified)
+
+        // A short join can lose too much coverage to the two old strokes.
+        let short = [a, CGPoint(x: a.x + 15, y: a.y)]
+        let shortCheck = CanvasVerification(window: window, canvas: window,
+            operation: .dragDraw(points: short), paths: [short])
+        func caps(_ x: Int, _ y: Int) -> Bool { (abs(x - 80) <= 4 || abs(x - 110) <= 4) && abs(y - 100) <= 4 }
+        let joined = Self.frame { x, y in caps(x, y) || (y == 100 && (80...110).contains(x)) }
+        let result = try #require(shortCheck.compare(Self.frame(caps), joined))
+        #expect(result.percent < 85)
+        #expect(!result.verified)
+    }
+
     @Test func fullFillNearCanvasTopIsNotInk() throws {
         let canvas = window.insetBy(dx: 10, dy: 10)
         let start = CGPoint(x: canvas.minX + 30, y: canvas.minY + 3)
