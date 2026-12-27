@@ -40,7 +40,11 @@ def audit(rows):
                 questions[a["kind"] if a["ran"] else f"{a['kind']} refused: {a['refused']}"] += 1
             elif not a["ran"]:
                 refusals[a["refused"]] += 1
-    return dict(questions_by_action=questions, refused_without_question=refusals)
+    # Older reports counted approvals only. Missing clarification data is unknown.
+    clarifications = (sum(r["clarifications"] for r in rows)
+                      if all("clarifications" in r for r in rows) else None)
+    return dict(approval_questions=questions.total(), clarification_questions=clarifications,
+                questions_by_action=questions, refused_without_question=refusals)
 
 
 def compare(before, after):

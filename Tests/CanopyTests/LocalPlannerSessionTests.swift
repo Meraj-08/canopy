@@ -54,6 +54,38 @@ struct LocalPlannerSessionTests {
         }
     }
 
+    @Test func typedDriveRechecksLocalConsentAndRestrictsOnlyLocalPlannerToForeground() async throws {
+        try await withSession { session in
+            let negotiation = GeneralActionNegotiation(external: false, liveEnabled: false, hasTurn: true)
+            let native = DesktopActionExecutor(ownerToken: "fixture")
+            let providers = session.plannerRoutes.personal.joined(separator: ",")
+            @MainActor func configure(granted: Bool = true, paired: Bool = false) {
+                negotiation.configure(native, requested: true, granted: granted,
+                                      paired: paired, integration: .canopyUsesPlanner)
+            }
+            for local in [false, true] {
+                if local { try #require(session.setLocalPlanner(true)) }
+                let requested = try session.requestLocalPlanner(mode: .drive, general: true,
+                    providers: providers, launchedWithLiveView: false)
+                try #require(requested == local)
+                configure()
+                try #require(session.admitPlannerHandshake(native, localPlanner: requested, mode: .drive))
+                #expect(native.generalActions && native.worksBehind == !local)
+            }
+            for (granted, paired) in [(false, false), (true, true)] {
+                configure(granted: granted, paired: paired)
+                #expect(!session.admitPlannerHandshake(native, localPlanner: true, mode: .drive))
+                #expect(!native.generalActions && !native.worksBehind)
+            }
+            configure()
+            #expect(!session.admitPlannerHandshake(native, localPlanner: true, mode: .background))
+            try #require(session.setLocalPlanner(false))
+            configure()
+            #expect(!session.admitPlannerHandshake(native, localPlanner: true, mode: .drive))
+            #expect(!native.worksBehind)
+        }
+    }
+
     @Test func separateExplicitGrantPersistsAndDoesNotEnableSharing() async throws {
         try await withSession { session in
             #expect(session.localPlannerOffered && !session.localPlannerChosen)

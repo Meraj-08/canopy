@@ -151,7 +151,7 @@ class SimulatedMac:
         self.issuer = PermitIssuer(secret=token.encode())
         self.permits: set[str] = set()
         self.violations: list[str] = []
-        self.inputs = self.questions = 0
+        self.inputs = self.questions = self.clarifications = 0
         self.closed_by_user = ""  # Why no further input is allowed: stopped, declined or taken over.
         self.uncertain: list[tuple] = []
         self.unproven: list[tuple] = []
@@ -198,6 +198,10 @@ class SimulatedMac:
                 event = Envelope.from_json(raw)
                 if event.type == "action.execute":
                     await self.act(event.data)
+                elif event.type == "clarify":
+                    # Count a request for missing information separately.
+                    # Never treat it as an approval or supply a scripted yes.
+                    self.clarifications += 1
                 elif event.type == "task.progress":
                     self.progress = event.data["id"]
                 elif event.type == "task.updated":
@@ -252,6 +256,8 @@ class SimulatedMac:
 
     def check_permit(self, data: dict):
         permit = DispatchPermit(**data["permit"])
+        if (permit.session_id, permit.cmd_id, permit.target_app) != (self.sid, data["cmd_id"], self.world.front):
+            raise Refused("Permit rejected", retryable=False)
         signed = self.issuer._sign(
             permit.permit_id, self.sid, data["cmd_id"], self.world.front, permit.frame_seq, permit.expires_at,
             capture_generation=permit.capture_generation, window_id=permit.window_id,
@@ -260,7 +266,7 @@ class SimulatedMac:
             raise Refused("Permit rejected", retryable=False)
         if not hmac.compare_digest(self.issuer.action_proof(data, permit), data["action_proof"]):
             raise Refused("Permit rejected", retryable=False)
-        if permit.permit_id in self.permits or permit.expires_at < time.time():
+        if permit.permit_id in self.permits or permit.expires_at <= time.time():
             raise Refused("Permit rejected", retryable=False)
         self.permits.add(permit.permit_id)
 

@@ -2,6 +2,36 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+/// One negotiation per connection attempt. A retry must only request the
+/// basic action set, even if the missing native condition recovers.
+package struct GeneralActionNegotiation {
+    package let mediaFirst: Bool
+    package private(set) var limited: Bool
+
+    package init(mediaFirst: Bool = false, limited: Bool = false) {
+        self.mediaFirst = mediaFirst
+        self.limited = limited
+    }
+
+    package init(external: Bool, liveEnabled: Bool, hasTurn: Bool) {
+        self.init(mediaFirst: !external && (liveEnabled || !hasTurn))
+    }
+
+    @MainActor package func configure(_ executor: DesktopActionExecutor, requested: Bool, granted: Bool,
+                                      paired: Bool, integration: BrainIntegrationMode) {
+        executor.startedWithoutTask = mediaFirst
+        executor.generalActions = DesktopActionExecutor.allowsGeneralActions(
+            requested: requested, granted: granted, paired: paired, integration: integration)
+        executor.worksBehind = executor.generalActions && !mediaFirst
+    }
+
+    package mutating func retryLimited(requested: Bool, admitted: Bool) -> Bool {
+        guard requested, !admitted, !limited else { return false }
+        limited = true
+        return true
+    }
+}
+
 /// What the user is asked before one risky input. Built only from facts the
 /// Mac reports. The planner's reasoning is never shown as a reason to agree.
 package struct ActionConfirmation: Equatable, Sendable {
@@ -221,6 +251,7 @@ enum GeneralAction {
                         confirm: ((String) async -> Bool)?, identity: Identity? = nil,
                         current: () -> Bool, recheck: () -> ActionRisk, prepare: () -> Void = {},
                         ready: () -> Bool = { true }, requireVerification: Bool = false,
+                        requestDeadline: ContinuousClock.Instant? = nil,
                         grounded: () -> Bool = { true }, openedWindow: () -> Bool = { false },
                         write: () async -> Delivery, effect: () -> Effect,
                         evidence: String, timing: Timing = .init()) async -> DesktopResult {
@@ -300,6 +331,7 @@ enum GeneralAction {
         }
         guard let permit = action.permit, permit.cmdID == action.id,
               permit.expiresAt > Date().timeIntervalSince1970, authority.activeRevision == turn,
+              requestDeadline.map({ .now < $0 }) ?? true,
               authority.commitWrite() else { return .refused("Action expired or stopped") }
         let delivery = await write()
         if case .abandoned(let reason) = delivery, !asked, !Task.isCancelled, authority.activeRevision == turn {

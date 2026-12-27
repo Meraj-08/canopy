@@ -1,10 +1,78 @@
 import CanopyBrainClient
 import CanopySpeech
 import Foundation
+import SwiftUI
 import Testing
 @testable import Canopy
 
 struct PanelSessionFactsTests {
+    @Test(arguments: [false, true]) @MainActor
+    func shortcutRetriesNeverAcquireTypedPreviewEligibility(emptyBeforeRetry: Bool) async throws {
+        let domain = "ShortcutRetry." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        defer { session.emergencyStop() }
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                    openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        let draft = session.draft
+        let request = "show markup toolbar"
+        draft.reviewShortcut(request)
+        #expect(!draft.isTypedSubmission(request))
+        try #require(session.beginTurn(goal: draft.text, target: nil, mode: .drive))
+        session.isRunning = true
+        session.clearSubmittedDraft()
+        await session.handleServerEvent(.taskUpdated(status: "no_model", summary: "No model"))
+        try #require(session.taskView.blocker == .noModel && draft.text == request)
+        #expect(!draft.reviewingVoice && !draft.isTypedSubmission(request))
+
+        // Observe the actual submission before the panel puts back a refused
+        // request. Stop at the injected preflight without opening a writer.
+        var eligible: [Bool] = []
+        session.accessibilityAllowed = {
+            eligible.append(draft.isTypedSubmission(draft.text))
+            return false
+        }
+        if emptyBeforeRetry { session.clearSubmittedDraft() }
+        _ = panel.perform(.tryAgain)
+        #expect(draft.text == request && !draft.isTypedSubmission(request))
+        panel.draftText.wrappedValue = ""
+        panel.draftText.wrappedValue = "show"
+        panel.draftText.wrappedValue = request
+        _ = panel.perform(.submit(request))
+        _ = panel.perform(.tryAgain)
+        #expect(eligible == [false, true, false])
+        #expect(session.connection == nil && !session.isRunning)
+    }
+
+    @Test @MainActor func restoredDraftNeedsFreshEditorInput() throws {
+        let domain = "DraftOrigin." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let panel = PanelConnection(session: session, stopPending: false, mode: .act,
+                                    openPip: {}, openHistory: {}, openSettings: {}, hidePip: {}, closePanel: {})
+        let draft = session.draft
+        let request = "hide markup toolbar"
+        for restore in [
+            { draft.text = request },
+            { draft.load(request) },
+            { draft.load(request, voiceDerived: true); draft.resetVoiceReview() },
+            { _ = panel.perform(.fillCommand(request)) }
+        ] {
+            draft.editorText.wrappedValue = ""
+            draft.editorText.wrappedValue = request
+            #expect(draft.isTypedSubmission(request))
+            #expect(!draft.isTypedSubmission("show markup toolbar"))
+            restore()
+            draft.editorText.wrappedValue = request
+            #expect(!draft.isTypedSubmission(request))
+            draft.editorText.wrappedValue = request + " "
+            draft.editorText.wrappedValue = request
+            #expect(!draft.isTypedSubmission(request))
+        }
+    }
+
     @Test func everyControlNamesTheSameThreeModes() {
         #expect(PipMode.allCases.map(\.title) == ["Act", "Guide", "Watch"])
     }
