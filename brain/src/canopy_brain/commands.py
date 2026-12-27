@@ -141,9 +141,10 @@ EVERYDAY_FIELDS = {
     "new_note": (), "open": ("item",), "append": ("payload",), "insert": ("payload",),
     "heading": (), "bold": (), "checklist": (), "tick": ("item",),
     "select": ("item",), "rename": ("item", "new_name"), "new_folder": ("new_name",),
+    "move_other": ("item",), "copy_other": ("item",),
     "move": ("item", "destination"), "copy": ("item", "destination"), "trash": ("item",),
 }
-FINDER_OPERATIONS = frozenset({"select", "rename", "new_folder", "move", "copy", "trash"})
+FINDER_OPERATIONS = frozenset({"select", "rename", "new_folder", "move", "copy", "move_other", "copy_other", "trash"})
 
 
 def everyday_app(args: dict[str, Any]) -> str | None:

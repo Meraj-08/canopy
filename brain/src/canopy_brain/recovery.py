@@ -150,6 +150,8 @@ With current Drive image only: visual_click X Y "Show Sidebar" "Hide Sidebar"
 for unique reversible AXButton or pixel_click X Y "target" with user review if no ref fits.
 For one foreground Finder request use everyday select "item", everyday rename "item" "new name",
 everyday new_folder "name", everyday move "item" "folder", everyday copy "item" "folder" or everyday trash "item".
+For the other Finder window (दूसरी विंडो, doosri window), use everyday move_other "item" or everyday copy_other "item".
+For a named folder in another window use move or copy with the exact folder name. Never infer a name from the screen.
 For Notes use everyday new_note, everyday open "title", everyday append "text", everyday insert "text",
 everyday heading, everyday bold, everyday checklist or everyday tick "item".
 Insert writes at the cursor. Use only exact user-supplied names and text. The Mac checks the request and asks before acting.

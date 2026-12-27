@@ -2,6 +2,7 @@ import Foundation
 
 enum EverydayIntent: Equatable {
     case newNote, open(String), append(String), insert(String), heading, bold, checklist, tick(String)
+    case moveOther(String), copyOther(String)
     case select(String), rename(String, String), folder(String), move(String, String), copy(String, String), trash(String)
 
     init?(signed a: DesktopAction.Arguments) {
@@ -29,6 +30,8 @@ enum EverydayIntent: Equatable {
         case ("new_folder", nil, let name?, nil, nil): self = .folder(name)
         case ("move", let item?, nil, let folder?, nil): self = .move(item, folder)
         case ("copy", let item?, nil, let folder?, nil): self = .copy(item, folder)
+        case ("move_other", let item?, nil, nil, nil): self = .moveOther(item)
+        case ("copy_other", let item?, nil, nil, nil): self = .copyOther(item)
         case ("trash", let item?, nil, nil, nil): self = .trash(item)
         default: return nil
         }
@@ -39,7 +42,7 @@ enum EverydayIntent: Equatable {
         switch self {
         case .newNote, .heading, .bold, .checklist: []
         case .open(let s), .append(let s), .insert(let s), .tick(let s), .select(let s),
-             .folder(let s), .trash(let s): [Data(s.utf8)]
+             .folder(let s), .moveOther(let s), .copyOther(let s), .trash(let s): [Data(s.utf8)]
         case .rename(let a, let b), .move(let a, let b), .copy(let a, let b): [Data(a.utf8), Data(b.utf8)]
         }
     }
@@ -53,7 +56,7 @@ enum EverydayIntent: Equatable {
 
     var finder: Bool {
         switch self {
-        case .select, .rename, .folder, .move, .copy, .trash: true
+        case .select, .rename, .folder, .move, .copy, .moveOther, .copyOther, .trash: true
         default: false
         }
     }
@@ -91,6 +94,8 @@ extension CommandIntentParser {
             ("tick (.+)|(.+) पर टिक करो|(.+) tick karo", EverydayIntent.tick),
             ("select (.+)|(.+) चुनो|(.+) chuno", EverydayIntent.select),
             ("(?:create (?:a )?)?new folder (.+)|(.+) फ़ोल्डर बनाओ|(.+) folder banao", EverydayIntent.folder),
+            ("move (.+) to (?:the )?other window|(.+) को दूसरी विंडो में ले जाओ|(.+) ko (?:doosri|dusri) window mein le jao", EverydayIntent.moveOther),
+            ("copy (.+) to (?:the )?other window|(.+) को दूसरी विंडो में कॉपी करो|(.+) ko (?:doosri|dusri) window mein copy karo", EverydayIntent.copyOther),
             ("trash (.+)|move (.+) to trash|(.+) को ट्रैश में डालो|(.+) ko trash mein dalo", EverydayIntent.trash)
         ]
         for (pattern, make) in single {

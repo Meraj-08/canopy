@@ -2723,15 +2723,17 @@ public final class DesktopActionExecutor {
                 return .refused("Use one exact request in a clear Notes or Finder window.")
             }
             let identity = binding, task = readGate.task
-            let adapter = EverydayAccessibility(root: root, window: window, controls: { [self] in
+            let adapter = EverydayAccessibility(root: root, window: window, scanWindow: { [self] window in
                 let budget = AXReadBudget(deadline: .now + .milliseconds(350))
                 let scan = AXTraversal.scan([window], limit: Self.generalScanLimit,
                     withinBudget: { budget.available }, children: children)
                 return scan.status == .complete ? scan.nodes : nil
             }, name: { [self] row in
                 AXScreenReading.name(of: row, focused: focused, reader: reader(.window()))
-            }, native: { [self] node in
-                guard context.owns(node), let chain = path(node, through: window) else { return false }
+            }, nativeInWindow: { [self] node, owner in
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(node, &pid) == .success, pid == target.processIdentifier,
+                      node.element(kAXWindowAttribute) == owner, let chain = path(node, through: owner) else { return false }
                 return ReadContentGate.Place(roles: chain.map { $0.string(kAXRoleAttribute) }) == .native
             })
             return await adapter.run(intent, action: action, authority: authority, pace: actionPace, sleep: paceSleep,

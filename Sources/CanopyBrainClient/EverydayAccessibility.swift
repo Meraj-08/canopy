@@ -4,9 +4,12 @@ import ApplicationServices
 @MainActor
 struct EverydayAccessibility {
     let root, window: AXUIElement
-    let controls: () -> [AXUIElement]?
+    let scanWindow: (AXUIElement) -> [AXUIElement]?
     let name: (AXUIElement) -> String?
-    let native: (AXUIElement) -> Bool
+    let nativeInWindow: (AXUIElement, AXUIElement) -> Bool
+
+    private func controls() -> [AXUIElement]? { scanWindow(window) }
+    private func native(_ node: AXUIElement) -> Bool { nativeInWindow(node, window) }
 
     struct Step {
         let control: AXUIElement
@@ -16,6 +19,7 @@ struct EverydayAccessibility {
         let current: () -> Bool
         let write: (() -> Bool) -> GeneralAction.Delivery
         let verified: () -> Bool
+        var transfer: FinderTransfer? = nil
         var selection: NoteSelectionGuard<AXUIElement>? = nil
     }
 
@@ -45,10 +49,7 @@ struct EverydayAccessibility {
     }
 
     private func finder() -> (FinderView, List)? {
-        let ref = window.documentReference
-        guard let folder = ref.hasPrefix("/") ? URL(fileURLWithPath: ref) : URL(string: ref),
-              folder.isFileURL, ["", "localhost"].contains(folder.host ?? ""),
-              let nodes = controls() else { return nil }
+        guard let folder = finderFolder(window), let nodes = controls() else { return nil }
         let tables = lists(nodes).filter { list in
             QuietRowSelection.container(bundle: "com.apple.finder", label: list.node.rawLabel,
                 identifier: list.node.string(kAXIdentifierAttribute)) == .listView
@@ -71,6 +72,16 @@ struct EverydayAccessibility {
     func finderStep(_ intent: EverydayIntent) throws -> Step {
         guard let (view, list) = finder(), list.selected.count <= 1 else {
             throw EverydayFailure("Show one Finder list with readable file names.")
+        }
+        switch intent {
+        case .move, .copy, .moveOther, .copyOther:
+            guard let windows = otherWindows(source: view.folder) else {
+                throw EverydayFailure("Check the open Finder windows.")
+            }
+            if let destination = try Window.choose(intent, from: windows) {
+                return try transferStep(intent, view, list, destination)
+            }
+        default: break
         }
         let plan = try FinderPlan(intent, view)
         let index = view.rows.firstIndex(of: plan.source)
@@ -111,6 +122,56 @@ struct EverydayAccessibility {
             guard let (fresh, now) = finder(), now.node == list.node else { return false }
             return plan.proves(fresh)
         })
+    }
+
+    private func transferStep(_ intent: EverydayIntent, _ view: FinderView, _ list: List,
+                              _ destination: Window) throws -> Step {
+        try FinderPlan.checkWindowFolder(destination.folder)
+        let adapter = EverydayAccessibility(root: root, window: destination.id, scanWindow: { node in
+            guard finderFolder(node) == destination.folder, let nodes = scanWindow(node),
+                  !nodes.contains(where: { $0.sensitive || $0.string(kAXRoleAttribute) == kAXSheetRole }) else { return nil }
+            return nodes
+        }, name: name, nativeInWindow: nativeInWindow)
+        let missing = EverydayFailure("Show both folders in Finder list view.")
+        guard let (other, table) = adapter.finder(), other.folder == destination.folder,
+              let frame = AXTreeCrawler.frameAttribute(table.node), !frame.isEmpty else { throw missing }
+        switch intent {
+        case .move(_, let name), .copy(_, let name):
+            try requireUnambiguous(name, in: view, destination: other.folder)
+        default: break
+        }
+        let plan = try FinderPlan(intent, view, other: other)
+        guard let index = view.rows.firstIndex(of: plan.source) else { throw missing }
+        func matches() -> Bool {
+            destination.matches(intent, live: otherWindows(source: view.folder, destination: destination.id))
+        }
+        let transfer = FinderTransfer(plan: plan, windowsMatch: matches, visible: {
+            var hit: AXUIElement?
+            return AXTreeCrawler.frameAttribute(table.node) == frame &&
+                AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(frame.midX),
+                    Float(frame.midY), &hit) == .success && hit?.element(kAXWindowAttribute) == destination.id
+        })
+        return Step(control: list.rows[index], title: plan.title, detail: "Check both paths.", text: nil,
+            current: {
+                guard matches(), let (fresh, now) = finder(), now.node == list.node, now.rows == list.rows,
+                      let (next, target) = adapter.finder(), target.node == table.node,
+                      target.rows == table.rows else { return false }
+                return plan.current(fresh, other: next)
+            }, write: { _ in
+                do { try plan.writeTransfer(); return .delivered }
+                catch { return .unknown }
+            }, verified: {
+                guard let (fresh, now) = finder(), now.node == list.node,
+                      let (next, target) = adapter.finder(), target.node == table.node, matches() else { return false }
+                return plan.proves(fresh, other: next)
+            }, transfer: transfer)
+    }
+
+    private func requireUnambiguous(_ name: String, in view: FinderView, destination: URL) throws {
+        if view.rows.contains(where: { $0.deletingLastPathComponent().path == view.folder.path &&
+            $0.lastPathComponent == name && $0.path != destination.path }) {
+            throw EverydayFailure("Which folder? Use a different folder name.")
+        }
     }
 
     private enum FinderPlanError: Error { case selection, trash }
@@ -346,7 +407,10 @@ extension EverydayAccessibility {
         }
         let proof = intent.finder ? "Finder result verified." : "Notes result verified."
         func precommit(atEnd: Bool) -> DesktopResult? {
-            NoteSelectionGuard.precommit(intent, gate: step.selection, atEnd: atEnd) {
+            if let transfer = step.transfer {
+                return transfer.precommit { hold(step.control, role, frame) }
+            }
+            return NoteSelectionGuard.precommit(intent, gate: step.selection, atEnd: atEnd) {
                 hold(step.control, role, frame)
             }
         }
