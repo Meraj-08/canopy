@@ -99,11 +99,19 @@ struct ReadGateSessionTests {
 
     /// Only code the user starts may clear the gate. A brain message handler never does.
     @Test func onlyUserActionsBeginATask() throws {
-        let callers = try sources().flatMap { file in
+        let all = try sources()
+        let callers = all.flatMap { file in
             Array(repeating: file.name, count: file.text.components(separatedBy: "readGate.beginTask(").count - 1)
         }
         #expect(callers.sorted() == ["LiveSessionController+Handoff.swift", "LiveSessionController+Media.swift",
-                                     "LiveSessionController+ReadGate.swift"])
+                                     "LiveSessionController+ReadGate.swift", "ParagraphHandoff.swift"])
+        let paragraph = try #require(all.first { $0.name == "ParagraphHandoff.swift" }).text
+        #expect(paragraph.contains("readGate.beginTask(alreadyRead: true)"))
+        for name in ["LiveSessionController+Events.swift", "LiveSessionController+Execution.swift"] {
+            let handler = try #require(all.first { $0.name == name }).text
+            #expect(!handler.contains("handleParagraph("))
+            #expect(!handler.contains("startParagraph("))
+        }
     }
 
     /// A paired agent's request asks the port about that agent when the user approves,
