@@ -68,7 +68,11 @@ struct LocalTaskRetrievalTests {
         #expect(LocalTaskRetrieval.rank(query, in: records, limit: 3).map(\.entryID) == [expected])
         #expect(LocalTaskRetrieval.rank("launch project a", in: records).map(\.entryID) == [expected])
         #expect(LocalTaskRetrieval.rank("directory A", in: records).map(\.entryID) == [other])
+        #expect(LocalTaskRetrieval.rank("directory B", in: records).isEmpty)
         #expect(!LocalTaskRetrieval.rank("open a project", in: records).isEmpty)
+        let folderB = try save("Open Project C in folder B", in: store)
+        #expect(LocalTaskRetrieval.rank("directory b", in: store.selectedMemory).map(\.entryID) == [folderB])
+        #expect(LocalTaskRetrieval.rank("directory C", in: store.selectedMemory).isEmpty)
     }
 
     @Test func literalThenParaphraseThenRecencyWithStableTies() throws {

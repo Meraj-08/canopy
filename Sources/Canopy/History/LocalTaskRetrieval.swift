@@ -41,10 +41,10 @@ enum LocalTaskRetrieval {
             negated = tokens.contains { negatives.contains($0) }
             words = tokens.enumerated().compactMap { index, word in
                 // Keep the noun searchable on its own and bind the label to it.
-                // “Project B in folder A” must not satisfy “Project A”.
-                if word == "a", index > 0 {
+                // “Project B in folder A” must not satisfy “Project A” or “folder B”.
+                if index > 0, word.count == 1, word.first?.isLetter == true {
                     let noun = aliases[tokens[index - 1]] ?? tokens[index - 1]
-                    if labelNouns.contains(noun) { return noun + " a" }
+                    if labelNouns.contains(noun) { return noun + " " + word }
                 }
                 return filler.contains(word) ? nil : word
             }
