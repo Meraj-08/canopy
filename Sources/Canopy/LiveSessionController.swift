@@ -357,7 +357,12 @@ final class LiveSessionController: ObservableObject {
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
-        clearParagraphAndPoints()
+        if heldParagraph != nil {
+            // A parked selection owns a revoked connection and a disarmed detector.
+            emergencyStop(reason: "Starting a new request.", interrupted: true)
+        } else {
+            clearParagraphAndPoints()
+        }
         continuity = nil
         guard admitRequest(goal) else { return false }
         answerProvenance = AnswerProvenance()

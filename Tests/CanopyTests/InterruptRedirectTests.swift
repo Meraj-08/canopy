@@ -589,10 +589,30 @@ extension InterruptRedirectTests {
 }
 
 extension InterruptRedirectTests {
-    private func document(_ number: Int32, _ title: String) -> ParagraphDocuments.Stamp {
+    private func document(_ number: Int32, _ title: String, pid: Int32? = nil) -> ParagraphDocuments.Stamp {
         let window = AXUIElementCreateApplication(number)
-        return .init(identity: .init(pid: number, window: window, title: title, document: ""),
+        return .init(identity: .init(pid: pid ?? number, window: window, title: title, document: ""),
                      editor: window, minimized: false, digest: SHA256.hash(data: Data()))
+    }
+
+    private func installDetector(_ session: LiveSessionController, _ gate: LiveExecutionAuthority) -> HumanTakeoverDetector {
+        // Separate TextEdit windows share a process. The third window belongs to another app.
+        let probe = TouchProbe(frontmostPID: { 120002 }, windows: {
+            [120002, 120002, 120090].enumerated().map { index, pid in
+                [kCGWindowOwnerPID as String: pid, kCGWindowLayer as String: 0,
+                 kCGWindowBounds as String: CGRect(x: index * 100, y: 0, width: 100, height: 100).dictionaryRepresentation]
+            }
+        })
+        let detector = HumanTakeoverDetector(revoking: gate, probe: probe) { [weak session, weak gate] _ in
+            Task { @MainActor in
+                guard let session, let gate, session.authority === gate else { return }
+                session.emergencyStop()
+            }
+        }
+        detector.arm()
+        detector.watch(.app(120002))
+        session.takeoverDetector = detector
+        return detector
     }
 
     private func pauseMove(_ session: LiveSessionController, _ gate: LiveExecutionAuthority, _ id: UUID,
@@ -629,6 +649,7 @@ extension InterruptRedirectTests {
         #expect(!gate.commitWrite() && !move.transfer.ready)
         #expect(session.pendingApproval == nil && executor.paragraphWrite == nil)
         if let detector = session.takeoverDetector { #expect(detector.isArmed) }
+        if stage == "draining" { return move }
         if stage == "before" { session.recordCreatedDocument(old.editor, for: move) }
         await session.handleServerEvent(.taskPaused(resumeID: id, uncertain: stage == "server"))
         #expect(session.pausedTask == nil && session.paragraph == nil)
@@ -660,15 +681,29 @@ extension InterruptRedirectTests {
 }
 
 extension InterruptRedirectTests {
-    @Test(arguments: ["Stop", "Cancel", "private", "task", "sign-out", "disconnect", "expiry", "edited"])
+    @Test func takeoverDuringDrainStopsMove() async throws {
+        try await running { session, gate, id in
+            let detector = installDetector(session, gate)
+            _ = try await pauseMove(session, gate, id, stage: "draining", old: document(120002, "Old"))
+            try #require(session.correctionPhase == .draining && session.heldParagraph != nil)
+            try #require(detector.observeMouseClick(at: CGPoint(x: 150, y: 50)) != nil)
+            for _ in 0..<20 where session.authority != nil { await Task.yield() }
+            #expect(session.heldParagraph == nil && session.takeoverDetector == nil && !gate.commitWrite())
+        }
+    }
+
+    @Test(arguments: ["Stop", "Cancel", "quit", "private", "task", "sign-out", "disconnect", "expiry", "edited"])
     func clearPausedMove(_ reason: String) async throws {
         try await running { session, gate, id in
+            let detector = installDetector(session, gate)
             _ = try await pauseMove(session, gate, id, stage: reason, old: document(120002, "Old"))
             #expect(session.statusLine.contains("other document"))
             let held = try #require(session.heldParagraph)
             #expect(held.transfer.deadline <= .now + .seconds(46))
             #expect(held.destination == nil && held.remaining.isEmpty && held.reference.isEmpty)
+            #expect(!detector.isArmed && gate.isRevoked)
             switch reason {
+            case "quit": session.shutdownOnQuit()
             case "private":
                 session.conversations.setPrivate(true)
                 #expect(session.conversations.isPrivate)
@@ -689,6 +724,7 @@ extension InterruptRedirectTests {
             default: #expect(session.submitCommand(reason, mode: .drive, notes: nil, typed: true))
             }
             #expect(session.paragraph == nil && session.heldParagraph == nil)
+            #expect(session.takeoverDetector == nil && session.authority == nil)
         }
     }
 
@@ -701,7 +737,9 @@ extension InterruptRedirectTests {
         let focused = resume ? old : other
         let target = DesktopTarget(pid: focused.identity.pid, bundle: "com.apple.TextEdit", window: focused.editor)
         try await running(foreground: { target }) { session, gate, id in
+            let detector = installDetector(session, gate)
             let move = try await pauseMove(session, gate, id, stage: choice, old: old)
+            #expect(!detector.isArmed)
             let originalToken = try #require(move.gateToken)
             #expect(session.heldParagraph?.gateToken == originalToken)
             session.paragraphCaret = { _ in NSRange(location: choice == "caret" ? 1 : 0, length: 0) }
@@ -717,6 +755,7 @@ extension InterruptRedirectTests {
                 #expect(session.paragraph?.gateToken == originalToken)
                 #expect(session.readGate.task == originalToken && session.readGate.hasRead)
             }
+            if choice != "two" { #expect(session.takeoverDetector == nil) }
             switch choice {
             case "none": #expect(session.statusLine.contains("Open the other"))
             case "two":
@@ -816,16 +855,14 @@ extension InterruptRedirectTests {
     @Test(arguments: ["Use this document", "इस दस्तावेज़ में डालो", "is document mein daalo", "unlisted", "single", "typed", "off", "escape"])
     func chooseParkedDocument(_ choice: String) async throws {
         let old = document(120002, "Old")
-        let other = document(120003, "Other")
+        let other = document(120003, "Other", pid: old.identity.pid)
         let third = document(120004, "Third")
         let extra = document(120005, "Extra")
         var focus = old
         try await running(foreground: {
             DesktopTarget(pid: focus.identity.pid, bundle: "com.apple.TextEdit", window: focus.editor)
         }) { session, gate, id in
-            let detector = HumanTakeoverDetector(revoking: gate)
-            detector.arm()
-            session.takeoverDetector = detector
+            let detector = installDetector(session, gate)
             let move = try await pauseMove(session, gate, id, stage: "approval", old: old)
             var options = choice == "single" ? [old, other] : [old, other, third]
             session.paragraphCaret = { _ in NSRange(location: 0, length: 0) }
@@ -850,9 +887,16 @@ extension InterruptRedirectTests {
             if choice == "escape" {
                 #expect(detector.observeKeyDown(keyCode: 53, nowMs: 1000) == nil)
                 #expect(detector.observeKeyDown(keyCode: 53, nowMs: 1100)?.kind == .doubleEscape)
+                for _ in 0..<20 where session.authority != nil { await Task.yield() }
+                #expect(session.heldParagraph == nil && session.takeoverDetector == nil)
                 return
             }
-            try #require(detector.observeMouseClick(at: CGPoint(x: 100, y: 100)) == nil)
+            let held = try #require(session.heldParagraph)
+            try #require(detector.observeMouseClick(at: CGPoint(x: 250, y: 50)) == nil)
+            try #require(detector.observeMouseClick(at: CGPoint(x: 150, y: 50)) == nil)
+            #expect(detector.observeKeyDown(keyCode: 0) == nil)
+            #expect(session.heldParagraph === held && held.source.text == move.source.text)
+            #expect(gate.stopTimingSnapshot().postStopWrites == 0)
             #expect(!detector.isArmed && !gate.commitWrite())
             options.append(extra)
             focus = choice == "unlisted" ? extra : other
@@ -873,6 +917,17 @@ extension InterruptRedirectTests {
                 let next = try #require(session.paragraph)
                 #expect(session.isRunning && next.destination == other && next.reference != move.reference)
                 #expect(session.heldParagraph == nil && !move.transfer.ready)
+                try #require(session.takeoverDetector == nil)
+                let fresh = LiveExecutionAuthority(mode: .drive)
+                try #require(!detector.isArmed)
+                try #require(!fresh.admit(detector: detector))
+                session.authority = fresh
+                let active = installDetector(session, fresh)
+                try #require(fresh.admit { { active.isArmed } })
+                try #require(active.observeMouseClick(at: CGPoint(x: 150, y: 50)) != nil)
+                #expect(!fresh.commitWrite())
+                for _ in 0..<20 where session.authority != nil { await Task.yield() }
+                #expect(!session.isRunning && session.paragraph == nil)
             }
         }
     }
