@@ -260,6 +260,22 @@ class GeneralPlanTests(GeneralActFixture):
         self.assertNotIn("in", self.prompts[0]["controls"][0])
         self.assertEqual([c["label"] for c in self.prompts[0]["controls"]], ["Open", "Search", "", "", "", ""])
 
+    async def test_cross_frame_twins_ask_without_exposing_urls(self):
+        self.s.local_only = True
+
+        def twin(index):
+            same = SameLabel.from_wire(dict(position=index, count=2, distinct=True, across_frames=True,
+                                            context="https://pay.test/login?private=1"))
+            return button(index, "Next", ambiguous=True, same_label=same)
+        self.s.update_elements([twin(1), twin(2)])
+        await self.run_goal(['say "Which Next button, first or second?"'], [], goal="Press Next")
+        self.assertFalse(self.commands)
+        controls = self.prompts[0]["controls"]
+        self.assertEqual(len(controls), 2)
+        self.assertTrue(all(c["across_frames"] and not c["distinct"] for c in controls))
+        self.assertNotIn("pay.test", json.dumps(self.prompts))
+        self.assertIn("across_frames", self.systems[0])
+
     async def test_planner_sees_position_and_context_and_indistinct_press_is_flagged(self):
         self.s.local_only = True
         def row(ref, distinct, context):

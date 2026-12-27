@@ -190,6 +190,7 @@ class SameLabel:
     count: int
     context: str | None
     distinct: bool
+    across_frames: bool = False
 
     @classmethod
     def from_wire(cls, value: Any) -> SameLabel | None:
@@ -201,7 +202,8 @@ class SameLabel:
                 or context is not None and (not isinstance(context, str) or len(context) > 160)
                 or type(value.get("distinct")) is not bool):
             return None
-        return cls(position, count, context, value["distinct"])
+        across = value.get("across_frames") is True
+        return cls(position, count, None if across else context, value["distinct"] and not across, across)
 
 
 @dataclass(frozen=True, slots=True)

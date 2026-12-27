@@ -7,7 +7,7 @@ import Foundation
 /// them, never authorizes a write, and never decides the window is safe.
 final class PinnedWindowWatch: @unchecked Sendable {
     enum Notice: Equatable {
-        case moved, resized, focusedElement, value, layout, ignored
+        case moved, resized, focusedElement, value, layout, document, ignored
 
         init(_ name: CFString) {
             if CFEqual(name, kAXMovedNotification as CFString) { self = .moved }
@@ -15,17 +15,20 @@ final class PinnedWindowWatch: @unchecked Sendable {
             else if CFEqual(name, kAXFocusedUIElementChangedNotification as CFString) { self = .focusedElement }
             else if CFEqual(name, kAXValueChangedNotification as CFString) { self = .value }
             else if CFEqual(name, kAXLayoutChangedNotification as CFString) { self = .layout }
+            else if PinnedWindowWatch.documentNotices.contains(name as String) { self = .document }
             else { self = .ignored }
         }
 
         var retiresReference: Bool { self != .ignored }
     }
 
+    private static let documentNotices = ["AXLoadComplete", "AXLayoutComplete", "AXSelectedChildrenChanged"]
+
     let pinnedPID: pid_t
     private let overlayPIDs: Set<pid_t>
     private let ownAction: @Sendable () -> Bool
     private let lock = NSLock()
-    private var pinnedWindow: AXUIElement?
+    private let pinnedWindow: AXUIElement?
     private var tearDown: (() -> Void)?
     private var stale = false
     private var deferred = false
@@ -35,8 +38,9 @@ final class PinnedWindowWatch: @unchecked Sendable {
     /// Drops the burst caused by reading the window. A later notice still counts.
     private var quietUntil: ContinuousClock.Instant?
 
-    init(pinnedPID: pid_t, overlayPIDs: Set<pid_t>, ownAction: @escaping @Sendable () -> Bool) {
+    init(pinnedPID: pid_t, window: AXUIElement? = nil, overlayPIDs: Set<pid_t>, ownAction: @escaping @Sendable () -> Bool) {
         self.pinnedPID = pinnedPID
+        self.pinnedWindow = window
         self.overlayPIDs = overlayPIDs
         self.ownAction = ownAction
     }
@@ -89,17 +93,20 @@ final class PinnedWindowWatch: @unchecked Sendable {
 
     func endSettlingForTesting() { endSettling(token: nil) }
 
-    func note(_ notice: Notice, sourcePID: pid_t) {
+    func note(_ notice: Notice, sourcePID: pid_t, sourceWindow: AXUIElement? = nil) {
         lock.lock()
         defer { lock.unlock() }
         guard !stopped, notice.retiresReference else { return }
         guard sourcePID == pinnedPID, !overlayPIDs.contains(sourcePID) else { return }
+        // Document notices are registered on the application. Ignore only
+        // known siblings. An unreadable owner might be our own subframe.
+        if notice == .document, let pinnedWindow, let sourceWindow, sourceWindow != pinnedWindow { return }
         // Our own write must not refresh the task in a loop. Keep one mark for afterwards.
         if ownAction() {
             deferred = true
             return
         }
-        if settling || quietUntil.map({ ContinuousClock.now < $0 }) == true { return }
+        if notice != .document && (settling || quietUntil.map({ ContinuousClock.now < $0 }) == true) { return }
         stale = true
     }
 
@@ -148,12 +155,12 @@ final class PinnedWindowWatch: @unchecked Sendable {
     static func install(
         pid: pid_t,
         window: AXUIElement,
+        browser: Bool,
         overlayPIDs: Set<pid_t>,
         ownAction: @escaping @Sendable () -> Bool
     ) -> PinnedWindowWatch? {
-        let watch = PinnedWindowWatch(pinnedPID: pid, overlayPIDs: overlayPIDs, ownAction: ownAction)
-        watch.pinnedWindow = window
-        let installed = watch.install { watch.subscribe(pid: pid, window: window) }
+        let watch = PinnedWindowWatch(pinnedPID: pid, window: window, overlayPIDs: overlayPIDs, ownAction: ownAction)
+        let installed = watch.install { watch.subscribe(pid: pid, window: window, browser: browser) }
         return installed ? watch : nil
     }
 
@@ -166,7 +173,7 @@ final class PinnedWindowWatch: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func subscribe(pid: pid_t, window: AXUIElement) -> (() -> Void)? {
+    private func subscribe(pid: pid_t, window: AXUIElement, browser: Bool) -> (() -> Void)? {
         guard Thread.isMainThread else { return nil }
         var created: AXObserver?
         guard AXObserverCreate(pid, Self.callback, &created) == .success, let observer = created else { return nil }
@@ -186,6 +193,14 @@ final class PinnedWindowWatch: @unchecked Sendable {
             }
             added.append((node, name))
         }
+        // Optional browser notifications. Unsupported ones must not tear down
+        // the mandatory window subscriptions. AX also sends these for subframes.
+        for name in browser ? Self.documentNotices : [] {
+            if AXObserverAddNotification(observer, application, name as CFString,
+                                         Unmanaged.passUnretained(self).toOpaque()) == .success {
+                added.append((application, name as CFString))
+            }
+        }
         let source = AXObserverGetRunLoopSource(observer)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         return {
@@ -199,6 +214,13 @@ final class PinnedWindowWatch: @unchecked Sendable {
         let watch = Unmanaged<PinnedWindowWatch>.fromOpaque(refcon).takeUnretainedValue()
         var pid: pid_t = 0
         let source = AXUIElementGetPid(element, &pid) == .success ? pid : watch.pinnedPID
-        watch.note(Notice(name), sourcePID: source)
+        let notice = Notice(name)
+        var owner: AXUIElement?
+        if notice == .document {
+            AXUIElementSetMessagingTimeout(element, 0.04)
+            owner = element.element(kAXWindowAttribute)
+            if owner == nil, element.string(kAXRoleAttribute) == kAXWindowRole { owner = element }
+        }
+        watch.note(notice, sourcePID: source, sourceWindow: owner)
     }
 }
