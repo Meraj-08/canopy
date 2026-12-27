@@ -155,11 +155,11 @@ struct ContinuityScopeTests {
         return live
     }
 
-    private func source(_ live: LiveSessionController, focus: Focus, safe: Bool = true,
+    private func source(_ live: LiveSessionController, focus: Focus, goal: String = "Find failed PR emails", safe: Bool = true,
                         status: ConversationEntry.Status = .completed, notes: Bool = false) throws {
         let target = try window(100001, "test.editor")
         focus.target = target
-        live.draft.editorText.wrappedValue = "Find failed PR emails"
+        live.draft.editorText.wrappedValue = goal
         try #require(live.submitDraft())
         let gate = LiveExecutionAuthority(mode: .guide)
         try #require(gate.admit(detector: nil))
@@ -250,6 +250,27 @@ struct ContinuityScopeTests {
         #expect(live.continuity == nil)
     }
 
+    @Test(arguments: ["What did we do yesterday?", "Can you remember things about me?"])
+    func localReplyEndsContinuityWithoutAddingHistory(_ question: String) throws {
+        let focus = Focus(), live = session(focus)
+        defer { live.emergencyStop() }
+        try source(live, focus: focus, goal: "Summarize this window", status: .preview)
+        try #require(live.continuity != nil && live.activeEntryID != nil)
+        let entries = try #require(live.conversations.selectedConversation?.entries)
+        let observation = live.observationGeneration
+        live.draft.editorText.wrappedValue = question
+        try #require(live.submitDraft())
+        #expect(live.taskState == .ended(.reply(live.statusLine)))
+        #expect(live.activeEntryID == nil && live.continuity == nil)
+        #expect(live.observationGeneration == observation)
+
+        focus.target = try window(100002, "com.apple.mail")
+        live.draft.editorText.wrappedValue = "Do the same here"
+        #expect(!live.submitDraft())
+        #expect(!live.isRunning && live.currentTurn == nil && live.grant == nil)
+        #expect(live.conversations.selectedConversation?.entries == entries)
+    }
+
     @Test(arguments: [true, false])
     func typedTransitionRetiresOldAuthorityAndStartsCleanTurn(mail: Bool) throws {
         let focus = Focus(), live = session(focus)
@@ -276,7 +297,8 @@ struct ContinuityScopeTests {
 
     enum Refusal: CaseIterable {
         case sameWindow, missing, windowless, stale, revoked, changedChat, cleared, privateMode, privateSource,
-             external, notes, sensitive, uncertain, interrupted, failed, nonTyped, media, differentMode, noAccessibility
+             external, notes, sensitive, uncertain, interrupted, failed, nonTyped, media, differentMode, noAccessibility,
+             inactiveEntry
     }
 
     @Test(arguments: Refusal.allCases)
@@ -297,6 +319,7 @@ struct ContinuityScopeTests {
         case .windowless: focus.target = DesktopTarget(pid: 100002, bundle: "test.fixture", window: nil)
         case .stale: live.observationGeneration += 1
         case .revoked: live.authority?.revoke()
+        case .inactiveEntry: live.activeEntryID = nil
         case .changedChat: _ = live.conversations.newConversation()
         case .cleared: try #require(live.conversations.clear())
         case .privateMode:

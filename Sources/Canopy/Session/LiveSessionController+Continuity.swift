@@ -41,7 +41,7 @@ extension LiveSessionController {
               let previous = continuity.retiredSource ?? boundTarget, previous.window != nil,
               let target, target.window != nil, target != previous, foreground() == target,
               let conversation = conversations.selectedConversation, let last = conversation.entries.last,
-              last.target == previous.bundle, last.mode == mode.rawValue,
+              activeEntryID == last.id, last.target == previous.bundle, last.mode == mode.rawValue,
               last.status == .completed || last.status == .preview,
               last.steps.allSatisfy({ $0.verification == .verified }),
               (try? conversations.taskRevision()) != nil else { return nil }
