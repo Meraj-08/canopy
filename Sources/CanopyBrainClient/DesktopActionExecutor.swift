@@ -318,6 +318,8 @@ public final class DesktopActionExecutor {
     private var selectedTabs: [AXUIElement: Bool] = [:]
     package var interruptedEdit: InterruptedEdit?
     private var invalidated = false
+    /// Notices for the window pinned to the active task. A notice only marks references stale.
+    private var pinnedWatch: PinnedWindowWatch?
     private var visualHold = false
     private var sampleOffset = 0
     private var ancestry: [Int: [AXUIElement]] = [:]
@@ -329,6 +331,8 @@ public final class DesktopActionExecutor {
         self.requiredPID = requiredPID
         self.requiredDocument = requiredDocument
     }
+
+    deinit { pinnedWatch?.stop() }
 
     private struct LessonReview {
         let control: AXElementSnapshot
@@ -651,6 +655,66 @@ public final class DesktopActionExecutor {
                                                 &found) == .success && found == control
     }
 
+    /// Drive write to a referenced control whose frame has not moved.
+    /// Returns a refresh refusal when something else is at the midpoint.
+    private func refuseIfUnmovedCovered(
+        _ element: AXUIElement, role: String, observed: [Double], kind: String,
+        mode: BrainExecutionMode, window: AXUIElement
+    ) -> DesktopResult? {
+        let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
+        let boundsChanged = observed != [frame.minX, frame.minY, frame.width, frame.height]
+        let windowFrame = AXTreeCrawler.frameAttribute(window)
+        guard ReferenceCovering.needsMidpoint(
+            drive: mode == .drive, kind: kind, role: role, frame: frame,
+            windowFrame: windowFrame, boundsChanged: boundsChanged
+        ) else { return nil }
+        guard !hit(element, point: CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+        return .refused(TargetRefusal.covered.message, refresh: true)
+    }
+
+    private static func canopyOverlayPIDs() -> Set<pid_t> {
+        Set(["dev.canopy.Canopy", "dev.canopy.FieldNotes"].flatMap {
+            NSRunningApplication.runningApplications(withBundleIdentifier: $0).map(\.processIdentifier)
+        })
+    }
+
+    private func releasePinnedWatch() {
+        pinnedWatch?.stop()
+        pinnedWatch = nil
+    }
+
+    /// One observer for the current task window. Re-arming clears stale without adding another.
+    private func armPinnedWatch() {
+        guard authority?.isActive == true, let app, let window, !app.isTerminated else {
+            releasePinnedWatch()
+            return
+        }
+        let pid = app.processIdentifier
+        if pinnedWatch?.pinnedPID == pid, pinnedWatch?.isWatching(window) == true {
+            pinnedWatch?.rearm()
+            return
+        }
+        releasePinnedWatch()
+        let authority = authority
+        pinnedWatch = PinnedWindowWatch.install(
+            pid: pid, window: window, overlayPIDs: Self.canopyOverlayPIDs(),
+            ownAction: { authority?.hasUnresolvedWrite == true }
+        )
+    }
+
+    /// Apply one coalesced notice. Own writes stay deferred so the task does not refresh itself forever.
+    private func applyPinnedStale() -> Bool {
+        guard authority?.isActive == true else {
+            releasePinnedWatch()
+            return false
+        }
+        guard pinnedWatch?.takeStale(ownAction: authority?.hasUnresolvedWrite == true) == true else { return false }
+        invalidated = true
+        clearReview()
+        clearNewDocumentBinding()
+        return true
+    }
+
     public var currentCaptureBinding: CaptureGrantBinding {
         let omission: CaptureInvalidationReason?
         if scopeRevoked {
@@ -913,6 +977,7 @@ public final class DesktopActionExecutor {
         app = nil
         window = nil
         focused = nil
+        releasePinnedWatch()
         #if DEBUG
         if let syntheticWindow {
             guard expected == nil || expected == syntheticWindow.target else { return nil }
@@ -953,6 +1018,7 @@ public final class DesktopActionExecutor {
         }
         guard documentMatches(win) else { return nil }
         window = win
+        defer { armPinnedWatch() }
         focused = root.element(kAXFocusedUIElementAttribute)
         let current = readSurface(root: root, window: win, pid: target.processIdentifier)
         surface = current
@@ -1638,6 +1704,7 @@ public final class DesktopActionExecutor {
     /// Read-only, coalesced invalidation while a proposal or review is outstanding.
     /// The synchronous dispatch check still runs if the polling interval misses a change.
     public func pollInvalidation(mode: BrainExecutionMode) -> Bool {
+        if applyPinnedStale() { return true }
         guard !invalidated, !visualHold, let app, let window else { return false }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.04)
@@ -2184,6 +2251,9 @@ public final class DesktopActionExecutor {
         if let window {
             guard scopeMatches(root: root, window: window) else { return .refused("Target changed") }
             if action.kind != "inspect" {
+                if applyPinnedStale() {
+                    return .refused("Observed layout changed", refresh: true)
+                }
                 guard !invalidated, bindingMatches(root: root, window: window) else {
                     return .refused("Observed layout changed", refresh: layerStatus == .complete)
                 }
@@ -2309,6 +2379,10 @@ public final class DesktopActionExecutor {
                 case .failure(let refusal):
                     return .refused("Control moved: \(refusal.message)", refresh: true)
                 }
+            } else if let covered = refuseIfUnmovedCovered(
+                el, role: old.role, observed: old.frame, kind: action.kind, mode: mode, window: window
+            ) {
+                return covered
             }
             referenced = el
         }
@@ -2434,6 +2508,14 @@ public final class DesktopActionExecutor {
             defer { createdDocument = nil }
             guard let field = action.kind == "type" ? focused : referenced else {
                 return .refused("Text needs a focused, ordinary field", refresh: true)
+            }
+            // Type writes the focused field, which may not be the named element checked above.
+            if referenced != field, let ref = handles.first(where: { $0.value == field })?.key,
+               let old = snapshots[ref],
+               let covered = refuseIfUnmovedCovered(
+                   field, role: old.role, observed: old.frame, kind: action.kind, mode: mode, window: window
+               ) {
+                return covered
             }
             let result = await textGeneral(action, field: field, lease: lease, in: context)
             // An edit that cannot be read back ends the run of silent steps.
