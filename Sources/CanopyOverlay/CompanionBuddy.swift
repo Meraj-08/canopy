@@ -46,7 +46,14 @@ package enum PipExpression: Sendable {
 }
 
 public struct CompanionModel: Sendable, Equatable {
-    public var state: CompanionState = .idle
+    public var state: CompanionState = .idle {
+        didSet {
+            if oldValue != state {
+                micActive = false
+                audioLevel = 0
+            }
+        }
+    }
     /// Optional guidance metadata. The companion itself always stays top-center.
     public var guidanceTarget: CGPoint?
     @available(*, deprecated, message: "Use guidanceTarget for metadata. Overlay placement is fixed.")
@@ -55,7 +62,8 @@ public struct CompanionModel: Sendable, Equatable {
         set { guidanceTarget = newValue }
     }
     public var statusText: String = "Canopy ready"
-    public var audioLevel: Double = 0.0 // 0.0 ... 1.0
+    /// Latest bounded listening level. Replaced on each sample and cleared on state changes.
+    public private(set) var audioLevel: Double = 0
     public var reduceMotion: Bool = false
 
     private var micActive = false
@@ -107,10 +115,6 @@ public struct CompanionModel: Sendable, Equatable {
         outcome = nil
         showingReply = false
         showingVoiceFeedback = false
-        if state != .listening || newState != .listening {
-            micActive = false
-            audioLevel = 0
-        }
         self.state = newState
         if let text { self.statusText = text }
         if let target { guidanceTarget = target }
@@ -130,9 +134,8 @@ public struct CompanionModel: Sendable, Equatable {
     }
 
     public mutating func updateAudioLevel(_ level: Double) {
-        guard state == .listening || state == .speaking else { return }
-        audioLevel = level.isFinite ? min(1, max(0, level)) : 0
         guard state == .listening else { return }
+        audioLevel = level.isFinite ? min(1, max(0, level)) : 0
         // Hysteresis on the streamer's scaled RMS. This detects sound, not speech.
         micActive = audioLevel >= (micActive ? 0.05 : 0.10)
         if micActive {
@@ -145,17 +148,20 @@ public struct CompanionModel: Sendable, Equatable {
 #if canImport(SwiftUI)
 public struct CompanionBuddyView: View {
     public let model: CompanionModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(model: CompanionModel) {
         self.model = model
     }
 
     public var body: some View {
+        let pose = CompanionFacePose(model: model, reduceMotion: reduceMotion)
         VStack(spacing: 6) {
-            CompanionCloud(expression: model.expression)
+            CompanionCloud(expression: pose.expression, micStrength: pose.strength)
                 .frame(width: 60, height: 45)
                 .accessibilityHidden(true)
             statusPill
+                .accessibilityHidden(true)
             statusCaption
         }
         .padding(.top, 10)
@@ -166,10 +172,9 @@ public struct CompanionBuddyView: View {
     private var statusPill: some View {
         ZStack {
             if model.state == .listening || model.state == .speaking {
-                let diameter = 25 + (model.reduceMotion ? 0 : CGFloat(model.audioLevel) * 3)
                 Circle()
                     .strokeBorder(accentColor.opacity(0.55), lineWidth: 1.5)
-                    .frame(width: diameter, height: diameter)
+                    .frame(width: 25, height: 25)
             }
             Circle()
                 .fill(accentColor)
