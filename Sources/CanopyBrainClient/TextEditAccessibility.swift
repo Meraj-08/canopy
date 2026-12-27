@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 
 struct TextEditSelection {
+    static let rangeLimit = 4096
     static let documentByteLimit = 262144
 
     let range: NSRange
@@ -59,7 +60,7 @@ extension EverydayAccessibility {
         let missing = EverydayFailure("Select text in one TextEdit document and try again.")
         guard let editor = root.element(kAXFocusedUIElementAttribute), nativeInWindow(editor, window),
               editor.string(kAXRoleAttribute) == kAXTextAreaRole,
-              let range = editor.selectedRange, range.length > 0, range.length <= 4096,
+              let range = editor.selectedRange, range.length > 0, range.length <= TextEditSelection.rangeLimit,
               let title = window.read(kAXTitleAttribute) as? String, !title.isEmpty,
               WindowCaptureScope.allowsText(title), let document = window.paragraphReference, let rich = richDocument() else { throw missing }
         if case .style(let style) = intent { try style.requireRich(rich) }
@@ -105,10 +106,8 @@ extension EverydayAccessibility {
                 return style == .headingSize || (item.read(kAXMenuItemMarkCharAttribute) as? String)?.isEmpty == false
             }
         case .replaceSelection(let find, let new):
-            guard let edit = TextEditReplacement(before, range, find, new) else {
-                throw EverydayFailure("Check the exact words and select text with one style.")
-            }
-            action = "Replace matches in the selection?"
+            let edit = try TextEditReplacement(before, range, find, new)
+            action = edit.title
             preview = "Before: \(selection.text)\nAfter: \(edit.value)"
             replacement = edit.value
             available = { editor.accepts(kAXSelectedTextAttribute) }

@@ -46,10 +46,73 @@ struct TextEditPrecisionTests {
         }
     }
 
+    @Test func delimitersInBothArgumentsAndApostrophes() {
+        for (request, find, value) in [
+            (#"replace "Tea with milk in the selection" with "O'Brien's with tea" in the selection"#,
+             "Tea with milk in the selection", "O'Brien's with tea"),
+            (#"चयन में "चाय को दूध" को "चाय से बदलो" से बदलो"#, "चाय को दूध", "चाय से बदलो"),
+            (#"selection mein "Tea ko coffee" ko "chai se badlo" se badlo"#, "Tea ko coffee", "chai se badlo"),
+            ("replace O'Brien with D'Souza in selection", "O'Brien", "D'Souza")
+        ] {
+            #expect(CommandIntentParser.everyday(request) == .replaceSelection(find, value))
+        }
+        for request in [#"replace "Tea with milk in selection"#, #"replace "Tea"" with milk in selection"#,
+                        #"replace Tea with "milk" "extra" in selection"#, #"replace "Tea" with "milk in selection"#] {
+            #expect(CommandIntentParser.everyday(request) == nil)
+        }
+    }
+
+    private func replacement(_ text: NSAttributedString, _ range: NSRange,
+                             _ find: String, _ new: String) -> TextEditReplacement? {
+        try? TextEditReplacement(text, range, find, new)
+    }
+
+    @Test func approvalCountsOnlyWholeMatches() throws {
+        let text = "Tea Team Tea"
+        let span = NSRange(location: 0, length: text.utf16.count)
+        let before = sample(span: span, text: text)
+        let edit = try TextEditReplacement(before, span, "Tea", "Coffee")
+        #expect(edit.title == "Replace 2 matches in the selection?")
+        do {
+            _ = try TextEditReplacement(before, NSRange(location: 4, length: 4), "Tea", "Coffee")
+            Issue.record("Partial match accepted")
+        } catch let failure as EverydayFailure {
+            #expect(failure.message == "No whole word matched in the selection.")
+        }
+        let tooLong = String(repeating: "a", count: 1024)
+        #expect(replacement(before, span, "Tea", tooLong) == nil)
+    }
+
+    @Test func preservedFontAxes() throws {
+        let bold = try #require(ParagraphBoldProof(before: sample("HelveticaNeue"), range: range))
+        #expect(bold.matches(sample("HelveticaNeue-Bold")))
+        #expect(!bold.matches(sample("HelveticaNeue-CondensedBold")))
+        #expect(!bold.matches(sample("HelveticaNeue-BoldItalic")))
+        let italic = try #require(ParagraphBoldProof(before: sample("HelveticaNeue"), range: range, style: .italic))
+        #expect(italic.matches(sample("HelveticaNeue-Italic")))
+        #expect(!italic.matches(sample("HelveticaNeue-CondensedBold")))
+    }
+
+    @Test func wholeWordsRespectDocumentEdges() {
+        func edit(_ text: String, _ find: String, _ selection: NSRange? = nil) -> String? {
+            let span = selection ?? NSRange(location: 0, length: text.utf16.count)
+            return replacement(sample(span: span, text: text), span, find, "X")?.value
+        }
+        #expect(edit("Team Tea Tea2 Tea", "Tea") == "Team X Tea2 X")
+        #expect(edit("Team", "Tea", NSRange(location: 0, length: 3)) == nil)
+        #expect(edit("aTea", "Tea", NSRange(location: 1, length: 3)) == nil)
+        #expect(edit("चायवाला चाय कचाय", "चाय") == "चायवाला X कचाय")
+        #expect(edit("कीमत की", "की") == "कीमत X")
+        #expect(edit("e\u{301}Tea Tea", "Tea") == "e\u{301}Tea X")
+        #expect(edit("Tea!two aTea!", "Tea!") == "Xtwo aTea!")
+        #expect(edit("a#Tea #Team", "#Tea") == "aX #Team")
+        #expect(edit("12 123 512", "12") == "X 123 512")
+    }
+
     @Test func predictedDocumentMustFitReadback() {
-        let before = sample(text: "X\nTea" + String(repeating: "a", count: 262144 - 5))
-        let fits = TextEditReplacement(before, range, "Tea", "च") != nil
-        let tooLarge = TextEditReplacement(before, range, "Tea", "Coffee") != nil
+        let before = sample(text: "X\nTea" + String(repeating: ".", count: 262144 - 5))
+        let fits = replacement(before, range, "Tea", "च") != nil
+        let tooLarge = replacement(before, range, "Tea", "Coffee") != nil
         #expect(fits)
         #expect(!tooLarge)
     }
@@ -90,14 +153,14 @@ struct TextEditPrecisionTests {
         let text = "Tea Tea Tea Tea"
         let selection = NSRange(location: 4, length: 7)
         let value = sample(text: text)
-        let edit = try #require(TextEditReplacement(value, selection, "Tea", "चाय"))
+        let edit = try #require(replacement(value, selection, "Tea", "चाय"))
         #expect(edit.value == "चाय चाय")
         #expect(edit.matches(sample(text: "Tea चाय चाय Tea")))
         #expect(!edit.matches(sample(text: "चाय चाय चाय Tea")))
-        #expect(TextEditReplacement(value, selection, "tea", "coffee") == nil)
-        #expect(TextEditReplacement(value, selection, "Tea", "Tea") == nil)
+        #expect(replacement(value, selection, "tea", "coffee") == nil)
+        #expect(replacement(value, selection, "Tea", "Tea") == nil)
         value.addAttribute(.init("AXUnderline"), value: 1, range: .init(location: 4, length: 2))
-        #expect(TextEditReplacement(value, selection, "Tea", "coffee") == nil)
+        #expect(replacement(value, selection, "Tea", "coffee") == nil)
     }
 
     @Test func lastReadRequiresOneFocusedExactSelection() {
@@ -137,8 +200,8 @@ struct TextEditPrecisionTests {
         let text = "X\nCafe\u{301}\nY"
         let before = sample(span: .init(location: 2, length: 5), text: text)
         let selected = NSRange(location: 2, length: 5)
-        #expect(TextEditReplacement(before, selected, "e", "o") == nil)
-        #expect(TextEditReplacement(before, selected, "Café", "Tea") == nil)
-        #expect(TextEditReplacement(before, selected, "Cafe\u{301}", "Tea")?.value == "Tea")
+        #expect(replacement(before, selected, "e", "o") == nil)
+        #expect(replacement(before, selected, "Café", "Tea") == nil)
+        #expect(replacement(before, selected, "Cafe\u{301}", "Tea")?.value == "Tea")
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import CoreText
 
 enum TextEditStyle: Equatable {
     case bold, italic, underline, headingSize
@@ -70,11 +71,14 @@ struct ParagraphBoldProof {
                 let trait: NSFontDescriptor.SymbolicTraits = style == .italic ? .italic : .bold
                 let traits = font.fontDescriptor.symbolicTraits
                 guard traits.contains(trait) == applied, let family = font.familyName else { return nil }
-                if style == .italic {
-                    guard let attributes = font.fontDescriptor.object(forKey: .traits) as? [NSFontDescriptor.TraitKey: Any],
-                          let weight = attributes[.weight] as? NSNumber, weight.doubleValue.isFinite else { return nil }
-                    info["weight"] = weight
-                }
+                // A regular and a light face may have identical symbolic traits.
+                // Only the requested axis may change between the two reads.
+                let axes = CTFontCopyTraits(font as CTFont) as NSDictionary
+                let preserved = style == .italic ? kCTFontWeightTrait : kCTFontSlantTrait
+                guard let width = axes[kCTFontWidthTrait] as? NSNumber, width.doubleValue.isFinite,
+                      let other = axes[preserved] as? NSNumber, other.doubleValue.isFinite else { return nil }
+                info["width"] = width
+                info[preserved as String] = other
                 info.removeValue(forKey: "AXFontName")
                 info.removeValue(forKey: "AXVisibleName")
                 info["family"] = family
@@ -114,34 +118,51 @@ struct TextEditReplacement {
     let value: String
     private let expected: NSAttributedString
 
-    init?(_ before: NSAttributedString, _ range: NSRange, _ find: String, _ replacement: String) {
-        guard range.length > 0, let r = Range(range, in: before.string), !find.isEmpty,
-              !find.utf8.elementsEqual(replacement.utf8) else { return nil }
+    let title: String
+
+    init(_ before: NSAttributedString, _ range: NSRange, _ find: String, _ replacement: String) throws {
+        let invalid = EverydayFailure("Check the exact words and select text with one style.")
+        guard range.length > 0, range.length <= TextEditSelection.rangeLimit,
+              let r = Range(range, in: before.string), let first = find.first, let last = find.last,
+              !find.utf8.elementsEqual(replacement.utf8) else { throw invalid }
+        let selected = String(before.string[r])
+        guard ParagraphTransfer.accepts(selected, protected: false) else { throw invalid }
+
+        // Transparent bounds let the lookarounds see adjacent document text,
+        // even when the user selected just the first part of a word.
+        let word = #"[\p{L}\p{N}\p{M}\p{Pc}]"#
+        let left = first.isLetter || first.isNumber ? "(?<!\(word))" : ""
+        let right = last.isLetter || last.isNumber ? "(?!\(word))" : ""
+        let pattern = left + NSRegularExpression.escapedPattern(for: find) + right
+        let regex = try NSRegularExpression(pattern: pattern)
+        let source = before.string as NSString
+        let matches = regex.matches(in: before.string, options: .withTransparentBounds, range: range)
+            .map(\.range).filter { source.rangeOfComposedCharacterSequences(for: $0) == $0 }
+        guard !matches.isEmpty else { throw EverydayFailure("No whole word matched in the selection.") }
+
         // AXSelectedText writes a single style. Never flatten mixed formatting.
         var run = NSRange()
         let attrs = before.attributes(at: range.location, longestEffectiveRange: &run, in: range)
         guard run == range, let font = attrs[.init("AXFont")] as? [String: Any],
               let name = font["AXFontName"] as? String, !name.isEmpty,
-              let size = font["AXFontSize"] as? NSNumber, size.doubleValue > 0 else { return nil }
-        let selected = String(before.string[r])
-        let source = selected as NSString
-        var start = 0
+              let size = font["AXFontSize"] as? NSNumber, size.doubleValue > 0 else { throw invalid }
+        let tooLong = EverydayFailure("The replacement is too long to verify.")
+        var start = range.location
         var output = ""
-        while start < source.length {
-            let match = source.range(of: find, options: .literal,
-                                     range: NSRange(location: start, length: source.length - start))
-            if match.location == NSNotFound { break }
-            guard source.rangeOfComposedCharacterSequences(for: match) == match else { return nil }
+        for match in matches {
             output += source.substring(with: NSRange(location: start, length: match.location - start)) + replacement
-            guard output.utf8.count <= 8192 else { return nil }
+            guard output.utf16.count <= TextEditSelection.rangeLimit else { throw tooLong }
             start = NSMaxRange(match)
         }
-        value = output + source.substring(from: start)
-        guard !value.utf8.elementsEqual(selected.utf8), ParagraphTransfer.accepts(value, protected: false),
-              !ActionRisk.disguised(value) else { return nil }
+        value = output + source.substring(with: NSRange(location: start, length: NSMaxRange(range) - start))
+        guard value.utf16.count <= TextEditSelection.rangeLimit,
+              ParagraphTransfer.accepts(value, protected: false), !ActionRisk.disguised(value),
+              !value.utf8.elementsEqual(selected.utf8) else { throw invalid }
+        title = matches.count == 1 ? "Replace 1 match in the selection?" :
+            "Replace \(matches.count) matches in the selection?"
         let result = NSMutableAttributedString(attributedString: before)
         result.replaceCharacters(in: range, with: NSAttributedString(string: value, attributes: attrs))
-        guard result.string.utf8.count <= TextEditSelection.documentByteLimit else { return nil }
+        guard result.string.utf8.count <= TextEditSelection.documentByteLimit else { throw tooLong }
         expected = result
     }
 
