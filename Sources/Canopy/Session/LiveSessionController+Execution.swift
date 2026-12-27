@@ -255,7 +255,10 @@ extension LiveSessionController {
         }
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate else { return }
-        conversation?.record(id: action.id, kind: action.kind, result: result)
+        let historyKind = TaskFollowUp.recordedKind(
+            for: action, goal: localGoal && activeEntryID == conversation?.entryID ? activeRequest : nil,
+            verified: result.ok && result.verified && !result.partialChange && actionTarget?.bundle == "com.apple.mail")
+        conversation?.record(id: action.id, kind: historyKind, result: result)
         guard correctionPhase == .idle else { return }
         dismissAgentCursorIfNotSent(result)
         let completed = Date().timeIntervalSince1970
