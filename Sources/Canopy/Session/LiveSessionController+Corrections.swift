@@ -36,7 +36,7 @@ enum LiveCorrectionCommand: Equatable {
         else if Self.resumes.contains(phrase) { self = .resume }
         // Dictation can omit the comma. Require a separator for arbitrary redirects
         // so a request like "wait for the download" isn't rewritten as a new goal.
-        else if let match = command.firstMatch(of: #/^wait(?:\s*[,.:!—-]\s*|\s+(?=keep\s+))(\S.*)$/#.ignoresCase()) {
+        else if let match = command.firstMatch(of: #/^wait(?:[\s,.:!—-]+(?:(?:actually|instead)[,\s]+)?(?=keep\s+)|\s*[,.:!—-]\s*)(\S.*)$/#.ignoresCase()) {
             let change = String(match.1)
             if SpokenInterrupt.matches(change) { self = .stop }
             else if Self.resumes.contains(Self.phrase(change)) || Self.pauses.contains(Self.phrase(change)) {

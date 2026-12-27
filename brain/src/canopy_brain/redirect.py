@@ -32,9 +32,11 @@ def _count(text: str) -> int | None:
 
 def revise_remaining(app: str, remaining: str, change: str) -> str | None:
     """A relative exclusion must not replace the goal or expand an ambiguous scope."""
-    if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", change, re.I):
+    # A client may wrap an already cued transcript in "Instead, ...".
+    exclusion = re.sub(r"^(?:(?:actually|instead)[,\s]+)+", "", change, flags=re.I)
+    if not re.match(r"keep\s+(?:the\s+)?(?:latest|newest|most\s+recent)\b", exclusion, re.I):
         return change
-    count = _count(change)
+    count = _count(exclusion)
     match = _ARCHIVE.fullmatch(remaining)
     if app != MAIL or not count or not match or (match["keep"] and _count(match["keep"]) is None):
         return None

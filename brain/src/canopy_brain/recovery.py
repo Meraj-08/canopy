@@ -2145,6 +2145,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     observation = session._subscription_snapshot()
                     if resuming and verified:
                         selection = target_context(session.elements, selection_only=True)
+                        if archive is None:
+                            archive = remaining_archive()
                     await publish()
                     if redirected:
                         return finish("stale", "Focus changed after the edit. Check the remaining text.")

@@ -4,9 +4,9 @@ import unittest
 from unittest.mock import AsyncMock
 
 if __package__:
-    from .test_general_act import GeneralActFixture, ReviewFixture, verified
+    from .test_general_act import GeneralActFixture, ReviewFixture, button, refused, verified
 else:
-    from test_general_act import GeneralActFixture, ReviewFixture, verified
+    from test_general_act import GeneralActFixture, ReviewFixture, button, refused, verified
 
 from canopy_brain.commands import CommandKind, parse_command
 from canopy_brain.protocol import make_owner_proof
@@ -21,13 +21,13 @@ CHANGE = "Instead, keep the latest five"
 
 
 class RedirectTests(GeneralActFixture):
-    def saved(self, goal=GOAL):
-        self.s.active_app = MAIL
+    def saved(self, goal=GOAL, app=MAIL):
+        self.s.active_app = app
         self.s.scope_id = "fresh"
         self.s.scan_status = "complete"
         self.s.update_elements([], window_id=41)
         task = TaskRecord("fixture", goal, mode="drive", steps=task_steps(goal),
-                          checkpoint_target=(MAIL, 41), checkpoint_context=target_context({}))
+                          checkpoint_target=(app, 41), checkpoint_context=target_context({}))
         task, route, usage, _, *rest = self.s.checkpoint(task)
         return task, route, usage, "previous", *rest
 
@@ -41,6 +41,47 @@ class RedirectTests(GeneralActFixture):
         self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
         self.assertEqual(saved[0].text, GOAL.split(", ")[1] + " while keeping the newest 5")
         self.assertTrue(saved[0].redirected)
+
+    async def test_nested_cue_cannot_drop_scope(self):
+        saved = self.saved()
+        self.outcomes = [(verified("Inspected"), [], MAIL, 41), (refused(), None)]
+        self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["press cmd+a"], 1))
+        result = await self.s.resume_task(saved, "Instead, actually keep the latest five")
+        self.assertEqual(saved[0].text, GOAL.split(", ")[1] + " while keeping the newest 5")
+        self.assertIn("revised Mail scope", result["task"]["summary"])
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect"])
+
+    async def test_verified_focus_exposes_archive_and_blocks_generic_input(self):
+        # Mail also forbids generic focus inside its own window. Exercise the
+        # resume guard independently, before switching into the target app.
+        app = "com.apple.TextEdit"
+        goal = 'focus "Search" then ' + GOAL.split(", ")[1] + " while keeping the newest 5"
+        saved = self.saved(goal, app)
+        search = button(1, "Search", "AXTextField")
+        focused = button(1, "Search", "AXTextField", focused=True)
+        self.outcomes = [(verified("Inspected"), [search], app, 41),
+                         (verified("AX focus matched"), [focused], app, 41),
+                         (refused(), None)]
+        self.s.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ["focus #1"], 1), ("local:fixture", ["press cmd+a"], 1)])
+        result = await self.s.resume_task(saved, "Resume")
+        self.assertIn("revised Mail scope", result["task"]["summary"])
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "focus"])
+
+    @unittest.skipUnless(hasattr(CommandKind, "MAIL"), "requires the P0.8 native Mail command")
+    async def test_verified_open_allows_matching_prepare_for_review(self):
+        app = "com.apple.TextEdit"
+        saved = self.saved("Open Mail then " + GOAL + " while keeping the newest 5", app)
+        self.outcomes = [(verified("Inspected"), [], app, 41),
+                         (verified("Foreground app verified"), [], MAIL, 42),
+                         (refused(), None)]
+        self.s.router.stream_plan = AsyncMock(side_effect=[
+            ("local:fixture", ["open Mail"], 1),
+            ("local:fixture", ['mail prepare Work Inbox "failed PR" 5'], 1)])
+        await self.s.resume_task(saved, "Resume")
+        self.assertEqual([cmd["kind"] for cmd in self.commands], ["inspect", "open", "mail"])
+        self.assertEqual(self.commands[-1]["args"]["review"], "required")
+        self.assertEqual(self.permits[-1]["window_id"], 42)
 
     async def test_plain_resume_keeps_prior_exclusion_and_cannot_claim_success(self):
         saved = self.saved(GOAL + " while keeping the newest 5")
@@ -58,6 +99,8 @@ class RedirectTests(GeneralActFixture):
             ("Organize my inbox", CHANGE),
             (GOAL + " then archive another folder", CHANGE),
             (GOAL, "Instead, keep the latest five or six"),
+            (GOAL, "Instead, actually keep the latest five or six"),
+            ("Organize my inbox", "Instead, actually, keep the latest five"),
             (GOAL, "Actually, keep the newest 0"),
             (GOAL, "Instead, keep the latest 1001"),
         ]:

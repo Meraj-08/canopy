@@ -14,6 +14,8 @@ struct InterruptRedirectTests {
         #expect(parse("Wait, stop") == .stop)
         #expect(parse("Wait, resume") == .pause)
         #expect(parse("Canopy, wait keep the newest 5") == .revise("Instead, keep the newest 5"))
+        #expect(parse("Wait, actually keep the latest five") == .revise("Instead, keep the latest five"))
+        #expect(parse("Canopy wait actually keep the latest five") == .revise("Instead, keep the latest five"))
         #expect(parse("Wait — open Notes") == .revise("Instead, open Notes"))
         #expect(parse("Wait, actually use Friday") == .revise("actually use Friday"))
         #expect(parse("Wait for the download") == nil)
