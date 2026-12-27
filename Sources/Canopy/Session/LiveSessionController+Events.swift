@@ -96,6 +96,7 @@ extension LiveSessionController {
             responseTiming.finishSpeechUtterance()
             guard isLiveStreaming, correctionPhase == .parked, !correctionFromText,
                   SpokenInterrupt.addressedText(text) != nil || SpokenInterrupt.matches(text) else { return }
+            if handleParkedParagraphSpeech(text, packets: packets) { return }
             let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection)
             guard command == .stop || localVoicePause.accepts(packets, resume: command == .resume) else { return }
             if handleLiveCorrection(text, mode: activeMode, spoken: true) == .unrecognized, pausedTask != nil {

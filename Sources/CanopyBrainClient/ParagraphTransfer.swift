@@ -5,7 +5,7 @@ import CryptoKit
 /// spends it, even if the result never comes back.
 package struct ParagraphTransfer {
     package let original: String
-    package let deadline = ContinuousClock.now + .seconds(90)
+    package private(set) var deadline = ContinuousClock.now + .seconds(90)
     package private(set) var ticket = UUID()
     private enum State { case ready, sending, received, uncertain, cancelled }
     private var state = State.ready
@@ -19,6 +19,10 @@ package struct ParagraphTransfer {
         guard ready else { return false }
         ticket = UUID()
         return true
+    }
+
+    package mutating func hold(until expiry: ContinuousClock.Instant) {
+        deadline = min(deadline, expiry)
     }
 
     package mutating func begin(_ id: UUID, now: ContinuousClock.Instant = .now) -> Bool {
@@ -85,8 +89,11 @@ package struct ParagraphSource {
     package let text: String
 
     package var reorder: NSRange? = nil
+    // Verify the original editor in place, even when TextEdit has taken focus.
+    package var isCurrent: @MainActor () -> Bool = { false }
 
-    package static func capture(_ target: DesktopTarget, reorder: Bool = false, cue: SpokenPoint? = nil) -> Self? {
+    package static func capture(_ target: DesktopTarget, reorder: Bool = false, cue: SpokenPoint? = nil,
+                                requireSelection: Bool = false) -> Self? {
         guard ["com.apple.Notes", "com.apple.TextEdit"].contains(target.bundle),
               CapturePrivacyFilter().allowsWindow(bundleID: target.bundle),
               AppleSignature.matches(pid: target.pid, bundle: target.bundle),
@@ -97,7 +104,7 @@ package struct ParagraphSource {
               let field = root.element(kAXFocusedUIElementAttribute), field.editable,
               field.string(kAXRoleAttribute) == kAXTextAreaRole, !field.protectedParagraphField,
               field.element(kAXWindowAttribute) == window, let range = field.selectedRange,
-              range.location >= 0, range.length >= 0 else { return nil }
+              range.location >= 0, range.length >= 0, !requireSelection || range.length > 0 else { return nil }
         // A recorded cue must still hit the same focused editor, not just the
         // same app. Never replace missing evidence with the current mouse.
         if let cue {
@@ -111,6 +118,7 @@ package struct ParagraphSource {
                   range.length == 0 || NSLocationInRange(hit.location, range) else { return nil }
         }
         let text: String
+        var pointedDigest: SHA256.Digest?
         if reorder {
             guard target.bundle == "com.apple.TextEdit", let value = field.editorText,
                   let swapped = ParagraphTransfer.swapping(in: value, selection: range) else { return nil }
@@ -128,6 +136,7 @@ package struct ParagraphSource {
                   let character = field.character(at: point), character.length > 0,
                   let value = field.editorText, value.utf8.count <= 262144,
                   Range(character, in: value) != nil else { return nil }
+            pointedDigest = SHA256.hash(data: Data(value.utf8))
             let string = value as NSString
             text = string.substring(with: string.paragraphRange(for: character)).trimmingCharacters(in: .newlines)
         }
@@ -137,7 +146,20 @@ package struct ParagraphSource {
               WindowCaptureScope.allowsText(title), field.selectedRange == range,
               root.element(kAXFocusedUIElementAttribute) == field, DesktopTarget.foreground() == target else { return nil }
         let app = target.bundle == "com.apple.Notes" ? "Notes" : "TextEdit"
-        return Self(target: target, name: title.isEmpty ? app : app + " · " + title, text: text, reorder: reorder ? range : nil)
+        return Self(target: target, name: title.isEmpty ? app : app + " · " + title, text: text,
+                    reorder: reorder ? range : nil) { [pointedDigest] in
+            guard CapturePrivacyFilter().allowsWindow(bundleID: target.bundle),
+                  AppleSignature.matches(pid: target.pid, bundle: target.bundle),
+                  !window.sensitive, window.bool(kAXModalAttribute) != true,
+                  window.string(kAXTitleAttribute) == title, field.element(kAXWindowAttribute) == window,
+                  field.editable, !field.protectedParagraphField, field.selectedRange == range else { return false }
+            if let pointedDigest {
+                guard let value = field.editorText, value.utf8.count <= 262144 else { return false }
+                return SHA256.hash(data: Data(value.utf8)) == pointedDigest
+            }
+            guard let selected = field.read(kAXSelectedTextAttribute) as? String else { return false }
+            return selected.utf8.elementsEqual(text.utf8)
+        }
     }
 }
 

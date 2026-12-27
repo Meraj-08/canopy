@@ -32,6 +32,16 @@ extension LiveSessionController {
         guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if notes == nil, resuming == nil, requiredReviewTarget == nil {
+            if heldParagraph != nil, correctionPhase == .parked, mode == .drive,
+               routedTarget == nil, spokenPoints == nil {
+                if CommandIntentParser.parse(trimmed) == .resume {
+                    return continueParagraph(nil, request: trimmed)
+                }
+                if let intent = ParagraphIntent(trimmed), intent == .other || intent == .here {
+                    return continueParagraph(intent, request: trimmed)
+                }
+                if !correctionControlAvailable(trimmed) { emergencyStop(reason: "Starting a new request.") }
+            }
             if paragraph != nil || paragraphReceipt != nil || paragraphEdit != nil, CommandIntentParser.isBareStop(trimmed) {
                 emergencyStop(reason: "Stopped")
                 return true
