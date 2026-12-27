@@ -55,7 +55,12 @@ enum ManipulationDispatch {
         let mods = a.modifiers.map { $0.components(separatedBy: "+") } ?? []
         guard MacKeyMapper.parseModifiers(mods) != nil else { return .refused("Invalid modifiers.") }
         let outcome: NativeInputOutcome
-        defer { _ = os.driver.releaseAllHeldInputs() }
+        // Losing authority releases this driver directly, even while it waits between steps.
+        authority.inputDriver = os.driver
+        defer {
+            os.driver.releaseAllHeldInputs()
+            if authority.inputDriver === os.driver { authority.inputDriver = nil }
+        }
 
         switch action.kind {
         case "open_url", "open_folder":
@@ -278,7 +283,15 @@ enum ManipulationDispatch {
         if outcome.verified { return .success(outcome.evidence) }
         if outcome.ok { return .dispatched(outcome.evidence, changed: false) }
         let message = outcome.error?.localizedDescription ?? "Desktop input failed."
+        if outcome.stepsExecuted > 0, stopsPartway(action), !outcome.finishedUnread {
+            return .interruptedInput(message, steps: outcome.stepsExecuted, released: outcome.releasedHeldInputs)
+        }
         return outcome.dispatchCertainty == .notSent && !authority.hasUnresolvedWrite ? .refused(message) : .failure(message)
+    }
+
+    /// Strokes and drags. The brain accepts a partial change for exactly these.
+    private static func stopsPartway(_ action: DesktopAction) -> Bool {
+        ["canvas", "cross_drag"].contains(action.kind) || (action.kind == "visual_act" && action.args.operation == "drag")
     }
 
     private static func point(_ x: Int?, _ y: Int?) -> CGPoint? {

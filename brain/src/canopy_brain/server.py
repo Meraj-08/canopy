@@ -1545,7 +1545,9 @@ class BrainSession:
         # In tracked sessions the connection accepts exactly one AX snapshot
         # tagged with this pending action's ID. A partial change is never a
         # success, even when native readback supports an explicit Undo.
-        partial = result.get("partial_change") is True
+        # Only a placement has an inverse that settles it. An unfinished stroke keeps the write fence.
+        partial = (result.get("partial_change") is True
+                   and cmd.kind in (CommandKind.MOVE_WINDOW, CommandKind.MAXIMIZE))
         if partial and (self.stopped or self.active_app != target or self.observation_id != revision + 1
                         or self.observation_invalidated.is_set()
                         or (binding.window_id is not None and self.observed_window_id != binding.window_id)):
@@ -3857,10 +3859,17 @@ class CanopyBrainServer:
                     if env.data.get("partial_change") is True and (
                         not task_events or env.data.get("cmd_id") != last_observed_command
                     ):
-                        # Force failure with no undo entry. Legacy observations
-                        # carry no proof they belong to this command.
-                        env.data.update(partial_change=False, retryable=False, verified=False,
-                                        ok=False, message="No correlated window observation")
+                        effect = session.pending_effect
+                        if (effect and effect.command_id == env.data.get("cmd_id") and effect.kind in
+                                (CommandKind.CANVAS, CommandKind.CROSS_DRAG, CommandKind.VISUAL_ACT)):
+                            # A stroke has no undo entry to arm. Report it, and keep its write fence.
+                            env.data.update(retryable=False, message="No matching window observation arrived. "
+                                            + str(env.data.get("message", "Input stopped partway.")))
+                        else:
+                            # Force failure with no undo entry. Legacy observations
+                            # carry no proof they belong to this command.
+                            env.data.update(partial_change=False, retryable=False, verified=False,
+                                            ok=False, message="No correlated window observation")
                     if bind_observation and env.data.get("ok") is True and (
                         env.data.get("cmd_id") != last_observed_command or not session.active_app
                     ):

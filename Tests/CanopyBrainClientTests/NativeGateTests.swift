@@ -84,7 +84,8 @@ struct NativeGateTests {
         "cross_window", "cross_app", "unverified_drop", "display_focus", "open_url", "open_folder",
         "stop", "stop_before_button", "display_drift", "ax_first", "image_drift", "wrong_display", "decline", "unsafe_url",
         "handwriting", "handwriting_stop", "handwriting_cancel", "handwriting_covered", "handwriting_declined",
-        "handwriting_off_canvas", "handwriting_too_long", "bench_triangle", "bench_wave"
+        "handwriting_off_canvas", "handwriting_too_long", "bench_triangle", "bench_wave",
+        "draw_covered_at_end", "draw_stopped_at_end"
     ])
     func signedManipulationUsesProductionDispatch(_ primitive: String) async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -142,6 +143,8 @@ struct NativeGateTests {
                 if primitive == "display_drift" { displays.removeLast() }
             case .mouseUp, .mouseUpModified:
                 drop = true
+                if primitive == "draw_covered_at_end" { covered = true }
+                if primitive == "draw_stopped_at_end" { authority.revoke() }
             case .keyDown:
                 if primitive == "stop_before_button" { authority.revoke() }
             default: break
@@ -186,11 +189,12 @@ struct NativeGateTests {
         case "display_focus":
             kind = "display_focus"
             args = ["app": bundle, "display": "display 2"]
-        case "draw", "resize", "marquee", "zoom", "pan_space", "pan_middle", "pan_scroll", "stop", "stop_before_button":
+        case "draw", "draw_covered_at_end", "draw_stopped_at_end", "resize", "marquee", "zoom", "pan_space", "pan_middle", "pan_scroll", "stop", "stop_before_button":
             kind = "canvas"
-            args["canvas_op"] = primitive.hasPrefix("pan_") || primitive.hasPrefix("stop") ? "pan" : primitive
+            args["canvas_op"] = primitive.hasPrefix("pan_") || primitive.hasPrefix("stop") ? "pan"
+                : primitive.hasPrefix("draw") ? "draw" : primitive
             args["value"] = primitive.hasPrefix("stop") ? "space" : primitive.replacingOccurrences(of: "pan_", with: "")
-            if primitive == "draw" { args["points"] = "80,100;100,125;230,240" }
+            if primitive.hasPrefix("draw") { args["points"] = "80,100;100,125;230,240" }
             if primitive == "zoom" { args["dy"] = 100; args["modifiers"] = "cmd" }
         case let name where name.hasPrefix("handwriting"):
             kind = "canvas"
@@ -227,6 +231,10 @@ struct NativeGateTests {
         // Everything is up before the call returns, which P0.5 waits for.
         let ups = transport.events.count { if case .mouseUp = $0 { true } else { false } }
         if primitive.hasPrefix("handwriting") || primitive.hasPrefix("bench") { #expect(ups == penDowns) }
+        // Only a gesture that began and did not finish is a partial change. It never reopens input.
+        let partial = ["stop", "display_drift", "handwriting_stop", "handwriting_cancel", "handwriting_covered"].contains(primitive)
+        #expect(result.partialChange == partial, "\(result)")
+        if partial { #expect(!result.retryable && authority.hasUnresolvedWrite) }
         switch primitive {
         case "handwriting":
             #expect(result.dispatchCertainty == .dispatched && !result.verified && approved == 1, "\(result)")
@@ -250,6 +258,10 @@ struct NativeGateTests {
             if case .mouseUp = transport.events[count - 1] {} else { Issue.record("The pen must lift last.") }
             try await Task.sleep(for: .milliseconds(40))
             #expect(transport.events.count == count)
+        case "draw_covered_at_end", "draw_stopped_at_end":
+            // The last mouse-up was sent. The result is unknown, not partway.
+            #expect(result.dispatchCertainty == .possiblySent && !result.ok && !result.verified, "\(result)")
+            #expect(!result.retryable && authority.hasUnresolvedWrite && penDowns == 1 && ups == 1)
         case "handwriting_declined", "handwriting_off_canvas", "handwriting_too_long":
             #expect(result.dispatchCertainty == .notSent && transport.events.isEmpty, "\(result)")
             #expect(approved == (primitive == "handwriting_declined" ? 1 : 0))
