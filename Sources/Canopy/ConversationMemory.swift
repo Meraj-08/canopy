@@ -23,9 +23,9 @@ struct ConversationMemory: Equatable {
         self.conversationID = conversationID
         entryID = entry.id
         updatedAt = entry.updatedAt
-        status = entry.status
+        status = HistoryStatus.effective(entry) == .uncertain ? .uncertain : entry.status
         verifiedStepCount = entry.steps.filter { $0.verification == .verified }.count
-        let original = entry.status == .completed ? Self.explicitFact(entry.goal) : nil
+        let original = status == .completed ? Self.explicitFact(entry.goal) : nil
         if let correction = source.correction {
             guard original != nil else { return nil }
             fact = correction
@@ -85,7 +85,8 @@ struct ConversationMemory: Equatable {
         // ScreenSecrets uses the stricter local validation policy here. No
         // text leaves the device. Exclude answers to approval prompts too.
         let excluded = #"\b(?:approv\w*|authori[sz]\w*|consent\w*|permission\w*|confirm\w*|resume|bypass|allow\w*|grant\w*|"# +
-            #"yes|ok|okay|go ahead|do it)\b|[<>]|\b(?:sk-|gh[pousr]_|aiza)[a-z0-9_-]{8,}"#
+            #"(?:you|pip|canopy) (?:may|can|are free to)|without (?:ever )?asking|(?:never|do not|don['’]t) ask|"# +
+            #"no need to ask|feel free to|i permit|yes|ok|okay|go ahead|do it)\b|[<>]|\b(?:sk-|gh[pousr]_|aiza)[a-z0-9_-]{8,}"#
         return PromptInjectionFilter().normalize(text).range(of: excluded, options: .regularExpression) == nil
     }
 }
