@@ -934,6 +934,12 @@ public actor BrainConnection {
         try await sendEnvelope(type: "input.text.append", data: ["text": text, "pointing": request])
     }
 
+    package func sendParagraphRequest(_ text: String, turn: UInt64) async throws {
+        guard authenticatedLocalSession, authority?.mode == .drive, authority?.activeRevision == turn,
+              !Task.isCancelled else { throw CancellationError() }
+        try await sendEnvelope(type: "input.text.append", data: ["text": text, "native_paragraph": true])
+    }
+
     public func sendTextRequest(_ text: String, replyID: String? = nil) async throws {
         var data = ["text": text]
         if supportsReplyStream, let replyID { data["reply_id"] = replyID }

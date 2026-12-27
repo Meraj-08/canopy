@@ -300,7 +300,7 @@ extension ParagraphHandoffTests {
     @MainActor @Test func reviewedSelectionRequiresExactReadback() throws {
         let text = "First\nHeading\nBody"
         let caret = NSRange(location: 14, length: 0)
-        let expected = NSRange(location: 6, length: 8)
+        let expected = NSRange(location: 6, length: 7)
         let step = try #require(ReviewedParagraphSelection(text: text, caret: caret))
         #expect(step.current == caret)
         #expect(!step.verified(expected))
@@ -313,5 +313,15 @@ extension ParagraphHandoffTests {
         #expect(!step.verified(caret))
         #expect(ReviewedParagraphSelection(text: text, caret: expected) == nil)
         #expect(ReviewedParagraphSelection(text: text, caret: NSRange(location: 0, length: 0)) == nil)
+    }
+}
+
+extension ParagraphHandoffTests {
+    @MainActor @Test func directBoldUsesParagraphIntent() {
+        #expect(!ParagraphHandoff.matchesCommand("paragraph-c", editing: false, transferring: false))
+        #expect(!ParagraphHandoff.matchesCommand("c", editing: true, transferring: false))
+        #expect(ParagraphHandoff.matchesCommand("paragraph-c", editing: true, transferring: false))
+        #expect(ParagraphHandoff.matchesCommand("paragraph-c", editing: false, transferring: true))
+        #expect(ParagraphIntent("TextEdit bold selection") == .bold)
     }
 }

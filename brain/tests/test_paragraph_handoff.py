@@ -4,7 +4,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from canopy_brain.instant import match_instant_command
+from canopy_brain.instant import match_instant_command, native_paragraph_command
 
 if __package__:
     from .test_edit_review import APP, ReviewFixture
@@ -17,19 +17,46 @@ EXECUTOR = json.loads((Path(__file__).parent / "fixtures/paragraph-executor.json
 
 
 class ParagraphRouteTests(unittest.TestCase):
+    def test_no_text_only_internal_requests(self):
+        ref = "canopy-selection-" + "a" * 24
+        for request in ("TextEdit bold selection", "TextEdit select then bold selection",
+                        "TextEdit scroll then bold selection", "New TextEdit document with " + ref, "type " + ref):
+            with self.subTest(request=request):
+                self.assertIsNone(match_instant_command(request))
+
     def test_only_fixed_operations(self):
         reference = "canopy-selection-" + "a" * 24
         request = "New TextEdit document with " + reference
-        route = match_instant_command(request)
+        route = native_paragraph_command(request)
         self.assertIsNotNone(route)
         self.assertEqual([command.kind.value for command in route.commands], ["open", "new_document", "type"])
         self.assertEqual(route.commands[-1].args, {"text": reference, "expect": "new_document", "review": "required"})
-        self.assertIsNone(match_instant_command(request + " and send"))
+        self.assertIsNone(native_paragraph_command(request + " and send"))
 
 
 class ParagraphProtocolTests(ReviewFixture):
     options = dict(mode="drive", drive_consent=True, confirmations=True,
                    capabilities=["task.started", "capture.invalidation", "act.general.v1"])
+
+    async def test_no_planner_fallback_for_internal_text(self):
+        self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
+        for text in ("TextEdit bold selection", "TextEdit select then bold selection",
+                     "TextEdit scroll then bold selection", "type canopy-selection-" + "x" * 24,
+                     "New TextEdit document with canopy-selection-" + "x" * 24):
+            self.post("input.text.append", text=text)
+            await self.read("task.started")
+            await self.status("blocked")
+            await self.read("budget.update")
+        self.session.router.stream_plan.assert_not_awaited()
+
+    async def test_speech_and_malformed_flags_cannot_start_native_edits(self):
+        self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
+        result = await self.session.run_task("TextEdit bold selection", speech_start_ns=1)
+        self.assertEqual(result["task"]["status"], "blocked")
+        for flag, text in ((1, "TextEdit bold selection"), (True, "type arbitrary text")):
+            self.post("input.text.append", native_paragraph=flag, text=text)
+            self.assertEqual((await self.read("error")).data["code"], "invalid_paragraph")
+        self.session.router.stream_plan.assert_not_awaited()
 
     async def test_signed_sequence(self):
         await self.creation_sequence()
@@ -63,7 +90,7 @@ class ParagraphProtocolTests(ReviewFixture):
         self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
         reference = "canopy-selection-" + "a" * 24
         self.post("ax.elements", active_app="com.apple.Notes", elements=[], scope_id=str(uuid.uuid4()), scan_status="complete")
-        self.post("input.text.append", text="New TextEdit document with " + reference)
+        self.post("input.text.append", native_paragraph=True, text="New TextEdit document with " + reference)
         await self.read("task.started")
         destination = str(uuid.uuid4())
         opened = None if missing_scope else str(uuid.uuid4())
@@ -71,6 +98,7 @@ class ParagraphProtocolTests(ReviewFixture):
             action = (await self.read("action.execute")).data
             self.assertEqual(action["kind"], kind)
             self.assertTrue(action["action_proof"])
+            self.assertTrue(action["cmd_id"].startswith("paragraph-"))
             if kind == "type":
                 self.assertEqual(action["args"]["text"], reference)
                 self.assertEqual(action["args"].get("review"), "required", action["args"])
@@ -95,11 +123,12 @@ class ParagraphProtocolTests(ReviewFixture):
     async def test_ordered_edit_after_clarification(self):
         self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
         for first, kind in (("scroll", "scroll"), ("select", "press")):
-            self.post("input.text.append", text=f"TextEdit {first} then bold selection")
+            self.post("input.text.append", native_paragraph=True, text=f"TextEdit {first} then bold selection")
             await self.read("task.started")
             for step in (kind, "menu"):
                 action = (await self.read("action.execute")).data
                 self.assertEqual(action["kind"], step)
+                self.assertTrue(action["cmd_id"].startswith("paragraph-"))
                 self.assertEqual(action["args"].get("review"), "required", action["args"])
                 self.post("ax.elements", active_app=APP, elements=[self.field], cmd_id=action["cmd_id"])
                 if step == "press":
@@ -114,7 +143,7 @@ class ParagraphProtocolTests(ReviewFixture):
 
     async def test_unverified_creation_never_advances_to_type(self):
         self.post("ax.elements", active_app=APP, elements=[self.field], scope_id=str(uuid.uuid4()), scan_status="complete")
-        self.post("input.text.append", text="New TextEdit document with canopy-selection-" + "b" * 24)
+        self.post("input.text.append", native_paragraph=True, text="New TextEdit document with canopy-selection-" + "b" * 24)
         await self.read("task.started")
         for kind in ("open", "new_document"):
             action = (await self.read("action.execute")).data
@@ -129,7 +158,7 @@ class ParagraphProtocolTests(ReviewFixture):
     async def test_creation_cannot_reuse_existing_window_scope(self):
         scope = str(uuid.uuid4())
         self.post("ax.elements", active_app=APP, elements=[self.field], scope_id=scope, scan_status="complete")
-        self.post("input.text.append", text="New TextEdit document with canopy-selection-" + "c" * 24)
+        self.post("input.text.append", native_paragraph=True, text="New TextEdit document with canopy-selection-" + "c" * 24)
         await self.read("task.started")
         for kind in ("open", "new_document"):
             action = (await self.read("action.execute")).data
@@ -141,7 +170,7 @@ class ParagraphProtocolTests(ReviewFixture):
 
     async def test_bold_only_after_explicit_heading_choice(self):
         self.session.router.stream_plan = AsyncMock(side_effect=AssertionError("Unexpected planner"))
-        self.post("input.text.append", text="TextEdit bold selection")
+        self.post("input.text.append", native_paragraph=True, text="TextEdit bold selection")
         await self.read("task.started")
         action = (await self.read("action.execute")).data
         self.assertEqual(action["kind"], "menu")
@@ -152,7 +181,7 @@ class ParagraphProtocolTests(ReviewFixture):
 
     async def test_redirect_uses_reviewed_reference_only(self):
         reference = "canopy-selection-" + "x" * 24
-        self.post("input.text.append", text="type " + reference)
+        self.post("input.text.append", native_paragraph=True, text="type " + reference)
         await self.read("task.started")
         action = (await self.read("action.execute")).data
         self.assertEqual(action["kind"], "type")

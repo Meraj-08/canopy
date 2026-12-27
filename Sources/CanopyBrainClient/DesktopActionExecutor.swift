@@ -179,7 +179,7 @@ public final class DesktopActionExecutor {
     private var focused: AXUIElement?
     private var manipulationDestination: DesktopTarget?
     package var paragraphWrite: ParagraphWrite?
-    package var paragraphBold = false
+    package var paragraphBold: ParagraphBold?
     package var paragraphSelection: ReviewedParagraphSelection?
     private var approvedActionID: String?
     /// Tests only. The shared broker owns the user's real writer lock and journal.
@@ -4315,7 +4315,9 @@ public final class DesktopActionExecutor {
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys, limit: .max) + "?",
                                   detail: windowDetail(window) + (menuItem.map { ($0.menuParents + [$0.label]).map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined() } ?? ""),
-                                  place: boundSelection.summary, in: context),
+                                  place: boundSelection.summary,
+                                  controlName: movement.map { "Select and bold “" + $0.preview + "”. I won’t skip blank lines." },
+                                  in: context),
             selectionMatches: selectionMatches, selectionReady: context.selectionReady,
             current: {
                 context.sameFocus() && observationCurrent(identity) && (context.behind || context.target.isActive) &&
@@ -4659,9 +4661,11 @@ public final class DesktopActionExecutor {
         let known = Array(handles.values)
         let commandFrame = Self.recordedFrame(command)
         let initialMark = command.read(kAXMenuItemMarkCharAttribute) as? String
-        let makingBold = paragraphBold
-        if makingBold, initialMark?.isEmpty == false {
-            return .refused("Bold is already marked. Check the selection.")
+        let bold = paragraphBold
+        let makingBold = bold != nil
+        let boldText = bold?.preview
+        if makingBold && (boldText == nil || !ParagraphBold.unmarked(command)) {
+            return .refused("Check the selection and whether Bold is already on.")
         }
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
         var before: AXChangeProbe?, pressed = Date()
@@ -4673,11 +4677,12 @@ public final class DesktopActionExecutor {
                                   ActionConfirmation.quoted(section, limit: .max) + " menu?",
                                   detail: windowDetail(context.window) + parentTitles
                                       .map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined(),
-                                  place: boundSelection.summary, in: context),
+                                  place: boundSelection.summary, controlName: boldText.map { "Make “" + $0 + "” bold" },
+                                  in: context),
             selectionMatches: selectionMatches, selectionReady: context.selectionReady,
             current: {
                 guard context.sameFocus(), observationCurrent(identity), let now = find() else { return false }
-                if makingBold && (command.read(kAXMenuItemMarkCharAttribute) as? String) != initialMark { return false }
+                if makingBold && !ParagraphBold.unmarked(command) { return false }
                 if quietView != nil && (now.heading != heading || now.menu != menu) { return false }
                 return now.command == command && now.parents == parents && command.rawLabel == label
             },
@@ -4687,8 +4692,12 @@ public final class DesktopActionExecutor {
             grounded: { opening.grounded(context.groundedWindows()) && (quietView == nil || viewInFront()) },
             openedWindow: { context.openedWindow(opening) },
             precommit: {
-                self.coverHold(command, role: kAXMenuItemRole as String, observed: commandFrame,
-                               kind: action.kind, mode: context.mode, window: context.window)
+                @MainActor func hold() -> DesktopResult? {
+                    self.coverHold(command, role: kAXMenuItemRole as String, observed: commandFrame,
+                                   kind: action.kind, mode: context.mode, window: context.window)
+                }
+                if let bold { return bold.precommit(root: context.root, hold: hold) }
+                return hold()
             },
             write: {
                 opening.freezeBeforeWrite()

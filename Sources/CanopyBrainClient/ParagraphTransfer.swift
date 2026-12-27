@@ -243,16 +243,22 @@ private extension AXUIElement {
 package final class ReviewedParagraphSelection {
     private let digest: SHA256.Digest
     let expected: NSRange
+    let preview: String
     package private(set) var current: NSRange
     private var written = false
 
     init?(text: String, caret: NSRange) {
-        guard caret.length == 0,
-              let range = AXPresentationPolicy.selection(keys: "option+shift+up", value: text, current: caret),
-              range.length > 0, NSMaxRange(range) == caret.location else { return nil }
+        // Swift treats CRLF as one Character. At a separator the caret still
+        // belongs to the preceding line. Just after it, a new line has begun.
+        guard caret.length == 0, let cursor = Range(caret, in: text)?.lowerBound,
+              let end = text[..<cursor].lastIndex(where: { $0.isNewline }) else { return nil }
+        let start = text[..<end].lastIndex(where: { $0.isNewline }).map { text.index(after: $0) } ?? text.startIndex
+        let paragraph = String(text[start..<end])
+        guard ParagraphTransfer.accepts(paragraph, protected: false) else { return nil }
         digest = SHA256.hash(data: Data(text.utf8))
         current = caret
-        expected = range
+        expected = NSRange(start..<end, in: text)
+        preview = paragraph
     }
 
     func accepts(_ action: DesktopAction, bundle: String, field: AXUIElement) -> Bool {
@@ -295,5 +301,56 @@ extension ParagraphDocuments.Stamp {
         guard isCurrent(caret), let text = editor.editorText,
               SHA256.hash(data: Data(text.utf8)) == digest else { return nil }
         return ReviewedParagraphSelection(text: text, caret: caret)
+    }
+}
+
+@MainActor
+package struct ParagraphBold {
+    private let document: ParagraphDocuments.Stamp
+    private let range: NSRange
+
+    package init(document: ParagraphDocuments.Stamp, range: NSRange) {
+        self.document = document
+        self.range = range
+    }
+
+    var preview: String? {
+        guard range.length > 0, document.isCurrent(range), let text = document.editor.editorText,
+              SHA256.hash(data: Data(text.utf8)) == document.digest,
+              let selected = Range(range, in: text) else { return nil }
+        let value = String(text[selected])
+        return ParagraphTransfer.accepts(value, protected: false) ? value : nil
+    }
+
+    static func unmarked(_ command: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(command, kAXMenuItemMarkCharAttribute as CFString, &value)
+        return unmarked(status: status, mark: value as? String)
+    }
+
+    static func unmarked(status: AXError, mark: String?) -> Bool {
+        switch status {
+        case .noValue: return true
+        case .success: return mark?.isEmpty == true
+        default: return false
+        }
+    }
+
+    func precommit(root: AXUIElement, hold: () -> DesktopResult?) -> DesktopResult? {
+        let field = document.editor
+        return Self.afterHold(hold, editor: field, range: range) {
+            guard AXUIElementSetMessagingTimeout(root, 0.04) == .success,
+                  AXUIElementSetMessagingTimeout(field, 0.04) == .success,
+                  let focused = root.element(kAXFocusedUIElementAttribute), focused == field else { return (nil, nil) }
+            return (focused, field.selectedRange)
+        }
+    }
+
+    static func afterHold<Editor: Equatable>(_ hold: () -> DesktopResult?, editor: Editor, range: NSRange,
+                                            read: () -> (Editor?, NSRange?)) -> DesktopResult? {
+        if let refusal = hold() { return refusal }
+        let (focused, selected) = read()
+        guard focused == editor, selected == range else { return .refused("The selection changed. Check the heading.") }
+        return nil
     }
 }

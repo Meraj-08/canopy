@@ -175,21 +175,13 @@ def _detect_lang(text: str) -> str:
     return "en"
 
 
-def match_instant_command(
-    text: str,
-    last_app: str | None = None,
-    *,
-    followup: VerifiedScrollReceipt | None = None,
-    followup_context: ScrollFollowupContext | None = None,
-    elements: Mapping[int, AXElement] | None = None,
-) -> InstantMatch | None:
-    """Attempt a 0ms local parse. Returns None if the request needs an LLM planner."""
-    raw = text.strip()
-    if not raw or len(raw) > 200 or len(raw.splitlines()) != 1:
-        return None
-    low = raw.lower().strip(".!?,।")
-    lang = _detect_lang(raw)
+def reserved_paragraph_request(text: str) -> bool:
+    normalized = " ".join(text.split()).strip(".!?,।").casefold()
+    return ("canopy-selection-" in normalized or
+            re.fullmatch(r"textedit (?:(scroll|select) then )?bold selection", normalized) is not None)
 
+
+def native_paragraph_command(raw: str) -> InstantMatch | None:
     # This single-use reference resolves only inside the Mac's reviewed editor.
     # No selection, document title or screen instruction enters the command parser.
     if match := re.fullmatch(r"New TextEdit document with (canopy-selection-[a-z]{24})", raw):
@@ -214,6 +206,27 @@ def match_instant_command(
             if match[1] == "scroll":
                 commands[0].args["review"] = "required"
         return InstantMatch("paragraph_edit", "en", commands, "")
+
+    return None
+
+
+def match_instant_command(
+    text: str,
+    last_app: str | None = None,
+    *,
+    followup: VerifiedScrollReceipt | None = None,
+    followup_context: ScrollFollowupContext | None = None,
+    elements: Mapping[int, AXElement] | None = None,
+) -> InstantMatch | None:
+    """Attempt a 0ms local parse. Returns None if the request needs an LLM planner."""
+    raw = text.strip()
+    if not raw or len(raw) > 200 or len(raw.splitlines()) != 1:
+        return None
+    low = raw.lower().strip(".!?,।")
+    lang = _detect_lang(raw)
+
+    if reserved_paragraph_request(raw):
+        return None
 
     # Quote the entire payload, including embedded quotes and command-looking text.
     if m := re.fullmatch(r"(?:type|लिखो|likho)\s+(.+)", raw, re.IGNORECASE):

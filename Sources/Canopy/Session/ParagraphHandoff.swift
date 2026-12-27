@@ -26,7 +26,7 @@ enum ParagraphIntent: Equatable {
         case "move paragraph up", "move the paragraph up", "move the paragraph", "move paragraph",
              "पैराग्राफ ऊपर करो", "paragraph upar karo":
             self = .move
-        case "bold selection", "bold the selection", "इसे बोल्ड करो", "bold karo":
+        case "textedit bold selection", "bold selection", "bold the selection", "इसे बोल्ड करो", "bold karo":
             self = .bold
         case "scroll up and bold the selection", "scroll up", "ऊपर स्क्रॉल करो", "upar scroll karo":
             self = .scrollThenBold
@@ -44,6 +44,10 @@ enum ParagraphIntent: Equatable {
 
 @MainActor
 final class ParagraphHandoff {
+    static func matchesCommand(_ id: String, editing: Bool, transferring: Bool) -> Bool {
+        !(editing && transferring) && id.hasPrefix("paragraph-") == (editing || transferring)
+    }
+
     let source: ParagraphSource
     var transfer: ParagraphTransfer
     var reference = ""
@@ -167,9 +171,8 @@ extension LiveSessionController {
         if intent == .scrollThenBold || intent == .selectThenBold || intent == .bold {
             guard !isRunning, !nativeActionPending, grant == nil, currentTurn == nil,
                   canBeginTyped(), !reviewUnresolvedDriveIntent(), let target = foreground(),
-                  let receipt = paragraphReceipt, receipt.window == target.window,
                   let edit = ParagraphEdit(target: target, intent: intent),
-                  edit.document.identity == receipt else {
+                  (intent == .bold && !clarifyingParagraph) || edit.document.identity == paragraphReceipt else {
                 statusLine = "Check the document and select the heading first."
                 return false
             }
@@ -326,7 +329,7 @@ final class ParagraphEdit {
             guard selection.length > 0, action.kind == "menu", action.args.target == "Format",
                   action.args.value == "Font > Bold" else { return false }
             phase = .finished
-            executor.paragraphBold = true
+            executor.paragraphBold = ParagraphBold(document: document, range: selection)
         case .movement:
             guard scroll ? action.kind == "scroll" && action.args.dy == 210 && action.args.dx == 0 :
                 action.kind == "press" && action.args.keys == "option+shift+up" else { return false }

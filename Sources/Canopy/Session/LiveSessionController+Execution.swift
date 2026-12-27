@@ -124,6 +124,9 @@ extension LiveSessionController {
                 return emergencyStop(reason: "Queue stopped. The target changed or another action was requested.")
             }
         }
+        guard ParagraphHandoff.matchesCommand(action.id, editing: paragraphEdit != nil, transferring: paragraph != nil) else {
+            return emergencyStop(reason: "Select the text again.")
+        }
         let edit = paragraphEdit
         if let edit, !paragraphAllowed || !edit.accepts(action, executor: executor) {
             return emergencyStop(reason: "I couldn’t verify the selection. Check the heading.")
@@ -137,7 +140,7 @@ extension LiveSessionController {
         }
         defer {
             executor.paragraphWrite = nil
-            executor.paragraphBold = false
+            executor.paragraphBold = nil
             executor.paragraphSelection = nil
         }
         let runID = handoffRunID

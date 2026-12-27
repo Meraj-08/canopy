@@ -36,9 +36,10 @@ extension LiveSessionController {
                 emergencyStop(reason: "Stopped")
                 return true
             }
-            if routedTarget == nil, spokenPoints == nil, mode == .drive, typed, let intent = ParagraphIntent(trimmed),
+            if routedTarget == nil, spokenPoints == nil, mode == .drive, let intent = ParagraphIntent(trimmed),
+               typed || intent == .bold,
                (!isRunning || paragraph != nil && intent == .other),
-               (![.scrollThenBold, .selectThenBold, .move, .bold].contains(intent) || clarifyingParagraph),
+               (![.scrollThenBold, .selectThenBold, .move].contains(intent) || clarifyingParagraph),
                (intent != .here && intent != .other || paragraph != nil || paragraphReceipt != nil),
                intent != .clarifyMoveThenBold || paragraphReceipt != nil {
                 guard acceptsFollowUp(trimmed, target: foreground(), mode: mode, ordinarySubmission: true) else {
@@ -386,7 +387,7 @@ extension LiveSessionController {
                           currentTurn === requestedTurn, authority?.activeRevision == turn else {
                         throw CancellationError()
                     }
-                    try await conn.sendTextRequest(wire, replyID: replyTurn?.id)
+                    try await conn.sendParagraphRequest(wire, turn: turn)
                 } else if let modelReview {
                     try await conn.sendReviewedRequest(trimmed, to: modelReview.offer.model) { [weak self] in
                         guard let self else { return false }

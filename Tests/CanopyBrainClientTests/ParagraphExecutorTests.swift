@@ -87,3 +87,73 @@ struct ParagraphExecutorTests {
         #expect(!result.ok && !result.verified && result.dispatchCertainty != .observedEffect)
     }
 }
+
+extension ParagraphExecutorTests {
+    @Test func markedOrUnreadableBoldIsNeverToggled() {
+        #expect(ParagraphBold.unmarked(status: .noValue, mark: nil))
+        #expect(ParagraphBold.unmarked(status: .success, mark: ""))
+        #expect(!ParagraphBold.unmarked(status: .success, mark: "✓"))
+        #expect(!ParagraphBold.unmarked(status: .success, mark: "–"))
+        #expect(!ParagraphBold.unmarked(status: .success, mark: nil))
+        #expect(!ParagraphBold.unmarked(status: .cannotComplete, mark: nil))
+    }
+
+    @Test func completePrecedingParagraph() throws {
+        for separator in ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"] {
+            for heading in ["Heading", "शीर्षक"] {
+                let prefix = "First" + separator + heading + separator
+                for suffix in ["Body", ""] {
+                    let text = prefix + suffix
+                    for offset in Set([0, suffix.utf16.count / 2, suffix.utf16.count]) {
+                        let caret = NSRange(location: prefix.utf16.count + offset, length: 0)
+                        let step = try #require(ReviewedParagraphSelection(text: text, caret: caret))
+                        #expect(step.preview == heading)
+                        #expect((text as NSString).substring(with: step.expected) == heading)
+                    }
+                }
+            }
+        }
+        for text in ["Body", "Heading\n\nBody", "Heading\n   \nBody"] {
+            #expect(ReviewedParagraphSelection(text: text, caret: NSRange(location: text.utf16.count - 2, length: 0)) == nil)
+        }
+    }
+}
+
+extension ParagraphExecutorTests {
+    @Test(arguments: ["same", "changed", "editor", "missing", "covered"])
+    func finalBoldHold(_ change: String) async throws {
+        let editor = Editor()
+        let pinned = NSRange(location: 6, length: 7)
+        editor.selection = pinned
+        let authority = LiveExecutionAuthority(mode: .drive)
+        let admitted = authority.admit(startMonitor: { { true } })
+        try #require(admitted)
+        let now = Date().timeIntervalSince1970
+        let revision = try #require(authority.activeRevision)
+        try #require(authority.beginCommand(revision: revision, expiresAt: now + 60))
+        let wire: [String: Any] = ["cmd_id": "paragraph-c", "kind": "menu",
+            "args": ["target": "Format", "value": "Font > Bold", "review": "required"],
+            "permit": ["permit_id": "p", "session_id": "s", "cmd_id": "paragraph-c", "target_app": "com.apple.TextEdit",
+                       "issued_at": now, "expires_at": now + 60, "frame_seq": 0, "signature": String(repeating: "0", count: 64)]]
+        let action = try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: wire))
+        func hold() -> DesktopResult? {
+            if change == "changed" { editor.selection = NSRange(location: 14, length: 4) }
+            if change == "editor" { editor.focused = 2 }
+            return change == "covered" ? .refused("Covered") : nil
+        }
+        let result = await GeneralAction.perform(action, authority: authority, risk: .run,
+            confirm: { _ in editor.reviews += 1; return true },
+            current: { editor.selection == pinned && editor.focused == 1 }, recheck: { .run },
+            precommit: {
+                ParagraphBold.afterHold(hold, editor: 1, range: pinned) {
+                    (editor.focused, change == "missing" ? nil : editor.selection)
+                }
+            },
+            write: { editor.writes += 1; return .delivered }, effect: { .changed },
+            evidence: "Menu", timing: .init(settle: .milliseconds(5), interval: .milliseconds(1)))
+        let receipt = authority.endCommand(result)
+        #expect(editor.reviews == 1)
+        #expect(editor.writes == (change == "same" ? 1 : 0))
+        if change != "same" { #expect(receipt.dispatchCertainty == .notSent) }
+    }
+}

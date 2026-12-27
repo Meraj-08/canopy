@@ -43,7 +43,8 @@ from .egress.policy import EgressPolicy, LOOPBACK_HOSTS
 from .goal_check import APP_NAMES, field_assignments, normalize_app, receipt, task_steps
 from .guardrails import PromptInjectionGuard
 from .preliminary import PreliminaryAction, PreliminaryKind, is_reversible_command
-from .instant import InstantMatch, direct_request, match_instant_command, only_refuses_open
+from .instant import (InstantMatch, direct_request, match_instant_command, native_paragraph_command,
+                      only_refuses_open, reserved_paragraph_request)
 from .instant_shortcuts import ScrollFollowupContext, ScrollFollowupMemory
 from .multilingual import ambiguous_relative_date, correction_date, is_urgent_stop, split_wake_prefix
 from .live import LiveConfig, LiveSession, LiveState
@@ -1099,7 +1100,7 @@ class BrainSession:
             task.saw_directives = True
         return flagged
 
-    async def process_command(self, cmd: Command, *, provider_name: str = "direct",
+    async def process_command(self, cmd: Command, *, provider_name: str = "direct", native_paragraph: bool = False,
                               gesture_deadline: float | None = None,
                               gesture_frame: tuple[int, bytes | None] | None = None,
                               lesson_review: PendingReview | None = None,
@@ -1372,10 +1373,7 @@ class BrainSession:
             )
             # A redirect changes the user's intent, including for controls that
             # would ordinarily run without a question. A later pause keeps this restriction.
-            needs_review = task and (task.redirected or (
-                provider_name == "instant:local" and task.text in {
-                    "TextEdit select then bold selection", "TextEdit scroll then bold selection",
-                }) or (
+            needs_review = task and (task.redirected or (native_paragraph and cmd.kind == CommandKind.PRESS) or (
                 task.resumed and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)))
             if provider_name == "local:pointing" or repeated or needs_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
@@ -1399,6 +1397,9 @@ class BrainSession:
             cmd_id = detail
         else:
             cmd_id = self.next_cmd_id()
+        if native_paragraph:
+            # The permit binds the ID. A late action cannot fall through to a generic menu or key.
+            cmd_id = "paragraph-" + cmd_id
         if not cmd.is_read_only and (blocker := self.is_visual_turn_blocked()):
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": blocker}
@@ -1672,7 +1673,7 @@ class BrainSession:
             if not self.scope_id or self.scan_status != "complete" or self.active_app not in (app, "com.apple.Notes"):
                 task.status, task.summary = "stale", "I couldn’t verify the window."
                 break
-            step = await self._execute_plan(task, [command], "instant:local", trace_context=trace)
+            step = await self._execute_plan(task, [command], "instant:local", trace_context=trace, native_paragraph=True)
             results.extend(step)
             if not step or not step[-1]["ok"] or command.kind == CommandKind.TYPE:
                 break
@@ -1692,7 +1693,7 @@ class BrainSession:
         return results
 
     async def _execute_plan(self, task: TaskRecord, commands: list[Command], provider: str,
-                            summary: str = "", *, routine_target: str | None = None,
+                            summary: str = "", *, routine_target: str | None = None, native_paragraph: bool = False,
                             trace_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         results = []
         if not commands or len(commands) > 24:
@@ -1733,7 +1734,7 @@ class BrainSession:
                     "revision": revision,
                     "attempt_id": f"{task.task_id}:step:{index + 1}",
                 }
-            result = await self.process_command(cmd, provider_name=provider, task=task,
+            result = await self.process_command(cmd, provider_name=provider, task=task, native_paragraph=native_paragraph,
                                                 literal_input=provider == "instant:local",
                                                 trace_context=step_ctx)
             results.append(result)
@@ -1915,7 +1916,7 @@ class BrainSession:
                                                    self._scroll_target(), time.monotonic(), self.scope_id),
         )
 
-    async def run_task(self, text: str, *, routine_param: str = "",
+    async def run_task(self, text: str, *, routine_param: str = "", native_paragraph: bool = False,
                        speech_start_ns: int | None = None,
                        preliminary_receipts: list[dict] | None = None, early: bool = False) -> dict[str, Any]:
         """Run an end-to-end user request through instant, routine, and planner paths.
@@ -1926,7 +1927,7 @@ class BrainSession:
             with self.router.task_scope():
                 return await self._run_task(
                     text,
-                    routine_param=routine_param,
+                    routine_param=routine_param, native_paragraph=native_paragraph,
                     speech_start_ns=speech_start_ns,
                     preliminary_receipts=preliminary_receipts,
                     early=early,
@@ -1935,7 +1936,7 @@ class BrainSession:
             self.app_hints = None
             self.vision.forget_earlier()
 
-    async def _run_task(self, text: str, *, routine_param: str,
+    async def _run_task(self, text: str, *, routine_param: str, native_paragraph: bool = False,
                         speech_start_ns: int | None = None,
                         preliminary_receipts: list[dict] | None = None, early: bool = False) -> dict[str, Any]:
         admission_ns = now_monotonic_ns()
@@ -1950,7 +1951,12 @@ class BrainSession:
         notes = current_app_notes.get()
         instant = routine = None
         # A reviewed preview explicitly asks the planner to consider the selected notes.
-        if notes is None or not notes.reviewed:
+        if native_paragraph or reserved_paragraph_request(scrubbed_text):
+            instant = native_paragraph_command(scrubbed_text) if native_paragraph and notes is None else None
+            if instant is None:
+                return dict(task=dict(status="blocked", resumable=False, summary="Select the text in TextEdit first."),
+                            results=[])
+        elif notes is None or not notes.reviewed:
             instant = self.local_command(scrubbed_text)
             if instant is None:
                 routine = self.routines.get(scrubbed_text)
@@ -1992,7 +1998,8 @@ class BrainSession:
                 if instant.intent == "paragraph":
                     results = await self._create_for_selection(task, instant, ctx)
                 else:
-                    results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply, trace_context=ctx)
+                    results = await self._execute_plan(task, instant.commands, "instant:local", instant.spoken_reply,
+                                                       trace_context=ctx, native_paragraph=native_paragraph)
             return {
                 "task": task.to_dict(),
                 "route": "instant",
@@ -2861,7 +2868,7 @@ class CanopyBrainServer:
         async def notes_bypassed():
             await emit("task.app_notes.bypassed", {})
 
-        async def run(text: str | None, *, pointing=None, reply_id=None, resuming=False, saved=None, app_notes: AppNotes | None = None,
+        async def run(text: str | None, *, pointing=None, native_paragraph=False, reply_id=None, resuming=False, saved=None, app_notes: AppNotes | None = None,
                       app_notes_rejected=False, speech_start_ns: int | None = None,
                       preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             nonlocal last_active_model
@@ -2904,6 +2911,8 @@ class CanopyBrainServer:
 
                                 session.reply_stream = ReplyStream(str(uuid.UUID(reply_id)), emit, session.privacy, current)
                             try:
+                                if native_paragraph:
+                                    spoken["native_paragraph"] = True
                                 outcome = await session.run_task(text, **spoken)
                             finally:
                                 if session.reply_stream:
@@ -4160,6 +4169,15 @@ class CanopyBrainServer:
                                                      "message": "Could not read the paused task. Reconnect to revoke it."})
                                 return
                             worker = asyncio.create_task(run(correction or text, resuming=True, saved=saved))
+                    elif "native_paragraph" in env.data:
+                        if (env.data["native_paragraph"] is not True or not self.owner_token or not task_events
+                                or env.session != session.session_id or set(env.data) != {"text", "native_paragraph"}
+                                or not session.general_act or session.mode != ExecutionMode.DRIVE or session.stopped
+                                or current_lesson or voice or correction_paused or (worker and not worker.done())
+                                or native_paragraph_command(text) is None):
+                            await emit("error", {"code": "invalid_paragraph", "message": "Select the text again."})
+                        else:
+                            worker = asyncio.create_task(run(text, native_paragraph=True))
                     elif "pointing" in env.data:
                         if (env.session != session.session_id or not task_events or "pointing.v1" not in reply["capabilities"]
                                 or set(env.data) != {"text", "pointing"} or current_lesson or session.stopped
