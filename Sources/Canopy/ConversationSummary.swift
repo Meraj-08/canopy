@@ -1,8 +1,8 @@
 import CanopyBrainClient
+import Combine
 import Foundation
 
-/// A local projection of the older turns. The store remains the source for every
-/// read, including source navigation. Nothing here is persisted or sent to a model.
+/// A local projection of the older turns. Nothing here is persisted or sent to a model.
 struct ConversationSummary {
     struct Item: Identifiable {
         let id: UUID
@@ -48,12 +48,12 @@ struct ConversationSummary {
         var items: [Category: [Item]] = [:]
         for (index, entry) in older.enumerated().reversed() {
             guard let memory = byEntry[entry.id] else { continue }
-            for (category, detail) in evidence(for: entry, memory: memory) {
+            for (category, makeDetail) in evidence(for: entry, memory: memory) {
                 counts[category, default: 0] += 1
                 guard items[category, default: []].count < sectionItemLimit else { continue }
                 let goal = category == .choices && memory.fact != nil ? nil : safeText(memory.goal)
                 items[category, default: []].append(Item(
-                    id: entry.id, turn: index + 1, goal: goal, detail: detail
+                    id: entry.id, turn: index + 1, goal: goal, detail: makeDetail()
                 ))
             }
         }
@@ -66,32 +66,42 @@ struct ConversationSummary {
         return Self(conversationID: conversation.id, compactedCount: older.count, sections: sections)
     }
 
-    private static func evidence(for entry: ConversationEntry, memory: ConversationMemory) -> [(Category, String)] {
+    private static func evidence(for entry: ConversationEntry, memory: ConversationMemory) -> [(Category, () -> String)] {
         let note = entry.taskNote
         let verified = max(note?.verifiedCount ?? 0, memory.verifiedStepCount)
         let unresolved = max(note?.unresolvedCount ?? 0, entry.steps.count {
             $0.verification == .uncertain || $0.verification == .pending
         })
-        var evidence: [(Category, String)] = []
+        var evidence: [(Category, () -> String)] = []
         if unresolved > 0 || [.blocked, .failed, .stopped, .interrupted, .uncertain].contains(memory.status) {
             let uncertainty = note?.unresolvedResultAt == nil ? "Uncertain" : "Outcome unconfirmed"
             let status = memory.status == .uncertain ? uncertainty : entry.workspaceStatus
             let count = unresolved > 0 ? "\(status) · \(unresolved) unconfirmed" : status
-            evidence.append((.unresolved, withOperations(count, note: note, matching: [.pending, .uncertain])))
+            evidence.append((.unresolved, { withOperations(count, note: note, matching: [.pending, .uncertain]) }))
         }
         let reviews = note?.items.compactMap { $0.progress.review?.decision } ?? []
-        var choices = [TaskProgressNote.Review.Decision.approved, .notApproved]
+        let recordedChoices = [TaskProgressNote.Review.Decision.approved, .notApproved]
             .filter { reviews.contains($0) }
             .map(\.rawValue)
-        if let fact = memory.fact, let choice = safeText(fact, limit: choices.isEmpty ? textByteLimit : 128) {
-            choices.append(choice)
+        if memory.fact != nil || !recordedChoices.isEmpty {
+            evidence.append((.choices, {
+                var choices = recordedChoices
+                if let fact = memory.fact, let choice = safeText(fact, limit: choices.isEmpty ? textByteLimit : 128) {
+                    choices.append(choice)
+                }
+                return choices.isEmpty ? "Saved fact" : choices.joined(separator: " · ")
+            }))
         }
-        if !choices.isEmpty { evidence.append((.choices, choices.joined(separator: " · "))) }
         if verified > 0 {
             let count = verified == 1 ? "1 verified step" : "\(verified) verified steps"
-            evidence.append((.verified, withOperations(count, note: note, matching: [.verified])))
+            evidence.append((.verified, { withOperations(count, note: note, matching: [.verified]) }))
         }
-        if evidence.isEmpty { evidence.append((.requests, entry.workspaceStatus)) }
+        if evidence.isEmpty {
+            evidence.append((.requests, {
+                if entry.status == .completed, entry.steps.isEmpty { return HistoryStatus.effective(entry).label }
+                return entry.workspaceStatus
+            }))
+        }
         return evidence
     }
 
@@ -118,5 +128,41 @@ struct ConversationSummary {
         var end = bytes.index(bytes.startIndex, offsetBy: limit - "…".utf8.count)
         while end.samePosition(in: line.unicodeScalars) == nil { end = bytes.index(before: end) }
         return String(decoding: bytes[..<end], as: UTF8.self) + "…"
+    }
+}
+
+/// Holds only the bounded projection used for display. Store publication
+/// invalidates it synchronously before the transcript next reads it.
+@MainActor
+final class ConversationSummaryPresentation: ObservableObject {
+    private enum Snapshot {
+        case stale
+        case current(ConversationSummary?)
+    }
+
+    private weak var observedStore: ConversationStore?
+    private var changes: AnyCancellable?
+    private var snapshot = Snapshot.stale
+
+    func current(for store: ConversationStore) -> ConversationSummary? {
+        if observedStore !== store {
+            snapshot = .stale
+            observedStore = store
+            changes = store.objectWillChange.sink { [weak self] in self?.snapshot = .stale }
+        }
+        if case .current(let summary) = snapshot { return summary }
+        let summary = ConversationSummary.read(from: store)
+        snapshot = .current(summary)
+        return summary
+    }
+
+    /// Source actions recheck the saved revision even when the store has not
+    /// published a change, for example if its backing file was removed.
+    func revalidate(for store: ConversationStore) -> ConversationSummary? {
+        guard observedStore === store else { return current(for: store) }
+        let summary = ConversationSummary.read(from: store)
+        objectWillChange.send()
+        snapshot = .current(summary)
+        return summary
     }
 }

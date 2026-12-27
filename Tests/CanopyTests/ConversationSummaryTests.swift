@@ -10,6 +10,7 @@ struct ConversationSummaryTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("history.json")
         let store = ConversationStore(fileURL: url)
+        let presentation = ConversationSummaryPresentation()
         let chat = store.newConversation()
         let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: "Prepare the outline",
                                                 target: nil, mode: .drive, typed: true))
@@ -34,13 +35,14 @@ struct ConversationSummaryTests {
                                                        target: nil, mode: .drive, typed: true))
         unconfirmed.finish(.completed, summary: "Done", unresolved: true)
         try fill(store, count: 7)
-        #expect(ConversationSummary.read(from: store) == nil)
+        #expect(presentation.current(for: store) == nil)
         try fill(store, count: 1)
+        #expect(presentation.current(for: store)?.compactedCount == 5)
         store.close()
 
         let reopened = ConversationStore(fileURL: url)
         let savedHistory = try Data(contentsOf: url)
-        let summary = try #require(ConversationSummary.read(from: reopened))
+        let summary = try #require(presentation.current(for: reopened))
         #expect(try Data(contentsOf: url) == savedHistory)
         #expect(summary.conversationID == chat)
         #expect(summary.compactedCount == 5)
@@ -48,6 +50,7 @@ struct ConversationSummaryTests {
         #expect(verified.turn == 1)
         #expect(verified.detail == "1 verified step · Text edit")
         #expect(items(.verified, in: summary).allSatisfy { $0.id != replyOnly })
+        #expect(items(.requests, in: summary).first { $0.id == replyOnly }?.detail == "Reply")
         let unresolved = try #require(items(.unresolved, in: summary).first { $0.id == turn.entryID })
         #expect(unresolved.detail == "Uncertain · 1 unconfirmed · Click")
         #expect(items(.unresolved, in: summary).first { $0.id == unconfirmed.entryID }?.detail == "Outcome unconfirmed")
@@ -90,6 +93,7 @@ struct ConversationSummaryTests {
         let truncated = try #require(rows.first { $0.id == longID }?.goal)
         #expect(truncated.hasSuffix("…"))
         #expect(!truncated.contains("�"))
+        #expect(rows.first { $0.id == longID }?.detail == "No steps recorded")
         for omitted in ["123456", "Private fixture excerpt", "RAW AX OUTPUT", "example.invalid", "untrusted receipt value"] {
             #expect(!renderedText(summary).contains(omitted))
         }
@@ -97,36 +101,40 @@ struct ConversationSummaryTests {
 
     @Test func rebuildsAfterCorrectionForgettingDeletionAndPrivateMode() throws {
         let store = ConversationStore(inMemory: true)
+        let presentation = ConversationSummaryPresentation()
         let chat = store.newConversation()
         let id = try append("Remember that navy is the accent", to: store)
         try fill(store, count: 14)
+        let beforeCorrection = try #require(presentation.current(for: store))
+        #expect(renderedText(beforeCorrection).contains("navy is the accent"))
         let original = try #require(store.selectedMemory.first { $0.entryID == id })
         #expect(try store.updateMemory(original, fact: "coral is the accent", revision: store.taskRevision()))
-        let corrected = try #require(ConversationSummary.read(from: store))
+        let corrected = try #require(presentation.current(for: store))
         #expect(renderedText(corrected).contains("coral is the accent"))
         #expect(!renderedText(corrected).contains("navy is the accent"))
 
         store.setPrivate(true)
+        #expect(presentation.current(for: store) == nil)
         try fill(store, count: 15, prefix: "Private fixture")
-        #expect(ConversationSummary.read(from: store) == nil)
+        #expect(presentation.current(for: store) == nil)
         store.setPrivate(false)
         let correction = try #require(store.selectedMemory.first { $0.entryID == id })
         #expect(try store.updateMemory(correction, fact: nil, revision: store.taskRevision()))
-        let forgotten = try #require(ConversationSummary.read(from: store))
+        let forgotten = try #require(presentation.current(for: store))
         #expect(forgotten.sections.flatMap(\.items).allSatisfy { $0.id != id })
         #expect(!renderedText(forgotten).contains("is the accent"))
         let another = store.newConversation()
         try fill(store, count: 15, prefix: "Other chat")
-        let otherSummary = try #require(ConversationSummary.read(from: store))
+        let otherSummary = try #require(presentation.current(for: store))
         #expect(otherSummary.conversationID == another)
         #expect(!renderedText(otherSummary).contains("Fixture turn"))
 
         store.select(chat)
-        #expect(ConversationSummary.read(from: store)?.conversationID == chat)
+        #expect(presentation.current(for: store)?.conversationID == chat)
         store.delete(chat)
-        #expect(ConversationSummary.read(from: store)?.conversationID == another)
+        #expect(presentation.current(for: store)?.conversationID == another)
         #expect(store.clear())
-        #expect(ConversationSummary.read(from: store) == nil)
+        #expect(presentation.current(for: store) == nil)
     }
 
     @Test func stopsCompactionBeforeARunningTurnAndRejectsStaleHistory() throws {
@@ -134,17 +142,19 @@ struct ConversationSummaryTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("history.json")
         let store = ConversationStore(fileURL: url)
+        let presentation = ConversationSummaryPresentation()
         _ = try append("First turn", to: store)
         let active = try #require(store.begin(goal: "Still working", mode: "guide"))
         try fill(store, count: 14)
-        let summary = try #require(ConversationSummary.read(from: store))
+        let summary = try #require(presentation.current(for: store))
         #expect(summary.compactedCount == 1)
         #expect(summary.sections.flatMap(\.items).allSatisfy { $0.id != active })
 
         store.finish(active, status: .stopped)
-        #expect(ConversationSummary.read(from: store)?.compactedCount == 8)
+        #expect(presentation.current(for: store)?.compactedCount == 8)
         try FileManager.default.removeItem(at: url)
-        #expect(ConversationSummary.read(from: store) == nil)
+        #expect(presentation.revalidate(for: store) == nil)
+        #expect(presentation.current(for: store) == nil)
         #expect(store.failure == nil)
     }
 

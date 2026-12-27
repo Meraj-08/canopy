@@ -23,6 +23,7 @@ struct WorkspaceTranscript: View {
     let openDiagnostics: () -> Void
 
     @StateObject private var position = TranscriptPosition()
+    @StateObject private var summaryPresentation = ConversationSummaryPresentation()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var end: String { "canopy-workspace-end" }
@@ -40,7 +41,7 @@ struct WorkspaceTranscript: View {
 
     var body: some View {
         let allEntries = store.selectedConversation?.entries ?? []
-        let summary = ConversationSummary.read(from: store)
+        let summary = summaryPresentation.current(for: store)
         let visibleEntries = position.showsEarlierTurns ? allEntries : Array(allEntries.dropFirst(summary?.compactedCount ?? 0))
         if visibleEntries.isEmpty {
             ScrollView {
@@ -56,12 +57,16 @@ struct WorkspaceTranscript: View {
                     LazyVStack(alignment: .leading, spacing: 15) {
                         if let summary {
                             WorkspaceConversationSummary(summary: summary, expanded: position.showsEarlierTurns) { source in
-                                guard let current = ConversationSummary.read(from: store),
+                                guard let current = summaryPresentation.revalidate(for: store),
                                       current.conversationID == summary.conversationID,
                                       current.sections.contains(where: { $0.items.contains { $0.id == source } })
                                 else { return }
                                 reveal(proxy, source, visibleEntries: visibleEntries)
                             } toggle: {
+                                if !position.showsEarlierTurns {
+                                    guard summaryPresentation.revalidate(for: store)?.conversationID == summary.conversationID
+                                    else { return }
+                                }
                                 position.showsEarlierTurns.toggle()
                                 if !position.showsEarlierTurns { proxy.scrollTo(earlierTurns, anchor: .top) }
                             }
