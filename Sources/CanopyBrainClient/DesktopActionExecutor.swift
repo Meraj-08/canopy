@@ -319,6 +319,8 @@ public final class DesktopActionExecutor {
     private var selectedTabs: [AXUIElement: Bool] = [:]
     package var interruptedEdit: InterruptedEdit?
     private var invalidated = false
+    /// Notices for the window pinned to the active task. A notice only marks references stale.
+    private var pinnedWatch: PinnedWindowWatch?
     private var visualHold = false
     private var sampleOffset = 0
     private var ancestry: [Int: [AXUIElement]] = [:]
@@ -330,6 +332,8 @@ public final class DesktopActionExecutor {
         self.requiredPID = requiredPID
         self.requiredDocument = requiredDocument
     }
+
+    deinit { pinnedWatch?.stop() }
 
     private struct LessonReview {
         let control: AXElementSnapshot
@@ -652,6 +656,93 @@ public final class DesktopActionExecutor {
                                                 &found) == .success && found == control
     }
 
+    /// Drive write to a referenced control whose frame has not moved.
+    /// Returns a refresh refusal when something else is at the midpoint.
+    private func refuseIfUnmovedCovered(
+        _ element: AXUIElement, role: String, observed: [Double], kind: String,
+        mode: BrainExecutionMode, window: AXUIElement
+    ) -> DesktopResult? {
+        let raw = AXTreeCrawler.frameAttribute(element)
+        let frame = raw ?? .zero
+        let boundsChanged = ReferenceCovering.boundsChanged(observed: observed, current: raw)
+        let windowFrame = AXTreeCrawler.frameAttribute(window)
+        guard ReferenceCovering.needsMidpoint(
+            drive: mode == .drive, kind: kind, role: role, frame: frame,
+            windowFrame: windowFrame, boundsChanged: boundsChanged
+        ) else { return nil }
+        guard !hit(element, point: CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+        return .refused(TargetRefusal.covered.message, refresh: true)
+    }
+
+    /// Four numbers when position and size both exist. A missing attribute is an
+    /// empty list for every role. menuGeneral and shortcutGeneral record an
+    /// enabled command in a closed menu this way, and the last read uses the same list.
+    nonisolated static func recordedFrame(_ element: AXUIElement) -> [Double] {
+        AXTreeCrawler.frameAttribute(element).map {
+            [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)]
+        } ?? []
+    }
+
+    /// After approval and pacing, before input. A stale notice or a cover refuses with a fresh look.
+    private func coverHold(
+        _ element: AXUIElement, role: String, observed: [Double], kind: String,
+        mode: BrainExecutionMode, window: AXUIElement
+    ) -> DesktopResult? {
+        let stale = applyPinnedStale()
+        let raw = AXTreeCrawler.frameAttribute(element)
+        let frame = raw ?? .zero
+        let boundsChanged = ReferenceCovering.boundsChanged(observed: observed, current: raw)
+        let covered = !hit(element, point: CGPoint(x: frame.midX, y: frame.midY))
+        return ReferenceCovering.hold(
+            stale: stale, drive: mode == .drive, kind: kind, role: role, frame: frame,
+            windowFrame: AXTreeCrawler.frameAttribute(window), boundsChanged: boundsChanged,
+            midpointCovered: covered
+        )
+    }
+
+    private static func canopyOverlayPIDs() -> Set<pid_t> {
+        Set(["dev.canopy.Canopy", "dev.canopy.FieldNotes"].flatMap {
+            NSRunningApplication.runningApplications(withBundleIdentifier: $0).map(\.processIdentifier)
+        })
+    }
+
+    private func releasePinnedWatch() {
+        pinnedWatch?.stop()
+        pinnedWatch = nil
+    }
+
+    /// One observer for the current task window. Re-arming clears stale without adding another.
+    private func armPinnedWatch() {
+        guard authority?.isActive == true, let app, let window, !app.isTerminated else {
+            releasePinnedWatch()
+            return
+        }
+        let pid = app.processIdentifier
+        if pinnedWatch?.pinnedPID == pid, pinnedWatch?.isWatching(window) == true {
+            pinnedWatch?.rearm()
+            return
+        }
+        releasePinnedWatch()
+        let authority = authority
+        pinnedWatch = PinnedWindowWatch.install(
+            pid: pid, window: window, overlayPIDs: Self.canopyOverlayPIDs(),
+            ownAction: { authority?.hasUnresolvedWrite == true }
+        )
+    }
+
+    /// Apply one coalesced notice. Own writes stay deferred so the task does not refresh itself forever.
+    private func applyPinnedStale() -> Bool {
+        guard authority?.isActive == true else {
+            releasePinnedWatch()
+            return false
+        }
+        guard pinnedWatch?.takeStale(ownAction: authority?.hasUnresolvedWrite == true) == true else { return false }
+        invalidated = true
+        clearReview()
+        clearNewDocumentBinding()
+        return true
+    }
+
     public var currentCaptureBinding: CaptureGrantBinding {
         let omission: CaptureInvalidationReason?
         if scopeRevoked {
@@ -918,6 +1009,7 @@ public final class DesktopActionExecutor {
         app = nil
         window = nil
         focused = nil
+        releasePinnedWatch()
         #if DEBUG
         if let syntheticWindow {
             guard expected == nil || expected == syntheticWindow.target else { return nil }
@@ -958,6 +1050,7 @@ public final class DesktopActionExecutor {
         }
         guard documentMatches(win) else { return nil }
         window = win
+        defer { armPinnedWatch() }
         focused = root.element(kAXFocusedUIElementAttribute)
         let current = readSurface(root: root, window: win, pid: target.processIdentifier)
         surface = current
@@ -1643,6 +1736,7 @@ public final class DesktopActionExecutor {
     /// Read-only, coalesced invalidation while a proposal or review is outstanding.
     /// The synchronous dispatch check still runs if the polling interval misses a change.
     public func pollInvalidation(mode: BrainExecutionMode) -> Bool {
+        if applyPinnedStale() { return true }
         guard !invalidated, !visualHold, let app, let window else { return false }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.04)
@@ -1903,6 +1997,11 @@ public final class DesktopActionExecutor {
         }
         let pace = actionPace
         let sleep = paceSleep
+        // The review and the Calm pause are awaits. A field or slider that moves
+        // during them is compared with the frame from before that wait.
+        let reviewedFocus = focused
+        let reviewedFocusFrame = reviewedFocus.map(Self.recordedFrame) ?? []
+        let reviewedFocusRole = reviewedFocus?.string(kAXRoleAttribute) ?? ""
         guard let fresh = await preview.approvedFrame(current: { current() }, refresh: {
             let cutoff = Date().timeIntervalSince1970
             guard let fresh = try? await stream.frame(since: cutoff), preview.accepts(fresh, since: cutoff),
@@ -1922,7 +2021,16 @@ public final class DesktopActionExecutor {
         visualFrame = nil
         switch operation {
         case .selection:
-            guard let field = focused, field.string(kAXRoleAttribute) == kAXTextAreaRole,
+            guard let field = focused else { return .refused("Selection does not match the reviewed text") }
+            let selectionRole = reviewedFocusRole.isEmpty ? field.string(kAXRoleAttribute) : reviewedFocusRole
+            let selectionObserved: [Double] = field == reviewedFocus ? reviewedFocusFrame : []
+            // A move during the review is a fresh look, before the character checks
+            // can refuse it without asking for one.
+            if let refusal = coverHold(field, role: selectionRole, observed: selectionObserved,
+                                      kind: action.kind, mode: .drive, window: window) {
+                return refusal
+            }
+            guard field.string(kAXRoleAttribute) == kAXTextAreaRole,
                   field.editable, isObservedEditor(field),
                   field.element(kAXWindowAttribute) == window, let old = field.selectedRange,
                   let text = field.read(kAXValueAttribute) as? String,
@@ -1935,8 +2043,14 @@ public final class DesktopActionExecutor {
             guard let encoded = AXValueCreate(.cfRange, &range), ready(),
                   points.allSatisfy({ hit(field, point: $0) }), field.selectedRange == old, field.editable,
                   field.character(at: points[0]) == first, field.character(at: points[1]) == last,
-                  field.string(kAXValueAttribute).utf16.elementsEqual(text.utf16), canCommitReviewedInput()
+                  field.string(kAXValueAttribute).utf16.elementsEqual(text.utf16)
             else { return .refused("Selection target changed") }
+            if let refusal = FinalAuthorization.allow(hold: {
+                self.coverHold(field, role: selectionRole, observed: selectionObserved,
+                               kind: action.kind, mode: .drive, window: window)
+            }, image: {
+                canCommitReviewedInput() ? nil : .refused("Selection target changed")
+            }) { return refusal }
             guard field.set(kAXSelectedTextRangeAttribute, encoded, authority: authority) else {
                 return .failure("Selection effect unknown")
             }
@@ -1946,19 +2060,28 @@ public final class DesktopActionExecutor {
             }
         case .slider:
             guard let ref = AXControlPolicy.uniqueRef(matching: preview.target, in: Array(snapshots.values)),
-                  let control = handles[ref], let snapshot = snapshots[ref], snapshot.role == "AXSlider",
-                  snapshot.enabled, !snapshot.secure, snapshot.ambiguous != true,
+                  let control = handles[ref], let snapshot = snapshots[ref], snapshot.role == "AXSlider"
+            else { return .refused("Slider endpoints or current value changed") }
+            if let refusal = coverHold(control, role: snapshot.role, observed: snapshot.frame,
+                                      kind: action.kind, mode: .drive, window: window) {
+                return refusal
+            }
+            guard snapshot.enabled, !snapshot.secure, snapshot.ambiguous != true,
                   let state = presentationStates[ref], case .slider(let slider) = state,
                   let rect = AXTreeCrawler.frameAttribute(control),
-                  snapshot.frame == [rect.minX, rect.minY, rect.width, rect.height],
                   preview.sliderMatches(slider, rect: rect), ready(),
                   points.allSatisfy({ hit(control, point: $0) }),
                   control.rawLabel == preview.target, control.element(kAXWindowAttribute) == window,
                   control.bool(kAXEnabledAttribute) == true, !control.sensitive,
                   AXPresentationControls.state(control, role: snapshot.role) == state,
-                  let destination = slider.destination(label: preview.target, percent: preview.effect),
-                  canCommitReviewedInput()
+                  let destination = slider.destination(label: preview.target, percent: preview.effect)
             else { return .refused("Slider endpoints or current value changed") }
+            if let refusal = FinalAuthorization.allow(hold: {
+                self.coverHold(control, role: snapshot.role, observed: snapshot.frame,
+                               kind: action.kind, mode: .drive, window: window)
+            }, image: {
+                canCommitReviewedInput() ? nil : .refused("Slider endpoints or current value changed")
+            }) { return refusal }
             guard control.set(kAXValueAttribute, NSNumber(value: destination), authority: authority)
             else { return .failure("Slider effect unknown") }
             return await verify("Reviewed slider reached \(preview.effect)%") {
@@ -1972,8 +2095,15 @@ public final class DesktopActionExecutor {
         case .file:
             guard let move, ready(),
                   case .success(let now) = preview.fileMove(window: window, passiveOverlayID: passiveOverlayID?()),
-                  now == move, move.current, canCommitReviewedInput(), authority.commitWrite()
+                  now == move, move.current
             else { return .refused(FileMove.Problem.changed.message) }
+            // A folder move is not a pointer or AX write. A notice is checked, then the image.
+            if let refusal = FinalAuthorization.allow(hold: {
+                self.applyPinnedStale() ? .refused("Observed layout changed", refresh: true) : nil
+            }, image: {
+                canCommitReviewedInput() ? nil : .refused(FileMove.Problem.changed.message)
+            }) { return refusal }
+            guard authority.commitWrite() else { return .refused(FileMove.Problem.changed.message) }
             // macOS may ask for folder access here, which must not block Stop.
             let problem = await Task.detached { () -> FileMove.Problem? in
                 do throws(FileMove.Problem) { try move.perform() } catch { return error }
@@ -1984,6 +2114,10 @@ public final class DesktopActionExecutor {
         case .digit, .toggle:
             let before = await VisualWord.read(fresh)
             let point = points[0]
+            // Reading the picture is an await. A notice, or a window that moved, is a fresh look.
+            if applyPinnedStale() || AXTreeCrawler.frameAttribute(window) != scope.bounds {
+                return .refused("Observed layout changed", refresh: true)
+            }
             guard preview.button(in: before) != nil, ready(),
                   preview.frontmost(at: point, window: window, passiveOverlayID: passiveOverlayID?()),
                   CGPreflightPostEventAccess(), authorized(),
@@ -1998,7 +2132,16 @@ public final class DesktopActionExecutor {
                 event.setIntegerValueField(.mouseEventClickState, value: 1)
                 event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(scope.windowID))
             }
-            guard canCommitReviewedInput(), authority.commitWrite() else {
+            if let refusal = FinalAuthorization.allow(hold: {
+                // The hit test above can take long enough for a notice. Nothing is posted until this passes.
+                if self.applyPinnedStale() || AXTreeCrawler.frameAttribute(window) != scope.bounds {
+                    return .refused("Observed layout changed", refresh: true)
+                }
+                return nil
+            }, image: {
+                canCommitReviewedInput() ? nil : .refused("Visual action stopped or window image changed")
+            }) { return refusal }
+            guard authority.commitWrite() else {
                 return .refused("Visual action stopped or window image changed")
             }
             // One click, no global event tap or cursor move. Always balance the
@@ -2213,6 +2356,9 @@ public final class DesktopActionExecutor {
         if let window {
             guard scopeMatches(root: root, window: window) else { return .refused("Target changed") }
             if action.kind != "inspect" {
+                if applyPinnedStale() {
+                    return .refused("Observed layout changed", refresh: true)
+                }
                 guard !invalidated, bindingMatches(root: root, window: window) else {
                     return .refused("Observed layout changed", refresh: layerStatus == .complete)
                 }
@@ -2338,6 +2484,10 @@ public final class DesktopActionExecutor {
                 case .failure(let refusal):
                     return .refused("Control moved: \(refusal.message)", refresh: true)
                 }
+            } else if let covered = refuseIfUnmovedCovered(
+                el, role: old.role, observed: old.frame, kind: action.kind, mode: mode, window: window
+            ) {
+                return covered
             }
             referenced = el
         }
@@ -2451,7 +2601,13 @@ public final class DesktopActionExecutor {
                 guard action.element == nil || referenced == field else {
                     return .refused("Selection target changed.")
                 }
-                return await controls.shortcut(keys, field: field, root: root, pace: actionPace, sleep: paceSleep)
+                let ref = handles.first { $0.value == field }?.key
+                let snapshot = ref.flatMap { snapshots[$0] }
+                let observed = snapshot?.frame ?? []
+                return await controls.shortcut(keys, field: field, root: root, pace: actionPace, sleep: paceSleep, hold: {
+                    self.coverHold(field, role: snapshot?.role ?? field.string(kAXRoleAttribute),
+                                   observed: observed, kind: action.kind, mode: mode, window: window)
+                })
             }
             guard generalActions else { return .refused("This client cannot send keystrokes.") }
             if !repeated, let field = focused, returnIsText(action, target: target, bundle: bundle, window: window) {
@@ -2463,6 +2619,14 @@ public final class DesktopActionExecutor {
             defer { createdDocument = nil }
             guard let field = action.kind == "type" ? focused : referenced else {
                 return .refused("Text needs a focused, ordinary field", refresh: true)
+            }
+            // Type writes the focused field, which may not be the named element checked above.
+            if referenced != field, let ref = handles.first(where: { $0.value == field })?.key,
+               let old = snapshots[ref],
+               let covered = refuseIfUnmovedCovered(
+                   field, role: old.role, observed: old.frame, kind: action.kind, mode: mode, window: window
+               ) {
+                return covered
             }
             let result = await textGeneral(action, field: field, lease: lease, in: context)
             // An edit that cannot be read back ends the run of silent steps.
@@ -2507,6 +2671,15 @@ public final class DesktopActionExecutor {
                                       windowClear: windowIsClear(window)) == .run,
                       el.editable, stillCurrent(), context.owns(el), grounded()
                 else { return .refused("Cannot focus element") }
+                // Approval is an await, and this write does not go through GeneralAction.
+                // The check is the last step before the focus attribute is set.
+                if repeated || action.args.review != nil {
+                    if let refusal = coverHold(
+                        el, role: snapshots[ref]?.role ?? el.string(kAXRoleAttribute),
+                        observed: snapshots[ref]?.frame ?? [],
+                        kind: action.kind, mode: mode, window: window
+                    ) { return refusal }
+                }
                 guard el.set(kAXFocusedAttribute, kCFBooleanTrue, authority: authority) else { return .failure("Focus change unverified") }
                 return await verify("AX focus matched") {
                     sameWindow() && root.element(kAXFocusedUIElementAttribute) == el && context.owns(el) && grounded()
@@ -2521,12 +2694,17 @@ public final class DesktopActionExecutor {
                   bar.accepts(kAXValueAttribute) else {
                 return .refused("No unambiguous, writable vertical AX scrollbar")
             }
+            let barRole = snapshots[ref]?.role ?? (kAXScrollBarRole as String)
+            let barFrame = snapshots[ref]?.frame ?? Self.recordedFrame(bar)
             return await AXDesktopEffect.scroll(action, authority: authority,
                                                 pace: actionPace, sleep: paceSleep, current: {
                 stillCurrent() && bar.element(kAXWindowAttribute) == window &&
                     path(bar, through: activeLayer ?? window) == chain && !bar.sensitive &&
                     bar.bool(kAXEnabledAttribute) != false &&
                     bar.string(kAXOrientationAttribute) == kAXVerticalOrientationValue && grounded()
+            }, hold: {
+                self.coverHold(bar, role: barRole, observed: barFrame, kind: action.kind,
+                               mode: mode, window: window)
             }, read: {
                 (bar.read(kAXValueAttribute) as? NSNumber)?.doubleValue
             }, write: {
@@ -2603,30 +2781,37 @@ public final class DesktopActionExecutor {
             let freshFacts = RiskControl(control, chain: pathBefore, window: window, bundle: bundle)
             let freshRisk = gated(generalActions ? ActionRisk.drivePress(freshFacts) : .press(freshFacts),
                                   .press, on: freshFacts, chain: pathBefore)
-            let imageStillMatches: Bool
-            if let (frame, generation) = initialVisual {
-                if let (nowFrame, nowGeneration) = visualFrame, nowGeneration == generation,
-                   nowGeneration == captureGeneration, nowFrame.seq == frame.seq,
-                   nowFrame.scope == frame.scope, nowFrame.captureGeneration == frame.captureGeneration,
-                   nowFrame.layoutRevision == frame.layoutRevision, nowFrame.timestamp == frame.timestamp,
-                   visualStream?.matches(nowFrame) == true {
-                    imageStillMatches = true
+            // Slow frame and hit reads finish before the picture is compared again.
+            if let refusal = FinalAuthorization.allow(hold: {
+                self.coverHold(control, role: kAXButtonRole as String, observed: button.frame,
+                               kind: action.kind, mode: mode, window: window)
+            }, image: {
+                let imageStillMatches: Bool
+                if let (frame, generation) = initialVisual {
+                    if let (nowFrame, nowGeneration) = self.visualFrame, nowGeneration == generation,
+                       nowGeneration == self.captureGeneration, nowFrame.seq == frame.seq,
+                       nowFrame.scope == frame.scope, nowFrame.captureGeneration == frame.captureGeneration,
+                       nowFrame.layoutRevision == frame.layoutRevision, nowFrame.timestamp == frame.timestamp,
+                       self.visualStream?.matches(nowFrame) == true {
+                        imageStillMatches = true
+                    } else {
+                        imageStillMatches = false
+                    }
                 } else {
-                    imageStillMatches = false
+                    imageStillMatches = true
                 }
-            } else {
-                imageStillMatches = true
-            }
-            guard Self.visualPostPauseAllowed(
-                imageMatches: imageStillMatches,
-                expectedRisk: risk,
-                currentRisk: freshRisk,
-                allowLessonAsk: lesson
-            ) else {
-                return .refused(imageStillMatches
-                    ? "This button needs an explicit native decision."
-                    : "Window image changed or expired")
-            }
+                guard Self.visualPostPauseAllowed(
+                    imageMatches: imageStillMatches,
+                    expectedRisk: risk,
+                    currentRisk: freshRisk,
+                    allowLessonAsk: lesson
+                ) else {
+                    return .refused(imageStillMatches
+                        ? "This button needs an explicit native decision."
+                        : "Window image changed or expired")
+                }
+                return nil
+            }) { return refusal }
             guard permit.expiresAt > Date().timeIntervalSince1970, authority.commitWrite()
             else { return .refused("Window authorization expired") }
             visualFrame = nil
@@ -2818,6 +3003,7 @@ public final class DesktopActionExecutor {
         let inFront = { target.isActive && observed == DesktopTarget.foreground() }
         guard await takeTurn(FrontStep(app: name, opening: need == .turn, inFront: { target.isActive })),
               generalConsent?() == true, authority.activeRevision == revision, !Task.isCancelled else { return false }
+        guard !applyPinnedStale() else { return false }
         guard need == .front, !inFront() else { return true }
         let root = AXUIElementCreateApplication(target.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.25)
@@ -3074,7 +3260,7 @@ public final class DesktopActionExecutor {
             }
             return matches.count > 1 ? nil : matches.count == 1
         }, focus: {
-            guard app.isActive, current(), let authority = self.authority,
+            guard app.isActive, current(), !self.applyPinnedStale(), let authority = self.authority,
                   AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success else { return false }
             for _ in 0..<8 {
                 guard !Task.isCancelled, authority.isActive, current() else { return false }
@@ -3248,7 +3434,12 @@ public final class DesktopActionExecutor {
                 sameTwins = sameLabelUnchanged(snapshot.ref, bundle: context.bundle, window: window)
             },
             ready: context.stillCurrent, requireVerification: !generalActions,
-            grounded: context.grounded, write: {
+            grounded: context.grounded,
+            precommit: {
+                self.coverHold(control, role: role, observed: snapshot.frame, kind: action.kind,
+                               mode: context.mode, window: window)
+            },
+            write: {
                 guard field else { return control.pressOnce() }
                 return AXUIElementSetAttributeValue(control, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
                     ? .delivered : .unknown
@@ -3381,7 +3572,12 @@ public final class DesktopActionExecutor {
                 let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, ready: ready, requireVerification: true,
-            grounded: { context.owns(field) && context.grounded() }, write: {
+            grounded: { context.owns(field) && context.grounded() },
+            precommit: {
+                self.coverHold(field, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
+                               mode: context.mode, window: window)
+            },
+            write: {
                 guard AXUIElementSetAttributeValue(field, attribute as CFString, text as CFString) == .success
                 else { return .unknown }
                 if line == nil { recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision, in: context) }
@@ -3899,6 +4095,9 @@ public final class DesktopActionExecutor {
                                                                 control: field, currentText: field?.editorText, risk: stepRisk)
         var opening = GeneralAction.WindowOpening<AXUIElement>(menuItem)
         var before: AXChangeProbe?
+        let commandFrame = command.map(Self.recordedFrame) ?? []
+        let fieldFrame = field.map(Self.recordedFrame) ?? []
+        let fieldRole = field?.string(kAXRoleAttribute) ?? ""
         let result = await GeneralAction.perform(action, authority: context.authority,
             risk: listCovered ? .run : stepRisk, repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
@@ -3920,7 +4119,20 @@ public final class DesktopActionExecutor {
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
             grounded: { opening.grounded(context.groundedWindows()) },
-            openedWindow: { context.openedWindow(opening) }, write: {
+            openedWindow: { context.openedWindow(opening) },
+            precommit: {
+                if let command {
+                    return self.coverHold(command, role: kAXMenuItemRole as String,
+                                          observed: commandFrame, kind: action.kind,
+                                          mode: context.mode, window: window)
+                }
+                if let field {
+                    return self.coverHold(field, role: fieldRole, observed: fieldFrame,
+                                          kind: action.kind, mode: context.mode, window: window)
+                }
+                return self.applyPinnedStale() ? .refused("Observed layout changed", refresh: true) : nil
+            },
+            write: {
                 opening.freezeBeforeWrite()
                 if let command { return command.pressOnce() }
                 // Always release the key, even if Stop arrives in between.
@@ -4016,6 +4228,7 @@ public final class DesktopActionExecutor {
             RiskControl(target, chain: path(target, through: window) ?? [target], window: window, bundle: context.bundle)
         }
         let seen = facts()
+        let targetFrame = Self.recordedFrame(target)
         func risk() -> ActionRisk {
             gated(GeneralAction.recheck(seen, facts()) { .pixel($0, described: name) }, .press, on: seen,
                   chain: path(target, through: window) ?? [])
@@ -4040,7 +4253,25 @@ public final class DesktopActionExecutor {
                     stream.matches(bound)
             }, recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
             ready: context.stillCurrent,
-            grounded: context.grounded, write: {
+            grounded: context.grounded,
+            precommit: {
+                // The click is a point, not the element's midpoint. The frame read and the
+                // hit test finish before the picture is checked again. Nothing waits between
+                // that check and the write.
+                FinalAuthorization.allow(hold: {
+                    if self.applyPinnedStale() { return .refused("Observed layout changed", refresh: true) }
+                    if Self.recordedFrame(target) != targetFrame {
+                        return .refused("Observed layout changed", refresh: true)
+                    }
+                    guard hitTarget() == target else {
+                        return .refused(TargetRefusal.covered.message, refresh: true)
+                    }
+                    return nil
+                }, image: {
+                    stream.matches(bound) ? nil : .refused("The window image changed", refresh: true)
+                })
+            },
+            write: {
                 guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
                                          mouseCursorPosition: point, mouseButton: .left),
                       let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
@@ -4207,6 +4438,7 @@ public final class DesktopActionExecutor {
         let parent = parentTitles.isEmpty && QuietMenu.isNewFolder(seen) ? folder(shownIn: context.window) : nil
         var opening = GeneralAction.WindowOpening<AXUIElement>(parents.isEmpty ? seen : nil)
         let known = Array(handles.values)
+        let commandFrame = Self.recordedFrame(command)
         let initialMark = command.read(kAXMenuItemMarkCharAttribute) as? String
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
         var before: AXChangeProbe?, pressed = Date()
@@ -4229,7 +4461,12 @@ public final class DesktopActionExecutor {
             requireVerification: !generalActions || quietView != nil,
             requestDeadline: quietView?.deadline,
             grounded: { opening.grounded(context.groundedWindows()) && (quietView == nil || viewInFront()) },
-            openedWindow: { context.openedWindow(opening) }, write: {
+            openedWindow: { context.openedWindow(opening) },
+            precommit: {
+                self.coverHold(command, role: kAXMenuItemRole as String, observed: commandFrame,
+                               kind: action.kind, mode: context.mode, window: context.window)
+            },
+            write: {
                 opening.freezeBeforeWrite()
                 pressed = Date()
                 return command.pressOnce()
@@ -4455,7 +4692,12 @@ public final class DesktopActionExecutor {
                       let frame = AXTreeCrawler.frameAttribute(row) else { return false }
                 return snapshot.frame == [frame.minX, frame.minY, frame.width, frame.height]
             }, recheck: { decision }, ready: context.stillCurrent,
-            grounded: { context.owns(row) && context.owns(list) && context.grounded() }, write: {
+            grounded: { context.owns(row) && context.owns(list) && context.grounded() },
+            precommit: {
+                self.coverHold(row, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
+                               mode: context.mode, window: window)
+            },
+            write: {
                 AXUIElementSetAttributeValue(list, kAXSelectedRowsAttribute as CFString, [row] as CFArray) == .success
                     ? .delivered : .unknown
             }, effect: { [self] in
@@ -4509,7 +4751,12 @@ public final class DesktopActionExecutor {
             current: { unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context) },
             recheck: risk, prepare: { before = AXChangeProbe(root: context.root, target: control) },
             ready: context.stillCurrent, requireVerification: !generalActions,
-            grounded: { context.owns(control) && context.grounded() }, write: { [self] in
+            grounded: { context.owns(control) && context.grounded() },
+            precommit: {
+                self.coverHold(control, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
+                               mode: context.mode, window: window)
+            },
+            write: { [self] in
                 @MainActor func close(_ menu: AXUIElement, _ reason: String) -> GeneralAction.Delivery {
                     guard !Task.isCancelled, controlsMenuCurrent(context, menu: menu),
                           let permit = action.permit, permit.expiresAt > Date().timeIntervalSince1970,
@@ -4550,8 +4797,18 @@ public final class DesktopActionExecutor {
                     guard case .abandoned = closed, await ask(reason) else { return closed }
                     guard !Task.isCancelled, context.target.isActive, observationCurrent(identity),
                           context.stillCurrent(), context.grounded(), GeneralAction.same(seen, facts()),
-                          unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context),
-                          let permit = action.permit,
+                          unchanged(control, snapshot, label: label, chain: chain, identity: identity, in: context)
+                    else {
+                        return .abandoned("Opened and closed the menu. The window changed before the choice.")
+                    }
+                    // The menu is closed. This approval is another await before the popup is pressed again.
+                    if let refusal = coverHold(
+                        control, role: snapshot.role, observed: snapshot.frame, kind: action.kind,
+                        mode: context.mode, window: window
+                    ) {
+                        return .abandoned("Opened and closed the menu. " + refusal.message)
+                    }
+                    guard let permit = action.permit,
                           permit.expiresAt > Date().timeIntervalSince1970, context.authority.commitWrite() else {
                         return .abandoned("Opened and closed the menu. The window changed before the choice.")
                     }
