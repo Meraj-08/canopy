@@ -52,6 +52,57 @@ struct MemoryMutationTests {
         }
     }
 
+    @Test func typedPanelClarificationCanBeEditedInPlace() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store, foreground: { Issue.record("Unexpected desktop lookup"); return nil })
+        let draft = session.draft
+        func submit() -> Bool {
+            PanelDraftGate.submit(draft.text, draft: draft, isPrivate: false) { session.submitDraft() }
+        }
+
+        draft.editorText.wrappedValue = "Forget \(original)"
+        let revision = draft.revision
+        try #require(!submit())
+        #expect(session.statusLine.contains("Quote one complete fact"))
+        #expect(draft.revision == revision && draft.isTypedSubmission("Forget \(original)"))
+        #expect(session.memoryMutationPreview == nil)
+
+        draft.editorText.wrappedValue = forget
+        try #require(submit())
+        let confirmation = try #require(session.memoryMutationPreview?.confirmation)
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+        draft.editorText.wrappedValue = confirmation
+        try #require(submit())
+        #expect(store.selectedMemory.isEmpty)
+        #expect(store.selectedConversation?.entries.count == 1)
+        #expect(session.currentTurn == nil && session.grant == nil && session.connection == nil)
+    }
+
+    @Test func panelClarificationDoesNotMakeRestoredGeneratedOrVoiceDraftsTyped() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store)
+        let draft = session.draft
+        let request = "Forget \(original)"
+        for restore in [
+            { draft.text = request },
+            { draft.load(request) },
+            { draft.loadTranscript(request) }
+        ] {
+            draft.editorText.wrappedValue = ""
+            draft.editorText.wrappedValue = request
+            restore()
+            #expect(!PanelDraftGate.submit(request, draft: draft, isPrivate: false) { session.submitDraft() })
+            draft.editorText.wrappedValue = forget
+            #expect(!draft.isTypedSubmission(forget))
+            #expect(!PanelDraftGate.submit(forget, draft: draft, isPrivate: false) { session.submitDraft() })
+            #expect(session.memoryMutationPreview == nil)
+        }
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+        #expect(store.selectedConversation?.entries.count == 1)
+    }
+
     @Test func watchWordsInsideAppNoteStayOutOfHistory() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
