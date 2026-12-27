@@ -60,6 +60,24 @@ final class GoalDraft: ObservableObject {
         return false
     }
 
+    /// The introduction borrows the composer synchronously. Its request must
+    /// neither consume the panel review nor renew it when the draft returns.
+    func withIntroductionRequest(_ request: String, perform: () -> Bool) -> Bool {
+        let original = text
+        let review = followUpReview
+        let reviewNotice = notice
+        let wasEditing = editedFollowUp
+        defer {
+            text = original
+            followUpReview = review
+            if review != nil { notice = reviewNotice }
+            if wasEditing { followUpEditRevision = revision }
+        }
+        followUpReview = nil
+        text = request
+        return perform()
+    }
+
     func loadTranscript(_ transcript: String) {
         load(transcript, voiceDerived: true)
         pendingTranscript = nil

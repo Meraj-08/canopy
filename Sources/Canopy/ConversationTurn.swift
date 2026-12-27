@@ -19,9 +19,10 @@ final class ConversationTurn {
     var usedAppNotes: Bool { appNotesName != nil }
 
     init?(store: ConversationStore, requestID: UUID, goal: String, target: String?,
-          mode: BrainExecutionMode, liveVoice: Bool = false, transientReply: Bool = false) {
+          mode: BrainExecutionMode, liveVoice: Bool = false, transientReply: Bool = false, typed: Bool = false) {
         guard let id = store.begin(goal: liveVoice ? "Live voice request" : goal, target: target,
-                                   mode: mode.rawValue, requestID: requestID) else { return nil }
+                                   mode: mode.rawValue, requestID: requestID,
+                                   excludeFromMemory: !typed || liveVoice || transientReply) else { return nil }
         self.store = store
         self.entryID = id
         self.liveVoice = liveVoice
@@ -139,6 +140,6 @@ final class ConversationTurn {
         }
         let filtered = PromptInjectionFilter().sanitizeUntrusted(text)
         store.recordReply(filtered.detectedInjection ? "[Untrusted content omitted]" : filtered.sanitizedText, for: entryID)
-        store.finish(entryID, status: result)
+        store.finish(entryID, status: result, excludeFromMemory: usedAppNotes)
     }
 }

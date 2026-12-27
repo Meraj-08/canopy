@@ -235,6 +235,7 @@ extension LiveSessionController {
             }
         }
         let actionTarget = executor.observedTarget
+        let sensitiveBeforeAction = executor.hasSensitiveContent
         let learningScope = allowHints && localGoal && AppOperationHint(rawValue: action.kind) != nil
             ? hintScope(for: actionTarget, executor: executor) : nil
         executor.actionPace = paceForTarget(actionTarget)
@@ -254,10 +255,9 @@ extension LiveSessionController {
         }
         guard connection === conn, generation == actionGeneration, currentTurn === conversation,
               authority === gate else { return }
-        let goal = localGoal && activeEntryID == conversation?.entryID ? activeRequest : nil
-        let historyKind = TaskFollowUp.recordedKind(for: action, goal: goal,
-                                                     verified: result.ok && result.verified && !result.partialChange &&
-                                                        actionTarget?.bundle == "com.apple.mail")
+        let historyKind = TaskFollowUp.recordedKind(
+            for: action, goal: localGoal && activeEntryID == conversation?.entryID ? activeRequest : nil,
+            verified: result.ok && result.verified && !result.partialChange && actionTarget?.bundle == "com.apple.mail")
         conversation?.record(id: action.id, kind: historyKind, result: result)
         guard correctionPhase == .idle else { return }
         dismissAgentCursorIfNotSent(result)
@@ -302,6 +302,9 @@ extension LiveSessionController {
         }
         if localGoal, !external, !conversations.isPrivate, !executor.hasSensitiveContent,
            let actionTarget, actionTarget == boundTarget, executor.observedTarget == actionTarget {
+            if !sensitiveBeforeAction, activeMode == .drive, !liveEnabled {
+                appNotes.preferenceLearning.observe(action, result: result, target: actionTarget, turn: conversation)
+            }
             if backgroundSchedule.running {
                 backgroundSchedule.record(result, for: action.id, in: actionTarget)
             }

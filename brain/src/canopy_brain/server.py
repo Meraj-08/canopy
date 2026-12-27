@@ -80,6 +80,7 @@ from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SE
 from .task_progress import fingerprint, target_context
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
+from .reply_stream import CAPABILITY as REPLY_CAPABILITY, ReplyStream, previewing, safe_reply
 from .review import PendingReview, editor_for, review_edit, reviewable_editor
 from .safety import PermitIssuer, PrivacyShield, SafetyDecision, SafetyGate
 from .subscription import SUBSCRIPTION_ROUTES, SubscriptionError
@@ -120,6 +121,9 @@ class TaskRecord:
     # Set once anything this task observed was posing as instructions. Never cleared, even after
     # a resume: a later screen may already be the result of following them.
     saw_directives: bool = False
+    # Local only. Preview and Drive replies can still be invalidated before publication.
+    reply_revision: tuple[int, int] | None = None
+    reply_warning: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -304,6 +308,7 @@ class BrainSession:
         self.omission_reason: str | None = None
         self.memory_text: str = ""
         self.stopped: bool = False
+        self.reply_stream: ReplyStream | None = None
         self.planner_producers: set[asyncio.Task] = set()
         self.tracked_observations = False
         self.voice_v1 = False
@@ -364,6 +369,17 @@ class BrainSession:
         self.review: PendingReview | None = None
         self.review_timeout = 30.0
         self._cmd_counter = 0
+
+    @property
+    def reply_revision(self) -> tuple[int, int]:
+        # A later picture can replace the evidence without changing the AX observation.
+        return self.observation_id, self.vision.revision
+
+    def reply_allowed(self) -> bool:
+        return (not self.stopped and not self.is_visual_turn_blocked()
+                and not self.observation_invalidated.is_set() and not self.has_secure_control()
+                and not self.pending_effect and not self.review and not self.transient_layer
+                and not challenge_visible(self.elements) and not screen_directives(self)[0])
 
     def _subscription_snapshot(self) -> tuple:
         return (self.observation_id, self.capture_generation, self.capture_held,
@@ -1083,7 +1099,7 @@ class BrainSession:
         entry_revision = self.observation_id
         if (task and not literal_input and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET,
                                                        CommandKind.SAY, CommandKind.ANSWER)):
-            value = cmd.args.get("value") or cmd.args.get("text") or ""
+            value = cmd.args.get("value") or cmd.args.get("text") or cmd.args.get("markdown") or ""
             if self.privacy.scrub_area(value)[1]:
                 return dict(ok=False, status="blocked", reason="Pip withheld private text.")
         scroll_target, scroll_scope = self._scroll_target(), self.scope_id
@@ -1928,15 +1944,17 @@ class BrainSession:
             task.status, task.summary = "blocked", self.sharing_needed()
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
         frame = self.latest_frame_jpeg if self.frame_observation == self.observation_id else None
+        reply_revision = entry_revision, self.vision.revision
         snapshot_ready_ns = now_monotonic_ns()
         if hasattr(self.router, "last_timing"):
             self.router.last_timing = None
         usage_plan = self.telemetry.begin(self) if isinstance(self.telemetry, UsageRecorder) else None
         try:
-            provider_used, lines, inference_ms = await self.router.stream_plan(
-                prompt=full_prompt,
-                frame_jpeg=frame,
-            )
+            with previewing(self.reply_stream):
+                provider_used, lines, inference_ms = await self.router.stream_plan(
+                    prompt=full_prompt,
+                    frame_jpeg=frame,
+                )
         except AppNotesWindowChanged:
             task.status, task.summary = "stale", WINDOW_CHANGED
             return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
@@ -2043,11 +2061,33 @@ class BrainSession:
             )
             results = []
         else:
-            if any(self.hides_control_name(cmd.element_ref, provider_used) for cmd in commands):
+            windowless = (self.mode == ExecutionMode.DRY_RUN
+                          and not (self.target_app or self.active_app or self.elements or self.screen_authorized
+                                   or self.latest_frame_jpeg or notes))
+            reply = (commands[0] if len(commands) == 1 and commands[0].kind in
+                     (CommandKind.SAY, CommandKind.ANSWER) and commands[0].element_ref is None
+                     and "x" not in commands[0].args else None)
+            words = (reply.args.get("text") or reply.args.get("markdown", "")) if reply else ""
+            if reply and reply_revision != self.reply_revision:
+                task.status, task.summary = "stale", "The window changed."
+                results = []
+            elif reply and (not self.reply_allowed() or not safe_reply(self.privacy, words)):
+                task.status, task.summary = "blocked", "Pip withheld the reply."
+                results = []
+            elif any(self.hides_control_name(cmd.element_ref, provider_used) for cmd in commands):
                 task.status, task.summary = "blocked", self.sharing_needed(provider_used)
                 results = []
             else:
                 results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
+                if reply and task.status == "preview":
+                    if reply_revision != self.reply_revision or not self.reply_allowed():
+                        task.status, task.summary = "stale", "The window changed."
+                        results = []  # Preview command arguments also contain the superseded reply.
+                    else:
+                        task.reply_revision = reply_revision
+                        # Window overlays stay out of chat history without an admitted HUD turn.
+                        if results and (self.reply_stream or windowless or reply.kind == CommandKind.SAY):
+                            task.summary = words
         return {
             "task": task.to_dict(),
             "route": "planner",
@@ -2347,6 +2387,9 @@ class CanopyBrainServer:
             reply["capabilities"].append("capture.invalidation")
         if isinstance(requested, list) and "task.started" in requested:
             reply["capabilities"].append("task.started")
+            if (self.owner_token and self.host in LOOPBACK_HOSTS and REPLY_CAPABILITY in requested
+                    and mode != ExecutionMode.BACKGROUND and integration_mode == "canopy_uses_planner"):
+                reply["capabilities"].append(REPLY_CAPABILITY)
             if self.owner_token and "voice.observe" in requested:
                 reply["capabilities"].append("voice.observe")
                 if "lesson.v1" in requested and self.host in LOOPBACK_HOSTS:
@@ -2488,8 +2531,11 @@ class CanopyBrainServer:
         # No paid submission until the authenticated owner has recorded its
         # upper bound. A disconnected or stopped client cannot release a later call.
         pending_spend: dict[str, asyncio.Future[bool]] = {}
+        unreported_spend = False
 
         async def record_spend(committed: float) -> None:
+            nonlocal unreported_spend
+            unreported_spend = True
             key = str(uuid.uuid4())
             recorded = pending_spend[key] = asyncio.get_running_loop().create_future()
             try:
@@ -2704,7 +2750,7 @@ class CanopyBrainServer:
         async def notes_bypassed():
             await emit("task.app_notes.bypassed", {})
 
-        async def run(text: str | None, *, resuming=False, saved=None, app_notes: AppNotes | None = None,
+        async def run(text: str | None, *, reply_id=None, resuming=False, saved=None, app_notes: AppNotes | None = None,
                       app_notes_rejected=False, speech_start_ns: int | None = None,
                       preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             nonlocal last_active_model
@@ -2734,7 +2780,21 @@ class CanopyBrainServer:
                         with task_app_notes(app_notes):
                             spoken = {k: v for k, v in (("speech_start_ns", speech_start_ns),
                                                         ("preliminary_receipts", preliminary_receipts), ("early", early)) if v}
-                            outcome = await session.run_task(text, **spoken)
+                            if (stream_replies and app_notes is None and not early and isinstance(reply_id, str)
+                                    and re.fullmatch(r"[0-9a-f]{32}", reply_id)):
+                                snapshot = session._subscription_snapshot(), session.vision.revision
+
+                                def current():
+                                    return (not correction_paused and session.reply_allowed()
+                                            and snapshot == (session._subscription_snapshot(), session.vision.revision))
+
+                                session.reply_stream = ReplyStream(str(uuid.UUID(reply_id)), emit, session.privacy, current)
+                            try:
+                                outcome = await session.run_task(text, **spoken)
+                            finally:
+                                if session.reply_stream:
+                                    session.reply_stream.close()
+                                session.reply_stream = None
                     if asyncio.current_task().cancelling() or correction_paused:
                         return
                     if task_events:
@@ -2754,12 +2814,60 @@ class CanopyBrainServer:
                     return
                 outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
             await apply_model_switch()
-            # The scoped client retires this connection on completion.
-            if session.scoped_background:
-                await emit("budget.update", session.budget.report())
-            await emit("task.updated", outcome)
-            if not session.scoped_background:
-                await emit("budget.update", session.budget.report())
+            await report_result(outcome)
+
+        # A new utterance can arrive while the terminal sends are suspended.
+        # Only a settled task can drain instead of entering correction pause.
+        finishing: asyncio.Task | None = None
+
+        def revalidate_reply(outcome: dict, *, final: bool) -> None:
+            # A paid turn can publish the reply in two messages. The picture
+            # or AX observation may change while the first send is suspended.
+            task = session.tasks.get(outcome["task"].get("task_id"))
+            if task and task.reply_revision is not None:
+                if task.reply_revision != session.reply_revision or not session.reply_allowed():
+                    # Only previews carry reply arguments. Drive results are earlier action receipts.
+                    if task.status == "preview":
+                        outcome["results"] = []
+                    task.status, task.summary = "stale", "The window changed." + task.reply_warning
+                    outcome["task"] = task.to_dict()
+                if final or task.status == "stale":
+                    task.reply_revision = None
+                    task.reply_warning = ""
+
+        async def report_result(outcome: dict, *, dictation: bool = False) -> None:
+            nonlocal finishing, unreported_spend
+            if (session.voice_v1 and session.mic_authorized and not correction_paused
+                    and not session.pending_effect and session.review is None
+                    and outcome["task"]["status"] in ("completed", "verified", "response", "preview")):
+                finishing = asyncio.current_task()
+            try:
+                # A terminal event can retire a scoped or recording socket immediately,
+                # even on nominal success if the Mac has lost consent or write certainty.
+                recording_charge = route_required and preparation is not None and unreported_spend
+                budget_first = session.scoped_background or recording_charge
+                if budget_first:
+                    report = session.budget.report()
+                    if recording_charge and report["remaining_usd"] == 0:
+                        # The cap closes the socket. Deliver the result with the charge,
+                        # without copying the goal, action payloads or observations.
+                        revalidate_reply(outcome, final=False)
+                        task = outcome["task"]
+                        terminal = {k: outcome[k] for k in ("route", "provider", "provider_error", "reset_at", "code")
+                                    if k in outcome}
+                        terminal.update({k: task[k] for k in ("status", "summary", "code") if k in task})
+                        report["terminal_task"] = terminal
+                    unreported_spend = False
+                    await emit("budget.update", report)
+                revalidate_reply(outcome, final=True)
+                await emit("task.updated", outcome)
+                if dictation:
+                    await apply_model_switch()
+                if not budget_first:
+                    unreported_spend = False
+                    await emit("budget.update", session.budget.report())
+            finally:
+                finishing = None
 
         async def run_dictation(text: str, context: VoiceContext) -> None:
             # This is called only after a matched voice observation. Native review
@@ -2791,21 +2899,19 @@ class CanopyBrainServer:
             if asyncio.current_task().cancelling():
                 return
             status = result["status"]
-            await emit("task.updated", {"task": {
+            await report_result({"task": {
                 "task_id": task.task_id, "status": "completed" if status == "verified" else status,
                 "commands_verified": int(status == "verified"),
                 "summary": ("Dictation inserted." if status == "verified"
                             else result.get("reason") or "Dictation was not inserted."),
-            }})
-            await apply_model_switch()
-            await emit("budget.update", session.budget.report())
+            }}, dictation=True)
 
-        async def observe_target(editor=False, **query) -> bool:
+        async def observe_target(editor=False, *, query_id=None, **query) -> bool:
             # Reserve the worker during capture without blocking the socket reader.
             # Replacing speech, stopping or disconnecting cancels this same worker.
             nonlocal voice_query, voice_ready, voice_frame, voice_frame_gen, accept_screen, accept_screen_gen
             nonlocal voice_requires_editor, pending_text
-            voice_query = uuid.uuid4().hex
+            voice_query = query_id or uuid.uuid4().hex
             voice_ready = asyncio.get_running_loop().create_future()
             voice_requires_editor = editor
             accept_screen = False
@@ -2870,7 +2976,8 @@ class CanopyBrainServer:
             # An early scan never stands in for this one. The Mac reports window changes only
             # while a task runs, so nothing would say that the scan had gone stale.
             evidence = {"admitted_request": text} if production_e2e_evidence else {}
-            valid = await observe_target(editor=dictation_context is not None, **evidence)
+            query_id = uuid.uuid4().hex
+            valid = await observe_target(editor=dictation_context is not None, query_id=query_id, **evidence)
             if valid and challenge_visible(session.elements):
                 await voice_error("Complete human verification, then repeat your request.")
                 return
@@ -2889,11 +2996,11 @@ class CanopyBrainServer:
                         "No fresh voice target. Check the intended app and repeat the request."}})
             elif voice and session.mic_authorized and not session.stopped:
                 if dictation_context is None:
-                    await run(text, speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
+                    await run(text, reply_id=query_id, speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
                 else:
                     await run_dictation(text, dictation_context)
 
-        async def start(text: str, *, speech: bool = False, app_notes: AppNotes | None = None,
+        async def start(text: str, *, reply_id=None, speech: bool = False, app_notes: AppNotes | None = None,
                         app_notes_rejected=False, speech_ns: int | None = None,
                         preliminary_receipts: list[dict] | None = None, early: bool = False) -> None:
             nonlocal worker
@@ -2920,7 +3027,7 @@ class CanopyBrainServer:
                     worker = asyncio.create_task(
                         run_speech(text, speech_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
                         if speech and refresh_voice
-                        else run(text, app_notes=app_notes, app_notes_rejected=app_notes_rejected,
+                        else run(text, reply_id=reply_id, app_notes=app_notes, app_notes_rejected=app_notes_rejected,
                                  speech_start_ns=speech_ns, preliminary_receipts=preliminary_receipts, early=early)
                     )
 
@@ -3137,7 +3244,9 @@ class CanopyBrainServer:
                     or (worker and not worker.done())):
                 return False
             if action.kind == PreliminaryKind.PRE_SCAN:
-                if not session.active_app or session.active_app == "*":
+                # A v1 ax.query admits a Mac turn. Reserve it for run_speech's
+                # mandatory final observation until scans have a distinct purpose.
+                if session.voice_v1 or not session.active_app or session.active_app == "*":
                     return False
                 obs_adm = now_monotonic_ns()
                 valid = await observe_target()
@@ -3287,12 +3396,21 @@ class CanopyBrainServer:
             can_preliminary = refresh_voice and isinstance(recognizer, (LocalWhisperSTT, WhisperCppServerSTT))
             stroke_changes = bool(selected and data.get("live_corrections") is True
                                   and data.get("stroke_revisions") is True)
+            interrupt_task = correction_interrupt if selected and data.get("live_corrections") is True else interrupt
+
+            async def speech_interrupt() -> None:
+                if finishing is not None and worker is finishing:
+                    # Keep the single worker until the budget/report is delivered.
+                    # Stop still cancels both jobs through shutdown.
+                    await asyncio.shield(finishing)
+                else:
+                    await interrupt_task()
+
             voice = VoiceInput(
                 session.live,
                 on_command=voice_command,
                 lesson_active=lambda: current_lesson is not None,
-                on_interrupt=(correction_interrupt if data.get("live_corrections") is True and selected
-                              else interrupt),
+                on_interrupt=speech_interrupt,
                 on_error=voice_feedback,
                 on_draft_offer=draft_offer if can_offer_draft else None,
                 on_stop=spoken_stop,
@@ -3347,6 +3465,7 @@ class CanopyBrainServer:
             session.mic_authorized = False
             session.scroll_memory = ScrollFollowupMemory()
             pending = cancel_worker()
+            interrupted_task = pending is not None and pending is not finishing
             jobs = voice.cancel() if voice else set()
             if preparation and not preparation.done() and preparation is not asyncio.current_task():
                 preparation.cancel()
@@ -3394,7 +3513,7 @@ class CanopyBrainServer:
                 if model and reason != "disconnect":
                     await switch_result(model[0], "failed", code="cancelled")
                 if live_stop:
-                    if pending:
+                    if interrupted_task:
                         await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
                     await emit("live.state", {**state.data, **({"message": written_reply} if written_reply else {})})
                 elif reason == "task.dismiss":
@@ -3482,6 +3601,7 @@ class CanopyBrainServer:
                         reply["revocations_processed"] = True
                     self.sessions[session.session_id] = session
                     task_events = "task.started" in reply["capabilities"]
+                    stream_replies = REPLY_CAPABILITY in reply["capabilities"]
                     app_notes_enabled = APP_NOTES_CAPABILITY in reply["capabilities"]
                     session.tracked_observations = task_events
                     if "task.progress" in reply["capabilities"]:
@@ -3554,6 +3674,13 @@ class CanopyBrainServer:
                             and not effect.snapshot_matched and not effect.confirmed
                             and env.data == {"cmd_id": effect.command_id}):
                         unsent.set()
+                    continue
+                # V1 observations may withdraw recording consent, never grant it.
+                # Honor withdrawal even during route preparation or a parked correction.
+                if (route_required and preparation and (voice or not preparation.done())
+                        and env.type in ("ax.elements", "ax.result", "ax.text.pending")
+                        and "mic_authorized" in env.data and env.data["mic_authorized"] is not True):
+                    await shutdown("live.stop", written_reply="Microphone access revoked.")
                     continue
                 if correction_paused and env.type not in ("budget.recorded", "budget.refused"):
                     continue
@@ -3788,7 +3915,7 @@ class CanopyBrainServer:
                         continue
                     if voice and not speech and cmd_id is None:
                         voice.supersede()
-                    if "mic_authorized" in env.data:
+                    if not route_required and "mic_authorized" in env.data:
                         session.mic_authorized = env.data.get("mic_authorized") is True
                         if not session.mic_authorized and hints and hints.config.allow_audio_input:
                             await stop_hints("microphone_revoked")
@@ -3907,7 +4034,8 @@ class CanopyBrainServer:
                                      and "app_notes" in env.data)
                         notes = (read_app_notes(env.data["app_notes"], session, on_bypass=notes_bypassed)
                                  if has_notes else None)
-                        await start(text, app_notes=notes, app_notes_rejected=has_notes and notes is None)
+                        await start(text, reply_id=env.data.get("reply_id"), app_notes=notes,
+                                    app_notes_rejected=has_notes and notes is None)
                 elif env.type == "live.start":
                     if not self.owner_token or session.stopped or voice:
                         await emit("error", {"code": "inactive", "message": "Requires an idle authenticated session"})
