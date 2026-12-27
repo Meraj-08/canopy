@@ -2716,7 +2716,12 @@ public final class DesktopActionExecutor {
                     observationCurrent(identity) && readsText && readGate.task == task &&
                         readGate.isConnected(to: self) && !hasSensitiveContent && generalConsent?() == true &&
                         context.grounded() && target.isActive
-                }, reviewState: mailReview)
+                }, reviewState: mailReview, makeHold: { input, menuScope in
+                    adapter.makeHold(input, menuScope: menuScope, takeStale: { self.applyPinnedStale() },
+                        contains: { list, hit in
+                            self.path(hit, through: list, budget: .init(deadline: .now + .milliseconds(150))) != nil
+                        })
+                }, readSelectedRows: adapter.readSelectedRows)
             return await performMail(action, using: workflow, authority: authority, repeated: repeated)
         case .manipulation:
             return await performManipulation(action, in: context, repeated: repeated)
