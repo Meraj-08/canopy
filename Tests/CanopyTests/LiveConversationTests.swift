@@ -1,4 +1,4 @@
-import CanopyBrainClient
+@testable import CanopyBrainClient
 import CanopyOverlay
 import Foundation
 import Testing
@@ -85,6 +85,52 @@ struct LiveConversationTests {
         }
     }
 
+    @Test(arguments: [true, false])
+    func exactCapOnlyAppliesPreviewForCurrentReservation(matching: Bool) async throws {
+        try await withRecording { session, conn in
+            try #require(session.beginLiveVoiceTurn(requestID: "lookup", on: conn))
+            session.taskStarted = true
+            session.committedUSD = 1
+            if matching { session.unreportedReservationGeneration = session.generation }
+            let event = try #require(BrainServerEvent.parse(jsonString: #"""
+                {"type":"budget.update","data":{"calls":1,"input_tokens":0,"output_tokens":0,
+                 "spent_usd":0,"reserved_usd":1,"max_usd":1,"remaining_usd":0,
+                 "terminal_task":{"route":"planner","provider":"ollama:fixture","status":"preview","summary":"Test answer"}}}
+                """#))
+            let gate = try #require(conn.authority)
+            gate.received(event)
+            #expect(!gate.isActive && !gate.allowsLiveAudio)
+            await session.handleServerEvent(event)
+            #expect(!session.unreportedReservation && session.committedUSD == 1 && session.remainingAllowance == 0)
+            #expect(session.blocker == .spendingLimit(Decimal(session.maxUSD)))
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)
+            #expect(!session.beginLiveVoiceTurn(requestID: "next", on: conn))
+            let entry = try #require(session.conversations.selectedConversation?.entries.last)
+            if matching {
+                #expect(session.taskState == .ended(.reply("Test answer")))
+                #expect(session.taskView.usedModel)
+                #expect(entry.status == .preview && entry.reply == "Live voice request · Preview")
+            } else {
+                #expect(entry.status == .stopped)
+            }
+        }
+    }
+
+    @Test func capWithoutUsableResultStillStopsImmediately() async throws {
+        try await withRecording { session, conn in
+            try #require(session.beginLiveVoiceTurn(requestID: "lookup", on: conn))
+            session.taskStarted = true
+            session.unreportedReservationGeneration = session.generation
+            let event = try #require(BrainServerEvent.parse(jsonString: #"""
+                {"type":"budget.update","data":{"calls":1,"input_tokens":1,"output_tokens":1,
+                 "spent_usd":1,"max_usd":1,"remaining_usd":0,"terminal_task":{"summary":"Missing status"}}}
+                """#))
+            await session.handleServerEvent(event)
+            #expect(session.connection == nil && !session.micEnabled && session.spentUSD == 1)
+            #expect(session.conversations.selectedConversation?.entries.last?.status == .stopped)
+        }
+    }
+
     @Test func sameConnectionStillWaitsForBudgetReport() async throws {
         try await withRecording { session, conn in
             session.unreportedReservationGeneration = session.generation
@@ -104,10 +150,12 @@ struct LiveConversationTests {
             let route = try #require(session.confirmedVoice)
             let generation = session.mediaGeneration
             session.readGate.pictureSent()
-            for query in ["first", "second"] {
+            for _ in 0..<2 {
+                let query = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
                 await session.handleServerEvent(.liveTranscript(text: "private partial", isFinal: false))
                 try #require(session.beginLiveVoiceTurn(requestID: query, on: conn))
                 #expect(!session.beginLiveVoiceTurn(requestID: "overlap", on: conn))
+                #expect(session.replyTurn?.id == query && session.replyTurn?.sequence == 0)
                 session.taskStarted = true
                 await session.handleServerEvent(.assistantText("private answer"))
                 await session.handleServerEvent(.taskUpdated(status: "response", summary: "private result"))
@@ -115,6 +163,7 @@ struct LiveConversationTests {
                 #expect(session.mediaGeneration == generation && session.micEnabled && session.isLiveStreaming)
                 #expect(!session.isRunning && !session.taskStarted && session.currentTurn == nil)
                 #expect(session.livePartialTranscript.isEmpty && session.companion.state == .listening)
+                #expect(session.replyTurn == nil && session.streamingReply == nil)
                 #expect(session.readGate.hasRead && session.grant == nil)
                 #expect(!session.beginLiveVoiceTurn(requestID: query, on: conn))
             }

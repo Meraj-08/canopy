@@ -3,16 +3,22 @@ import asyncio
 import uuid
 from unittest.mock import patch
 
+import httpx
+
 if __package__:
     from .test_preliminary_voice import END, PAUSE, SPEECH, LocalScript
+    from .test_provider_streaming import Body, DONE, delta
     from .test_voice_route import request
     from .test_voice_session import VoiceSessionFixture
 else:
     from test_preliminary_voice import END, PAUSE, SPEECH, LocalScript
+    from test_provider_streaming import Body, DONE, delta
     from test_voice_route import request
     from test_voice_session import VoiceSessionFixture
 from canopy_brain.audio.stream import VoiceInput
 from canopy_brain.protocol import Envelope
+from canopy_brain.providers import parse_provider_spec
+from canopy_brain.reply_stream import CAPABILITY
 
 
 class TestLiveConversation(VoiceSessionFixture):
@@ -302,9 +308,34 @@ class TestLiveConversation(VoiceSessionFixture):
 
 class TestLiveVoiceBudget(VoiceSessionFixture):
     options = {**TestLiveConversation.options, "mode": "guide", "drive_consent": False,
-               "capabilities": [*TestLiveConversation.options["capabilities"], "budget.reserve.v1"]}
+               "capabilities": [*TestLiveConversation.options["capabilities"], "budget.reserve.v1", CAPABILITY]}
 
-    async def paid_lookup(self, *, malformed):
+    async def test_two_streamed_guide_replies_use_fresh_voice_ids(self):
+        adapter = self.session.router.adapters[0]
+        adapter.spec = parse_provider_spec("ollama:fixture")
+        self.submit("ax.elements", **TestLiveConversation.target)
+        self.submit("live.start", **request(), live_corrections=True)
+        await self.read("live.state")
+        queries = set()
+        for seq, title in enumerate(("First", "Second"), 1):
+            body = Body(delta(f'answer "{title} title'), delta('."'), DONE)
+            adapter.transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=body))
+            self.stt.canned_text = "Canopy, find the title in this window"
+            self.feed(seq)
+            query = (await self.read("ax.query")).data["request_id"]
+            self.assertNotIn(query, queries)
+            queries.add(query)
+            self.submit("ax.result", request_id=query, **TestLiveConversation.target)
+            await self.read("task.started")
+            partial = await self.read("assistant.partial")
+            self.assertEqual(partial.data, {"id": str(uuid.UUID(query)), "seq": 1, "text": title})
+            task = (await self.read("task.updated")).data["task"]
+            self.assertEqual((task["status"], task["summary"]), ("preview", title + " title."))
+            await self.read("budget.update")
+            self.assertIsNone(self.session.reply_stream)
+            self.assertTrue(self.session.mic_authorized)
+
+    async def paid_result(self, *, malformed):
         budget = self.session.budget
 
         async def plan(**kwargs):
@@ -329,8 +360,64 @@ class TestLiveVoiceBudget(VoiceSessionFixture):
         self.submit("budget.recorded", request_id=reservation["request_id"])
         report = (await self.read("budget.update")).data
         outcome = (await self.read("task.updated")).data
+        return reservation, report, outcome
+
+    async def paid_lookup(self, *, malformed):
+        reservation, report, outcome = await self.paid_result(malformed=malformed)
+        if report["remaining_usd"] == 0:
+            terminal = report.pop("terminal_task")
+            self.assertEqual(terminal, {
+                "status": outcome["task"]["status"], "summary": outcome["task"]["summary"],
+                "provider": outcome["provider"], "route": outcome["route"],
+            })
         self.assertEqual(outcome["budget"], report)
         return reservation["committed_usd"], report, outcome["task"]["status"]
+
+    def set_exact_cap(self):
+        budget = self.session.budget
+        estimate = type(budget)(max_usd=1).reserve("openai", 1000, 500, model="gpt-6.2-sol")
+        budget.max_usd = estimate.reserved_usd
+
+    async def test_exact_cap_withholds_reply_invalidated_before_publication(self):
+        self.set_exact_cap()
+        run = self.session.run_task
+
+        async def invalidate(*args, **kwargs):
+            outcome = await run(*args, **kwargs)
+            self.assertEqual(outcome["task"]["summary"], "Test answer")
+            self.session.invalidate_observation()
+            return outcome
+
+        with patch.object(self.session, "run_task", invalidate):
+            _, report, outcome = await self.paid_result(malformed=False)
+        self.assertEqual(report["terminal_task"]["status"], "stale")
+        self.assertEqual(outcome["task"]["status"], "stale")
+        self.assertNotIn("Test answer", str((report, outcome)))
+
+    async def test_exact_cap_rechecks_reply_after_suspended_budget_send(self):
+        self.set_exact_cap()
+        send = self.socket.send
+
+        async def invalidate(wire):
+            await send(wire)
+            if Envelope.from_json(wire).type == "budget.update":
+                # Change the evidence without cancelling the worker via a voice Stop.
+                await asyncio.sleep(0)
+                self.session.invalidate_observation()
+
+        self.socket.send = invalidate
+        _, report, outcome = await self.paid_result(malformed=False)
+        self.assertEqual(report["terminal_task"]["summary"], "Test answer")
+        self.assertEqual(outcome["task"]["status"], "stale")
+        self.assertNotIn("Test answer", str(outcome))
+
+    async def test_exact_cap_includes_guide_preview_with_unknown_charge(self):
+        self.set_exact_cap()
+        committed, report, status = await self.paid_lookup(malformed=False)
+        self.assertEqual(status, "preview")
+        self.assertEqual(report["remaining_usd"], 0)
+        self.assertAlmostEqual(report["reserved_usd"], committed)
+        self.assertEqual(report["unknown_usage_reservations"], 1)
 
     async def test_settled_charge_precedes_parse_error_teardown(self):
         committed, report, status = await self.paid_lookup(malformed=True)

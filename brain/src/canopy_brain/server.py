@@ -2839,12 +2839,21 @@ class CanopyBrainServer:
             try:
                 # A terminal event can retire a scoped or recording socket immediately,
                 # even on nominal success if the Mac has lost consent or write certainty.
-                budget_first = session.scoped_background or (
-                    route_required and preparation is not None and unreported_spend
-                )
+                recording_charge = route_required and preparation is not None and unreported_spend
+                budget_first = session.scoped_background or recording_charge
                 if budget_first:
+                    report = session.budget.report()
+                    if recording_charge and report["remaining_usd"] == 0:
+                        # The cap closes the socket. Deliver the result with the charge,
+                        # without copying the goal, action payloads or observations.
+                        revalidate_reply(outcome, final=False)
+                        task = outcome["task"]
+                        terminal = {k: outcome[k] for k in ("route", "provider", "provider_error", "reset_at", "code")
+                                    if k in outcome}
+                        terminal.update({k: task[k] for k in ("status", "summary", "code") if k in task})
+                        report["terminal_task"] = terminal
                     unreported_spend = False
-                    await emit("budget.update", session.budget.report())
+                    await emit("budget.update", report)
                 revalidate_reply(outcome, final=True)
                 await emit("task.updated", outcome)
                 if dictation:

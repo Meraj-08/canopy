@@ -71,6 +71,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case taskUpdated(status: String, summary: String)
     case budgetReservation(UUID, committedUSD: Double?)
     case budgetUpdate(BudgetReport)
+    indirect case terminalBudget(BudgetReport, result: BrainServerEvent)
     case privacyRedacted(count: Int)
     case liveState(String)
     case voiceReady(VoiceRoute)
@@ -134,6 +135,26 @@ public enum BrainServerEvent: Sendable, Equatable {
             return .taskUpdated(status: "completed", summary: text)
         }
         return self
+    }
+
+    private static func taskResult(_ task: [String: Any], data: [String: Any]) -> Self? {
+        guard let status = task["status"] as? String else { return nil }
+        let summary = task["summary"] as? String
+        let code = task["code"] as? String ?? data["code"] as? String ?? data["provider_error"] as? String
+        if status != "stopped" {
+            if status == "no_model" || code == "no_model" { return .noModel }
+            if let code, let refusal = refusal(code, reset: data["reset_at"] as? Int) { return refusal }
+        }
+        if data["route"] as? String == "planner", status != "stopped",
+           let provider = data["provider"] as? String, !provider.isEmpty {
+            guard !provider.lowercased().hasPrefix("fake:") else { return .noModel }
+            return .plannerResult(status: status, summary: summary ?? status)
+        }
+        // Only a verified instant command uses the localized reply as its summary.
+        let isReply = data["route"] as? String == "instant" && status == "completed"
+            && summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if isReply, let summary { return .instantReply(summary) }
+        return .taskUpdated(status: status, summary: summary ?? status)
     }
 
     /// Parses a JSON text envelope from Canopy Brain into a typed `BrainServerEvent`.
@@ -240,23 +261,7 @@ public enum BrainServerEvent: Sendable, Equatable {
             if task["lesson_id"] != nil || data["route"] as? String == "lesson" {
                 return LessonEvent.parse(type, data: task)
             }
-            guard let status = task["status"] as? String else { return nil }
-            let summary = task["summary"] as? String
-            let code = task["code"] as? String ?? data["code"] as? String ?? data["provider_error"] as? String
-            if status != "stopped" {
-                if status == "no_model" || code == "no_model" { return .noModel }
-                if let code, let refusal = refusal(code, reset: data["reset_at"] as? Int) { return refusal }
-            }
-            if data["route"] as? String == "planner", status != "stopped",
-               let provider = data["provider"] as? String, !provider.isEmpty {
-                guard !provider.lowercased().hasPrefix("fake:") else { return .noModel }
-                return .plannerResult(status: status, summary: summary ?? status)
-            }
-            // Only a verified instant command uses the localized reply as its summary.
-            let isReply = data["route"] as? String == "instant" && status == "completed"
-                && summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            if isReply, let summary { return .instantReply(summary) }
-            return .taskUpdated(status: status, summary: summary ?? status)
+            return taskResult(task, data: data)
 
         case "budget.reserve":
             guard let raw = data["request_id"] as? String, let id = UUID(uuidString: raw) else { return nil }
@@ -267,6 +272,10 @@ public enum BrainServerEvent: Sendable, Equatable {
         case "budget.update", "budget.report":
             if let budgetData = try? JSONSerialization.data(withJSONObject: data),
                let report = try? JSONDecoder().decode(BudgetReport.self, from: budgetData) {
+                if report.remainingUSD == 0, let task = data["terminal_task"] as? [String: Any],
+                   let result = taskResult(task, data: task) {
+                    return .terminalBudget(report, result: result)
+                }
                 return .budgetUpdate(report)
             }
             return nil
@@ -802,7 +811,8 @@ public actor BrainConnection {
                                 // The ordered event consumer is awaiting the native result.
                                 if supportsLiveView, let immediate {
                                     switch event {
-                                    // Both budget events, so a report never overtakes its own reservation.
+                                    // Keep terminalBudget ordered with the task. The reader
+                                    // revokes authority before buffering it for the controller.
                                     case .budgetReservation, .budgetUpdate, .liveReply, .liveView:
                                         await immediate(event)
                                         continue
@@ -831,6 +841,10 @@ public actor BrainConnection {
                                     }
                                 }
                                 continuation.yield(checked)
+                                if case .terminalBudget = checked {
+                                    continuation.finish()
+                                    return
+                                }
                             }
                         case .data(let raw):
                             if let frame = try? BinaryMediaFrame.decode(raw), frame.kind == .voiceOut {

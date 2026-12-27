@@ -9,7 +9,45 @@ import os
 import SwiftUI
 
 extension LiveSessionController {
-    func handleServerEvent(_ event: BrainServerEvent) async {
+    private func recordBudget(_ report: BudgetReport) -> Bool {
+        guard report.spentUSD.isFinite, report.remainingUSD.isFinite, report.maxUSD.isFinite,
+              report.spentUSD >= 0, report.remainingUSD >= 0, report.remainingUSD <= report.maxUSD else {
+            emergencyStop(reason: "Pip couldn’t confirm the cost.", interrupted: true)
+            return false
+        }
+        unreportedReservationGeneration = nil
+        spentUSD = previousSpendUSD + report.spentUSD
+        committedUSD = previousSpendUSD + max(report.spentUSD, report.maxUSD - report.remainingUSD)
+        maxUSD = min(preferences.effective.maxSpendUSD, previousSpendUSD + connectionOffsetUSD + report.maxUSD)
+        return true
+    }
+
+    private func stopAtSpendingLimit() {
+        emergencyStop(reason: "You reached your spending limit.")
+        taskView.blocker = .spendingLimit(Decimal(maxUSD))
+    }
+
+    func handleServerEvent(_ incoming: BrainServerEvent) async {
+        // At the cap, settle first and allow only the matching terminal result
+        // through normal interruption and verification checks before teardown.
+        let event: BrainServerEvent
+        let atLimit: Bool
+        if case .terminalBudget(let report, let result) = incoming {
+            let expected = unreportedReservationGeneration == generation
+            guard recordBudget(report) else { return }
+            guard expected, isRunning, taskStarted, micEnabled, report.remainingUSD == 0,
+                  case .taskUpdated = result.lifecycleEvent else { return stopAtSpendingLimit() }
+            event = result
+            atLimit = true
+        } else {
+            event = incoming
+            atLimit = false
+        }
+        defer {
+            // A privacy or interruption check may already have retired this connection.
+            if atLimit, connection != nil { stopAtSpendingLimit() }
+        }
+
         if localPlannerConnected {
             guard !stopIfLocalPlannerWithdrawn() else { return }
             if case .budgetReservation = event {
@@ -379,6 +417,7 @@ extension LiveSessionController {
             statusLine = unresolved ? "A desktop change may have occurred. Check the target before trying again." : message
             isRunning = false
             taskView.canUndo = canRequestUndo
+            if atLimit { return }
             if closeRecording {
                 return emergencyStop(reason: statusLine, interrupted: true)
             }
@@ -405,19 +444,8 @@ extension LiveSessionController {
         case .taskPausing, .taskPaused, .liveCorrection, .liveReply, .liveView: return
         case .budgetReservation: return // Handled before task-specific filtering.
         case .budgetUpdate(let report):
-            guard report.spentUSD.isFinite, report.remainingUSD.isFinite, report.maxUSD.isFinite,
-                  report.spentUSD >= 0, report.remainingUSD >= 0, report.remainingUSD <= report.maxUSD else {
-                emergencyStop(reason: "Pip couldn’t confirm the cost.", interrupted: true)
-                return
-            }
-            unreportedReservationGeneration = nil
-            spentUSD = previousSpendUSD + report.spentUSD
-            committedUSD = previousSpendUSD + max(report.spentUSD, report.maxUSD - report.remainingUSD)
-            maxUSD = min(preferences.effective.maxSpendUSD, previousSpendUSD + connectionOffsetUSD + report.maxUSD)
-            if report.remainingUSD <= 0 {
-                emergencyStop(reason: "You reached your spending limit.")
-                taskView.blocker = .spendingLimit(Decimal(maxUSD))
-            }
+            if recordBudget(report), report.remainingUSD == 0 { stopAtSpendingLimit() }
+        case .terminalBudget: return // Unwrapped before task-specific filtering.
 
         case .privacyRedacted(let count):
             if count > 0 { clearStreamingReply() }
