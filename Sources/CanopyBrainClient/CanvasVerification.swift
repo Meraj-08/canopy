@@ -66,10 +66,11 @@ struct CanvasVerification: Sendable {
             guard area.contains(p), p.x >= 0, p.y >= 0, p.x < CGFloat(w), p.y < CGFloat(h) else { return nil }
             return (Int(p.y) * w + Int(p.x)) * 4
         }
-        func differs(_ i: Int, _ j: Int) -> Bool {
-            for c in 0..<3 where abs(Int(before.bytes[i + c]) - Int(after.bytes[j + c])) >= 2 { return true }
+        func contrast(_ lhs: CanvasPixels, _ i: Int, _ rhs: CanvasPixels, _ j: Int) -> Bool {
+            for c in 0..<3 where abs(Int(lhs.bytes[i + c]) - Int(rhs.bytes[j + c])) >= 2 { return true }
             return false
         }
+        func differs(_ i: Int, _ j: Int) -> Bool { contrast(before, i, after, j) }
         func changed(_ p: CGPoint) -> Bool {
             guard let i = index(p) else { return false }
             return differs(i, i)
@@ -137,28 +138,72 @@ struct CanvasVerification: Sendable {
                 return line.length >= 20 && line.seen >= line.length * 0.4
             })
         case .resize(let start, let end, _, _):
-            // Require an edge extending beyond the handle at both positions.
-            return Result(verified: [pixel(start), pixel(end)].allSatisfy { p in
-                [CGPoint(x: 40, y: 0), CGPoint(x: -40, y: 0), CGPoint(x: 0, y: 40), CGPoint(x: 0, y: -40)]
-                    .contains { coverage([p, CGPoint(x: p.x + $0.x, y: p.y + $0.y)], edge: true).seen >= 28 }
+            let a = pixel(start), b = pixel(end)
+            // Trace a strip just inside the handle to the opposite edge. A move
+            // preserves the strip length but shifts both boundaries together.
+            func boundary(_ frame: CanvasPixels, _ p: CGPoint, _ axis: CGPoint, _ inset: CGPoint) -> CGFloat? {
+                func sample(_ step: CGFloat) -> CGPoint {
+                    CGPoint(x: p.x + inset.x + step * axis.x, y: p.y + inset.y + step * axis.y)
+                }
+                guard let handle = index(sample(0)), let inside = index(sample(12)), let outside = index(sample(-4)),
+                      !contrast(frame, handle, frame, inside), contrast(frame, inside, frame, outside) else { return nil }
+                for step in 13...max(13, max(w, h)) {
+                    let point = sample(CGFloat(step))
+                    if let i = index(point), !contrast(frame, inside, frame, i) { continue }
+                    guard step >= 28 else { return nil }
+                    return axis.x == 0 ? point.y : point.x
+                }
+                return nil
+            }
+            let directions = [CGPoint(x: 1, y: 0), CGPoint(x: -1, y: 0), CGPoint(x: 0, y: 1), CGPoint(x: 0, y: -1)]
+            let resized = directions.contains { axis in
+                let delta = axis.x == 0 ? b.y - a.y : b.x - a.x
+                guard abs(delta) >= 3 else { return false }
+                return [-12.0, 12.0].contains { distance in
+                    let inset = CGPoint(x: axis.y * distance, y: axis.x * distance)
+                    guard let old = boundary(before, a, axis, inset), let new = boundary(after, b, axis, inset)
+                    else { return false }
+                    return abs(old - new) <= 1
+                }
+            }
+            return Result(verified: resized && [a, b].allSatisfy { p in
+                directions.contains { axis in
+                    let q = CGPoint(x: p.x + 40 * axis.x, y: p.y + 40 * axis.y)
+                    return coverage([p, q], edge: true).seen >= 28
+                }
             })
         case .pan(let start, let end, _, _):
             // Changed texture must follow the requested displacement across the viewport.
             let dx = ((end.x - start.x) * sx).rounded(), dy = ((end.y - start.y) * sy).rounded()
             var changedCount = 0, matches = 0, regions = Set<Int>()
+            var firstMatch: Int?
+            var displacedTexture = false
             for y in 0..<32 {
                 for x in 0..<32 {
                     let p = CGPoint(x: area.minX + (CGFloat(x) + 0.5) * area.width / 32,
                                     y: area.minY + (CGFloat(y) + 0.5) * area.height / 32)
-                    guard let i = index(p), let j = index(CGPoint(x: p.x + dx, y: p.y + dy)), differs(j, j) else { continue }
+                    guard let i = index(p), let j = index(CGPoint(x: p.x + dx, y: p.y + dy)) else { continue }
+                    // Score both predicted and actual changes. Erasing an object
+                    // leaves its predicted destination unchanged, which is a miss.
+                    let predicted = contrast(before, i, before, j)
+                    let observed = differs(j, j)
+                    guard predicted || observed else { continue }
                     changedCount += 1
-                    if !differs(i, j) {
+                    if predicted && observed && !differs(i, j) {
+                        // A uniform background alone cannot establish displacement
+                        // when the predicted object falls outside the overlap.
+                        if let firstMatch {
+                            displacedTexture = displacedTexture || contrast(after, firstMatch, after, j)
+                        } else {
+                            firstMatch = j
+                        }
                         matches += 1
                         regions.insert(x / 8 + 4 * (y / 8))
                     }
                 }
             }
-            return Result(verified: matches >= 32 && regions.count >= 4 && matches * 10 >= changedCount * 9)
+            return Result(verified: displacedTexture && matches >= 32 && regions.count >= 4 &&
+                          matches * 10 >= changedCount * 9)
         case .zoom: return Result(verified: false)
         }
     }

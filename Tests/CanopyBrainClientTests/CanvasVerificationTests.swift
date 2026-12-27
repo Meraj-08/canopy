@@ -50,6 +50,31 @@ struct CanvasVerificationTests {
         #expect(!verified(CGPoint(x: a.x, y: a.y + 16), Self.frame { x, y in x == 80 && (100..<132).contains(y) }))
     }
 
+    @Test func panRequiresDisplacedContent() {
+        let pan = CanvasVerification(window: window, canvas: window,
+            operation: .pan(start: a, end: CGPoint(x: a.x + 75, y: a.y)), paths: [])
+        let original = Self.frame { x, y in (200...330).contains(x) && (50...450).contains(y) }
+        let moved = Self.frame { x, y in (350...480).contains(x) && (50...450).contains(y) }
+        #expect(pan.compare(original, Self.frame())?.verified == false)
+        #expect(pan.compare(original, moved)?.verified == true)
+        let clipped = Self.frame { x, y in (450...590).contains(x) && (50...450).contains(y) }
+        #expect(pan.compare(clipped, Self.frame())?.verified == false)
+    }
+
+    @Test func resizeRequiresDimensionChange() {
+        let resize = CanvasVerification(window: window, canvas: window,
+            operation: .resize(handleStart: a, handleEnd: b), paths: [])
+        let original = Self.frame { x, y in (21...80).contains(x) && (41...100).contains(y) }
+        let moved = Self.frame { x, y in (221...280).contains(x) && (161...220).contains(y) }
+        let enlarged = Self.frame { x, y in (21...280).contains(x) && (41...220).contains(y) }
+        #expect(resize.compare(original, moved)?.verified == false)
+        #expect(resize.compare(original, enlarged)?.verified == true)
+        let reverse = CanvasVerification(window: window, canvas: window,
+            operation: .resize(handleStart: b, handleEnd: a), paths: [])
+        #expect(reverse.compare(moved, original)?.verified == false)
+        #expect(reverse.compare(enlarged, original)?.verified == true)
+    }
+
     @Test func gestureSpecificChanges() {
         func check(_ operation: CanvasOperation, _ before: CanvasPixels, _ after: CanvasPixels) {
             let test = CanvasVerification(window: window, canvas: window, operation: operation, paths: [])
