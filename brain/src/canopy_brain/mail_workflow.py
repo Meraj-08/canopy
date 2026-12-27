@@ -238,16 +238,16 @@ def requires_mail(goal: str) -> bool:
 
 def is_mail_clause(clause: str, *, in_mail: bool) -> bool:
     """Generic verbs need a Mail destination or explicit scope to count as Mail."""
-    keep = requested_keep(clause)
-    if keep is not None and (keep >= 0 or in_mail or re.search(r"\bkeep(?:ing)?\b|रखो|\brakho\b", clause, re.I)):
-        return True
     operation = requested_operation(clause)
-    if not operation or in_mail:
-        return bool(operation)
+    keep = requested_keep(clause)
+    if in_mail and (operation or requires_mail(clause) or keep is not None):
+        return True
     if operation in _ORGANIZE:
         return organization_target(clause, operation) is not None
-    return bool(localized_request(clause) or _scope_match(clause, _EN, operation)
-                or re.search(r"\b(?:emails?|messages?|mailbox|inbox|account)\b", clause, re.I))
+    if operation == "prepare" or localized_request(clause) or (operation and _scope_match(clause, _EN, operation)):
+        return True
+    messages = re.search(r"\b(?:messages?|emails?)\b|संदेश|ईमेल", clause, re.I)
+    return bool(messages and (keep is not None or re.search(r"\barchive\b|आर्काइव|संग्रहित", clause, re.I)))
 
 
 def requested_operation(clause: str) -> str | None:

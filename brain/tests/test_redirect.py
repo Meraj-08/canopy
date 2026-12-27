@@ -87,6 +87,18 @@ class RedirectTests(GeneralActFixture):
             with self.subTest(goal=goal):
                 self.assertIsNone(mail_negation_refusal(goal, active_app="com.apple.finder"))
 
+    def test_mail_negation_is_local_unless_it_leads_the_goal(self):
+        for goal in ("Find files with no extension in Finder then open Mail then search for PR",
+                     "open Mail then search for PR then find files with no extension in Finder",
+                     "no, switch to Notes then read the last note", "no, archive old files in Finder"):
+            self.assertIsNone(mail_negation_refusal(goal, active_app=MAIL), goal)
+        for goal in ("Find messages with no attachments", "नहीं, PR खोजो", "nahi, PR search karo",
+                     "no, open Finder then open Mail then read PR"):
+            self.assertIsNotNone(mail_negation_refusal(goal, active_app=MAIL), goal)
+        for goal in ("no, archive messages", "no, keep the newest five messages",
+                     "no, open the Archive Smart Mailbox", "no, show the Primary category"):
+            self.assertIsNotNone(mail_negation_refusal(goal, active_app="com.apple.finder"), goal)
+
     async def test_generic_negative_search_routes_outside_mail(self):
         self.s.active_app = "com.apple.finder"
         self.s.router.stream_plan = AsyncMock(return_value=("local:fixture", ["press tab"], 1))

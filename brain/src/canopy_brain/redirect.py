@@ -26,22 +26,27 @@ _NEGATIVE = re.compile(
 def mail_negation_refusal(goal: str, correction: str = "", *, active_app: str | None) -> str | None:
     """Check the complete request before a verified step can split off the cue."""
     masked = _masked_goal(goal)
-    if not (_NEGATIVE.search(masked) or _NEGATIVE.search(_masked_goal(correction))):
+    leading = _NEGATIVE.match(_masked_goal(correction)) or _NEGATIVE.match(masked)
+    if not leading and not _NEGATIVE.search(masked):
         return None
     in_mail = active_app == MAIL
-    # Remove cues only for classification. Never dispatch the resulting text.
-    for clause in _clauses(_NEGATIVE.sub(" ", masked)):
-        part = _CORRECTION_PREFIX.sub("", clause)
+    pending_cue = False
+    for clause in _clauses(masked):
+        # A comma can separate a standalone “no” from the clause it modifies.
+        negative = leading or pending_cue or _NEGATIVE.search(clause)
+        pending_cue = bool(_NEGATIVE.fullmatch(clause))
+        part = _CORRECTION_PREFIX.sub("", " ".join(_NEGATIVE.sub(" ", clause).split()))
         if destination := requested_app(part):
             in_mail = destination.casefold() == "mail"
             continue
         # In an active Mail request “in Notes” can name a mailbox. Only an
         # explicit app switch above can disambiguate that from a Notes search.
-        if (live := mail.live_request(part)) and (in_mail or live.account):
+        if negative and (live := mail.live_request(part)) and (in_mail or live.account):
             return mail.scope_refusal(masked)
         if target := re.search(rf"\bin (?:apple )?({_APP})(?!\w)", part, re.I):
             in_mail = target[1].casefold() == "mail"
-        if mail.is_mail_clause(part, in_mail=in_mail) or mail.live_count(part) is not None:
+        if negative and (mail.is_mail_clause(part, in_mail=in_mail)
+                         or (in_mail and mail.live_count(part) is not None)):
             return mail.scope_refusal(masked)
     return None
 
