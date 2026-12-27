@@ -179,6 +179,7 @@ class HistoryOffer:
     kind: str
     app: str
     token: str = field(default_factory=lambda: str(uuid.uuid4()))
+    expires_at: float = field(default_factory=lambda: time.monotonic() + 120)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3692,6 +3693,7 @@ class CanopyBrainServer:
                     offer = session.history_offer
                     released = False
                     if (session.history_controls and env.session == session.session_id and offer
+                            and (not session.stopped or time.monotonic() < offer.expires_at)
                             and env.data == {"token": offer.token} and (not worker or worker.done())
                             and not any(s.pending_effect and s.pending_effect.journal_id == offer.action_id
                                         and s.desktop and s.desktop.pending for s in self.sessions.values())):
@@ -3705,6 +3707,9 @@ class CanopyBrainServer:
                             # resume grants. Only a new request can act again.
                             await shutdown("history.checked")
                     await emit("history.result", {"released": released})
+                    continue
+                if session.stopped and session.history_controls:
+                    await emit("error", {"code": "inactive", "message": "Session stopped"})
                     continue
                 if session.scoped_background:
                     if (env.type not in BACKGROUND_MESSAGES or (env.type == "input.text.append" and (

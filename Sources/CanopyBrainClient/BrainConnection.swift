@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 public enum BrainIntegrationMode: String, Codable, Sendable, CaseIterable, Equatable {
     case canopyUsesPlanner = "canopy_uses_planner"
@@ -809,6 +810,22 @@ public actor BrainConnection {
         return checked
     }
 
+    // Close the input gate synchronously, even for work already queued on this actor.
+    private nonisolated let historyOnly = OSAllocatedUnfairLock(initialState: false)
+    package nonisolated var isHistoryOnly: Bool { historyOnly.withLock { $0 } }
+
+    package nonisolated func restrictToHistory() {
+        historyOnly.withLock { $0 = true }
+    }
+
+    package func dismissForHistory() async throws {
+        guard isHistoryOnly else { throw CancellationError() }
+        voiceGate = .closed
+        actionFeedback = nil
+        closeTransportHealth()
+        try await sendEnvelope(type: "task.dismiss", data: [:])
+    }
+
     package func checkedHistory(_ token: UUID) async throws {
         try await sendEnvelope(type: "history.checked", data: ["token": token.uuidString.lowercased()])
     }
@@ -840,6 +857,7 @@ public actor BrainConnection {
                                 await onHistory(notice)
                                 continue
                             }
+                            if isHistoryOnly { continue }
                             if let event = BrainServerEvent.parse(jsonString: text, expectedSession: self.sessionID) {
                                 if case .sessionCreated = event { continue }
                                 if case .assistantPartial = event, !supportsReplyStream { continue }
@@ -881,7 +899,7 @@ public actor BrainConnection {
                                 }
                             }
                         case .data(let raw):
-                            if let frame = try? BinaryMediaFrame.decode(raw), frame.kind == .voiceOut {
+                            if !isHistoryOnly, let frame = try? BinaryMediaFrame.decode(raw), frame.kind == .voiceOut {
                                 continuation.yield(.voiceOut(pcm16: frame.payload, seq: frame.seq))
                             }
                         @unknown default:
@@ -1122,6 +1140,7 @@ public actor BrainConnection {
         guard let task else { throw BrainProtocolError.invalidEnvelope("Not connected") }
         guard !Task.isCancelled, authority?.isActive != false else { throw CancellationError() }
         let frame = BinaryMediaFrame(kind: .screenFrame, timestamp: timestamp, seq: seq, payload: jpeg)
+        guard !isHistoryOnly else { throw CancellationError() }
         try await task.send(.data(frame.encode()))
     }
 
@@ -1158,6 +1177,7 @@ public actor BrainConnection {
         guard case .listening = voiceGate, state == .connected, !Task.isCancelled,
               authority?.allowsLiveAudio == true else { throw CancellationError() }
         let frame = BinaryMediaFrame(kind: .audioIn, timestamp: timestamp, seq: seq, payload: pcm)
+        guard !isHistoryOnly else { throw CancellationError() }
         try await task.send(.data(frame.encode()))
     }
 
@@ -1246,7 +1266,7 @@ public actor BrainConnection {
         closeTransportHealth()
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
-        if !preservingTask { try? await sendEnvelope(type: "task.dismiss", data: [:]) }
+        if !preservingTask && !isHistoryOnly { try? await sendEnvelope(type: "task.dismiss", data: [:]) }
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
         state = .stopped
@@ -1272,6 +1292,7 @@ public actor BrainConnection {
                                                    "ax.elements", "ax.result", "ax.text.pending", "ax.text.confirm"].contains(type) {
             guard authority?.isActive == true, !Task.isCancelled else { throw CancellationError() }
         }
+        if isHistoryOnly && type != "task.dismiss" && type != "history.checked" { throw CancellationError() }
         try await task.send(.string(text))
     }
 }

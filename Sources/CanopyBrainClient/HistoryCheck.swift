@@ -17,7 +17,7 @@ public enum HistoryCheck: Sendable, Equatable {
                   let app = data["app"] as? String, let kind = data["kind"] as? String else { return nil }
             let target = app.wholeMatch(of: /[a-zA-Z0-9._-]{1,128}/) == nil ? "the original app" : app
             let action = switch kind {
-            case "canvas": "drawn a stroke"
+            case "canvas": "drawn part of a stroke on the canvas"
             case "mail": "changed the selection or archived messages"
             case "type", "ax_set": "edited text"
             default: "made a change"

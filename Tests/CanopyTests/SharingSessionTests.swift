@@ -372,7 +372,7 @@ struct SharingSessionTests {
     }
 
     /// The real brain on this Mac. Requests to companies are only written to a file.
-    private func withRecordedBrain(voice: Bool = false, answer: Bool = false,
+    func withRecordedBrain(voice: Bool = false, answer: Bool = false, localOnly: Bool = false,
                                    _ body: (URL, String, URL) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -391,6 +391,7 @@ struct SharingSessionTests {
             server.environment?["PYTHONPATH"] = root.appending(path: "brain/src").path + ":" + root.appending(path: "brain/tests").path
             server.environment?["TEST_VOICE"] = "1"
         }
+        if localOnly { server.environment?["TEST_LOCAL"] = "1" }
         if answer { server.environment?["TEST_ANSWER"] = "1" }
         server.arguments = ["-B", "-s", "-c", """
         import asyncio, json, os, signal, httpx, websockets
@@ -421,6 +422,9 @@ struct SharingSessionTests {
                     adapter.transport = httpx.MockTransport(record)
                 return session, reply
             brain._create = offline
+            if os.getenv("TEST_LOCAL"):
+                brain = CanopyBrainServer(owner_token=os.environ["CANOPY_OWNER_TOKEN"], local_only=True,
+                                          providers=[parse_provider_spec("ollama:fixture")])
             if os.getenv("TEST_VOICE"):
                 from record_voice_sharing import recorded_voice_brain
                 brain = recorded_voice_brain(os.environ["CANOPY_OWNER_TOKEN"])

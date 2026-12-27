@@ -66,6 +66,8 @@ extension LiveSessionController {
         clearLesson()
         pipWatch.dismiss()
         interruptedEdit = nil
+        let checkWrite = authority?.hasUnresolvedWrite == true && activeMode == .drive &&
+            !external && !interrupted && !transportLost && !preservingCorrection && !conversations.isPrivate
         let unresolved = unresolvedEffect || authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
         let usedAppNotes = currentTurn?.usedAppNotes == true
         if !preservingCorrection { pauseExpiry?.cancel() }
@@ -134,17 +136,12 @@ extension LiveSessionController {
         executor?.revokeCaptureScope()
         executor = nil
         boundTarget = nil
-        eventLoopTask?.cancel()
-        eventLoopTask = nil
-        let activeConn = connection
-        connection = nil
+        pendingApproval = nil
         connectionHealth.reset(transportLost: transportLost && hudVisible != false && !conversations.isPrivate)
         plannerSwitch.disconnect()
         localPlannerConnected = false
         liveViewUse.launched = false
         liveViewUse.connected = false
-        let preservingTask = pausedTask != nil
-        Task.detached { await activeConn?.stopAndDisconnect(preservingTask: preservingTask) }
         inputDriver.releaseAllHeldInputs()
         audio.stop()
         revokeVoiceDraftRecovery()
@@ -156,6 +153,12 @@ extension LiveSessionController {
         isLiveStreaming = false
         isRunning = false
         statusLine = reason
+        if checkWrite {
+            historyCheck = nil
+            retainHistorySocket(dismiss: true)
+        } else {
+            closeSessionSocket(preservingTask: pausedTask != nil)
+        }
         connectionState = .stopped
     }
 
