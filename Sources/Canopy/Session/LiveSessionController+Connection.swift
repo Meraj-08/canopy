@@ -498,9 +498,9 @@ extension LiveSessionController {
         }, immediate: { [weak self, weak conn] event in
             guard let conn else { return }
             await self?.receiveDuringAction(event, on: conn)
-        }, onStroke: { [weak self, weak conn] command, sequence, final in
+        }, onStroke: { [weak self, weak conn] command, sequence, final, packets in
             guard let self, let conn, self.connection === conn else { return }
-            self.receiveStrokeTranscript(command: command, sequence: sequence, final: final)
+            self.receiveStrokeTranscript(command: command, sequence: sequence, final: final, packets: packets)
         })
         guard connection === conn, !Task.isCancelled else { return }
         eventLoopTask?.cancel()

@@ -122,7 +122,7 @@ class VoiceInput:
         on_dictation: Callable[[str, VoiceContext], Awaitable[None]] | None = None,
         on_partial: Callable[[str], Awaitable[None]] | None = None,
         on_partial_clear: Callable[[], Awaitable[None]] | None = None,
-        on_settled: Callable[[str, VoiceContext], Awaitable[bool]] | None = None,
+        on_settled: Callable[[str, VoiceContext, tuple[int, int] | None], Awaitable[bool]] | None = None,
         on_early: Callable[[str], Awaitable[bool]] | None = None,
         on_early_retract: Callable[[str], Awaitable[None]] | None = None,
         on_preliminary: Callable[[PreliminaryAction], Awaitable[bool]] | None = None,
@@ -430,7 +430,9 @@ class VoiceInput:
             self._utterance.clear()
             rms = math.sqrt(self._voiced_energy / self._voiced_frames) if self._voiced_frames else 0.0
             early, self._early_task = self._early_task, None
-            self._recognition = self._schedule(self._recognize(clip, self._epoch, rms, self._noise_floor, early))
+            # Bind the immutable range before recognition can yield to another onset.
+            self._recognition = self._schedule(self._recognize(
+                clip, self._epoch, rms, self._noise_floor, early, packets=self.speech_packets))
         else:
             self._preroll.append(frame)
 
@@ -689,7 +691,8 @@ class VoiceInput:
         )
 
     async def _recognize(self, clip: bytes, epoch: int, speech_rms: float, noise_floor: float,
-                         early: asyncio.Task[STTResult | None] | None = None) -> None:
+                         early: asyncio.Task[STTResult | None] | None = None, *,
+                         packets: tuple[int, int] | None = None) -> None:
         assert self.stt is not None
         try:
             if not self._current(epoch):
@@ -737,7 +740,7 @@ class VoiceInput:
         if not self._current(epoch):
             return
         try:
-            if self.on_settled and await self.on_settled(result.text, context):
+            if self.on_settled and await self.on_settled(result.text, context, packets):
                 self._preliminary_action = None
                 self._preliminary_tracker.reset()
                 return

@@ -157,6 +157,26 @@ struct InterruptRedirectTests {
         }
     }
 
+    @Test func earlierFinalCannotConsumeTheNextLocalPause() async throws {
+        try await running { session, gate, id in
+            let start = ContinuousClock.now
+            listen(session, at: start)
+            let old = BrainServerEvent.liveCorrection("Canopy, actually use Monday", packets: 1...2)
+            for i in 1...6 {
+                session.observeVoiceLevel(i == 3 ? 0 : 0.18, samples: 960, seq: UInt32(i),
+                                          now: start + .milliseconds(i * 40))
+                if i == 4 { await session.handleServerEvent(old) }
+            }
+            try #require(session.correctionPhase == .draining && !gate.commitWrite())
+            session.completeLiveCorrectionPause(resumeID: id, uncertain: false)
+            await session.handleServerEvent(old)
+            await session.handleServerEvent(.liveCorrection("Canopy, resume", packets: 1...2))
+            #expect(session.pausedTask == id && session.pendingCorrection == nil && !gate.commitWrite())
+            await session.handleServerEvent(.liveCorrection("Canopy, actually use Friday", packets: 4...6))
+            #expect(session.pendingCorrection == "actually use Friday")
+        }
+    }
+
     @Test func earlierBrainPauseStillRequiresNewSpeechToResume() async throws {
         try await running { session, gate, id in
             let start = ContinuousClock.now

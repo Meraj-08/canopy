@@ -36,7 +36,8 @@ struct InFlightStrokeRevisionSessionTests {
         #expect(!session.draft.notice.isEmpty)
     }
 
-    @Test(arguments: ["outlasts", "quieter", "stop", "revision", "straddles", "sameLevel", "cooldown", "room"])
+    @Test(arguments: ["outlasts", "quieter", "stop", "revision", "straddles", "sameLevel", "cooldown", "room",
+                      "late", "pending", "missing"])
     func meterDuringStroke(_ scenario: String) throws {
         let (session, cleanup) = try session()
         defer { session.emergencyStop(); cleanup() }
@@ -97,10 +98,17 @@ struct InFlightStrokeRevisionSessionTests {
             session.receiveStrokeTranscript(command: "a", sequence: 1, final: "Canopy, Stop")
             #expect(!gate.isActive && !session.isRunning)
             return
-        case "revision":
-            session.receiveStrokeTranscript(command: "a", sequence: 1, final: "Canopy, a bit lower")
+        case "revision", "late", "pending", "missing":
+            if scenario == "late" || scenario == "pending" {
+                level(4, 0)
+                level(5, 0.35)
+                if scenario == "pending" { level(6, 0.35); level(7, 0.35) }
+            }
+            session.receiveStrokeTranscript(command: "a", sequence: 1, final: "Canopy, a bit lower",
+                                            packets: scenario == "missing" ? nil : 1...3)
             #expect(plan.revision == 1)
-            level(4, 0.35)
+            if scenario == "late" { level(6, 0.35); level(7, 0.35) }
+            if scenario == "revision" { level(4, 0.35) }
         case "quieter": level(4, 0)
         default: break
         }
@@ -136,13 +144,17 @@ struct InFlightStrokeRevisionSessionTests {
         let surface = CanvasSurface(target: target, canvasBounds: target.windowBounds)
         let request = CanvasRequest(surface: surface, operation: .drawStrokes(strokes: [wave]))
         let onset = #"{"type":"live.stroke","session":"s","data":{"cmd_id":"a","seq":1}}"#
-        let final = #"{"type":"live.stroke","session":"s","data":{"cmd_id":"a","seq":1,"text":"Canopy, a bit lower"}}"#
+        let final = #"{"type":"live.stroke","session":"s","data":{"cmd_id":"a","seq":1,"first_seq":1,"last_seq":3,"text":"Canopy, a bit lower"}}"#
         #expect(BrainServerEvent.parse(jsonString: final, expectedSession: "other") == nil)
         #expect(BrainServerEvent.parse(jsonString: final) == nil)
+        for invalid in ["false", "0", "3.5", "4294967296"] {
+            let wire = final.replacingOccurrences(of: #""last_seq":3"#, with: #""last_seq":"# + invalid)
+            #expect(BrainServerEvent.parse(jsonString: wire, expectedSession: "s") == nil)
+        }
         func deliver(_ wire: String) {
-            guard case .strokeTranscript(let id, let seq, let text) = BrainServerEvent.parse(
+            guard case .strokeTranscript(let id, let seq, let text, let packets) = BrainServerEvent.parse(
                 jsonString: wire, expectedSession: "s") else { Issue.record("Missing stroke event"); return }
-            session.receiveStrokeTranscript(command: id, sequence: seq, final: text)
+            session.receiveStrokeTranscript(command: id, sequence: seq, final: text, packets: packets)
         }
         var drags = 0
         transport.onPost = { event, _ in

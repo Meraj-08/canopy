@@ -165,8 +165,9 @@ class TestLiveCorrections(VoiceSessionFixture):
         await self.read("task.updated")
         self.assertFalse(self.server.paused)
 
-    async def start_drawing(self, op="draw", *, enabled=True, drain=None):
-        self.submit("live.start", **request(), live_corrections=True, stroke_revisions=enabled)
+    async def start_drawing(self, op="draw", *, enabled=True, drain=None, sequences=False):
+        self.submit("live.start", **request(), live_corrections=True, stroke_revisions=enabled,
+                    correction_sequences=sequences)
         await self.read("live.state")
 
         async def drawing(**kw):
@@ -181,6 +182,43 @@ class TestLiveCorrections(VoiceSessionFixture):
 
         await self.start_blocked_plan(drawing)
         self.assertEqual((await self.read("action.execute")).data["cmd_id"], "a")
+
+    async def test_drawing_final_includes_only_its_voiced_packets(self):
+        await self.start_drawing(sequences=True)
+        self.stt.canned_text = "Canopy, a bit lower"
+        self.feed(1, SPEECH)
+        self.assertEqual((await self.read("live.stroke")).data, {"cmd_id": "a", "seq": 1})
+        self.feed(2, SPEECH)
+        self.feed(3, bytes(26 * 960))
+        self.assertEqual((await self.read("live.stroke")).data,
+                         {"cmd_id": "a", "seq": 1, "text": self.stt.canned_text, "first_seq": 1, "last_seq": 2})
+
+    async def test_later_onset_cannot_relabel_recognition_in_progress(self):
+        from canopy_brain.server import VoiceInput
+
+        entered = asyncio.Event()
+        snapshots = []
+
+        async def delayed(voice, *args, **kwargs):
+            try:
+                entered.set()
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                snapshots.append(kwargs.get("packets"))
+                raise
+
+        with patch.object(VoiceInput, "_recognize", delayed):
+            await self.start_drawing(sequences=True)
+            self.feed(1)
+            await self.read("live.stroke")
+            await asyncio.wait_for(entered.wait(), 1)
+            self.feed(2, SPEECH)
+            self.assertEqual((await self.read("live.stroke")).data, {"cmd_id": "a", "seq": 2})
+            self.assertEqual(snapshots, [(1, 1)])
+        self.stt.canned_text = "Canopy, bigger"
+        self.feed(3, bytes(26 * 960))
+        self.assertEqual((await self.read("live.stroke")).data,
+                         {"cmd_id": "a", "seq": 2, "text": self.stt.canned_text, "first_seq": 2, "last_seq": 2})
 
     async def test_drawing_binds_addressed_final_to_onset_without_pausing(self):
         await self.start_drawing()
@@ -224,9 +262,9 @@ class TestLiveCorrections(VoiceSessionFixture):
         def observe_final(*args, **kwargs):
             settled = kwargs["on_settled"]
 
-            async def report_final(text, context):
+            async def report_final(text, context, packets):
                 final_arrived.set()
-                return await settled(text, context)
+                return await settled(text, context, packets)
 
             return VoiceInput(*args, **{**kwargs, "on_settled": report_final})
 

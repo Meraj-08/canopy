@@ -5,6 +5,7 @@ import Foundation
 struct LocalVoicePause {
     private var floor = 0.02
     private var samples = 0
+    private var runStart: UInt32?
     private var pending: UInt32?
     private var usedForRevision = false
     private var previous: ContinuousClock.Instant?
@@ -22,12 +23,14 @@ struct LocalVoicePause {
 
     private mutating func resetSpeech() {
         samples = 0
+        runStart = nil
         pending = nil
         usedForRevision = false
     }
 
-    mutating func consumeStrokeSpeech() {
-        guard samples > 0 else { return }
+    mutating func consumeStrokeSpeech(through last: UInt32?) {
+        // A delayed revision can arrive after a new loud run has started.
+        guard let last, let runStart, runStart <= last, last <= latest else { return }
         pending = nil
         usedForRevision = true
     }
@@ -63,6 +66,7 @@ struct LocalVoicePause {
         // or one delayed buffer is insufficient. Debounce across quick resumes.
         let minimum = Int(PCM16Resampler.targetSampleRate * 0.12)
         let sustained = samples > 0 && samples + count >= minimum
+        if samples == 0 { runStart = seq }
         samples += count
         guard sustained else { return false }
         if pending == nil { pending = seq }
