@@ -247,7 +247,7 @@ final class LiveSessionController: ObservableObject {
             return true
         }
         guard !isRunning, !nativeActionPending, grant == nil, !external,
-              preferences.effective.driveConsent, let broker = ExecutionBroker.shared,
+              preferences.effective.driveConsent, let broker = executionBroker,
               let review = broker.beginUnresolvedIntentReview() else { return false }
 
         emergencyStop(reason: "Paused to review an interrupted request")
@@ -475,7 +475,8 @@ final class LiveSessionController: ObservableObject {
 
     @Published var historyCheck: HistoryCheck?
     var historyExpiry: Task<Void, Never>?
-    @Published var checkingHistory = false
+    @Published var checkingHistory: UUID?
+    var stoppedWrite: ExecutionBroker.StoppedWrite?
     @Published var statusLine: String = "Ready"
     @Published var spentUSD: Double = 0.0
     // A reconnect after a cap reduction must not reset already charged usage.
@@ -933,6 +934,7 @@ final class LiveSessionController: ObservableObject {
     // back before the next request and the original arguments match.
     var requiresFreshSetupPlan = false
 
+    lazy var executionBroker = ExecutionBroker.shared
     var grant: ExecutionBroker.Grant?
     var external = false
 

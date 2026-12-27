@@ -69,7 +69,8 @@ struct BackgroundScheduleTests {
         let socket = BrainConnection(authority: gate)
         session.authority = gate
         session.connection = socket
-        let notice = HistoryCheck.check(UUID(), "Check the original window.")
+        let token = UUID()
+        let notice = HistoryCheck.check(token, "Check the original window.")
         session.receiveHistoryCheck(notice)
         session.isRunning = false
         session.finishBackgroundStep(step.id, completed: false)
@@ -77,6 +78,7 @@ struct BackgroundScheduleTests {
         #expect(!gate.isActive && session.authority == nil && session.executor == nil)
         #expect(session.historyCheck == notice)
         #expect(session.connection === socket)
+        session.checkHistory(token, on: socket)
         session.receiveHistoryCheck(.result(true))
         #expect(session.connection == nil && session.historyCheck == nil)
         #expect(a.goals.count == 1 && b.goals.isEmpty)

@@ -53,6 +53,7 @@ public final class ExecutionBroker {
     private var active: Grant?
     private var unresolvedReviewNonce: UUID?
     private var draining = false
+    private var lastCommand: Data?
     private var healthy = true
 
     public init(directory: URL) throws {
@@ -125,6 +126,40 @@ public final class ExecutionBroker {
     }
 
     private var canAdmitWrites: Bool { healthy && blockingReceipts.isEmpty }
+    package var hasBlockingReceipts: Bool { !blockingReceipts.isEmpty }
+
+    package struct StoppedWrite {
+        fileprivate let receipt: Receipt
+        fileprivate let command: Data
+    }
+
+    /// consume requires .admitted. Every prior command has therefore settled,
+    /// and an unresolved command prevents another consume on this grant.
+    package func stoppedWrite(_ grant: Grant) -> StoppedWrite? {
+        guard active == grant, var receipt = receipts[grant.id],
+              receipt.state == .dispatching || receipt.state == .unresolved,
+              let lastCommand, receipt.commands[lastCommand] != nil else { return nil }
+        // The only permitted change during drain is dispatching -> unresolved.
+        receipt.state = .unresolved
+        return StoppedWrite(receipt: receipt, command: lastCommand)
+    }
+
+    package func matches(_ write: StoppedWrite, command: String) -> Bool {
+        healthy && active == nil && !draining &&
+            blockingReceipts[write.receipt.id] == write.receipt &&
+            fingerprint(Data(command.utf8)) == write.command
+    }
+
+    /// Called only after the local click and its matching Brain release.
+    package func acknowledgeStoppedWrite(_ write: StoppedWrite, command: String) throws {
+        guard matches(write, command: command) else { throw Failure.revoked }
+        receipts[write.receipt.id]?.uncertaintyAcknowledged = true
+        do { try persist() }
+        catch {
+            receipts[write.receipt.id] = write.receipt
+            throw error
+        }
+    }
 
     /// Only the foreground Drive composer calls this entry. The snapshot is
     /// kept in memory and the panel receives only opaque IDs and counts.
@@ -189,6 +224,7 @@ public final class ExecutionBroker {
         do { try persist() }
         catch { receipts[grant.id] = nil; throw error }
         active = grant
+        lastCommand = nil
         attempts = [:]
         retryAttempts = [:]
         pendingAttempt = nil
@@ -407,6 +443,7 @@ public final class ExecutionBroker {
         if let old = receipt.commands[id] { throw old == digest || attempt > 0 ? Failure.revoked : Failure.conflict }
         // A new transport ID cannot turn the same effect into fresh intent.
         guard !receipt.commands.values.contains(digest) else { throw Failure.revoked }
+        lastCommand = id
         receipt.commands[id] = digest
         receipt.state = .dispatching
         receipts[grant.id] = receipt

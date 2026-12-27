@@ -3,8 +3,8 @@ import Foundation
 /// Only a dedicated message on the authenticated socket can create a notice.
 /// Never interpret assistant replies, AX labels or dictated text as a choice.
 public enum HistoryCheck: Sendable, Equatable {
-    case check(UUID, String)
-    case result(Bool)
+    case check(UUID, String, command: String? = nil)
+    case result(Bool, token: UUID? = nil)
 
     package init?(wire: String, session: String?) {
         guard wire.contains("history."), let session,
@@ -22,10 +22,11 @@ public enum HistoryCheck: Sendable, Equatable {
             case "type", "ax_set": "edited text"
             default: "made a change"
             }
-            self = .check(token, "Pip may have \(action) in \(target). Please check the original window. Continuing only allows new requests.")
+            self = .check(token, "Pip may have \(action) in \(target). Please check the original window. Continuing only allows new requests.",
+                          command: data["cmd_id"] as? String)
         case "history.result":
             guard let released = data["released"] as? Bool else { return nil }
-            self = .result(released)
+            self = .result(released, token: (data["token"] as? String).flatMap(UUID.init(uuidString:)))
         default: return nil
         }
     }

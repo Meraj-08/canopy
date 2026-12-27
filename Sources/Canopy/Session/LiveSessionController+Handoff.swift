@@ -151,7 +151,7 @@ extension LiveSessionController {
         stopPairedObservationWindow()
         if let grant {
             goalPort?.cancelObservationReplies(task: grant.id)
-            ExecutionBroker.shared?.finish(grant, stopped: stopped)
+            executionBroker?.finish(grant, stopped: stopped)
         }
         grant = nil
         pairedObservationSteps = []
