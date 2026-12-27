@@ -185,6 +185,7 @@ extension LiveSessionController {
             return
         }
         authority?.pauseForCorrection()
+        pauseParagraphIfNeeded()
         settleLiveAnswer()
         livePartialTranscript = ""
         clearStreamingReply()
@@ -216,7 +217,7 @@ extension LiveSessionController {
         correctionTimeout?.cancel()
         correctionTimeout = nil
         let unresolved = uncertain || authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
-        guard !unresolved, !external, activeMode == .drive, currentTurn?.usedAppNotes != true,
+        guard !unresolved, !pausedParagraph, !external, activeMode == .drive, currentTurn?.usedAppNotes != true,
               let resumeID, progressID == resumeID, showsTaskSteps else {
             // A stroke transcript can deliver the replacement before the pause settles.
             // A previously submitted correction awaiting acceptance belongs to the old turn.

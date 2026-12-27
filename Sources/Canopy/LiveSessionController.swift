@@ -96,6 +96,7 @@ final class LiveSessionController: ObservableObject {
     var currentTurn: ConversationTurn?
     var clarifyingParagraph = false
     var paragraphEdit: ParagraphEdit?
+    var pausedParagraph = false
     var paragraph: ParagraphHandoff?
     var paragraphReceipt: EditDestination<AXUIElement>?
     var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?

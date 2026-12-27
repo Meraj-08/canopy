@@ -114,6 +114,17 @@ final class ParagraphHandoff {
 }
 
 extension LiveSessionController {
+    func pauseParagraphIfNeeded() {
+        // Progress can still arrive during drain. Never resume a retired destination.
+        pausedParagraph = paragraph != nil || paragraphEdit != nil || executor?.paragraphWrite != nil
+            || executor?.paragraphBold != nil || executor?.paragraphSelection != nil
+        guard pausedParagraph else { return }
+        clearParagraphAndPoints()
+        executor?.paragraphWrite = nil
+        executor?.paragraphBold = nil
+        executor?.paragraphSelection = nil
+    }
+
     func clearParagraphAndPoints() {
         pendingSpokenPoints = nil
         draft.voiceHints.stage(nil, pendingReview: false)
