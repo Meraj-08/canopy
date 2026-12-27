@@ -6,8 +6,10 @@ import errno
 import hmac
 import ipaddress
 import logging
+import os
 import re
 import secrets
+import signal
 import socket
 from contextlib import suppress
 
@@ -114,6 +116,20 @@ async def _relay(reader, writer):
             raise
 
 
+def kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+        if pgid == proc.pid:
+            os.killpg(pgid, signal.SIGKILL)
+            return
+    except OSError:
+        pass
+    with suppress(ProcessLookupError):
+        proc.kill()
+
+
 class PlanProxy:
     def __init__(self):
         self._secret = secrets.token_urlsafe(32)
@@ -121,6 +137,8 @@ class PlanProxy:
         self._ipv6 = None
         self._tasks = set()
         self._launch = None
+        self._new_session = False
+        self._kill_sent = False
         self._shutdown = None
         self.refused = set()
 
@@ -181,6 +199,7 @@ class PlanProxy:
         if not self.active or self._launch is not None:
             raise OSError("Plan connection unavailable")
         # Register before yielding so a simultaneous refusal also covers startup.
+        self._new_session = kwargs.get("start_new_session", False)
         self._launch = asyncio.create_task(asyncio.create_subprocess_exec(*args, **kwargs))
         try:
             proc = await asyncio.shield(self._launch)
@@ -206,15 +225,30 @@ class PlanProxy:
         for task in self._tasks:
             if task is not asyncio.current_task():
                 task.cancel()
+        # Stop synchronously when possible. A launch still in progress belongs to _finish.
+        self._stop_child()
+
+    def _stop_child(self) -> asyncio.subprocess.Process | None:
+        launch = self._launch
+        if launch is None or not launch.done() or launch.cancelled() or launch.exception() is not None:
+            return None
+        proc = launch.result()
+        # A second Popen.kill() can poll and reap the child before asyncio
+        # receives its exit status, leaving the child watcher to report 255.
+        if not self._kill_sent and proc.returncode is None:
+            if self._new_session:
+                kill_process_group(proc)
+            else:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+            self._kill_sent = True
+        return proc
 
     async def _finish(self):
         if self._launch is not None:
             await asyncio.gather(self._launch, return_exceptions=True)
-            if not self._launch.cancelled() and self._launch.exception() is None:
-                proc = self._launch.result()
-                if proc.returncode is None:
-                    with suppress(ProcessLookupError):
-                        proc.kill()
+            proc = self._stop_child()
+            if proc is not None:
                 await proc.wait()
         # Keep both listeners reserved until the sandboxed child has exited.
         self._server.close()
