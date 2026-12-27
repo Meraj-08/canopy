@@ -23,7 +23,7 @@ struct ConversationMemory: Equatable {
         self.conversationID = conversationID
         entryID = entry.id
         updatedAt = entry.updatedAt
-        status = HistoryStatus.effective(entry) == .uncertain ? .uncertain : entry.status
+        status = entry.statusWithStepEvidence
         verifiedStepCount = entry.steps.filter { $0.verification == .verified }.count
         let original = status == .completed ? Self.explicitFact(entry.goal) : nil
         if let correction = source.correction {
