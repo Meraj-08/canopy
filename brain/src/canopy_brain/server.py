@@ -73,8 +73,8 @@ from .protocol import (
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
-from .recovery import local_question, planner_answer
 from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
+from .recovery import local_question, planner_answer
 from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
@@ -1615,6 +1615,16 @@ class BrainSession:
         elif self.mode in (ExecutionMode.DRY_RUN, ExecutionMode.GUIDE):
             task.status = "preview"
             task.summary = f"Preview only: {len(results)} command(s)"
+            # Only a single answer to a local window question can replace
+            # the preview count. Do not echo raw answer arguments.
+            if (self.active_app and current_app_notes.get() is None and provider not in {"instant:local", "routine:local"}
+                    and len(commands) == 1 and commands[0].kind in (CommandKind.ANSWER, CommandKind.SAY)
+                    and local_question(self, task.text)):
+                status, task.summary = planner_answer(self, commands[0], question=True)
+                if status != "response":
+                    task.status = status
+                    task.commands_blocked += 1
+                return []
         else:
             task.status = "response"
             task.summary = summary or "No desktop action executed"
@@ -2044,16 +2054,6 @@ class BrainSession:
                 results = []
             else:
                 results = await self._execute_plan(task, commands, provider_used, trace_context=plan_ctx)
-                # A preview never dispatches. Surface the filtered reply instead
-                # of a command count, without echoing raw answer arguments.
-                if (task.status == "preview" and notes is None and len(commands) == 1
-                        and commands[0].kind in (CommandKind.ANSWER, CommandKind.SAY)
-                        and local_question(self, scrubbed_text)):
-                    status, task.summary = planner_answer(self, commands[0], question=True)
-                    if status != "response":
-                        task.status = status
-                        task.commands_blocked += 1
-                    results = []
         return {
             "task": task.to_dict(),
             "route": "planner",
