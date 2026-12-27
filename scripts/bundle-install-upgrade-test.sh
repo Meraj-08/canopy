@@ -526,7 +526,8 @@ struct PersistenceProbe {
                   first.goal == "Create the first verified task",
                   first.status == .completed,
                   first.reply == "Done.",
-                  first.steps.first?.verification == .verified else {
+                  first.steps.first?.verification == .verified,
+                  first.taskNote?.verifiedCount == 1 else {
                 fail("clean install did not persist and reopen its first successful task")
             }
         case "upgraded":
@@ -548,7 +549,8 @@ struct PersistenceProbe {
                   let entry = conversationStore.conversations.first?.entries.first,
                   entry.goal == "Open TextEdit, create a new blank document, and type Canopy test",
                   entry.status == .completed,
-                  entry.steps.first?.verification == .verified else {
+                  entry.steps.first?.verification == .verified,
+                  entry.taskNote == nil else {
                 fail("upgraded ConversationStore did not preserve seeded task history")
             }
         default:
@@ -577,6 +579,7 @@ SWIFT
         -I "$TMP_ROOT" "$TMP_ROOT/CanopyEngine.o" "$TMP_ROOT/CanopyBrainClient.o" \
         "$REPO_ROOT/Sources/Canopy/Onboarding/OnboardingState.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationHistoryFile.swift" \
+        "$REPO_ROOT/Sources/Canopy/TaskProgressNote.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationStore.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationTurn.swift" \
         "$PROBE_SRC" -o "$PROBE_BIN"

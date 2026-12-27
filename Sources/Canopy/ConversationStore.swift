@@ -405,7 +405,7 @@ final class ConversationStore: ObservableObject {
     }
 
     func recordStep(_ step: ConversationStep, for id: UUID,
-                    operation: TaskProgressNote.Operation = .action) {
+                    operation: TaskProgressNote.Operation? = nil) {
         let key = Self.text(step.id, limit: 128)
         let summary = Self.text(step.summary, limit: 384)
         guard !key.isEmpty, !summary.isEmpty else { return }
@@ -413,7 +413,7 @@ final class ConversationStore: ObservableObject {
             var cleaned = ConversationStep(
                 id: key, summary: summary, verification: step.verification, timestamp: step.timestamp
             )
-            if !isPrivate { cleaned.taskProgress = .init(operation: operation) }
+            if !isPrivate, let operation { cleaned.taskProgress = .init(operation: operation) }
             if let index = entry.steps.firstIndex(where: { $0.id == key }) {
                 let previous = entry.steps[index].verification
                 guard previous == .pending && step.verification != .pending ||

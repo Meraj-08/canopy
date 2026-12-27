@@ -11,6 +11,7 @@ struct TaskProgressNote: Equatable {
         case open = "Open"
         case selection = "Selection"
         case click = "Click"
+        case lessonPress = "Lesson press"
         case drag = "Drag"
         case scroll = "Scroll"
         case focus = "Focus"
@@ -26,6 +27,7 @@ struct TaskProgressNote: Equatable {
             case "move_window", "maximize", "minimize": self = .window
             case "open", "open_url", "open_folder": self = .open
             case "select": self = .selection
+            case "lesson_press": self = .lessonPress
             case "click", "ax_press", "reviewed_click", "pixel_click", "visual_click": self = .click
             case "drag", "reviewed_drag", "cross_drag": self = .drag
             case "scroll": self = .scroll

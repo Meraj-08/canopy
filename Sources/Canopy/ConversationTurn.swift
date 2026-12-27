@@ -44,15 +44,28 @@ final class ConversationTurn {
 
     func pending(id: String, review: Bool, kind: String = "") {
         guard !finished else { return }
-        pendingAction = (id, review ? "edit" : kind)
+        let kind = review && kind.isEmpty ? "edit" : kind
+        pendingAction = (id, kind)
+        let waiting = kind == "lesson_press" ? "Waiting for lesson approval" : "Waiting for edit approval"
         store.recordStep(ConversationStep(id: id,
-            summary: review ? "Waiting for edit approval" : "Checking action outcome",
-            verification: .pending), for: entryID, operation: review ? .edit : .init(kind: kind))
+            summary: review ? waiting : "Checking action outcome",
+            verification: .pending), for: entryID, operation: .init(kind: kind))
     }
 
     func recordReview(id: String, decision: TaskProgressNote.Review.Decision) {
         guard !finished, pendingAction?.id == id else { return }
         store.recordReview(decision, stepID: id, for: entryID)
+    }
+
+    /// A denied handoff has no executor callback to close its pending step.
+    func recordLessonReview(id: String, approved: Bool, allowed: Bool) {
+        guard !finished, pendingAction?.id == id, pendingAction?.kind == "lesson_press" else { return }
+        if allowed {
+            recordReview(id: id, decision: .approved)
+        } else {
+            recordReview(id: id, decision: approved ? .invalidated : .notApproved)
+            record(id: id, kind: "lesson_press", verified: false, certainty: .notSent)
+        }
     }
 
     func record(id: String, kind: String, result: DesktopResult) {
