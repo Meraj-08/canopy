@@ -45,7 +45,9 @@ BRIDGE_TEST_SUPPORT = (
     "brain/tests/record_voice_sharing.py",
     "brain/tests/test_continuous_vision.py",
     "brain/tests/test_live_view.py",
+    "brain/tests/test_lost_receipts.py",
     "brain/tests/test_subscription_runtime.py",
+    "brain/tests/test_voice_session.py",
 )
 
 # The first matching rule wins. `*` also matches `/`.
