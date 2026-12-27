@@ -211,6 +211,48 @@ struct MemoryMutationTests {
         #expect(store.selectedMemory.compactMap(\.fact) == [original, original.uppercased()])
     }
 
+    @Test func topicSearchAndCachedSummaryReflectOnlyConfirmedChanges() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        for index in 0..<ConversationSummary.threshold {
+            let id = try #require(store.begin(goal: "Outline section \(index)", mode: "Guide"))
+            store.finish(id, status: .completed)
+        }
+        let presentation = ConversationSummaryPresentation()
+        func choices() throws -> [String] {
+            let summary = try #require(presentation.current(for: store))
+            return summary.sections.filter { $0.id == .choices }.flatMap(\.items).map(\.detail)
+        }
+        #expect(try choices() == [original])
+        let session = controller(store, foreground: { Issue.record("Unexpected desktop lookup"); return nil })
+        let oldSearch = "Search my history for amber"
+        let newSearch = "Search my history for indigo"
+        try #require(type(edit, in: session))
+        let stale = try #require(session.memoryMutationPreview?.confirmation)
+        try #require(type(oldSearch, in: session))
+        #expect(session.statusLine.contains(original) && !session.statusLine.contains(corrected))
+        #expect(session.memoryMutationPreview == nil)
+        #expect(!type(stale, in: session))
+        #expect(try choices() == [original])
+
+        try #require(type(edit, in: session))
+        let update = try #require(session.memoryMutationPreview?.confirmation)
+        try #require(type(update, in: session))
+        #expect(try choices() == [corrected])
+        try #require(type(oldSearch, in: session))
+        #expect(session.statusLine.contains("no matching") && !session.statusLine.contains(original))
+        try #require(type(newSearch, in: session))
+        #expect(session.statusLine.contains(corrected))
+
+        try #require(type("Forget “\(corrected)”", in: session))
+        let removal = try #require(session.memoryMutationPreview?.confirmation)
+        try #require(type(removal, in: session))
+        #expect(try choices().isEmpty)
+        try #require(type(newSearch, in: session))
+        #expect(session.statusLine.contains("no matching") && !session.statusLine.contains(corrected))
+        #expect(store.selectedConversation?.entries.count == ConversationSummary.threshold + 1)
+    }
+
     @Test func capabilityQuestionsReplacePreviewsAndInvalidateConfirmation() throws {
         let store = ConversationStore(inMemory: true)
         try remember(original, in: store)

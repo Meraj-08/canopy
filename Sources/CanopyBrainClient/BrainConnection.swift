@@ -949,7 +949,20 @@ public actor BrainConnection {
         try await sendEnvelope(type: "input.text.append", data: ["text": text, "app_notes": notes])
     }
 
-    package var allowsAppHints: Bool {
+    /// A cross-window follow-up is a new plain text request. Check again after
+    /// the main actor verifies the observed destination, immediately before send.
+    package func sendLocalFollowUp(_ question: String, revision: UInt64, replyID: String,
+                                   authorized: @MainActor @Sendable () -> Bool) async throws {
+        guard authority?.mode == .dryRun || authority?.mode == .guide,
+              let id = sessionID, authenticatedLocalSession, authority?.activeRevision == revision,
+              await authorized(), !Task.isCancelled, sessionID == id, authenticatedLocalSession,
+              authority?.activeRevision == revision else { throw CancellationError() }
+        try await sendTextRequest(question, replyID: replyID)
+    }
+
+    package var allowsAppHints: Bool { authenticatedLocalSession }
+
+    package var authenticatedLocalSession: Bool {
         state == .connected && authority?.isActive == true && routeHandshake?.localOnly == true &&
             routeHandshake?.integrationMode == BrainIntegrationMode.canopyUsesPlanner.rawValue &&
             BrainProcessManager.isValidOwnerToken(ownerToken) && BrainProcessManager.isLoopbackHost(url.host ?? "")

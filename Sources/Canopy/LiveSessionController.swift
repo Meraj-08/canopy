@@ -91,6 +91,7 @@ final class LiveSessionController: ObservableObject {
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
     var currentTurn: ConversationTurn?
+    var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
     var tracingTextEdit = false
@@ -133,6 +134,7 @@ final class LiveSessionController: ObservableObject {
         case explain(String)
         case offer(PipWatchKind, PipWatchNotification, PipWatchLanguage)
 
+        @MainActor
         static func classify(_ text: String, mode: BrainExecutionMode,
                              enabled: Bool = PipWatchIntent.isEnabled) -> Self? {
             // Words in a quoted fact or note are data, never a Watch request.
@@ -140,6 +142,10 @@ final class LiveSessionController: ObservableObject {
             switch PipWatchIntent.reviewed(text, enabled: true) {
             case .globalStop: return .stopAll
             case .stopWatching: return .stopWatch
+            case nil: return nil
+            // A topic like “export .mat files” can trigger Watch clarification.
+            // Leave local queries to the dispatcher without recording a Watch turn.
+            case _ where LiveSessionController.isLocalMemoryQuery(text): return nil
             case .propose where mode == .dryRun, .clarify where mode == .dryRun:
                 return .explain("Choose an active mode, then use the Watch picker to review and start watching.")
             case .propose where !enabled, .clarify where !enabled:
@@ -148,7 +154,6 @@ final class LiveSessionController: ObservableObject {
                 return .offer(kind, notification, language)
             case .clarify:
                 return .explain("Which visible export, build, upload, render or download should I watch?")
-            case nil: return nil
             }
         }
 
@@ -275,6 +280,7 @@ final class LiveSessionController: ObservableObject {
         localMemoryDisplay = nil
         backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
+        continuity = nil
         progressID = nil
         discardPausedTask()
         progressConversation = nil
@@ -304,6 +310,7 @@ final class LiveSessionController: ObservableObject {
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
+        continuity = nil
         guard admitRequest(goal) else { return false }
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         targetBundle = target?.bundle
@@ -339,6 +346,10 @@ final class LiveSessionController: ObservableObject {
         switch taskState {
         case .idle, .ended: active = false
         case .asking, .looking, .working: active = true
+        }
+        if unresolved || currentTurn?.uncertain == true || currentTurn?.usedAppNotes == true ||
+            (status != .completed && status != .preview) {
+            continuity = nil
         }
         if currentTurn != nil || active || isRunning || unresolved {
             endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
@@ -591,6 +602,7 @@ final class LiveSessionController: ObservableObject {
     var takeoverDetector: HumanTakeoverDetector?
     @Published var boundTarget: DesktopTarget? {
         didSet {
+            if boundTarget == nil || oldValue != boundTarget { continuity = nil }
             if boundTarget != nil { pairedObservationAllowsWindowlessTask = false }
         }
     }

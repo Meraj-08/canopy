@@ -157,5 +157,6 @@ extension LiveSessionController {
         pairedObservationSteps = []
         pairedObservationAllowsWindowlessTask = false
         if external { external = false; detachSession() }
+        else if !stopped { retireContinuityWriter() }
     }
 }

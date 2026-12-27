@@ -6,7 +6,8 @@ extension LiveSessionController {
     /// Only terminal, local requests belong here. A staged action must go through
     /// normal desktop admission on its next, explicit submission.
     static func isLocalMemoryQuery(_ text: String) -> Bool {
-        MemoryMutation.parse(text) != nil || HistoricalTaskQuery(text) != nil || LocalCapabilityQuestion(text) != nil
+        MemoryMutation.parse(text) != nil || HistoricalTaskQuery(text) != nil
+            || LocalTaskRetrieval.topic(in: text) != nil || LocalCapabilityQuestion(text) != nil
     }
 
     func requiresLocalMemoryReply(_ text: String) -> Bool {
@@ -23,6 +24,7 @@ extension LiveSessionController {
         if let handled = routeLocalMemoryMutation(text, mode: mode, typed: typed) { return handled }
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
+        if let handled = routeLocalTaskSearch(text, mode: mode, typed: typed) { return handled }
         return routeLocalCapabilityQuestion(text)
     }
 
@@ -52,6 +54,7 @@ extension LiveSessionController {
     /// Display only. Saving another turn would preserve copies after source deletion
     /// and make the next history search find its own answer.
     func showLocalMemoryReply(_ message: String) {
+        continuity = nil
         if let preview = memoryMutationPreview, preview.message != message { memoryMutationPreview = nil }
         activeEntryID = nil
         targetBundle = nil
