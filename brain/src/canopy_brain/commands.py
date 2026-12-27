@@ -678,7 +678,7 @@ def parse_command(line: str) -> Command | None:
         return Command(CommandKind.PRESS, stripped, {"keys": keys})
 
     if verb == "mail":
-        if len(rest) not in (4, 5) or rest[0] not in {"read", "search", "prepare", "archive", "category", "smart"}:
+        if len(rest) not in (4, 5) or rest[0] not in {"read", "search", "prepare", "archive", "category", "smart", "favorite"}:
             raise CommandParseError('Expected mail OP "ACCOUNT" "MAILBOX" "QUERY" [KEEP]')
         op, account, mailbox, query, *keep = rest
         if not all(s.isprintable() and s.strip() == s and 0 < len(s) <= 96 for s in rest[1:4]):

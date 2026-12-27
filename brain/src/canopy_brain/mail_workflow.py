@@ -11,6 +11,7 @@ _PROOF = {
     "archive": r"Mail archive verified (?:[1-9]|1[0-6]), kept [0-9]{1,3}",
     "category": "Mail category verified",
     "smart": "Mail Smart Mailbox verified",
+    "favorite": "Mail favorite verified",
 }
 FIXED_PROOF = "(?:" + "|".join(_PROOF.values()) + ")"
 _WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")

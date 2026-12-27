@@ -149,7 +149,8 @@ For an explicit archive request use mail prepare "account" "mailbox" "substring"
 then mail archive with identical arguments after verified selection. N = newest matches to
 preserve (0 only for all). Each step needs fresh review. mail category "account" "mailbox"
 "category" switches category. mail smart "account" "mailbox" "name" opens an existing
-Smart Mailbox. Ask for missing scope. Never guess, delete, or substitute other inputs.
+Smart Mailbox. mail favorite "Smart Mailboxes" "name" "name" adds the selected Smart
+Mailbox to Favorites. Rule creation, editing and removal are unsupported. Ask for missing scope. Never guess, delete, or substitute other inputs.
 For explicitly requested manipulation in local Drive:
 visual_act click|double|triple|right|middle|move X Y "visible target" can target a custom-rendered
 control with no suitable AX control. For click use optional left|right|middle, x2 or x3,
@@ -1651,6 +1652,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         ok=True,
                     )
                     active_turn_recorded = True
+                    if (receipts[-1]["action"] == "mail" and receipts[-1]["after"] == mail.APP
+                            and re.fullmatch(mail.FIXED_PROOF, receipts[-1]["evidence"])):
+                        return finish("completed", receipts[-1]["evidence"])
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
                     answer, sensitive = session.privacy.scrub_area(cmd.args.get("text", ""))

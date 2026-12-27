@@ -2858,8 +2858,10 @@ public final class DesktopActionExecutor {
         let revision = authority.activeRevision
         return { [weak self] reason in
             guard let self else { return false }
-            let approval = await confirmAction(.init(app: app, title: title, detail: ActionConfirmation.quoted(detail, limit: .max), reason: reason,
-                                                    picture: picture)) {
+            let mail = action.kind == "mail"
+            let approval = await confirmAction(.init(app: app, title: title,
+                detail: mail ? detail : ActionConfirmation.quoted(detail, limit: .max), reason: reason,
+                picture: picture, mailPlan: mail)) {
                 revision != nil && authority.activeRevision == revision &&
                     self.manipulationCurrent(action, authority: authority, identity: identity)
             }

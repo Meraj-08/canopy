@@ -17,7 +17,7 @@ final class SyntheticMail {
     var archived: [Int] = []
     var received = Dictionary(uniqueKeysWithValues: (1...9).map { ($0, Date(timeIntervalSince1970: Double($0))) })
     var undo: String? = "other"
-    var category = false
+    var category = false, favorite = false
     var complete = true, judged = true, ready = true
     var command: Int? = 40
     var onReview: (ActionConfirmation) -> Bool = { _ in true }
@@ -55,9 +55,15 @@ final class SyntheticMail {
         var selection = SelectionReading<Int>(complete: complete)
         selection.add(10, selected: [mailboxRow]) { _ in mailbox }
         selection.add(30, selected: selected) { judged ? "Header \($0)" : nil }
-        let target = request.operation == .smart ? 21 : request.operation == .category ? 41 : command
+        let target: Int? = switch request.operation {
+        case .smart: 21
+        case .category: 41
+        case .favorite: 42
+        default: command
+        }
         return .init(account: account, mailbox: mailbox, sidebar: 10, mailboxRow: mailboxRow, list: 30,
-                     messages: rows, selection: selection, target: target, categorySelected: category, undo: undo)
+                     messages: rows, selection: selection, target: target, categorySelected: category,
+                     favoriteRows: favorite ? [70, 71] : [70], favorite: favorite ? 71 : nil, undo: undo)
     }
 
     private func write(_ input: Workflow.Write) -> GeneralAction.Delivery {
@@ -70,6 +76,7 @@ final class SyntheticMail {
             mailboxRow = 21
             selected = []
         case .press(41): category = true
+        case .press(42): favorite = true
         case .press(40):
             archived += selected
             inboxes[account]?.removeAll { selected.contains($0) }
@@ -83,6 +90,10 @@ final class SyntheticMail {
 
     func execute(_ op: String, keep: Int? = nil, query: String = "failed PR") async throws -> DesktopResult {
         var args: [String: Any] = ["operation": op, "text": query, "target": "Work", "value": "Inbox", "review": "required"]
+        if op == "favorite" {
+            args["target"] = "Smart Mailboxes"
+            args["value"] = "Builds"
+        }
         if let keep { args["count"] = keep }
         let action = try NativeGateTests().signed("mail", args: args, bundle: "com.apple.mail", id: UUID().uuidString)
         last = action
@@ -139,7 +150,9 @@ struct MailWorkflowTests {
         #expect(app.writes.isEmpty)
         #expect(try await app.execute("category", query: "Primary").verified)
         #expect(try await app.execute("smart", query: "Builds").verified)
-        #expect(app.writes == [.press(41), .select(10, [21])])
+        #expect(try await app.execute("favorite", query: "Builds").verified)
+        #expect(app.writes == [.press(41), .select(10, [21]), .press(42)])
+        #expect(app.questions.first?.detail.contains("Failed PR #8") == true)
     }
 
     @Test func rejectUnsafeOrIncompletePlansBeforeReview() async throws {

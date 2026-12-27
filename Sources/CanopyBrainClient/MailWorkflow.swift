@@ -3,10 +3,11 @@ import Foundation
 /// A request is reconstructed from the signed fields for every command. There
 /// are no saved plans, message identifiers or reusable confirmations.
 struct MailRequest {
-    enum Operation: String { case read, search, prepare, archive, category, smart }
+    enum Operation: String { case read, search, prepare, archive, category, smart, favorite }
     let operation: Operation
     let account, mailbox, query: String
     let keep: Int
+    static let archiveUndo = ["Undo Archive", "Undo Archive Message", "Undo Archive Messages"]
 
     init?(_ action: DesktopAction) {
         let args = action.args
@@ -55,6 +56,8 @@ struct MailWorkflow<Handle: Hashable> {
         /// Unique native category, Smart Mailbox row or Message > Archive.
         var target: Handle?
         var categorySelected = false
+        var favoriteRows: [Handle]?
+        var favorite: Handle?
         /// The Edit menu must acquire an archive-specific undo item.
         var undo: String?
 
@@ -82,8 +85,6 @@ struct MailWorkflow<Handle: Hashable> {
     let current: () -> Bool
     let grounded: () -> Bool
 
-    private static let archiveUndo = ["Undo Archive", "Undo Archive Message", "Undo Archive Messages"]
-
     func run(_ action: DesktopAction, authority: LiveExecutionAuthority, repeated: Bool,
              pace: CursorSpeedPreset, sleep: (Duration) async throws -> Void,
              review: (String, String) -> ((String) async -> Bool)?,
@@ -102,7 +103,8 @@ struct MailWorkflow<Handle: Hashable> {
         let scope = [request.account, request.mailbox, request.query].map { ActionConfirmation.quoted($0) }
         let detail = "Account \(scope[0]) · Mailbox \(scope[1])"
         func stable() -> Bool {
-            guard let fresh = snapshot(request) else { return false }
+            guard current(), grounded(), authority.activeRevision == revision, !Task.isCancelled,
+                  let fresh = snapshot(request) else { return false }
             return before.selection.matches(fresh.selection) && fresh == before
         }
         let input: Write
@@ -120,12 +122,29 @@ struct MailWorkflow<Handle: Hashable> {
                       authority.activeRevision == revision, !Task.isCancelled else { return false }
                 return permit.expiresAt > Date().timeIntervalSince1970
             }
+            let preview = matches.prefix(16).map { ActionConfirmation.quoted($0.header, limit: 160) }
+            let extra = matches.count > preview.count ? ["Additional matches omitted from preview."] : []
+            let summary = [detail + " · Contains " + scope[2], "Matches in the current list"] + preview + extra
             guard case .ask(let reason) = risk(), valid(),
-                  let confirm = review("Count matching \(area)?", detail + " · Contains " + scope[2]),
+                  let confirm = review("Count matching \(area)?", summary.joined(separator: "\n")),
                   await confirm(reason), valid() else {
                 return .refused("Mail read declined, stopped or changed.")
             }
             return .inspection("Mail \(request.operation.rawValue) matched \(matches.count)")
+        case .favorite:
+            guard before.account == "Smart Mailboxes", before.mailbox == request.query,
+                  let target = before.target, let existing = before.favoriteRows, before.favorite == nil else {
+                return .refused("Select one Smart Mailbox that is not already in Favorites.")
+            }
+            title = "Add this Smart Mailbox to Favorites?"
+            plan = detail
+            input = .press(target)
+            evidence = "Mail favorite verified"
+            verified = { after in
+                guard let new = after.favorite, let rows = after.favoriteRows else { return false }
+                return !existing.contains(new) && rows.count == existing.count + 1 &&
+                    rows.filter { $0 != new } == existing
+            }
         case .category:
             guard let target = before.target, !before.categorySelected else {
                 return .refused("Mail category unavailable or already selected.")
@@ -144,7 +163,8 @@ struct MailWorkflow<Handle: Hashable> {
             plan = detail + " · This view may include other accounts."
             input = .select(before.sidebar, [target])
             evidence = "Mail Smart Mailbox verified"
-            verified = { $0.mailboxRow == target && $0.mailbox == request.query && $0.account == "Smart Mailboxes" }
+            verified = { $0.target == target && $0.mailboxRow == target &&
+                $0.mailbox == request.query && $0.account == "Smart Mailboxes" }
         case .prepare, .archive:
             guard matches.count > request.keep else {
                 return .refused("No older matching messages to archive. Nothing was sent.")
@@ -171,13 +191,13 @@ struct MailWorkflow<Handle: Hashable> {
                 verified = { $0.messages == before.messages && Set($0.selected ?? []) == older }
             } else {
                 guard Set(selected) == older, let command = before.target,
-                      let undo = before.undo, !Self.archiveUndo.contains(undo) else {
+                      let undo = before.undo, !MailRequest.archiveUndo.contains(undo) else {
                     return .refused("Mail needs the exact older selection and a verifiable Archive command.")
                 }
                 title = "Archive \(rows.count) selected messages?"
                 input = .press(command)
                 evidence = "Mail archive verified \(rows.count), kept \(request.keep)"
-                verified = { $0.messages == remaining && Self.archiveUndo.contains($0.undo ?? "") }
+                verified = { $0.messages == remaining && MailRequest.archiveUndo.contains($0.undo ?? "") }
             }
         }
         let decision = risk()

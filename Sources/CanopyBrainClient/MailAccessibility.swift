@@ -48,7 +48,7 @@ struct MailAccessibility {
         let title = undo.string(kAXTitleAttribute)
         guard title == "Undo" || title.hasPrefix("Undo ") else { return nil }
         // Never carry another edit's title (which can include private text).
-        if ["Undo Archive", "Undo Archive Message", "Undo Archive Messages"].contains(title) {
+        if MailRequest.archiveUndo.contains(title) {
             return undo.bool(kAXEnabledAttribute) == true ? title : nil
         }
         return title.contains("Archive") ? nil : "other"
@@ -149,6 +149,7 @@ struct MailAccessibility {
         guard uniqueRow(mailbox, under: parent) == row else { return nil }
         var target: AXUIElement?, undo: String?
         var categorySelected = false
+        var favorites: [AXUIElement]?, favorite: AXUIElement?
         var contents: [Workflow.Message] = []
         switch request.operation {
         case .smart:
@@ -156,6 +157,17 @@ struct MailAccessibility {
             guard groups.count == 1, let group = groups.first, sidebar.accepts(kAXSelectedRowsAttribute),
                   let destination = uniqueRow(request.query, under: group) else { return nil }
             target = destination
+        case .favorite:
+            let groups = sidebarRows.filter { name($0) == "Favorites" }
+            guard account == "Smart Mailboxes", groups.count == 1, let group = groups.first,
+                  group.bool(kAXDisclosingAttribute) == true else { return nil }
+            let children = sidebarRows.filter { $0.element(kAXDisclosedByRowAttribute) == group }
+            guard children.allSatisfy({ name($0) != nil }) else { return nil }
+            let matching = children.filter { name($0) == mailbox }
+            guard matching.count <= 1 else { return nil }
+            favorites = children
+            favorite = matching.first
+            target = menuItem("Mailbox", "Add to Favorites")
         case .category:
             let titles = ["Primary", "Transactions", "Updates", "Promotions", "All Mail"]
             guard titles.contains(request.query), let nodes = controls() else { return nil }
@@ -190,13 +202,14 @@ struct MailAccessibility {
         let reading = selection()
         guard budget.available else { return nil }
         // Switching views doesn't need to read any subject or sender.
-        if request.operation == .category || request.operation == .smart {
+        if [.category, .smart, .favorite].contains(request.operation) {
             contents = reading.bindings.first { $0.container == list }?.items.map {
                 .init(row: $0.handle, header: $0.name, received: nil)
             } ?? []
         }
         return .init(account: account, mailbox: mailbox, sidebar: sidebar, mailboxRow: row, list: list,
-                     messages: contents, selection: reading, target: target, categorySelected: categorySelected, undo: undo)
+                     messages: contents, selection: reading, target: target, categorySelected: categorySelected,
+                     favoriteRows: favorites, favorite: favorite, undo: undo)
     }
 
     func write(_ input: Workflow.Write) -> GeneralAction.Delivery {
