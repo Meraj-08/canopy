@@ -582,6 +582,7 @@ SWIFT
         "$REPO_ROOT/Sources/Canopy/Onboarding/OnboardingState.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationHistoryFile.swift" \
         "$REPO_ROOT/Sources/Canopy/TaskProgressNote.swift" \
+        "$REPO_ROOT/Sources/Canopy/BrainHistory.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationStore.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationMemory.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationTurn.swift" \
