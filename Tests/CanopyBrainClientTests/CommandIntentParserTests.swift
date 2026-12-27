@@ -62,7 +62,13 @@ struct CommandIntentParserTests {
         ("Darasal, Friday wala kar do", "Darasal, Friday wala kar do"),
     ])
     func correctionsMatchAcrossAllThreeForms(input: String, expectedPayload: String) {
-        #expect(CommandIntentParser.parse(input) == .correction(expectedPayload.precomposedStringWithCanonicalMapping))
+        let parsed = CommandIntentParser.parse(input)
+        guard case .correction(let payload) = parsed else {
+            Issue.record("Expected .correction for \(input), got \(parsed)")
+            return
+        }
+        #expect(payload.unicodeScalars.elementsEqual(expectedPayload.unicodeScalars),
+                "Payload scalars were modified for: \(input)")
     }
 
     @Test func implicitReplacementsDoNotBlockIdleSubmissionsWhileExplicitCorrectionsDo() {
@@ -160,8 +166,13 @@ struct CommandIntentParserTests {
         #expect(CommandIntentParser.parse(nfd) == .stroke(.shift(.up, .small)))
         #expect(CommandIntentParser.parse(nfc) == .stroke(.shift(.up, .small)))
 
-        // Devanagari digits normalized to ASCII digits
-        #expect(CommandIntentParser.parse("रुको, नवीनतम ५ रखो।") == .correction("नवीनतम 5 रखो।".precomposedStringWithCanonicalMapping))
+        // Devanagari digits normalized for matching, but preserved verbatim in correction payloads
+        #expect(CommandIntentParser.normalizeText("रुको, नवीनतम ५ रखो।") == "रुको, नवीनतम 5 रखो।".precomposedStringWithCanonicalMapping)
+        if case .correction(let payload) = CommandIntentParser.parse("रुको, नवीनतम ५ रखो।") {
+            #expect(payload.unicodeScalars.elementsEqual("नवीनतम ५ रखो।".unicodeScalars))
+        } else {
+            Issue.record("Expected .correction for Devanagari digit revision")
+        }
 
         // Danda and double danda
         #expect(CommandIntentParser.parse("रुको।") == .stop)

@@ -234,4 +234,81 @@ struct InterruptRedirectTests {
         }
         #endif
     }
+
+    /// Generated matrix crossing every explicit lead accepted on `main` (with comma, colon, dash,
+    /// dot, bang, space / no punctuation) with quoted and unquoted payloads in English, Hindi, and
+    /// Hinglish containing double spaces, Devanagari digits, curly quotes/apostrophes, danda, mixed
+    /// case, and NFD Unicode form. Asserts exact scalar-for-scalar preservation of the original text.
+    @Test func allMainExplicitLeadsPreserveOriginalCharactersAcrossLanguagesAndQuotes() {
+        struct LeadSpec {
+            let lead: String
+            let separator: String
+            let keepsLeadInStaged: Bool
+        }
+
+        // Complete enumeration of explicit leads accepted by `main`'s correction parser,
+        // plus the Hindi/Hinglish wait leads added in this PR.
+        let leads: [LeadSpec] = [
+            // wait (main: , . : ! — - and space)
+            .init(lead: "wait", separator: ", ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: ": ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: " — ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: " - ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: ". ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: "! ", keepsLeadInStaged: false),
+            .init(lead: "wait", separator: " ", keepsLeadInStaged: false),
+            // redirect (main: " to ", ":", ",")
+            .init(lead: "redirect", separator: " to ", keepsLeadInStaged: false),
+            .init(lead: "redirect", separator: ": ", keepsLeadInStaged: false),
+            .init(lead: "redirect", separator: ", ", keepsLeadInStaged: false),
+            // no, (main: "no,")
+            .init(lead: "no", separator: ", ", keepsLeadInStaged: false),
+            // explicit mid-task correction leads (main: comma and space)
+            .init(lead: "actually", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "actually", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "instead", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "instead", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "darasal", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "darasal", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "nahi", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "nahi", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "nahin", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "nahin", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "दरअसल", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "दरअसल", separator: " ", keepsLeadInStaged: true),
+            .init(lead: "नहीं", separator: ", ", keepsLeadInStaged: true),
+            .init(lead: "नहीं", separator: " ", keepsLeadInStaged: true),
+            // Hindi / Hinglish wait leads added by this PR
+            .init(lead: "ruko", separator: ", ", keepsLeadInStaged: false),
+            .init(lead: "ruko", separator: " ", keepsLeadInStaged: false),
+            .init(lead: "रुको", separator: ", ", keepsLeadInStaged: false),
+            .init(lead: "रुको", separator: " ", keepsLeadInStaged: false),
+        ]
+
+        let nfdThoda = "थोड़ा".decomposedStringWithCanonicalMapping
+        let payloads: [(label: String, text: String)] = [
+            ("en-unquoted", "use   It’s  File  5"),
+            ("en-quoted", "type  \"It’s  A  B\"  instead"),
+            ("hinglish-unquoted", "It’s  ५  wala   kar  do"),
+            ("hinglish-quoted", "“A  B”  ५  type   kar  do"),
+            ("hi-unquoted-nfd", "\(nfdThoda)  ५  रखो।"),
+            ("hi-quoted", "\"शुक्रवार  ५\"  कर  दो।"),
+        ]
+
+        for spec in leads {
+            for payload in payloads {
+                let raw = "\(spec.lead)\(spec.separator)\(payload.text)"
+                let parsed = LiveCorrectionCommand(raw, recognizesCorrection: LiveSessionController.isMidTaskCorrection)
+                let expected = spec.keepsLeadInStaged ? raw : "Instead, \(payload.text)"
+                guard case .revise(let staged) = parsed else {
+                    Issue.record("Expected .revise for [\(spec.lead)\(spec.separator)] + \(payload.label): \(raw), got \(String(describing: parsed))")
+                    continue
+                }
+                #expect(
+                    staged.unicodeScalars.elementsEqual(expected.unicodeScalars),
+                    "Staged text mutated original characters for [\(spec.lead)\(spec.separator)] + \(payload.label): got '\(staged)' expected '\(expected)'"
+                )
+            }
+        }
+    }
 }
