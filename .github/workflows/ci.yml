@@ -37,6 +37,8 @@ jobs:
       windows: ${{ steps.scope.outputs.windows }}
       macos: ${{ steps.scope.outputs.macos }}
       macos_filter: ${{ steps.scope.outputs.macos_filter }}
+      macos_protocol: ${{ steps.scope.outputs.macos_protocol }}
+      macos_installer: ${{ steps.scope.outputs.macos_installer }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -141,15 +143,21 @@ jobs:
         env:
           PYTHONPATH: brain/src
           FILTER: ${{ needs.changes.outputs.macos_filter }}
+          EXPECTED_FILTER: AssistantDispatchTests|SharingSessionTests|LiveSessionRuntimeTests|ContinuousVisionTests|ContinuousVisionSessionTests
         run: |
           export CANOPY_TEST_BRAIN_PYTHON="$(python3 -c 'import sys; print(sys.executable)')"
+          if [[ -n "$FILTER" && "$FILTER" != "$EXPECTED_FILTER" ]]; then
+            echo "::warning title=Invalid Swift test filter::Running the full suite instead"
+            FILTER=""
+          fi
           swift test --no-parallel ${FILTER:+--filter "$FILTER"}
       - name: Verify Swift and Python action signatures and missing-evidence handling
+        if: ${{ needs.changes.outputs.macos_protocol != 'false' }}
         run: python3 scripts/smoke-live.py --protocol-only
       - name: Build Canopy macOS product
         run: swift build --product Canopy
       - name: Verify offline installer and upgrade readiness
-        if: ${{ !needs.changes.outputs.macos_filter }}
+        if: ${{ needs.changes.outputs.macos_installer != 'false' }}
         run: python3 scripts/installer_readiness.py
 
   build-readiness:
