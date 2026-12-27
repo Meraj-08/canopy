@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import Testing
 @testable import CanopyBrainClient
 
@@ -23,6 +24,10 @@ final class SyntheticMail {
     var command: Int? = 40
     var onReview: (ActionConfirmation) -> Bool = { _ in true }
     var onWrite: () -> Void = {}
+    let watch = PinnedWindowWatch(pinnedPID: 42, overlayPIDs: [], ownAction: { false })
+    var covered = false
+    var frame = CGRect(x: 10, y: 10, width: 200, height: 200)
+    var onHold: () -> Void = {}
     var questions: [ActionConfirmation] = []
     var writes: [Workflow.Write] = []
     var last: DesktopAction?
@@ -42,9 +47,19 @@ final class SyntheticMail {
             questions.append(question)
             return onReview(question)
         }
+        _ = watch.install { {} }
+        watch.endSettlingForTesting()
         executor.isolatedMail = Workflow(snapshot: { [unowned self] in snapshot($0) },
             write: { [unowned self] in write($0) }, selectionReady: { [unowned self] in ready },
-            current: { true }, grounded: { true }, reviewState: .init())
+            current: { true }, grounded: { true }, reviewState: .init(), makeHold: { [unowned self] _, _ in
+                let observed = frame
+                return { [unowned self] in
+                    onHold()
+                    let stale = watch.takeStale(ownAction: authority.hasUnresolvedWrite)
+                    return ReferenceCovering.hold(stale: stale, drive: true, kind: "mail", role: "AXTable",
+                        frame: frame, windowFrame: nil, boundsChanged: frame != observed, midpointCovered: covered)
+                }
+            })
     }
 
     deinit { try? FileManager.default.removeItem(at: folder) }
@@ -105,6 +120,79 @@ final class SyntheticMail {
 
 @MainActor
 struct MailWorkflowTests {
+    @Test(arguments: ["prepare", "archive"], [false, true])
+    func lateAccessibilityChangesRefuseMailWrites(operation: String, duringApproval: Bool) async throws {
+        let changes: [(String, (SyntheticMail) -> Void)] = [
+            (TargetRefusal.covered.message, { $0.covered = true }),
+            ("Observed layout changed", { $0.frame.origin.x += 20 }),
+            ("Observed layout changed", { $0.watch.note(.layout, sourcePID: 42) })
+        ]
+        for (reason, change) in changes {
+            let app = try SyntheticMail()
+            let archive = operation == "archive"
+            if archive { try #require(await app.execute("prepare", keep: 5).verified) }
+            let priorWrites = app.writes
+            let priorSelection = app.selected
+            app.executor.actionPace = .calm
+            var injected = false
+            app.onReview = { [unowned app] _ in
+                if duringApproval { change(app); injected = true }
+                return true
+            }
+            app.executor.paceSleep = { [unowned app] _ in
+                if !duringApproval { change(app); injected = true }
+            }
+            let result = try await app.execute(operation, keep: 5)
+            #expect(injected)
+            #expect(!result.ok && result.dispatchCertainty == .notSent)
+            #expect(result.mailArchiveCounts == nil && app.writes == priorWrites && app.archived.isEmpty)
+            #expect(app.selected == priorSelection)
+            #expect(result.canLookAgain && result.message.hasPrefix(reason))
+            #expect(result.message.contains("Review the message list again."))
+            if archive { #expect(result.message.contains("Messages were already selected.")) }
+
+            app.covered = false
+            app.onReview = { _ in true }
+            app.executor.actionPace = .quick
+            #expect(try await !app.execute("archive", keep: 5).ok)
+            #expect(app.writes == priorWrites)
+        }
+    }
+
+    @Test(arguments: ["prepare", "archive"])
+    func messageIdentityIsCheckedAfterAccessibilityHold(operation: String) async throws {
+        let app = try SyntheticMail()
+        if operation == "archive" { try #require(await app.execute("prepare", keep: 5).verified) }
+        let priorWrites = app.writes
+        app.onHold = { [unowned app] in app.headers[2] = "Failed PR from a different run" }
+        let result = try await app.execute(operation, keep: 5)
+        #expect(!result.ok && result.dispatchCertainty == .notSent)
+        #expect(result.message.contains("Review the message list again."))
+        #expect(app.writes == priorWrites && app.archived.isEmpty && result.mailArchiveCounts == nil)
+        if operation == "archive" { #expect(result.message.contains("Messages were already selected.")) }
+
+        app.onHold = {}
+        app.headers[2] = nil
+        #expect(try await !app.execute("archive", keep: 5).ok)
+        #expect(app.writes == priorWrites)
+    }
+
+    @Test func unchangedArchivePassesTheFinalHold() async throws {
+        let app = try SyntheticMail()
+        try #require(await app.execute("prepare", keep: 5).verified)
+        var holds = 0
+        app.onHold = { [unowned app] in
+            #expect(!app.authority.hasUnresolvedWrite)
+            holds += 1
+        }
+        app.onWrite = { #expect(holds == 1) }
+        let result = try await app.execute("archive", keep: 5)
+        #expect(holds == 1)
+        #expect(result.verified && result.dispatchCertainty == .observedEffect)
+        #expect(result.mailArchiveCounts == MailArchiveCounts(archived: 3, kept: 5))
+        #expect(app.writes == [.select(30, [2, 3, 1]), .press(40)])
+    }
+
     @Test func startingANewReadTaskDiscardsTheMailReview() async throws {
         let app = try SyntheticMail()
         let gate = ReadContentGate()

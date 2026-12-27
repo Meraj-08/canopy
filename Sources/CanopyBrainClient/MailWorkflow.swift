@@ -141,10 +141,10 @@ struct MailWorkflow<Handle: Hashable> {
             if !matches(pending.mail.scope) { clear() }
         }
 
-        fileprivate func take() -> ReviewedMail? {
+        fileprivate func take() -> (mail: ReviewedMail, deadline: ContinuousClock.Instant)? {
             defer { clear() }
             guard let pending, ContinuousClock.now < pending.deadline else { return nil }
-            return pending.mail
+            return pending
         }
 
         fileprivate func remember(_ mail: ReviewedMail) {
@@ -165,6 +165,7 @@ struct MailWorkflow<Handle: Hashable> {
     let current: () -> Bool
     let grounded: () -> Bool
     let reviewState: ReviewState
+    let makeHold: (Write, Handle?) -> () -> DesktopResult?
 
     func run(_ action: DesktopAction, grant: UUID, authority: LiveExecutionAuthority, repeated: Bool,
              pace: CursorSpeedPreset, sleep: (Duration) async throws -> Void,
@@ -178,6 +179,11 @@ struct MailWorkflow<Handle: Hashable> {
               let selected = before.selected else {
             return .refused("Unsupported Mail scope. Show one account and a complete, readable message list.")
         }
+        let selectionNotice = selected.isEmpty ? "" : " Messages were already selected."
+        func reviewAgain(_ message: String, refresh: Bool = false) -> DesktopResult {
+            let punctuation = message.hasSuffix(".") ? "" : "."
+            return .refused(message + punctuation + selectionNotice + " Review the message list again.", refresh: refresh)
+        }
         var matches: [Message] = []
         if [.read, .search, .prepare, .archive].contains(request.operation) {
             let scoped = request.operation == .read ? before.messages.filter { selected.contains($0.row) } : before.messages
@@ -188,10 +194,15 @@ struct MailWorkflow<Handle: Hashable> {
         }
         let scope = [request.account, request.mailbox, request.query].map { ActionConfirmation.quoted($0) }
         let detail = "Account \(scope[0]) · Mailbox \(scope[1])"
+        func currentSnapshot() -> Snapshot? {
+            guard current(), grounded(), authority.activeRevision == revision, !Task.isCancelled else { return nil }
+            return snapshot(request)
+        }
+        func matchesReview(_ fresh: Snapshot) -> Bool {
+            before.selection.matches(fresh.selection) && fresh == before
+        }
         func stable() -> Bool {
-            guard current(), grounded(), authority.activeRevision == revision, !Task.isCancelled,
-                  let fresh = snapshot(request) else { return false }
-            return before.selection.matches(fresh.selection) && fresh == before
+            currentSnapshot().map(matchesReview) == true
         }
         let input: Write
         let title, plan, evidence: String
@@ -265,9 +276,11 @@ struct MailWorkflow<Handle: Hashable> {
                 return .refused("Some matching messages have the same header and received date. Review them in Mail.")
             }
             if request.operation == .archive {
-                guard let reviewed else { return .refused("Review the messages before archiving.") }
-                guard reviewed == binding else {
-                    return .refused("Mail messages or settings changed. Review them again before archiving.")
+                guard let reviewed else {
+                    return .refused("Review the messages before archiving." + selectionNotice)
+                }
+                guard reviewed.mail == binding else {
+                    return reviewAgain("Mail messages or settings changed.")
                 }
             }
             guard matches.count > request.keep else {
@@ -312,11 +325,28 @@ struct MailWorkflow<Handle: Hashable> {
         }
         let decision = risk()
         guard case .ask = decision else { return .refused("Mail requires review.") }
+        let menuScope: Handle? = switch request.operation {
+        case .archive: before.list
+        case .favorite: before.sidebar
+        default: nil
+        }
+        let hold = makeHold(input, menuScope)
         var prior: Snapshot?
         var result = await GeneralAction.perform(action, authority: authority, risk: decision, repeated: repeated,
             pace: pace, sleep: sleep, confirm: review(title, plan),
             selectionMatches: stable, selectionReady: selectionReady,
             current: current, recheck: risk, requireVerification: true, grounded: grounded,
+            precommit: {
+                // Geometry and hit-testing can outlast the Mail snapshot.
+                if let refusal = hold() { return refusal }
+                guard let fresh = currentSnapshot(), current(), grounded(), matchesReview(fresh) else {
+                    return .refused("Mail changed. Nothing was sent.", refresh: true)
+                }
+                if let reviewed, request.operation == .archive, .now >= reviewed.deadline {
+                    return .refused("The Mail review expired. Nothing was sent.")
+                }
+                return nil
+            },
             write: { write(input) }, effect: {
                 let after = snapshot(request)
                 defer { prior = after }
@@ -326,6 +356,10 @@ struct MailWorkflow<Handle: Hashable> {
                       verified(after), prior == after else { return .none }
                 return .verified(evidence)
             }, evidence: evidence, timing: timing)
+        if !result.ok, result.dispatchCertainty == .notSent,
+           request.operation == .prepare || request.operation == .archive {
+            return reviewAgain(result.message, refresh: result.retryable)
+        }
         if let prepared, result.ok, result.verified, !result.partialChange,
            result.dispatchCertainty == .observedEffect, authority.activeRevision == revision, !Task.isCancelled {
             reviewState.remember(prepared)

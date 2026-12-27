@@ -56,7 +56,8 @@ struct MailArchiveReportTests {
             default: Issue.record("Unexpected Mail input")
             }
             return .delivered
-        }, selectionReady: { true }, current: { true }, grounded: { true }, reviewState: .init())
+        }, selectionReady: { true }, current: { true }, grounded: { true }, reviewState: .init(),
+           makeHold: { _, _ in { nil } })
         func execute(_ action: DesktopAction) async throws -> DesktopResult {
             let revision = try #require(authority.activeRevision)
             let expiresAt = try #require(action.permit?.expiresAt)
@@ -105,7 +106,7 @@ struct MailArchiveReportTests {
             return authority
         }
         #expect(result.dispatchCertainty == .notSent)
-        #expect(result.message == "Review the messages before archiving.")
+        #expect(result.message == "Review the messages before archiving. Messages were already selected.")
         #expect(result.mailArchiveCounts == nil)
     }
 

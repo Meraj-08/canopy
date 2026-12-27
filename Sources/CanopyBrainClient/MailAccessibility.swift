@@ -222,6 +222,37 @@ struct MailAccessibility {
                      favoriteRows: favorites, favorite: favorite, undo: undo)
     }
 
+    func makeHold(
+        _ input: Workflow.Write, menuScope: AXUIElement?,
+        check: @escaping (AXUIElement, String, [Double], Bool) -> DesktopResult?
+    ) -> () -> DesktopResult? {
+        let targets: [(element: AXUIElement, isList: Bool)]
+        switch input {
+        case .select(let list, _): targets = [(list, true)]
+        case .press(let command):
+            // A closed menu item has no usable hit point. Check its list as well.
+            targets = (menuScope.map { [($0, true)] } ?? []) + [(command, false)]
+        }
+        let observed = targets.map { element, isList in
+            (element: element, role: element.string(kAXRoleAttribute),
+             frame: DesktopActionExecutor.recordedFrame(element), isList: isList)
+        }
+        return {
+            for target in observed {
+                if target.isList {
+                    guard target.frame.count == 4, target.frame.allSatisfy(\.isFinite),
+                          target.frame[2] > 0, target.frame[3] > 0 else {
+                        return .refused("Mail list position is unavailable.", refresh: true)
+                    }
+                }
+                if let refusal = check(target.element, target.role, target.frame, target.isList) {
+                    return refusal
+                }
+            }
+            return nil
+        }
+    }
+
     func write(_ input: Workflow.Write) -> GeneralAction.Delivery {
         switch input {
         case .select(let container, let rows):
