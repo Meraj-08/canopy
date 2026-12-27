@@ -67,10 +67,7 @@ extension LiveSessionController {
     /// observation. Even a retry must still be anchored to this draft and chat.
     func acceptsFollowUp(_ text: String, target: DesktopTarget?, mode: BrainExecutionMode,
                          ordinarySubmission: Bool) -> Bool {
-        guard let review = draft.followUpReview else {
-            // Special routes skip the local query dispatcher.
-            return ordinarySubmission || TaskFollowUp(text) == nil
-        }
+        guard let review = draft.followUpReview else { return true }
         guard ordinarySubmission, canReviewFollowUp, mode == review.mode, mode == activeMode,
               target == review.target, ContinuousClock.now < review.expires,
               let chat = conversations.selectedConversation, chat.id == review.conversationID,

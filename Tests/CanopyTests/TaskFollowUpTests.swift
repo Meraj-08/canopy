@@ -66,6 +66,10 @@ struct TaskFollowUpTests {
         let window = try target(bundle: "com.apple.Notes")
         let live = session(store) { window }
         try add(store, "How can I open Mail?")
+        #expect(live.requiresLocalMemoryReply("Do it"))
+        #expect(live.requiresLocalMemoryReply(followUp))
+        #expect(!live.requiresLocalMemoryReply("Open Mail"))
+        #expect(!live.requiresLocalMemoryReply(archive))
         live.draft.editorText.wrappedValue = "Do it"
         #expect(!PanelDraftGate.submit("Do it", draft: live.draft, isPrivate: false) { live.submitDraft() })
         #expect(live.draft.text == "Open Mail")
