@@ -445,7 +445,7 @@ class TestPreliminaryServerAndPlannerDedupe(VoiceSessionFixture):
             prelim_calls.append(_action.command.raw)
             return True
 
-        async def fake_on_settled(text, _ctx):
+        async def fake_on_settled(text, _ctx, _packets):
             settled_calls.append(text)
             return True
 

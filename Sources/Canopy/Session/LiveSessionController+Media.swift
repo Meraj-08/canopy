@@ -229,6 +229,7 @@ extension LiveSessionController {
                     throw BrainProtocolError.invalidEnvelope(VoiceInputDeviceMonitor.interruptionMessage)
                 }
             }
+            localVoicePause.startRecording()
             isLiveStreaming = true
             statusLine = "Listening · Local \(route.modelTitle) · \(VoiceRoute.revision.prefix(8))"
             voiceWatch?.cancel()
@@ -264,7 +265,10 @@ extension LiveSessionController {
                             self.emergencyStop(reason: "Voice interrupted. Start again or keep typing.")
                             return
                         }
-                        self.lastAudio = .now
+                        let now = ContinuousClock.now
+                        self.observeVoiceLevel(rms, samples: pcm.count / 2, seq: seq, now: now)
+                        guard self.connection === conn, current == self.mediaGeneration else { return }
+                        self.lastAudio = now
                         if self.correctionPhase == .idle,
                            VoiceMeter.detectsSound(rms: Float(rms), previouslyActive: false) {
                             self.responseTiming.speechStarted()

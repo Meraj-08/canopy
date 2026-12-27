@@ -17,7 +17,8 @@ extension LiveSessionController {
 
     /// Called by the socket reader while the ordered event consumer awaits native execution.
     /// A final requires the same command, speech onset and unchanged drawing revision.
-    func receiveStrokeTranscript(command: String, sequence: UInt32, final: String?) {
+    func receiveStrokeTranscript(command: String, sequence: UInt32, final: String?,
+                                 packets: ClosedRange<UInt32>? = nil) {
         guard isLiveStreaming else { return }
         guard let plan = activeDrawing else {
             // The reader records the unwritten command before the ordered consumer
@@ -36,6 +37,7 @@ extension LiveSessionController {
         }
         guard plan.consumeSpeech(sequence) else { return }
         if let edit = StrokeRevisionParser.parse(addressed) {
+            localVoicePause.consumeStrokeSpeech(through: packets?.upperBound)
             reportStrokeRevision(edit, plan.apply(edit))
         } else if handleLiveCorrection(final, mode: activeMode, spoken: true) == .unrecognized {
             _ = handleLiveCorrection("pause", mode: activeMode, spoken: true)

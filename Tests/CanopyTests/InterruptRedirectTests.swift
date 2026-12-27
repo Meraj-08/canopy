@@ -47,7 +47,8 @@ struct InterruptRedirectTests {
         let domain = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
         defer { defaults.removePersistentDomain(forName: domain) }
-        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        let choice = VoiceChoice(defaults: defaults, environment: [:], helper: nil, listMicrophones: { [] })
+        let session = LiveSessionController(defaults: defaults, foreground: { nil }, voiceChoice: choice)
         defer { session.emergencyStop() }
         let gate = LiveExecutionAuthority(mode: .drive)
         try #require(gate.admit { { true } })
@@ -63,6 +64,197 @@ struct InterruptRedirectTests {
         await session.handleServerEvent(try #require(BrainServerEvent.parse(jsonString: raw)))
         try #require(session.showsTaskSteps)
         try await body(session, gate, id)
+    }
+
+    private func listen(_ session: LiveSessionController, at start: ContinuousClock.Instant) {
+        session.requestedVoice = VoiceRoute(selection: UUID(), language: "en")
+        session.isLiveStreaming = true
+        session.micEnabled = true
+        session.lastAudio = start
+    }
+
+    @Test func frozenBrainCannotDelayLocalPause() async throws {
+        try await running { session, gate, id in
+            let now = ContinuousClock.now
+            listen(session, at: now)
+            let queued = try #require(gate.activeRevision)
+            let (blocked, release) = AsyncStream<Void>.makeStream()
+            defer { release.finish() }
+            var requests = 0
+            session.taskView.liveAnswer = LiveAnswer(id: "old", question: "Progress?")
+            for seq in UInt32(1)...3 {
+                session.observeVoiceLevel(0.18, samples: 960, seq: seq,
+                    now: now.advanced(by: .milliseconds(Int(seq) * 40))) { _ in
+                        requests += 1
+                        for await _ in blocked {}
+                    }
+                #expect(gate.isActive == (seq < 3))
+            }
+            #expect(session.correctionPhase == .draining)
+            #expect(session.correctionTimeout != nil)
+            for _ in 0..<20 where requests == 0 { await Task.yield() }
+            #expect(requests == 1)
+            #expect(!gate.beginCommand(revision: queued, expiresAt: Date().timeIntervalSince1970 + 5))
+            #expect(!gate.commitWrite())
+            #expect(gate.allowsLiveAudio)
+            let transport = RecordingEventTransport()
+            let driver = LiveCGEventDriver(transport: transport, stepSleepMs: 0)
+            let target = InputTargetIdentity(bundleID: "com.example.fixture", pid: 1, windowID: 2,
+                windowBounds: CGRect(x: 0, y: 0, width: 300, height: 300))
+            _ = await driver.click(.init(target: target, point: CGPoint(x: 50, y: 50)),
+                                   authority: gate, verifyTarget: { target })
+            #expect(transport.events.isEmpty)
+            await session.handleServerEvent(.liveReply(.init(id: "old", text: "Old", status: .answered)))
+            #expect(session.taskView.liveAnswer == nil)
+            session.completeLiveCorrectionPause(resumeID: id, uncertain: false)
+            await session.handleServerEvent(.liveTranscript(text: "", isFinal: true))
+            await session.handleServerEvent(.voiceFeedback("No words"))
+            #expect(session.pausedTask == id)
+            #expect(session.statusLine.contains("Resume"))
+            await session.handleServerEvent(.liveCorrection("Canopy, actually use Monday"))
+            await session.handleServerEvent(.liveCorrection("Canopy, actually use Monday", packets: 1...2))
+            await session.handleServerEvent(.liveCorrection("Canopy, resume", packets: 1...3))
+            #expect(session.pausedTask == id && session.pendingCorrection == nil)
+            let wire = #"{"type":"live.correction","session":"current","data":{"text":"Canopy, actually use Friday","first_seq":1,"last_seq":3}}"#
+            let final = try #require(BrainServerEvent.parse(jsonString: wire, expectedSession: "current"))
+            await session.handleServerEvent(final)
+            #expect(session.pendingCorrection == "actually use Friday")
+            #expect(!gate.commitWrite())
+            await session.handleServerEvent(.voiceStopped(message: "Stopped"))
+            #expect(session.pausedTask == nil && session.connection == nil)
+        }
+    }
+
+    @Test func voiceRequiresConsentAndSustainedSound() async throws {
+        try await running { session, gate, _ in
+            let start = ContinuousClock.now
+            listen(session, at: start)
+            for i in 1...20 {
+                listen(session, at: start)
+                if i <= 4 { session.micEnabled = false }
+                else if i <= 8 { session.isLiveStreaming = false }
+                else if i <= 12 { session.requestedVoice = nil }
+                let rms = i <= 12 || i.isMultiple(of: 2) ? 0.2 : 0.015
+                session.observeVoiceLevel(rms, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
+            }
+            #expect(gate.isActive && session.correctionPhase == .idle)
+        }
+    }
+
+    @Test func frozenBrainTimesOutFromOnsetWithoutCreatingACheckpoint() async throws {
+        try await running { session, gate, id in
+            let start = ContinuousClock.now - .seconds(6)
+            listen(session, at: start)
+            for i in 1...3 {
+                session.observeVoiceLevel(0.18, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
+            }
+            let timeout = try #require(session.correctionTimeout)
+            await timeout.value
+            #expect(session.statusLine.hasPrefix("Paused."))
+            #expect(!gate.commitWrite() && session.connection == nil)
+            await session.handleServerEvent(.taskPaused(resumeID: id, uncertain: false))
+            #expect(session.pausedTask == nil && !session.isRunning)
+        }
+    }
+
+    @Test func earlierFinalCannotConsumeTheNextLocalPause() async throws {
+        try await running { session, gate, id in
+            let start = ContinuousClock.now
+            listen(session, at: start)
+            let old = BrainServerEvent.liveCorrection("Canopy, actually use Monday", packets: 1...2)
+            for i in 1...6 {
+                session.observeVoiceLevel(i == 3 ? 0 : 0.18, samples: 960, seq: UInt32(i),
+                                          now: start + .milliseconds(i * 40))
+                if i == 4 { await session.handleServerEvent(old) }
+            }
+            try #require(session.correctionPhase == .draining && !gate.commitWrite())
+            session.completeLiveCorrectionPause(resumeID: id, uncertain: false)
+            await session.handleServerEvent(old)
+            await session.handleServerEvent(.liveCorrection("Canopy, resume", packets: 1...2))
+            #expect(session.pausedTask == id && session.pendingCorrection == nil && !gate.commitWrite())
+            await session.handleServerEvent(.liveCorrection("Canopy, actually use Friday", packets: 4...6))
+            #expect(session.pendingCorrection == "actually use Friday")
+        }
+    }
+
+    @Test func earlierBrainPauseStillRequiresNewSpeechToResume() async throws {
+        try await running { session, gate, id in
+            let start = ContinuousClock.now
+            listen(session, at: start)
+            session.observeVoiceLevel(0.16, samples: 960, seq: 1, now: start + .milliseconds(40))
+            await session.handleServerEvent(.taskPausing)
+            await session.handleServerEvent(.taskPaused(resumeID: id, uncertain: false))
+            session.observeVoiceLevel(0.16, samples: 960, seq: 2, now: start + .milliseconds(80))
+            await session.handleServerEvent(.liveCorrection("Canopy, resume", packets: 1...2))
+            #expect(session.correctionPhase == .parked && session.pausedTask == id)
+            #expect(!gate.commitWrite())
+        }
+    }
+
+    @Test func uncertainWriteKeepsWarningAndCannotResumeAfterNoise() async throws {
+        try await running { session, gate, id in
+            let start = ContinuousClock.now
+            listen(session, at: start)
+            try #require(gate.commitWrite())
+            for i in 1...3 {
+                session.observeVoiceLevel(0.18, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
+            }
+            session.completeLiveCorrectionPause(resumeID: id, uncertain: false)
+            let warning = session.statusLine
+            #expect(warning.contains("Check the target"))
+            await session.handleServerEvent(.liveCorrection("Canopy, hello", packets: 1...3))
+            #expect(session.statusLine == warning)
+            #expect(session.pausedTask == nil && !gate.commitWrite())
+            _ = session.sendCommand("Resume", mode: .drive)
+            #expect(!session.isRunning && !gate.commitWrite())
+        }
+    }
+
+    @Test func falseAlarmStillRequiresResumeReview() async throws {
+        try await running { session, gate, id in
+            let start = ContinuousClock.now
+            listen(session, at: start)
+            for seq in UInt32(1)...3 {
+                session.observeVoiceLevel(0.16, samples: 960, seq: seq, now: start + .milliseconds(Int(seq) * 40))
+            }
+            session.completeLiveCorrectionPause(resumeID: id, uncertain: false)
+            await session.handleServerEvent(.voiceFeedback("Please repeat"))
+            try #require(session.pausedTask == id)
+            var aged = DrivePause()
+            aged.hold(id, now: start - .seconds(301))
+            session.drivePause = aged
+            session.observeVoiceLevel(0.22, samples: 960, seq: 4, now: start + .milliseconds(160))
+            await session.handleServerEvent(.liveCorrection("Canopy, resume", packets: 4...4))
+            #expect(session.drivePause.reviewing)
+            #expect(!gate.isActive && !session.isRunning)
+        }
+    }
+
+    @Test func debounceSurvivesQuickResumeAndTracksAmbientSound() {
+        var detector = LocalVoicePause()
+        let start = ContinuousClock.now
+        for i in 1...30 {
+            let hit = detector.observe(0.14, samples: 960, seq: UInt32(i), running: i > 20,
+                                       now: start + .milliseconds(i * 40))
+            #expect(!hit)
+        }
+        detector.startRecording()
+        for i in 1...3 {
+            let hit = detector.observe(0.14, samples: 960, seq: UInt32(i), running: true,
+                                       now: start + .milliseconds(1200 + i * 40))
+            #expect(hit == (i == 3))
+        }
+        detector.startRecording()
+        for i in 1...3 {
+            let hit = detector.observe(0.14, samples: 960, seq: UInt32(i), running: true,
+                                       now: start + .milliseconds(1320 + i * 40))
+            #expect(!hit)
+        }
+        for i in 4...6 {
+            let hit = detector.observe(0.22, samples: 960, seq: UInt32(i), running: true,
+                                       now: start + .milliseconds(2700 + i * 40))
+            #expect(hit == (i == 6))
+        }
     }
 
     @Test func typedRedirectFencesWritesAndStagesOnlyTheLastChange() async throws {
