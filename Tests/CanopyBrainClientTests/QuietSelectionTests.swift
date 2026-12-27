@@ -289,6 +289,44 @@ struct QuietSelectionTests {
         return try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8))
     }
 
+    @Test func retryAfterUnreadableSelectionNeedsFreshCommandAndGrant() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "retry-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let broker = try ExecutionBroker(directory: dir)
+        guard case .accepted(let grant) = try broker.admit(caller: "test", request: "r", body: "select") else {
+            Issue.record("Expected grant")
+            return
+        }
+        func send(_ id: String, _ selection: [String]?, keys: String = "return", general: Bool = true) throws {
+            let action = try decodeAction(id: id, kind: "press", keys: keys)
+            _ = try broker.consumeDesktopAction(grant, action: action, sessionID: "s",
+                                                 sourceBundle: "finder", selection: selection, general: general)
+        }
+        try send("first", nil)
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("busy", ["Trip"]) }
+        broker.returned(grant, result: .refused("Read again", refresh: true))
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("first", ["Trip"]) }
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("legacy", ["Trip"], general: false) }
+        try send("second", ["Trip"])
+        broker.returned(grant, result: .refused("Read again", refresh: true))
+        try send("recovered", ["Lab"])
+        broker.returned(grant, result: .refused("Read again", refresh: true))
+        try send("final", ["Trip"])
+        broker.returned(grant, result: .dispatched("Sent", changed: false))
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("third", ["Trip"]) }
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("fourth", ["Lab"]) }
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("fifth", ["Other"]) }
+        try send("decline", nil, keys: "tab")
+        broker.returned(grant, result: .refused("Declined"))
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("declined", ["Trip"], keys: "tab") }
+
+        // A fresh ID and an eligible retry still need a live grant.
+        try send("pending", nil, keys: "down")
+        broker.returned(grant, result: .refused("Read again", refresh: true))
+        broker.finish(grant)
+        #expect(throws: ExecutionBroker.Failure.revoked) { try send("expired", ["Trip"], keys: "down") }
+    }
+
     @Test func selectionIsIncludedInBrokerRepeatIdentity() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "sel-broker-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
