@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import errno
+import signal
 import socket
 import ssl
 import struct
@@ -200,6 +201,78 @@ class PlanProxyTests(unittest.IsolatedAsyncioTestCase):
             child.kill.assert_called_once()
             child.wait.assert_awaited_once()
             self.assertFalse(server.active)
+
+    async def test_stop_signals_once_while_child_exit_is_pending(self):
+        for new_session in (False, True):
+            with self.subTest(new_session=new_session):
+                waiting, exited = asyncio.Event(), asyncio.Event()
+                child = Mock(pid=12345, returncode=None, stdin=None, stderr=None)
+
+                async def wait():
+                    waiting.set()
+                    await exited.wait()
+                    child.returncode = -signal.SIGKILL
+                    return child.returncode
+
+                child.wait = wait
+                group = child.pid if new_session else child.pid - 1
+                with patch("os.getpgid", return_value=group), patch("os.killpg") as killpg:
+                    async with proxy.PlanProxy() as server:
+                        with patch.object(asyncio, "create_subprocess_exec", return_value=child):
+                            await server.spawn("fixture", start_new_session=new_session)
+                        transport = codex.SubprocessCodexTransport(child, server)
+                        transport.kill()
+                        # Stop must signal immediately, before the shutdown task runs.
+                        sent, unused = (killpg, child.kill) if new_session else (child.kill, killpg)
+                        try:
+                            self.assertEqual(sent.call_count, 1)
+                            closing = asyncio.create_task(server.aclose())
+                            await asyncio.wait_for(waiting.wait(), 2)
+                            closing.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await closing
+                            transport.kill()
+                            self.assertIsNone(child.returncode)
+                            self.assertTrue(server._server.is_serving())
+                            self.assertTrue(server._ipv6.is_serving())
+                        finally:
+                            exited.set()
+                        await transport.aclose()
+                        self.assertEqual(child.returncode, -signal.SIGKILL)
+                        unused.assert_not_called()
+                        if new_session:
+                            killpg.assert_called_once_with(child.pid, signal.SIGKILL)
+                        else:
+                            child.kill.assert_called_once_with()
+
+    async def test_stop_at_graceful_close_timeout_does_not_signal_again(self):
+        async with proxy.PlanProxy() as server:
+            child = Mock(returncode=None, stdin=None, stderr=None)
+            with patch.object(asyncio, "create_subprocess_exec", return_value=child):
+                await server.spawn("fixture")
+            transport = codex.SubprocessCodexTransport(child, server)
+
+            async def wait():
+                if server.active:
+                    transport.kill()
+                    raise asyncio.TimeoutError
+                child.returncode = -signal.SIGKILL
+                return child.returncode
+
+            child.wait = wait
+            await transport.aclose()
+            child.terminate.assert_not_called()
+            child.kill.assert_called_once_with()
+            self.assertEqual(child.returncode, -signal.SIGKILL)
+
+    async def test_close_preserves_child_exit_status(self):
+        async with proxy.PlanProxy() as server:
+            child = await server.spawn(sys.executable, "-c", "raise SystemExit(7)")
+            self.assertEqual(await asyncio.wait_for(child.wait(), 5), 7)
+            with patch.object(child, "kill") as kill:
+                await server.aclose()
+                kill.assert_not_called()
+            self.assertEqual(child.returncode, 7)
 
     async def test_refusal_reaps_idle_child_without_another_request(self):
         async with proxy.PlanProxy() as server:

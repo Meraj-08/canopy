@@ -34,7 +34,6 @@ import json
 import math
 import os
 import platform
-import signal
 import sys
 import tempfile
 import time
@@ -47,7 +46,7 @@ from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from . import codex_inventory
-from .plan_proxy import PlanProxy
+from .plan_proxy import PlanProxy, kill_process_group
 from .provider_routes import Billing, Capability, Identity, ModelOffer, RouteEvidence
 
 from .codex_profile import Profile, checked_binary, profile_is_private
@@ -697,22 +696,6 @@ def _real_home(base_env: Mapping[str, str] | None = None) -> str:
     return os.path.realpath(raw)
 
 
-def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
-    try:
-        pgid = os.getpgid(proc.pid)
-        if pgid == proc.pid:
-            os.killpg(pgid, signal.SIGKILL)
-            return
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-    try:
-        proc.kill()
-    except ProcessLookupError:
-        pass
-
-
 class SubprocessCodexTransport:
     """Async subprocess stdio transport for ``codex app-server --listen stdio://``."""
 
@@ -805,7 +788,8 @@ class SubprocessCodexTransport:
     def kill(self) -> None:
         if isinstance(self._proxy, PlanProxy):
             self._proxy.abort()
-        _kill_process_group(self._proc)
+        else:
+            kill_process_group(self._proc)
 
     async def send_line(self, line: str) -> None:
         if self._proxy is not None and not self._proxy.active:
@@ -870,6 +854,9 @@ class SubprocessCodexTransport:
         try:
             await within(0.4, self._proc.wait())
         except asyncio.TimeoutError:
+            if self._proxy is not None and not self._proxy.active:
+                # Stop or refusal won the race. aclose() joins proxy shutdown.
+                return
             try:
                 self._proc.terminate()
             except ProcessLookupError:
@@ -877,7 +864,7 @@ class SubprocessCodexTransport:
             try:
                 await within(0.6, self._proc.wait())
             except asyncio.TimeoutError:
-                _kill_process_group(self._proc)
+                self.kill()
                 await self._proc.wait()
 
 
@@ -1776,7 +1763,7 @@ class CodexSubscriptionAdapter:
         try:
             code = await within(timeout_s, proc.wait())
         except BaseException:
-            _kill_process_group(proc)
+            kill_process_group(proc)
             await finish_cleanup(proc.wait())
             raise
         return code == 0 and not os.path.lexists(workdir.codex_home / "auth.json")
