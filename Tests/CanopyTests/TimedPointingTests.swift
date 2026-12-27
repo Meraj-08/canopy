@@ -9,12 +9,87 @@ struct TimedPointingTests {
     private let first = VoicePointer(point: CGPoint(x: 15, y: 22), display: 1, window: 2, pid: 3)
     private let second = VoicePointer(point: CGPoint(x: 90, y: 33), display: 4, window: 5, pid: 6)
 
+    @Test(arguments: [false, true])
+    func slowIdentificationCannotCreateAnInCueSample(moved: Bool) {
+        let session = VoiceSession()
+        var time = 0.050
+        var position = first
+        session.identifyPointer = { _ in
+            time = 0.110
+            if moved { position = second }
+            return nil
+        }
+        let sample = session.currentPointer(read: { position }, now: { time })
+        #expect(sample.time == 0.050)
+        #expect(sample.pointer == (moved ? nil : first))
+        var recording = VoiceTake(id: UUID(), baseline: first, at: 0)
+        recording.sample(sample.pointer, at: sample.time)
+        recording.sample(position, at: 0.160)
+        let cue = VoiceSegment(text: "that", start: 0.070, end: 0.150)
+        recording.revise("click that", origin: 0, segments: [cue])
+        #expect(recording.pointer(during: cue) == nil)
+    }
+
     private func take() -> VoiceTake {
         var take = VoiceTake(id: UUID(), baseline: first, at: 100)
         for index in 1...20 {
             take.sample(index < 8 ? first : second, at: 100 + Double(index) / 20)
         }
         return take
+    }
+
+    @Test func submissionNeverFallsBackToAnUnboundClick() throws {
+        for text in ["click that", "इसको क्लिक करो", "isko click karo"] {
+            let draft = GoalDraft()
+            var recording = take()
+            recording.revise(text, origin: 100, segments: [.init(text: text, start: 0.1, end: 0.2)])
+            draft.reviewShortcut(text, take: recording)
+            #expect(draft.spokenRequest?.points?.first?.point == first.point)
+            _ = draft.voiceHints.current(at: .now + .seconds(61))
+            #expect(draft.spokenRequest != nil && draft.spokenRequest?.points == nil)
+            draft.editorText.wrappedValue = ""
+            draft.editorText.wrappedValue = text
+            #expect(draft.spokenRequest == nil)
+            draft.text = ""
+            recording.revise(text, origin: nil, segments: [])
+            draft.reviewShortcut(text, take: recording)
+            #expect(draft.spokenRequest != nil && draft.spokenRequest?.points == nil)
+        }
+    }
+
+    @Test func realSubmissionRefusesMissingTimingAndStopClearsDraftEvidence() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let session = LiveSessionController(defaults: defaults, foreground: { nil })
+        session.activeMode = .guide
+        session.setHUDVisible(true)
+        var recording = take()
+        recording.revise("click that", origin: nil, segments: [])
+        session.draft.reviewShortcut("click that", take: recording)
+        #expect(!session.submitDraft())
+        #expect(session.draft.notice == LiveSessionController.pointAgain)
+        #expect(!session.isRunning && session.currentTurn == nil)
+        session.draft.text = ""
+        recording.revise("click that", origin: 100, segments: [.init(text: "that", start: 0.1, end: 0.2)])
+        session.draft.reviewShortcut("click that", take: recording)
+        session.pendingSpokenPoints = try #require(session.draft.spokenRequest?.points)
+        session.emergencyStop()
+        #expect(session.pendingSpokenPoints == nil && session.draft.voiceHint == nil)
+    }
+
+    @Test func orderedMovesAndPreviousAppAlias() {
+        for (start, end) in [("move this", "here"), ("इसको", "यहाँ रख दो"), ("isko", "yahan move karo")] {
+            let text = start + " " + end
+            var recording = take()
+            recording.revise(text, origin: 100, segments: [
+                .init(text: start, start: 0.1, end: 0.2), .init(text: end, start: 0.6, end: 0.7)])
+            let draft = GoalDraft()
+            draft.reviewShortcut(text, take: recording)
+            #expect(draft.spokenRequest?.points?.map(\.point) == [first.point, second.point])
+        }
+        #expect(SpokenRequest(text: "इसको", hint: nil) == nil)
+        #expect(SpokenRequest(text: "don't click that", hint: nil) == nil)
     }
 
     @Test func zeroOffsetWithDelayedSampling() {
