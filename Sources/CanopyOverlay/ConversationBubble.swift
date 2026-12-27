@@ -1,0 +1,96 @@
+import AppKit
+import SwiftUI
+
+/// A compact preview within the existing companion panel. Keep the text and
+/// scroll identity stable while the producer replaces its snapshot.
+package struct ConversationBubble: View {
+    package let text: String
+    package let maximumSize: CGSize
+    package let isStreaming: Bool
+    package let open: () -> Void
+    package let dismiss: () -> Void
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    package init(text: String, maximumSize: CGSize, isStreaming: Bool = false,
+                 open: @escaping () -> Void, dismiss: @escaping () -> Void) {
+        self.text = text
+        self.maximumSize = maximumSize
+        self.isStreaming = isStreaming
+        self.open = open
+        self.dismiss = dismiss
+    }
+
+    package var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 13)
+        ConversationBubbleLayout(maximumSize: maximumSize) {
+            VStack(alignment: .leading, spacing: 2) {
+                ViewThatFits(in: .vertical) {
+                    reply.fixedSize(horizontal: false, vertical: true)
+                    ScrollView(.vertical) {
+                        reply.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .defaultScrollAnchor(isStreaming ? .bottom : .top)
+                }
+                HStack(spacing: 4) {
+                    Button(action: open) {
+                        Image(systemName: "arrow.up.right")
+                            .frame(width: 28, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Open Canopy")
+                    .help("Open Canopy")
+                    Spacer(minLength: 0)
+                    Button(action: dismiss) {
+                        Image(systemName: "xmark")
+                            .frame(width: 28, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Dismiss reply")
+                    .help("Dismiss reply")
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.plain)
+                .layoutPriority(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+        }
+        .background {
+            if reduceTransparency || contrast == .increased {
+                shape.fill(Color(nsColor: .windowBackgroundColor))
+            } else {
+                shape.fill(.regularMaterial)
+            }
+        }
+        .overlay { shape.strokeBorder(.primary.opacity(0.16)).allowsHitTesting(false) }
+        .clipShape(shape)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Canopy reply")
+    }
+
+    private var reply: some View {
+        Text(verbatim: text)
+            .font(.callout)
+            .foregroundStyle(.primary)
+    }
+}
+
+/// Measure the wrapped text at the available width. Pass the capped height
+/// back to ViewThatFits so only a reply that needs it gets a scroll view.
+private struct ConversationBubbleLayout: Layout {
+    let maximumSize: CGSize
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let body = subviews.first else { return .zero }
+        let idealWidth = max(112, body.sizeThatFits(.unspecified).width)
+        let width = min(idealWidth, proposal.width ?? maximumSize.width, maximumSize.width)
+        let size = body.sizeThatFits(ProposedViewSize(width: width, height: nil))
+        return CGSize(width: width, height: min(size.height, maximumSize.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+    }
+}

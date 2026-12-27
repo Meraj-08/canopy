@@ -12,9 +12,14 @@ final class GoalDraft: ObservableObject {
     @Published var voice = MascotExpression.VoiceActivity.idle
     private(set) var revision = UUID()
     private var typedRevision: UUID?
+    private var followUpEditRevision: UUID?
+    var followUpReview: TaskFollowUpReview?
+    var needsFollowUpWindow = false
     @Published var text = "" {
         didSet {
             revision = UUID()
+            needsFollowUpWindow = false
+            if text.isEmpty { followUpReview = nil }
             if openLookup != nil {
                 openLookup?.cancel()
                 openLookup = nil
@@ -55,6 +60,29 @@ final class GoalDraft: ObservableObject {
         return false
     }
 
+    /// The introduction borrows the composer synchronously. Its request must
+    /// neither consume the panel review nor renew it when the draft returns.
+    func withIntroductionRequest(_ request: String, perform: () -> Bool) -> Bool {
+        let original = text
+        let review = followUpReview
+        let reviewNotice = notice
+        let wasEditing = editedFollowUp
+        defer {
+            text = original
+            followUpReview = review
+            if review != nil { notice = reviewNotice }
+            if wasEditing { followUpEditRevision = revision }
+        }
+        followUpReview = nil
+        text = request
+        return perform()
+    }
+
+    func loadTranscript(_ transcript: String) {
+        load(transcript, voiceDerived: true)
+        pendingTranscript = nil
+    }
+
     func resetVoiceReview() {
         pendingTranscript = nil
         reviewingVoice = false
@@ -67,6 +95,8 @@ final class GoalDraft: ObservableObject {
             guard value != self.text else { return }
             let typed = self.text.isEmpty || self.isTypedSubmission(self.text)
             self.text = value
+            // An edit can revise a proposal but never makes a generated goal typed.
+            if self.followUpReview != nil { self.followUpEditRevision = self.revision }
             if value.isEmpty {
                 self.reviewingVoice = false
             } else if typed && !self.reviewingVoice && self.pendingTranscript == nil {
@@ -75,11 +105,16 @@ final class GoalDraft: ObservableObject {
         })
     }
 
+    var editedFollowUp: Bool {
+        followUpReview != nil && followUpEditRevision == revision && !reviewingVoice && pendingTranscript == nil
+    }
+
     func isTypedSubmission(_ request: String) -> Bool {
         typedRevision == revision && !reviewingVoice && pendingTranscript == nil && text == request
     }
 
     func load(_ source: String, voiceDerived: Bool = false) {
+        followUpReview = nil
         reviewingVoice = voiceDerived
         text = source
         notice = "Review the goal and mode before submitting. Nothing has been sent."
@@ -89,6 +124,23 @@ final class GoalDraft: ObservableObject {
         // Even if Launch Services delivers a stale registration, never interpret
         // the URL as a command, a prompt, a mode change or a window identifier.
         notice = "Canopy doesn’t accept commands from links."
+    }
+}
+
+@MainActor
+enum WorkspaceDraftGate {
+    static func submit(_ session: LiveSessionController, destination: UUID?, openAssistant: (() -> Void)?) -> Bool {
+        let draft = session.draft
+        guard session.canSubmitDraft, draft.pendingTranscript == nil,
+              draft.readyToSubmit(isPrivate: session.conversations.isPrivate) else { return false }
+        // Only a focus request from this submission may open the nonactivating
+        // panel. Keep the same typed draft and wait for an explicit panel submit.
+        draft.needsFollowUpWindow = false
+        if session.submitDraft(destination: destination) { return true }
+        if draft.needsFollowUpWindow || session.taskView.blocker != nil {
+            openAssistant?()
+        }
+        return false
     }
 }
 
@@ -351,15 +403,9 @@ private struct ConversationWorkspace: View {
     }
 
     private func submitGoal(destination: UUID? = nil) {
-        guard session.canSubmitDraft, !capturing, draft.pendingTranscript == nil,
-              draft.readyToSubmit(isPrivate: store.isPrivate) else { return }
-        if session.submitDraft(destination: destination) {
-            presentation.voiceOpen = false
-            jumpToEntry(session.activeEntryID)
-        } else if session.taskView.blocker != nil {
-            // Pip's panel shows what stands in the way. The text stays in the field.
-            openAssistant?()
-        }
+        guard !capturing, WorkspaceDraftGate.submit(session, destination: destination, openAssistant: openAssistant) else { return }
+        presentation.voiceOpen = false
+        jumpToEntry(session.activeEntryID)
     }
 
     private func stageDraft(_ text: String) {
@@ -490,6 +536,9 @@ private struct WorkspaceComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if session.modelSwitchOffer != nil {
+                ModelSwitchReviewView(session: session)
+            }
             if let transcript = draft.pendingTranscript {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Review transcript").font(.headline)
@@ -664,14 +713,14 @@ private struct WorkspaceComposer: View {
                             submitGoal(route.id)
                         }
                     }
-                }.disabled(!session.canSubmitDraft || capturing)
+                }.disabled(!session.canSubmitDraft || capturing || draft.followUpReview != nil)
             }
             if !session.queueDestinations.isEmpty {
                 Menu("Queue draft in background") {
                     ForEach(session.queueDestinations) { route in
                         Button(route.target.bundle) { session.queueDraft(route.id) }
                     }
-                }.disabled(!session.canSubmitDraft || capturing)
+                }.disabled(!session.canSubmitDraft || capturing || draft.followUpReview != nil)
                 if session.backgroundSchedule.steps.last?.literal != nil && draft.text.isEmpty {
                     Menu("Repeat verified text in…") {
                         ForEach(session.queueDestinations) { route in
@@ -766,9 +815,7 @@ private struct WorkspaceComposer: View {
     }
 
     private func useTranscript(_ text: String) {
-        draft.load(text)
-        draft.pendingTranscript = nil
-        draft.reviewingVoice = true
+        draft.loadTranscript(text)
         presentation.voiceOpen = false
         focused.wrappedValue = true
     }

@@ -72,7 +72,7 @@ from .protocol import (
     verify_owner_proof,
 )
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
-                        parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
+                        validate_subscription_chain)
 from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
 from .recovery import local_question, planner_answer
 from .instant_shortcuts import browser_request
@@ -1103,6 +1103,9 @@ class BrainSession:
             value = cmd.args.get("value") or cmd.args.get("text") or cmd.args.get("markdown") or ""
             if self.privacy.scrub_area(value)[1]:
                 return dict(ok=False, status="blocked", reason="Pip withheld private text.")
+            if cmd.kind in (CommandKind.SAY, CommandKind.ANSWER) and (
+                    self.privacy.scrub_request(value)[1] or PromptInjectionGuard().quarantine(value)[1]):
+                return dict(ok=False, status="blocked", reason="Pip withheld an unsafe answer.")
         scroll_target, scroll_scope = self._scroll_target(), self.scope_id
         if not cmd.is_read_only:
             self.scroll_memory = ScrollFollowupMemory()
@@ -2072,7 +2075,9 @@ class BrainSession:
             windowless = (self.mode == ExecutionMode.DRY_RUN
                           and not (self.target_app or self.active_app or self.elements or self.screen_authorized
                                    or self.latest_frame_jpeg or notes))
-            reply = (commands[0] if len(commands) == 1 and commands[0].kind in
+            only_reply = len(commands) == 1 or (windowless and len(commands) == 2
+                                                and commands[1].kind == CommandKind.DONE)
+            reply = (commands[0] if only_reply and commands[0].kind in
                      (CommandKind.SAY, CommandKind.ANSWER) and commands[0].element_ref is None
                      and "x" not in commands[0].args else None)
             words = (reply.args.get("text") or reply.args.get("markdown", "")) if reply else ""
@@ -2439,8 +2444,8 @@ class CanopyBrainServer:
                         and all(c in requested for c in ("task.started", APP_NOTES_CAPABILITY))):
                     reply["capabilities"].append(APP_NOTES_CAPABILITY)
                 if (not local_planning and len(self.owner_token) >= 32 and self.host in LOOPBACK_HOSTS
-                        and isinstance(requested, list) and "planner.model.switch" in requested):
-                    reply["capabilities"].append("planner.model.switch")
+                        and isinstance(requested, list) and "planner.model.active" in requested):
+                    reply["capabilities"].append("planner.model.active")
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
                         and all(c in requested for c in ("task.started", "capture.invalidation", VISION_CAPABILITY))
                         and integration_mode == "canopy_uses_planner"):
@@ -2528,15 +2533,12 @@ class CanopyBrainServer:
         accept_screen_gen: int | None = None
         # The one announced later picture whose bytes have not arrived yet.
         later_frame: dict[str, Any] | None = None
-        switch_enabled = False
         hints_enabled = False
         text_only_hints = False
         hints: RealtimeHintsController | None = None
         hint_job: asyncio.Task[None] | None = None
         # Unlike permit metadata, this belongs only to the last complete AX observation.
         screen_binding: tuple[str, str, int, int] | None = None
-        pending_model: tuple[str, list[ProviderSpec], bool] | None = None
-        idle_switch: asyncio.Task | None = None
         last_active_model: str | None = None
 
         async def emit(kind: str, data: dict[str, Any]) -> None:
@@ -2686,78 +2688,11 @@ class CanopyBrainServer:
             else:
                 hint_job = asyncio.create_task(setup_hints(controller))
 
-        async def switch_result(request_id: str, status: str, **data: str) -> None:
-            await emit("planner.model.switch.result", {"request_id": request_id, "status": status, **data})
-
-        async def apply_model_switch() -> None:
-            nonlocal pending_model
-            if session.action_vision and asyncio.current_task() is session.action_vision.worker:
-                return  # The next planning turn owns any queued model switch.
-            if idle_switch and idle_switch is not asyncio.current_task() and not idle_switch.done():
-                await asyncio.shield(idle_switch)
-                return
-            if pending_model is None:
-                return
-            request_id, specs, managed_billing = pending_model
-            try:
-                await SubscriptionPlannerAdapter(specs[0]).probe(managed_billing=managed_billing)
-                if session.stopped or session.egress.local_only_mode:
-                    raise SubscriptionError("privacy_blocked", "Session disallows subscription access.")
-                session.router.select_subscription(specs, managed_billing=managed_billing)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                code = exc.code if isinstance(exc, SubscriptionError) else "unavailable"
-                await switch_result(request_id, "failed", code=code)
-            else:
-                await switch_result(request_id, "applied", provider=specs[0].full_name)
-            finally:
-                pending_model = None
-
         async def planner_active(provider: str) -> None:
             nonlocal last_active_model
             if provider != last_active_model:
                 await emit("planner.model.active", {"provider": provider})
                 last_active_model = provider
-
-        async def request_model_switch(env: Envelope) -> None:
-            nonlocal idle_switch, pending_model
-            try:
-                request_id = str(uuid.UUID(env.data.get("request_id", "")))
-            except (AttributeError, TypeError, ValueError):
-                await emit("error", {"code": "bad_model_switch", "message": "Invalid model switch request."})
-                return
-            if not switch_enabled or env.session != session.session_id:
-                await switch_result(request_id, "failed", code="unauthorized")
-                return
-            if (env.data.get("subscription_allow_cloud") is not True or session.stopped
-                    or session.egress.local_only_mode):
-                await switch_result(request_id, "failed", code="privacy_blocked")
-                return
-            if pending_model is not None:
-                await switch_result(request_id, "failed", code="busy")
-                return
-            primary = env.data.get("provider")
-            fallback = env.data.get("fallback_provider")
-            raw_specs = [primary] if fallback is None else [primary, fallback]
-            try:
-                if any(
-                    not isinstance(spec, str) or "," in spec or len(spec) > 256
-                    or any(ord(c) < 32 for c in spec)
-                    for spec in raw_specs
-                ):
-                    raise ValueError
-                specs = [parse_provider_spec(spec) for spec in raw_specs]
-                if (any(spec.vendor not in SUBSCRIPTION_ROUTES for spec in specs)
-                        or len(set(specs)) != len(specs)):
-                    raise ValueError
-            except ValueError:
-                await switch_result(request_id, "failed", code="unsupported")
-                return
-            await switch_result(request_id, "pending")
-            pending_model = (request_id, specs, env.data.get("allow_provider_managed_billing") is True)
-            if worker is None or worker.done():
-                idle_switch = asyncio.create_task(apply_model_switch())
 
         async def progress(task):
             await emit("task.progress", dict(id=task.resume_id, steps=task.steps))
@@ -2824,11 +2759,9 @@ class CanopyBrainServer:
             except Exception:
                 # Avoid leaking provider error bodies, credentials or raw desktop text.
                 if not task_events:
-                    await apply_model_switch()
                     await emit("error", {"code": "task_failed", "message": "Planning or dispatch failed"})
                     return
                 outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
-            await apply_model_switch()
             await report_result(outcome)
 
         # A new utterance can arrive while the terminal sends are suspended.
@@ -2850,7 +2783,7 @@ class CanopyBrainServer:
                     task.reply_revision = None
                     task.reply_warning = ""
 
-        async def report_result(outcome: dict, *, dictation: bool = False) -> None:
+        async def report_result(outcome: dict) -> None:
             nonlocal finishing, unreported_spend
             if (session.voice_v1 and session.mic_authorized and not correction_paused
                     and not session.pending_effect and session.review is None
@@ -2876,8 +2809,6 @@ class CanopyBrainServer:
                     await emit("budget.update", report)
                 revalidate_reply(outcome, final=True)
                 await emit("task.updated", outcome)
-                if dictation:
-                    await apply_model_switch()
                 if not budget_first:
                     unreported_spend = False
                     await emit("budget.update", session.budget.report())
@@ -2919,7 +2850,7 @@ class CanopyBrainServer:
                 "commands_verified": int(status == "verified"),
                 "summary": ("Dictation inserted." if status == "verified"
                             else result.get("reason") or "Dictation was not inserted."),
-            }}, dictation=True)
+            }})
 
         async def observe_target(editor=False, *, query_id=None, **query) -> bool:
             # Reserve the worker during capture without blocking the socket reader.
@@ -3079,8 +3010,6 @@ class CanopyBrainServer:
             session.close_local_planner()
             if session.live_bridge:
                 session.live_bridge.revoke("paused")
-            if idle_switch and not idle_switch.done():
-                idle_switch.cancel()
             task = next(reversed(session.tasks.values()), None)
             # A command-tagged result may already be in the dispatch future
             # while its worker is waiting for the next event-loop turn.
@@ -3174,12 +3103,9 @@ class CanopyBrainServer:
             return True
 
         async def interrupt() -> None:
-            model = pending_model
             if pending := cancel_worker():
                 await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
                 await asyncio.gather(pending, return_exceptions=True)
-                if model is not None and pending_model is None:
-                    await switch_result(model[0], "failed", code="cancelled")
 
         async def correction_interrupt() -> None:
             if stroke_command is not None:
@@ -3222,7 +3148,7 @@ class CanopyBrainServer:
             # command. Only an idle session that may act can start one early.
             if (stroke_command is not None or correction_paused or not session.mic_authorized
                     or session.stopped or current_lesson or session.review is not None
-                    or session.pending_effect or pending_model is not None
+                    or session.pending_effect
                     or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
                     or (worker and not worker.done())):
                 return False
@@ -3254,7 +3180,7 @@ class CanopyBrainServer:
             nonlocal early_step
             if (stroke_command is not None or correction_paused or not session.mic_authorized
                     or session.stopped or current_lesson
-                    or session.review is not None or session.pending_effect or pending_model is not None
+                    or session.review is not None or session.pending_effect
                     or session.mode not in (ExecutionMode.DRIVE, ExecutionMode.BACKGROUND)
                     or (worker and not worker.done())):
                 return False
@@ -3467,15 +3393,12 @@ class CanopyBrainServer:
             await emit("error", {"code": "bad_revocations", "message": "Reconnect to retry revoking paused tasks."})
 
         async def shutdown(reason: str, *, written_reply: str | None = None, revoke: str | None = None) -> None:
-            nonlocal voice, pending_model, current_lesson, checkpoint_on_disconnect
+            nonlocal voice, current_lesson, checkpoint_on_disconnect
             checkpoint_on_disconnect = reason == "disconnect" and not correction_paused and not session.scoped_background
             if reason != "disconnect" or session.scoped_background:
                 for task in session.tasks.values():
                     task.resumable = False
             current_lesson = None
-            model, pending_model = pending_model, None
-            if idle_switch and not idle_switch.done():
-                idle_switch.cancel()
             # No yield until input, review, planning and transcription are revoked.
             session.mic_authorized = False
             session.scroll_memory = ScrollFollowupMemory()
@@ -3519,14 +3442,10 @@ class CanopyBrainServer:
                 jobs.add(pause_job)
             if pending:
                 jobs.add(pending)
-            if idle_switch and not idle_switch.done():
-                jobs.add(idle_switch)
             try:
                 if not revoked:
                     await revocation_error()
                     return
-                if model and reason != "disconnect":
-                    await switch_result(model[0], "failed", code="cancelled")
                 if live_stop:
                     if interrupted_task:
                         await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
@@ -3628,13 +3547,11 @@ class CanopyBrainServer:
                     route_required = isinstance(requested, list) and "voice.route.v1" in requested
                     if route_required:
                         session.mic_authorized = False
-                    switch_enabled = "planner.model.switch" in reply["capabilities"]
                     hints_enabled = HINTS_CAPABILITY in reply["capabilities"]
                     text_only_hints = TEXT_HINT_CAPABILITY in reply["capabilities"]
                     if "budget.reserve.v1" in reply["capabilities"]:
                         session.budget.record_spend = record_spend
-                    if switch_enabled:
-                        session.router.before_planner_turn = apply_model_switch
+                    if "planner.model.active" in reply["capabilities"]:
                         session.router.on_planner_success = planner_active
                     await emit("session.created", reply)
                     continue
@@ -3703,10 +3620,10 @@ class CanopyBrainServer:
                     if self.owner_token and env.session == session.session_id and not current_lesson and not env.data:
                         pause_for_correction()
                     continue
-                if voice and env.type in ("input.text.append", "task.resume", "undo.request", "planner.model.switch",
+                if voice and env.type in ("input.text.append", "task.resume", "undo.request",
                                           "observation.held", "ax.invalidated"):
                     voice.supersede()
-                    if preparation and env.type in ("planner.model.switch", "ax.invalidated"):
+                    if preparation and env.type == "ax.invalidated":
                         await interrupt()
                 # A shared AX-only voice reply is not yet an observation. Keep it
                 # out of session state until the Mac has rechecked the window.
@@ -3751,7 +3668,12 @@ class CanopyBrainServer:
                         # One slot. A newer announcement replaces a picture that never came.
                         later_frame = env.data
                 elif env.type == "planner.model.switch":
-                    await request_model_switch(env)
+                    # Legacy clients must reconnect. A socket owns observations,
+                    # pending effects, permits and planner feedback for one route.
+                    await shutdown("model_change")
+                    await emit("error", {"code": "reconnect_required",
+                                         "message": "Start a new session to change models."})
+                    return
                 elif env.type == "confirm.reply":
                     if (env.session != session.session_id or not session.review
                             or not session.review.resolve(env)):

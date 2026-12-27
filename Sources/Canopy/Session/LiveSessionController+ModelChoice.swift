@@ -5,10 +5,13 @@ import Foundation
 extension LiveSessionController {
     /// Call only after the user pressed Use for this exact model and it answered.
     func saveChosenModel(_ model: PlannerModelSelection) -> Bool {
+        guard canApplySetup, !reviewedVoice.isActive, lesson == nil, lessonResume == nil else { return false }
+        let changed = preferredPlannerModel != model
         let local = ModelIdentity.isLocal(model), plan = ModelIdentity.isPlan(model)
         guard local || ModelIdentity(model).isKnown, !plan || isSupportedSubscriptionModel(model) else { return false }
         let change: (inout Preferences.Record) -> Void = {
             let wasLocalOnly = $0.localOnly
+            if changed { $0.localPlannerConsent = nil }
             if !local { $0.localOnly = false }
             $0.subscriptionAllowCloud = plan
             $0.preferredPlannerModel = model.providerSpec
@@ -19,10 +22,12 @@ extension LiveSessionController {
             let backup = $0.plannerFallback.flatMap(PlannerModelSelection.init(providerSpec:))
             // The sheet named one company. A backup from another one must not come online with it.
             let unnamed = backup.map { wasLocalOnly && !ModelIdentity.isLocal($0) && ModelIdentity($0).company != ModelIdentity(model).company } ?? false
-            if let backup, unnamed || !Self.canBackUp(model, with: backup) { $0.plannerFallback = nil }
+            if let backup, changed || unnamed || !Self.canBackUp(model, with: backup) { $0.plannerFallback = nil }
         }
+        if changed { retireModelSession() }
         guard save(change, agreeing: model), preferredPlannerModel == model else { return false }
         requiresFreshSetupPlan = true
+        if changed { offerModelIntent(to: model) }
         return true
     }
 

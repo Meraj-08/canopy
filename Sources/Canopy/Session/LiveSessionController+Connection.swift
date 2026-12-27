@@ -120,7 +120,6 @@ extension LiveSessionController {
         connection = nil
         connectionHealth.reset()
         plannerSwitch.disconnect()
-        plannerSwitchSupported = false
         localPlannerConnected = false
         liveViewUse.launched = false
         liveViewUse.connected = false
@@ -262,6 +261,7 @@ extension LiveSessionController {
         // The running helper holds a paused task's checkpoint. Turning live view on must not replace it.
         var resumingWithout = false
         if drivePause.isResuming, let held = await processManager.requestedPlan { resumingWithout = !held.usesLiveView }
+        try Task.checkCancellation()
         let live = !localChoice && wantsLiveView && !resumingWithout
         // The digest covers a live view too, and the saved one is for a session without it.
         let expectedDigest = !live && savedCap == maxSpendUSD && !providerChain.isEmpty && providerChain == requested && savedRouteDigest?.isEmpty == false
@@ -382,6 +382,10 @@ extension LiveSessionController {
                         expectedRouteDigest: expectedDigest, expectedProviders: providerChain.split(separator: ",").map(String.init),
                         trackReservations: !localOnly, liveView: live, localPlanner: localPlanner, revokedTasks: revoked
                     )
+                    guard canInstallConnection(gate) else {
+                        await candidate.stopAndDisconnect()
+                        throw CancellationError()
+                    }
                     drivePause.acknowledge(revoked)
                     guard drivePause.revoked.isEmpty else {
                         await candidate.stopAndDisconnect()
@@ -400,7 +404,6 @@ extension LiveSessionController {
                 }
             }
             let handshake = await candidate.routeHandshake
-            let supportsSwitch = await candidate.supportsPlannerSwitch
             let granted = await candidate.supportsGeneralActions
             let vision = await candidate.supportsContinuousVision
             let liveGranted = await candidate.supportsLiveView
@@ -459,7 +462,6 @@ extension LiveSessionController {
             connectedMode = mode
             conn = candidate
             self.connection = conn
-            plannerSwitchSupported = supportsSwitch && !localChoice && !native.generalActions && !external && integrationMode == .canopyUsesPlanner
             self.connectionState = .connected
             break
         }

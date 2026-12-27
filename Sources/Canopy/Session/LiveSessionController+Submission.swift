@@ -85,6 +85,9 @@ extension LiveSessionController {
             emergencyStop(reason: "Switched to typed input")
         }
         let target = routedTarget ?? foreground()
+        guard acceptsFollowUp(trimmed, target: target, mode: mode,
+                              ordinarySubmission: routedTarget == nil && notes == nil &&
+                                  requiredReviewTarget == nil && resuming == nil) else { return false }
         if let requiredReviewTarget, target != requiredReviewTarget || !voiceDraftPrivacyAllowed {
             statusLine = "Voice suggestion expired. Type a new request."
             return false
@@ -255,7 +258,11 @@ extension LiveSessionController {
                        followUp: ContinuityScope.Intent? = nil,
                        notes: (AppNotes.Review, Set<UUID>)?, localReview: Bool = false, resumeID: UUID? = nil,
                        correction: String? = nil, confirmedResume: Bool = false, routed: Bool = false,
-                       typed: Bool = false) {
+                       typed: Bool = false, modelReview: ModelSwitchReview? = nil) {
+        if typed, notes == nil, !localReview, resumeID == nil, !routed, !liveEnabled,
+           !backgroundSchedule.running, lessonResume == nil {
+            recordModelIntent(goal: trimmed)
+        }
         isRunning = true
         taskView.state = .looking
         statusLine = "Looking at your request…"
@@ -264,6 +271,7 @@ extension LiveSessionController {
         let requestedGrant = grant
         let requestedGeneration = generation
         let requestedTurn = currentTurn
+        let reviewedFollowUp = taskView.requiresFollowUpReview
         Task { @MainActor [self, notesRevision = appNotes.revision] in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
             var predicate = "entry.authenticated_route"
@@ -318,6 +326,12 @@ extension LiveSessionController {
                 guard hudVisible != false, boundTarget == target, current, backgroundStepIsCurrent(target) else {
                     throw BrainProtocolError.invalidEnvelope("Target changed before submission")
                 }
+                if reviewedFollowUp {
+                    guard !liveEnabled, !external, !conversations.isPrivate, let target,
+                          executor?.hasSensitiveContent == false, notesSurfaceIsCurrent(target) else {
+                        return emergencyStop(reason: "The reviewed window changed or is sensitive. Check it and ask again.")
+                    }
+                }
                 if localReview && (!voiceDraftPrivacyAllowed || executor?.hasSensitiveContent != false) {
                     throw BrainProtocolError.invalidEnvelope("Voice suggestion context changed")
                 }
@@ -337,7 +351,13 @@ extension LiveSessionController {
                 }
                 statusLine = "Sent"
                 predicate = "entry.send_request"
-                if let resumeID {
+                if let modelReview {
+                    try await conn.sendReviewedRequest(trimmed, to: modelReview.offer.model) { [weak self] in
+                        guard let self else { return false }
+                        return self.connection === conn && self.authority?.activeRevision == turn
+                            && self.currentTurn === requestedTurn && self.maySendModelReview(modelReview)
+                    }
+                } else if let resumeID {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else if let followUp {
                     guard let replyID = replyTurn?.id else { throw CancellationError() }
@@ -357,7 +377,7 @@ extension LiveSessionController {
                     }
                     try await appNotes.sendTask(
                         trimmed, on: conn, replyID: replyTurn?.id,
-                        target: !routed && !localReview && !external && executor?.hasSensitiveContent == false
+                        target: !routed && !localReview && !reviewedFollowUp && !external && executor?.hasSensitiveContent == false
                             ? target : nil,
                         revision: notesRevision, providers: connectedProviders, selection: notes,
                         onlineAllowed: { [weak self] in

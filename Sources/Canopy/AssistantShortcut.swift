@@ -101,8 +101,7 @@ struct ShortcutGesture {
 extension GoalDraft {
     func reviewShortcut(_ transcript: String) {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            text = transcript
-            reviewingVoice = true
+            load(transcript, voiceDerived: true)
         } else {
             pendingTranscript = transcript
         }

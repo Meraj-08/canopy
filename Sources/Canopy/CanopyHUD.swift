@@ -1,5 +1,6 @@
 import AppKit
 import CanopyBrainClient
+import CanopyOverlay
 import CanopySpeech
 import SwiftUI
 
@@ -9,6 +10,7 @@ final class HUDEditor: ObservableObject {
     @Published var showsRunDetails = false
     @Published var hovering = false
     @Published var hoveringPanel = false
+    @Published var dismissedReply: UUID?
 
     func showsHideButton(expanded: Bool) -> Bool {
         hovering || (!expanded && hoveringPanel)
@@ -31,7 +33,10 @@ struct CanopyHUD: View {
     let openSettings: () -> Void
     let hideAssistant: () -> Void
     let maximumExpandedSize: CGSize
+    let maximumCompactBubbleSize: CGSize?
+    let tracksPassiveReplyTarget: Bool
     let openHistory: (() -> Void)?
+    let compactReplyGeometryChanged: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -42,6 +47,7 @@ struct CanopyHUD: View {
     @ObservedObject var editor: HUDEditor
     @ObservedObject private var draft: GoalDraft
     @ObservedObject private var appNotes: AppNotes
+    @ObservedObject private var pipWatch: PipWatchController
     private typealias ComposerPoseState = SwiftUI.State<HUDTransition.Pose>
     private typealias ComposerSizeState = SwiftUI.State<CGSize>
     @ComposerPoseState private var composerPose = .lowered
@@ -52,7 +58,10 @@ struct CanopyHUD: View {
          openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void,
          openSetup: @escaping () -> Void = {},
          maximumExpandedSize: CGSize = CGSize(width: 446, height: 600),
-         openHistory: (() -> Void)? = nil) {
+         maximumCompactBubbleSize: CGSize? = CGSize(width: 328, height: 146),
+         tracksPassiveReplyTarget: Bool = false,
+         openHistory: (() -> Void)? = nil,
+         compactReplyGeometryChanged: @escaping () -> Void = {}) {
         self.liveSession = liveSession
         _expanded = expanded
         self.openWorkspace = openWorkspace
@@ -61,10 +70,14 @@ struct CanopyHUD: View {
         self.editor = editor
         self.hideAssistant = hideAssistant
         self.maximumExpandedSize = maximumExpandedSize
+        self.maximumCompactBubbleSize = maximumCompactBubbleSize
+        self.tracksPassiveReplyTarget = tracksPassiveReplyTarget
         self.draft = liveSession.draft
         self.appNotes = liveSession.appNotes
+        self.pipWatch = liveSession.pipWatch
         self.voice = liveSession.reviewedVoice
         self.openHistory = openHistory
+        self.compactReplyGeometryChanged = compactReplyGeometryChanged
     }
 
     /// The command panel's width, and no wider, so a voice caption or status wraps inside it.
@@ -82,14 +95,14 @@ struct CanopyHUD: View {
 
     private var canStop: Bool { capturingVoice || liveSession.isRunning || liveSession.liveEnabled }
     private var compactActivity: Bool { !expanded && canStop && activity != nil }
-    private var voiceAvailable: Bool { !liveSession.isRunning && !liveSession.liveEnabled }
+    private var voiceAvailable: Bool { liveSession.hudLocalVoiceAvailable }
     private var sessionStatus: String? {
         if let reply = liveSession.streamingReply { return reply }
         if liveSession.companion.state == .stopped && phase == .reviewing {
             return liveSession.statusLine
         }
         guard !phase.hidesSessionDetails else { return nil }
-        if voiceAvailable && (voice.activity == .blocked || voice.activity == .cancelled) { return nil }
+        if voice.activity.hidesHUDSessionDetails(localVoiceAvailable: voiceAvailable) { return nil }
         let status = liveSession.statusLine.trimmingCharacters(in: .whitespacesAndNewlines)
         if phase == .waiting && status == "Waiting for your review" { return nil }
         guard !status.isEmpty, status != "Ready",
@@ -97,15 +110,10 @@ struct CanopyHUD: View {
         return status
     }
 
-    private var liveMic: Bool { liveSession.micEnabled && liveSession.isLiveStreaming }
+    private var liveMic: Bool { liveSession.hudLiveMic }
 
     private var phase: HUDActivity {
-        HUDActivity.resolve(companion: liveSession.companion, running: liveSession.isRunning,
-                            voice: voice.activity, hasSound: voice.hasSound,
-                            reviewing: draft.pendingTranscript != nil || draft.reviewingVoice,
-                            liveMic: liveMic, sharing: liveSession.screenCaptureEnabled,
-                            requesting: liveSession.micEnabled && !liveMic,
-                            reduceMotion: reduceMotion)
+        liveSession.hudActivity(reduceMotion: reduceMotion)
     }
 
     private var activity: (title: String, icon: String)? {
@@ -171,7 +179,11 @@ struct CanopyHUD: View {
     }
 
     private var hudLayout: some View {
-        VStack(spacing: expanded ? 5 : 2) {
+        let reply = expanded ? nil : liveSession.compactConversationBubble(dismissed: editor.dismissedReply)
+        let replyID = reply?.id
+        let trackedReplyID = tracksPassiveReplyTarget ? replyID : nil
+        let bubbleSize = reply == nil ? nil : maximumCompactBubbleSize
+        return VStack(spacing: expanded ? 5 : 2) {
             cloudButton
                 .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
@@ -200,9 +212,9 @@ struct CanopyHUD: View {
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
                 .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
                                                height: composerSize.height))
-            } else if showsComposerExit || showsCompactDetails {
+            } else if (bubbleSize == nil && showsComposerExit) || showsCompactDetails {
                 ZStack(alignment: .top) {
-                    if showsComposerExit {
+                    if bubbleSize == nil && showsComposerExit {
                         // Only the surface departs. Draft, review and voice controls
                         // leave the layout and accessibility tree on collapse.
                         let shape = RoundedRectangle(cornerRadius: 21)
@@ -217,17 +229,34 @@ struct CanopyHUD: View {
                             .accessibilityHidden(true)
                             .padding(.top, 3)
                     }
-                    if showsCompactDetails { compactDetails }
+                    if showsCompactDetails {
+                        compactDetails.frame(maxWidth: bubbleSize?.width)
+                    }
                 }
             }
             if !expanded {
                 HUDConnectionIndicator(health: liveSession.connectionHealth)
+                if let reply, let bubbleSize {
+                    ConversationBubble(text: reply.text, maximumSize: bubbleSize, isStreaming: reply.isStreaming,
+                                       open: { expanded = true }, dismiss: { editor.dismissedReply = reply.id })
+                        .id(reply.id)
+                } else if let reply, !reply.isStreaming {
+                    detailPill("Reply ready", icon: "text.bubble")
+                }
                 watchPanel
                     .frame(maxWidth: 340)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
             }
         }
         .fixedSize()
+        .onChange(of: replyID, initial: true) { _, _ in compactReplyGeometryChanged() }
+        .task(id: trackedReplyID) {
+            guard trackedReplyID != nil else { return }
+            await ConversationBubbleTargetTracking.watch(
+                read: { liveSession.conversationBubbleTargetAXFrame },
+                changed: compactReplyGeometryChanged
+            )
+        }
     }
 
     private var showsComposerExit: Bool {
@@ -235,7 +264,14 @@ struct CanopyHUD: View {
     }
 
     private var showsCompactDetails: Bool {
-        activity != nil || voiceStatus != nil || sessionStatus != nil
+        activity != nil || voiceStatus != nil || compactSessionStatus != nil
+    }
+
+    private var compactSessionStatus: String? {
+        guard let sessionStatus,
+              sessionStatus != liveSession.conversationBubbleText?
+                .trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        return sessionStatus
     }
 
     private var compactDetails: some View {
@@ -272,9 +308,8 @@ struct CanopyHUD: View {
             if let voiceStatus, voiceStatus != activity?.title {
                 detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
             }
-            if let sessionStatus {
-                detailPill(sessionStatus, icon: nil)
-                    .truncationMode(liveSession.streamingReply == nil ? .tail : .head)
+            if let compactSessionStatus {
+                detailPill(compactSessionStatus, icon: nil)
             }
         }
     }
@@ -334,7 +369,7 @@ struct CanopyHUD: View {
     private var watchPanel: some View {
         PipWatchPanel(current: { [weak liveSession] in liveSession?.pipWatchTarget() },
                       allowed: { [weak liveSession] in liveSession?.conversations.isPrivate == false },
-                      watch: liveSession.pipWatch)
+                      watch: pipWatch)
     }
 
     private var composer: some View {
@@ -403,9 +438,7 @@ struct CanopyHUD: View {
                 .textSelection(.enabled)
             HStack {
                 Button("Use transcript") {
-                    draft.text = text
-                    draft.pendingTranscript = nil
-                    draft.reviewingVoice = true
+                    draft.loadTranscript(text)
                     editor.voiceOpen = false
                     focusComposer()
                 }
