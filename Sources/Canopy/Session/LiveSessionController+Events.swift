@@ -96,6 +96,7 @@ extension LiveSessionController {
             responseTiming.finishSpeechUtterance()
             guard isLiveStreaming, correctionPhase == .parked, !correctionFromText,
                   SpokenInterrupt.addressedText(text) != nil || SpokenInterrupt.matches(text) else { return }
+            if handleParkedParagraphSpeech(text, packets: packets) { return }
             let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection)
             guard command == .stop || localVoicePause.accepts(packets, resume: command == .resume) else { return }
             if handleLiveCorrection(text, mode: activeMode, spoken: true) == .unrecognized, pausedTask != nil {
@@ -173,6 +174,9 @@ extension LiveSessionController {
             return
 
         case .plannerModelActive(let model):
+            if paragraph != nil || paragraphEdit != nil {
+                return emergencyStop(reason: "The model changed. Select the paragraph again.")
+            }
             guard connectedProviders.contains(model.providerSpec) else {
                 return emergencyStop(reason: "The active model changed unexpectedly.")
             }
@@ -339,8 +343,18 @@ extension LiveSessionController {
             taskView.steps = Self.visibleSteps(steps, running: true)
         case .taskUpdated(let reportedStatus, let reportedSummary):
             let stalePreview = reportedStatus == "preview" && currentTurn?.previewObservationRetired == true
-            let status = stalePreview ? "stale" : reportedStatus
-            let summary = stalePreview ? "The window changed. Ask again in the current window." : reportedSummary
+            var status = stalePreview ? "stale" : reportedStatus
+            var summary = stalePreview ? "The window changed. Ask again in the current window." : reportedSummary
+            if let paragraph {
+                if paragraph.confirmed && status == "completed" {
+                    summary = paragraph.source.reorder == nil
+                        ? "Inserted once in TextEdit. Other visible documents are unchanged."
+                        : "Moved up. Select the heading and type “Bold selection”."
+                } else if paragraph.transfer.uncertain || paragraph.transfer.reachedDocument || status == "completed" {
+                    status = "failed"
+                    summary = "I couldn’t confirm the change across documents. Check TextEdit."
+                }
+            }
             executor?.clearReferences()
             guard !stopIfNotesPreviewChanged() else { return }
             drivePause.resumed()

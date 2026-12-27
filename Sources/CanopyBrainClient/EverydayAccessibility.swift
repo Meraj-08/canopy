@@ -4,9 +4,12 @@ import ApplicationServices
 @MainActor
 struct EverydayAccessibility {
     let root, window: AXUIElement
-    let controls: () -> [AXUIElement]?
+    let scanWindow: (AXUIElement) -> [AXUIElement]?
     let name: (AXUIElement) -> String?
-    let native: (AXUIElement) -> Bool
+    let nativeInWindow: (AXUIElement, AXUIElement) -> Bool
+
+    private func controls() -> [AXUIElement]? { scanWindow(window) }
+    private func native(_ node: AXUIElement) -> Bool { nativeInWindow(node, window) }
 
     struct Step {
         let control: AXUIElement
@@ -16,12 +19,16 @@ struct EverydayAccessibility {
         let current: () -> Bool
         let write: (() -> Bool) -> GeneralAction.Delivery
         let verified: () -> Bool
+        var transfer: FinderTransfer? = nil
         var selection: NoteSelectionGuard<AXUIElement>? = nil
+        var textEditSelection: TextEditSelection? = nil
+        var replacement: String? = nil
     }
 
     private struct List {
         let node: AXUIElement
         let rows, selected: [AXUIElement]
+        var links: [AXUIElement] = []
         init?(_ node: AXUIElement) {
             guard let count = node.read(kAXRowCountAttribute) as? NSNumber,
                   (0...256).contains(count.intValue),
@@ -45,23 +52,21 @@ struct EverydayAccessibility {
     }
 
     private func finder() -> (FinderView, List)? {
-        let ref = window.documentReference
-        guard let folder = ref.hasPrefix("/") ? URL(fileURLWithPath: ref) : URL(string: ref),
-              folder.isFileURL, ["", "localhost"].contains(folder.host ?? ""),
-              let nodes = controls() else { return nil }
+        guard let folder = finderFolder(window), let nodes = controls() else { return nil }
         let tables = lists(nodes).filter { list in
             QuietRowSelection.container(bundle: "com.apple.finder", label: list.node.rawLabel,
                 identifier: list.node.string(kAXIdentifierAttribute)) == .listView
         }
-        guard tables.count == 1, let list = tables.first else { return nil }
+        guard tables.count == 1, var list = tables.first else { return nil }
         var view = FinderView(folder: folder, rows: [])
         for row in list.rows {
             guard native(row), !row.sensitive else { return nil }
             let cells = row.read(kAXChildrenAttribute) as? [AXUIElement] ?? []
-            let urls = Set(([row] + cells + cells.flatMap { $0.read(kAXChildrenAttribute) as? [AXUIElement] ?? [] })
-                .compactMap { $0.read(kAXURLAttribute) as? URL })
-            guard urls.count == 1, let raw = urls.first, raw.isFileURL, let url = (raw as NSURL).filePathURL,
-                  ["", "localhost"].contains(url.host ?? "") else { return nil }
+            let nodes = [row] + cells + cells.flatMap { $0.read(kAXChildrenAttribute) as? [AXUIElement] ?? [] }
+            let links = nodes.compactMap { node in (node.read(kAXURLAttribute) as? URL).map { (node, $0) } }
+            guard Set(links.map { $0.1 }).count == 1, let (link, raw) = links.first, raw.isFileURL,
+                  let url = (raw as NSURL).filePathURL, ["", "localhost"].contains(url.host ?? "") else { return nil }
+            list.links.append(link)
             view.rows.append(url)
             if list.selected.contains(row) { view.selected.append(url) }
         }
@@ -71,6 +76,16 @@ struct EverydayAccessibility {
     func finderStep(_ intent: EverydayIntent) throws -> Step {
         guard let (view, list) = finder(), list.selected.count <= 1 else {
             throw EverydayFailure("Show one Finder list with readable file names.")
+        }
+        switch intent {
+        case .move, .copy, .moveOther, .copyOther:
+            guard let windows = otherWindows(source: view.folder) else {
+                throw EverydayFailure("Check the open Finder windows.")
+            }
+            if let destination = try Window.choose(intent, from: windows) {
+                return try transferStep(intent, view, list, destination)
+            }
+        default: break
         }
         let plan = try FinderPlan(intent, view)
         let index = view.rows.firstIndex(of: plan.source)
@@ -113,6 +128,57 @@ struct EverydayAccessibility {
         })
     }
 
+    private func transferStep(_ intent: EverydayIntent, _ view: FinderView, _ list: List,
+                              _ destination: Window) throws -> Step {
+        let missing = EverydayFailure("Show both folders in Finder list view.")
+        guard let scope = FinderDestinationScope.read(destination.id, root: root) else { throw missing }
+        try FinderPlan.checkWindowFolder(destination.folder)
+        let adapter = EverydayAccessibility(root: root, window: destination.id, scanWindow: { node in
+            guard node == destination.id, FinderDestinationScope.read(node, root: root) == scope,
+                  finderFolder(node) == destination.folder, let nodes = scanWindow(node),
+                  !nodes.contains(where: { $0.sensitive || $0.string(kAXRoleAttribute) == kAXSheetRole }) else { return nil }
+            return nodes
+        }, name: name, nativeInWindow: nativeInWindow)
+        guard let (other, table) = adapter.finder(), other.folder == destination.folder,
+              let frame = AXTreeCrawler.frameAttribute(table.node), !frame.isEmpty else { throw missing }
+        let plan = try FinderPlan(intent, view, other: other)
+        guard let index = view.rows.firstIndex(of: plan.source) else { throw missing }
+        guard list.selected == [list.rows[index]] else { throw EverydayFailure("Select the file in Finder first.") }
+        let approved = FinderLiveRead(frontmost: scope.scope.pid, focused: window, source: view.folder,
+                                      destination: other.folder, selected: list.selected, item: plan.source)
+        func matches() -> Bool {
+            scope.unchanged(destination.id) &&
+                destination.matches(intent, live: otherWindows(source: view.folder, destination: destination.id))
+        }
+        let transfer = FinderTransfer(plan: plan, windowsMatch: {
+            approved.matches {
+                finalFinderRead(destination: destination, scope: scope, list: list.node, link: list.links[index])
+            }
+        }, visible: {
+            var hit: AXUIElement?
+            guard matches(), FinderDestinationScope.read(destination.id, root: root) == scope,
+                  AXTreeCrawler.frameAttribute(table.node) == frame,
+                  AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(frame.midX),
+                    Float(frame.midY), &hit) == .success, let hit else { return false }
+            let owner = hit == window || hit == destination.id ? hit : hit.element(kAXWindowAttribute)
+            return scope.allowsCover(owner, source: window, destination: destination.id)
+        })
+        return Step(control: list.rows[index], title: plan.title, detail: "Check both paths.", text: nil,
+            current: {
+                guard matches(), let (fresh, now) = finder(), now.node == list.node, now.rows == list.rows,
+                      let (next, target) = adapter.finder(), target.node == table.node,
+                      target.rows == table.rows else { return false }
+                return plan.current(fresh, other: next)
+            }, write: { authorize in
+                do { try plan.writeTransfer(authorize: authorize); return .delivered }
+                catch { return .unknown }
+            }, verified: {
+                guard let (fresh, now) = finder(), now.node == list.node,
+                      let (next, target) = adapter.finder(), target.node == table.node, matches() else { return false }
+                return plan.proves(fresh, other: next)
+            }, transfer: transfer)
+    }
+
     private enum FinderPlanError: Error { case selection, trash }
 
     private struct Note {
@@ -123,7 +189,7 @@ struct EverydayAccessibility {
         let rows: [AXUIElement]
     }
 
-    private func format(_ intent: EverydayIntent) -> AXUIElement? {
+    func format(_ intent: EverydayIntent) -> AXUIElement? {
         guard let bar = root.element(kAXMenuBarAttribute),
               let heading = AXPresentationControls.child(bar, role: kAXMenuBarItemRole, title: "Format"),
               let menu = AXPresentationControls.child(heading, role: kAXMenuRole) else { return nil }
@@ -131,10 +197,12 @@ struct EverydayAccessibility {
         switch intent {
         case .heading: item = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: "Heading")
         case .checklist: item = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: "Checklist")
-        case .bold:
+        case .bold, .style:
+            let title: String
+            if case .style(let style) = intent { title = style.command } else { title = "Bold" }
             guard let font = AXPresentationControls.child(menu, role: kAXMenuItemRole, title: "Font"),
                   let submenu = AXPresentationControls.child(font, role: kAXMenuRole) else { return nil }
-            item = AXPresentationControls.child(submenu, role: kAXMenuItemRole, title: "Bold")
+            item = AXPresentationControls.child(submenu, role: kAXMenuItemRole, title: title)
         default: return nil
         }
         guard let item, item.bool(kAXEnabledAttribute) == true, !item.sensitive, item.supports(kAXPressAction)
@@ -325,7 +393,10 @@ extension EverydayAccessibility {
              grounded: () -> Bool, hold: (AXUIElement, String, [Double]) -> DesktopResult?) async -> DesktopResult {
         let step: Step
         do {
-            step = try intent.finder ? finderStep(intent) : notesStep(intent)
+            switch intent {
+            case .style, .replaceSelection: step = try textEditStep(intent)
+            default: step = try intent.finder ? finderStep(intent) : notesStep(intent)
+            }
         } catch let failure as EverydayFailure {
             return .refused(failure.message)
         } catch { return .refused("Check access to the selected item.") }
@@ -335,8 +406,11 @@ extension EverydayAccessibility {
         if !intent.finder {
             let field = RiskControl(role: role, label: step.control.rawLabel,
                                     hints: [step.control.string(kAXDescriptionAttribute), step.control.string(kAXHelpAttribute)],
-                                    bundle: "com.apple.Notes", secure: step.control.sensitive)
+                                    bundle: intent.bundle, secure: step.control.sensitive)
             switch intent {
+            case .replaceSelection:
+                guard let text = step.replacement else { return .refused("Check the replacement.") }
+                risk = ActionRisk.text(text, into: field, replaces: true).raised(to: risk)
             case .append(let text), .insert(let text):
                 risk = ActionRisk.text(text, into: field, replaces: false).raised(to: risk)
             case .newNote, .tick:
@@ -344,25 +418,46 @@ extension EverydayAccessibility {
             default: break
             }
         }
-        let proof = intent.finder ? "Finder result verified." : "Notes result verified."
+        let proof: String
+        switch intent {
+        case .style, .replaceSelection: proof = "TextEdit result verified."
+        default: proof = intent.finder ? "Finder result verified." : "Notes result verified."
+        }
         func precommit(atEnd: Bool) -> DesktopResult? {
-            NoteSelectionGuard.precommit(intent, gate: step.selection, atEnd: atEnd) {
+            if let transfer = step.transfer {
+                return transfer.precommit { hold(step.control, role, frame) }
+            }
+            if intent.bundle == "com.apple.TextEdit" {
+                return TextEditSelection.precommit(step.textEditSelection, hold: {
+                    hold(step.control, role, frame)
+                }, read: { $0.current(step.control) })
+            }
+            return NoteSelectionGuard.precommit(intent, gate: step.selection, atEnd: atEnd) {
                 hold(step.control, role, frame)
             }
         }
+        let revision = authority.activeRevision
         var matched = false
         let result = await GeneralAction.perform(action, authority: authority, risk: risk, pace: pace, sleep: sleep,
             confirm: confirm(step), selectionReady: selectionReady,
             current: { grounded() && step.current() && current() }, recheck: { risk },
             requireVerification: true, grounded: grounded, precommit: { precommit(atEnd: false) },
             write: {
-                step.write { grounded() && precommit(atEnd: true) == nil && authority.commitWrite() }
+                step.write {
+                    if step.transfer != nil {
+                        // GeneralAction already committed after the hold and live read.
+                        guard let revision else { return false }
+                        return authority.allowsCommittedWrite(revision: revision, commandID: action.id)
+                    }
+                    return grounded() && precommit(atEnd: true) == nil && authority.commitWrite()
+                }
             }, effect: {
                 guard step.verified() else { matched = false; return .none }
                 if matched { return .verified(proof) }
                 matched = true
                 return .changed
             }, evidence: proof)
+        if let transfer = step.transfer { return transfer.plan.transferResult(result) }
         if case .trash = intent, result.dispatchCertainty == .possiblySent {
             return .failure("Could not verify the move. Check the Trash before continuing.")
         }

@@ -178,6 +178,9 @@ public final class DesktopActionExecutor {
     private var window: AXUIElement?
     private var focused: AXUIElement?
     private var manipulationDestination: DesktopTarget?
+    package var paragraphWrite: ParagraphWrite?
+    package var paragraphBold: ParagraphBold?
+    package var paragraphSelection: ReviewedParagraphSelection?
     private var approvedActionID: String?
     /// Tests only. The shared broker owns the user's real writer lock and journal.
     var isolatedBroker: ExecutionBroker?
@@ -1704,10 +1707,10 @@ public final class DesktopActionExecutor {
     }
 
     private func isTransient(_ element: AXUIElement) -> Bool {
-        transientRole { element.read($0) } ?? true
+        Self.transientRole { element.read($0) } ?? true
     }
 
-    private func transientRole(read: (String) -> CFTypeRef?) -> Bool? {
+    static func transientRole(read: (String) -> CFTypeRef?) -> Bool? {
         guard let role = read(kAXRoleAttribute) as? String, !role.isEmpty else { return nil }
         let dialogs = ["AXDialog", "AXSystemDialog", "AXPopover", "AXApplicationDialog", "AXApplicationAlertDialog"]
         return role == "AXSheet" || role == "AXMenu" || dialogs.contains(role)
@@ -1759,7 +1762,7 @@ public final class DesktopActionExecutor {
             observed: observed, limit: generalActions ? Self.generalScanLimit : 160,
             withinBudget: { !failed && !Task.isCancelled && .now < deadline },
             children: children, isTransient: { node in
-                guard let transient = transientRole(read: { read(node, $0) }) else {
+                guard let transient = Self.transientRole(read: { read(node, $0) }) else {
                     failed = true
                     return false
                 }
@@ -2342,7 +2345,7 @@ public final class DesktopActionExecutor {
         }
         guard let grant, let broker = isolatedBroker ?? ExecutionBroker.shared else { return .refused("Execution disabled") }
         guard let permit = action.permit,
-              authority.beginCommand(revision: revision, expiresAt: permit.expiresAt) else {
+              authority.beginCommand(revision: revision, expiresAt: permit.expiresAt, commandID: action.id) else {
             return .refused("Execution expired, busy or awaiting verification")
         }
         if spokenGrantID == grant.id {
@@ -2450,9 +2453,9 @@ public final class DesktopActionExecutor {
         guard let route = ActionRisk.route(action, bundle: bundle, general: generalActions, reviewedEdit: lease != nil) else {
             return .refused("Unsupported action or protected target.")
         }
-        if let intent = localRequest.flatMap(CommandIntentParser.everyday), bundle == (intent.finder ? "com.apple.finder" : "com.apple.Notes"),
+        if let intent = localRequest.flatMap(CommandIntentParser.everyday), bundle == intent.bundle,
            route != .everyday && route != .inspection {
-            return .refused("Use the exact Notes or Finder action.")
+            return .refused("Use the exact action for this app.")
         }
         if isolated, route == .mail, let isolatedMail {
             return await performMail(action, using: isolatedMail, authority: authority, repeated: repeated)
@@ -2531,7 +2534,7 @@ public final class DesktopActionExecutor {
         if route == .newDocument {
             // A recognized standalone Open panel can supply its own New
             // Document button. A nested sheet or any other layer stays blocked.
-            guard (activeLayer == nil || activeLayer == window), mode == .drive,
+            guard AXActiveLayer.permitsCreation(layer: activeLayer, window: window), mode == .drive,
                   requiredDocument == nil, requiredPID == nil, action.element == nil,
                   bundle == "com.apple.TextEdit" else {
                 return .refused(NewDocumentPredicate.windowKind.message)
@@ -2720,18 +2723,20 @@ public final class DesktopActionExecutor {
                   mode == .drive, !fromBehind, target.isActive, isAppleSigned(target, bundle: bundle),
                   windowIsClear(window), !hasSensitiveContent, readsText, !repeated,
                   let readGate, readGate.isConnected(to: self) else {
-                return .refused("Use one exact request in a clear Notes or Finder window.")
+                return .refused("Use one exact request in a clear Notes, Finder or TextEdit window.")
             }
             let identity = binding, task = readGate.task
-            let adapter = EverydayAccessibility(root: root, window: window, controls: { [self] in
+            let adapter = EverydayAccessibility(root: root, window: window, scanWindow: { [self] window in
                 let budget = AXReadBudget(deadline: .now + .milliseconds(350))
                 let scan = AXTraversal.scan([window], limit: Self.generalScanLimit,
                     withinBudget: { budget.available }, children: children)
                 return scan.status == .complete ? scan.nodes : nil
             }, name: { [self] row in
                 AXScreenReading.name(of: row, focused: focused, reader: reader(.window()))
-            }, native: { [self] node in
-                guard context.owns(node), let chain = path(node, through: window) else { return false }
+            }, nativeInWindow: { [self] node, owner in
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(node, &pid) == .success, pid == target.processIdentifier,
+                      node.element(kAXWindowAttribute) == owner, let chain = path(node, through: owner) else { return false }
                 return ReadContentGate.Place(roles: chain.map { $0.string(kAXRoleAttribute) }) == .native
             })
             return await adapter.run(intent, action: action, authority: authority, pace: actionPace, sleep: paceSleep,
@@ -3700,12 +3705,23 @@ public final class DesktopActionExecutor {
         guard let ref = handles.first(where: { $0.value == field })?.key, let snapshot = snapshots[ref],
               let chain = ancestry[ref], !inserting || isObservedEditor(field),
               field.element(kAXWindowAttribute) == window,
-              let text = line ?? (inserting ? action.args.text : action.args.value),
+              let text = paragraphWrite?.source.text ?? line ?? (inserting ? action.args.text : action.args.value),
               let prior = field.editorText else {
             return .refused("A readable, ordinary text field is required", refresh: true)
         }
         if webFrames.contains(field), let refusal = coverHold(field, role: snapshot.role, observed: snapshot.frame,
             kind: action.kind, mode: context.mode, window: window) { return refusal }
+        let paragraph = paragraphWrite
+        if paragraph == nil, text.range(of: #"^canopy-selection-[a-z]{24}$"#, options: .regularExpression) != nil {
+            return .refused("This selection expired.")
+        }
+        if let paragraph {
+            guard generalActions, context.mode == .drive, context.bundle == "com.apple.TextEdit",
+                  action.kind == "type", action.args.text == paragraph.reference, line == nil, lease == nil,
+                  paragraph.matches(field: field, destination: editDestination, prior: prior) else {
+                return .refused("Use a caret in a document that does not already contain the paragraph.")
+            }
+        }
         let selection = field.selectedRange
         let attribute: String, expected: String
         if inserting {
@@ -3727,6 +3743,9 @@ public final class DesktopActionExecutor {
             guard field.accepts(kAXValueAttribute) else { return .refused("This field is not writable", refresh: true) }
             attribute = kAXValueAttribute
             expected = text
+        }
+        if paragraph != nil, !ParagraphTransfer.once(text, in: expected) {
+            return .refused("This could duplicate the paragraph.")
         }
         guard !prior.utf8.elementsEqual(expected.utf8) else {
             return .refused("The field already has this text.", refresh: true)
@@ -3784,16 +3803,22 @@ public final class DesktopActionExecutor {
             boundSelection.complete && boundSelection.matches(currentSelection(in: window))
         }
         // A lease is the user's own answer to these exact words, so it needs no second question.
-        func reviewed() -> ActionRisk { lease == nil ? boundSelection.review(risk()) : risk() }
+        func reviewed() -> ActionRisk {
+            let decision = lease == nil ? boundSelection.review(risk()) : risk()
+            return paragraph == nil ? decision : decision.raised(to: .ask("Review the selected paragraph."))
+        }
         let stepRisk = reviewed()
-        let listCovered = !context.repeated && lease == nil &&
+        let listCovered = paragraph == nil && !context.repeated && lease == nil &&
             consumeListGrant(action: action, target: context.target, bundle: context.bundle,
                              window: window, control: field, currentText: prior, risk: stepRisk)
         var didAsk = false
         let baseConfirm = confirmation(action, title: (replaces ? "Replace text in " : "Type in ") +
                                        ActionConfirmation.quoted(label, limit: .max) + "?",
                                        detail: ActionConfirmation.detail(window: title), place: boundSelection.summary,
-                                       text: text, controlName: label, before: before, in: context)
+                                       text: text, controlName: paragraph.map {
+                                           $0.source.reorder == nil ? "From " + $0.source.name :
+                                               "Swap selected paragraphs in " + $0.source.name + ". Formatting may change."
+                                       } ?? label, before: before, in: context)
         let confirm: ((String) async -> Bool)? = baseConfirm.map { ask in { reason in
             didAsk = true
             return await ask(reason)
@@ -3805,6 +3830,7 @@ public final class DesktopActionExecutor {
             selectionMatches: selectionMatches, selectionReady: context.selectionReady,
             current: {
                 // Contents and selection are compared last: they are what the edit was planned against.
+                (paragraph?.matches(field: field, destination: editDestination, prior: prior) ?? true) &&
                 editDestination == destination &&
                 unchanged(field, snapshot, label: label, chain: chain, identity: identity, in: context) &&
                     field.accepts(attribute) && field.selectedRange == selection &&
@@ -3819,11 +3845,18 @@ public final class DesktopActionExecutor {
                                mode: context.mode, window: window)
             },
             write: {
-                guard AXUIElementSetAttributeValue(field, attribute as CFString, text as CFString) == .success
+                guard paragraph?.begin() != false,
+                      AXUIElementSetAttributeValue(field, attribute as CFString, text as CFString) == .success
                 else { return .unknown }
-                if line == nil { recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision, in: context) }
+                if line == nil, paragraph == nil {
+                    recordInterruptible(action, field: field, ref: ref, expected: expected, revision: revision, in: context)
+                }
                 return .delivered
             }, effect: {
+                if paragraph != nil {
+                    return ParagraphWrite.readback(editor: field, focused: context.root.element(kAXFocusedUIElementAttribute),
+                                                   expected: expected, text: field.editorText)
+                }
                 guard let now = field.editorText else { return .none }
                 if now.utf8.elementsEqual(expected.utf8) {
                     return .verified(inserting ? "AX selection replacement matched" : "AX field value matched")
@@ -4259,7 +4292,14 @@ public final class DesktopActionExecutor {
         guard !context.behind || command != nil else {
             return .refused("The shortcut changed. Nothing was sent.", refresh: true)
         }
-        let events = command == nil ? KeyDelivery.events(keys) : []
+        let movement = paragraphSelection
+        if let movement {
+            guard command == nil, activeLayer == nil, !context.repeated, let field, isObservedEditor(field),
+                  movement.accepts(action, bundle: context.bundle, field: field) else {
+                return .refused("Check the TextEdit selection.")
+            }
+        }
+        let events = command == nil && movement == nil ? KeyDelivery.events(keys) : []
         guard let events else {
             return .refused("This shortcut does not match the current keyboard layout.", refresh: true)
         }
@@ -4335,10 +4375,11 @@ public final class DesktopActionExecutor {
         }
         func reviewed() -> ActionRisk {
             let decision = boundSelection.review(risk())
-            return webFrames.site(field)?.review(decision) ?? decision
+            let sited = webFrames.site(field)?.review(decision) ?? decision
+            return movement == nil ? sited : sited.raised(to: .ask("Select the previous paragraph in TextEdit?"))
         }
         let stepRisk = reviewed()
-        let listCovered = !context.repeated && consumeListGrant(action: action, target: context.target,
+        let listCovered = movement == nil && !context.repeated && consumeListGrant(action: action, target: context.target,
                                                                 bundle: context.bundle, window: window,
                                                                 control: field, currentText: field?.editorText, risk: stepRisk)
         var opening = GeneralAction.WindowOpening<AXUIElement>(menuItem)
@@ -4351,7 +4392,9 @@ public final class DesktopActionExecutor {
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys, limit: .max) + "?",
                                   detail: windowDetail(window) + (menuItem.map { ($0.menuParents + [$0.label]).map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined() } ?? ""),
-                                  place: boundSelection.summary, in: context),
+                                  place: boundSelection.summary,
+                                  controlName: movement.map { "Select and bold “" + $0.preview + "”. I won’t skip blank lines." },
+                                  in: context),
             selectionMatches: selectionMatches, selectionReady: context.selectionReady,
             current: {
                 context.sameFocus() && observationCurrent(identity) && (context.behind || context.target.isActive) &&
@@ -4366,6 +4409,7 @@ public final class DesktopActionExecutor {
                 let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
+            requireVerification: movement != nil,
             grounded: { opening.grounded(context.groundedWindows()) },
             openedWindow: { context.openedWindow(opening) },
             precommit: {
@@ -4385,11 +4429,17 @@ public final class DesktopActionExecutor {
             },
             write: {
                 opening.freezeBeforeWrite()
+                if let movement { return movement.write(to: field) }
                 if let command { return command.pressOnce() }
                 // Always release the key, even if Stop arrives in between.
                 for event in events { event.postToPid(context.target.processIdentifier) }
                 return .delivered
             }, effect: {
+                if let movement {
+                    guard let field, context.sameWindow(), context.owns(field) else { return .none }
+                    return movement.readback(editor: field, focused: context.root.element(kAXFocusedUIElementAttribute),
+                                             range: field.selectedRange, text: field.editorText)
+                }
                 if naming, madeFolder?.folder.isNamed == true { return .verified("The new folder has its name") }
                 if let expectedNewline, let field, context.owns(field), let now = field.editorText,
                    now.utf8.elementsEqual(expectedNewline.utf8) {
@@ -4691,6 +4741,13 @@ public final class DesktopActionExecutor {
         let known = Array(handles.values)
         let commandFrame = Self.recordedFrame(command)
         let initialMark = command.read(kAXMenuItemMarkCharAttribute) as? String
+        let bold = paragraphBold
+        let makingBold = bold != nil
+        let boldText = bold?.preview
+        let boldProof = bold?.proof()
+        if makingBold && (boldText == nil || boldProof == nil || !ParagraphBold.unmarked(command)) {
+            return .refused("Check the selection and whether Bold is already on.")
+        }
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
         var before: AXChangeProbe?, pressed = Date()
         let decision = reviewed()
@@ -4701,27 +4758,38 @@ public final class DesktopActionExecutor {
                                   ActionConfirmation.quoted(section, limit: .max) + " menu?",
                                   detail: windowDetail(context.window) + parentTitles
                                       .map { " · " + ActionConfirmation.quoted($0, limit: .max) }.joined(),
-                                  place: boundSelection.summary, in: context),
+                                  place: boundSelection.summary, controlName: boldText.map { "Make “" + $0 + "” bold" },
+                                  in: context),
             selectionMatches: selectionMatches, selectionReady: context.selectionReady,
             current: {
                 guard context.sameFocus(), observationCurrent(identity), let now = find() else { return false }
+                if makingBold && !ParagraphBold.unmarked(command) { return false }
                 if quietView != nil && (now.heading != heading || now.menu != menu) { return false }
                 return now.command == command && now.parents == parents && command.rawLabel == label
             },
             recheck: reviewed, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
-            requireVerification: !generalActions || quietView != nil,
+            requireVerification: makingBold || !generalActions || quietView != nil,
             requestDeadline: quietView?.deadline,
             grounded: { opening.grounded(context.groundedWindows()) && (quietView == nil || viewInFront()) },
             openedWindow: { context.openedWindow(opening) },
             precommit: {
-                self.coverHold(command, role: kAXMenuItemRole as String, observed: commandFrame,
-                               kind: action.kind, mode: context.mode, window: context.window)
+                @MainActor func hold() -> DesktopResult? {
+                    self.coverHold(command, role: kAXMenuItemRole as String, observed: commandFrame,
+                                   kind: action.kind, mode: context.mode, window: context.window)
+                }
+                if let bold { return bold.precommit(root: context.root, hold: hold) }
+                return hold()
             },
             write: {
                 opening.freezeBeforeWrite()
                 pressed = Date()
                 return command.pressOnce()
             }, effect: {
+                if let bold {
+                    guard let boldProof, find()?.command == command else { return .none }
+                    return bold.readback(boldProof, root: context.root,
+                                         mark: command.read(kAXMenuItemMarkCharAttribute) as? String)
+                }
                 if let view = quietView {
                     guard viewItem(view, after: true) != nil else { return .none }
                     return .verified("AX menu changed to its inverse")

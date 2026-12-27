@@ -79,6 +79,71 @@ struct CanvasVerification: Sendable {
             changed(p) || changed(CGPoint(x: p.x - 1, y: p.y)) || changed(CGPoint(x: p.x + 1, y: p.y)) ||
                 changed(CGPoint(x: p.x, y: p.y - 1)) || changed(CGPoint(x: p.x, y: p.y + 1))
         }
+        let flank = max(4, sx * 4)
+        func newInk(_ i: Int, _ l: Int, _ r: Int) -> Bool {
+            differs(i, i) && !contrast(before, i, before, l) && !contrast(before, i, before, r) &&
+                contrast(after, i, after, l) && contrast(after, i, after, r)
+        }
+        // A round cap can already cover the endpoint. Follow only contiguous
+        // ink, up to the same width limit used by the coverage flanks.
+        func endpoint<C: Collection>(_ path: C) -> Bool where C.Element == CGPoint {
+            guard let p = path.first else { return false }
+            if near(p) { return true }
+            guard let tip = index(p) else { return false }
+            // Look one flank beyond the maximum overlap. The covered stroke,
+            // not an outline surrounding the endpoint, establishes the background.
+            var samples: [(i: Int, distance: CGFloat, left: Int, right: Int)] = []
+            var distance: CGFloat = 0
+            for (a, b) in zip(path, path.dropFirst()) {
+                let dx = b.x - a.x, dy = b.y - a.y, length = hypot(dx, dy)
+                guard length > 0 else { continue }
+                let span = min(2 * flank - distance, length)
+                let steps = Int(ceil(span * 2))
+                let ox = flank * dy / length, oy = flank * dx / length
+                for step in 1...steps {
+                    let offset = span * CGFloat(step) / CGFloat(steps)
+                    let x = a.x + dx * (offset / length), y = a.y + dy * (offset / length)
+                    guard let i = index(CGPoint(x: x, y: y)),
+                          let left = index(CGPoint(x: x - ox, y: y + oy)),
+                          let right = index(CGPoint(x: x + ox, y: y - oy)),
+                          !differs(left, left), !differs(right, right) else { return false }
+                    samples.append((i, distance + offset, left, right))
+                }
+                distance += span
+                if distance >= 2 * flank { break }
+            }
+            guard let stroke = samples.last, stroke.distance > flank else { return false }
+            let l = stroke.left, r = stroke.right
+            guard !contrast(before, l, before, r), newInk(stroke.i, l, r) else { return false }
+
+            func ink(_ i: Int) -> Bool {
+                contrast(before, i, before, l) && contrast(before, i, before, r) &&
+                    contrast(after, i, after, l) && contrast(after, i, after, r)
+            }
+            guard ink(tip) else { return false }
+            // Once drawing starts every sample must have been background.
+            // Recolouring an old edge cannot establish the first new pixel.
+            var joined = false
+            for sample in samples {
+                // A corner may obscure one side. If both sides are occupied,
+                // only a continuous crossing of the original ink explains it.
+                let background = !contrast(before, sample.left, before, l) ||
+                    !contrast(before, sample.right, before, l)
+                if newInk(sample.i, l, r) {
+                    guard background else { return false }
+                    if !joined && sample.distance > flank { return false }
+                    joined = true
+                } else {
+                    guard !joined, ink(sample.i) else { return false }
+                    if !background {
+                        guard !contrast(before, sample.i, before, tip),
+                              !contrast(before, sample.left, before, tip),
+                              !contrast(before, sample.right, before, tip) else { return false }
+                    }
+                }
+            }
+            return joined
+        }
         // Probe the centerline at native resolution. A broad repaint across both
         // flanks is ambiguous. Bound work even on a path that retraces the screen.
         func coverage(_ path: [CGPoint], edge: Bool = false) -> (seen: CGFloat, length: CGFloat) {
@@ -94,7 +159,6 @@ struct CanvasVerification: Sendable {
                     func offset(_ distanceFromLine: CGFloat) -> CGPoint {
                         CGPoint(x: x - distanceFromLine * dy / distance, y: y + distanceFromLine * dx / distance)
                     }
-                    let flank = max(4, sx * 4)
                     let left = offset(-flank), right = offset(flank)
                     if edge {
                         guard near(offset(0)), changed(left) != changed(right) else { continue }
@@ -102,14 +166,13 @@ struct CanvasVerification: Sendable {
                         // New ink creates a contrast against stable neighbors.
                         // Removing or recoloring an existing line is ambiguous.
                         guard let l = index(left), let r = index(right), !differs(l, l), !differs(r, r) else { continue }
-                        func newInk(_ p: CGPoint) -> Bool {
-                            guard let i = index(p), differs(i, i) else { return false }
-                            return !contrast(before, i, before, l) && !contrast(before, i, before, r) &&
-                                contrast(after, i, after, l) && contrast(after, i, after, r)
+                        func covered(_ p: CGPoint) -> Bool {
+                            guard let i = index(p) else { return false }
+                            return newInk(i, l, r)
                         }
-                        guard newInk(offset(0)) || newInk(offset(-1)) || newInk(offset(1)) ||
-                            newInk(CGPoint(x: x - 1, y: y)) || newInk(CGPoint(x: x + 1, y: y)) ||
-                            newInk(CGPoint(x: x, y: y - 1)) || newInk(CGPoint(x: x, y: y + 1))
+                        guard covered(offset(0)) || covered(offset(-1)) || covered(offset(1)) ||
+                            covered(CGPoint(x: x - 1, y: y)) || covered(CGPoint(x: x + 1, y: y)) ||
+                            covered(CGPoint(x: x, y: y - 1)) || covered(CGPoint(x: x, y: y + 1))
                         else { continue }
                     }
                     seen += distance / CGFloat(count)
@@ -122,14 +185,14 @@ struct CanvasVerification: Sendable {
             var total: CGFloat = 0, seen: CGFloat = 0, complete = !paths.isEmpty
             for path in paths {
                 let pixels = path.map(pixel)
-                guard let first = pixels.first, let last = pixels.last else { return nil }
+                guard let first = pixels.first else { return nil }
                 let line = coverage(pixels)
                 total += line.length
                 seen += line.seen
                 // A blinking insertion caret can coincide with a short vertical drag.
                 let caret = paths.count == 1 && line.length <= 24 * sy && pixels.allSatisfy { abs($0.x - first.x) <= 1 }
-                complete = complete && !caret && near(first) && near(last) &&
-                    line.length > 0 && line.seen >= line.length * 0.85
+                complete = complete && !caret && line.length > 0 && line.seen >= line.length * 0.85 &&
+                    endpoint(pixels) && endpoint(pixels.reversed())
             }
             if shortened, let plan = operation.drawingStrokes {
                 // Include unsent segments in the denominator. A revised stroke

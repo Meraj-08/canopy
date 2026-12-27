@@ -76,6 +76,7 @@ extension LiveSessionController {
     var admitsLiveCorrections: Bool { !external && lesson == nil && lessonResume == nil }
 
     func correctionControlAvailable(_ text: String) -> Bool {
+        if paragraph != nil, ParagraphIntent(text) == .other || CommandIntentParser.isBareStop(text) { return true }
         if admitsInFlightStrokeRevision, StrokeRevisionParser.parse(text) != nil { return true }
         guard isRunning || pausedTask != nil || correctionPhase != .idle,
               let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) else {
@@ -83,6 +84,36 @@ extension LiveSessionController {
         }
         if command == .stop { return true }
         return admitsLiveCorrections
+    }
+
+    // A document choice need not be a general revision. Only the parked
+    // event consumer has both the addressed transcript and its packet range.
+    func handleParkedParagraphSpeech(_ text: String, packets: ClosedRange<UInt32>?) -> Bool {
+        guard let heldParagraph, correctionPhase == .parked,
+              let addressed = SpokenInterrupt.addressedText(text) else { return false }
+        let intent = ParagraphIntent(addressed)
+        let resume = CommandIntentParser.parse(addressed) == .resume
+        let recognized = intent == .other || intent == .here || resume
+        // Stop remains immediate even without a packet range.
+        if !recognized, LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) == .stop {
+            return false
+        }
+        let choosing = heldParagraph.choices != nil
+        guard localVoicePause.accepts(packets, resume: resume || choosing) else { return true }
+        guard activeMode == .drive, micEnabled, admitsLiveCorrections, !backgroundSchedule.running,
+              !conversations.isPrivate, !progressPrivate else {
+            emergencyStop(reason: "Stopped")
+            return true
+        }
+        guard recognized else {
+            statusLine = choosing ? "Say “Canopy, use this document”."
+                : "Say “Canopy, use the other document” or “Canopy, resume”."
+            companion.displayReply(statusLine, listening: true)
+            return true
+        }
+        _ = submitCommand(addressed, mode: activeMode, notes: nil)
+        if isRunning, paragraph != nil { resumeLiveMicrophone = true }
+        return true
     }
 
     func handleLiveCorrection(_ text: String, mode: BrainExecutionMode,
@@ -189,6 +220,7 @@ extension LiveSessionController {
             return
         }
         authority?.pauseForCorrection()
+        pauseParagraphIfNeeded(at: now)
         settleLiveAnswer()
         livePartialTranscript = ""
         clearStreamingReply()
@@ -220,7 +252,11 @@ extension LiveSessionController {
         correctionTimeout?.cancel()
         correctionTimeout = nil
         let unresolved = uncertain || authority?.hasUnresolvedWrite == true || currentTurn?.uncertain == true
-        guard !unresolved, !external, activeMode == .drive, currentTurn?.usedAppNotes != true,
+        if pausedParagraph && (paragraphSent || unresolved) {
+            emergencyStop(reason: "Check TextEdit before trying again.", interrupted: true, unresolvedEffect: unresolved)
+            return
+        }
+        guard !unresolved, !pausedParagraph, !external, activeMode == .drive, currentTurn?.usedAppNotes != true,
               let resumeID, progressID == resumeID, showsTaskSteps else {
             // A stroke transcript can deliver the replacement before the pause settles.
             // A previously submitted correction awaiting acceptance belongs to the old turn.
@@ -234,16 +270,23 @@ extension LiveSessionController {
             }
             // A partial stroke or other ambiguous effect can still receive the
             // user's final correction. The old writer stays revoked and no checkpoint is shown.
-            let message = unresolved
+            let message = heldParagraph != nil
+                ? "Paused. Say “Canopy, use the other document” or “Canopy, resume”."
+                : unresolved
                 ? "A desktop change may have occurred. Check the target before submitting a revised request."
                 : "No safe checkpoint. Say a correction to stage it for review, or type a new request."
             finishTurn(.interrupted, summary: message, unresolved: unresolved)
             taskStarted = false
             isRunning = false
             correctionPhase = .parked
+            // The writer has drained. Allow the user to focus a document while
+            // the live monitor still handles double Escape.
+            if heldParagraph != nil { takeoverDetector?.disarm() }
             release(stopped: true)
             statusLine = message
             companion.finishTask(status: "stopped", text: message, listening: true)
+            // A selection already has its own (possibly earlier) expiry.
+            if heldParagraph != nil { return }
             correctionTimeout = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(45)) } catch { return }
                 guard let self, self.correctionPhase == .parked, self.pausedTask == nil else { return }

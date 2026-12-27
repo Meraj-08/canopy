@@ -106,6 +106,22 @@ struct ReadGateSessionTests {
                                      "LiveSessionController+ReadGate.swift"])
     }
 
+    @Test func paragraphTasksAlwaysStartMarkedAsRead() throws {
+        let paragraph = try #require(sources().first { $0.name == "ParagraphHandoff.swift" }).text
+        let calls = paragraph.components(separatedBy: "enterTask(").dropFirst()
+        #expect(calls.count == 1)
+        #expect(calls.first?.hasPrefix("resuming: false, alreadyRead: true)") == true)
+    }
+
+    @Test func brainHandlersCannotStartParagraphs() throws {
+        let all = try sources()
+        for name in ["LiveSessionController+Events.swift", "LiveSessionController+Execution.swift"] {
+            let handler = try #require(all.first { $0.name == name }).text
+            #expect(!handler.contains("handleParagraph("))
+            #expect(!handler.contains("startParagraph("))
+        }
+    }
+
     /// A paired agent's request asks the port about that agent when the user approves,
     /// and a handoff that carries progress marks the agent before it is sent.
     @Test func aPairedRequestDependsOnWhatItsAgentHasSeen() throws {

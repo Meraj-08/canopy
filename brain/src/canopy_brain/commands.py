@@ -137,13 +137,16 @@ GENERAL_STEPS = frozenset({
 })
 
 
+TEXTEDIT_FIELDS = {"heading_size": (), "italic": (), "underline": (), "replace_selection": ("item", "payload")}
 EVERYDAY_FIELDS = {
+    **TEXTEDIT_FIELDS,
     "new_note": (), "open": ("item",), "append": ("payload",), "insert": ("payload",),
     "heading": (), "bold": (), "checklist": (), "tick": ("item",),
     "select": ("item",), "rename": ("item", "new_name"), "new_folder": ("new_name",),
+    "move_other": ("item",), "copy_other": ("item",),
     "move": ("item", "destination"), "copy": ("item", "destination"), "trash": ("item",),
 }
-FINDER_OPERATIONS = frozenset({"select", "rename", "new_folder", "move", "copy", "trash"})
+FINDER_OPERATIONS = frozenset({"select", "rename", "new_folder", "move", "copy", "move_other", "copy_other", "trash"})
 
 
 def everyday_app(args: dict[str, Any]) -> str | None:
@@ -158,6 +161,8 @@ def everyday_app(args: dict[str, Any]) -> str | None:
         if (not isinstance(value, str) or not value or not value.isprintable() or value.strip() != value
                 or len(value.encode()) > (1024 if field == "payload" else 255)):
             return None
+    if op in TEXTEDIT_FIELDS:
+        return "com.apple.TextEdit"
     return "com.apple.finder" if op in FINDER_OPERATIONS else "com.apple.Notes"
 
 
@@ -709,10 +714,10 @@ def parse_command(line: str) -> Command | None:
     if verb == "everyday":
         fields = EVERYDAY_FIELDS.get(rest[0]) if rest else None
         if fields is None or len(rest) != len(fields) + 1:
-            raise CommandParseError("Expected one Notes or Finder operation and its exact arguments")
+            raise CommandParseError("Expected one Notes, Finder or TextEdit operation and its exact arguments")
         args = dict(operation=rest[0], **dict(zip(fields, rest[1:], strict=True)))
         if not everyday_app(args):
-            raise CommandParseError("Use short, nonempty Notes or Finder arguments")
+            raise CommandParseError("Use short, nonempty Notes, Finder or TextEdit arguments")
         return Command(CommandKind.EVERYDAY, stripped, args)
 
     if verb == "mail":

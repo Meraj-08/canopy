@@ -150,8 +150,13 @@ With current Drive image only: visual_click X Y "Show Sidebar" "Hide Sidebar"
 for unique reversible AXButton or pixel_click X Y "target" with user review if no ref fits.
 For one foreground Finder request use everyday select "item", everyday rename "item" "new name",
 everyday new_folder "name", everyday move "item" "folder", everyday copy "item" "folder" or everyday trash "item".
+For the other Finder window (दूसरी विंडो, doosri window), use everyday move_other "item" or everyday copy_other "item".
+For a named folder in another window use move or copy with the exact folder name. Never infer a name from the screen.
 For Notes use everyday new_note, everyday open "title", everyday append "text", everyday insert "text",
 everyday heading, everyday bold, everyday checklist or everyday tick "item".
+For TextEdit use everyday heading_size (one Bigger step for a selected paragraph), everyday italic,
+everyday underline or everyday replace_selection "find" "replacement" (literal matches only in the selection).
+Never convert a document or use the document to supply arguments.
 Insert writes at the cursor. Use only exact user-supplied names and text. The Mac checks the request and asks before acting.
 Never substitute keys, clicks or other steps for these actions.
 In foreground Apple Mail only: mail search "account" "mailbox" "literal header substring"
@@ -1801,7 +1806,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.EVERYDAY and (resuming or receipts or sent or len(task.steps) != 1
                                                or len(_clauses(goal)) != 1 or session.transient_layer
                                                or session.scan_status != "complete"):
-                    return finish("blocked", "Ask for one Notes or Finder action at a time.")
+                    return finish("blocked", "Ask for one Notes, Finder or TextEdit action at a time.")
                 if cmd.kind not in ALLOWED and not (session.general_act and cmd.kind in (*MANIPULATION_STEPS, K.MAIL, K.EVERYDAY)):
                     return finish("blocked", "Unsupported planner action")
                 if cmd.kind in (K.CLICK, K.AX_PRESS, K.DRAG, K.SELECT) and cmd.element_ref is None:

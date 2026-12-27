@@ -94,6 +94,18 @@ final class LiveSessionController: ObservableObject {
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
     var currentTurn: ConversationTurn?
+    var clarifyingParagraph = false
+    var paragraphEdit: ParagraphEdit?
+    var pausedParagraph = false
+    var heldParagraph: ParagraphHandoff?
+    var paragraphSent = false
+    var observeDocuments: @MainActor () -> ParagraphDocuments? = ParagraphDocuments.observe
+    var paragraphCaret: @MainActor (ParagraphDocuments.Stamp) -> NSRange? = { $0.selection }
+    var captureParagraph: @MainActor (DesktopTarget, SpokenPoint?, Bool) -> ParagraphSource? = {
+        ParagraphSource.capture($0, cue: $1, requireSelection: $2)
+    }
+    var paragraph: ParagraphHandoff?
+    var paragraphReceipt: EditDestination<AXUIElement>?
     var continuity: (scope: ContinuityScope, retiredSource: DesktopTarget?)?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
@@ -207,7 +219,13 @@ final class LiveSessionController: ObservableObject {
             guard canBeginTyped() else { return false }
             if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         }
-        if let points = pointing?.points {
+        if pointing?.route == .paragraphSource {
+            // This cue identifies text to read. Never submit it as a gesture.
+            guard destination == nil, activeMode == .drive, !external, voiceDraftReview.stage != .editing,
+                  let intent = ParagraphIntent(draft.text), acceptsFollowUp(draft.text, target: foreground(),
+                      mode: activeMode, ordinarySubmission: true),
+                  handleParagraph(intent, request: draft.text, cue: pointing?.points?.first) else { return false }
+        } else if let points = pointing?.points {
             guard destination == nil, activeMode == .drive, !external, voiceDraftReview.stage != .editing,
                   screenCaptureEnabled, picturesAllowed, !micEnabled else {
                 draft.notice = "Use Act and share the window you pointed at before submitting."
@@ -240,6 +258,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     let unresolvedIntentPanel = UnresolvedIntentPanel()
+    private let isolatedWriter: ExecutionBroker?
+    var localWriter: ExecutionBroker? { isolatedWriter ?? ExecutionBroker.shared }
 
     func reviewUnresolvedDriveIntent() -> Bool {
         if unresolvedIntentPanel.isPresenting {
@@ -247,7 +267,7 @@ final class LiveSessionController: ObservableObject {
             return true
         }
         guard !isRunning, !nativeActionPending, grant == nil, !external,
-              preferences.effective.driveConsent, let broker = ExecutionBroker.shared,
+              preferences.effective.driveConsent, let broker = localWriter,
               let review = broker.beginUnresolvedIntentReview() else { return false }
 
         emergencyStop(reason: "Paused to review an interrupted request")
@@ -298,6 +318,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        clearParagraphAndPoints()
         historyQueryDay = nil
         localMemoryDisplay = nil
         restartRecoveryOffer = nil
@@ -336,6 +357,12 @@ final class LiveSessionController: ObservableObject {
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
+        if heldParagraph != nil {
+            // A parked selection owns a revoked connection and a disarmed detector.
+            emergencyStop(reason: "Starting a new request.", interrupted: true)
+        } else {
+            clearParagraphAndPoints()
+        }
         continuity = nil
         guard admitRequest(goal) else { return false }
         answerProvenance = AnswerProvenance()
@@ -369,6 +396,13 @@ final class LiveSessionController: ObservableObject {
         let productionTurnID = currentTurn?.entryID
         if agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
             agentCursor.dismiss(.hidden)
+        }
+        paragraphEdit = nil
+        if let paragraph {
+            let receipt = paragraph.transfer.reachedDocument ? paragraph.destination?.identity : nil
+            clearParagraphAndPoints()
+            paragraphReceipt = receipt
+            clarifyingParagraph = paragraph.confirmed && paragraph.source.reorder != nil
         }
         editReviews.invalidate()
         pendingApproval = nil
@@ -818,11 +852,12 @@ final class LiveSessionController: ObservableObject {
          processManager: BrainProcessManager = BrainProcessManager(),
          brainRoot: URL? = nil, pythonExecutable: String? = nil, port: Int = 8765,
          conversations: ConversationStore? = nil, preferences: Preferences? = nil,
-         voiceChoice: VoiceChoice? = nil,
+         voiceChoice: VoiceChoice? = nil, isolatedWriter: ExecutionBroker? = nil,
          appNotes: AppNotes? = nil,
          modelExists: @escaping (String) -> Bool = { _ in true }) {
         // SwiftPM tests and synthetic sessions never open or recover the real archive.
         let production = defaults === UserDefaults.standard && Bundle.main.executableURL?.lastPathComponent == "Canopy"
+        self.isolatedWriter = production ? nil : isolatedWriter
         let temporary = !production && defaults === UserDefaults.standard ? TemporarySettings() : nil
         self.temporarySettings = temporary
         // Set here, not inline: Swift 6.1 (Xcode 16.4) can crash on an inline value
@@ -902,6 +937,9 @@ final class LiveSessionController: ObservableObject {
                     !self.isRunning && !self.liveEnabled && self.draft.pendingTranscript == nil &&
                     self.hudVisible != false && self.foreground() == target
             }
+        }
+        self.conversations.beforePrivateMode = { [weak self] in
+            if self?.heldParagraph != nil { self?.emergencyStop(reason: "Stopped") }
         }
         self.conversations.canChangeSelection = { [weak self] in
             guard let self else { return true }

@@ -9,6 +9,8 @@ extension SpokenPoint.Identity: VoicePointerWitness {
 }
 
 struct SpokenRequest {
+    enum Route { case gesture, paragraphSource }
+    let route: Route
     let points: [SpokenPoint]?
 
     init?(text: String, hint: VoiceHint?) {
@@ -23,8 +25,20 @@ struct SpokenRequest {
         func matches(_ pattern: String) -> Bool {
             words.range(of: "^(?:please )?\(pattern)$", options: .regularExpression) != nil
         }
-        guard matches(click) || matches(move) else { return nil }
-        guard let hint, let samples = hint.points, samples.count == (matches(click) ? 1 : 2),
+        let paragraph = ParagraphIntent(text)
+        if paragraph == .selected {
+            route = .paragraphSource
+            points = []
+            return
+        }
+        if paragraph == .new {
+            route = .paragraphSource
+        } else if matches(click) || matches(move) {
+            route = .gesture
+        } else {
+            return nil
+        }
+        guard let hint, let samples = hint.points, samples.count == (matches(move) ? 2 : 1),
               hint.expires > .now else { points = nil; return }
         points = samples.map {
             SpokenPoint(point: $0.point, pid: $0.pid, window: $0.window, display: $0.display,
