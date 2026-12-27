@@ -9,6 +9,27 @@ struct TimedPointingTests {
     private let first = VoicePointer(point: CGPoint(x: 15, y: 22), display: 1, window: 2, pid: 3)
     private let second = VoicePointer(point: CGPoint(x: 90, y: 33), display: 4, window: 5, pid: 6)
 
+    @Test(arguments: [false, true])
+    func slowIdentificationCannotCreateAnInCueSample(moved: Bool) {
+        let session = VoiceSession()
+        var time = 0.050
+        var position = first
+        session.identifyPointer = { _ in
+            time = 0.110
+            if moved { position = second }
+            return nil
+        }
+        let sample = session.currentPointer(read: { position }, now: { time })
+        #expect(sample.time == 0.050)
+        #expect(sample.pointer == (moved ? nil : first))
+        var recording = VoiceTake(id: UUID(), baseline: first, at: 0)
+        recording.sample(sample.pointer, at: sample.time)
+        recording.sample(position, at: 0.160)
+        let cue = VoiceSegment(text: "that", start: 0.070, end: 0.150)
+        recording.revise("click that", origin: 0, segments: [cue])
+        #expect(recording.pointer(during: cue) == nil)
+    }
+
     private func take() -> VoiceTake {
         var take = VoiceTake(id: UUID(), baseline: first, at: 100)
         for index in 1...20 {
