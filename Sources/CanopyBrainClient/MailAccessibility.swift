@@ -117,7 +117,7 @@ struct MailAccessibility {
         return messages
     }
 
-    func snapshot(_ request: MailRequest) -> Workflow.Snapshot? {
+    func snapshot(_ request: MailRequest, searchScope: Workflow.Scope?) -> Workflow.Snapshot? {
         let budget = AXReadBudget(deadline: .now + .milliseconds(700))
         let sidebarMatches = containers.filter {
             $0.string(kAXRoleAttribute) == kAXOutlineRole && native($0) &&
@@ -178,8 +178,29 @@ struct MailAccessibility {
             target = button
             categorySelected = state == 1
         default:
-            guard account == request.account, mailbox == request.mailbox, account != "Smart Mailboxes" else {
+            guard request.accepts(account: account, mailbox: mailbox), account != "Smart Mailboxes" else {
                 return nil
+            }
+            if let searchScope {
+                guard searchScope == Workflow.Scope(account: account, mailbox: mailbox, window: window,
+                    sidebar: sidebar, mailboxRow: row, list: list) else { return nil }
+            }
+            if request.live {
+                var accounts: [String] = []
+                var pairs: [(String, String)] = []
+                for item in sidebarRows {
+                    guard budget.available, let label = name(item),
+                          let level = item.read(kAXDisclosureLevelAttribute) as? Int else { return nil }
+                    if level == 0 {
+                        accounts.append(label)
+                    } else {
+                        guard let owner = item.element(kAXDisclosedByRowAttribute), sidebarRows.contains(owner),
+                              let group = name(owner) else { return nil }
+                        pairs.append((group, label))
+                    }
+                }
+                guard request.resolves(account: account, mailbox: mailbox, accounts: accounts, pairs: pairs)
+                else { return nil }
             }
             var selectedOnly: Set<AXUIElement>?
             if request.operation == .read {
@@ -217,7 +238,7 @@ struct MailAccessibility {
                 .init(row: $0.handle, header: $0.name, received: nil)
             } ?? []
         }
-        return .init(account: account, mailbox: mailbox, sidebar: sidebar, mailboxRow: row, list: list,
+        return .init(account: account, mailbox: mailbox, window: window, sidebar: sidebar, mailboxRow: row, list: list,
                      messages: contents, selection: reading, target: target, categorySelected: categorySelected,
                      favoriteRows: favorites, favorite: favorite, undo: undo)
     }

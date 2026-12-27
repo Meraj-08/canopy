@@ -19,26 +19,54 @@ struct MailRequest {
     let operation: Operation
     let account, mailbox, query: String
     let keep: Int
+    let live: Bool
     static let rowLimit = 128
     static let archiveUndo = ["Undo Archive", "Undo Archive Message", "Undo Archive Messages"]
 
     init?(_ action: DesktopAction) {
         let args = action.args
+        let live = args.expect == "mail_live"
         guard action.kind == "mail", action.element == nil, !args.hasRepeat, args.review == "required",
               args.keys == nil, args.app == nil, args.position == nil, args.button == nil,
-              args.expect == nil, args.x == nil, args.y == nil, args.dx == nil, args.dy == nil, args.ms == nil,
+              (args.expect == nil || live), args.x == nil, args.y == nil, args.dx == nil, args.dy == nil, args.ms == nil,
               args.modifiers == nil, args.dest_app == nil, args.display == nil, args.dest_display == nil,
               args.points == nil, args.canvas_op == nil,
               let operation = Operation(rawValue: args.operation ?? ""),
               let account = args.target, let mailbox = args.value, let query = args.text,
-              [account, mailbox, query].allSatisfy(Self.safe),
+              (!live || [.search, .prepare, .archive].contains(operation)),
+              [account, mailbox, query].allSatisfy({ (live && $0.isEmpty) || Self.safe($0) }),
+              !query.isEmpty || (operation != .search && account.isEmpty && mailbox.isEmpty),
               (operation == .prepare || operation == .archive) == (args.count != nil),
               (0...1000).contains(args.count ?? 0) else { return nil }
+        self.live = live
         self.operation = operation
         self.account = account
         self.mailbox = mailbox
         self.query = query
         self.keep = args.count ?? 0
+    }
+
+    func accepts(account active: String, mailbox selected: String) -> Bool {
+        guard live else { return account == active && mailbox == selected }
+        return Self.safe(active) && Self.safe(selected) &&
+            (account.isEmpty || Self.key(account) == Self.key(active)) &&
+            (mailbox.isEmpty || Self.key(mailbox) == Self.key(selected))
+    }
+
+    private static func key(_ name: String) -> String {
+        name.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    }
+
+    // An explicit mailbox without an account must be unique across the sidebar.
+    // When both are omitted the active pair supplies both names.
+    func resolves(account active: String, mailbox selected: String, accounts: [String],
+                  pairs: [(String, String)]) -> Bool {
+        guard accepts(account: active, mailbox: selected) else { return false }
+        let accountKey = Self.key(active), mailboxKey = Self.key(selected)
+        let acrossAccounts = account.isEmpty && !mailbox.isEmpty
+        return accounts.filter { Self.key($0) == accountKey }.count == 1 &&
+            pairs.filter { (acrossAccounts || Self.key($0.0) == accountKey) &&
+                Self.key($0.1) == mailboxKey }.count == 1
     }
 
     private static func safe(_ value: String) -> Bool {
@@ -80,7 +108,7 @@ struct MailWorkflow<Handle: Hashable> {
 
     struct Snapshot: Equatable {
         let account, mailbox: String
-        let sidebar, mailboxRow, list: Handle
+        let window, sidebar, mailboxRow, list: Handle
         var messages: [Message]
         var selection: SelectionReading<Handle>
         /// Unique native category, Smart Mailbox row or Message > Archive.
@@ -111,12 +139,14 @@ struct MailWorkflow<Handle: Hashable> {
 
     struct Scope: Equatable {
         let account, mailbox: String
-        let sidebar, mailboxRow, list: Handle
+        let window, sidebar, mailboxRow, list: Handle
     }
 
     fileprivate struct ReviewedMail: Equatable {
         let grant: UUID
         let revision: UInt64
+        let session: String
+        let requestedAccount, requestedMailbox, requestedQuery: String
         let scope: Scope
         let query: String
         let keep: Int
@@ -127,6 +157,27 @@ struct MailWorkflow<Handle: Hashable> {
 
     @MainActor
     final class ReviewState {
+        // Only the approved filter and its local scope survive a search. Never cache headers.
+        fileprivate private(set) var search: (session: String, scope: Scope, query: String, deadline: ContinuousClock.Instant)?
+        private var searchExpiry: Task<Void, Never>?
+
+        fileprivate func forgetSearch() {
+            searchExpiry?.cancel()
+            searchExpiry = nil
+            search = nil
+        }
+
+        fileprivate func rememberSearch(_ query: String, scope: Scope, session: String) {
+            forgetSearch()
+            let deadline = ContinuousClock.now + .seconds(120)
+            search = (session, scope, query, deadline)
+            searchExpiry = Task { [weak self] in
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                guard !Task.isCancelled else { return }
+                self?.forgetSearch()
+            }
+        }
+
         private var pending: (mail: ReviewedMail, deadline: ContinuousClock.Instant)?
         private var expiry: Task<Void, Never>?
         fileprivate private(set) var generation: UInt64 = 0
@@ -139,6 +190,7 @@ struct MailWorkflow<Handle: Hashable> {
         }
 
         func clearIfScopeChanged(_ matches: (Scope) -> Bool) {
+            if let search, !matches(search.scope) { forgetSearch() }
             guard let pending else { return }
             if !matches(pending.mail.scope) { clear() }
         }
@@ -161,7 +213,7 @@ struct MailWorkflow<Handle: Hashable> {
         }
     }
 
-    let snapshot: (MailRequest) -> Snapshot?
+    let snapshot: (MailRequest, Scope?) -> Snapshot?
     let write: (Write) -> GeneralAction.Delivery
     let selectionReady: () -> Bool
     let current: () -> Bool
@@ -177,12 +229,30 @@ struct MailWorkflow<Handle: Hashable> {
              risk: () -> ActionRisk, timing: GeneralAction.Timing = .init()) async -> DesktopResult {
         let reviewed = reviewState.take()
         let reviewGeneration = reviewState.generation
-        guard let request = MailRequest(action), authority.mode == .drive,
-              let revision = authority.activeRevision, !authority.hasUnresolvedWrite,
-              current(), grounded(), selectionReady(), let before = snapshot(request),
-              before.account == request.account, before.mailbox == request.mailbox,
+        if action.args.operation == "search" { reviewState.forgetSearch() }
+        guard let request = MailRequest(action), let session = action.permit?.sessionID,
+              authority.mode == .drive, let revision = authority.activeRevision, !authority.hasUnresolvedWrite else {
+            return .refused("Mail needs an active reviewed Drive request.")
+        }
+        let search = request.query.isEmpty ? reviewState.search : nil
+        func searchCurrent() -> Bool {
+            if !request.query.isEmpty { return true }
+            guard let search, search.session == session, .now < search.deadline else { return false }
+            return reviewState.search?.deadline == search.deadline
+        }
+        guard searchCurrent() else {
+            return .refused("Run a fresh search in this Mail window or specify a filter.")
+        }
+        let query = search?.query ?? request.query
+        guard current(), grounded(), selectionReady(), let before = snapshot(request, search?.scope),
+              request.accepts(account: before.account, mailbox: before.mailbox),
               let selected = before.selected else {
-            return .refused("Unsupported Mail scope. Show one account and a complete, readable message list.")
+            return .refused("Open one readable Mail mailbox and show its account. Name both if the mailbox is ambiguous.")
+        }
+        let mailScope = Scope(account: before.account, mailbox: before.mailbox, window: before.window,
+                              sidebar: before.sidebar, mailboxRow: before.mailboxRow, list: before.list)
+        if let search, search.scope != mailScope {
+            return .refused("Run a fresh search in this Mail window or specify a filter.")
         }
         let selectionNotice = selected.isEmpty ? "" : " Messages were already selected."
         func reviewAgain(_ message: String, refresh: Bool = false) -> DesktopResult {
@@ -195,13 +265,13 @@ struct MailWorkflow<Handle: Hashable> {
             guard scoped.allSatisfy(\.safeHeader) else {
                 return .refused("Mail headers are incomplete or sensitive.")
             }
-            matches = scoped.filter { $0.header.range(of: request.query, options: .caseInsensitive) != nil }
+            matches = scoped.filter { $0.header.range(of: query, options: .caseInsensitive) != nil }
         }
-        let scope = [request.account, request.mailbox, request.query].map { ActionConfirmation.quoted($0) }
+        let scope = [before.account, before.mailbox, query].map { ActionConfirmation.quoted($0) }
         let detail = "Account \(scope[0]) · Mailbox \(scope[1])"
         func currentSnapshot() -> Snapshot? {
             guard current(), grounded(), authority.activeRevision == revision, !Task.isCancelled else { return nil }
-            return snapshot(request)
+            return searchCurrent() ? snapshot(request, search?.scope) : nil
         }
         func matchesReview(_ fresh: Snapshot) -> Bool {
             before.selection.matches(fresh.selection) && fresh == before
@@ -232,6 +302,9 @@ struct MailWorkflow<Handle: Hashable> {
                   let confirm = review("Count matching \(area)?", summary.joined(separator: "\n")),
                   await confirm(reason), valid() else {
                 return .refused("Mail read declined, stopped or changed.")
+            }
+            if request.operation == .search, !matches.isEmpty, reviewState.generation == reviewGeneration {
+                reviewState.rememberSearch(query, scope: mailScope, session: session)
             }
             return .inspection("Mail \(request.operation.rawValue) matched \(matches.count)")
         case .favorite:
@@ -269,10 +342,9 @@ struct MailWorkflow<Handle: Hashable> {
             verified = { $0.target == target && $0.mailboxRow == target &&
                 $0.mailbox == request.query && $0.account == "Smart Mailboxes" }
         case .prepare, .archive:
-            let mailScope = Scope(account: before.account, mailbox: before.mailbox, sidebar: before.sidebar,
-                                  mailboxRow: before.mailboxRow, list: before.list)
-            let binding = ReviewedMail(grant: grant, revision: revision, scope: mailScope,
-                query: request.query, keep: request.keep, messages: before.messages)
+            let binding = ReviewedMail(grant: grant, revision: revision, session: session,
+                requestedAccount: request.account, requestedMailbox: request.mailbox, requestedQuery: request.query,
+                scope: mailScope, query: query, keep: request.keep, messages: before.messages)
             let identities = matches.compactMap(\.identity)
             guard identities.count == matches.count else {
                 return .refused("Mail needs a readable received date for each match. Review the message list again.")
@@ -309,7 +381,7 @@ struct MailWorkflow<Handle: Hashable> {
                     $0.received!.formatted(date: .abbreviated, time: .standard)
             }
             plan = ([detail + " · Current list headers containing " + scope[2],
-                "Keep newest \(request.keep) of \(matches.count). Archive rows \(positions). No deletion."] +
+                "Keep newest \(request.keep) of \(matches.count). Archive \(rows.count) messages. Archive rows \(positions). No deletion."] +
                 preview).joined(separator: "\n")
             if request.operation == .prepare {
                 prepared = binding
@@ -358,7 +430,7 @@ struct MailWorkflow<Handle: Hashable> {
                         return .refused("Mail changed. Nothing was sent.", refresh: true)
                     }
                 }
-                guard before.selection.matches(fresh.selection), reviewState.generation == reviewGeneration else {
+                guard searchCurrent(), before.selection.matches(fresh.selection), reviewState.generation == reviewGeneration else {
                     return .refused("Mail changed. Nothing was sent.", refresh: true)
                 }
                 if let reviewed, request.operation == .archive, .now >= reviewed.deadline {
@@ -367,9 +439,9 @@ struct MailWorkflow<Handle: Hashable> {
                 return nil
             },
             write: { write(input) }, effect: {
-                let after = snapshot(request)
+                let after = snapshot(request, search?.scope)
                 defer { prior = after }
-                guard let after, after.selected != nil, after.sidebar == before.sidebar, after.list == before.list,
+                guard let after, after.window == before.window, after.selected != nil, after.sidebar == before.sidebar, after.list == before.list,
                       request.operation == .smart || (after.account == before.account &&
                         after.mailbox == before.mailbox && after.mailboxRow == before.mailboxRow),
                       verified(after), prior == after else { return .none }
