@@ -164,7 +164,8 @@ struct InterruptRedirectTests {
             session.observeVoiceLevel(0.16, samples: 960, seq: 1, now: start + .milliseconds(40))
             await session.handleServerEvent(.taskPausing)
             await session.handleServerEvent(.taskPaused(resumeID: id, uncertain: false))
-            await session.handleServerEvent(.liveCorrection("Canopy, resume", packets: 1...1))
+            session.observeVoiceLevel(0.16, samples: 960, seq: 2, now: start + .milliseconds(80))
+            await session.handleServerEvent(.liveCorrection("Canopy, resume", packets: 1...2))
             #expect(session.correctionPhase == .parked && session.pausedTask == id)
             #expect(!gate.commitWrite())
         }

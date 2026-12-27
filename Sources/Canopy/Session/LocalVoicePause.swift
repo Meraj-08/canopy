@@ -5,6 +5,8 @@ import Foundation
 struct LocalVoicePause {
     private var floor = 0.02
     private var samples = 0
+    private var pending: UInt32?
+    private var usedForRevision = false
     private var previous: ContinuousClock.Instant?
     private var cooldown: ContinuousClock.Instant?
     private var latest: UInt32 = 0
@@ -18,16 +20,28 @@ struct LocalVoicePause {
         cooldown = until
     }
 
+    private mutating func resetSpeech() {
+        samples = 0
+        pending = nil
+        usedForRevision = false
+    }
+
+    mutating func consumeStrokeSpeech() {
+        guard samples > 0 else { return }
+        pending = nil
+        usedForRevision = true
+    }
+
     mutating func observe(_ level: Double, samples count: Int, seq: UInt32,
-                          running: Bool, now: ContinuousClock.Instant) -> Bool {
+                          running: Bool, deferring: Bool = false, now: ContinuousClock.Instant) -> Bool {
         guard seq > latest else { return false }
         if seq != latest &+ 1 || previous.map({ now - $0 > .milliseconds(200) }) == true {
-            samples = 0
+            resetSpeech()
         }
         latest = seq
         previous = now
         guard level.isFinite, (0...1).contains(level), count > 0 else {
-            samples = 0
+            resetSpeech()
             return false
         }
         // The capture meter is 3x RMS. Learn room/playback levels while idle
@@ -35,18 +49,25 @@ struct LocalVoicePause {
         let threshold = max(0.10, floor * 2.5)
         guard running, level >= threshold, cooldown.map({ now >= $0 }) ?? true else {
             floor += 0.08 * (level - floor)
-            samples = 0
+            resetSpeech()
             return false
         }
+        guard !usedForRevision else { return false }
         // Require 120 ms of contiguous audio across multiple callbacks. A tap
         // or one delayed buffer is insufficient. Debounce across quick resumes.
         let minimum = Int(PCM16Resampler.targetSampleRate * 0.12)
         let sustained = samples > 0 && samples + count >= minimum
         samples += count
         guard sustained else { return false }
-        samples = 0
+        if pending == nil { pending = seq }
+        return deferring || trigger(at: now)
+    }
+
+    mutating func trigger(at now: ContinuousClock.Instant) -> Bool {
+        guard let pending, let previous, now - previous <= .milliseconds(200) else { return false }
+        onset = pending
+        resetSpeech()
         cooldown = now + .milliseconds(1500)
-        onset = seq
         return true
     }
 
@@ -70,11 +91,28 @@ extension LiveSessionController {
                                try await $0.pauseTask()
                            }) {
         guard isLiveStreaming, liveAudioIsCurrent(at: now), let conn = connection else { return }
-        // A live stroke plan consumes command-bound speech to revise its
-        // remaining points. Queued drawings and ordinary drags still pause.
-        let running = isRunning && admitsLiveCorrections && correctionPhase == .idle
-            && authority?.isActive == true && !admitsInFlightStrokeRevision
-        guard localVoicePause.observe(level, samples: samples, seq: seq, running: running, now: now) else { return }
+        let running = isRunning && admitsLiveCorrections && correctionPhase == .idle && authority?.isActive == true
+        let drawing = admitsInFlightStrokeRevision
+        guard localVoicePause.observe(level, samples: samples, seq: seq, running: running,
+                                     deferring: drawing, now: now) else { return }
+        if drawing, let plan = authority?.strokePlan {
+            // Keep the microphone threshold and accumulated samples intact.
+            // Silence or a command-bound revision disarms this pending pause.
+            plan.onFinish = { [weak self, weak conn, weak plan] in
+                let end = ContinuousClock.now
+                guard let self, let conn, let plan, self.connection === conn,
+                      self.authority?.strokePlan === plan, self.authority?.isActive == true,
+                      self.isRunning, self.admitsLiveCorrections, self.correctionPhase == .idle,
+                      self.liveAudioIsCurrent(at: end), self.localVoicePause.trigger(at: end) else { return }
+                self.pauseForVoice(on: conn, at: end, requestPause: requestPause)
+            }
+            return
+        }
+        pauseForVoice(on: conn, at: now, requestPause: requestPause)
+    }
+
+    private func pauseForVoice(on conn: BrainConnection, at now: ContinuousClock.Instant,
+                               requestPause: @escaping @MainActor (BrainConnection) async throws -> Void) {
         beginLiveCorrection(on: conn, at: now)
         // Never wait for transport before fencing writes. Even a failed send
         // leaves the local deadline armed and cannot restore authority.

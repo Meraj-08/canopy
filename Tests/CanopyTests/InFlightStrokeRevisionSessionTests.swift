@@ -36,6 +36,57 @@ struct InFlightStrokeRevisionSessionTests {
         #expect(!session.draft.notice.isEmpty)
     }
 
+    @Test(arguments: ["outlasts", "quieter", "stop", "revision", "straddles"])
+    func meterDuringStroke(_ scenario: String) throws {
+        let (session, cleanup) = try session()
+        defer { session.emergencyStop(); cleanup() }
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        session.authority = gate
+        session.connection = BrainConnection(authority: gate)
+        session.requestedVoice = VoiceRoute(selection: UUID(), language: "en")
+        session.isLiveStreaming = true
+        session.micEnabled = true
+        let plan = ActiveStrokePlan(strokes: [wave], safeRect: target.windowBounds, commandID: "a")
+        gate.strokePlan = plan
+        let start = ContinuousClock.now
+        session.lastAudio = start
+        func level(_ i: Int, _ rms: Double) {
+            session.observeVoiceLevel(rms, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
+        }
+        session.receiveStrokeTranscript(command: "a", sequence: 1, final: nil)
+        level(1, 0.35)
+        level(2, 0.35)
+        if scenario != "straddles" { level(3, 0.35) }
+        try #require(gate.isActive && session.correctionPhase == .idle)
+        switch scenario {
+        case "stop":
+            session.receiveStrokeTranscript(command: "a", sequence: 1, final: "Canopy, Stop")
+            #expect(!gate.isActive && !session.isRunning)
+            return
+        case "revision":
+            session.receiveStrokeTranscript(command: "a", sequence: 1, final: "Canopy, a bit lower")
+            #expect(plan.revision == 1)
+            level(4, 0.35)
+        case "quieter": level(4, 0)
+        default: break
+        }
+        plan.finish()
+        if scenario == "revision" {
+            #expect(gate.isActive && session.correctionPhase == .idle)
+            return
+        }
+        if scenario == "quieter" {
+            try #require(gate.isActive)
+            for i in 5...7 { level(i, 0.11) }
+        } else if scenario == "straddles" {
+            try #require(gate.isActive)
+            level(3, 0.35)
+        }
+        #expect(session.correctionPhase == .draining)
+        #expect(!gate.commitWrite())
+    }
+
     @Test func replayTranscriptDuringRealDriverDispatch() async throws {
         let (session, cleanup) = try session()
         defer { cleanup() }

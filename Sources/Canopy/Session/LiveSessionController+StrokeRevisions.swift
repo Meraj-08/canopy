@@ -36,6 +36,7 @@ extension LiveSessionController {
         }
         guard plan.consumeSpeech(sequence) else { return }
         if let edit = StrokeRevisionParser.parse(addressed) {
+            localVoicePause.consumeStrokeSpeech()
             reportStrokeRevision(edit, plan.apply(edit))
         } else if handleLiveCorrection(final, mode: activeMode, spoken: true) == .unrecognized {
             _ = handleLiveCorrection("pause", mode: activeMode, spoken: true)
