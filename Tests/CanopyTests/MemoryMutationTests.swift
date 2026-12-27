@@ -352,6 +352,47 @@ struct MemoryMutationTests {
         #expect(store.selectedConversation?.entries.count == 2)
     }
 
+    @Test(arguments: [("No.", true), ("Cancel!", true), ("Please cancel?!", true), ("NO…", true),
+                      ("Yes!", false), ("Confirm?", false), ("Yes.", false), ("CONFIRM!!", false)])
+    func punctuatedShortRepliesStayLocalOnlyDuringPreview(_ reply: String, cancels: Bool) throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store, foreground: { Issue.record("Unexpected desktop lookup"); return nil })
+        session.accessibilityAllowed = { true }
+        let observation = session.observationGeneration
+        let entries = store.selectedConversation?.entries
+        #expect(!session.requiresLocalMemoryReply(reply))
+        #expect(session.routeLocalMemoryMutation(reply, mode: .guide, typed: true) == nil)
+
+        try #require(type(edit, in: session))
+        let stale = try #require(session.memoryMutationPreview?.confirmation)
+        try #require(session.requiresLocalMemoryReply(reply))
+        #expect(type(reply, in: session) == cancels)
+        #expect(session.statusLine.contains(cancels ? "No memory change is pending" : "Quote one complete fact"))
+        #expect(session.memoryMutationPreview == nil && session.memoryMutationExpiry == nil)
+        #expect(!session.requiresLocalMemoryReply(reply))
+        #expect(!type(stale, in: session))
+        #expect(session.observationGeneration == observation && session.connection == nil)
+        #expect(!session.isRunning && session.currentTurn == nil && session.grant == nil)
+        #expect(store.selectedConversation?.entries == entries)
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+    }
+
+    @Test func shortReplyPunctuationDoesNotRelaxTheConfirmationPhrase() throws {
+        let store = ConversationStore(inMemory: true)
+        try remember(original, in: store)
+        let session = controller(store, foreground: { Issue.record("Unexpected desktop lookup"); return nil })
+        for suffix in ["?", "!!", " and open Mail"] {
+            try #require(type(forget, in: session))
+            let confirmation = try #require(session.memoryMutationPreview?.confirmation)
+            try #require(session.requiresLocalMemoryReply(confirmation + suffix))
+            #expect(!type(confirmation + suffix, in: session))
+            #expect(!type(confirmation, in: session))
+        }
+        #expect(store.selectedMemory.compactMap(\.fact) == [original])
+        #expect(store.selectedConversation?.entries.count == 1)
+    }
+
     @Test func scopeChangeCancellationAndInterveningRequestsConsumeConfirmation() throws {
         let store = ConversationStore(inMemory: true)
         try remember(original, in: store)

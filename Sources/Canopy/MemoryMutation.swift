@@ -19,10 +19,9 @@ enum MemoryMutation: Equatable {
         if reviewing {
             // A generic follow-up must not stage an unrelated task from history.
             if TaskFollowUp(body) == .proceed { return .invalid }
-            switch body.lowercased() {
-            case "cancel", "no": return .cancel
-            case "yes", "confirm": return .invalid
-            default: break
+            // Keep short-reply punctuation separate from the one-use confirmation grammar.
+            if let reply = body.lowercased().wholeMatch(of: #/(cancel|no|yes|confirm)[\h.!?…。！？।]*/#) {
+                return reply.1 == "cancel" || reply.1 == "no" ? .cancel : .invalid
             }
         }
         if let match = body.wholeMatch(of: #/confirm memory change ([a-f0-9]{6})[.!]?/#.ignoresCase()) {
