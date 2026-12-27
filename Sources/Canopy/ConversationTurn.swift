@@ -16,6 +16,8 @@ final class ConversationTurn {
     private var uncertainCommands = Set<String>()
     private(set) var hasVerifiedAction = false
     var previewObservationRetired = false
+    private(set) var observationVerifiedAt: Date?
+    private(set) var appNotesUse: AnswerProvenance.AppNotesUse?
     var uncertain: Bool { !uncertainCommands.isEmpty }
     var usedAppNotes: Bool { appNotesName != nil }
 
@@ -35,13 +37,15 @@ final class ConversationTurn {
         writtenReply = text
     }
 
-    func useAppNotes(for appName: String) {
+    func useAppNotes(for appName: String, revision: UUID, at date: Date = .now) {
         appNotesName = appName
+        if !store.isPrivate { appNotesUse = .init(revision: revision, includedAt: date) }
         writtenReply = nil
     }
 
     func discardAppNotesMarker() {
         appNotesName = nil
+        appNotesUse = nil
     }
 
     func pending(id: String, review: Bool, kind: String = "") {
@@ -103,6 +107,24 @@ final class ConversationTurn {
     func confirmInterruptedEdit(_ id: String) {
         guard liveVoice, !finished, uncertainCommands.remove(id) != nil else { return }
         record(id: id, kind: "edit", verified: true, certainty: .observedEffect)
+    }
+
+    /// Called after the current, scoped native result has been delivered.
+    func recordVerifiedObservation(_ result: DesktopResult, for action: DesktopAction, at date: Date = .now) {
+        guard !finished, !store.isPrivate, result.ok, result.verified, !result.partialChange,
+              action.kind != "inspect" else { return }
+        if result.dispatchCertainty != .observedEffect {
+            guard result.dispatchCertainty == .notSent else { return }
+            switch (action.kind, action.args.operation) {
+            case ("verify", _), ("mail", "read"), ("mail", "search"):
+                break
+            case ("move_window", _), ("maximize", _):
+                guard action.args.position != "undo" else { return }
+            default:
+                return
+            }
+        }
+        observationVerifiedAt = date
     }
 
     static func status(_ status: String) -> ConversationEntry.Status {

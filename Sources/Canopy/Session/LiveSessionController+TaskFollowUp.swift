@@ -38,7 +38,11 @@ extension LiveSessionController {
             }
             defer { leavePlanOnly() }
             let report = canReviewFollowUp ? TaskFollowUp.archiveReport(in: conversations, now: historyQueryNow()) : nil
-            showLocalMemoryReply(report ?? "I couldn’t verify exact changes for the last task in this chat.")
+            if let report {
+                showLocalMemoryReply(report.message, sources: AnswerProvenance(records: [report.source]))
+            } else {
+                showLocalMemoryReply("I couldn’t verify exact changes for the last task in this chat.")
+            }
             return true
         }
         _ = stageFollowUp(request)

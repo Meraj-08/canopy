@@ -585,6 +585,7 @@ SWIFT
         "$REPO_ROOT/Sources/Canopy/ConversationStore.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationMemory.swift" \
         "$REPO_ROOT/Sources/Canopy/ConversationTurn.swift" \
+        "$REPO_ROOT/Sources/Canopy/AnswerProvenance.swift" \
         "$PROBE_SRC" -o "$PROBE_BIN"
     PROBE_PREFIX="canopy.install.upgrade.probe.$$"
     assert_ok "clean install opens onboarding, starts empty, and persists its first verified task" \
