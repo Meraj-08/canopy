@@ -34,6 +34,9 @@ struct ReleaseWorkflowEvaluationTests {
                    case .correction(let change) = CommandIntentParser.parse(text) {
                     response["correction"] = change
                 }
+            case "canvas-check-native":
+                let desktop = try #require(world)
+                response = ["acknowledged": try desktop.acknowledgeNativeCanvasReceipt()]
             case "canvas-reconnect":
                 let previous = try #require(world)
                 do {
@@ -114,7 +117,9 @@ private final class ReleaseWorkflowDesktop {
         if let previous {
             previous.canvasBroker?.finish(previous.grant, stopped: true)
         }
-        let broker = try ExecutionBroker(directory: path)
+        // Canopy keeps one broker for the lifetime of the app. A fresh Brain
+        // connection changes its grant, while the native writer lock stays held.
+        let broker = try previous?.canvasBroker ?? ExecutionBroker(directory: path)
         canvasBroker = broker
         guard case .accepted(let grant) = try broker.admit(caller: "fixture", request: scenario, body: scenario) else {
             throw ExecutionBroker.Failure.unavailable
@@ -156,7 +161,7 @@ private final class ReleaseWorkflowDesktop {
             guard case .mouseDragged = event else { return }
             drags += 1
             guard drags == 1 else { return }
-            if ["stop-mid-stroke", "stop-then-correct", "history-release", "history-no-click"].contains(scenario) {
+            if ["stop-mid-stroke", "stop-then-correct", "history-release", "history-fallback", "history-no-click"].contains(scenario) {
                 stopBoundary = count
                 authority.revoke()
             } else if let plan = authority.strokePlan, let edit = StrokeRevisionParser.parse(correction) {
@@ -185,6 +190,14 @@ private final class ReleaseWorkflowDesktop {
                 fileSystem: InMemoryFolderValidationFileSystem(directories: []), homeDirectory: "/fixture"),
             canPost: { true })
         if scenario == "stale-reference" { _ = executor.bindObservationScope(scope, mediaRequirement: .imageRequired) }
+    }
+
+    func acknowledgeNativeCanvasReceipt() throws -> Bool {
+        guard let broker = canvasBroker else { return false }
+        broker.finish(grant, stopped: true)
+        guard let review = broker.beginUnresolvedIntentReview() else { return false }
+        try broker.acknowledgeUnresolvedIntent(review, manuallyInspected: true)
+        return true
     }
 
     deinit { if let folder { try? FileManager.default.removeItem(at: folder) } }

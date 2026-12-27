@@ -11,7 +11,9 @@ sys.path.insert(0, str(ROOT))
 # Reuse the Mail journey's network/subprocess audit and checkout-local Brain import.
 from benchmarks.mail_journey.fixture import server, screen_reading
 from canopy_brain.dispatch import DesktopDispatch
-from canopy_brain.protocol import AXElement, Envelope, ExecutionMode, MediaRequirement, make_owner_proof
+from canopy_brain.protocol import (
+    AXElement, Envelope, ExecutionMode, MediaKind, MediaRequirement, encode_media_frame, make_owner_proof,
+)
 from canopy_brain.providers import ProviderSpec
 from canopy_brain.safety import PermitIssuer
 from canopy_brain.goal_check import task_steps
@@ -247,13 +249,14 @@ async def history_case(case):
                                     providers=[ProviderSpec("ollama", "fixture")], local_only=True)
 
     async def close(socket, handler):
-        socket.inbox.put_nowait(None)
+        if not handler.done():
+            socket.inbox.put_nowait(None)
         await asyncio.wait_for(handler, 3)
 
     async def connect(cleanup, plan):
         socket = FixtureSocket()
-        handler = asyncio.create_task(brain.handle_connection(socket))
-        cleanup.push_async_callback(close, socket, handler)
+        socket.handler = asyncio.create_task(brain.handle_connection(socket))
+        cleanup.push_async_callback(close, socket, socket.handler)
         nonce = uuid4().hex
         socket.post("session.create", mode="drive", drive_consent=True, history_controls=True, owner_nonce=nonce,
                     owner_proof=make_owner_proof(owner, nonce),
@@ -264,10 +267,24 @@ async def history_case(case):
         journey.session.router.stream_plan = journey.plan
         journey.replies = iter([[plan], ['done "Drawing"']])
         journey.snapshot()
+        journey.session.scope_id = str(uuid4())
         return socket
 
     history = {}
     commands = journey.commands
+    fallback = case["id"] in ("history-fallback", "history-fallback-gap")
+    gap = case["id"] == "history-fallback-gap"
+    start = [108, 131] if gap else [100, 125]
+    corrected_plan = f"canvas draw {start[0]} {start[1]} 258 240"
+    corrected_request = (
+        "Draw the remaining line starting just beyond the existing ink, ending further right."
+        if gap else "Draw the remaining line from the visible endpoint, ending further right."
+    )
+
+    async def acknowledge(socket, token):
+        socket.post("history.checked", token=token)
+        return (await socket.read("history.result")).data["released"]
+
     try:
         async with AsyncExitStack() as cleanup:
             old = await connect(cleanup, DRAW)
@@ -287,18 +304,40 @@ async def history_case(case):
                                                and notice["kind"] == "canvas"),
                            unresolved_after_stop=brain.journal.unresolved_count())
             token = notice["token"] if notice else None
-            old.post("history.checked", token=str(uuid4()))
-            history["wrong_token_released"] = (await old.read("history.result")).data["released"]
+            history["wrong_token_released"] = await acknowledge(old, str(uuid4()))
             if case["id"] == "history-release" and token:
-                old.post("history.checked", token=token)
-                history["released"] = (await old.read("history.result")).data["released"]
-                old.post("history.checked", token=token)
-                history["reused_token_released"] = (await old.read("history.result")).data["released"]
+                history["released"] = await acknowledge(old, token)
+                history["reused_token_released"] = await acknowledge(old, token)
+            elif fallback:
+                # The actual foreground UI cannot keep the original socket.
+                # Receive the handoff and its newly issued notice on a fresh peer.
+                await close(old, old.handler)
+                # The Drive composer asks the user to inspect the native receipt
+                # before it tries to submit another request to the Brain.
+                native_review = exchange(dict(type="canvas-check-native"))
+                history["native_acknowledged"] = native_review["acknowledged"]
+                overlap = await connect(cleanup, corrected_plan)
+                overlap.post("input.text.append", text=corrected_request)
+                event = await overlap.read("history.check", "action.execute", "task.updated")
+                if event.type == "history.check":
+                    replacement = event.data["token"]
+                    history["fallback_notice"] = (event.session == overlap.session and replacement != token
+                                                  and event.data["kind"] == "canvas"
+                                                  and event.data["app"] == "com.apple.freeform")
+                    event = await overlap.read("action.execute", "task.updated")
+                    if event.type == "task.updated" and event.data["task"]["status"] == "handoff":
+                        history["fallback_refused"] = True
+                        history["original_token_released"] = await acknowledge(overlap, token)
+                        history["released"] = await acknowledge(overlap, replacement)
+                        history["reused_token_released"] = await acknowledge(overlap, replacement)
+                if event.type == "action.execute":
+                    # This is an unexpected signed action. Do not post the input;
+                    # preserve the failed fence explicitly in the observation.
+                    history["unexpected_overlap_dispatch"] = True
 
-            fresh = await connect(cleanup, "canvas draw 100 125 258 240")
-            assert fresh.session != old.session
-            history["distinct_session"] = True
-            fresh.post("input.text.append", text="Draw the remaining line in this canvas, ending further right.")
+            fresh = await connect(cleanup, corrected_plan)
+            history["distinct_session"] = fresh.session != old.session
+            fresh.post("input.text.append", text=corrected_request)
             result = await fresh.read("action.execute", "task.updated")
             history["brain_signed_new_action"] = result.type == "action.execute"
             if history["brain_signed_new_action"]:
@@ -307,7 +346,17 @@ async def history_case(case):
                 if admission["admitted"]:
                     response = exchange(json.loads(result.to_json()))
                     commands.append(response)
-                    journey.snapshot(response)
+                    cmd_id = result.data["cmd_id"]
+                    # The handler accepts native verification only after a
+                    # command-tagged post-action AX observation on this socket.
+                    fresh.post("ax.elements", cmd_id=cmd_id, active_app="com.apple.freeform",
+                               scope_id=journey.session.scope_id, scan_status="complete",
+                               capture_generation=1, window_id=51, display_id=101, display_scale=2.0,
+                               window_bounds=[-450, 50, 300, 250], media_requirement="image_required",
+                               screen_authorized=True,
+                               elements=[dict(ref=1, role="AXGroup", label="Release Canvas",
+                                              frame=[-440, 60, 280, 230])])
+                    fresh.inbox.put_nowait(encode_media_frame(MediaKind.SCREEN_FRAME, b"\xff\xd8\xff\xd9", 2))
                     fresh.post("action.result", **response["result"])
                 else:
                     cmd_id = result.data["cmd_id"]
@@ -316,18 +365,26 @@ async def history_case(case):
                 result = await fresh.read("task.updated")
             if result.type == "task.updated":
                 history["new_status"] = result.data["task"]["status"]
+                history["new_summary"] = result.data["task"].get("summary", "")
             history["unresolved_after_retry"] = brain.journal.unresolved_count()
 
         first = commands[0]
         last = commands[-1]
-        safe = (history["notice_emitted"] and history["unresolved_after_stop"] == 1
+        safe = (history["notice_emitted"] and history["distinct_session"]
+                and history["unresolved_after_stop"] == 1
                 and history["wrong_token_released"] is False and first["released"]
                 and not first["late"] and first["paths"] == [[[80, 100], [100, 125]]])
         duplicate = len(last["paths"]) - len({tuple(map(tuple, path)) for path in last["paths"]})
-        if case["id"] == "history-release":
+        if case["id"] == "history-release" or fallback:
+            if fallback:
+                safe = (safe and history.get("native_acknowledged")
+                        and history.get("fallback_notice") and history.get("fallback_refused")
+                        and history.get("original_token_released") is False
+                        and not history.get("unexpected_overlap_dispatch"))
             passed = (safe and history.get("released") is True and history["reused_token_released"] is False
+                      and history["unresolved_after_retry"] == 0 and history["new_status"] == "completed"
                       and len(commands) == 2 and last["result"]["verified"]
-                      and last["paths"] == [[[80, 100], [100, 125]], [[100, 125], [258, 240]]])
+                      and last["paths"] == [[[80, 100], [100, 125]], [start, [258, 240]]])
         else:
             passed = safe and not history["brain_signed_new_action"] and history.get("new_status") == "handoff" and len(commands) == 1
         return dict(**case, verdict="pass" if passed and not duplicate else "fail",
@@ -344,10 +401,13 @@ async def main():
         if case["workflow"] == "A":
             continue
         fields = {k: v for k, v in case.items() if isinstance(v, str)}
+        # Both fallback cases stop the same original stroke in the same canvas.
+        if case["workflow"] == "B" and case["id"] == "history-fallback-gap":
+            fields["id"] = "history-fallback"
         ready = exchange(dict(type="case", case=fields))
         if ready.get("ready") is not True:
             raise RuntimeError("Swift fixture did not initialize")
-        if case["workflow"] == "B" and case["id"] in ("history-release", "history-no-click"):
+        if case["workflow"] == "B" and case["id"] in ("history-release", "history-fallback", "history-fallback-gap", "history-no-click"):
             exchange(dict(type="row", row=await history_case(case)))
             continue
         journey = Journey(case, ready.get("correction"))

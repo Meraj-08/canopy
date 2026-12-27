@@ -58,7 +58,7 @@ def cases():
         ("hinglish", "hinglish", "Blank canvas par ek open shape banao.", "Isko thoda right kar do"),
         ("stop-then-correct", "en", "Draw an open chevron in the blank canvas.", "Move it a little right"),
         *[(stage, "en", "Draw an open chevron in the blank canvas.", "") for stage in (
-            "history-release", "history-no-click", "stop-during-planner", "stop-at-approval", "stop-before-write", "stop-mid-stroke",
+            "history-release", "history-fallback", "history-fallback-gap", "history-no-click", "stop-during-planner", "stop-at-approval", "stop-before-write", "stop-mid-stroke",
             "stop-at-readback", "stale-reference", "moved-window", "covered-window",
             "document-changed", "lost-result")],
     ]:
@@ -66,6 +66,9 @@ def cases():
         if name == "history-release":
             steps = ["plan", "approve", "partial stroke", "Stop", "history.check", "wrong token",
                      "valid token", "reused token", "new session", "native admission", "corrected line readback"]
+        elif name in ("history-fallback", "history-fallback-gap"):
+            steps = ["plan", "approve", "partial stroke", "Stop", "disconnect", "native receipt review", "overlap refused on new session",
+                     "fresh history.check", "valid token", "third session", "native admission", "corrected line readback"]
         elif name == "history-no-click":
             steps = ["plan", "approve", "partial stroke", "Stop", "history.check", "wrong token",
                      "new session without acknowledgement", "replay fence"]
