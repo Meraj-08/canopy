@@ -108,16 +108,19 @@ struct WebFrameReferences {
         (value as? URL)?.absoluteString ?? (value as? String) ?? ""
     }
 
-    func permits(_ control: AXUIElement, chain: [AXUIElement]?, point: CGPoint, hit: () -> Bool,
+    func permits(_ control: AXUIElement, chain: @autoclosure () -> [AXUIElement]?,
+                 point: CGPoint, hit: () -> Bool,
                  tabs: [AXUIElement: Bool], selected: (AXUIElement) -> Bool?,
-                 page: AXUIElement?, browser: Bool,
+                 page: AXUIElement?, browser: @autoclosure () -> Bool,
                  children: (AXUIElement, Int) -> (nodes: [AXUIElement], status: AXScanStatus)) -> Bool {
-        guard let original = paths[control], let chain else { return false }
+        // Native controls stay entirely on the normal covering path.
+        guard contains(control) else { return true }
+        guard let original = paths[control], let chain = chain() else { return false }
         var liveTabs = [AXUIElement: Bool]()
         for tab in tabs.keys { liveTabs[tab] = selected(tab) }
         var current = Self()
         current.record(control, chain: chain, cache: .window(), tabs: liveTabs,
-                       page: page, browser: browser, children: children)
+                       page: page, browser: browser(), children: children)
         return original.permits(current.paths[control], point: point, hit: hit())
     }
 }

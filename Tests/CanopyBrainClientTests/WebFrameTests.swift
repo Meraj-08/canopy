@@ -99,3 +99,32 @@ extension WebFrameTests {
         }
     }
 }
+
+extension WebFrameTests {
+    @MainActor @Test func nativeControlSkipsFrameReadsAndKeepsTheOriginalHold() {
+        // A local opaque handle only. No Accessibility requests go to a process.
+        let button = AXUIElementCreateApplication(pid_t.max)
+        let references = WebFrameReferences()
+        var reads = 0
+        func chain() -> [AXUIElement]? {
+            reads += 1
+            return nil
+        }
+        let frameCurrent = references.permits(button, chain: chain(), point: .zero,
+            hit: { reads += 1; return false }, tabs: [:], selected: { _ in reads += 1; return nil },
+            page: nil, browser: false, children: { _, _ in reads += 1; return ([], .unavailable) })
+        #expect(reads == 0)
+        #expect(frameCurrent)
+        for (stale, covered) in [(false, false), (false, true), (true, false)] {
+            let result = ReferenceCovering.hold(stale: stale || !frameCurrent, drive: true,
+                kind: "ax_press", role: "AXButton", frame: CGRect(x: 10, y: 10, width: 60, height: 40),
+                windowFrame: nil, boundsChanged: false, midpointCovered: covered)
+            if stale || covered {
+                #expect(result?.dispatchCertainty == .notSent)
+                #expect(result?.canLookAgain == true)
+            } else {
+                #expect(result == nil)
+            }
+        }
+    }
+}

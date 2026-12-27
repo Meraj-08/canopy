@@ -689,20 +689,21 @@ public final class DesktopActionExecutor {
         _ element: AXUIElement, role: String, observed: [Double], kind: String,
         mode: BrainExecutionMode, window: AXUIElement
     ) -> DesktopResult? {
+        let stale = applyPinnedStale()
         let raw = AXTreeCrawler.frameAttribute(element)
         let frame = raw ?? .zero
         let boundsChanged = ReferenceCovering.boundsChanged(observed: observed, current: raw)
         let point = CGPoint(x: frame.midX, y: frame.midY)
-        let frameChanged = webFrames.contains(element) && !webFrames.permits(
+        let frameChanged = !webFrames.permits(
             element, chain: path(element, through: window), point: point,
             hit: { self.hit(element, point: point) },
             tabs: selectedTabs, selected: { self.tabSelection($0, role: $0.string(kAXRoleAttribute)) },
             page: surface?.webArea, browser: ActionRisk.isBrowser(app?.bundleIdentifier ?? ""), children: children)
-        let covered = !webFrames.contains(element) && !hit(element, point: point)
-        let stale = applyPinnedStale() || frameChanged
         if frameChanged { invalidated = true }
+        let covered = !hit(element, point: point)
+        let staleDuringRead = webFrames.contains(element) && applyPinnedStale()
         return ReferenceCovering.hold(
-            stale: stale, drive: mode == .drive, kind: kind, role: role, frame: frame,
+            stale: stale || frameChanged || staleDuringRead, drive: mode == .drive, kind: kind, role: role, frame: frame,
             windowFrame: AXTreeCrawler.frameAttribute(window), boundsChanged: boundsChanged,
             midpointCovered: covered
         )
