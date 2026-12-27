@@ -60,6 +60,31 @@ struct LiveConversationTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func budgetBeforePlannerFailureSurvivesRecordingTeardown(unknownUsage: Bool) async throws {
+        try await withRecording { session, conn in
+            let target = try #require(session.boundTarget)
+            try #require(session.beginLiveVoiceTurn(requestID: "lookup", on: conn))
+            session.taskStarted = true
+            session.committedUSD = 0.50
+            session.unreportedReservationGeneration = session.generation
+            let remaining = unknownUsage ? 1.50 : 1.90
+            let spent = unknownUsage ? 0.0 : 0.10
+            let report = try #require(BrainServerEvent.parse(jsonString:
+                #"{"type":"budget.update","data":{"calls":1,"input_tokens":1,"output_tokens":1,"spent_usd":\#(spent),"max_usd":2,"remaining_usd":\#(remaining)}}"#))
+            await session.handleServerEvent(report)
+            await session.handleServerEvent(.plannerResult(status: "parse_error", summary: "Invalid plan"))
+            #expect(!session.micEnabled && !session.isLiveStreaming && session.connection == nil)
+            #expect(!session.unreportedReservation)
+            let liability = unknownUsage ? 0.50 : 0.10
+            session.lowerLimit(to: 1.0)
+            #expect(abs(session.previousSpendUSD - liability) < 0.00001)
+            let fresh = try installRecording(on: session, target: target)
+            try #require(session.beginLiveVoiceTurn(requestID: "next", on: fresh))
+            #expect(abs(session.remainingAllowance - (1.0 - liability)) < 0.00001)
+        }
+    }
+
     @Test func sameConnectionStillWaitsForBudgetReport() async throws {
         try await withRecording { session, conn in
             session.unreportedReservationGeneration = session.generation

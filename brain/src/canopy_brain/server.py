@@ -2526,8 +2526,11 @@ class CanopyBrainServer:
         # No paid submission until the authenticated owner has recorded its
         # upper bound. A disconnected or stopped client cannot release a later call.
         pending_spend: dict[str, asyncio.Future[bool]] = {}
+        unreported_spend = False
 
         async def record_spend(committed: float) -> None:
+            nonlocal unreported_spend
+            unreported_spend = True
             key = str(uuid.uuid4())
             recorded = pending_spend[key] = asyncio.get_running_loop().create_future()
             try:
@@ -2828,20 +2831,26 @@ class CanopyBrainServer:
                     task.reply_warning = ""
 
         async def report_result(outcome: dict, *, dictation: bool = False) -> None:
-            nonlocal finishing
+            nonlocal finishing, unreported_spend
             if (session.voice_v1 and session.mic_authorized and not correction_paused
                     and not session.pending_effect and session.review is None
                     and outcome["task"]["status"] in ("completed", "verified", "response", "preview")):
                 finishing = asyncio.current_task()
             try:
-                # The scoped client retires this connection on completion.
-                if session.scoped_background:
+                # A terminal event can retire a scoped or recording socket immediately,
+                # even on nominal success if the Mac has lost consent or write certainty.
+                budget_first = session.scoped_background or (
+                    route_required and preparation is not None and unreported_spend
+                )
+                if budget_first:
+                    unreported_spend = False
                     await emit("budget.update", session.budget.report())
                 revalidate_reply(outcome, final=True)
                 await emit("task.updated", outcome)
                 if dictation:
                     await apply_model_switch()
-                if not session.scoped_background:
+                if not budget_first:
+                    unreported_spend = False
                     await emit("budget.update", session.budget.report())
             finally:
                 finishing = None

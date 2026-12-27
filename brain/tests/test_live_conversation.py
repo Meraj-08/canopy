@@ -298,3 +298,59 @@ class TestLiveConversation(VoiceSessionFixture):
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
         self.assertEqual(len(self.session.tasks), 1)
         self.assertIsNone(self.session.desktop.pending)
+
+
+class TestLiveVoiceBudget(VoiceSessionFixture):
+    options = {**TestLiveConversation.options, "mode": "guide", "drive_consent": False,
+               "capabilities": [*TestLiveConversation.options["capabilities"], "budget.reserve.v1"]}
+
+    async def paid_lookup(self, *, malformed):
+        budget = self.session.budget
+
+        async def plan(**kwargs):
+            # Exercise the real reservation handshake and parser without a provider.
+            charge = await budget.reserve_recorded("openai", 1000, 500, model="gpt-6.2-sol", role="planner")
+            if malformed:
+                budget.settle(charge, 100, 10)
+                return "ollama:fixture", ["move invalid"], 1.0
+            budget.mark_usage_unknown(charge)
+            return "ollama:fixture", ['say "Test answer"'], 1.0
+
+        self.session.router.stream_plan = plan
+        self.submit("ax.elements", **TestLiveConversation.target)
+        self.submit("live.start", **request(), live_corrections=True)
+        await self.read("live.state")
+        self.stt.canned_text = "Canopy, find the total in this window"
+        self.feed(1)
+        key = (await self.read("ax.query")).data["request_id"]
+        self.submit("ax.result", request_id=key, **TestLiveConversation.target)
+        await self.read("task.started")
+        reservation = (await self.read("budget.reserve")).data
+        self.submit("budget.recorded", request_id=reservation["request_id"])
+        report = (await self.read("budget.update")).data
+        outcome = (await self.read("task.updated")).data
+        self.assertEqual(outcome["budget"], report)
+        return reservation["committed_usd"], report, outcome["task"]["status"]
+
+    async def test_settled_charge_precedes_parse_error_teardown(self):
+        committed, report, status = await self.paid_lookup(malformed=True)
+        self.assertEqual(status, "parse_error")
+        self.assertGreater(report["spent_usd"], 0)
+        self.assertLess(report["spent_usd"], committed)
+        self.assertEqual(report["reserved_usd"], 0)
+        self.submit("live.stop")
+        await self.read("live.state")
+        self.assertFalse(self.session.mic_authorized)
+
+    async def test_unknown_charge_survives_unpaid_followup_without_reordering_it(self):
+        committed, report, status = await self.paid_lookup(malformed=False)
+        self.assertEqual(status, "preview")
+        self.assertAlmostEqual(report["reserved_usd"], committed)
+        self.stt.canned_text = "Canopy, scroll down"
+        self.feed(2)
+        key = (await self.read("ax.query")).data["request_id"]
+        self.submit("ax.result", request_id=key, **TestLiveConversation.target)
+        await self.read("task.started")
+        await self.read("task.updated")
+        followup = (await self.read("budget.update")).data
+        self.assertAlmostEqual(followup["reserved_usd"], committed)

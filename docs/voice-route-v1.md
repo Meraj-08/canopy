@@ -91,6 +91,11 @@ another `live.start`. A follow-up arriving during the final budget report
 waits for that report. Speech during ongoing work still uses the interruption
 and correction checks.
 
+When a recording has an outstanding paid reservation, Brain sends
+`budget.update` before `task.updated`. This lets the Mac stop capture on
+a failed task with the settled cost already recorded. Unknown usage still
+counts against the allowance at the reserved amount.
+
 Each new task needs a fresh `ax.query`, target check, observation and any
 required permits and approvals. The Mac keeps the screen-read restrictions
 for the recording and stores only generic voice request and outcome labels
