@@ -10,7 +10,7 @@ final class ConversationTurn {
     private let liveVoice: Bool
     private let transientReply: Bool
     private var appNotesName: String?
-    private var pendingAction: String?
+    private var pendingAction: (id: String, kind: String)?
     private var writtenReply: String?
     private var finished = false
     private var uncertainCommands = Set<String>()
@@ -19,9 +19,10 @@ final class ConversationTurn {
     var usedAppNotes: Bool { appNotesName != nil }
 
     init?(store: ConversationStore, requestID: UUID, goal: String, target: String?,
-          mode: BrainExecutionMode, liveVoice: Bool = false, transientReply: Bool = false) {
+          mode: BrainExecutionMode, liveVoice: Bool = false, transientReply: Bool = false, typed: Bool = false) {
         guard let id = store.begin(goal: liveVoice ? "Live voice request" : goal, target: target,
-                                   mode: mode.rawValue, requestID: requestID) else { return nil }
+                                   mode: mode.rawValue, requestID: requestID,
+                                   excludeFromMemory: !typed || liveVoice || transientReply) else { return nil }
         self.store = store
         self.entryID = id
         self.liveVoice = liveVoice
@@ -42,23 +43,53 @@ final class ConversationTurn {
         appNotesName = nil
     }
 
-    func pending(id: String, review: Bool) {
+    func pending(id: String, review: Bool, kind: String = "") {
         guard !finished else { return }
-        pendingAction = id
+        let kind = review && kind.isEmpty ? "edit" : kind
+        pendingAction = (id, kind)
+        let waiting = kind == "lesson_press" ? "Waiting for lesson approval" : "Waiting for edit approval"
         store.recordStep(ConversationStep(id: id,
-            summary: review ? "Waiting for edit approval" : "Checking action outcome",
-            verification: .pending), for: entryID)
+            summary: review ? waiting : "Checking action outcome",
+            verification: .pending), for: entryID, operation: .init(kind: kind))
+    }
+
+    func recordReview(id: String, decision: TaskProgressNote.Review.Decision) {
+        guard !finished, pendingAction?.id == id else { return }
+        store.recordReview(decision, stepID: id, for: entryID)
+    }
+
+    /// A denied handoff has no executor callback to close its pending step.
+    func recordLessonReview(id: String, approved: Bool, allowed: Bool) {
+        guard !finished, pendingAction?.id == id, pendingAction?.kind == "lesson_press" else { return }
+        if allowed {
+            recordReview(id: id, decision: .approved)
+        } else {
+            recordReview(id: id, decision: approved ? .invalidated : .notApproved)
+            record(id: id, kind: "lesson_press", verified: false, certainty: .notSent)
+        }
+    }
+
+    func record(id: String, kind: String, result: DesktopResult) {
+        record(id: id, kind: kind, verified: result.ok && result.verified && !result.partialChange,
+               certainty: result.partialChange ? .possiblySent : result.dispatchCertainty)
     }
 
     func record(id: String, kind: String, verified: Bool, certainty: DispatchCertainty) {
         guard !finished else { return }
-        if pendingAction == id { pendingAction = nil }
-        let state: ConversationStep.Verification = verified ? .verified : certainty == .notSent ? .refused : .uncertain
-        if verified { hasVerifiedAction = true }
+        if pendingAction?.id == id { pendingAction = nil }
+        // A successful zero-input readback (including an already matching
+        // placement) is evidence of a check only. Dispatch alone proves nothing.
+        let operation = TaskProgressNote.Operation(kind: kind)
+        let inspection = certainty == .notSent && (operation == .check || operation == .window)
+        let confirmed = verified && (certainty == .observedEffect || inspection)
+        let state: ConversationStep.Verification = confirmed ? .verified : certainty == .notSent ? .refused : .uncertain
+        if confirmed { hasVerifiedAction = true }
         if state == .uncertain { uncertainCommands.insert(id) }
         // Neither AX evidence nor action arguments belong in conversation history.
-        let label = kind.replacingOccurrences(of: "_", with: " ").capitalized
-        store.recordStep(ConversationStep(id: id, summary: label, verification: state), for: entryID)
+        let recorded: TaskProgressNote.Operation = confirmed && inspection ? .check : operation
+        let label = TaskProgressNote.MailStep(kind: kind)?.rawValue ?? recorded.rawValue
+        store.recordStep(ConversationStep(id: id, summary: label, verification: state),
+                         for: entryID, operation: recorded)
     }
 
     func confirmInterruptedEdit(_ id: String) {
@@ -81,9 +112,9 @@ final class ConversationTurn {
 
     func finish(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false) {
         guard !finished else { return }
-        if let id = pendingAction {
-            record(id: id, kind: unresolved ? "Unconfirmed desktop change" : "Action not sent",
-                   verified: false, certainty: unresolved ? .possiblySent : .notSent)
+        if let pending = pendingAction {
+            record(id: pending.id, kind: pending.kind,
+                   verified: false, certainty: unresolved || status == .uncertain ? .possiblySent : .notSent)
         }
         finished = true
         let risky = uncertain || unresolved || status == .uncertain
@@ -102,6 +133,6 @@ final class ConversationTurn {
         }
         let filtered = PromptInjectionFilter().sanitizeUntrusted(text)
         store.recordReply(filtered.detectedInjection ? "[Untrusted content omitted]" : filtered.sanitizedText, for: entryID)
-        store.finish(entryID, status: result)
+        store.finish(entryID, status: result, excludeFromMemory: usedAppNotes)
     }
 }

@@ -6,13 +6,16 @@ extension LiveSessionController {
     /// Only terminal, local requests belong here. A staged action must go through
     /// normal desktop admission on its next, explicit submission.
     static func isLocalMemoryQuery(_ text: String) -> Bool {
-        HistoricalTaskQuery(text) != nil || TaskFollowUp(text) != nil || RestartRecoveryRequest(text) != nil
+        HistoricalTaskQuery(text) != nil || LocalCapabilityQuestion(text) != nil ||
+            TaskFollowUp(text) != nil || RestartRecoveryRequest(text) != nil
     }
 
     func requiresLocalMemoryReply(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        // An actual paused task owns Resume, including its review requirements.
-        if pausedTask != nil, trimmed.lowercased() == "resume" { return false }
+        // Keep all checkpoint resume commands on the live correction path for review and expiry.
+        if pausedTask != nil, LiveCorrectionCommand(trimmed, recognizesCorrection: Self.isMidTaskCorrection) == .resume {
+            return false
+        }
         if let request = RestartRecoveryRequest(trimmed) {
             return shouldOfferRestartRecovery(for: request) || TaskFollowUp(trimmed) != nil
         }
@@ -28,6 +31,7 @@ extension LiveSessionController {
         }
         if let handled = routeHistoricalTaskQuery(text) { return handled }
         historyQueryDay = nil
+        if let handled = routeLocalCapabilityQuestion(text) { return handled }
         return routeTaskFollowUp(text, mode: mode, typed: typed)
     }
 

@@ -13,23 +13,23 @@ struct Pip: View {
     let look: MascotExpression
     var width: CGFloat
     var isMoving: Bool
-    /// True while the microphone hears sound. Only `.listening` shows it.
-    var hearsSound: Bool
+    /// A bounded sound level. Only `.listening` shows it.
+    var soundLevel: CGFloat
     var halo: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(_ look: MascotExpression, width: CGFloat = 56, isMoving: Bool = false, hearsSound: Bool = false, halo: Bool = false) {
+    init(_ look: MascotExpression, width: CGFloat = 56, isMoving: Bool = false, soundLevel: CGFloat = 0, halo: Bool = false) {
         self.look = look
         self.width = width
         self.isMoving = isMoving
-        self.hearsSound = hearsSound
+        self.soundLevel = soundLevel
         self.halo = halo
     }
 
     var body: some View {
         let thinking = look == .thinking
-        let sound = look == .listening && hearsSound && !reduceMotion
-        PipPortrait(look: look, thought: thinking ? 1 : 0, sound: sound ? 1 : 0, width: width, isMoving: isMoving)
+        let sound = look == .listening && !reduceMotion ? soundLevel : 0
+        PipPortrait(look: look, thought: thinking ? 1 : 0, sound: sound, width: width, isMoving: isMoving)
             .animation(reduceMotion ? nil : .easeInOut(duration: thinking ? 0.48 : 0.18), value: thinking)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: sound)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: look)

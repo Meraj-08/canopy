@@ -139,6 +139,7 @@ extension LiveSessionController {
     func beginLiveCorrection(on conn: BrainConnection) {
         guard connection === conn, correctionPhase == .idle else { return }
         authority?.pauseForCorrection()
+        clearStreamingReply()
         correctionPhase = .draining
         correctionScreenTarget = screenCaptureEnabled ? boundTarget : nil
         nativeExecution?.cancel()
