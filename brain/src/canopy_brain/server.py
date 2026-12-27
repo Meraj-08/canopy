@@ -74,6 +74,7 @@ from .protocol import (
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
+from .recovery import local_question, planner_answer
 from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
@@ -2025,6 +2026,13 @@ class BrainSession:
                 target_app=self.target_app, char_count=prompt_chars(self.router, full_prompt),
             )
 
+        # A replacement scan clears the invalidation event. Neither that scan
+        # nor a retired one can authorize a reply to the original question.
+        if ((self.observation_invalidated.is_set() or self.observation_id != entry_revision)
+                and local_question(self, task.text)):
+            task.status, task.summary = "stale", "The window changed. Ask again in the current window."
+            return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
+
         plan_ctx = {
             "usage_plan": usage_plan,
             "goal_id": task_id,
@@ -2085,8 +2093,15 @@ class BrainSession:
                         results = []  # Preview command arguments also contain the superseded reply.
                     else:
                         task.reply_revision = reply_revision
+                        if self.active_app and notes is None and local_question(self, task.text):
+                            # Never echo unbounded command arguments in a local window reply.
+                            status, words = planner_answer(reply, question=True)
+                            results = []
+                            if status != "response":
+                                task.status, task.summary = "blocked", "Pip withheld the reply."
+                                task.commands_blocked += 1
                         # Window overlays stay out of chat history without an admitted HUD turn.
-                        if results and (self.reply_stream or windowless or reply.kind == CommandKind.SAY):
+                        if task.status == "preview" and (self.reply_stream or windowless or reply.kind == CommandKind.SAY):
                             task.summary = words
         return {
             "task": task.to_dict(),
