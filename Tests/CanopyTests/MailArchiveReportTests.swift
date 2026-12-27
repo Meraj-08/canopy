@@ -15,23 +15,27 @@ struct MailArchiveReportTests {
     private func receipt(matching: Int = 8, keeping: Int = 5) async throws -> (DesktopAction, DesktopResult) {
         typealias Mail = MailWorkflow<Int>
         let now = Date().timeIntervalSince1970
-        let args: [String: Any] = ["operation": "archive", "review": "required", "target": "Work",
-                                   "value": "Inbox", "text": "failed PR", "count": keeping]
-        let permit: [String: Any] = ["session_id": "s", "permit_id": "p", "cmd_id": "archive",
-                                     "target_app": "com.apple.mail", "issued_at": now, "expires_at": now + 8,
-                                     "frame_seq": 1, "signature": "fixture"]
-        let bytes = try JSONSerialization.data(withJSONObject: ["cmd_id": "archive", "kind": "mail",
-                                                                "permit": permit, "args": args])
-        let action = try JSONDecoder().decode(DesktopAction.self, from: bytes)
+        func command(_ operation: String) throws -> DesktopAction {
+            let args: [String: Any] = ["operation": operation, "review": "required", "target": "Work",
+                                       "value": "Inbox", "text": "failed PR", "count": keeping]
+            let permit: [String: Any] = ["session_id": "s", "permit_id": operation, "cmd_id": operation,
+                                         "target_app": "com.apple.mail", "issued_at": now, "expires_at": now + 8,
+                                         "frame_seq": 1, "signature": "fixture"]
+            let bytes = try JSONSerialization.data(withJSONObject: ["cmd_id": operation, "kind": "mail",
+                                                                    "permit": permit, "args": args])
+            return try JSONDecoder().decode(DesktopAction.self, from: bytes)
+        }
+        let grant = UUID()
         let authority = LiveExecutionAuthority(mode: .drive)
         let admitted = authority.admit(startMonitor: { { true } })
         try #require(admitted)
         let archived = matching - keeping
         var written = false
+        var selected: [Int] = []
         let mail = Mail(snapshot: { _ in
             var selection = SelectionReading<Int>(complete: true)
             selection.add(10, selected: [20]) { _ in "Inbox" }
-            selection.add(30, selected: written ? [] : Array(1...archived)) { _ in "Selected" }
+            selection.add(30, selected: selected) { _ in "Selected" }
             let first = written ? archived + 1 : 1
             let rows = (first...(matching + 1)).map {
                 Mail.Message(row: $0, header: $0 > matching ? "Passed PR" : "Failed PR",
@@ -41,12 +45,26 @@ struct MailArchiveReportTests {
                          messages: rows, selection: selection, target: 40,
                          undo: written ? "Undo Archive Messages" : "other")
         }, write: { input in
-            #expect(input == .press(40))
-            written = true
+            switch input {
+            case .select(30, let rows): selected = rows
+            case .press(40):
+                written = true
+                selected = []
+            default: Issue.record("Unexpected Mail input")
+            }
             return .delivered
         }, selectionReady: { true }, current: { true }, grounded: { true })
-        let result = await mail.run(action, authority: authority, repeated: false, pace: .quick, sleep: { _ in },
-                                    review: { _, _ in { _ in true } }, risk: { .ask("Review archive") })
+        func execute(_ action: DesktopAction) async throws -> DesktopResult {
+            let revision = try #require(authority.activeRevision)
+            let expiresAt = try #require(action.permit?.expiresAt)
+            try #require(authority.beginCommand(revision: revision, expiresAt: expiresAt))
+            let result = await mail.run(action, grant: grant, authority: authority, repeated: false, pace: .quick,
+                sleep: { _ in }, review: { _, _ in { _ in true } }, risk: { .ask("Review archive") })
+            return authority.endCommand(result)
+        }
+        try #require(await execute(command("prepare")).verified)
+        let action = try command("archive")
+        let result = try await execute(action)
         try #require(result.mailArchiveCounts != nil)
         return (action, result)
     }

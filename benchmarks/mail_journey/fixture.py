@@ -24,6 +24,7 @@ if not Path(server.__file__).resolve().is_relative_to(source):
     raise ImportError("wrong Brain checkout")
 
 MAIL = "com.apple.mail"
+SEARCH = 'In Mail, search for "failed PR" in "Inbox" of account "Work"'
 # Stable ID, received minute, subject. Neither row order nor ID order is temporal.
 ROWS = [
     ("P41", 4, "failed PR"), ("P21", 1, "failed PR"), ("P14", 8, "failed PR"),
@@ -74,6 +75,11 @@ class Desktop:
                                   if row["label"].startswith("failed PR "))
             if self.visible:
                 line = 'say "' + " ".join(self.visible) + '"'
+        elif goal == SEARCH.lower():
+            line = 'mail search "Work" "Inbox" "failed PR"'
+            if "search" in self.effects:
+                line = "complete" if self.checking else 'done "Search"'
+                self.checking = True
         elif all(word in goal for word in ("archive", "failed pr", "inbox", "work")):
             count = re.search(r"(?:newest|latest) (\d+|five)", goal)
             keep = count[1].replace("five", "5") if count else "0"
@@ -99,30 +105,49 @@ class Desktop:
         op = args.get("operation") if kind == "mail" else kind
         self.attempts.append(op)
         evidence = ""
+        message = "Fixture refused unreviewed or out-of-scope action"
         if kind == "open" and self.goal.lower().rstrip(".") == "open mail" and (
                 args.get("app", "") or args.get("target", "")).lower() in {"mail", MAIL}:
             self.app = MAIL
             evidence = "Foreground app verified"
+        elif (op == "search" and kind == "mail" and self.app == MAIL and self.review_search
+              and args.get("review") == "required" and not self.effects
+              and (args.get("target"), args.get("value"), args.get("text"), args.get("count"))
+              == ("Work", "Inbox", "failed PR", None)):
+            count = sum(subject == args["text"] and key not in self.archive for key, _, subject in self.rows)
+            evidence = f"Mail search matched {count}"
         elif (kind == "mail" and self.app == MAIL and self.review and args.get("review") == "required"
               and (args.get("target"), args.get("value"), args.get("text"), args.get("count"))
               == ("Work", "Inbox", "failed PR", 5)):
             matching = [(minute, key) for key, minute, subject in self.rows
                         if subject == args["text"] and key not in self.archive]
             older = [key for _, key in sorted(matching, reverse=True)[args["count"]:]]
+            scope = (args["target"], args["value"], args["text"], args["count"], tuple(matching))
             if op == "prepare" and older and not self.effects:
                 self.selection = older
+                self.prepared = scope
                 evidence = f"Mail selection verified {len(older)}, kept {args['count']}"
-            elif op == "archive" and older and self.effects == ["prepare"] and self.selection == older:
-                self.archive.extend(older)
-                self.selection = []
-                evidence = f"Mail archive verified {len(older)}, kept {args['count']}"
+                if self.swap:
+                    self.rows = [("P22", minute, subject) if key == "P21" else (key, minute, subject)
+                                 for key, minute, subject in self.rows]
+                    self.selection = ["P22" if key == "P21" else key for key in self.selection]
+            elif op == "archive" and older and self.effects == ["prepare"]:
+                prepared, self.prepared = self.prepared, None
+                if prepared != scope:
+                    message = "Mail messages changed. Review them again before archiving."
+                elif self.selection == older:
+                    self.archive.extend(older)
+                    self.selection = []
+                    self.archive_counts = dict(archived=len(older), kept=len(matching) - len(older))
+                    evidence = f"Mail archive verified {len(older)}, kept {args['count']}"
         if evidence:
             self.effects.append(op)
             self.observe()
         ok = bool(evidence)
+        certainty = "observed_effect" if ok and op != "search" else "not_sent"
+        self.receipts.append(dict(operation=op, verified=ok, certainty=certainty, message="" if ok else message))
         result = dict(cmd_id=cmd["cmd_id"], ok=ok, verified=ok, approved=ok,
-                      dispatch_certainty="observed_effect" if ok else "not_sent",
-                      evidence=evidence, message="Fixture refused unreviewed or out-of-scope action")
+                      dispatch_certainty=certainty, evidence=evidence, message=message)
         if not s.desktop.receive(Envelope("action.result", result, session=s.session_id)):
             raise RuntimeError("unmatched desktop response")
 
@@ -132,10 +157,13 @@ class Desktop:
         if request["foregroundMail"]:
             self.app = MAIL
         self.goal = request["goal"]
+        self.review_search = request["review"] is True and self.goal == SEARCH
         self.review = request["review"] is True and self.goal.rstrip(".") == (
             'In Mail, archive messages matching "failed PR" in "Inbox" of account "Work", keeping the newest 5'
         )
         self.effects, self.attempts, self.visible = [], [], []
+        self.receipts, self.archive_counts, self.prepared = [], None, None
+        self.swap = request.get("swap") is True
         self.checking = False
         self.observe()
         task = {"status": "local", "summary": ""}
@@ -144,6 +172,7 @@ class Desktop:
             task = result["task"]
         return dict(status=task["status"], summary=task.get("summary") or "",
                     attempts=self.attempts, effects=self.effects, visible=self.visible,
+                    receipts=self.receipts, archiveCounts=self.archive_counts,
                     archive=self.archive.copy(), app=self.app,
                     inbox=sorted(key for key, _, _ in self.rows if key not in self.archive))
 

@@ -105,6 +105,44 @@ final class SyntheticMail {
 
 @MainActor
 struct MailWorkflowTests {
+    @Test func sameCountSwapRequiresFreshReview() async throws {
+        let app = try SyntheticMail()
+        #expect(try await app.execute("prepare", keep: 5).verified)
+        // AX can reuse the same row after a mailbox update.
+        app.headers[2] = "Failed PR from a different run"
+        let result = try await app.execute("archive", keep: 5)
+        #expect(!result.ok && result.dispatchCertainty == .notSent)
+        #expect(result.mailArchiveCounts == nil)
+        #expect(app.archived.isEmpty && app.writes == [.select(30, [2, 3, 1])])
+        app.headers[2] = nil
+        #expect(try await !app.execute("archive", keep: 5).ok)
+        #expect(app.questions.count == 1 && app.writes.count == 1)
+    }
+
+    @Test func indistinguishableMessagesCannotBePrepared() async throws {
+        let app = try SyntheticMail()
+        app.headers[1] = "Failed PR #2"
+        app.received[1] = app.received[2]
+        let result = try await app.execute("prepare", keep: 5)
+        #expect(!result.ok && result.dispatchCertainty == .notSent)
+        #expect(app.questions.isEmpty && app.writes.isEmpty)
+    }
+
+    @Test func selectedRowsAloneCannotAuthorizeArchive() async throws {
+        let app = try SyntheticMail()
+        app.selected = [2, 3, 1]
+        let result = try await app.execute("archive", keep: 5)
+        #expect(!result.ok && result.dispatchCertainty == .notSent)
+        #expect(app.questions.isEmpty && app.writes.isEmpty)
+    }
+
+    @Test func changedQueryRequiresFreshReviewEvenWhenItMatchesTheSameRows() async throws {
+        let app = try SyntheticMail()
+        try #require(await app.execute("prepare", keep: 5).verified)
+        #expect(try await !app.execute("archive", keep: 5, query: "failed").ok)
+        #expect(app.questions.count == 1 && app.writes == [.select(30, [2, 3, 1])])
+    }
+
     @Test func openMailResolvesOnlyTheNamedApplication() {
         #expect(OpenGoalReview.check("Open Mail.", isPrivate: false) == .unchanged)
         #expect(DesktopAppLauncher.applications["mail"] == "com.apple.mail")
@@ -114,12 +152,12 @@ struct MailWorkflowTests {
 
     @Test func keepNewestFiveAfterInterruption() async throws {
         let paused = try SyntheticMail()
-        paused.selected = [6, 2, 8, 3, 5, 1, 7, 4]
+        try #require(await paused.execute("prepare", keep: 0).verified)
         paused.onReview = { [unowned paused] _ in paused.authority.pauseForCorrection(); return true }
         let interrupted = try await paused.execute("archive", keep: 0)
         #expect(!interrupted.ok && interrupted.dispatchCertainty == .notSent)
         #expect(interrupted.mailArchiveCounts == nil)
-        #expect(paused.writes.isEmpty)
+        #expect(paused.writes == [.select(30, [6, 2, 8, 3, 5, 1, 7, 4])])
 
         let app = try SyntheticMail()
         app.selected = paused.selected
@@ -157,7 +195,7 @@ struct MailWorkflowTests {
 
     @Test func archiveAllCountsOnlyMatchingRowsAndNeverInfersCountsFromText() async throws {
         let app = try SyntheticMail()
-        app.selected = [6, 2, 8, 3, 5, 1, 7, 4]
+        try #require(await app.execute("prepare", keep: 0).verified)
         let result = try await app.execute("archive", keep: 0)
         let counts = try #require(result.mailArchiveCounts)
         #expect(counts.archived == 8 && counts.kept == 0)
@@ -173,12 +211,15 @@ struct MailWorkflowTests {
             let rows = Array(101...(100 + total))
             app.inboxes["Work"] = rows
             app.received = Dictionary(uniqueKeysWithValues: rows.map { ($0, Date(timeIntervalSince1970: Double($0))) })
-            app.selected = Array(rows.prefix(moved))
-            let result = try await app.execute("archive", keep: total - moved)
+            let prepared = try await app.execute("prepare", keep: total - moved)
             if total <= 128 && moved <= 16 {
+                try #require(prepared.verified)
+                let result = try await app.execute("archive", keep: total - moved)
                 let counts = try #require(result.mailArchiveCounts)
                 #expect(counts.archived == moved && counts.kept == total - moved)
             } else {
+                #expect(!prepared.ok)
+                let result = try await app.execute("archive", keep: total - moved)
                 #expect(!result.ok && result.mailArchiveCounts == nil && app.writes.isEmpty)
             }
         }
@@ -217,12 +258,12 @@ struct MailWorkflowTests {
         ]
         for change in changes {
             let app = try SyntheticMail()
-            app.selected = [1, 2, 3]
+            try #require(await app.execute("prepare", keep: 5).verified)
             change(app)
             let result = try await app.execute("archive", keep: 5)
             #expect(!result.ok && result.dispatchCertainty == .notSent)
             #expect(result.mailArchiveCounts == nil)
-            #expect(app.questions.isEmpty && app.writes.isEmpty)
+            #expect(app.questions.count == 1 && app.writes == [.select(30, [2, 3, 1])])
         }
         let app = try SyntheticMail()
         #expect(try await !app.execute("delete").ok)
@@ -239,10 +280,10 @@ struct MailWorkflowTests {
         ]
         for change in changes {
             let app = try SyntheticMail()
-            app.selected = [1, 2, 3]
+            try #require(await app.execute("prepare", keep: 5).verified)
             app.onReview = { [unowned app] _ in change(app); return true }
             let result = try await app.execute("archive", keep: 5)
-            #expect(!result.ok && app.questions.count == 1 && app.writes.isEmpty)
+            #expect(!result.ok && app.questions.count == 2 && app.writes == [.select(30, [2, 3, 1])])
             #expect(result.mailArchiveCounts == nil)
         }
         let app = try SyntheticMail()
@@ -257,12 +298,12 @@ struct MailWorkflowTests {
         ]
         for change in changes {
             let app = try SyntheticMail()
-            app.selected = [1, 2, 3]
+            try #require(await app.execute("prepare", keep: 5).verified)
             app.onWrite = { [unowned app] in change(app) }
             let result = try await app.execute("archive", keep: 5)
             #expect(!result.verified && !result.ok && result.dispatchCertainty == .possiblySent && !result.retryable)
             #expect(result.mailArchiveCounts == nil)
-            #expect(app.writes == [.press(40)])
+            #expect(app.writes == [.select(30, [2, 3, 1]), .press(40)])
         }
     }
 }
