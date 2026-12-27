@@ -428,7 +428,8 @@ final class HistoryModel: ObservableObject {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty, task.title.localizedStandardRange(of: term) == nil else { return nil }
         let texts = task.entries.flatMap { entry in
-            [entry.goal, entry.reply, appName(entry.target), entry.target].compactMap { $0 } + entry.steps.map(\.summary)
+            [entry.goal, entry.reply, appName(entry.target), entry.target, entry.taskNote?.summary]
+                .compactMap { $0 } + entry.steps.map(\.summary)
         }
         for text in texts {
             guard let range = text.localizedStandardRange(of: term) else { continue }
