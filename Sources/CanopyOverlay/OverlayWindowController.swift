@@ -1,5 +1,6 @@
 #if canImport(AppKit) && canImport(SwiftUI)
 import AppKit
+import Combine
 import SwiftUI
 
 /// A snapshot in global AppKit points plus backing scale & rotation.
@@ -256,6 +257,12 @@ public struct OverlayPanelCapabilities: Sendable, Equatable {
 public final class OverlayWindowController {
     private let state = OverlayRenderState()
 
+    @Published package private(set) var conversationTargetFrame: CGRect?
+
+    package func conversationTargetFrame(fallbackAXFrame: CGRect?, primaryTop: CGFloat?) -> CGRect? {
+        conversationTargetFrame ?? OverlayPlacement.cocoaFrame(fallbackAXFrame, primaryTop: primaryTop)
+    }
+
     private var monitor: Task<Void, Never>?
     private let schedule: (@escaping @MainActor () -> Void, @escaping @MainActor () -> Void) -> Task<Void, Never>
     private let target: () -> (identity: UUID, frame: CGRect)?
@@ -389,6 +396,7 @@ public final class OverlayWindowController {
         invalidateGuidance()
         if autoHide {
             state.placement = .hidden
+            conversationTargetFrame = nil
             panel.hide()
         } else if let display = state.placement.display {
             panel.present(frame: display.frame, orderFront: false, state: state)
@@ -629,6 +637,9 @@ public final class OverlayWindowController {
         state.refresh(on: screens, primaryTop: screens.first?.frame.maxY, axWindow: current?.frame,
                       identity: current?.identity, show: show, fallback: fallback, screensChanged: screensChanged,
                       invalidateGuidance: invalidateGuidance)
+        let targetFrame = state.placement.display == nil ? nil
+            : OverlayPlacement.cocoaFrame(current?.frame, primaryTop: screens.first?.frame.maxY)
+        if targetFrame != conversationTargetFrame { conversationTargetFrame = targetFrame }
         guard let display = state.placement.display else {
             panel.hide()
             return
@@ -688,6 +699,7 @@ public final class OverlayWindowController {
         monitor?.cancel()
         monitor = nil
         state.placement = .hidden
+        conversationTargetFrame = nil
         clearGuidance(reason: .userStopped)
         panel.hide()
     }

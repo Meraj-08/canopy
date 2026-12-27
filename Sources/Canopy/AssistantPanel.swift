@@ -1,4 +1,6 @@
 import AppKit
+import CanopyOverlay
+import Combine
 import SwiftUI
 
 @MainActor
@@ -31,6 +33,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
     private var exactDockCenter: (point: CGPoint, observed: ContinuousClock.Instant)?
     private var dockLookup: Task<Void, Never>?
     private var lastDockOrigin: CGPoint?
+    private var conversationTargetObservation: AnyCancellable?
 
     init(liveSession: LiveSessionController, openWorkspace: @escaping () -> Void,
          openHistory: @escaping () -> Void, openSetup: @escaping () -> Void,
@@ -97,6 +100,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         panel = nil
         state.expanded = false
         state.editor.panelDidHide()
+        conversationTargetObservation = nil
         display = nil
         if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
         if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor) }
@@ -220,6 +224,8 @@ final class AssistantPanelController: NSObject, ObservableObject {
         liveSession.setHUDVisible(true)
         isVisible = true
         display = pointerDisplay()
+        conversationTargetObservation = liveSession.overlayController.$conversationTargetFrame
+            .sink { [weak self] _ in self?.scheduleLayout() }
         let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
             MainActor.assumeIsolated {
@@ -323,16 +329,23 @@ final class AssistantPanelController: NSObject, ObservableObject {
         guard isVisible, let panel, let host else { return }
         guard let screen = display ?? pointerDisplay() else {
             finishFlight()
+            panel.orderOut(nil)
             return
         }
         let available = AssistantPlacement.availableSize(
             display: screen.frame, visible: screen.visibleFrame, safeTopInset: screen.safeAreaInsets.top
         )
         if state.maximumExpandedSize != available { state.maximumExpandedSize = available }
+        let bubblePlacement = compactBubblePlacement(on: screen)
+        let bubbleSize = bubblePlacement?.bubbleSize
+        if state.maximumCompactBubbleSize != bubbleSize { state.maximumCompactBubbleSize = bubbleSize }
         host.layoutSubtreeIfNeeded()
         let size = host.fittingSize
-        guard size.width > 0, size.height > 0 else { return }
-        let frame = AssistantPlacement.frame(
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
+        let showsBubble = bubblePlacement != nil &&
+            liveSession.compactConversationBubble(dismissed: state.editor.dismissedReply) != nil
+        let bubbleFrame = showsBubble ? bubblePlacement?.panelFrame(size: size) : nil
+        let frame = bubbleFrame ?? AssistantPlacement.frame(
             size: size, display: screen.frame, visible: screen.visibleFrame,
             safeTopInset: screen.safeAreaInsets.top
         )
@@ -359,12 +372,22 @@ final class AssistantPanelController: NSObject, ObservableObject {
             panel.makeKey()
         }
     }
+
+    private func compactBubblePlacement(on screen: NSScreen) -> ConversationBubblePlacement? {
+        guard !expanded else { return nil }
+        let target = liveSession.overlayController.conversationTargetFrame(
+            fallbackAXFrame: liveSession.conversationBubbleBoundFrame, primaryTop: NSScreen.screens.first?.frame.maxY
+        )
+        return ConversationBubblePlacement.resolve(display: screen.frame, visible: screen.visibleFrame,
+                                                   safeTopInset: screen.safeAreaInsets.top, target: target)
+    }
 }
 
 @MainActor
 private final class AssistantPanelState: ObservableObject {
     @Published var expanded = false
     @Published var maximumExpandedSize = CGSize(width: 446, height: 600)
+    @Published var maximumCompactBubbleSize: CGSize?
     let editor = HUDEditor()
 }
 
@@ -400,7 +423,8 @@ private struct AssistantHUDHost: View {
             get: { state.expanded }, set: { setExpanded($0) }
         ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor,
            hideAssistant: hideAssistant, openSetup: openSetup,
-           maximumExpandedSize: state.maximumExpandedSize, openHistory: openHistory)
+           maximumExpandedSize: state.maximumExpandedSize,
+           maximumCompactBubbleSize: state.maximumCompactBubbleSize, openHistory: openHistory)
     }
 }
 

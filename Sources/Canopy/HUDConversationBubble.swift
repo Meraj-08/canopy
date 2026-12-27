@@ -1,0 +1,57 @@
+import CanopyBrainClient
+import CanopyOverlay
+import Foundation
+
+struct HUDConversationBubble: Equatable {
+    let id: UUID
+    let text: String
+    let isStreaming: Bool
+
+    // Filter the entire input before cutting the preview. A partial credential
+    // at the cutoff must not escape the existing redaction rules.
+    init?(id: UUID, text: String, isStreaming: Bool = false) {
+        guard text.utf8.count <= 32_768 else { return nil }
+        let result = PromptInjectionFilter().sanitizeUntrusted(text)
+        guard !result.detectedInjection else { return nil }
+        let filtered = result.sanitizedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !filtered.isEmpty else { return nil }
+        let limit = 2_048
+        self.id = id
+        self.isStreaming = isStreaming
+        if filtered.count <= limit {
+            self.text = filtered
+        } else if isStreaming {
+            self.text = "…" + filtered.suffix(limit)
+        } else {
+            self.text = filtered.prefix(limit) + "…"
+        }
+    }
+}
+
+extension LiveSessionController {
+    var conversationBubbleText: String? {
+        if let streamingReply { return streamingReply }
+        if let reply = companion.conversationReply { return reply }
+        if case .ended(.reply(let reply)) = taskState { return reply }
+        return nil
+    }
+
+    func compactConversationBubble(dismissed: UUID?) -> HUDConversationBubble? {
+        guard hudVisible != false, !conversations.isPrivate, pipWatch.screen == nil,
+              executor?.hasSensitiveContent != true,
+              let id = activeEntryID, id != dismissed, companion.state != .stopped,
+              let text = conversationBubbleText,
+              currentTurn?.entryID == id || conversations.selectedConversation?.entries.contains(where: {
+                  $0.id == id && ($0.status == .completed || $0.status == .preview)
+              }) == true else { return nil }
+        return HUDConversationBubble(id: id, text: text, isStreaming: streamingReply != nil)
+    }
+
+    /// Already observed geometry for modes that do not show the guide layer.
+    var conversationBubbleBoundFrame: CGRect? {
+        guard let executor, let boundTarget, guidanceProbeIsCurrent,
+              executor.diagnosticObservation(background: activeMode == .background) == boundTarget,
+              executor.currentCaptureBinding.isActionable else { return nil }
+        return executor.boundScope?.bounds
+    }
+}

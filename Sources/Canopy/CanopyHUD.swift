@@ -1,5 +1,6 @@
 import AppKit
 import CanopyBrainClient
+import CanopyOverlay
 import CanopySpeech
 import SwiftUI
 
@@ -9,6 +10,7 @@ final class HUDEditor: ObservableObject {
     @Published var showsRunDetails = false
     @Published var hovering = false
     @Published var hoveringPanel = false
+    @Published var dismissedReply: UUID?
 
     func showsHideButton(expanded: Bool) -> Bool {
         hovering || (!expanded && hoveringPanel)
@@ -31,6 +33,7 @@ struct CanopyHUD: View {
     let openSettings: () -> Void
     let hideAssistant: () -> Void
     let maximumExpandedSize: CGSize
+    let maximumCompactBubbleSize: CGSize?
     let openHistory: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -42,6 +45,7 @@ struct CanopyHUD: View {
     @ObservedObject var editor: HUDEditor
     @ObservedObject private var draft: GoalDraft
     @ObservedObject private var appNotes: AppNotes
+    @ObservedObject private var pipWatch: PipWatchController
     private typealias ComposerPoseState = SwiftUI.State<HUDTransition.Pose>
     private typealias ComposerSizeState = SwiftUI.State<CGSize>
     @ComposerPoseState private var composerPose = .lowered
@@ -52,6 +56,7 @@ struct CanopyHUD: View {
          openSettings: @escaping () -> Void, editor: HUDEditor, hideAssistant: @escaping () -> Void,
          openSetup: @escaping () -> Void = {},
          maximumExpandedSize: CGSize = CGSize(width: 446, height: 600),
+         maximumCompactBubbleSize: CGSize? = CGSize(width: 328, height: 146),
          openHistory: (() -> Void)? = nil) {
         self.liveSession = liveSession
         _expanded = expanded
@@ -61,8 +66,10 @@ struct CanopyHUD: View {
         self.editor = editor
         self.hideAssistant = hideAssistant
         self.maximumExpandedSize = maximumExpandedSize
+        self.maximumCompactBubbleSize = maximumCompactBubbleSize
         self.draft = liveSession.draft
         self.appNotes = liveSession.appNotes
+        self.pipWatch = liveSession.pipWatch
         self.voice = liveSession.reviewedVoice
         self.openHistory = openHistory
     }
@@ -171,7 +178,10 @@ struct CanopyHUD: View {
     }
 
     private var hudLayout: some View {
-        VStack(spacing: expanded ? 5 : 2) {
+        let bubble = expanded || maximumCompactBubbleSize == nil ? nil
+            : liveSession.compactConversationBubble(dismissed: editor.dismissedReply)
+        let bubbleSize = bubble == nil ? nil : maximumCompactBubbleSize
+        return VStack(spacing: expanded ? 5 : 2) {
             cloudButton
                 .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
@@ -198,9 +208,9 @@ struct CanopyHUD: View {
                 .onGeometryChange(for: CGSize.self, of: { $0.size }) { composerSize = $0 }
                 .modifier(ComposerPresentation(pose: reduceMotion ? .rest : composerPose,
                                                height: composerSize.height))
-            } else if showsComposerExit || showsCompactDetails {
+            } else if (bubbleSize == nil && showsComposerExit) || showsCompactDetails {
                 ZStack(alignment: .top) {
-                    if showsComposerExit {
+                    if bubbleSize == nil && showsComposerExit {
                         // Only the surface departs. Draft, review and voice controls
                         // leave the layout and accessibility tree on collapse.
                         let shape = RoundedRectangle(cornerRadius: 21)
@@ -215,10 +225,17 @@ struct CanopyHUD: View {
                             .accessibilityHidden(true)
                             .padding(.top, 3)
                     }
-                    if showsCompactDetails { compactDetails }
+                    if showsCompactDetails {
+                        compactDetails.frame(maxWidth: bubbleSize?.width)
+                    }
                 }
             }
             if !expanded {
+                if let bubble, let bubbleSize {
+                    ConversationBubble(text: bubble.text, maximumSize: bubbleSize, isStreaming: bubble.isStreaming,
+                                       open: { expanded = true }, dismiss: { editor.dismissedReply = bubble.id })
+                        .id(bubble.id)
+                }
                 watchPanel
                     .frame(maxWidth: 340)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
@@ -232,7 +249,14 @@ struct CanopyHUD: View {
     }
 
     private var showsCompactDetails: Bool {
-        activity != nil || voiceStatus != nil || sessionStatus != nil
+        activity != nil || voiceStatus != nil || compactSessionStatus != nil
+    }
+
+    private var compactSessionStatus: String? {
+        guard let sessionStatus,
+              sessionStatus != liveSession.conversationBubbleText?
+                .trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        return sessionStatus
     }
 
     private var compactDetails: some View {
@@ -268,9 +292,8 @@ struct CanopyHUD: View {
             if let voiceStatus, voiceStatus != activity?.title {
                 detailPill(voiceStatus, icon: voice.activity == .blocked ? "exclamationmark.circle" : "waveform")
             }
-            if let sessionStatus {
-                detailPill(sessionStatus, icon: nil)
-                    .truncationMode(liveSession.streamingReply == nil ? .tail : .head)
+            if let compactSessionStatus {
+                detailPill(compactSessionStatus, icon: nil)
             }
         }
     }
@@ -329,7 +352,7 @@ struct CanopyHUD: View {
     private var watchPanel: some View {
         PipWatchPanel(current: { [weak liveSession] in liveSession?.pipWatchTarget() },
                       allowed: { [weak liveSession] in liveSession?.conversations.isPrivate == false },
-                      watch: liveSession.pipWatch)
+                      watch: pipWatch)
     }
 
     private var composer: some View {
