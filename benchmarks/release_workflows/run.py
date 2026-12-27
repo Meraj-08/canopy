@@ -5,8 +5,10 @@ import sys
 from benchmarks.mail_journey.run import ROOT, run_native
 
 
-def run(scratch_path):
-    completed = run_native(scratch_path, "ReleaseWorkflowEvaluationTests", jobs=2,
+def run(scratch_path, workflow=None):
+    suites = {None: "ReleaseParagraphWorkflowTests|ReleaseWorkflowEvaluationTests",
+              "A": "ReleaseParagraphWorkflowTests", "BC": "ReleaseWorkflowEvaluationTests"}
+    completed = run_native(scratch_path, suites[workflow], jobs=2,
                            environment=dict(CANOPY_RELEASE_ROOT=str(ROOT),
                                             CANOPY_RELEASE_PYTHON=sys.executable))
     if completed.returncode:

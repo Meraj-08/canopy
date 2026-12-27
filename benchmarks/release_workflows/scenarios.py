@@ -11,7 +11,7 @@ SEARCH = {
 # These steps require the installed app or an actual audio/model route.
 NOT_PROVEN = {
     "A": ["live pointing and speech", "OPEN", "NEW_DOCUMENT", "SCROLL",
-          "saved TextEdit content", "microphone delay"],
+          "TextEdit AX capture, app delivery and saved content", "microphone delay"],
     "B": ["live microphone onset, ASR and delay", "panel and socket routing of corrections",
           "rendering and clicking the Swift history notice",
           "typed Drive reviewUnresolvedDriveIntent and UnresolvedIntentPanel (read in source, not run)",
@@ -29,27 +29,50 @@ REPLACEMENTS = [
 ]
 
 
+PARAGRAPH_REPLACEMENTS = [
+    "Timed transcript segments and voice-level samples replace microphone, VAD and ASR.",
+    "Synthetic AX point capture, document fingerprints, focus, selection and window hit tests.",
+    "JSON-lines action transport replaces the live Brain connection. The native fixed plan takes no model reply.",
+    "In-memory editor mutation at the AX write callback; production GeneralAction and ParagraphWrite readback.",
+    "Synthetic approvals supply decisions and count prompts. TextEdit launch and window creation are unproved.",
+]
+
+
 def archive(keep):
     return f'In Mail, archive messages matching "failed PR" in "Inbox" of account "Work", keeping the newest {keep}'
 
 
 def cases():
-    # A stays visible in the denominator while its dependencies are pending.
-    for name, language, request, correction, cue in [
-        ("normal", "en", "Put this paragraph in Release Draft.", "", "point in the source paragraph"),
-        ("correction", "en", "Put this paragraph in Release Draft.", "No, put it in Release Final.", "correct before the first write"),
-        ("hindi", "hi", "यह अनुच्छेद Release Draft में डालो।", "नहीं, इसे Release Final में डालो।", "correct before the first write"),
-        ("hinglish", "hinglish", "Is paragraph ko Release Draft mein daalo.", "Nahi, Release Final mein daalo.", "correct before the first write"),
-        *[(stage, "en", "Put this paragraph in Release Draft.", "", stage) for stage in (
-            "stop-at-point", "stop-during-planner", "stop-at-approval", "stop-before-write",
-            "stop-after-write", "stale-reference", "moved-window", "covered-window",
-            "selection-changed", "document-changed", "lost-result")],
+    english = "Put this paragraph in a new document"
+    other = "wait, use the other document"
+    variants = {
+        "click-and-use-this": ("spoken", "typed"),
+        "stop-while-paused": ("parked", "before-write", "at-readback"),
+        "closed-or-changed-destination": ("closed", "changed"),
+        "moved-or-covered-target": ("moved", "covered"),
+        "late-selection-or-document-change": ("selection", "document"),
+    }
+    for name, language, request, correction, expected in [
+        ("normal", "en", english, "", 1),
+        ("correction", "en", english, other, 1),
+        ("hindi", "hi", "इस पैराग्राफ को नए दस्तावेज़ में डालो", "रुको, दूसरे दस्तावेज़ में डालो", 1),
+        ("hinglish", "hinglish", "Is paragraph ko naye document mein daalo", "ruko, dusra document use karo", 1),
+        ("click-and-use-this", "en", english, other, 1),
+        ("no-clear-destination", "en", english, other, 0),
+        ("stop-at-point", "en", english, "", 0),
+        ("stop-at-plan", "en", english, "", 0),
+        ("stop-while-paused", "en", english, other, 0),
+        ("expiry-and-stale-reference", "en", english, other, 0),
+        ("closed-or-changed-destination", "en", english, other, 0),
+        ("moved-or-covered-target", "en", english, other, 0),
+        ("late-selection-or-document-change", "en", english, other, 0),
+        ("lost-result", "en", english, other, 1),
+        ("bold-kept", "en", english, other, 1),
     ]:
-        yield dict(workflow="A", id=name, language=language, request=request, correction=correction, cue=cue,
-                   steps=["point", "plan", "approve", "insert", "readback", "replay fence"],
+        yield dict(workflow="A", id=name, language=language, request=request, correction=correction,
                    expected_document="Release Final" if correction else "Release Draft",
-                   expected_copies=int(name in {"normal", "correction", "hindi", "hinglish", "stop-after-write", "lost-result"}),
-                   expected_paragraph="Canopy release fixture. The north pier opens at noon.")
+                   expected_copies=expected, variants=variants.get(name, ()),
+                   paragraph="Canopy release fixture. The north pier opens at noon.")
 
     for name, language, request, correction in [
         ("normal", "en", "Draw an open chevron in the blank canvas.", ""),

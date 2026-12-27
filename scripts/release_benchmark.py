@@ -230,18 +230,20 @@ def release_workflows(args):
     sys.path.insert(0, str(root))
     try:
         from benchmarks.release_workflows.run import run as run_workflows
-        from benchmarks.release_workflows.scenarios import NOT_PROVEN, REPLACEMENTS, cases
+        from benchmarks.release_workflows.scenarios import NOT_PROVEN, PARAGRAPH_REPLACEMENTS, REPLACEMENTS, cases
         slots = list(cases())
         if args.command == "workflow-plan":
             return slots
-        observations = run_workflows(args.scratch_path)
+        selected = args.workflow or "ABC"
+        slots = [row for row in slots if row["workflow"] in selected]
+        observations = run_workflows(args.scratch_path, args.workflow)
         require({(row["workflow"], row["id"]) for row in observations}
-                == {(row["workflow"], row["id"]) for row in slots if row["workflow"] != "A"},
+                == {(row["workflow"], row["id"]) for row in slots},
                 "Missing or unexpected native workflow observations")
         report = score_workflows(slots, observations)
         for workflow, result in report.items():
             result["live_steps_not_proven_offline"] = NOT_PROVEN[workflow]
-            result["replacements"] = REPLACEMENTS if workflow != "A" else []
+            result["replacements"] = PARAGRAPH_REPLACEMENTS if workflow == "A" else REPLACEMENTS
         return report
     finally:
         sys.path.remove(str(root))
@@ -256,6 +258,7 @@ def main():
     commands.add_parser("workflow-plan")
     workflow_run = commands.add_parser("workflow-run", help="Run production workflow paths with synthetic Mac inputs")
     workflow_run.add_argument("--scratch-path", type=lambda p: Path(p).resolve())
+    workflow_run.add_argument("--workflow", choices=("A", "BC"), help="Run only paragraph or only canvas and Mail")
     prepare = commands.add_parser("prepare")
     prepare.add_argument("root", type=Path)
     prepare.add_argument("slot")
