@@ -257,7 +257,7 @@ final class LiveSessionController: ObservableObject {
         writtenHints.cancel()
         pipWatch.dismiss()
         // Drop the previous brain's last-app shortcut and geometry undo stack too.
-        if connection != nil { detachSession() }
+        if connection != nil || connectionAttempt != nil { detachSession() }
         else { connectionHealth.reset() }
         invalidateGuidance()
         // The workspace confirms discard before navigation. Never keep an old

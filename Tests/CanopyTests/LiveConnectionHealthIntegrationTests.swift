@@ -51,4 +51,38 @@ struct LiveConnectionHealthIntegrationTests {
         health.beginAttempt()
         #expect(health.indicator == nil)
     }
+
+    @Test func switchingChatsAfterSharingStopsCancelsThePendingHandshake() throws {
+        let session = LiveSessionController(foreground: { nil }, conversations: ConversationStore(inMemory: true))
+        let otherChat = session.conversations.newConversation()
+        session.conversations.newConversation()
+        let health = session.connectionHealth
+        let oldHealthAttempt = health.beginAttempt()
+        health.retrying(oldHealthAttempt)
+        let pending = Task<Void, Error> { try Task.checkCancellation() }
+        defer {
+            pending.cancel()
+            health.reset()
+        }
+        let gate = LiveExecutionAuthority(mode: .dryRun)
+        try #require(gate.admit(detector: nil))
+        session.authority = gate
+        session.connectionAttempt = pending
+        session.connectionState = .connecting
+        session.screenCaptureEnabled = true
+        let oldGeneration = session.generation
+
+        session.setScreenCaptureEnabled(false)
+        try #require(!session.liveEnabled && session.connection == nil && session.connectionAttempt != nil)
+        try #require(session.canInstallConnection(gate))
+        session.conversations.select(otherChat)
+
+        #expect(session.conversations.selectedID == otherChat)
+        #expect(pending.isCancelled && session.connectionAttempt == nil)
+        #expect(session.generation != oldGeneration && !session.canInstallConnection(gate))
+        #expect(session.connectionState == .disconnected && health.indicator == nil)
+        health.connected(oldHealthAttempt, ping: { _ in Issue.record("A retired handshake must not start a probe") })
+        health.connected(health.beginAttempt(), ping: { $0(false) })
+        #expect(health.indicator == .slow)
+    }
 }
