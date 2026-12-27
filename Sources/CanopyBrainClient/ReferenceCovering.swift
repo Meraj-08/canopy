@@ -39,19 +39,13 @@ enum ReferenceCovering {
         return midpointCovered ? TargetRefusal.covered.message : nil
     }
 
-    /// A closed menu command often publishes no position or size. Both reads use an
-    /// empty list for that absence, so a missing frame is not a move. Any real
-    /// rectangle, including a zero one, is four numbers and still compares exactly.
-    /// Other roles keep a zero stand-in when the live frame is missing.
-    static func boundsChanged(observed: [Double], current: CGRect?, role: String) -> Bool {
-        let live: [Double]
-        if let current {
-            live = [Double(current.minX), Double(current.minY), Double(current.width), Double(current.height)]
-        } else if role == (kAXMenuItemRole as String) || role == (kAXMenuBarItemRole as String) {
-            live = []
-        } else {
-            live = [0, 0, 0, 0]
-        }
+    /// An absent frame is absent on both reads. Absent then absent is not movement.
+    /// Absent then present, or present then absent, is movement. A real rectangle,
+    /// including a zero one, is four numbers.
+    static func boundsChanged(observed: [Double], current: CGRect?) -> Bool {
+        let live = current.map {
+            [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)]
+        } ?? []
         return observed != live
     }
 
@@ -83,5 +77,18 @@ enum ReferenceCovering {
 
     private static func midpointOutside(_ frame: CGRect, window: CGRect) -> Bool {
         !window.contains(CGPoint(x: frame.midX, y: frame.midY))
+    }
+}
+
+/// Slow Accessibility reads finish before the image or review check.
+/// The caller then commits and writes, with nothing blocking in between.
+@MainActor
+enum FinalAuthorization {
+    static func allow(
+        hold: @MainActor () -> DesktopResult?,
+        image: @MainActor () -> DesktopResult?
+    ) -> DesktopResult? {
+        if let refusal = hold() { return refusal }
+        return image()
     }
 }

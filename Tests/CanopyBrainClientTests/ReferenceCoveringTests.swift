@@ -139,23 +139,152 @@ struct ReferenceCoveringTests {
         ) == nil)
     }
 
-    @Test func aMenuCommandWithNoGeometryIsNotAMove() {
-        let menu = kAXMenuItemRole as String
-        let bar = kAXMenuBarItemRole as String
-        #expect(ReferenceCovering.boundsChanged(observed: [], current: nil, role: menu) == false)
-        #expect(ReferenceCovering.boundsChanged(observed: [], current: nil, role: bar) == false)
+    @Test func anAbsentFrameIsAbsentOnBothReads() {
+        // Every role. A missing attribute is an empty list, not a zero rectangle.
         let placed = CGRect(x: 12, y: 40, width: 96, height: 22)
-        #expect(ReferenceCovering.boundsChanged(observed: [], current: placed, role: menu))
-        #expect(ReferenceCovering.boundsChanged(observed: [12, 40, 96, 22], current: nil, role: menu))
-        #expect(ReferenceCovering.boundsChanged(observed: [12, 40, 96, 22], current: placed, role: menu) == false)
-        let zero = CGRect.zero
-        #expect(ReferenceCovering.boundsChanged(observed: [], current: zero, role: menu))
-        let result = ReferenceCovering.hold(
-            stale: false, drive: true, kind: "press", role: menu, frame: .zero,
+        #expect(ReferenceCovering.boundsChanged(observed: [], current: nil) == false)
+        #expect(ReferenceCovering.boundsChanged(observed: [], current: placed))
+        #expect(ReferenceCovering.boundsChanged(observed: [12, 40, 96, 22], current: nil))
+        #expect(ReferenceCovering.boundsChanged(observed: [12, 40, 96, 22], current: placed) == false)
+        #expect(ReferenceCovering.boundsChanged(observed: [], current: .zero))
+        let steady = ReferenceCovering.hold(
+            stale: false, drive: true, kind: "press", role: kAXMenuItemRole as String, frame: .zero,
             windowFrame: window, boundsChanged: false, midpointCovered: true
         )
-        #expect(result == nil)
-        #expect(ReferenceCovering.boundsChanged(observed: [], current: nil, role: kAXButtonRole as String))
+        #expect(steady == nil)
+        for role in [kAXButtonRole as String, kAXTextFieldRole as String, kAXScrollBarRole as String] {
+            let gained = ReferenceCovering.hold(
+                stale: false, drive: true, kind: "ax_press", role: role, frame: placed,
+                windowFrame: window, boundsChanged: ReferenceCovering.boundsChanged(observed: [], current: placed),
+                midpointCovered: false
+            )
+            #expect(gained?.message == "Observed layout changed")
+            #expect(gained?.canLookAgain == true)
+            let lost = ReferenceCovering.hold(
+                stale: false, drive: true, kind: "ax_press", role: role, frame: .zero,
+                windowFrame: window,
+                boundsChanged: ReferenceCovering.boundsChanged(observed: [12, 40, 96, 22], current: nil),
+                midpointCovered: false
+            )
+            #expect(lost?.message == "Observed layout changed")
+            #expect(lost?.canLookAgain == true)
+            #expect(lost?.dispatchCertainty == .notSent)
+        }
+    }
+
+    @Test func anEnabledClosedMenuCommandWithNoPositionOrSizeIsNotAMove() throws {
+        // menuGeneral and shortcutGeneral accept the command only while it is enabled,
+        // then record a missing position or size with the same function the last read uses.
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "Sources/CanopyBrainClient/DesktopActionExecutor.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        let menu = try #require(source.components(separatedBy: "private func menuGeneral(").last)
+            .components(separatedBy: "\n    private func ")[0]
+        let shortcut = try #require(source.components(separatedBy: "private func shortcutGeneral(").last)
+            .components(separatedBy: "\n    private func ")[0]
+        let shortcutMatch = try #require(source.components(separatedBy: "private func shortcutMenuMatch(").last)
+            .components(separatedBy: "\n    private func ")[0]
+        let menuEnabled = try #require(menu.range(of: "found.bool(kAXEnabledAttribute) == true"))
+        let menuRecorded = try #require(menu.range(of: "Self.recordedFrame"))
+        let menuObserved = try #require(menu.range(of: "observed: commandFrame"))
+        #expect(menuEnabled.lowerBound < menuRecorded.lowerBound)
+        #expect(menuRecorded.lowerBound < menuObserved.lowerBound)
+        let shortcutEnabled = try #require(shortcutMatch.range(of: "item.bool(kAXEnabledAttribute) == true"))
+        let shortcutFound = try #require(shortcut.range(of: "shortcutMenuMatch"))
+        let shortcutRecorded = try #require(shortcut.range(of: "Self.recordedFrame"))
+        let shortcutObserved = try #require(shortcut.range(of: "observed: commandFrame"))
+        #expect(shortcutEnabled.lowerBound < shortcutMatch.endIndex)
+        #expect(shortcutFound.lowerBound < shortcutRecorded.lowerBound)
+        #expect(shortcutRecorded.lowerBound < shortcutObserved.lowerBound)
+        let app = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.05)
+        let command = framelessEnabledCommand(in: app) ?? app
+        if !CFEqual(command, app) {
+            #expect(command.bool(kAXEnabledAttribute) == true)
+            #expect(command.string(kAXRoleAttribute) == kAXMenuItemRole as String)
+        }
+        let observed = DesktopActionExecutor.recordedFrame(command)
+        #expect(observed.isEmpty)
+        #expect(AXTreeCrawler.frameAttribute(command) == nil)
+        #expect(ReferenceCovering.boundsChanged(observed: observed, current: nil) == false)
+        let steady = ReferenceCovering.hold(
+            stale: false, drive: true, kind: "press", role: kAXMenuItemRole as String, frame: .zero,
+            windowFrame: window, boundsChanged: false, midpointCovered: true
+        )
+        #expect(steady == nil)
+    }
+
+    /// This process only. A closed menu can enable a command that still has no position or size.
+    private func framelessEnabledCommand(in app: AXUIElement) -> AXUIElement? {
+        guard let bar = app.element(kAXMenuBarAttribute),
+              let headings = bar.read(kAXChildrenAttribute) as? [AXUIElement] else { return nil }
+        for heading in headings.prefix(8) {
+            AXUIElementSetMessagingTimeout(heading, 0.05)
+            guard let menus = heading.read(kAXChildrenAttribute) as? [AXUIElement] else { continue }
+            for menu in menus.prefix(2) where menu.string(kAXRoleAttribute) == kAXMenuRole as String {
+                AXUIElementSetMessagingTimeout(menu, 0.05)
+                guard let items = menu.read(kAXChildrenAttribute) as? [AXUIElement] else { continue }
+                for item in items.prefix(12) {
+                    AXUIElementSetMessagingTimeout(item, 0.05)
+                    if item.string(kAXRoleAttribute) == kAXMenuItemRole as String,
+                       item.bool(kAXEnabledAttribute) == true,
+                       AXTreeCrawler.frameAttribute(item) == nil {
+                        return item
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    @Test @MainActor func aStreamFrameThatChangesOrExpiresDuringTheHoldIsNotWritten() {
+        var wrote = false
+        var pictureMatches = true
+        let changed = FinalAuthorization.allow(hold: {
+            pictureMatches = false
+            return nil
+        }, image: {
+            pictureMatches ? nil : .refused("The window image changed", refresh: true)
+        })
+        #expect(changed?.message == "The window image changed")
+        #expect(changed?.canLookAgain == true)
+        #expect(changed?.dispatchCertainty == .notSent)
+        #expect(wrote == false)
+        var pictureCurrent = true
+        let expired = FinalAuthorization.allow(hold: {
+            pictureCurrent = false
+            return nil
+        }, image: {
+            pictureCurrent ? nil : .refused("Window image changed or expired", refresh: true)
+        })
+        #expect(expired?.message == "Window image changed or expired")
+        #expect(expired?.canLookAgain == true)
+        #expect(wrote == false)
+        var steps: [String] = []
+        let allowed = FinalAuthorization.allow(hold: {
+            steps.append("hold")
+            return nil
+        }, image: {
+            steps.append("image")
+            return nil
+        })
+        #expect(allowed == nil)
+        steps.append("commit")
+        wrote = true
+        steps.append("write")
+        #expect(steps == ["hold", "image", "commit", "write"])
+        var imageRan = false
+        let held = FinalAuthorization.allow(hold: {
+            .refused("Observed layout changed", refresh: true)
+        }, image: {
+            imageRan = true
+            wrote = true
+            return nil
+        })
+        #expect(held?.message == "Observed layout changed")
+        #expect(imageRan == false)
+        #expect(steps == ["hold", "image", "commit", "write"])
     }
 
     @Test func aWindowThatKeepsChangingStopsAfterTwoRefreshes() {

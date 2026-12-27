@@ -661,8 +661,9 @@ public final class DesktopActionExecutor {
         _ element: AXUIElement, role: String, observed: [Double], kind: String,
         mode: BrainExecutionMode, window: AXUIElement
     ) -> DesktopResult? {
-        let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
-        let boundsChanged = observed != [frame.minX, frame.minY, frame.width, frame.height]
+        let raw = AXTreeCrawler.frameAttribute(element)
+        let frame = raw ?? .zero
+        let boundsChanged = ReferenceCovering.boundsChanged(observed: observed, current: raw)
         let windowFrame = AXTreeCrawler.frameAttribute(window)
         guard ReferenceCovering.needsMidpoint(
             drive: mode == .drive, kind: kind, role: role, frame: frame,
@@ -670,6 +671,15 @@ public final class DesktopActionExecutor {
         ) else { return nil }
         guard !hit(element, point: CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
         return .refused(TargetRefusal.covered.message, refresh: true)
+    }
+
+    /// Four numbers when position and size both exist. A missing attribute is an
+    /// empty list for every role. menuGeneral and shortcutGeneral record an
+    /// enabled command in a closed menu this way, and the last read uses the same list.
+    nonisolated static func recordedFrame(_ element: AXUIElement) -> [Double] {
+        AXTreeCrawler.frameAttribute(element).map {
+            [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)]
+        } ?? []
     }
 
     /// After approval and pacing, before input. A stale notice or a cover refuses with a fresh look.
@@ -680,7 +690,7 @@ public final class DesktopActionExecutor {
         let stale = applyPinnedStale()
         let raw = AXTreeCrawler.frameAttribute(element)
         let frame = raw ?? .zero
-        let boundsChanged = ReferenceCovering.boundsChanged(observed: observed, current: raw, role: role)
+        let boundsChanged = ReferenceCovering.boundsChanged(observed: observed, current: raw)
         let covered = !hit(element, point: CGPoint(x: frame.midX, y: frame.midY))
         return ReferenceCovering.hold(
             stale: stale, drive: mode == .drive, kind: kind, role: role, frame: frame,
@@ -1984,9 +1994,7 @@ public final class DesktopActionExecutor {
         // The review and the Calm pause are awaits. A field or slider that moves
         // during them is compared with the frame from before that wait.
         let reviewedFocus = focused
-        let reviewedFocusFrame: [Double] = reviewedFocus.flatMap { AXTreeCrawler.frameAttribute($0) }.map {
-            [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)]
-        } ?? []
+        let reviewedFocusFrame = reviewedFocus.map(Self.recordedFrame) ?? []
         let reviewedFocusRole = reviewedFocus?.string(kAXRoleAttribute) ?? ""
         guard let fresh = await preview.approvedFrame(current: { current() }, refresh: {
             let cutoff = Date().timeIntervalSince1970
@@ -2031,12 +2039,12 @@ public final class DesktopActionExecutor {
                   field.character(at: points[0]) == first, field.character(at: points[1]) == last,
                   field.string(kAXValueAttribute).utf16.elementsEqual(text.utf16)
             else { return .refused("Selection target changed") }
-            // Geometry reads finish before the image check. The image check is the last look.
-            if let refusal = coverHold(field, role: selectionRole, observed: selectionObserved,
-                                      kind: action.kind, mode: .drive, window: window) {
-                return refusal
-            }
-            guard canCommitReviewedInput() else { return .refused("Selection target changed") }
+            if let refusal = FinalAuthorization.allow(hold: {
+                self.coverHold(field, role: selectionRole, observed: selectionObserved,
+                               kind: action.kind, mode: .drive, window: window)
+            }, image: {
+                canCommitReviewedInput() ? nil : .refused("Selection target changed")
+            }) { return refusal }
             guard field.set(kAXSelectedTextRangeAttribute, encoded, authority: authority) else {
                 return .failure("Selection effect unknown")
             }
@@ -2062,12 +2070,12 @@ public final class DesktopActionExecutor {
                   AXPresentationControls.state(control, role: snapshot.role) == state,
                   let destination = slider.destination(label: preview.target, percent: preview.effect)
             else { return .refused("Slider endpoints or current value changed") }
-            // Geometry reads finish before the image check. The image check is the last look.
-            if let refusal = coverHold(control, role: snapshot.role, observed: snapshot.frame,
-                                      kind: action.kind, mode: .drive, window: window) {
-                return refusal
-            }
-            guard canCommitReviewedInput() else { return .refused("Slider endpoints or current value changed") }
+            if let refusal = FinalAuthorization.allow(hold: {
+                self.coverHold(control, role: snapshot.role, observed: snapshot.frame,
+                               kind: action.kind, mode: .drive, window: window)
+            }, image: {
+                canCommitReviewedInput() ? nil : .refused("Slider endpoints or current value changed")
+            }) { return refusal }
             guard control.set(kAXValueAttribute, NSNumber(value: destination), authority: authority)
             else { return .failure("Slider effect unknown") }
             return await verify("Reviewed slider reached \(preview.effect)%") {
@@ -2081,10 +2089,14 @@ public final class DesktopActionExecutor {
         case .file:
             guard let move, ready(),
                   case .success(let now) = preview.fileMove(window: window, passiveOverlayID: passiveOverlayID?()),
-                  now == move, move.current, canCommitReviewedInput()
+                  now == move, move.current
             else { return .refused(FileMove.Problem.changed.message) }
-            // A folder move is not a pointer or AX write. A notice during the review still stops it.
-            if applyPinnedStale() { return .refused("Observed layout changed", refresh: true) }
+            // A folder move is not a pointer or AX write. A notice is checked, then the image.
+            if let refusal = FinalAuthorization.allow(hold: {
+                self.applyPinnedStale() ? .refused("Observed layout changed", refresh: true) : nil
+            }, image: {
+                canCommitReviewedInput() ? nil : .refused(FileMove.Problem.changed.message)
+            }) { return refusal }
             guard authority.commitWrite() else { return .refused(FileMove.Problem.changed.message) }
             // macOS may ask for folder access here, which must not block Stop.
             let problem = await Task.detached { () -> FileMove.Problem? in
@@ -2114,11 +2126,16 @@ public final class DesktopActionExecutor {
                 event.setIntegerValueField(.mouseEventClickState, value: 1)
                 event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(scope.windowID))
             }
-            // The hit test above can take long enough for a notice. Nothing is posted until this passes.
-            if applyPinnedStale() || AXTreeCrawler.frameAttribute(window) != scope.bounds {
-                return .refused("Observed layout changed", refresh: true)
-            }
-            guard canCommitReviewedInput(), authority.commitWrite() else {
+            if let refusal = FinalAuthorization.allow(hold: {
+                // The hit test above can take long enough for a notice. Nothing is posted until this passes.
+                if self.applyPinnedStale() || AXTreeCrawler.frameAttribute(window) != scope.bounds {
+                    return .refused("Observed layout changed", refresh: true)
+                }
+                return nil
+            }, image: {
+                canCommitReviewedInput() ? nil : .refused("Visual action stopped or window image changed")
+            }) { return refusal }
+            guard authority.commitWrite() else {
                 return .refused("Visual action stopped or window image changed")
             }
             // One click, no global event tap or cursor move. Always balance the
@@ -2649,10 +2666,7 @@ public final class DesktopActionExecutor {
                 return .refused("No unambiguous, writable vertical AX scrollbar")
             }
             let barRole = snapshots[ref]?.role ?? (kAXScrollBarRole as String)
-            let barFrame = snapshots[ref]?.frame ?? {
-                let frame = AXTreeCrawler.frameAttribute(bar) ?? .zero
-                return [frame.minX, frame.minY, frame.width, frame.height]
-            }()
+            let barFrame = snapshots[ref]?.frame ?? Self.recordedFrame(bar)
             return await AXDesktopEffect.scroll(action, authority: authority,
                                                 pace: actionPace, sleep: paceSleep, current: {
                 stillCurrent() && bar.element(kAXWindowAttribute) == window &&
@@ -2738,35 +2752,37 @@ public final class DesktopActionExecutor {
             let freshFacts = RiskControl(control, chain: pathBefore, window: window, bundle: bundle)
             let freshRisk = gated(generalActions ? ActionRisk.drivePress(freshFacts) : .press(freshFacts),
                                   .press, on: freshFacts, chain: pathBefore)
-            // The frame read and hit test happen before the image is compared again.
-            if let refusal = coverHold(control, role: kAXButtonRole as String, observed: button.frame,
-                                      kind: action.kind, mode: mode, window: window) {
-                return refusal
-            }
-            let imageStillMatches: Bool
-            if let (frame, generation) = initialVisual {
-                if let (nowFrame, nowGeneration) = visualFrame, nowGeneration == generation,
-                   nowGeneration == captureGeneration, nowFrame.seq == frame.seq,
-                   nowFrame.scope == frame.scope, nowFrame.captureGeneration == frame.captureGeneration,
-                   nowFrame.layoutRevision == frame.layoutRevision, nowFrame.timestamp == frame.timestamp,
-                   visualStream?.matches(nowFrame) == true {
-                    imageStillMatches = true
+            // Slow frame and hit reads finish before the picture is compared again.
+            if let refusal = FinalAuthorization.allow(hold: {
+                self.coverHold(control, role: kAXButtonRole as String, observed: button.frame,
+                               kind: action.kind, mode: mode, window: window)
+            }, image: {
+                let imageStillMatches: Bool
+                if let (frame, generation) = initialVisual {
+                    if let (nowFrame, nowGeneration) = self.visualFrame, nowGeneration == generation,
+                       nowGeneration == self.captureGeneration, nowFrame.seq == frame.seq,
+                       nowFrame.scope == frame.scope, nowFrame.captureGeneration == frame.captureGeneration,
+                       nowFrame.layoutRevision == frame.layoutRevision, nowFrame.timestamp == frame.timestamp,
+                       self.visualStream?.matches(nowFrame) == true {
+                        imageStillMatches = true
+                    } else {
+                        imageStillMatches = false
+                    }
                 } else {
-                    imageStillMatches = false
+                    imageStillMatches = true
                 }
-            } else {
-                imageStillMatches = true
-            }
-            guard Self.visualPostPauseAllowed(
-                imageMatches: imageStillMatches,
-                expectedRisk: risk,
-                currentRisk: freshRisk,
-                allowLessonAsk: lesson
-            ) else {
-                return .refused(imageStillMatches
-                    ? "This button needs an explicit native decision."
-                    : "Window image changed or expired")
-            }
+                guard Self.visualPostPauseAllowed(
+                    imageMatches: imageStillMatches,
+                    expectedRisk: risk,
+                    currentRisk: freshRisk,
+                    allowLessonAsk: lesson
+                ) else {
+                    return .refused(imageStillMatches
+                        ? "This button needs an explicit native decision."
+                        : "Window image changed or expired")
+                }
+                return nil
+            }) { return refusal }
             guard permit.expiresAt > Date().timeIntervalSince1970, authority.commitWrite()
             else { return .refused("Window authorization expired") }
             visualFrame = nil
@@ -4050,12 +4066,8 @@ public final class DesktopActionExecutor {
                                                                 control: field, currentText: field?.editorText, risk: stepRisk)
         var opening = GeneralAction.WindowOpening<AXUIElement>(menuItem)
         var before: AXChangeProbe?
-        let commandFrame: [Double] = command.flatMap { AXTreeCrawler.frameAttribute($0) }.map {
-            [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)]
-        } ?? []
-        let fieldFrame: [Double] = field.flatMap { AXTreeCrawler.frameAttribute($0) }.map {
-            [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)]
-        } ?? []
+        let commandFrame = command.map(Self.recordedFrame) ?? []
+        let fieldFrame = field.map(Self.recordedFrame) ?? []
         let fieldRole = field?.string(kAXRoleAttribute) ?? ""
         let result = await GeneralAction.perform(action, authority: context.authority,
             risk: listCovered ? .run : stepRisk, repeated: context.repeated,
@@ -4187,9 +4199,7 @@ public final class DesktopActionExecutor {
             RiskControl(target, chain: path(target, through: window) ?? [target], window: window, bundle: context.bundle)
         }
         let seen = facts()
-        let targetFrame: [Double] = AXTreeCrawler.frameAttribute(target).map {
-            [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)]
-        } ?? []
+        let targetFrame = Self.recordedFrame(target)
         func risk() -> ActionRisk {
             gated(GeneralAction.recheck(seen, facts()) { .pixel($0, described: name) }, .press, on: seen,
                   chain: path(target, through: window) ?? [])
@@ -4216,17 +4226,21 @@ public final class DesktopActionExecutor {
             ready: context.stillCurrent,
             grounded: context.grounded,
             precommit: {
-                // The click is a point, not the element's midpoint. A move or a notice refuses.
-                // Covering is the same point the click will use.
-                if self.applyPinnedStale() { return .refused("Observed layout changed", refresh: true) }
-                let now: [Double] = AXTreeCrawler.frameAttribute(target).map {
-                    [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)]
-                } ?? []
-                if now != targetFrame { return .refused("Observed layout changed", refresh: true) }
-                guard hitTarget() == target else {
-                    return .refused(TargetRefusal.covered.message, refresh: true)
-                }
-                return nil
+                // The click is a point, not the element's midpoint. The frame read and the
+                // hit test finish before the picture is checked again. Nothing waits between
+                // that check and the write.
+                FinalAuthorization.allow(hold: {
+                    if self.applyPinnedStale() { return .refused("Observed layout changed", refresh: true) }
+                    if Self.recordedFrame(target) != targetFrame {
+                        return .refused("Observed layout changed", refresh: true)
+                    }
+                    guard hitTarget() == target else {
+                        return .refused(TargetRefusal.covered.message, refresh: true)
+                    }
+                    return nil
+                }, image: {
+                    stream.matches(bound) ? nil : .refused("The window image changed", refresh: true)
+                })
             },
             write: {
                 guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
@@ -4393,9 +4407,7 @@ public final class DesktopActionExecutor {
         let parent = parentTitles.isEmpty && QuietMenu.isNewFolder(seen) ? folder(shownIn: context.window) : nil
         var opening = GeneralAction.WindowOpening<AXUIElement>(parents.isEmpty ? seen : nil)
         let known = Array(handles.values)
-        let commandFrame: [Double] = AXTreeCrawler.frameAttribute(command).map {
-            [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)]
-        } ?? []
+        let commandFrame = Self.recordedFrame(command)
         let initialMark = command.read(kAXMenuItemMarkCharAttribute) as? String
         let previousFocus = context.root.element(kAXFocusedUIElementAttribute)
         var before: AXChangeProbe?, pressed = Date()
