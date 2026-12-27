@@ -356,7 +356,7 @@ extension EverydayActionTests {
     }
 
     @Test(arguments: ["Sync", "Dropbox"])
-    func rejectsSharedTransferFolder(name: String) throws {
+    func rejectsChangesToSharedFoldersAndTheirContents(name: String) throws {
         let home = try temporaryHome()
         let root = home.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -364,8 +364,11 @@ extension EverydayActionTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let source = root.appendingPathComponent("Trip")
         try Data("test".utf8).write(to: source)
-        let view = FinderView(folder: root, rows: [source, folder])
-        for intent in [EverydayIntent.move("Trip", name), .copy("Trip", name)] {
+        let work = root.appendingPathComponent("Work", isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false)
+        let view = FinderView(folder: root, rows: [source, folder, work])
+        for intent in [EverydayIntent.move("Trip", name), .copy("Trip", name),
+                       .trash(name), .rename(name, "Other"), .move(name, "Work")] {
             #expect(throws: EverydayFailure.self) { try FinderPlan(intent, view, home: home) }
         }
     }

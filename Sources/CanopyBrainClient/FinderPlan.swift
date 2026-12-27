@@ -122,6 +122,12 @@ final class FinderPlan {
         default: throw Self.unavailable
         }
         let facts = try Self.inspect(input)
+        if facts.isDirectory == true {
+            switch intent {
+            case .trash, .rename, .move: try Self.requirePrivateDirectory(input, home: home)
+            default: break
+            }
+        }
         if case .copy = intent, facts.isRegularFile != true { throw Self.unavailable }
         guard let original = Identity(input), let target = Identity(output?.deletingLastPathComponent() ?? root)
         else { throw Self.unavailable }
