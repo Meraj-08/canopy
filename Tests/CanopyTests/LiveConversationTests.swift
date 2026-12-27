@@ -103,6 +103,19 @@ struct LiveConversationTests {
         }
     }
 
+    @Test func detachingBetweenRequestsInvalidatesCapture() async throws {
+        try await withRecording { session, conn in
+            let generation = session.mediaGeneration
+            session.detachSession()
+            #expect(session.mediaGeneration != generation)
+            #expect(session.connection == nil && session.requestedVoice == nil)
+            #expect(!session.micEnabled && !session.isLiveStreaming)
+            await session.handleServerEvent(.voiceObservation(requestID: "late", admittedText: nil))
+            #expect(!session.beginLiveVoiceTurn(requestID: "late", on: conn))
+            #expect(session.currentTurn == nil)
+        }
+    }
+
     @Test func stoppedWhileIdleRetiresTheRecording() async throws {
         try await withRecording { session, conn in
             await session.handleServerEvent(.taskUpdated(status: "stopped", summary: "Stopped"))

@@ -1,4 +1,6 @@
 import CanopyBrainClient
+import CanopyOverlay
+import CanopySpeech
 import Foundation
 
 extension LiveSessionController {
@@ -37,7 +39,7 @@ extension LiveSessionController {
             release(stopped: true)
             return false
         }
-        guard generalAccess().reuse(general: executor?.generalActions == true) != .stop else {
+        if executor?.generalActions == true, generalAccess().reuse(general: true) == .stop {
             finishTurn(.blocked, summary: "Voice access changed.")
             release(stopped: true)
             return false

@@ -78,6 +78,26 @@ while recognition is busy.
 A replacement request gets a fresh correlated observation. A challenge pauses
 execution. Review binds one decision to one editor, payload and target.
 
+## Consecutive requests
+
+Turn on **Live microphone** to keep listening between tasks. Reviewed speech
+still uses its own recording and review flow. Sharing a window is a separate
+choice. Start each request with “Canopy”. Say “Stop” or turn off the mic to
+end the recording.
+
+A completed task can return to listening on the same verified route. The
+client keeps the PCM sequence and audio deadline running. It does not send
+another `live.start`. A follow-up arriving during the final budget report
+waits for that report. Speech during ongoing work still uses the interruption
+and correction checks.
+
+Each new task needs a fresh `ax.query`, target check, observation and any
+required permits and approvals. The Mac keeps the screen-read restrictions
+for the recording and stores only generic voice request and outcome labels
+for the conversation. Private conversation entries stay in memory.
+An observation can revoke mic access. Only a verified start can grant it.
+After Stop, revocation or audio expiry, start a new recording to continue.
+
 ## Revising a drawing in Drive
 
 A client that can handle in-flight changes sets both `live_corrections` and

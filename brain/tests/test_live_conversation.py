@@ -1,0 +1,231 @@
+"""One authenticated recording, independent desktop turns. No device or model."""
+import asyncio
+import uuid
+from unittest.mock import patch
+
+if __package__:
+    from .test_voice_route import request
+    from .test_voice_session import VoiceSessionFixture
+else:
+    from test_voice_route import request
+    from test_voice_session import VoiceSessionFixture
+from canopy_brain.audio.stream import VoiceInput
+from canopy_brain.protocol import Envelope
+
+
+class TestLiveConversation(VoiceSessionFixture):
+    options = {**VoiceSessionFixture.options,
+               "capabilities": ["task.started", "voice.observe", "voice.route.v1", "capture.invalidation"]}
+    target = dict(active_app=options["target_app"], scope_id=str(uuid.uuid4()), window_id=9,
+                  scan_status="complete", elements=[], mic_authorized=True, screen_authorized=False)
+
+    async def listen(self):
+        self.submit("ax.elements", **self.target)
+        data = request()
+        self.submit("live.start", **data, live_corrections=True)
+        self.assertEqual((await self.read("live.state")).data["voice_route"], data["voice_route"])
+
+    async def scroll(self, seq, previous=None):
+        self.feed(seq)
+        key = (await self.read("ax.query")).data["request_id"]
+        if previous:
+            self.assertNotEqual(previous, key)
+            self.submit("ax.result", request_id=previous, **self.target)
+            self.assertEqual((await self.read("error")).data["code"], "unexpected_observation")
+        self.submit("ax.result", request_id=key, **self.target)
+        await self.read("task.started")
+        action = (await self.read("action.execute")).data
+        self.assertEqual(action["kind"], "scroll")
+        self.submit("ax.elements", cmd_id=action["cmd_id"], **self.target)
+        self.submit("action.result", cmd_id=action["cmd_id"], ok=True, verified=True,
+                    dispatch_certainty="observed_effect", evidence="AX scroll position changed")
+        task = (await self.read("task.updated")).data["task"]
+        self.assertEqual(task["status"], "completed")
+        self.assertIsNone(self.session.pending_effect)
+        return key, action, task["task_id"]
+
+    async def test_two_requests_one_recording_and_spoken_stop(self):
+        await self.listen()
+        key, first, task = await self.scroll(1)
+        await self.read("budget.update")
+        self.stt.canned_text = "Canopy, scroll up"
+        _, second, other = await self.scroll(2, key)
+        await self.read("budget.update")
+        self.assertNotEqual(task, other)
+        self.assertNotEqual(first["cmd_id"], second["cmd_id"])
+        self.assertNotEqual(first["permit"], second["permit"])
+        self.assertTrue(self.session.mic_authorized)
+        self.stt.canned_text = "Stop"
+        self.feed(3)
+        self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        await self.assert_retired(4)
+
+    async def followup_during_report(self, *, stop=None):
+        sending, release, recognized = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        send = self.socket.send
+
+        async def delayed(wire):
+            if Envelope.from_json(wire).type == "budget.update":
+                sending.set()
+                await release.wait()
+            await send(wire)
+
+        self.socket.send = delayed
+        await self.listen()
+        try:
+            key, _, _ = await self.scroll(1)
+            await asyncio.wait_for(sending.wait(), 1)
+            transcribe = self.stt.transcribe
+
+            async def next_clip(*args, **kwargs):
+                recognized.set()
+                return await transcribe(*args, **kwargs)
+
+            with patch.object(self.stt, "transcribe", next_clip):
+                if stop == "spoken":
+                    self.stt.canned_text = "Stop"
+                self.feed(2)
+                await asyncio.wait_for(recognized.wait(), 1)
+                if stop == "button":
+                    self.submit("live.stop")
+                if stop:
+                    self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        finally:
+            release.set()
+        return key
+
+    async def test_stop_while_reporting_drops_followup_without_second_outcome(self):
+        await self.followup_during_report(stop="button")
+        await self.assert_retired(3)
+        self.assertEqual(len(self.session.tasks), 1)
+
+    async def test_spoken_stop_preempts_final_budget_send(self):
+        await self.followup_during_report(stop="spoken")
+        await self.assert_retired(3)
+        self.assertEqual(len(self.session.tasks), 1)
+
+    async def test_next_speech_during_final_budget_send_is_not_a_correction(self):
+        key = await self.followup_during_report()
+        await self.read("budget.update")
+        self.assertNotEqual((await self.read("ax.query")).data["request_id"], key)
+        self.assertFalse(self.server.paused)
+
+    async def assert_retired(self, seq):
+        calls = self.stt.transcribe.await_count
+        self.submit("ax.elements", **self.target)
+        self.feed(seq)
+        self.submit("live.start", **request())
+        self.assertEqual((await self.read("error")).data["code"], "inactive")
+        self.assertFalse(self.session.mic_authorized)
+        self.assertEqual(self.stt.transcribe.await_count, calls)
+        self.assertTrue(self.socket.sent.empty())
+
+    async def test_observation_cannot_opt_in_or_undo_revocation(self):
+        self.submit("ax.elements", **self.target)
+        self.feed(1)
+        self.submit("confirm.reply", review_id="none")
+        await self.read("error")
+        self.assertFalse(self.session.mic_authorized)
+        self.stt.transcribe.assert_not_awaited()
+        await self.listen()
+        await self.scroll(2)
+        await self.read("budget.update")
+        self.submit("ax.elements", **{**self.target, "mic_authorized": False})
+        self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        await self.assert_retired(3)
+
+    async def test_expiry_after_completion_keeps_mic_closed(self):
+        await self.listen()
+        await self.scroll(1)
+        await self.read("budget.update")
+        with patch.object(VoiceInput, "AUDIO_GAP_TIMEOUT", .05):
+            self.feed(2, bytes(640))  # Silence between requests.
+            self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        await self.assert_retired(3)
+
+    async def test_revocation_while_preparing_cannot_be_undone_by_late_ready(self):
+        loading = asyncio.Event()
+
+        async def late_load(model):
+            loading.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return self.stt
+
+        with patch("canopy_brain.server.route.prepare", late_load):
+            self.submit("live.start", **request(), live_corrections=True)
+            await asyncio.wait_for(loading.wait(), 1)
+            self.submit("ax.elements", **{**self.target, "mic_authorized": False})
+            self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+            await self.assert_retired(1)
+
+    async def test_second_dictation_needs_new_approval(self):
+        editor = dict(ref=3, role="AXTextArea", label="Draft", focused=True, enabled=True,
+                      secure=False, frame=[0, 0, 800, 500])
+        snapshot = {**self.target, "elements": [editor]}
+        approval = dict(approved=True, target_app=snapshot["active_app"],
+                        elements=[editor], window_id=snapshot["window_id"])
+
+        async def review(seq):
+            self.feed(seq)
+            query = await self.read("ax.query")
+            self.submit("ax.result", request_id=query.data["request_id"], **snapshot)
+            await self.read("task.started")
+            return (await self.read("confirm.request")).data["review_id"]
+
+        await self.listen()
+        self.stt.canned_text = "Canopy, dictate Trip notes"
+        first = await review(1)
+        self.submit("confirm.reply", review_id=first, **approval)
+        cmd = (await self.read("action.execute")).data["cmd_id"]
+        self.submit("ax.elements", cmd_id=cmd, **snapshot)
+        self.submit("action.result", cmd_id=cmd, ok=True, verified=True, partial_change=False,
+                    dispatch_certainty="observed_effect", evidence="AX selection replacement matched")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "completed")
+        await self.read("budget.update")
+        self.stt.canned_text = "Canopy, dictate Revised notes"
+        second = await review(2)
+        self.assertNotEqual(first, second)
+        self.submit("confirm.reply", review_id=first, **approval)
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_review")
+        self.submit("live.stop")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+        self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        self.submit("confirm.reply", review_id=second, **approval)
+        self.assertEqual((await self.read("error")).data["code"], "unexpected_review")
+        self.assertIsNone(self.session.desktop.pending)
+
+    async def test_parked_correction_does_not_ignore_mic_revocation(self):
+        await self.listen()
+        self.feed(1)
+        await self.read("ax.query")
+        self.stt.canned_text = "Canopy, actually use Friday"
+        self.feed(2)
+        await self.read("task.pausing")
+        await self.read("task.paused")
+        await self.read("live.correction")
+        self.submit("ax.elements", **{**self.target, "mic_authorized": False})
+        self.assertEqual((await self.read("live.state")).data["state"], "stopped")
+        # The paused socket ignores ordinary commands. Dismiss is the barrier.
+        self.submit("live.start", **request())
+        self.feed(3)
+        self.submit("task.dismiss")
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stopped")
+        self.assertFalse(self.session.mic_authorized)
+        self.assertEqual(self.stt.transcribe.await_count, 2)
+
+    async def test_next_request_still_needs_wake_word_and_same_window(self):
+        await self.listen()
+        await self.scroll(1)
+        await self.read("budget.update")
+        self.stt.canned_text = "Scroll up"
+        self.feed(2)
+        self.assertEqual((await self.read("error")).data["code"], "voice_feedback")
+        self.stt.canned_text = "Canopy, scroll up"
+        self.feed(3)
+        key = (await self.read("ax.query")).data["request_id"]
+        self.submit("ax.result", request_id=key, **{**self.target, "window_id": 10})
+        self.assertEqual((await self.read("task.updated")).data["task"]["status"], "stale")
+        self.assertEqual(len(self.session.tasks), 1)
+        self.assertIsNone(self.session.desktop.pending)
