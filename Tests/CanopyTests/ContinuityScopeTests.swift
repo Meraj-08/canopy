@@ -23,8 +23,22 @@ struct ContinuityScopeTests {
             #expect(ContinuityScope.Intent(question: unsafe) == nil)
         }
         #expect(ContinuityScope.requested("  Do  the same HERE!"))
+        #expect(ContinuityScope.requested("यहाँ भी वही करो"))
+        #expect(ContinuityScope.requested("यहाँ भी वही करो।"))
+        #expect(ContinuityScope.requested("yahan bhi wahi karo"))
+        #expect(ContinuityScope.requested("इस विंडो में भी वही करो"))
+        #expect(ContinuityScope.requested("is window mein bhi wahi karo"))
         #expect(!ContinuityScope.requested("do the same here and click confirm"))
+        #expect(!ContinuityScope.requested("यहाँ भी वही करो और confirm दबाओ"))
+        #expect(!ContinuityScope.requested("यहाँ मत करो"))
+        #expect(!ContinuityScope.requested("\"यहाँ भी वही करो\""))
+        #expect(!ContinuityScope.requested("Safari में यहाँ भी वही करो"))
         #expect(!ContinuityScope.requested("resume"))
+        #expect(ContinuityScope.Intent(question: "सर्च कहाँ है?") == .search)
+        #expect(ContinuityScope.Intent(question: "search kahan hai") == .search)
+        #expect(ContinuityScope.Intent(question: "इस विंडो का सारांश दो।") == .summarize)
+        #expect(ContinuityScope.Intent(question: "सर्च कहाँ है?\u{202e}") == nil)
+        #expect(ContinuityScope.Intent(question: String(repeating: "यहाँ ", count: 20)) == nil)
     }
 
     @Test func boundedByConversationTurnObservationAndTime() {

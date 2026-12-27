@@ -19,63 +19,8 @@ package enum StrokeEdit: Equatable, Sendable {
 /// object is the drawing itself, so "move the window left" never reaches the pen.
 package enum StrokeRevisionParser {
     package static func parse(_ raw: String) -> StrokeEdit? {
-        guard raw.utf8.count <= 200 else { return nil }
-        var text = raw.lowercased()
-            .replacingOccurrences(of: "’", with: "'")
-            .trimmingCharacters(in: CharacterSet(charactersIn: " .!?,।\n\t"))
-        text = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let prefix = #/^(?:(?:hey|ok|okay)\s+)?(?:canopy|pip)\b\s*[,:]?\s*/#
-        if let match = text.prefixMatch(of: prefix) { text.removeSubrange(match.range) }
-        let lead = #/^(?:actually|instead|now|please|and|oh)\b\s*[,:]?\s*/#
-        while let match = text.prefixMatch(of: lead), !match.output.isEmpty { text.removeSubrange(match.range) }
-        text = text.trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
-        guard !text.isEmpty else { return nil }
-
-        if ["stop there", "stop here", "that's enough", "thats enough", "that is enough",
-            "leave it there", "leave it there then", "pen up"].contains(text) {
-            return .stopHere
-        }
-        if ["skip the rest", "leave the rest", "don't draw the rest", "dont draw the rest",
-            "finish this stroke and stop", "finish this line and stop", "just finish this stroke"].contains(text) {
-            return .skipRest
-        }
-
-        let object = #"(?:it|that|this|the rest|the drawing|the text|the writing|the line|the shape)"#
-        let amount = #"(?:a (?:little|bit|touch)(?: more)?|slightly|a lot|much|way|more|further|a little further)"#
-        let direction = #"(left|right|up|down|higher|lower)"#
-        let shift = try! Regex(
-            #"^(?:(?:move|shift|put|nudge|draw|write)\s+\#(object)\s+)?(?:(\#(amount))\s+)?(?:(?:to|towards)\s+the\s+)?\#(direction)(?:\s+(\#(amount)))?$"#)
-        if let match = text.wholeMatch(of: shift) {
-            guard let word = match.output[2].substring.map(String.init) else { return nil }
-            let lead = match.output[1].substring.map(String.init)
-            let tail = match.output[3].substring.map(String.init)
-            // A bare direction ("left") is too ambiguous to steer the pen.
-            if match.output[0].substring?.split(separator: " ").count == 1 { return nil }
-            let dir: StrokeEdit.Direction = switch word {
-            case "left": .left
-            case "right": .right
-            case "up", "higher": .up
-            default: .down
-            }
-            return .shift(dir, amountFor(lead ?? tail))
-        }
-
-        let size = try! Regex(
-            #"^(?:(?:make|draw|write)\s+\#(object)\s+)?(?:(\#(amount))\s+)?(bigger|larger|smaller|tinier)(?:\s+(\#(amount)))?$"#)
-        if let match = text.wholeMatch(of: size), let word = match.output[2].substring {
-            let lead = match.output[1].substring.map(String.init)
-            let tail = match.output[3].substring.map(String.init)
-            return .scale(grow: word == "bigger" || word == "larger", amountFor(lead ?? tail))
-        }
-        return nil
-    }
-
-    private static func amountFor(_ phrase: String?) -> StrokeEdit.Amount {
-        guard let phrase else { return .normal }
-        if phrase.hasPrefix("a little") || phrase.hasPrefix("a bit") || phrase.hasPrefix("a touch")
-            || phrase == "slightly" { return .small }
-        if ["a lot", "much", "way"].contains(phrase) { return .large }
-        return .normal
+        guard case .stroke(let edit) = CommandIntentParser.parse(raw) else { return nil }
+        return edit
     }
 }
 
