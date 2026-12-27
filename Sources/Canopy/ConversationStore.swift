@@ -29,6 +29,16 @@ struct ConversationEntry: Codable, Equatable, Identifiable {
     let mode: String
     var receiptID: String?
     var steps: [ConversationStep]
+
+    /// History and memory must agree when step evidence contradicts a terminal result.
+    var statusWithStepEvidence: Status {
+        guard status != .running else { return .running }
+        if steps.contains(where: {
+            $0.verification == .pending || $0.verification == .uncertain ||
+                (status == .completed && $0.verification != .verified)
+        }) { return .uncertain }
+        return status
+    }
 }
 
 struct ConversationStep: Codable, Equatable, Identifiable {

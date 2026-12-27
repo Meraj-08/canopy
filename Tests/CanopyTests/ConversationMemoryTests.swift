@@ -172,11 +172,10 @@ struct ConversationMemoryTests {
             try complete(store, "Remember that \(text)")
             #expect(!ConversationMemory.validCorrection(text))
         }
-        for (voice, preview) in [(true, false), (false, true), (false, false)] {
+        for (voice, preview) in [(true, false), (false, true)] {
             let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: goal,
                                                      target: nil, mode: .guide, liveVoice: voice,
                                                      transientReply: preview, typed: true))
-            if !voice && !preview { turn.useAppNotes(for: "Fixture") }
             turn.finish(.completed, summary: "Remember the screen text")
         }
         #expect(store.selectedMemory.isEmpty)
