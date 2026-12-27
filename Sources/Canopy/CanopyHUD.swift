@@ -175,6 +175,7 @@ struct CanopyHUD: View {
                 .contextMenu { Button("Open Setup…", action: openSetup) }
                 .zIndex(compactActivity ? 1 : 0)
             if expanded {
+                HUDConnectionIndicator(health: liveSession.connectionHealth)
                 FittedPanel(maxSize: maximumExpandedSize) {
                     VStack(alignment: .leading, spacing: 5) {
                         if let title = liveSession.hudTaskTitle { HUDTaskTitleView(title: title) }
@@ -217,6 +218,7 @@ struct CanopyHUD: View {
                 }
             }
             if !expanded {
+                HUDConnectionIndicator(health: liveSession.connectionHealth)
                 watchPanel
                     .frame(maxWidth: 340)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
