@@ -804,3 +804,58 @@ extension InterruptRedirectTests {
         }
     }
 }
+
+extension InterruptRedirectTests {
+    @Test(arguments: ["Use this document", "इस दस्तावेज़ में डालो", "is document mein daalo", "unlisted", "single", "typed", "off"])
+    func chooseParkedDocument(_ choice: String) async throws {
+        let old = document(120002, "Old")
+        let other = document(120003, "Other")
+        let third = document(120004, "Third")
+        let extra = document(120005, "Extra")
+        var focus = old
+        try await running(foreground: {
+            DesktopTarget(pid: focus.identity.pid, bundle: "com.apple.TextEdit", window: focus.editor)
+        }) { session, gate, id in
+            let move = try await pauseMove(session, gate, id, stage: "approval", old: old)
+            var options = choice == "single" ? [old, other] : [old, other, third]
+            session.paragraphCaret = { _ in NSRange(location: 0, length: 0) }
+            session.observeDocuments = {
+                .init(inventory: .init(values: Dictionary(uniqueKeysWithValues: options.map { ($0.editor, $0) })))
+            }
+            if choice == "off" {
+                session.emergencyStop()
+                session.paragraph = ParagraphHandoff(source: move.source, request: move.transfer.original)
+                session.paragraph?.destination = old
+                try #require(session.submitCommand("Use the other document", mode: .drive, notes: nil, typed: true))
+                #expect(session.statusLine.contains("type “Use this document”"))
+                #expect(!session.micEnabled && !session.isLiveStreaming)
+                return
+            }
+            session.observeVoiceLevel(0, samples: 960, seq: 4, now: .now) { _ in }
+            await session.handleServerEvent(.liveCorrection("Canopy, use the other document", packets: 1...3))
+            try #require(session.correctionPhase == .parked && session.micEnabled && session.isLiveStreaming)
+            #expect(!gate.isActive && !gate.commitWrite() && session.grant == nil)
+            #expect(session.statusLine.contains("Canopy, use this document"))
+            options.append(extra)
+            focus = choice == "unlisted" ? extra : other
+            let command = ["single", "unlisted"].contains(choice) ? "Use this document" : choice
+            session.observeVoiceLevel(0, samples: 960, seq: 5, now: .now) { _ in }
+            await session.handleServerEvent(.liveCorrection(command, packets: 5...5))
+            await session.handleServerEvent(.liveCorrection("Canopy, " + command, packets: 4...4))
+            await session.handleServerEvent(.liveCorrection("Canopy, " + command, packets: 1...3))
+            #expect(session.correctionPhase == .parked && !session.isRunning)
+            if choice == "typed" {
+                try #require(session.submitCommand("Use this document", mode: .drive, notes: nil, typed: true))
+            } else {
+                await session.handleServerEvent(.liveCorrection("Canopy, " + command, packets: 5...5))
+            }
+            if choice == "unlisted" {
+                #expect(!session.isRunning && session.grant == nil && session.correctionPhase == .parked)
+            } else {
+                let next = try #require(session.paragraph)
+                #expect(session.isRunning && next.destination == other && next.reference != move.reference)
+                #expect(session.heldParagraph == nil && !move.transfer.ready)
+            }
+        }
+    }
+}

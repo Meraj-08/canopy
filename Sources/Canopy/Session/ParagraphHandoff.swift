@@ -62,6 +62,7 @@ final class ParagraphHandoff {
     var gateToken: ReadContentGate.TaskToken?
     var confirmed = false
     var excluded: Set<AXUIElement> = []
+    var choices: [AXUIElement: ParagraphDocuments.Stamp]?
     var resumeStamp: ParagraphDocuments.Stamp?
     var resumeCaret: NSRange?
     var needsSourceCheck = false
@@ -174,6 +175,33 @@ extension LiveSessionController {
 
     func continueParagraph(_ intent: ParagraphIntent?, request: String) -> Bool {
         guard let held = heldParagraph, correctionPhase == .parked, !nativeActionPending else { return false }
+        if let intent, micEnabled, isLiveStreaming {
+            guard !reviewUnresolvedDriveIntent() else { return false }
+            guard paragraphEnvironmentAllowed, !progressPrivate, held.transfer.ready,
+                  held.gateToken == readGate.task, readGate.hasRead, canBeginTyped(),
+                  acceptsFollowUp(request, target: foreground(), mode: .drive, ordinarySubmission: true),
+                  held.sourceCurrent, let documents = observeDocuments() else {
+                emergencyStop(reason: "Select the paragraph again.")
+                return false
+            }
+            let options = candidates(for: held, in: documents)
+            if options.isEmpty, held.choices != nil {
+                emergencyStop(reason: "The documents changed. Select the paragraph again.")
+                return false
+            }
+            if !options.isEmpty {
+                held.choices = options
+                held.resumeStamp = nil
+                held.resumeCaret = nil
+                let focused = foreground()?.window.flatMap { options[$0] }
+                if focused == nil || (intent != .here && options.count > 1) {
+                    // Keep only the already-parked recording. A reply must start after this prompt.
+                    localVoicePause.park()
+                    promptForDocument(options, listening: true)
+                    return true
+                }
+            }
+        }
         heldParagraph = nil
         held.expiry?.cancel()
         emergencyStop(reason: "Checking the document.", interrupted: true)
@@ -237,8 +265,12 @@ extension LiveSessionController {
         // Media-first connections still cannot start a paragraph task.
         let joined = taskStarted && isRunning && paragraph != nil && paragraph?.source.reorder == nil &&
             micEnabled && requestedVoice != nil && executor?.generalActions == true
-        return !external && !screenCaptureEnabled && !conversations.isPrivate &&
-            !reviewedVoice.isActive && (joined || (!isLiveStreaming && !micEnabled)) && correctionPhase == .idle &&
+        return paragraphEnvironmentAllowed && correctionPhase == .idle &&
+            (joined || (!isLiveStreaming && !micEnabled))
+    }
+
+    private var paragraphEnvironmentAllowed: Bool {
+        !external && !screenCaptureEnabled && !conversations.isPrivate && !reviewedVoice.isActive &&
             !preferences.unreadable && preferences.effective.driveConsent && preferences.effective.confirmations &&
             plannerLocalOnly && activeMode == .drive && !backgroundSchedule.running &&
             lesson == nil && lessonResume == nil && pausedTask == nil && hudVisible != false
@@ -328,6 +360,25 @@ extension LiveSessionController {
 
     static let alreadyInserted = "The text reached TextEdit. Use Edit → Undo there if available. I didn’t paste again."
 
+    private func candidates(for handoff: ParagraphHandoff, in documents: ParagraphDocuments)
+        -> [AXUIElement: ParagraphDocuments.Stamp] {
+        var excluded = handoff.excluded
+        if let window = handoff.source.target.window { excluded.insert(window) }
+        let inventory = documents.inventory
+        let windows = inventory.candidates(excluding: excluded)
+        return inventory.values.filter { window, stamp in
+            windows.contains(window) && (handoff.choices == nil || handoff.choices?[window] == stamp)
+        }
+    }
+
+    private func promptForDocument(_ options: [AXUIElement: ParagraphDocuments.Stamp], listening: Bool) {
+        let names = options.values.compactMap { $0.identity.name }.sorted()
+        let prompt = listening ? "Focus the document and say “Canopy, use this document”. "
+            : "Focus the document and type “Use this document”. "
+        statusLine = prompt + names.joined(separator: " • ")
+        companion.displayReply(statusLine, listening: listening)
+    }
+
     private func chooseDocument(_ handoff: ParagraphHandoff, explicit: Bool) -> Bool {
         if reviewUnresolvedDriveIntent() {
             clearParagraphAndPoints()
@@ -339,21 +390,22 @@ extension LiveSessionController {
             statusLine = "I couldn’t check the documents. Select the paragraph again."
             return false
         }
-        let inventory = documents.inventory
-        var excluded = handoff.excluded
-        if let window = handoff.source.target.window { excluded.insert(window) }
-        let options = inventory.candidates(excluding: excluded)
-        let names = options.compactMap { inventory.values[$0]?.identity.name }.sorted()
+        let options = candidates(for: handoff, in: documents)
         guard !options.isEmpty else {
+            if handoff.choices != nil {
+                clearParagraphAndPoints()
+                statusLine = "The documents changed. Select the paragraph again."
+                return false
+            }
             statusLine = "Open the other TextEdit document, then type “Use this document”."
             return true
         }
         guard explicit || options.count == 1, let target = foreground(), let window = target.window,
-              options.contains(window), let stamp = inventory.values[window] else {
-            statusLine = "Focus the document and type “Use this document”. " + names.joined(separator: " • ")
-            companion.displayReply(statusLine, listening: false)
+              let stamp = options[window] else {
+            promptForDocument(options, listening: false)
             return true
         }
+        handoff.choices = nil
         handoff.destination = stamp
         handoff.resumeCaret = paragraphCaret(stamp)
         return startParagraph(handoff, target: target, new: false)

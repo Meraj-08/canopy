@@ -97,7 +97,14 @@ extension LiveSessionController {
             guard isLiveStreaming, correctionPhase == .parked, !correctionFromText,
                   SpokenInterrupt.addressedText(text) != nil || SpokenInterrupt.matches(text) else { return }
             let command = LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection)
-            guard command == .stop || localVoicePause.accepts(packets, resume: command == .resume) else { return }
+            let choosing = heldParagraph?.choices != nil
+            guard command == .stop || localVoicePause.accepts(packets, resume: command == .resume || choosing) else { return }
+            if choosing, command != .stop, micEnabled, admitsLiveCorrections, !progressPrivate,
+               let addressed = SpokenInterrupt.addressedText(text), ParagraphIntent(addressed) == .here {
+                _ = submitCommand(addressed, mode: activeMode, notes: nil)
+                if isRunning, paragraph != nil { resumeLiveMicrophone = true }
+                return
+            }
             if handleLiveCorrection(text, mode: activeMode, spoken: true) == .unrecognized, pausedTask != nil {
                 statusLine = "Paused. Say Resume or say what to change, starting with Actually or Instead."
             }
