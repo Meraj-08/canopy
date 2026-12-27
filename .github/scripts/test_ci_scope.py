@@ -34,6 +34,7 @@ class PullRequestRuleTests(unittest.TestCase):
     def test_each_language(self):
         self.assertEqual(pr(SWIFT), {"python", "macos"})
         self.assertEqual(pr(BRAIN), {"python", BRIDGE})
+        self.assertEqual(pr("brain/src/canopy_brain/installed_trial.py"), {"python", "macos"})
         self.assertEqual(pr("protocol/secret-text-v1.json"), {"python", "rust", "macos"})
         self.assertEqual(pr("scripts/score-everyday.py"), {"python"})
         self.assertEqual(pr("clients/linux/src/main.rs"), {"rust"})
