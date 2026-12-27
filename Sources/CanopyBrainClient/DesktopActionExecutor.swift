@@ -2721,7 +2721,7 @@ public final class DesktopActionExecutor {
                         contains: { list, hit in
                             self.path(hit, through: list, budget: .init(deadline: .now + .milliseconds(150))) != nil
                         })
-                })
+                }, readSelectedRows: adapter.readSelectedRows)
             return await performMail(action, using: workflow, authority: authority, repeated: repeated)
         case .manipulation:
             return await performManipulation(action, in: context, repeated: repeated)

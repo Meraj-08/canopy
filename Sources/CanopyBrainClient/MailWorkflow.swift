@@ -168,6 +168,7 @@ struct MailWorkflow<Handle: Hashable> {
     let grounded: () -> Bool
     let reviewState: ReviewState
     let makeHold: (Write, Handle?) -> () -> DesktopResult?
+    let readSelectedRows: (Handle) -> [Handle]?
 
     func run(_ action: DesktopAction, grant: UUID, authority: LiveExecutionAuthority, repeated: Bool,
              pace: CursorSpeedPreset, sleep: (Duration) async throws -> Void,
@@ -328,12 +329,12 @@ struct MailWorkflow<Handle: Hashable> {
         }
         let decision = risk()
         guard case .ask = decision else { return .refused("Mail requires review.") }
-        let menuScope: Handle? = switch request.operation {
-        case .archive: before.list
-        case .favorite: before.sidebar
+        let menuSelection: (container: Handle, rows: [Handle])? = switch request.operation {
+        case .archive: (before.list, selected)
+        case .favorite: (before.sidebar, [before.mailboxRow])
         default: nil
         }
-        let hold = makeHold(input, menuScope)
+        let hold = makeHold(input, menuSelection?.container)
         var prior: Snapshot?
         var result = await GeneralAction.perform(action, authority: authority, risk: decision, repeated: repeated,
             pace: pace, sleep: sleep, confirm: review(title, plan),
@@ -343,9 +344,14 @@ struct MailWorkflow<Handle: Hashable> {
                 guard let fresh = currentSnapshot(), current(), grounded(), fresh == before else {
                     return .refused("Mail changed. Nothing was sent.", refresh: true)
                 }
-                // The message scan can outlast a cover or layout change.
-                // After this hold, check only the captured selection and review in memory.
                 if let refusal = hold() { return refusal }
+                // The menu command uses the live selection. Only local checks and commit separate this read from the press.
+                if let menuSelection {
+                    guard let rows = readSelectedRows(menuSelection.container), rows.count == menuSelection.rows.count,
+                          Set(rows) == Set(menuSelection.rows) else {
+                        return .refused("Mail changed. Nothing was sent.", refresh: true)
+                    }
+                }
                 guard before.selection.matches(fresh.selection), reviewState.generation == reviewGeneration else {
                     return .refused("Mail changed. Nothing was sent.", refresh: true)
                 }

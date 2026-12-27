@@ -29,6 +29,8 @@ final class SyntheticMail {
     var frame = CGRect(x: 10, y: 10, width: 200, height: 200)
     var onHold: () -> Void = {}
     var onSnapshot: () -> Void = {}
+    var selectedRowsAvailable = true
+    var selectionReads: [Int] = []
     var questions: [ActionConfirmation] = []
     var writes: [Workflow.Write] = []
     var last: DesktopAction?
@@ -60,7 +62,7 @@ final class SyntheticMail {
                     return ReferenceCovering.hold(stale: stale, drive: true, kind: "mail", role: "AXTable",
                         frame: frame, windowFrame: nil, boundsChanged: frame != observed, midpointCovered: covered)
                 }
-            })
+            }, readSelectedRows: { [unowned self] in readSelectedRows($0) })
     }
 
     deinit { try? FileManager.default.removeItem(at: folder) }
@@ -83,6 +85,17 @@ final class SyntheticMail {
         return .init(account: account, mailbox: mailbox, sidebar: 10, mailboxRow: mailboxRow, list: 30,
                      messages: rows, selection: selection, target: target, categorySelected: category,
                      favoriteRows: favorite ? [70, 71] : [70], favorite: favorite ? 71 : nil, undo: undo)
+    }
+
+    private func readSelectedRows(_ container: Int) -> [Int]? {
+        #expect(!authority.hasUnresolvedWrite)
+        selectionReads.append(container)
+        guard selectedRowsAvailable else { return nil }
+        switch container {
+        case 10: return [mailboxRow]
+        case 30: return selected
+        default: return nil
+        }
     }
 
     private func write(_ input: Workflow.Write) -> GeneralAction.Delivery {
@@ -218,6 +231,37 @@ struct MailWorkflowTests {
         #expect(app.writes == priorWrites && app.archived.isEmpty)
     }
 
+    @Test(arguments: ["archive", "favorite"], [false, true])
+    func menuWriteRefusesWhenLiveSelectionCannotBeConfirmed(operation: String, unavailable: Bool) async throws {
+        let app = try SyntheticMail()
+        let archive = operation == "archive"
+        if archive {
+            try #require(await app.execute("prepare", keep: 5).verified)
+        } else {
+            try #require(await app.execute("smart", query: "Builds").verified)
+        }
+        let priorWrites = app.writes
+        var held = false
+        app.onHold = { [unowned app] in
+            held = true
+            if unavailable {
+                app.selectedRowsAvailable = false
+            } else if archive {
+                app.selected = [9]
+            } else {
+                app.mailboxRow = 22
+            }
+        }
+
+        let result = try await app.execute(operation, keep: archive ? 5 : nil, query: archive ? "failed PR" : "Builds")
+        #expect(held)
+        #expect(app.selectionReads == [archive ? 30 : 10])
+        #expect(!result.ok && result.dispatchCertainty == .notSent)
+        #expect(result.message.hasPrefix("Mail changed. Nothing was sent."))
+        #expect(app.writes == priorWrites && app.archived.isEmpty && !app.favorite)
+        #expect(result.mailArchiveCounts == nil)
+    }
+
     @Test func unchangedArchivePassesTheFinalHold() async throws {
         let app = try SyntheticMail()
         try #require(await app.execute("prepare", keep: 5).verified)
@@ -230,9 +274,10 @@ struct MailWorkflowTests {
             holds += 1
             scansAtHold = scans
         }
-        app.onWrite = {
+        app.onWrite = { [unowned app] in
             #expect(holds == 1)
             #expect(scans == scansAtHold)
+            #expect(app.selectionReads == [30])
         }
         let result = try await app.execute("archive", keep: 5)
         #expect(holds == 1)
@@ -383,6 +428,7 @@ struct MailWorkflowTests {
         #expect(try await app.execute("smart", query: "Builds").verified)
         #expect(try await app.execute("favorite", query: "Builds").verified)
         #expect(app.writes == [.press(41), .select(10, [21]), .press(42)])
+        #expect(app.selectionReads == [10])
         #expect(app.questions.first?.detail.contains("Failed PR #8") == true)
     }
 

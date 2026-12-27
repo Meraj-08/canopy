@@ -276,6 +276,11 @@ struct MailAccessibility {
         return isList && AXUIElementGetPid(found, &owner) == .success && owner == pid && contains(target, found)
     }
 
+    func readSelectedRows(_ container: AXUIElement) -> [AXUIElement]? {
+        guard AXUIElementSetMessagingTimeout(container, 0.04) == .success else { return nil }
+        return container.read(kAXSelectedRowsAttribute) as? [AXUIElement]
+    }
+
     func write(_ input: Workflow.Write) -> GeneralAction.Delivery {
         switch input {
         case .select(let container, let rows):
