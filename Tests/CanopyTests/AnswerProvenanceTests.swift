@@ -3,14 +3,15 @@ import Testing
 @testable import Canopy
 
 struct AnswerProvenanceTests {
-    @Test(arguments: ["How do you know that?", "How do you know", "Canopy, what's your source?",
+    @Test(arguments: ["How do you know that?", "How do you know", "Canopy, what's your source?", "What’s your source?",
                       "Where did this come from?", "What did you base it on?"])
     func recognizesSourceFollowUps(_ question: String) {
         #expect(AnswerProvenance.isQuestion(question))
     }
 
     @Test(arguments: ["How do you know that? Open Mail.", "How do you know that and open Mail?",
-                      "How do I know that?", "Type how do you know that", "What was in Mail?"])
+                      "How do I know that?", "Type how do you know that", "What was in Mail?",
+                      "What’s your source? Open Mail."])
     func leavesOtherCommandsAlone(_ text: String) {
         #expect(!AnswerProvenance.isQuestion(text))
     }

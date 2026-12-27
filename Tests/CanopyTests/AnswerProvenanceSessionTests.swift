@@ -10,28 +10,41 @@ struct AnswerProvenanceSessionTests {
     private let recordedAt = Date(timeIntervalSince1970: 1_761_705_600)
 
     @Test func historyQueryExplainsOnlyTheDisplayedDatedRecordsAndForgetsDeletedHistory() throws {
-        let history = ConversationStore(inMemory: true, now: { recordedAt })
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let evening = try #require(calendar.date(bySettingHour: 19, minute: 0, second: 0, of: recordedAt))
+        let history = ConversationStore(inMemory: true, now: { evening })
         let id = try #require(history.begin(goal: "Looked up a fixture message", target: "com.apple.mail",
                                             mode: "drive"))
         history.finish(id, status: .completed)
         let conversationID = try #require(history.selectedID)
         history.newConversation()
+        let other = try #require(history.begin(goal: "Sorted fixture files", target: "com.apple.finder", mode: "guide"))
+        history.finish(other, status: .completed)
         let session = LiveSessionController(foreground: {
             Issue.record("A history question must not inspect the current app")
             return nil
         }, conversations: history)
-        session.activeMode = .guide
+        session.activeMode = .drive
+        session.accessibilityAllowed = { false }
+        session.inputMonitoringAllowed = { false }
         session.setHUDVisible(true)
-        session.historyQueryNow = { recordedAt.addingTimeInterval(86_400) }
-        session.draft.load("What did we do yesterday in Mail?")
+        session.historyQueryCalendar = calendar
+        session.historyQueryNow = { evening.addingTimeInterval(86_400) }
+        session.draft.load("What did we do last night?")
+        try #require(session.submitDraft())
+        #expect(session.answerProvenance.records.count == 2)
+        session.draft.load("Specifically what did we do in Mail?")
         try #require(session.submitDraft())
         #expect(session.statusLine.contains("Looked up a fixture message"))
+        #expect(!session.statusLine.contains("Sorted fixture files"))
         session.draft.load(sourceQuestion)
         try #require(session.submitDraft())
         #expect(session.statusLine.contains("saved task record dated " +
-                                          recordedAt.formatted(date: .abbreviated, time: .omitted)))
+                                          evening.formatted(date: .abbreviated, time: .omitted)))
+        #expect(session.answerProvenance.records == [.init(conversationID: conversationID, entryID: id, date: evening)])
         #expect(!session.statusLine.contains("verified a result") && !session.statusLine.contains("fixture message"))
-        #expect(history.conversations.flatMap(\.entries).map(\.id) == [id])
+        #expect(Set(history.conversations.flatMap(\.entries).map(\.id)) == [id, other])
         #expect(session.connection == nil && session.grant == nil)
 
         history.delete(conversationID)
@@ -64,6 +77,7 @@ struct AnswerProvenanceSessionTests {
     @Test(arguments: [false, true])
     func verifiedPlannerResultExplainsTheAppResultAndAppNotesWhenIncluded(_ includeNotes: Bool) async throws {
         let session = LiveSessionController(foreground: { nil })
+        session.activeMode = .drive
         try #require(session.beginTurn(goal: "Check the fixture", target: nil, mode: .drive))
         session.isRunning = true
         session.taskStarted = true
@@ -73,12 +87,27 @@ struct AnswerProvenanceSessionTests {
                                     certainty: native.dispatchCertainty)
         session.recordActionProgress(id: "check", kind: "verify", verified: native.verified,
                                      certainty: native.dispatchCertainty, evidence: native.evidence, message: native.message)
-        session.currentTurn?.recordVerifiedObservation(native, kind: "verify", at: recordedAt)
+        session.recordDeliveredAnswerObservation(native, kind: "verify", at: recordedAt)
         await session.handleServerEvent(.plannerResult(status: "completed", summary: "The result was checked."))
         try #require(session.submitCommand(sourceQuestion, mode: .drive, notes: nil))
         #expect(session.statusLine.contains("included your saved app notes") == includeNotes)
         #expect(session.statusLine.contains("verified a result in the app"))
         #expect(!session.statusLine.contains("Synthetic evidence"))
+        #expect(session.connection == nil && session.grant == nil)
+    }
+
+    @Test func verifiedBackgroundResultExplainsTheAppResult() async throws {
+        let session = LiveSessionController(foreground: { nil })
+        session.activeMode = .background
+        try #require(session.beginTurn(goal: "Maximize the fixture", target: nil, mode: .background))
+        session.isRunning = true
+        session.taskStarted = true
+        session.recordDeliveredAnswerObservation(.success("Synthetic frame change"), kind: "maximize", at: recordedAt)
+        await session.handleServerEvent(.instantReply("Maximized the fixture."))
+        session.draft.load("What’s your source?")
+        try #require(session.submitDraft())
+        #expect(session.statusLine.contains("verified a result in the app"))
+        #expect(!session.statusLine.contains("Synthetic frame change"))
         #expect(session.connection == nil && session.grant == nil)
     }
 
@@ -144,15 +173,18 @@ struct AnswerProvenanceSessionTests {
         session.activeMode = .drive
         session.isRunning = true
         session.taskStarted = true
-        session.liveViewUse.connected = true
-        #expect(session.asksLiveView("What is happening?"))
-        #expect(!session.asksLiveView(sourceQuestion))
-        #expect(!session.submitCommand(sourceQuestion, mode: .drive, notes: nil))
-
         let link = PanelConnection(session: session, stopPending: false, mode: .act, openPip: {}, openHistory: {},
                                    openSettings: {}, hidePip: {}, closePanel: {})
-        _ = link.perform(.correct(sourceQuestion))
-        #expect(session.taskView.liveAnswer == nil && session.pendingCorrection == nil)
+        for liveConnected in [false, true] {
+            session.liveViewUse.connected = liveConnected
+            #expect(session.asksLiveView("What is happening?") == liveConnected)
+            for question in [sourceQuestion, "What’s your source?"] {
+                #expect(!session.asksLiveView(question))
+                #expect(!session.submitCommand(question, mode: .drive, notes: nil))
+                _ = link.perform(.correct(question))
+                #expect(session.taskView.liveAnswer == nil && session.pendingCorrection == nil)
+            }
+        }
         #expect(session.isRunning && session.correctionPhase == .idle && gate.isActive)
     }
 }

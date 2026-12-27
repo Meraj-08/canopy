@@ -2,6 +2,13 @@ import CanopyBrainClient
 import Foundation
 
 extension LiveSessionController {
+    /// The caller has delivered the native result and rechecked the same window.
+    func recordDeliveredAnswerObservation(_ result: DesktopResult, kind: String, at date: Date = .now) {
+        guard taskStarted, activeMode == .drive || activeMode == .background,
+              !external, !conversations.isPrivate, lesson == nil, lessonResume == nil else { return }
+        currentTurn?.recordVerifiedObservation(result, kind: kind, at: date)
+    }
+
     func routeAnswerProvenance(_ text: String) -> Bool? {
         guard AnswerProvenance.isQuestion(text) else { return nil }
         guard !external, currentTurn == nil, pendingApproval == nil, pausedTask == nil,
