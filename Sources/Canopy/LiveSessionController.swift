@@ -554,12 +554,14 @@ final class LiveSessionController: ObservableObject {
     @Published var companion = CompanionModel()
     // nil retains the legacy standalone overlay until a HUD host takes ownership.
     var hudVisible: Bool?
+    private(set) var hiddenConversationReplyID: UUID?
 
     func setHUDVisible(_ visible: Bool) {
         guard hudVisible != visible else { return }
         hudVisible = visible
         overlayController.showsCompanion = false
         if !visible {
+            hiddenConversationReplyID = conversations.isPrivate ? nil : activeEntryID
             emergencyStop(reason: "Canopy hidden")
         } else if statusLine == "Canopy hidden" {
             // Keep any warning appended by emergencyStop for an unresolved write.

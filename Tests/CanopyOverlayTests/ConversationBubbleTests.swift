@@ -1,0 +1,163 @@
+import CoreGraphics
+import SwiftUI
+import Testing
+@testable import CanopyOverlay
+
+struct ConversationBubbleTests {
+    @Test func growingPanelKeepsItsAnchorClearOfTargetOnOffsetDisplay() throws {
+        let display = CGRect(x: -1400, y: 420, width: 1400, height: 850)
+        let visible = CGRect(x: -1340, y: 448, width: 1340, height: 822)
+        let target = CGRect(x: -910, y: 850, width: 420, height: 420)
+        let placement = try #require(ConversationBubblePlacement.resolve(
+            display: display, visible: visible, safeTopInset: 37, target: target))
+        let short = try #require(placement.panelFrame(size: CGSize(width: 190, height: 106)))
+        let long = try #require(placement.panelFrame(size: CGSize(width: placement.bubbleSize.width, height: 280)))
+        #expect(short.midX == long.midX)
+        #expect(short.maxY == long.maxY)
+        for frame in [short, long] {
+            #expect(visible.contains(frame))
+            #expect(frame.maxY <= display.maxY - 37)
+            #expect(!frame.intersects(target))
+        }
+    }
+
+    @Test func confinedDisplayAdaptsSizeAndDropsBubbleIfTargetFillsAvailableSpace() throws {
+        let display = CGRect(x: 500, y: -700, width: 270, height: 440)
+        let visible = display.insetBy(dx: 10, dy: 40)
+        let otherScreenTarget = CGRect(x: -900, y: 200, width: 800, height: 600)
+        let placement = try #require(ConversationBubblePlacement.resolve(
+            display: display, visible: visible, safeTopInset: 24, target: otherScreenTarget))
+        #expect(placement.bubbleSize.width < 328)
+        let fitting = try #require(placement.panelFrame(size: CGSize(width: placement.bubbleSize.width, height: 110)))
+        #expect(visible.contains(fitting))
+        #expect(fitting.midX == display.midX)
+        let oversized = try #require(placement.panelFrame(size: CGSize(width: 400, height: 900)))
+        #expect(visible.contains(oversized))
+        #expect(oversized.width == placement.bubbleSize.width)
+        #expect(placement.panelFrame(size: CGSize(width: 100, height: CGFloat.infinity)) == nil)
+        #expect(ConversationBubblePlacement.resolve(display: display, visible: visible,
+                                                    safeTopInset: 24, target: visible) == nil)
+        #expect(ConversationBubblePlacement.resolve(display: display, visible: .zero,
+                                                    safeTopInset: 24, target: nil) == nil)
+        #expect(ConversationBubblePlacement.resolve(display: display,
+                                                    visible: CGRect(x: 900, y: 0, width: 500, height: 500),
+                                                    safeTopInset: 24, target: nil) == nil)
+    }
+
+    @MainActor
+    @Test func compactViewGrowsForMultilineTextWithinSizeBudget() throws {
+        let maximum = CGSize(width: 238, height: 112)
+        func render(_ text: String) throws -> CGImage {
+            let bubble = ConversationBubble(text: text, maximumSize: maximum, open: {}, dismiss: {})
+            let renderer = ImageRenderer(content: bubble.environment(\.colorScheme, .light))
+            return try #require(renderer.cgImage)
+        }
+        let short = try render("First line")
+        let multiline = try render("First line\nदूसरी पंक्ति\nThird line")
+        let long = try render(String(repeating: "A longer line of the replacement reply.\n", count: 40))
+        #expect(short.width < Int(maximum.width))
+        #expect(multiline.height > short.height)
+        #expect(long.height > multiline.height)
+        #expect(long.width <= Int(maximum.width) && long.height <= Int(maximum.height))
+    }
+
+    @MainActor
+    @Test func existingOverlayReportsCurrentTargetInGlobalAppKitPointsAndClearsIt() {
+        let screen = OverlayDisplay(id: 1, frame: CGRect(x: 0, y: 0, width: 800, height: 700),
+            visibleFrame: CGRect(x: 0, y: 0, width: 800, height: 670), safeTop: 30)
+        let secondary = OverlayDisplay(id: 2, frame: CGRect(x: -800, y: 500, width: 800, height: 600),
+            visibleFrame: CGRect(x: -800, y: 500, width: 800, height: 575), safeTop: 25)
+        let identity = UUID()
+        var frame: CGRect? = CGRect(x: -640, y: -300, width: 320, height: 180)
+        let controller = OverlayWindowController(
+            target: { frame.map { (identity: identity, frame: $0) } },
+            invalidateGuidance: {}, displays: { [screen, secondary] }, panel: BubbleTestPanel(),
+            schedule: { _, _ in Task {} }
+        )
+        controller.show(on: nil)
+        #expect(controller.activeDisplayID == secondary.id)
+        #expect(controller.conversationTargetFrame == CGRect(x: -640, y: 820, width: 320, height: 180))
+        frame = nil
+        controller.refreshTarget()
+        #expect(controller.conversationTargetFrame == nil)
+        frame = CGRect(x: 80, y: 40, width: 160, height: 140)
+        controller.refreshTarget()
+        #expect(controller.conversationTargetFrame == CGRect(x: 80, y: 520, width: 160, height: 140))
+        controller.stopAndClear(autoHide: false)
+        #expect(controller.activeDisplayID == screen.id)
+        controller.refreshTarget()
+        #expect(controller.conversationTargetFrame == nil)
+        controller.show(on: nil)
+        #expect(controller.conversationTargetFrame != nil)
+        controller.hide()
+        #expect(controller.conversationTargetFrame == nil)
+    }
+
+    @Test func hiddenOverlayUsesTheSamePassiveSourceForPlacementAndTracking() throws {
+        let display = CGRect(x: -800, y: 900, width: 800, height: 700)
+        let overlayFrame = CGRect(x: -700, y: 950, width: 400, height: 400)
+        let fullScreenAXFrame = CGRect(x: -800, y: -700, width: 800, height: 700)
+        var passiveReads = 0
+        func frame(for source: ConversationBubbleTargetSource) -> CGRect? {
+            source.frame(primaryTop: 900) {
+                passiveReads += 1
+                return fullScreenAXFrame
+            }
+        }
+        let shown = ConversationBubbleTargetSource(overlayFrame: overlayFrame, hasBoundTarget: true)
+        #expect(!shown.tracksPassively)
+        #expect(frame(for: shown) == overlayFrame)
+        #expect(passiveReads == 0)
+
+        let hidden = ConversationBubbleTargetSource(overlayFrame: nil, hasBoundTarget: true)
+        #expect(hidden.tracksPassively)
+        let target = try #require(frame(for: hidden))
+        #expect(target == display)
+        #expect(passiveReads == 1)
+        #expect(ConversationBubblePlacement.resolve(display: display, visible: display,
+                                                    safeTopInset: 0, target: target) == nil)
+
+        let unbound = ConversationBubbleTargetSource(overlayFrame: nil, hasBoundTarget: false)
+        #expect(!unbound.tracksPassively)
+        #expect(frame(for: unbound) == nil)
+        #expect(passiveReads == 1)
+    }
+
+    @MainActor
+    @Test func passiveTrackingRelayoutsWhenTheSameWindowMovesResizesOrLeaves() async throws {
+        let display = CGRect(x: 0, y: 0, width: 800, height: 700)
+        let small = CGRect(x: 400, y: 200, width: 300, height: 400)
+        let moved = small.offsetBy(dx: -180, dy: -100)
+        let frames: [CGRect?] = [small, small, moved, display, nil]
+        var reads = 0
+        var placements: [ConversationBubblePlacement?] = []
+        await ConversationBubbleTargetTracking.watch(read: {
+            defer { reads += 1 }
+            return frames[reads]
+        }, changed: {
+            let target = ConversationBubblePlacement.appKitTargetFrame(frames[reads - 1], primaryTop: display.maxY)
+            placements.append(.resolve(display: display, visible: display, safeTopInset: 0, target: target))
+        }, wait: {
+            if reads == frames.count { throw CancellationError() }
+        })
+
+        #expect(reads == frames.count)
+        try #require(placements.count == 4)
+        #expect(placements[0] != nil && placements[1] != nil)
+        #expect(placements[0] != placements[1])
+        #expect(placements[2] == nil && placements[3] != nil)
+    }
+}
+
+@MainActor
+private final class BubbleTestPanel: OverlayPanel {
+    var visible = false
+    let capabilities = OverlayPanelCapabilities(
+        ignoresMouseEvents: true, isNonActivating: true, canBecomeKey: false,
+        canBecomeMain: false, hidesOnDeactivate: false
+    )
+
+    func present(frame: CGRect, orderFront: Bool, state: OverlayRenderState) { visible = true }
+    func hide() { visible = false }
+    func close() { hide() }
+}
