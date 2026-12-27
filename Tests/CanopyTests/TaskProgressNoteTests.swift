@@ -113,6 +113,41 @@ struct TaskProgressNoteTests {
         #expect(store.selectedConversation?.entries.last?.taskNote?.items == [item])
     }
 
+    @Test(arguments: [EditReviewAdmission.Decision.approve, .decline, .expired])
+    func changedDocumentKeepsResolvedEditDecisionBeforeStop(decision: EditReviewAdmission.Decision) throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let date = Date(timeIntervalSince1970: 1234)
+        let store = ConversationStore(fileURL: url, now: { date })
+        let turn = try begin(store)
+        turn.pending(id: "edit", review: true)
+        var admission = EditReviewAdmission()
+        let now = ContinuousClock.now
+        let ticket = EditReviewAdmission.Ticket(reviewID: "review", taskID: "task", generation: 1,
+                                                revision: 2, deadline: now + .seconds(30))
+        let offered = admission.offer(ticket)
+        try #require(offered)
+        let stale = admission.resolve(ticket, allow: true, generation: 0, revision: 2, now: now)
+        stale?.record(in: turn, commandID: "edit", revalidated: false)
+        #expect(store.selectedConversation?.entries.last?.taskNote?.items.first?.progress.review == nil)
+        let resolved = admission.resolve(ticket, allow: decision != .decline, generation: 1, revision: 2,
+                                         now: decision == .expired ? ticket.deadline : now)
+        try #require(resolved).record(in: turn, commandID: "edit", revalidated: false)
+        turn.finish(.stopped, summary: "Document changed")
+        store.close()
+
+        let reopened = ConversationStore(fileURL: url)
+        let note = try #require(reopened.selectedConversation?.entries.last?.taskNote)
+        let expected: TaskProgressNote.Review.Decision = switch decision {
+        case .approve: .invalidated
+        case .decline: .notApproved
+        case .expired: .expired
+        }
+        #expect(note.items.map(\.verification) == [.refused])
+        #expect(note.items.first?.progress.review == .init(decision: expected, timestamp: date))
+        #expect(note.verifiedCount == 0)
+    }
+
     @Test func verifiedResultsAndDecisionsPersistWithoutCopyingContent() throws {
         let url = location()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
