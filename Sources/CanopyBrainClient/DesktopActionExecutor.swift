@@ -389,7 +389,7 @@ public final class DesktopActionExecutor {
     }
 
     // Invalidating a frame must never turn a restricted turn into an unrestricted one.
-    private var spokenOnly = false
+    private var spokenGrantID: UUID?
     private var spokenBinding: SpokenBinding?
     private var executingSpoken: SpokenBinding?
     private var resolvingSpoken: [SpokenPoint] = []
@@ -410,7 +410,7 @@ public final class DesktopActionExecutor {
 
     package func resetSpokenTurn() {
         clearReferences()
-        spokenOnly = false
+        spokenGrantID = nil
     }
 
     /// The four-point sampling tolerance may straddle two adjacent controls.
@@ -439,7 +439,8 @@ public final class DesktopActionExecutor {
         }
     }
 
-    package func bindSpoken(_ hints: [SpokenPoint], confirmed: [Int: SpokenCandidate] = [:]) throws -> SpokenBinding {
+    package func bindSpoken(_ hints: [SpokenPoint], grantID: UUID,
+                            confirmed: [Int: SpokenCandidate] = [:]) throws -> SpokenBinding {
         // A failed retry must also retire the prior proposal.
         spokenBinding = nil
         guard let revision = referenceRevision, let frame = visualFrame?.0,
@@ -479,7 +480,7 @@ public final class DesktopActionExecutor {
         guard referenceRevision == revision, expires > .now else { throw TargetRefusal.staleFrame }
         let result = SpokenBinding(revision: revision, refs: targets.map(\.ref), pixels: pixels,
                                    expires: expires, targets: targets, hints: hints)
-        spokenOnly = true
+        spokenGrantID = grantID
         spokenBinding = result
         return result
     }
@@ -2295,7 +2296,7 @@ public final class DesktopActionExecutor {
               authority.beginCommand(revision: revision, expiresAt: permit.expiresAt) else {
             return .refused("Execution expired, busy or awaiting verification")
         }
-        if spokenOnly {
+        if spokenGrantID == grant.id {
             guard mode == .drive, let binding = spokenBinding, permit.frameSeq == Int(binding.revision.sequence),
                   acceptsSpoken(action) else {
                 clearReferences()

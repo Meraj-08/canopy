@@ -52,7 +52,7 @@ extension LiveSessionController {
               points.count == 1 ? executor.generalActions : target.bundle == "com.apple.finder"
         else { throw CancellationError() }
         pendingSpokenPoints = nil
-        func current() -> Bool {
+        let current: @MainActor @Sendable () -> Bool = { [self] in
             connection === conn && self.executor === executor && currentTurn === owner &&
                 self.grant == grant && authority?.activeRevision == turn && isRunning && !taskStarted &&
                 activeMode == .drive && !external && screenCaptureEnabled && !micEnabled &&
@@ -77,7 +77,7 @@ extension LiveSessionController {
             try await observeTarget(on: conn, target: target)
             guard current() else { throw CancellationError() }
         }
-        let binding = try executor.bindSpoken(points, confirmed: confirmed)
+        let binding = try executor.bindSpoken(points, grantID: grant.id, confirmed: confirmed)
         guard current() else { throw CancellationError() }
         try await conn.sendPointedRequest(text, binding: binding)
     }

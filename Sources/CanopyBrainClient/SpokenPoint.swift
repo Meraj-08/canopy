@@ -60,8 +60,7 @@ package struct SpokenPoint: Sendable {
             guard AXIsProcessTrusted(), let window = target.window else { return nil }
             var control: AXUIElement?
             let system = AXUIElementCreateSystemWide()
-            guard AXUIElementSetMessagingTimeout(system, 0.03) == .success,
-                  AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &control) == .success,
+            guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &control) == .success,
                   let control, control.element(kAXWindowAttribute) == window,
                   let bounds = AXTreeCrawler.frameAttribute(window), bounds.contains(point),
                   let rect = AXTreeCrawler.frameAttribute(control), rect.contains(point),

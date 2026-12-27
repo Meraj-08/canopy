@@ -91,8 +91,8 @@ struct PointingReferenceTests {
                                identity: .fixture(item), expires: .now + .seconds(12))
         let choice = try #require(executor.clarification(for: hint))
         #expect(choice.name == "Card" && choice.canConfirm)
-        #expect(throws: TargetRefusal.ambiguous) { try executor.bindSpoken([hint]) }
-        let binding = try executor.bindSpoken([hint], confirmed: [0: choice])
+        #expect(throws: TargetRefusal.ambiguous) { try executor.bindSpoken([hint], grantID: grant.id) }
+        let binding = try executor.bindSpoken([hint], grantID: grant.id, confirmed: [0: choice])
         let unreviewed = try NativeGateTests().signed("click", args: [:], bundle: scope.bundle, element: 1)
         #expect(!executor.acceptsSpoken(unreviewed))
         let action = try NativeGateTests().signed("click", args: ["review": "required", "button": "left", "count": 1],
@@ -102,6 +102,17 @@ struct PointingReferenceTests {
         #expect(result.verified == (supplied == 1))
         #expect(presses == (supplied == 1 ? 1 : 0))
         #expect(!executor.acceptsSpoken(action))
+        guard supplied == 2 else { return }
+        let next = try NativeGateTests().signed("click", args: ["review": "required", "button": "left", "count": 1],
+            bundle: scope.bundle, bound: true, id: "next", element: 1, generation: binding.revision.generation,
+            window: window.id, display: 1)
+        let retry = await executor.execute(next, sessionID: "ss", mode: .drive, grant: grant)
+        #expect(!retry.verified && presses == 0)
+        broker.finish(grant)
+        guard case .accepted(let live) = try broker.admit(caller: "fixture", request: "2", body: "live turn")
+        else { throw ExecutionBroker.Failure.unavailable }
+        let fresh = await executor.execute(next, sessionID: "ss", mode: .drive, grant: live)
+        #expect(fresh.verified && presses == 1)
     }
 
     @Test func submittedVoicePointsRequireOriginalIdentityAndSignedOrder() throws {
@@ -118,19 +129,19 @@ struct PointingReferenceTests {
                 SpokenPoint(point: start, pid: 42, window: 15, display: 1, identity: .fixture(control()), expires: .now - .seconds(1)),
                 SpokenPoint(point: start, pid: getpid(), window: 15, display: 1, identity: nil, expires: .now + .seconds(1))
             ] {
-                #expect(throws: TargetRefusal.self) { try executor.bindSpoken([invalid]) }
+                #expect(throws: TargetRefusal.self) { try executor.bindSpoken([invalid], grantID: id) }
             }
-            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([hint(start, control(), windowID: 77)]) }
-            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([hint(start, control(4))]) }
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([hint(start, control(), windowID: 77)], grantID: id) }
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([hint(start, control(4))], grantID: id) }
             executor.syntheticWindow?.hitTest = { _, _ in false }
-            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([source]) }
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([source], grantID: id) }
             executor.syntheticWindow?.hitTest = nil
             _ = try bind(scan([control(x: 25), drop]))
-            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([source]) }
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([source], grantID: id) }
             _ = try bind(scan([control(), control(3, "Card", x: 140)]))
-            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([source]) }
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([source], grantID: id) }
             _ = try bind(original)
-            let pair = try executor.bindSpoken([source, destination])
+            let pair = try executor.bindSpoken([source, destination], grantID: id)
             #expect(pair.refs == [1, 2])
             let p = pair.pixels
             func move(_ start: String, _ end: String) throws -> DesktopAction {
@@ -144,13 +155,13 @@ struct PointingReferenceTests {
             #expect(!executor.acceptsSpoken(try action("click", ref: 2)))
             executor.clearReferences()
             _ = try bind(original)
-            let single = try executor.bindSpoken([source])
+            let single = try executor.bindSpoken([source], grantID: id)
             #expect(single.refs == [1])
             #expect(!executor.acceptsSpoken(try action("click", ref: 2)))
             #expect(executor.acceptsSpoken(try action("click", ref: 1)))
-            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([hint(start, control(4))]) }
+            #expect(throws: TargetRefusal.self) { try executor.bindSpoken([hint(start, control(4))], grantID: id) }
             #expect(!executor.acceptsSpoken(try action("click", ref: 1)))
-            _ = try executor.bindSpoken([source])
+            _ = try executor.bindSpoken([source], grantID: id)
             gate.received(.taskUpdated(status: "stopped", summary: ""))
             #expect(!executor.acceptsSpoken(try action("click", ref: 1)))
         }
