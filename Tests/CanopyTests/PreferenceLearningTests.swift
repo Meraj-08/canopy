@@ -35,13 +35,12 @@ struct PreferenceLearningTests {
                           mode: BrainExecutionMode = .drive, position: String = "left",
                           result: DesktopResult = .success("untrusted evidence"),
                           status: ConversationEntry.Status = .completed, app: String = "com.apple.TextEdit",
-                          attachNotes: Bool = false, duplicate: Bool = false) throws {
+                          duplicate: Bool = false) throws {
         let draft = GoalDraft()
         if typed { draft.editorText.wrappedValue = goal } else { draft.load(goal) }
         let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: goal,
                                                 target: "com.apple.TextEdit", mode: mode))
         learning.begin(draft: draft, turn: turn, in: store)
-        if attachNotes { turn.useAppNotes(for: "TextEdit") }
         let action = try move(position)
         turn.pending(id: action.id, review: false)
         turn.record(id: action.id, kind: action.kind, verified: result.verified, certainty: result.dispatchCertainty)
@@ -101,7 +100,6 @@ struct PreferenceLearningTests {
         try complete(mode: .background)
         try complete(position: "right")
         try complete(app: "com.apple.Preview")
-        try complete(attachNotes: true)
         try complete(duplicate: true)
         for result in [DesktopResult.inspection("Move TextEdit left"), .failure(""),
                        .dispatched("", changed: true), .partialPlacement(""), .refused("")] {
@@ -269,17 +267,26 @@ struct PreferenceLearningTests {
         #expect(!session.submitDraft())
         #expect(session.currentTurn == nil && session.grant == nil)
         session.clearSubmittedDraft()
-        for _ in 0..<2 {
+
+        func recordMove(withNotes: Bool = false) throws {
             session.draft.editorText.wrappedValue = "Move TextEdit left"
             try #require(session.beginTurn(goal: session.draft.text, target: editor, mode: .drive))
             let turn = try #require(session.currentTurn)
+            session.beginHandoffProgress(goal: session.draft.text, mode: .drive)
             learning.begin(draft: session.draft, turn: turn, in: store)
             session.clearSubmittedDraft()
+            if withNotes { session.markAppNotesAttached(to: turn, appName: "TextEdit") }
+            #expect(turn.usedAppNotes == withNotes)
             let action = try move()
             turn.record(id: action.id, kind: action.kind, verified: true, certainty: .observedEffect)
             learning.observe(action, result: .success(""), target: editor, turn: turn)
             session.finishTurn(.completed, summary: "Done")
         }
+
+        try recordMove(withNotes: true)
+        try recordMove()
+        #expect(learning.suggestion(in: store, notes: notes) == nil)
+        try recordMove()
         let review = try #require(learning.suggestion(in: store, notes: notes))
         let original = try #require(store.selectedID)
         store.newConversation()
