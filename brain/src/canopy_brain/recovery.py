@@ -1655,15 +1655,20 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     active_turn_recorded = True
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
-                    raw = cmd.args["markdown" if cmd.kind == K.ANSWER else "text"]
+                    local_question = (
+                        mode.value == "drive" and session.local_only and turns == 1 and not resuming
+                        and not receipts and not task.commands_dispatched and not task.commands_blocked
+                        and not task.commands_verified and len(goal) <= 128 and goal.isascii() and goal.isprintable()
+                        and _READ_ONLY_QUESTION.fullmatch(" ".join(goal.split())) is not None
+                    )
+                    # ANSWER carries markdown, unlike SAY. Do not start storing
+                    # that payload in unrelated handoff summaries.
+                    raw = cmd.args["markdown"] if local_question and cmd.kind == K.ANSWER else cmd.args.get("text", "")
                     answer, sensitive = session.privacy.scrub_area(raw)
                     if sensitive or _ANSWER_SCRUBBER.scrub(raw).count:
                         return finish("blocked", "Pip withheld private text.")
                     answer, findings = GUARD.quarantine(answer)
-                    if (mode.value == "drive" and session.local_only and turns == 1 and not resuming
-                            and not receipts and not task.commands_dispatched and not task.commands_blocked
-                            and not task.commands_verified
-                            and answer.strip() and not findings and _READ_ONLY_QUESTION.fullmatch(" ".join(goal.split()))):
+                    if local_question and answer.strip() and not findings:
                         return finish("response", answer[:240])
                     return finish("handoff", answer[:240])
                 if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES, *MANIPULATION_IMAGE_STEPS} and not frame:

@@ -58,7 +58,9 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         goal = "Where is Search?"
         reply = ("local:fixture", ['answer "In the toolbar"'], 1.0)
         self.s.router.stream_plan = AsyncMock(return_value=reply)
-        self.assertEqual((await self.s.run_task(goal))["task"]["status"], "handoff")
+        task = (await self.s.run_task(goal))["task"]
+        self.assertEqual(task["status"], "handoff")
+        self.assertNotIn("In the toolbar", task["summary"])
 
         self.s.local_only = True
         task = await self.exercise([["focus #1"], ['answer "In the toolbar"']],
@@ -66,6 +68,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.prompts), 2)
         self.assertEqual(task["commands_verified"], 1)
         self.assertEqual(task["status"], "handoff")
+        self.assertNotIn("In the toolbar", task["summary"])
 
     async def test_mac_withheld_observation_never_plans(self):
         from canopy_brain.recovery import describe
