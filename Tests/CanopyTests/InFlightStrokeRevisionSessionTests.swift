@@ -36,7 +36,7 @@ struct InFlightStrokeRevisionSessionTests {
         #expect(!session.draft.notice.isEmpty)
     }
 
-    @Test(arguments: ["outlasts", "quieter", "stop", "revision", "straddles"])
+    @Test(arguments: ["outlasts", "quieter", "stop", "revision", "straddles", "sameLevel", "cooldown", "room"])
     func meterDuringStroke(_ scenario: String) throws {
         let (session, cleanup) = try session()
         defer { session.emergencyStop(); cleanup() }
@@ -53,6 +53,39 @@ struct InFlightStrokeRevisionSessionTests {
         session.lastAudio = start
         func level(_ i: Int, _ rms: Double) {
             session.observeVoiceLevel(rms, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
+        }
+        if scenario == "cooldown" {
+            // A quick Resume starts a fresh recording with the prior cooldown.
+            var prior = LocalVoicePause()
+            for i in 1...3 {
+                _ = prior.observe(0.18, samples: 960, seq: UInt32(i), running: true,
+                                  now: start - .milliseconds(580 - i * 40))
+            }
+            prior.startRecording()
+            session.localVoicePause = prior
+        }
+        if ["sameLevel", "cooldown", "room"].contains(scenario) {
+            // One second of speech must not raise the floor, but quiet room
+            // noise should raise it enough to ignore a small increase to 0.11.
+            for i in 1...25 { level(i, scenario == "room" ? 0.06 : 0.18) }
+            level(26, 0)
+            plan.finish()
+            gate.strokePlan = nil
+            try #require(gate.isActive && session.correctionPhase == .idle)
+            var first = 27
+            if scenario == "room" {
+                for i in 27...29 { level(i, 0.11) }
+                try #require(gate.isActive)
+                level(30, 0)
+                first = 31
+            }
+            for i in first...first + 2 {
+                level(i, 0.18)
+                #expect(gate.isActive == (i < first + 2))
+            }
+            #expect(session.correctionPhase == .draining)
+            #expect(!gate.commitWrite())
+            return
         }
         session.receiveStrokeTranscript(command: "a", sequence: 1, final: nil)
         level(1, 0.35)

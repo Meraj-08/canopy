@@ -47,8 +47,14 @@ struct LocalVoicePause {
         // The capture meter is 3x RMS. Learn room/playback levels while idle
         // or below threshold, without learning away a new speaker mid-task.
         let threshold = max(0.10, floor * 2.5)
-        guard running, level >= threshold, cooldown.map({ now >= $0 }) ?? true else {
+        guard running, level >= threshold else {
             floor += 0.08 * (level - floor)
+            resetSpeech()
+            return false
+        }
+        // Cooldown suppresses repeat triggers. Speech during a quick Resume
+        // must not become the ambient level for the next action.
+        if let cooldown, now < cooldown {
             resetSpeech()
             return false
         }
