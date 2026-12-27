@@ -1,4 +1,8 @@
-Canopy onboarding adapts Freefall's setup flow, SwiftUI layout and illustrations (8fc22dd).
+Freefall
+https://github.com/walidboulanouar/freefall/tree/8fc22dd
+
+An earlier version of Canopy’s onboarding adapted Freefall’s setup flow,
+SwiftUI layout and illustrations.
 
 MIT License
 

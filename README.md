@@ -262,10 +262,10 @@ make test-clients
 
 | Symptom | Check and message |
 | --- | --- |
-| **Missing bundled parts** | Run `./scripts/bundle.sh --verify-only --json` or `python3 scripts/canopy-doctor.py --app-bundle /Applications/Canopy.app`. Reports missing `Info.plist`, `Canopy`, `Canopy.icns`, `hindi.gbnf`, `Freefall-LICENSE.txt`, staged `brain/`, or bundled `python3`. |
+| **Missing bundled parts** | Run `./scripts/bundle.sh --verify-only --json` or `python3 scripts/canopy-doctor.py --app-bundle /Applications/Canopy.app`. Reports missing `Info.plist`, `Canopy`, `Canopy.icns`, `hindi.gbnf`, `ThirdPartyNotices.txt`, staged `brain/`, or bundled `python3`. |
 | **Wrong processor type** | `bundle.sh` and `canopy-doctor.py` fail with `Wrong processor type` if an `arm64` binary is used on an Intel `x86_64` Mac or vice versa. Install a build matching your Mac's processor. |
 | **No internet** | Direct Mac commands and local models work offline. Online models report `You're offline. <Model> needs the internet. Nothing was sent.` Manual update checks report `Couldn’t reach GitHub to check for updates.` `canopy-doctor.py` never uses the network. |
 | **Low disk space** | `bundle.sh`, `dmg.sh`, `canopy-doctor.py`, and Whisper downloads check free space and stop with a clear low-disk message before writing or downloading. |
 | **Permissions lost after rebuild** | Grant Accessibility to `Canopy.app` (not Terminal). Ad-hoc rebuilds change CDHash and can reset macOS TCC grants; see [Mac packaging](docs/packaging.md). |
 
-[Readiness details](docs/app-readiness.md) · [Full setup and troubleshooting](docs/setup.md) · [Unreleased changes](docs/release-notes/draft.md) · [Freefall attribution notice](Resources/Freefall-LICENSE.txt)
+[Readiness details](docs/app-readiness.md) · [Full setup and troubleshooting](docs/setup.md) · [Unreleased changes](docs/release-notes/draft.md) · [Third-party notices](Resources/ThirdPartyNotices.txt)

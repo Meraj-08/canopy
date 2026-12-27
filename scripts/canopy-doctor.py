@@ -162,17 +162,9 @@ def _collect_environment_checks(
                 "Install Canopy.app into /Applications or build it with ./scripts/bundle.sh.",
             )
         else:
-            missing_parts: list[str] = []
-            for rel in (
-                "Contents/Info.plist",
-                "Contents/MacOS/Canopy",
-                "Contents/Resources/Canopy.icns",
-                "Contents/Resources/hindi.gbnf",
-                "Contents/Resources/Freefall-LICENSE.txt",
-            ):
-                if not (bundle / rel).exists():
-                    missing_parts.append(rel)
+            from canopy_brain.cli import missing_bundle_parts
 
+            missing_parts = missing_bundle_parts(bundle)
             res_dir = bundle / "Contents" / "Resources"
             manifest_path = res_dir / "runtime-manifest.json"
             sums_path = res_dir / "SHA256SUMS"

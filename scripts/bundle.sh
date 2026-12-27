@@ -542,16 +542,15 @@ validate_bundle_info_and_helpers() {
                 "Copy Resources/hindi.gbnf into Canopy.app/Contents/Resources/."
         fi
 
-        if [[ -s "$bundle/Contents/Resources/Freefall-LICENSE.txt" ]]; then
-            record_check "bundle_license_Canopy" "pass" "Bundled Freefall-LICENSE.txt notice present."
-        elif [[ "$CHECK_NO_MOCKS" -eq 1 ]]; then
-            record_check "bundle_license_Canopy" "fail" \
-                "Missing Contents/Resources/Freefall-LICENSE.txt in Canopy.app." \
-                "Copy Resources/Freefall-LICENSE.txt into Canopy.app/Contents/Resources/."
+        local notices="$bundle/Contents/Resources/ThirdPartyNotices.txt"
+        if [[ -f "$notices" && ! -L "$notices" && -s "$notices" ]]; then
+            record_check "bundle_license_Canopy" "pass" "Bundled ThirdPartyNotices.txt present."
         else
-            record_check "bundle_license_Canopy" "warn" \
-                "Missing Contents/Resources/Freefall-LICENSE.txt in Canopy.app." \
-                "Copy Resources/Freefall-LICENSE.txt into Canopy.app/Contents/Resources/."
+            local severity="warn"
+            if [[ "$CHECK_NO_MOCKS" -eq 1 ]]; then severity="fail"; fi
+            record_check "bundle_license_Canopy" "$severity" \
+                "Missing or invalid Contents/Resources/ThirdPartyNotices.txt in Canopy.app." \
+                "Copy Resources/ThirdPartyNotices.txt into Canopy.app/Contents/Resources/."
         fi
 
         check_no_fixtures_and_mocks "$bundle"
@@ -1521,7 +1520,18 @@ PLIST
     if [[ "$name" == Canopy ]]; then
         mkdir -p "$bundle/Contents/Resources"
         stage_update_installer "$bundle"
-        cp Resources/hindi.gbnf Resources/Freefall-LICENSE.txt "$bundle/Contents/Resources/"
+        # cp follows destination links, including dangling links, on incremental builds.
+        notices="$bundle/Contents/Resources/ThirdPartyNotices.txt"
+        if [[ -L "$notices" ]]; then
+            unlink "$notices"
+        fi
+        cp Resources/hindi.gbnf Resources/ThirdPartyNotices.txt "$bundle/Contents/Resources/"
+        # Incremental builds may still contain the standalone onboarding credit.
+        for prior in "$bundle/Contents/Resources/"*-LICENSE.txt; do
+            if [[ -f "$prior" && ! -L "$prior" ]] && grep -q "^Canopy onboarding adapts Freefall's setup flow," "$prior"; then
+                rm -f "$prior"
+            fi
+        done
         make_dock_icon Resources/CanopyIcon.png "$bundle/Contents/Resources/Canopy.icns"
         plist="$bundle/Contents/Info.plist"
         plutil -insert CFBundleIconFile -string Canopy.icns "$plist"

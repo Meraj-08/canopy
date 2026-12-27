@@ -393,7 +393,7 @@ Start with A–D and instrument H in parallel. E and F depend on B’s observati
 
 ## 8. Public references and reuse boundaries
 
-**Public references checked on 18 December 2026.** These are design references only. No external code, model weights or assets were reused. The Freefall comparison uses public repository sources and tests only. The license entries below describe the public repository files checked for this design. They do not clear a future dependency. Before reuse, pin the exact revision and artifact, inspect its license, notices, dependencies, model card and service terms, and record attribution and distribution obligations. Stop if they conflict or remain unclear.
+**Public references checked on 18 December 2026.** The design review used these projects as references only. Canopy later adapted parts of Freefall’s onboarding, credited in the [third-party notices](../Resources/ThirdPartyNotices.txt). The Freefall comparison uses public repository sources and tests only. The license entries below describe the public repository files checked for this design. They do not clear a future dependency. Before reuse, pin the exact revision and artifact, inspect its license, notices, dependencies, model card and service terms, and record attribution and distribution obligations. Stop if they conflict or remain unclear.
 
 | Public reference | Relevant idea and boundary |
 | --- | --- |

@@ -90,6 +90,36 @@ assert_ok "bundle.sh --dry-run --json succeeds" \
     "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$TMP_ROOT/nonexistent-dist" --dry-run --json
 assert_ok "dry-run did not create bundle dir" test ! -d "$TMP_ROOT/nonexistent-dist"
 
+# Exercise the build path with stub products and a symlink left in an existing bundle.
+REBUILD="$TMP_ROOT/rebuild"
+REBUILD_RES="$REBUILD/Canopy.app/Contents/Resources"
+NOTICES="$REBUILD_RES/ThirdPartyNotices.txt"
+mkdir -p "$REBUILD_RES" "$TMP_ROOT/stub-build"
+printf 'keep this file intact\n' > "$TMP_ROOT/sentinel"
+cp "$TMP_ROOT/sentinel" "$TMP_ROOT/outside.txt"
+cp "$TMP_ROOT/sentinel" "$REBUILD_RES/Other-LICENSE.txt"
+printf '#!/bin/sh\ndirname "$0"\n' > "$TMP_ROOT/stub-build/swift"
+for name in Canopy FieldNotes; do
+    printf '#!/bin/sh\nexit 1\n' > "$TMP_ROOT/stub-build/$name"
+done
+chmod +x "$TMP_ROOT/stub-build/"*
+for entry in symlink dangling regular; do
+    case "$entry" in
+        symlink) ln -s "$TMP_ROOT/outside.txt" "$NOTICES" ;;
+        dangling) ln -s "$TMP_ROOT/absent.txt" "$NOTICES" ;;
+        regular) cp "$TMP_ROOT/sentinel" "$NOTICES" ;;
+    esac
+    assert_ok "rebuild with $entry notice succeeds" \
+        env -i PATH="$TMP_ROOT/stub-build:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$TMP_ROOT" TMPDIR="$TMP_ROOT/" \
+        "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$REBUILD" --check-no-mocks --json
+    assert_ok "$entry rebuild stages a non-link notice" test ! -L "$NOTICES"
+    assert_ok "$entry rebuild stages complete notices" cmp "$REPO_ROOT/Resources/ThirdPartyNotices.txt" "$NOTICES"
+    unlink "$NOTICES"
+done
+assert_ok "notice target is untouched" cmp "$TMP_ROOT/sentinel" "$TMP_ROOT/outside.txt"
+assert_ok "dangling target stays absent" test ! -e "$TMP_ROOT/absent.txt"
+assert_ok "unrelated notice is unchanged" cmp "$TMP_ROOT/sentinel" "$REBUILD_RES/Other-LICENSE.txt"
+
 # 7. Synthetic Canopy.app + FieldNotes.app verification with manifest + notary gates.
 SYNTH="$TMP_ROOT/synth-dist"
 for name in Canopy FieldNotes; do
@@ -113,7 +143,7 @@ SH
 </dict></plist>
 PLIST
     if [[ "$name" == "Canopy" ]]; then
-        cp "$REPO_ROOT/Resources/hindi.gbnf" "$app/Contents/Resources/"
+        cp "$REPO_ROOT/Resources/hindi.gbnf" "$REPO_ROOT/Resources/ThirdPartyNotices.txt" "$app/Contents/Resources/"
         touch "$app/Contents/Resources/Canopy.icns"
         printf 'icon' > "$app/Contents/Resources/Canopy.icns"
         plutil -insert CFBundleIconFile -string Canopy.icns "$app/Contents/Info.plist"
@@ -206,7 +236,7 @@ SH
 </dict></plist>
 PLIST
         if [[ "$name" == "Canopy" ]]; then
-            cp "$REPO_ROOT/Resources/hindi.gbnf" "$b/Contents/Resources/"
+            cp "$REPO_ROOT/Resources/hindi.gbnf" "$REPO_ROOT/Resources/ThirdPartyNotices.txt" "$b/Contents/Resources/"
             printf 'icon' > "$b/Contents/Resources/Canopy.icns"
             plutil -insert CFBundleIconFile -string Canopy.icns "$b/Contents/Info.plist"
             plutil -insert NSMicrophoneUsageDescription -string "Mic test." "$b/Contents/Info.plist"
@@ -519,7 +549,6 @@ assert_fail "nested child escaping LC_RPATH fails verification" \
 # 16. No demo planner, sample data, or test fixtures inside Canopy.app.
 CLEAN_DIST="$TMP_ROOT/clean-no-mocks"
 make_whisper_synth_bundle "$CLEAN_DIST" "none"
-cp "$REPO_ROOT/Resources/Freefall-LICENSE.txt" "$CLEAN_DIST/Canopy.app/Contents/Resources/Freefall-LICENSE.txt"
 mkdir -p "$CLEAN_DIST/Canopy.app/Contents/Resources/brain/src/canopy_brain"
 printf '[project]\nname = "canopy-brain"\nversion = "0.2.0"\n' > "$CLEAN_DIST/Canopy.app/Contents/Resources/brain/pyproject.toml"
 printf 'print("clean")\n' > "$CLEAN_DIST/Canopy.app/Contents/Resources/brain/src/canopy_brain/__init__.py"
@@ -545,7 +574,6 @@ assert_fail "staged brain with fake:demo default fails --check-no-mocks" \
 
 REAL_BRAIN_DIST="$TMP_ROOT/real-brain-no-mocks"
 make_whisper_synth_bundle "$REAL_BRAIN_DIST" "none"
-cp "$REPO_ROOT/Resources/Freefall-LICENSE.txt" "$REAL_BRAIN_DIST/Canopy.app/Contents/Resources/Freefall-LICENSE.txt"
 rm -rf "$REAL_BRAIN_DIST/Canopy.app/Contents/Resources/brain"
 "$STAGE_SCRIPT" --repo-root "$REPO_ROOT" --dest "$REAL_BRAIN_DIST/Canopy.app/Contents/Resources" --skip-runtime-copy >/dev/null
 codesign --force --sign - "$REAL_BRAIN_DIST/Canopy.app" >/dev/null 2>&1
@@ -555,6 +583,7 @@ assert_ok "real staged canopy_brain passes --check-no-mocks with legacy rejectio
 import json, sys
 d = json.loads(sys.argv[1])
 by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["bundle_license_Canopy"]["status"] == "pass", by_id
 assert by_id["bundle_no_mocks"]["status"] == "pass", by_id
 assert by_id["bundle_no_fixtures"]["status"] == "pass", by_id
 ' "$REAL_BRAIN_JSON"
@@ -592,10 +621,22 @@ assert_fail "sample_data.json fails runtime hygiene audit" \
 # 17. Missing bundled parts, wrong processor type, and low disk fail with clear messages.
 NO_LIC="$TMP_ROOT/no-license"
 cp -R "$CLEAN_DIST" "$NO_LIC"
-rm -f "$NO_LIC/Canopy.app/Contents/Resources/Freefall-LICENSE.txt"
+rm -f "$NO_LIC/Canopy.app/Contents/Resources/ThirdPartyNotices.txt"
 codesign --force --sign - "$NO_LIC/Canopy.app" >/dev/null 2>&1
-assert_fail "missing Freefall-LICENSE.txt fails --check-no-mocks" \
+assert_fail "missing ThirdPartyNotices.txt fails --check-no-mocks" \
     "$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$NO_LIC" --verify-only --check-no-mocks --json
+
+for mode in warn fail; do
+    args=(--repo-root "$REPO_ROOT" --bundle-dir "$NO_LIC" --verify-only --json)
+    if [[ "$mode" == fail ]]; then args+=(--check-no-mocks); fi
+    result="$("$BUNDLE_SCRIPT" "${args[@]}" || true)"
+    assert_ok "missing third-party notices report $mode" /usr/bin/python3 -c '
+import json, sys
+check = next(c for c in json.loads(sys.argv[1])["checks"] if c["id"] == "bundle_license_Canopy")
+assert check["status"] == sys.argv[2], check
+assert "ThirdPartyNotices.txt" in check["message"], check
+' "$result" "$mode"
+done
 
 ARCH_DIST="$TMP_ROOT/wrong-arch"
 cp -R "$CLEAN_DIST" "$ARCH_DIST"
