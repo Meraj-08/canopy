@@ -259,7 +259,7 @@ struct MailArchiveReportTests {
         #expect(store.selectedConversation?.entries.count == 1)
 
         live.historyQueryNow = { time.addingTimeInterval(1_800) }
-        live.draft.load(question)
+        live.draft.editorText.wrappedValue = question
         try #require(live.submitDraft())
         #expect(live.statusLine.contains("couldn’t verify exact changes"))
         live.draft.load("How do you know that?")
