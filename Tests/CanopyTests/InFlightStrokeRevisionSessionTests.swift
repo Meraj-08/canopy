@@ -197,4 +197,36 @@ struct InFlightStrokeRevisionSessionTests {
         session.receiveStrokeTranscript(command: "a", sequence: 4, final: "Canopy, Stop")
         #expect(!session.isRunning && !gate.isActive && plan.revision == 1)
     }
+
+    @Test func ambientQuotedAndNegatedHindiSpeechCannotSteerOrStopActiveStroke() throws {
+        let (session, cleanup) = try session()
+        defer { cleanup() }
+        let gate = LiveExecutionAuthority(mode: .drive)
+        try #require(gate.admit { { true } })
+        session.authority = gate
+        session.isLiveStreaming = true
+        let plan = ActiveStrokePlan(strokes: [wave], safeRect: target.windowBounds, commandID: "a")
+        gate.strokePlan = plan
+
+        // Ambient (unaddressed) Hindi/Hinglish stroke text must not steer the stroke.
+        session.receiveStrokeTranscript(command: "a", sequence: 1, final: nil)
+        session.receiveStrokeTranscript(command: "a", sequence: 1, final: "थोड़ा ऊपर")
+        #expect(plan.revision == 0 && session.isRunning)
+
+        // Addressed Hindi stroke edit steers the stroke.
+        session.receiveStrokeTranscript(command: "a", sequence: 2, final: nil)
+        session.receiveStrokeTranscript(command: "a", sequence: 2, final: "Canopy, थोड़ा ऊपर")
+        #expect(plan.revision == 1 && session.isRunning && session.correctionPhase == .idle)
+
+        // Quoted text and mixed app name cannot steer the typed stroke path.
+        #expect(!session.correctionControlAvailable("\"थोड़ा ऊपर\""))
+        #expect(!session.correctionControlAvailable("Safari थोड़ा ऊपर करो"))
+        #expect(!session.correctionControlAvailable("मत रुको"))
+        #expect(plan.revision == 1 && session.isRunning)
+
+        // Bare Hindi stop still stops immediately.
+        session.receiveStrokeTranscript(command: "a", sequence: 3, final: nil)
+        session.receiveStrokeTranscript(command: "a", sequence: 3, final: "Canopy, रुको")
+        #expect(!session.isRunning && !gate.isActive && plan.revision == 1)
+    }
 }

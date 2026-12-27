@@ -20,37 +20,50 @@ struct LiveCorrectionDraft {
 enum LiveCorrectionCommand: Equatable {
     case stop, pause, resume, revise(String)
 
-    private static let pauses = ["pause", "pause here", "pause the task", "hold on", "wait", "wait a moment"]
-    private static let resumes = ["resume", "resume the task", "continue", "keep going"]
-
-    private static func phrase(_ text: String) -> String {
-        text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .,!?:।"))
-    }
-
     init?(_ text: String, recognizesCorrection: (String) -> Bool) {
+        // Bare stop words stop immediately on every path, at least as fast as today.
+        if SpokenInterrupt.matches(text) || CommandIntentParser.isBareStop(text) {
+            self = .stop
+            return
+        }
         let addressed = SpokenInterrupt.addressedText(text) ?? text
         let command = addressed.trimmingCharacters(in: .whitespacesAndNewlines)
-        let phrase = Self.phrase(command)
-        if SpokenInterrupt.matches(text) { self = .stop }
-        else if Self.pauses.contains(phrase) { self = .pause }
-        else if Self.resumes.contains(phrase) { self = .resume }
-        // Dictation can omit the comma. Require a separator for arbitrary redirects
-        // so a request like "wait for the download" isn't rewritten as a new goal.
-        else if let match = command.firstMatch(of: #/^wait(?:[\s,.:!—-]+(?:(?:actually|instead)[,\s]+)?(?=keep\s+)|\s*[,.:!—-]\s*)(\S.*)$/#.ignoresCase()) {
-            let change = String(match.1)
-            if SpokenInterrupt.matches(change) { self = .stop }
-            else if Self.resumes.contains(Self.phrase(change)) || Self.pauses.contains(Self.phrase(change)) {
-                self = .pause
+        switch CommandIntentParser.parse(text) {
+        case .stop:
+            self = .stop
+        case .pause:
+            self = .pause
+        case .resume:
+            self = .resume
+        case .correction(let change):
+            if SpokenInterrupt.matches(change) || CommandIntentParser.isBareStop(change) {
+                self = .stop
             } else {
-                self = .revise(recognizesCorrection(change) ? change : "Instead, " + change)
+                let keepAsIs = CommandIntentParser.hasCorrectionLead(change)
+                self = .revise(keepAsIs ? change : "Instead, " + change)
             }
-        } else if let match = command.firstMatch(of: #/^redirect(?:\s+to\s+|\s*[:,]\s*)(\S.*)$/#.ignoresCase()) {
-            self = .revise("Instead, " + match.1)
-        } else if recognizesCorrection(command) {
+        case .stroke:
+            // When no drawing is active, an explicit correction lead like "Actually, a bit left"
+            // still falls back to the pause-and-review revision path.
+            guard recognizesCorrection(command) else { return nil }
             self = .revise(command)
-        } else if let match = command.firstMatch(of: #/^no,\s*(\S.*)$/#.ignoresCase()) {
-            self = .revise("Instead, " + match.1)
-        } else { return nil }
+        case .compound(let clauses):
+            if clauses.first == .stop {
+                self = .stop
+            } else if clauses.contains(where: {
+                if case .correction = $0 { return true }
+                if case .stroke = $0 { return true }
+                return false
+            }) {
+                let keepAsIs = CommandIntentParser.hasCorrectionLead(command)
+                self = .revise(keepAsIs ? command : "Instead, " + command)
+            } else {
+                return nil
+            }
+        case .continueHere, .unclear:
+            guard recognizesCorrection(command) else { return nil }
+            self = .revise(command)
+        }
     }
 }
 
@@ -69,7 +82,8 @@ extension LiveSessionController {
 
     func handleLiveCorrection(_ text: String, mode: BrainExecutionMode,
                               spoken: Bool = false) -> LiveCorrectionHandling {
-        if !spoken, !SpokenInterrupt.matches(text), let handled = handleTypedStrokeRevision(text, mode: mode) {
+        if !spoken, !SpokenInterrupt.matches(text), !CommandIntentParser.isBareStop(text),
+           let handled = handleTypedStrokeRevision(text, mode: mode) {
             return handled
         }
         guard mode == activeMode, correctionControlAvailable(text),
@@ -155,7 +169,7 @@ extension LiveSessionController {
 
     private func stageLiveCorrectionDraft(_ correction: LiveCorrectionDraft, replace: Bool) {
         let revised = correction.text.replacingOccurrences(
-            of: #"^(?:actually|instead|darasal|nahi|nahin|दरअसल|नहीं)[,\s]+"#,
+            of: #"^(?:actually|instead|darasal|nahi|nahin|balki|दरअसल|नहीं|बल्कि)[,\s]+"#,
             with: "", options: [.regularExpression, .caseInsensitive])
         if replace { draft.load(revised, voiceDerived: correction.voiceDerived) }
         draft.notice = replace ? "Check the unfinished action and review the full revised request."
