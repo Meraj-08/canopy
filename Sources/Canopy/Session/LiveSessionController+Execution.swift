@@ -235,6 +235,7 @@ extension LiveSessionController {
             }
         }
         let actionTarget = executor.observedTarget
+        let sensitiveBeforeAction = executor.hasSensitiveContent
         let learningScope = allowHints && localGoal && AppOperationHint(rawValue: action.kind) != nil
             ? hintScope(for: actionTarget, executor: executor) : nil
         executor.actionPace = paceForTarget(actionTarget)
@@ -298,6 +299,9 @@ extension LiveSessionController {
         }
         if localGoal, !external, !conversations.isPrivate, !executor.hasSensitiveContent,
            let actionTarget, actionTarget == boundTarget, executor.observedTarget == actionTarget {
+            if !sensitiveBeforeAction, activeMode == .drive, !liveEnabled {
+                appNotes.preferenceLearning.observe(action, result: result, target: actionTarget, turn: conversation)
+            }
             if backgroundSchedule.running {
                 backgroundSchedule.record(result, for: action.id, in: actionTarget)
             }

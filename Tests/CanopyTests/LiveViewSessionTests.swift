@@ -68,6 +68,22 @@ struct LiveViewSessionTests {
         }
     }
 
+    @Test func savedHistoryStaysOutOfLiveView() throws {
+        try withSession { session in
+            let panel = PanelConnection(session: session, stopPending: false, mode: .act, openPip: {}, openHistory: {},
+                                        openSettings: {}, hidePip: {}, closePanel: {})
+            for text in ["What did we do yesterday?", "Specifically in Mail?", "What did we do last night?"] {
+                #expect(!session.asksLiveView(text))
+                #expect(!session.submitCommand(text, mode: .drive, notes: nil))
+                session.draft.text = text
+                _ = panel.perform(.correct(text))
+                #expect(session.draft.text == text && session.pendingCorrection == nil)
+                #expect(session.correctionPhase == .idle && session.taskView.state == .working)
+                #expect(session.taskView.liveAnswer == nil && session.isRunning)
+            }
+        }
+    }
+
     @Test func aChosenWindowIsNeverAQuestion() throws {
         try withSession { session in
             let target = try #require(DesktopTarget(pid: 42, bundle: "com.example.app", window: nil))

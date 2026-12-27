@@ -33,7 +33,14 @@ struct AppNotesSettings: View {
             } else if notes.storageUnavailable {
                 MessageCard("Notes couldn’t be opened", message: "macOS didn’t give Canopy the saved notes. Nothing was changed.", tone: .caution)
             } else {
-                ScrollView { list }.scrollBounceBehavior(.basedOnSize)
+                ScrollView {
+                    VStack(spacing: Theme.Space.m) {
+                        PreferenceLearningSettings(learning: notes.preferenceLearning, notes: notes,
+                                                   conversations: conversations, message: $editor.message,
+                                                   editingNote: editor.editing != nil || !editor.text.isEmpty)
+                        list
+                    }
+                }.scrollBounceBehavior(.basedOnSize)
                 editorField
             }
             if !editor.message.isEmpty { MessageCard(message: editor.message, tone: .caution) }

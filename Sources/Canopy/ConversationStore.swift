@@ -72,8 +72,8 @@ final class ConversationStore: ObservableObject {
         var selectedID: UUID?
     }
 
-    private static let conversationLimit = 30
-    private static let entryLimit = 100
+    static let conversationLimit = 30
+    static let entryLimit = 100
     private static let stepLimit = 24
     private static let requestLimit = 512
 
@@ -98,6 +98,9 @@ final class ConversationStore: ObservableObject {
         return saved.conversations.isEmpty ? .empty : .readable
     }
     let didFinishTask = PassthroughSubject<Void, Never>()
+    // Recovery can replace the selected chat without explicit navigation.
+    // Invalidate chat-scoped opt-ins without discarding an unsent draft.
+    let didReplaceSelectionOnReload = PassthroughSubject<Void, Never>()
     private var loading = true
     private let recoveryArchive: ReceiptArchive?
 
@@ -147,6 +150,10 @@ final class ConversationStore: ObservableObject {
     private var pendingResults = Set<UUID>()
     var unsavedFinish: Bool { !pendingResults.isEmpty }
     var ownsHistory: Bool { file == nil || ownership != nil }
+    /// Last known storage state only. A status question must not open or inspect history.
+    var persistentHistoryAvailable: Bool {
+        file != nil && !isPrivate && ownsHistory && !loading && !unreadable && failure == nil && !unsavedFinish
+    }
     var recoveryFolder: URL? { recoveryArchive?.directoryURL }
 
     init(fileURL: URL? = nil, inMemory: Bool = false, archive: ReceiptArchive? = nil,
@@ -218,8 +225,12 @@ final class ConversationStore: ObservableObject {
     func reload() -> ResultDestination? {
         var destination: ResultDestination?
         guard !isPrivate, active.isEmpty, canChangeSelection() else { return destination }
+        let previousSelection = selectedID
         loading = true
-        defer { loading = false }
+        defer {
+            loading = false
+            if selectedID != previousSelection { didReplaceSelectionOnReload.send() }
+        }
         if let archive = recoveryArchive, ownership == nil {
             do { ownership = try archive.claimOwnership() }
             catch {
