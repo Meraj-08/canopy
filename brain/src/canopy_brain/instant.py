@@ -41,6 +41,7 @@ APP_ALIASES: dict[str, str] = {
     "brave browser": "Brave Browser",
     "microsoft edge": "Microsoft Edge",
     "firefox": "Firefox",
+    "mail": "Mail",
     "finder": "Finder",
     "फाइंडर": "Finder",
     "notes": "Notes",

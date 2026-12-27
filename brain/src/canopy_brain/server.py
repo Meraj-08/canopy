@@ -74,6 +74,7 @@ from .protocol import (
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
                         parse_provider_spec, SubscriptionPlannerAdapter, validate_subscription_chain)
 from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
+from .recovery import local_question, planner_answer
 from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
@@ -1526,7 +1527,12 @@ class BrainSession:
                 if partial or result.get("evidence") == "AX position and size matched":
                     self.undo_stack.append(UndoEntry(cmd_id, target))
                     self.undo_stack = self.undo_stack[-32:]
-            elif not cmd.is_read_only:
+            # Mail always requires review before dispatch. Only the verified
+            # no-input receipt can establish that the window inverse survives.
+            elif not cmd.is_read_only and not (
+                cmd.kind == CommandKind.MAIL and cmd.args.get("operation") in ("read", "search")
+                and not partial and result["ok"] and result.get("approved") is True and certainty == "not_sent"
+            ):
                 self.undo_stack.clear()
         elif not cmd.is_read_only and result.get("dispatch_certainty") != "not_sent":
             self.undo_stack.clear()
@@ -2020,6 +2026,13 @@ class BrainSession:
                 target_app=self.target_app, char_count=prompt_chars(self.router, full_prompt),
             )
 
+        # A replacement scan clears the invalidation event. Neither that scan
+        # nor a retired one can authorize a reply to the original question.
+        if ((self.observation_invalidated.is_set() or self.observation_id != entry_revision)
+                and local_question(self, task.text)):
+            task.status, task.summary = "stale", "The window changed. Ask again in the current window."
+            return dict(task=task.to_dict(), route="planner", results=[], budget=self.budget.report())
+
         plan_ctx = {
             "usage_plan": usage_plan,
             "goal_id": task_id,
@@ -2080,8 +2093,15 @@ class BrainSession:
                         results = []  # Preview command arguments also contain the superseded reply.
                     else:
                         task.reply_revision = reply_revision
+                        if self.active_app and notes is None and local_question(self, task.text):
+                            # Never echo unbounded command arguments in a local window reply.
+                            status, words = planner_answer(reply, question=True)
+                            results = []
+                            if status != "response":
+                                task.status, task.summary = "blocked", "Pip withheld the reply."
+                                task.commands_blocked += 1
                         # Window overlays stay out of chat history without an admitted HUD turn.
-                        if results and (self.reply_stream or windowless or reply.kind == CommandKind.SAY):
+                        if task.status == "preview" and (self.reply_stream or windowless or reply.kind == CommandKind.SAY):
                             task.summary = words
         return {
             "task": task.to_dict(),
@@ -2526,8 +2546,11 @@ class CanopyBrainServer:
         # No paid submission until the authenticated owner has recorded its
         # upper bound. A disconnected or stopped client cannot release a later call.
         pending_spend: dict[str, asyncio.Future[bool]] = {}
+        unreported_spend = False
 
         async def record_spend(committed: float) -> None:
+            nonlocal unreported_spend
+            unreported_spend = True
             key = str(uuid.uuid4())
             recorded = pending_spend[key] = asyncio.get_running_loop().create_future()
             try:
@@ -2806,10 +2829,15 @@ class CanopyBrainServer:
                     return
                 outcome = {"task": {"status": "failed", "summary": "Planning or dispatch failed"}}
             await apply_model_switch()
-            # The scoped client retires this connection on completion.
-            if session.scoped_background:
-                await emit("budget.update", session.budget.report())
-            # The socket reader can replace the picture or invalidate AX during the awaits above.
+            await report_result(outcome)
+
+        # A new utterance can arrive while the terminal sends are suspended.
+        # Only a settled task can drain instead of entering correction pause.
+        finishing: asyncio.Task | None = None
+
+        def revalidate_reply(outcome: dict, *, final: bool) -> None:
+            # A paid turn can publish the reply in two messages. The picture
+            # or AX observation may change while the first send is suspended.
             task = session.tasks.get(outcome["task"].get("task_id"))
             if task and task.reply_revision is not None:
                 if task.reply_revision != session.reply_revision or not session.reply_allowed():
@@ -2818,11 +2846,43 @@ class CanopyBrainServer:
                         outcome["results"] = []
                     task.status, task.summary = "stale", "The window changed." + task.reply_warning
                     outcome["task"] = task.to_dict()
-                task.reply_revision = None
-                task.reply_warning = ""
-            await emit("task.updated", outcome)
-            if not session.scoped_background:
-                await emit("budget.update", session.budget.report())
+                if final or task.status == "stale":
+                    task.reply_revision = None
+                    task.reply_warning = ""
+
+        async def report_result(outcome: dict, *, dictation: bool = False) -> None:
+            nonlocal finishing, unreported_spend
+            if (session.voice_v1 and session.mic_authorized and not correction_paused
+                    and not session.pending_effect and session.review is None
+                    and outcome["task"]["status"] in ("completed", "verified", "response", "preview")):
+                finishing = asyncio.current_task()
+            try:
+                # A terminal event can retire a scoped or recording socket immediately,
+                # even on nominal success if the Mac has lost consent or write certainty.
+                recording_charge = route_required and preparation is not None and unreported_spend
+                budget_first = session.scoped_background or recording_charge
+                if budget_first:
+                    report = session.budget.report()
+                    if recording_charge and report["remaining_usd"] == 0:
+                        # The cap closes the socket. Deliver the result with the charge,
+                        # without copying the goal, action payloads or observations.
+                        revalidate_reply(outcome, final=False)
+                        task = outcome["task"]
+                        terminal = {k: outcome[k] for k in ("route", "provider", "provider_error", "reset_at", "code")
+                                    if k in outcome}
+                        terminal.update({k: task[k] for k in ("status", "summary", "code") if k in task})
+                        report["terminal_task"] = terminal
+                    unreported_spend = False
+                    await emit("budget.update", report)
+                revalidate_reply(outcome, final=True)
+                await emit("task.updated", outcome)
+                if dictation:
+                    await apply_model_switch()
+                if not budget_first:
+                    unreported_spend = False
+                    await emit("budget.update", session.budget.report())
+            finally:
+                finishing = None
 
         async def run_dictation(text: str, context: VoiceContext) -> None:
             # This is called only after a matched voice observation. Native review
@@ -2854,14 +2914,12 @@ class CanopyBrainServer:
             if asyncio.current_task().cancelling():
                 return
             status = result["status"]
-            await emit("task.updated", {"task": {
+            await report_result({"task": {
                 "task_id": task.task_id, "status": "completed" if status == "verified" else status,
                 "commands_verified": int(status == "verified"),
                 "summary": ("Dictation inserted." if status == "verified"
                             else result.get("reason") or "Dictation was not inserted."),
-            }})
-            await apply_model_switch()
-            await emit("budget.update", session.budget.report())
+            }}, dictation=True)
 
         async def observe_target(editor=False, *, query_id=None, **query) -> bool:
             # Reserve the worker during capture without blocking the socket reader.
@@ -3201,7 +3259,9 @@ class CanopyBrainServer:
                     or (worker and not worker.done())):
                 return False
             if action.kind == PreliminaryKind.PRE_SCAN:
-                if not session.active_app or session.active_app == "*":
+                # A v1 ax.query admits a Mac turn. Reserve it for run_speech's
+                # mandatory final observation until scans have a distinct purpose.
+                if session.voice_v1 or not session.active_app or session.active_app == "*":
                     return False
                 obs_adm = now_monotonic_ns()
                 valid = await observe_target()
@@ -3351,12 +3411,21 @@ class CanopyBrainServer:
             can_preliminary = refresh_voice and isinstance(recognizer, (LocalWhisperSTT, WhisperCppServerSTT))
             stroke_changes = bool(selected and data.get("live_corrections") is True
                                   and data.get("stroke_revisions") is True)
+            interrupt_task = correction_interrupt if selected and data.get("live_corrections") is True else interrupt
+
+            async def speech_interrupt() -> None:
+                if finishing is not None and worker is finishing:
+                    # Keep the single worker until the budget/report is delivered.
+                    # Stop still cancels both jobs through shutdown.
+                    await asyncio.shield(finishing)
+                else:
+                    await interrupt_task()
+
             voice = VoiceInput(
                 session.live,
                 on_command=voice_command,
                 lesson_active=lambda: current_lesson is not None,
-                on_interrupt=(correction_interrupt if data.get("live_corrections") is True and selected
-                              else interrupt),
+                on_interrupt=speech_interrupt,
                 on_error=voice_feedback,
                 on_draft_offer=draft_offer if can_offer_draft else None,
                 on_stop=spoken_stop,
@@ -3411,6 +3480,7 @@ class CanopyBrainServer:
             session.mic_authorized = False
             session.scroll_memory = ScrollFollowupMemory()
             pending = cancel_worker()
+            interrupted_task = pending is not None and pending is not finishing
             jobs = voice.cancel() if voice else set()
             if preparation and not preparation.done() and preparation is not asyncio.current_task():
                 preparation.cancel()
@@ -3458,7 +3528,7 @@ class CanopyBrainServer:
                 if model and reason != "disconnect":
                     await switch_result(model[0], "failed", code="cancelled")
                 if live_stop:
-                    if pending:
+                    if interrupted_task:
                         await emit("task.updated", {"task": {"status": "stopped", "summary": "Interrupted"}})
                     await emit("live.state", {**state.data, **({"message": written_reply} if written_reply else {})})
                 elif reason == "task.dismiss":
@@ -3619,6 +3689,13 @@ class CanopyBrainServer:
                             and not effect.snapshot_matched and not effect.confirmed
                             and env.data == {"cmd_id": effect.command_id}):
                         unsent.set()
+                    continue
+                # V1 observations may withdraw recording consent, never grant it.
+                # Honor withdrawal even during route preparation or a parked correction.
+                if (route_required and preparation and (voice or not preparation.done())
+                        and env.type in ("ax.elements", "ax.result", "ax.text.pending")
+                        and "mic_authorized" in env.data and env.data["mic_authorized"] is not True):
+                    await shutdown("live.stop", written_reply="Microphone access revoked.")
                     continue
                 if correction_paused and env.type not in ("budget.recorded", "budget.refused"):
                     continue
@@ -3853,7 +3930,7 @@ class CanopyBrainServer:
                         continue
                     if voice and not speech and cmd_id is None:
                         voice.supersede()
-                    if "mic_authorized" in env.data:
+                    if not route_required and "mic_authorized" in env.data:
                         session.mic_authorized = env.data.get("mic_authorized") is True
                         if not session.mic_authorized and hints and hints.config.allow_audio_input:
                             await stop_hints("microphone_revoked")

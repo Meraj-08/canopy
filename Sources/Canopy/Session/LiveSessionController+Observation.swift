@@ -22,7 +22,8 @@ extension LiveSessionController {
 
     func observeTarget(on conn: BrainConnection, target: DesktopTarget?, allowWindowChange: Bool = false,
                                after actionID: String? = nil, voiceQuery: String? = nil,
-                               capture: Bool = true, frameSince: Double = 0, routed: Bool = false) async throws {
+                               capture: Bool = true, frameSince: Double = 0, routed: Bool = false,
+                               continuity: ContinuityScope.Observation = .ordinary) async throws {
         guard hudVisible != false, connection === conn, let executor,
               let gate = conn.authority, let turn = gate.activeRevision else { throw CancellationError() }
         guard !stopIfSharingWithdrawn() else { throw CancellationError() }
@@ -102,6 +103,10 @@ extension LiveSessionController {
             }
         }
         boundTarget = observed
+        try checkContinuityObservation(continuity, target: observed,
+            complete: rawObservation.scanStatus == "complete" && rawObservation.layer == nil,
+            safe: observed == target && !executor.hasSensitiveContent && !executor.captureHeld && !executor.scopeRevoked,
+            observation: observationID)
         // From here the user can work in other apps. Reaching into this one takes over.
         if worksBehind { takeoverDetector?.watch(backgroundSchedule.scope ?? .app(observed.pid)) }
         let observation = executor.lessonObservation(rawObservation, workflow: lesson?.workflow).selecting([])
@@ -242,7 +247,7 @@ extension LiveSessionController {
                 }
             } else {
                 var hints: [AppOperationHint] = []
-                if actionID == nil, sent.scanStatus == "complete", sent.layer == nil,
+                if !continuity.isDestination, actionID == nil, sent.scanStatus == "complete", sent.layer == nil,
                    let scope = hintScope(for: observed, executor: executor) {
                     hints = appExperience.hints.matching(scope)
                 }
@@ -395,9 +400,18 @@ extension LiveSessionController {
         pump.start(stream.observationUpdates(checkStillEvery: .seconds(2)))
     }
 
+    /// A preview may already be on the wire when the Mac retires the scan.
+    /// Invalidate its source before yielding to the connection.
+    func retireTurnObservation() {
+        continuity = nil
+        currentTurn?.previewObservationRetired = true
+        clearStreamingReply()
+    }
+
     /// Returns false when the Brain could not be told, which ends the session.
     func retireObservation(on conn: BrainConnection) async -> Bool {
-        clearStreamingReply()
+        guard connection === conn else { return false }
+        retireTurnObservation()
         frameProbe = nil
         overlayController.clearGuidance()
         pendingApproval = nil

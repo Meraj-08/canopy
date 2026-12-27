@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack, aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from . import mail_workflow as mail
 from .commands import (Command, CommandKind as K, CommandParseError, GENERAL_STEPS, MANIPULATION_STEPS,
                        MANIPULATION_IMAGE_STEPS, MANIPULATION_HANDOFF_STEPS, REVIEWED_GESTURES,
                        is_selection_shortcut, parse_command)
@@ -16,14 +17,14 @@ from .decider import direct_only
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
-from .goal_check import (_FIXED_EVIDENCE, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
+from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, label_literal_ids,
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
 from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
                             repeats, target_changed, target_context, unconditional_sequence)
-from .guardrails import PromptInjectionGuard, normalize_obfuscated_text
+from .guardrails import PrivacyShieldScrubber, PromptInjectionGuard, normalize_obfuscated_text
 from .instant import APP_ALIASES, open_conflicts_with_request
 from .protocol import AXElement
 from .providers import (
@@ -143,6 +144,14 @@ to 12 per verified step, also for a change the user is waiting for), move_window
 or frame X Y W H, maximize "App", minimize "App". No global shortcuts.
 With current Drive image only: visual_click X Y "Show Sidebar" "Hide Sidebar"
 for unique reversible AXButton or pixel_click X Y "target" with user review if no ref fits.
+In foreground Apple Mail only: mail search "account" "mailbox" "literal header substring"
+counts matches in the current list. mail read uses the same arguments for selected matches.
+For an explicit archive request use mail prepare "account" "mailbox" "substring" N
+then mail archive with identical arguments after verified selection. N = newest matches to
+preserve (0 only for all). Each step needs fresh review. mail category "account" "mailbox"
+"category" switches category. mail smart "account" "mailbox" "name" opens an existing
+Smart Mailbox. mail favorite "Smart Mailboxes" "name" "name" adds the selected Smart
+Mailbox to Favorites. Rule creation, editing and removal are unsupported. Ask for missing scope. Never guess, delete, or substitute other inputs.
 For explicitly requested manipulation in local Drive:
 visual_act click|double|triple|right|middle|move X Y "visible target" can target a custom-rendered
 control with no suitable AX control. For click use optional left|right|middle, x2 or x3,
@@ -187,6 +196,7 @@ ALLOWED = {K.OPEN, K.NEW_DOCUMENT, K.MOVE_WINDOW, K.MAXIMIZE, K.MINIMIZE, K.FOCU
            K.TYPE, K.SCROLL, K.AX_PRESS, K.CLICK, K.VISUAL_CLICK, K.INSPECT, K.VERIFY,
            K.MENU, K.SELECT, K.PRESS, K.DRAG, K.WAIT, K.PIXEL_CLICK, *REVIEWED_GESTURES}
 GUARD = PromptInjectionGuard()
+_ANSWER_SCRUBBER = PrivacyShieldScrubber()
 # A reply may arrive in a code fence. The fence itself is never a command.
 FENCE = re.compile(r"\s*```\w*\s*")
 # Longer than a native 30s question and its 35s permit.
@@ -199,6 +209,31 @@ def challenge_visible(elements: dict[int, AXElement]) -> bool:
     # A row is content, such as the subject of a mail. It does not stand in the way.
     return any(CHALLENGE.search(" ".join(e.label.split())) for e in elements.values()
                if not e.secure and e.role != ROW)
+
+
+# Only a complete read-only question can end with an answer instead of
+# handing control back. Keep the vocabulary aligned with ContinuityScope.Intent.
+_READ_ONLY_QUESTION = re.compile(
+    r"(?:summari[sz]e this(?: window)?|summarize this (?:page|document)|explain this(?: window)?|what can i do here"
+    r"|where is (?:search|the search field|settings|save|the save button|export|the export button)"
+    r"|show me search|where are (?:the )?settings|where are the failed (?:pull request notifications|pr emails)"
+    r"|find failed pr (?:emails|notifications))[?!.]?", re.ASCII | re.IGNORECASE,
+)
+
+
+def local_question(session: BrainSession, goal: str) -> bool:
+    return (session.local_only and len(goal) <= 128 and goal.isascii() and goal.isprintable()
+            and _READ_ONLY_QUESTION.fullmatch(" ".join(goal.split())) is not None)
+
+
+def planner_answer(cmd: Command, *, question: bool) -> tuple[str, str]:
+    """Only continuity questions get a bounded response. Preserve checked handoffs."""
+    answer = cmd.args["markdown"] if cmd.kind == K.ANSWER else cmd.args["text"]
+    if _ANSWER_SCRUBBER.scrub(answer).count:
+        return "blocked", "Pip withheld private text."
+    if question:
+        return "response", answer[:240]
+    return "handoff", answer
 
 
 def user_handoff(session: BrainSession, goal: str) -> str | None:
@@ -1105,6 +1140,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                          *, speech_start_ns: int | None = None,
                          preliminary_receipts: list[dict] | None = None) -> dict:
     history, results, receipts = [], [], []
+    prepared_mail = None
+    mail_goal = _masked_goal(goal)
+    mail_clauses = _clauses(goal)
     task.steps = task_steps(goal)
     assignments, exhaustive = field_assignments(goal)
     edits_by_clause = {edit.clause: edit for edit in assignments}
@@ -1652,6 +1690,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         ok=True,
                     )
                     active_turn_recorded = True
+                    if (receipts[-1]["action"] == "mail" and receipts[-1]["after"] == mail.APP
+                            and re.fullmatch(mail.FIXED_PROOF, receipts[-1]["evidence"])):
+                        return finish("completed", receipts[-1]["evidence"])
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
                     if session.transient_layer:
@@ -1660,11 +1701,39 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     answer = cmd.args.get("text") or cmd.args.get("markdown", "")
                     if task.saw_directives or not session.reply_allowed() or not safe_reply(session.privacy, answer):
                         return finish("blocked", "Pip withheld private text.")
-                    task.reply_revision = revision, picture
-                    return finish("handoff", answer)
+                    question = (
+                        mode.value == "drive" and speech_start_ns is None and turns == 1 and not resuming and not receipts
+                        and not task.commands_dispatched and not task.commands_blocked and not task.commands_verified
+                        and cmd.element_ref is None and "x" not in cmd.args and local_question(session, goal)
+                    )
+                    outcome, answer = planner_answer(cmd, question=question)
+                    if outcome in ("response", "handoff"):
+                        task.reply_revision = revision, picture
+                    return finish(outcome, answer)
                 if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES, *MANIPULATION_IMAGE_STEPS} and not frame:
                     return finish("blocked", "Visual targeting needs the current window image")
-                if cmd.kind not in ALLOWED and not (session.general_act and cmd.kind in MANIPULATION_STEPS):
+                if (app == mail.APP and cmd.kind not in {K.MAIL, K.WAIT, K.INSPECT, K.VERIFY, K.OPEN}
+                        and (any(r["action"] == "mail" for r in receipts)
+                             or mail.requires_mail(mail_goal))):
+                    return finish("blocked", "Use scoped Mail actions only. No substitute input was sent.")
+                if cmd.kind == K.MAIL:
+                    operation = cmd.args["operation"]
+                    literals = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
+                    if operation in {"read", "search", "prepare", "archive"}:
+                        clauses = [part for part in mail_clauses if not requested_app(part)]
+                        if "\ufffc" in goal or not mail.matches_scope(clauses, literals, cmd.args):
+                            return finish("blocked", "Specify a positive Mail filter, mailbox and account together. "
+                                          "Archive only supports exceptions for the newest matches.")
+                    elif "\ufffc" in goal or not mail.matches_organization(mail_clauses, literals, cmd.args):
+                        return finish("blocked", "Name one Mail category or Smart Mailbox for this change.")
+                if cmd.kind == K.MAIL and cmd.args["operation"] in {"prepare", "archive"}:
+                    keep = mail.requested_keep(mail_goal)
+                    if keep is not None and keep != cmd.args["count"]:
+                        return finish("blocked", "The Mail plan does not preserve the requested newest messages.")
+                    if (cmd.args["operation"] == "archive" and prepared_mail is not None
+                            and prepared_mail != mail.archive_scope(cmd.args)):
+                        return finish("blocked", "The reviewed Mail scope changed. Start a fresh selection.")
+                if cmd.kind not in ALLOWED and not (session.general_act and cmd.kind in (*MANIPULATION_STEPS, K.MAIL)):
                     return finish("blocked", "Unsupported planner action")
                 if cmd.kind in (K.CLICK, K.AX_PRESS, K.DRAG, K.SELECT) and cmd.element_ref is None:
                     return finish("blocked", "Use an observed control")
@@ -2069,6 +2138,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         last_changed = cursor == prior_cursor + 1
                 if result["ok"] and not accepted:
                     gap.clause = None
+                    if cmd.kind == K.MAIL and cmd.args["operation"] == "prepare":
+                        prepared_mail = mail.archive_scope(cmd.args)
                     if document_action:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal,
                                                 evidence_source="ax_readback", document_id=document_id,
@@ -2103,7 +2174,13 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         # Preserve unresolved prerequisites for independent review.
                         if expected_edit.clause == cursor:
                             cursor += 1
-                    if verified or already_placed:
+                    # Mail reads have reviewed, operation-specific proof but
+                    # deliberately report no input. Never count them as writes.
+                    mail_read = (cmd.kind == K.MAIL and cmd.args["operation"] in {"read", "search"}
+                                 and result.get("approved") is True
+                                 and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
+                                 and mail.proof_matches(cmd.args["operation"], safe))
+                    if verified or already_placed or mail_read:
                         if expected_edit is None:
                             cursor = account(task.steps, cursor, receipts[-1])
                         if cursor > prior_cursor and not cmd.is_read_only:
@@ -2112,7 +2189,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             task.verified_prefix.append(receipts[-1])
                             task.verified_inputs.append(effect)
                             # An editor binding cannot survive a new Drive connection.
-                            task.resumable = previously_safe and not document_action
+                            # A completed archive cannot become a resumable write.
+                            archived = cmd.kind == K.MAIL and cmd.args["operation"] == "archive"
+                            task.resumable = previously_safe and not document_action and not archived
                 # Creating and filling a note is one clause. Pin its newly verified
                 # editor before typing, without advancing the checklist or granting a pause.
                 if (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and app == "com.apple.Notes"
