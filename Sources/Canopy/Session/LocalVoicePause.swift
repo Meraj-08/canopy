@@ -70,7 +70,10 @@ extension LiveSessionController {
                                try await $0.pauseTask()
                            }) {
         guard isLiveStreaming, liveAudioIsCurrent(at: now), let conn = connection else { return }
-        let running = isRunning && admitsLiveCorrections && correctionPhase == .idle && authority?.isActive == true
+        // A live stroke plan consumes command-bound speech to revise its
+        // remaining points. Queued drawings and ordinary drags still pause.
+        let running = isRunning && admitsLiveCorrections && correctionPhase == .idle
+            && authority?.isActive == true && !admitsInFlightStrokeRevision
         guard localVoicePause.observe(level, samples: samples, seq: seq, running: running, now: now) else { return }
         beginLiveCorrection(on: conn, at: now)
         // Never wait for transport before fencing writes. Even a failed send

@@ -43,7 +43,10 @@ struct InFlightStrokeRevisionSessionTests {
         try #require(gate.admit { { true } })
         session.authority = gate
         session.isLiveStreaming = true
-        defer { session.isLiveStreaming = false }
+        session.connection = BrainConnection(authority: gate)
+        session.requestedVoice = VoiceRoute(selection: UUID(), language: "en")
+        session.micEnabled = true
+        defer { session.emergencyStop() }
         let transport = RecordingEventTransport()
         let driver = LiveCGEventDriver(transport: transport, stepSleepMs: 0, approachTarget: false)
         let surface = CanvasSurface(target: target, canvasBounds: target.windowBounds)
@@ -63,7 +66,14 @@ struct InFlightStrokeRevisionSessionTests {
             drags += 1
             switch drags {
             case 1: deliver(final) // No onset
-            case 2: deliver(onset)
+            case 2:
+                deliver(onset)
+                let start = ContinuousClock.now
+                session.lastAudio = start
+                for i in 1...3 {
+                    session.observeVoiceLevel(0.18, samples: 960, seq: UInt32(i), now: start + .milliseconds(i * 40))
+                }
+                #expect(session.admitsInFlightStrokeRevision && gate.isActive)
             case 3:
                 #expect(gate.strokePlan?.revision == 0)
                 deliver(final)
