@@ -212,9 +212,12 @@ struct ContinuityScopeTests {
         }
 
         try beginQuestion(in: editor)
+        let retiredID = try #require(live.replyTurn?.id)
+        live.streamingReply = "Old partial"
         focus.target = destination
         live.retireTurnObservation()
         #expect(live.continuity == nil)
+        #expect(live.replyTurn == nil && live.streamingReply == nil)
         await live.handleServerEvent(.plannerResult(status: "preview", summary: "Old toolbar"))
         let retired = try #require(live.conversations.selectedConversation?.entries.last)
         #expect(retired.status == .blocked)
@@ -222,6 +225,8 @@ struct ContinuityScopeTests {
         #expect(!live.submitCommand("Do the same here", mode: .guide, notes: nil, typed: true))
 
         try beginQuestion(in: destination)
+        let freshID = try #require(live.replyTurn?.id)
+        #expect(freshID != retiredID)
         await live.handleServerEvent(.plannerResult(status: "preview", summary: "New toolbar"))
         #expect(live.conversations.selectedConversation?.entries.last?.status == .preview)
         #expect(live.statusLine == "New toolbar")
@@ -262,9 +267,10 @@ struct ContinuityScopeTests {
         #expect(live.generation > generation && live.boundTarget == nil && live.continuity == nil)
         #expect(live.activeRequest == "Where are the failed pull request notifications?")
         #expect(live.activeEntryID != previous && live.handoffSummary.isEmpty)
+        #expect(live.replyTurn != nil && live.streamingReply == nil)
         let last = try #require(live.conversations.selectedConversation?.entries.last)
         #expect(last.target == next.bundle && last.steps.isEmpty && last.status == .running)
-        #expect(last.reply == nil && last.receiptID == nil)
+        #expect(last.reply == nil && last.receiptID == nil && last.memorySource == nil)
         #expect(live.draft.text.isEmpty && !live.taskStarted)
     }
 

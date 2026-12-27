@@ -405,6 +405,7 @@ extension LiveSessionController {
     func retireTurnObservation() {
         continuity = nil
         currentTurn?.previewObservationRetired = true
+        clearStreamingReply()
     }
 
     /// Returns false when the Brain could not be told, which ends the session.

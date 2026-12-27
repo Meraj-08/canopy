@@ -69,6 +69,18 @@ extension LiveSessionController {
         }
         guard hudVisible != false, correctionPhase == .idle, !trimmed.isEmpty, !isRunning, !nativeActionPending,
               grant == nil, !reviewedVoice.isActive else { return false }
+        let localReply = requiresLocalMemoryReply(trimmed)
+        if localReply {
+            guard !external, currentTurn == nil, pendingApproval == nil, pausedTask == nil,
+                  !unresolvedIntentPanel.isPresenting, draft.pendingTranscript == nil,
+                  !liveEnabled, !isLiveStreaming else { return false }
+        }
+        if notes == nil, resuming == nil, requiredReviewTarget == nil, routedTarget == nil,
+           (!continuation || localReply), !Self.isMidTaskCorrection(trimmed) {
+            if let handled = routeLocalMemoryQuery(trimmed, mode: mode, typed: typed) { return handled }
+        }
+        // No fallback to observation, routing, a model or execution for a local request.
+        guard !localReply else { return false }
         if micEnabled && (!isLiveStreaming || mode != activeMode || continuation) {
             emergencyStop(reason: "Switched to typed input")
         }
@@ -328,8 +340,10 @@ extension LiveSessionController {
                 if let resumeID {
                     try await conn.resumeTask(resumeID, correction: correction, confirmed: confirmedResume)
                 } else if let followUp {
-                    try await conn.sendLocalFollowUp(followUp.rawValue, revision: turn) { [weak self] in
+                    guard let replyID = replyTurn?.id else { throw CancellationError() }
+                    try await conn.sendLocalFollowUp(followUp.rawValue, revision: turn, replyID: replyID) { [weak self] in
                         guard let self, self.isRunning, !self.taskStarted, self.hudVisible != false,
+                              self.replyTurn?.id == replyID,
                               self.connection === conn, self.authority === conn.authority,
                               self.generation == requestedGeneration, self.currentTurn === requestedTurn,
                               self.activeMode == mode, self.grant == requestedGrant else { return false }
@@ -342,7 +356,7 @@ extension LiveSessionController {
                         executor?.bindRequestedView(trimmed, target: target, grantID: grant.id)
                     }
                     try await appNotes.sendTask(
-                        trimmed, on: conn,
+                        trimmed, on: conn, replyID: replyTurn?.id,
                         target: !routed && !localReview && !external && executor?.hasSensitiveContent == false
                             ? target : nil,
                         revision: notesRevision, providers: connectedProviders, selection: notes,

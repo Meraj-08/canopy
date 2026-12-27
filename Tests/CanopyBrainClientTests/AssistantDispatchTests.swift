@@ -35,7 +35,8 @@ struct AssistantDispatchTests {
             let client = BrainConnection(url: url, ownerToken: token, authority: gate)
             try await client.connect(mode: .guide, localOnly: true, integrationMode: .canopyUsesPlanner)
             do {
-                try await client.sendLocalFollowUp("Where is Search?", revision: revision) {
+                let replyID = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+                try await client.sendLocalFollowUp("Where is Search?", revision: revision, replyID: replyID) {
                     gate.revoke()
                     return true
                 }

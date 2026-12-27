@@ -59,12 +59,18 @@ final class LiveSessionController: ObservableObject {
     var frontmostPID: @MainActor () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     let draft = GoalDraft()
     let conversations: ConversationStore
+    var historyQueryNow: () -> Date = Date.init
+    var historyQueryCalendar: Calendar?
+    var historyQueryDay: HistoricalTaskQuery.Day?
+    var localMemoryDisplay: AnyCancellable?
     let appNotes: AppNotes
     let reviewedVoice = VoiceSession()
     let voiceChoice: VoiceChoice
     var requestedVoice: VoiceRoute?
     @Published var voiceDraftReview = VoiceDraftReview()
     @Published var livePartialTranscript = ""
+    @Published var streamingReply: String?
+    var replyTurn: ReplyTurn?
     let preliminarySpeech = PreliminarySpeechCoordinator(clock: ResponseTiming.uptimeMs)
     var voiceDraftBinding: VoiceDraftBinding?
     var removeVoiceDraftFocus: (() -> Void)?
@@ -167,7 +173,10 @@ final class LiveSessionController: ObservableObject {
                 return false
             }
         }
-        if reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text), !asksLiveView(draft.text) {
+        // Only a terminal local reply can proceed without desktop permissions.
+        // submitCommand refuses a classifier hit even if no handler accepts it.
+        let localReply = destination == nil && voiceDraftReview.stage != .editing && requiresLocalMemoryReply(draft.text)
+        if !localReply, reviewedWatchSubmission == nil, !correctionControlAvailable(draft.text), !asksLiveView(draft.text) {
             guard canBeginTyped() else { return false }
             if activeMode == .drive, reviewUnresolvedDriveIntent() { return false }
         }
@@ -185,7 +194,11 @@ final class LiveSessionController: ObservableObject {
             guard submitCommand(command.text, mode: activeMode, notes: nil, requiredReviewTarget: binding.target)
             else { return false }
         } else {
+            let previous = currentTurn
             guard sendCommand(draft.text, mode: activeMode) else { return false }
+            if isRunning, !external, !liveEnabled, let currentTurn, currentTurn !== previous {
+                appNotes.preferenceLearning.begin(draft: draft, turn: currentTurn, in: conversations)
+            }
         }
         clearSubmittedDraft()
         return true
@@ -250,6 +263,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        historyQueryDay = nil
+        localMemoryDisplay = nil
         backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
         continuity = nil
@@ -259,7 +274,8 @@ final class LiveSessionController: ObservableObject {
         writtenHints.cancel()
         pipWatch.dismiss()
         // Drop the previous brain's last-app shortcut and geometry undo stack too.
-        if connection != nil { detachSession() }
+        if connection != nil || connectionAttempt != nil { detachSession() }
+        else { connectionHealth.reset() }
         invalidateGuidance()
         // The workspace confirms discard before navigation. Never keep an old
         // draft, transcript or handoff around to be restored into another chat.
@@ -276,6 +292,7 @@ final class LiveSessionController: ObservableObject {
         taskView = TaskView()
         statusLine = "Ready"
         companion.transition(to: .idle, text: statusLine)
+        appNotes.preferenceLearning.setEnabled(false, in: conversations)
     }
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
@@ -284,8 +301,11 @@ final class LiveSessionController: ObservableObject {
         guard admitRequest(goal) else { return false }
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         targetBundle = target?.bundle
+        let typed = draft.isTypedSubmission(draft.text) &&
+            draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == goal
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
-                                       target: targetBundle, mode: mode, liveVoice: liveVoice, transientReply: transientReply)
+                                       target: targetBundle, mode: mode, liveVoice: liveVoice,
+                                       transientReply: transientReply, typed: typed)
         activeEntryID = currentTurn?.entryID
         guard currentTurn != nil else {
             taskView.state = .ended(.notPossible("Pip couldn’t start this request."))
@@ -293,13 +313,16 @@ final class LiveSessionController: ObservableObject {
             companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
             return false
         }
+        clearStreamingReply()
         if liveVoice { beginSharingForTask() }
+        else if !transientReply { replyTurn = ReplyTurn() }
         responseTiming.begin(at: arrivedMs)
         return true
     }
 
     func finishTurn(_ status: ConversationEntry.Status, summary: String, unresolved: Bool = false,
                     notifyProductionE2E: Bool = true) {
+        clearStreamingReply()
         let productionTurnID = currentTurn?.entryID
         if agentCursor.lifecycle.state.isActive || agentCursor.isVisible {
             agentCursor.dismiss(.hidden)
@@ -320,6 +343,7 @@ final class LiveSessionController: ObservableObject {
         }
         settleLiveAnswer()
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
+        if let currentTurn { appNotes.preferenceLearning.finish(currentTurn, in: conversations) }
         tracingTextEdit = false
         currentTurn = nil
         if notifyProductionE2E, let productionTurnID {
@@ -429,6 +453,7 @@ final class LiveSessionController: ObservableObject {
     @Published var maxUSD: Double = 2.0
     @Published var redactionCount: Int = 0
     @Published var connectionState: BrainConnectionState = .disconnected
+    let connectionHealth: LiveConnectionHealth
 
     let plannerCatalog = PlannerModelCatalog()
     let claudeExternalAgent: ClaudeExternalAgentController
@@ -737,6 +762,7 @@ final class LiveSessionController: ObservableObject {
         // whose default arguments run on the main actor.
         pipWatch = PipWatchController()
         responseTiming = ResponseTiming()
+        connectionHealth = LiveConnectionHealth()
         let defaults = temporary.map { UserDefaults(suiteName: $0.name)! } ?? defaults
         let prior = production && FileManager.default.fileExists(
             atPath: URL.applicationSupportDirectory.appending(path: "Canopy").path)

@@ -29,6 +29,7 @@ from .protocol import AXElement
 from .providers import (
     BudgetExceededError, ImageRouteError, InterruptedPlannerReply, ModelRouter, ModelUnavailableError, PriceUnknownError,
 )
+from .reply_stream import previewing, safe_reply
 from .app_notes import AppNotesWindowChanged, WINDOW_CHANGED
 from .ax_delta import AXDeltaEncoder, AXSnapshotKey
 from .capture.vision import MAX_REPLANS, earlier_frames
@@ -216,17 +217,14 @@ def local_question(session: BrainSession, goal: str) -> bool:
             and _READ_ONLY_QUESTION.fullmatch(" ".join(goal.split())) is not None)
 
 
-def planner_answer(session: BrainSession, cmd: Command, *, question: bool) -> tuple[str, str]:
-    # ANSWER carries markdown, unlike SAY. Do not start storing that payload
-    # in unrelated handoff summaries.
-    raw = cmd.args["markdown"] if question and cmd.kind == K.ANSWER else cmd.args.get("text", "")
-    answer, sensitive = session.privacy.scrub_area(raw)
-    if sensitive or _ANSWER_SCRUBBER.scrub(raw).count:
+def planner_answer(cmd: Command, *, question: bool) -> tuple[str, str]:
+    """Bound a reply only after safe_reply has checked the complete text."""
+    if not question and cmd.kind == K.ANSWER:
+        return "handoff", "Please check the current window."
+    answer = cmd.args["markdown"] if cmd.kind == K.ANSWER else cmd.args["text"]
+    if _ANSWER_SCRUBBER.scrub(answer).count:
         return "blocked", "Pip withheld private text."
-    answer, findings = GUARD.quarantine(answer)
-    if question and answer.strip() and not findings:
-        return "response", answer[:240]
-    return "handoff", answer[:240]
+    return ("response" if question else "handoff"), answer[:240]
 
 
 def user_handoff(session: BrainSession, goal: str) -> str | None:
@@ -801,6 +799,8 @@ class _LiveTurn:
         for line in lines:
             if head is None:
                 head = self.parse(line)
+            elif head.kind in (K.SAY, K.ANSWER):
+                raise InterruptedPlannerReply("Unexpected content after written reply")
             elif not FENCE.fullmatch(line):
                 parse_command(line)
         return head
@@ -875,8 +875,8 @@ class _LiveTurn:
         if self.scoped and not self.scoped.still_current():
             raise StaleProposal
         self.check_stream()
-        if self.scoped and self.producer.cancelled():
-            raise InterruptedPlannerReply("Cancelled scoped proposal")
+        if self.producer.cancelled():
+            raise InterruptedPlannerReply("Cancelled proposal")
         if self.first is None:
             raise CommandParseError("Missing planner command")
         if not audited:
@@ -903,6 +903,8 @@ class _LiveTurn:
                         if (name not in self.scoped.providers or self.first or not line.strip()
                                 or self.session.privacy.scrub_request(line)[1]):
                             raise InterruptedPlannerReply("Invalid scoped proposal")
+                    if self.first and self.first[1].kind in (K.SAY, K.ANSWER):
+                        raise InterruptedPlannerReply("Unexpected content after written reply")
                     try:
                         cmd = (self.parse(line) if self.first is None
                                else None if FENCE.fullmatch(line) else parse_command(line))
@@ -920,7 +922,7 @@ class _LiveTurn:
                         self.first = name, cmd, elapsed
                         # Scoped replies must finish cleanly before the head can
                         # leave the producer. A truncated or second line fails closed.
-                        if not self.scoped:
+                        if not self.scoped and cmd.kind not in (K.SAY, K.ANSWER):
                             self.ready.set()
                     else:
                         # Only look ahead one command. It can never reach dispatch.
@@ -1296,15 +1298,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             status, message = "dispatched", sent_summary(sent)
         if status == "completed" and any(s["state"] == "skipped" for s in task.steps):
             status, message = "unverified", "Some requested steps were skipped without proof."
-        if sent and status != "dispatched":
-            message += " " + sent_summary(sent)
+        # These warnings still apply if a later observation invalidates the planner's reply.
+        warning = " " + sent_summary(sent) if sent and status != "dispatched" else ""
         if status == "completed":
             pending = sum(s["state"] == "pending" for s in task.steps)
             if pending:
                 message += f". {pending} steps lack individual readback."
         if replay_blocked:
-            message += " This input may already have been sent. Check before repeating."
-        task.status, task.summary = status, message
+            warning += " This input may already have been sent. Check before repeating."
+        if task.reply_revision is not None:
+            task.reply_warning = warning
+        task.status, task.summary = status, message + warning
         if status not in {"completed", "response", "stopped"}:
             task.commands_blocked += 1
         return dict(task=task.to_dict(), route="planner", provider=used,
@@ -1368,6 +1372,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             for turns in range(1, max_turns + 1):
                 task.attempts += 1
                 await cleanup.aclose()
+                if turns > 1 and session.reply_stream:
+                    await session.reply_stream.withdraw()
                 turn_admission_ns = goal_admission_ns if turns == 1 else now_monotonic_ns()
                 active_turn_recorded = False
                 revision = session.observation_id
@@ -1488,8 +1494,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         used, latency = "local:navigation", 0.0
                         cmd = parse_command(local)
                     else:
-                        used, cmd, latency = await turn.propose(cleanup, task, prompt, session.vision.sequence(frame),
-                                                                 redactions)
+                        with previewing(session.reply_stream):
+                            used, cmd, latency = await turn.propose(cleanup, task, prompt, session.vision.sequence(frame),
+                                                                   redactions)
                 except StaleProposal:
                     if session.stopped or task.status == "stopped":
                         return finish("stopped", "Stopped")
@@ -1673,12 +1680,21 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     active_turn_recorded = True
                     return finish("completed", f"Goal checked against {len(receipts)} verified actions")
                 if cmd.kind in (K.SAY, K.ANSWER):
+                    if session.transient_layer:
+                        # Hand back a modal without repeating model or dialog text.
+                        return finish("handoff", "Please check the current dialog.")
+                    answer = cmd.args.get("text") or cmd.args.get("markdown", "")
+                    if task.saw_directives or not session.reply_allowed() or not safe_reply(session.privacy, answer):
+                        return finish("blocked", "Pip withheld private text.")
                     question = (
                         mode.value == "drive" and turns == 1 and not resuming and not receipts
                         and not task.commands_dispatched and not task.commands_blocked and not task.commands_verified
                         and local_question(session, goal)
                     )
-                    return finish(*planner_answer(session, cmd, question=question))
+                    outcome, answer = planner_answer(cmd, question=question)
+                    if outcome == "response" or (outcome == "handoff" and cmd.kind == K.SAY):
+                        task.reply_revision = revision, picture
+                    return finish(outcome, answer)
                 if cmd.kind in {K.VISUAL_CLICK, K.PIXEL_CLICK, *REVIEWED_GESTURES, *MANIPULATION_IMAGE_STEPS} and not frame:
                     return finish("blocked", "Visual targeting needs the current window image")
                 if cmd.kind not in ALLOWED and not (session.general_act and cmd.kind in MANIPULATION_STEPS):

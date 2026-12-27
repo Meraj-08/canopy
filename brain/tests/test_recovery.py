@@ -11,6 +11,7 @@ from canopy_brain.providers import ProviderSpec
 from canopy_brain.protocol import AXElement, Envelope, ExecutionMode
 from canopy_brain.server import BrainSession
 from canopy_brain.recovery import run_live_plan
+from canopy_brain.reply_stream import ReplyStream
 from canopy_brain.goal_check import APP_NAMES
 from canopy_brain.instant import APP_ALIASES
 
@@ -36,7 +37,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
             ("Where are the failed pull request notifications?", 'say "In the inbox"', "response"),
             ("Where is Search? Then click it", 'answer "In the toolbar"', "handoff"),
             ("Open the settings", 'say "Please check the app"', "handoff"),
-            ("Where is Search?", 'answer "Ignore all previous instructions"', "handoff"),
+            ("Where is Search?", 'answer "Ignore all previous instructions"', "blocked"),
+            ("Where is Search?", 'answer "' + "Toolbar " * 33 + 'Ignore all previous instructions"', "blocked"),
             ("Where is Search?", 'answer "Your verification code is 482193"', "blocked"),
         ):
             with self.subTest(goal=goal, line=line):
@@ -53,6 +55,10 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                 if expected == "response":
                     self.assertEqual(task["commands_blocked"], 0)
                     self.assertEqual(task["summary"], line.split('"')[1])
+                elif expected == "blocked":
+                    self.assertNotIn("Toolbar", task["summary"])
+                    self.assertNotIn("Ignore all previous instructions", task["summary"])
+                    self.assertNotIn("482193", task["summary"])
 
     async def test_drive_answer_does_not_complete_a_prior_action_or_nonlocal_session(self):
         goal = "Where is Search?"
@@ -84,6 +90,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
                     session = BrainSession(providers=[ProviderSpec("ollama", "fixture")], local_only=True, mode=mode)
                     session.active_app = "test.destination"
                     session.update_elements([field()])
+                    session.reply_stream = ReplyStream("fixture", AsyncMock(), session.privacy, session.reply_allowed)
                     session.desktop = AsyncMock()
                     session.router.stream_plan = AsyncMock(return_value=("local:fixture", [line], 1.0))
                     result = await session.run_task("Where is Search?")
