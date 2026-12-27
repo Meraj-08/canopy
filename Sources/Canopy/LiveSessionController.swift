@@ -280,13 +280,13 @@ final class LiveSessionController: ObservableObject {
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
+        continuity = nil
         guard admitRequest(goal) else { return false }
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         targetBundle = target?.bundle
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
                                        target: targetBundle, mode: mode, liveVoice: liveVoice, transientReply: transientReply)
         activeEntryID = currentTurn?.entryID
-        continuity = nil
         guard currentTurn != nil else {
             taskView.state = .ended(.notPossible("Pip couldn’t start this request."))
             statusLine = conversations.storageError ?? "Couldn’t start this request. Check chat storage or try private mode."
