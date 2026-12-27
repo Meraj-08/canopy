@@ -78,6 +78,7 @@ final class LiveSessionController: ObservableObject {
     var workspaceRecording = false
     let inputMonitor = VoiceInputDeviceMonitor()
     var currentTurn: ConversationTurn?
+    var continuity: ContinuityScope?
     var editReviews = EditReviewAdmission()
     @Published var textEditFirstFailure: String?
     var tracingTextEdit = false
@@ -249,6 +250,7 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
+        continuity = nil
         backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
         progressID = nil
@@ -279,6 +281,7 @@ final class LiveSessionController: ObservableObject {
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
                            liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
         guard admitRequest(goal) else { return false }
+        continuity = nil
         taskView = TaskView(request: liveVoice ? "" : goal, app: target?.bundle, started: Date(), state: .looking)
         targetBundle = target?.bundle
         currentTurn = ConversationTurn(store: conversations, requestID: UUID(), goal: goal,
@@ -312,6 +315,10 @@ final class LiveSessionController: ObservableObject {
             endTask(status, summary: summary, unresolved: unresolved || currentTurn?.uncertain == true)
         }
         settleLiveAnswer()
+        if unresolved || currentTurn?.uncertain == true || currentTurn?.usedAppNotes == true ||
+            (status != .completed && status != .preview) {
+            continuity = nil
+        }
         currentTurn?.finish(status, summary: summary, unresolved: unresolved)
         tracingTextEdit = false
         currentTurn = nil
