@@ -243,7 +243,8 @@ struct TaskFollowUpTests {
     @Test func explicitObjectsRemainOrdinaryRequests() throws {
         let live = session(ConversationStore(inMemory: true)) { nil }
         let request = "Sort these words alphabetically: pear, apple, plum"
-        for text in [request, "Organize those photos by year", "Archive these files in Downloads"] {
+        for text in [request, "Organize those photos by year", "Archive these files in Downloads",
+                     "Keep the latest version"] {
             #expect(!live.requiresLocalMemoryReply(text))
         }
         for text in ["Sort these", "Organize them like last time", "Archive those again"] {
@@ -279,6 +280,97 @@ struct TaskFollowUpTests {
         for age in [1800.0, -1.0] {
             #expect(try !canOrganize(at: now, searchAt: now.addingTimeInterval(-age),
                                     archiveAt: justBefore, archiveFinished: justBefore))
+        }
+    }
+
+    @Test func visibleMatchesAndYesterdayNeverStandInForAScopedSearch() throws {
+        var time = now.addingTimeInterval(-86400)
+        let store = ConversationStore(inMemory: true, now: { time })
+        try add(store, archive, "Mail Archive", at: time)
+        time = now
+        let turn = try #require(ConversationTurn(store: store, requestID: UUID(),
+            goal: "Can you see those build failures?", target: "com.apple.mail", mode: .drive))
+        turn.receiveReply("IDs 11 12 13. Mail search matched 3. Account Work, Inbox.")
+        turn.finish(.completed, summary: "Mail Search")
+        let window = try target()
+        let live = session(store) { window }
+        live.draft.editorText.wrappedValue = followUp
+        #expect(!live.submitDraft() && live.draft.notice.contains("fresh Mail search"))
+        live.draft.editorText.wrappedValue = "Wait, keep the latest five."
+        #expect(!live.submitDraft() && live.draft.followUpReview == nil)
+        #expect(store.selectedConversation?.entries.count == 2 && !live.isRunning && live.grant == nil)
+    }
+
+    @Test func typedCorrectionEditsOnlyTheReviewedCountBeforeSeparateSubmission() throws {
+        // ConversationTurn records the actual verification time. Place the
+        // test calendar near noon so midnight cannot split the two submissions.
+        let start = Date()
+        var day = calendar
+        day.timeZone = try #require(TimeZone(secondsFromGMT: (12 - day.component(.hour, from: start)) * 3600))
+        var time = start.addingTimeInterval(-86400)
+        let store = ConversationStore(inMemory: true, now: { time })
+        try add(store, archive, "Mail Archive", at: time)
+        time = start
+        let window = try target()
+        let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: search,
+                                                 target: window.bundle, mode: .drive))
+        let payload = #"""
+        {"cmd_id":"search-id","kind":"mail","args":{"operation":"search","target":"Work",
+        "value":"Inbox","text":"build failures","review":"required"}}
+        """#
+        let action = try JSONDecoder().decode(DesktopAction.self, from: Data(payload.utf8))
+        let kind = TaskFollowUp.recordedKind(for: action, goal: search, verified: true)
+        turn.record(id: action.id, kind: kind, verified: true, certainty: .notSent)
+        turn.finish(.completed, summary: "Checked")
+        let live = session(store) { window }
+        live.historyQueryCalendar = day
+        live.historyQueryNow = Date.init
+        defer { live.emergencyStop() }
+        let draft = live.draft
+        draft.editorText.wrappedValue = followUp
+        try #require(!live.submitDraft() && draft.text == archive)
+        let original = try #require(draft.followUpReview)
+        for (phrase, keep) in [("Keep the most recent 12", "12"), ("Wait, keep the latest five.", "5")] {
+            draft.editorText.wrappedValue = phrase
+            #expect(!PanelDraftGate.submit(phrase, draft: draft, isPrivate: false) { live.submitDraft() })
+            #expect(draft.text == String(archive.dropLast()) + keep && draft.notice.contains("Review"))
+            #expect(!draft.isTypedSubmission(draft.text) && !draft.editedFollowUp)
+            #expect(draft.followUpReview?.expires == original.expires && draft.followUpReview?.target == window)
+            #expect(!live.isRunning && live.grant == nil && store.selectedConversation?.entries.count == 2)
+        }
+        try #require(live.submitDraft())
+        #expect(live.activeRequest == String(archive.dropLast()) + "5" && draft.followUpReview == nil)
+    }
+
+    @Test func countCorrectionRejectsLostContextAndNonEditorInput() throws {
+        final class Focus { var window: DesktopTarget? }
+        for change in ["stale", "wrong window", "programmatic", "voice", "mode", "history", "new search", "ambiguous", "out of range"] {
+            var time = now.addingTimeInterval(-86400)
+            let store = ConversationStore(inMemory: true, now: { time })
+            try add(store, archive, "Mail Archive", at: time)
+            time = now
+            try add(store, search, "Mail Search", at: time)
+            let focus = Focus()
+            focus.window = try target()
+            let live = session(store) { focus.window }
+            defer { live.emergencyStop() }
+            live.draft.editorText.wrappedValue = followUp
+            try #require(!live.submitDraft() && live.draft.followUpReview != nil)
+            let phrase = change == "ambiguous" ? "Wait, keep the latest 3 and 4" :
+                change == "out of range" ? "Keep the latest 1001" : "Wait, keep the newest seven"
+            live.draft.editorText.wrappedValue = phrase
+            switch change {
+            case "stale": live.historyQueryNow = { now.addingTimeInterval(1800) }
+            case "wrong window": focus.window = try target(100_002)
+            case "programmatic": live.draft.text = phrase
+            case "voice": live.draft.reviewingVoice = true
+            case "mode": live.activeMode = .guide
+            case "history": try add(store, "Other question")
+            case "new search": try add(store, search, "Mail Search", at: time)
+            default: break
+            }
+            #expect(!live.submitDraft() && live.draft.text == phrase, "\(change)")
+            #expect(!live.isRunning && live.grant == nil, "\(change)")
         }
     }
 

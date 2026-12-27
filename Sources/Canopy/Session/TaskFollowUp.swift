@@ -6,6 +6,7 @@ import Foundation
 enum TaskFollowUp: Equatable {
     case proceed, organizeYesterday, clarify
     case continuation(UUID?)
+    case keepNewest(Int)
 
     init?(_ text: String) {
         let phrase = text.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -17,6 +18,18 @@ enum TaskFollowUp: Equatable {
         case "do it", "go ahead", "do that", "let's do it", "do it now":
             self = .proceed
         default:
+            if let match = phrase.wholeMatch(of: #/(?:wait,? )?keep (?:the )?(?:latest|newest|most recent) ([a-z]+|[0-9]{1,4})(?: messages| emails)?/#) {
+                let words = ["zero", "one", "two", "three", "four", "five", "six", "seven",
+                             "eight", "nine", "ten", "eleven", "twelve"]
+                let token = String(match.1)
+                guard let count = words.firstIndex(of: token) ?? Int(token) else { return nil }
+                guard count <= 1000, !token.hasPrefix("0") || token == "0" else {
+                    self = .clarify
+                    return
+                }
+                self = .keepNewest(count)
+                return
+            }
             // "Continue here" and "do the same here" belong to cross-app scope.
             if phrase.wholeMatch(of: #/(?:organi[sz]e|archive|sort) (?:them|those|these|the messages|the emails) (?:like yesterday|like you did yesterday|like we did yesterday|as yesterday|the same way as yesterday)/#) != nil {
                 self = .organizeYesterday
@@ -36,6 +49,8 @@ enum TaskFollowUp: Equatable {
     func resolve(in entries: [ConversationEntry], now: Date, calendar: Calendar) -> Resolution {
         let specify = Resolution.ask("Which task and app do you mean? Describe what you want me to do next.")
         guard self != .clarify, let last = entries.last else { return specify }
+        // A count edit never resolves a new task from history on its own.
+        if case .keepNewest = self { return specify }
         let entry: ConversationEntry
         if case .continuation(let id?) = self {
             guard let selected = entries.first(where: { $0.id == id }), selected.status == .interrupted,
@@ -70,7 +85,7 @@ enum TaskFollowUp: Equatable {
                 return .ask("I couldn’t identify one verified rule for this search yesterday. How should I organize the messages?")
             }
             return .review(search.archive(keeping: count),
-                           "Yesterday’s verified rule in this chat. Review the account, search and number to keep. Mail must check the matches again.")
+                           "Review yesterday’s verified rule, account and search. Edit the count or replace the draft with “Keep the latest” and a number. Mail must check the matches again.")
         }
 
         if entry.status == .completed && !entry.steps.isEmpty {
@@ -125,6 +140,11 @@ enum TaskFollowUp: Equatable {
         default: return action.kind
         }
         return "mail_" + operation
+    }
+
+    static func changingKeepCount(_ count: Int, in proposed: String) -> String? {
+        guard (0...1000).contains(count), let old = MailGoal(proposed), old.keep != nil else { return nil }
+        return old.archive(keeping: count)
     }
 
     /// Let the user correct the retention count in the editor. A different
