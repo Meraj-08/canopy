@@ -4,10 +4,33 @@ import CanopyBrainClient
 enum ParagraphIntent: Equatable {
     case new, selected, other, here, clarifyMoveThenBold, scrollThenBold, selectThenBold, move, bold
 
+    static let documentPhrases: [(text: String, intent: ParagraphIntent)] = {
+        let commands: [(String, String, ParagraphIntent)] = [
+            ("wait", "use the other document", .other),
+            ("wait", "instead, use the other document", .other),
+            ("रुको", "दूसरे दस्तावेज़ में डालो", .other),
+            ("रुको", "दूसरा डॉक्यूमेंट इस्तेमाल करो", .other),
+            ("रुको", "दूसरा दस्तावेज़ इस्तेमाल करो", .other),
+            ("रुको", "दूसरा डॉक्यूमेंट यूज़ करो", .other),
+            ("ruko", "dusra document use karo", .other),
+            ("ruko", "doosra document use karo", .other),
+            ("wait", "use this document", .here),
+            ("रुको", "इस दस्तावेज़ में डालो", .here),
+            ("ruko", "is document mein daalo", .here)
+        ]
+        return commands.flatMap { prefix, text, intent in
+            [text, prefix + " " + text, prefix + ", " + text].map { ($0, intent) }
+        }
+    }()
+
     init?(_ request: String) {
         guard let normalized = CommandIntentParser.normalizeText(request, maxUTF8Length: 200,
                                                                  rejectEdgeNewlines: true) else { return nil }
         let words = normalized.trimmingCharacters(in: CharacterSet(charactersIn: ".!।"))
+        if let phrase = Self.documentPhrases.first(where: { $0.text == words }) {
+            self = phrase.intent
+            return
+        }
         switch words {
         case "take this paragraph and put it in a new document", "put this paragraph in a new document",
              "copy this paragraph to a new document",
@@ -18,15 +41,6 @@ enum ParagraphIntent: Equatable {
             self = .new
         case "put the selected text in a new document":
             self = .selected
-        case "wait, use the other document", "wait use the other document", "use the other document",
-             "instead, use the other document", "रुको, दूसरे दस्तावेज़ में डालो", "दूसरे दस्तावेज़ में डालो",
-             "रुको, दूसरा डॉक्यूमेंट इस्तेमाल करो", "रुको, दूसरा दस्तावेज़ इस्तेमाल करो",
-             "रुको दूसरा डॉक्यूमेंट यूज़ करो", "रुको, दूसरा डॉक्यूमेंट यूज़ करो", "दूसरा डॉक्यूमेंट यूज़ करो",
-             "रुको दूसरे दस्तावेज़ में डालो", "ruko dusra document use karo", "ruko doosra document use karo",
-             "doosra document use karo", "ruko, doosra document use karo", "ruko, dusra document use karo", "dusra document use karo":
-            self = .other
-        case "use this document", "इस दस्तावेज़ में डालो", "is document mein daalo":
-            self = .here
         case "move paragraph up", "move the paragraph up", "move the paragraph", "move paragraph",
              "पैराग्राफ ऊपर करो", "paragraph upar karo":
             self = .move

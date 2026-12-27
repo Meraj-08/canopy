@@ -81,6 +81,36 @@ extension LiveSessionController {
         return admitsLiveCorrections
     }
 
+    // A document choice need not be a general revision. Only the parked
+    // event consumer has both the addressed transcript and its packet range.
+    func handleParkedParagraphSpeech(_ text: String, packets: ClosedRange<UInt32>?) -> Bool {
+        guard let heldParagraph, correctionPhase == .parked,
+              let addressed = SpokenInterrupt.addressedText(text) else { return false }
+        let intent = ParagraphIntent(addressed)
+        let resume = CommandIntentParser.parse(addressed) == .resume
+        let recognized = intent == .other || intent == .here || resume
+        // Stop remains immediate even without a packet range.
+        if !recognized, LiveCorrectionCommand(text, recognizesCorrection: Self.isMidTaskCorrection) == .stop {
+            return false
+        }
+        let choosing = heldParagraph.choices != nil
+        guard localVoicePause.accepts(packets, resume: resume || choosing) else { return true }
+        guard activeMode == .drive, micEnabled, admitsLiveCorrections, !backgroundSchedule.running,
+              !conversations.isPrivate, !progressPrivate else {
+            emergencyStop(reason: "Stopped")
+            return true
+        }
+        guard recognized else {
+            statusLine = choosing ? "Say “Canopy, use this document”."
+                : "Say “Canopy, use the other document” or “Canopy, resume”."
+            companion.displayReply(statusLine, listening: true)
+            return true
+        }
+        _ = submitCommand(addressed, mode: activeMode, notes: nil)
+        if isRunning, paragraph != nil { resumeLiveMicrophone = true }
+        return true
+    }
+
     func handleLiveCorrection(_ text: String, mode: BrainExecutionMode,
                               spoken: Bool = false) -> LiveCorrectionHandling {
         if !spoken, !SpokenInterrupt.matches(text), !CommandIntentParser.isBareStop(text),
@@ -97,13 +127,6 @@ extension LiveSessionController {
         }
         if conversations.isPrivate || progressPrivate {
             emergencyStop(reason: "Stopped. Start a new request in Private mode.")
-            return .handled
-        }
-        if spoken, heldParagraph != nil, correctionPhase == .parked,
-           let addressed = SpokenInterrupt.addressedText(text),
-           command == .resume || ParagraphIntent(addressed) == .other {
-            _ = submitCommand(addressed, mode: mode, notes: nil)
-            if isRunning, paragraph != nil { resumeLiveMicrophone = true }
             return .handled
         }
         switch command {

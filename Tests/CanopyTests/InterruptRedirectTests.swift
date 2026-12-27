@@ -859,3 +859,40 @@ extension InterruptRedirectTests {
         }
     }
 }
+
+extension InterruptRedirectTests {
+    @Test(arguments: ParagraphIntent.documentPhrases.map { $0.text })
+    func parkedDocumentPhrase(_ phrase: String) async throws {
+        let old = document(120002, "Old")
+        let other = document(120003, "Other")
+        let third = document(120004, "Third")
+        let target = DesktopTarget(pid: 120003, bundle: "com.apple.TextEdit", window: other.editor)
+        try await running(foreground: { target }) { session, gate, id in
+            _ = try await pauseMove(session, gate, id, stage: "approval", old: old)
+            let here = ParagraphIntent.documentPhrases.first { $0.text == phrase }?.intent == .here
+            let options = here ? [old, other, third] : [old, other]
+            session.paragraphCaret = { _ in NSRange(location: 0, length: 0) }
+            session.observeDocuments = {
+                .init(inventory: .init(values: Dictionary(uniqueKeysWithValues: options.map { ($0.editor, $0) })))
+            }
+            if here {
+                await session.handleServerEvent(.liveCorrection("Canopy, use the other document", packets: 1...3))
+                try #require(session.heldParagraph?.choices?.count == 2)
+                session.observeVoiceLevel(0, samples: 960, seq: 4, now: .now) { _ in }
+            }
+            await session.handleServerEvent(.liveCorrection("Canopy, " + phrase, packets: here ? 4...4 : 1...3))
+            #expect(session.paragraph?.destination == other && session.isRunning && session.grant != nil)
+        }
+    }
+
+    @Test func unrecognizedDocumentSpeechKeepsSelection() async throws {
+        try await running { session, gate, id in
+            _ = try await pauseMove(session, gate, id, stage: "approval", old: document(120002, "Old"))
+            let held = try #require(session.heldParagraph)
+            await session.handleServerEvent(.liveCorrection("Canopy, what now", packets: 1...3))
+            #expect(session.statusLine.hasPrefix("Say “Canopy, use the other document”"))
+            #expect(session.heldParagraph === held && session.correctionPhase == .parked)
+            #expect(!gate.commitWrite() && session.grant == nil)
+        }
+    }
+}
