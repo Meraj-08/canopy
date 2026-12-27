@@ -4549,7 +4549,7 @@ public final class DesktopActionExecutor {
                 }
                 if makingBold, let mark = command.read(kAXMenuItemMarkCharAttribute) as? String,
                    !mark.isEmpty, find()?.command == command {
-                    return .verified("AX Bold menu item checked")
+                    return .verified("AX menu checkmark changed")
                 }
                 if let initialMark, let mark = command.read(kAXMenuItemMarkCharAttribute) as? String,
                    mark != initialMark, find()?.command == command {
