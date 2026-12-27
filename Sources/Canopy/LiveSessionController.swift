@@ -250,9 +250,9 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
-        continuity = nil
         backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
+        continuity = nil
         progressID = nil
         discardPausedTask()
         progressConversation = nil
