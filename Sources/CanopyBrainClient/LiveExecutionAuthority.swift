@@ -5,6 +5,7 @@ import os
 /// network I/O or cleanup. A revoked instance cannot be admitted again.
 public final class LiveExecutionAuthority: Sendable {
     private struct Command {
+        let id: String?
         let revision: UInt64
         let expiresAt: Double
         var committed = false
@@ -264,13 +265,13 @@ public final class LiveExecutionAuthority: Sendable {
         }
     }
 
-    func beginCommand(revision: UInt64, expiresAt: Double) -> Bool {
+    func beginCommand(revision: UInt64, expiresAt: Double, commandID: String? = nil) -> Bool {
         checkMonitor()
         return state.withLock {
             guard $0.inputAllowed, $0.revision == revision, !$0.unresolved,
                   $0.command == nil, expiresAt > Date().timeIntervalSince1970,
                   !Task.isCancelled else { return false }
-            $0.command = Command(revision: revision, expiresAt: expiresAt)
+            $0.command = Command(id: commandID, revision: revision, expiresAt: expiresAt)
             return true
         }
     }
@@ -323,6 +324,16 @@ public final class LiveExecutionAuthority: Sendable {
                 $0.postStopWrites += 1
             }
             return true
+        }
+    }
+
+    /// Recheck a committed command without settling the outstanding write.
+    func allowsCommittedWrite(revision: UInt64, commandID: String) -> Bool {
+        state.withLock {
+            guard $0.inputAllowed, $0.revision == revision, !Task.isCancelled, $0.unresolved,
+                  let command = $0.command, command.revision == revision, command.committed,
+                  let id = command.id, !id.isEmpty, id.utf8.elementsEqual(commandID.utf8) else { return false }
+            return command.expiresAt > Date().timeIntervalSince1970
         }
     }
 
