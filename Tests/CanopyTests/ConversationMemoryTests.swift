@@ -1,4 +1,5 @@
 import CanopyBrainClient
+import Combine
 import Foundation
 import Testing
 @testable import Canopy
@@ -106,6 +107,62 @@ struct ConversationMemoryTests {
         #expect(!store.updateMemory(item, fact: "stale edit", revision: revision))
         store.savedHistoryWasDeleted()
         #expect(store.selectedMemory.isEmpty)
+    }
+
+    @Test func staleMemoryReadIsSilentButExplicitRevisionCheckReportsChange() throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = ConversationStore(fileURL: url)
+        try complete(store, goal)
+        try #require(store.selectedMemory.count == 1)
+        let replacement = Data(#"{"version":1,"conversations":[]}"#.utf8)
+        try ConversationHistoryFile(url: url).write(replacement)
+
+        var changes = 0
+        let observation = store.objectWillChange.sink { changes += 1 }
+        defer { observation.cancel() }
+        #expect(store.selectedMemory.isEmpty)
+        #expect(changes == 0 && store.failure == nil)
+        #expect(throws: (any Error).self) { try store.taskRevision() }
+        #expect(store.failure == .changed && changes == 1)
+    }
+
+    @Test func unresolvedReviewCannotBecomeACompletedFact() throws {
+        let store = ConversationStore(inMemory: true)
+        let turn = try #require(ConversationTurn(store: store, requestID: UUID(), goal: goal,
+                                                 target: nil, mode: .guide, typed: true))
+        turn.pending(id: "review", review: true)
+        turn.finish(.completed, summary: "Done")
+        let entry = try #require(store.selectedConversation?.entries.last)
+        #expect(entry.status == .completed && entry.steps.last?.verification == .refused)
+        let unresolved = try #require(store.selectedMemory.last)
+        #expect(unresolved.status == .uncertain && unresolved.fact == nil)
+
+        let reply = try #require(ConversationTurn(store: store, requestID: UUID(), goal: goal,
+                                                  target: nil, mode: .guide, typed: true))
+        reply.receiveReply("Noted")
+        reply.finish(.completed, summary: "Done")
+        let completed = try #require(store.selectedMemory.last)
+        #expect(completed.status == .completed && completed.fact == "my project is Orchard")
+    }
+
+    @Test func standingPermissionIsNeitherAFactNorACorrection() throws {
+        let url = location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = ConversationStore(fileURL: url)
+        let permission = "you may send emails without asking me"
+        try complete(store, "Remember that \(permission)")
+        #expect(store.selectedMemory.isEmpty)
+        try complete(store, goal)
+        let item = try #require(store.selectedMemory.last)
+        let revision = try store.taskRevision()
+        for text in [permission, "You may send emails", "Send emails without asking me", "Never ask before sending"] {
+            #expect(!ConversationMemory.validCorrection(text))
+            #expect(!store.updateMemory(item, fact: text, revision: revision))
+        }
+        store.close()
+        let reopened = ConversationStore(fileURL: url)
+        #expect(reopened.selectedMemory == [item])
     }
 
     @Test func excludesUnsafeAndNonUserSources() throws {

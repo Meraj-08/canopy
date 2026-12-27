@@ -31,14 +31,14 @@ struct HistoricalTaskQuery {
         let words = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             .trimmingCharacters(in: CharacterSet(charactersIn: "?.!？"))
             .replacing(#/^(?i:(?:hey )?(?:pip|canopy)[, ]+)/#, with: "")
-        if let refinement = words.wholeMatch(of: #/(?i:specifically|only|just|what about),? in (.+)/#) {
+        if let refinement = words.wholeMatch(of: #/(?i:specifically(?:,? what did (?:we|i|you|pip) do)?|only|just|what about),? in (.+)/#) {
             dateWords = nil
             app = String(refinement.1)
         } else {
             guard let question = words.wholeMatch(of: #/(?i:what did (?:we|i|you|pip) (?:do|work on)|(?:show|list)(?: me)? (?:my |our )?(?:tasks|activity)(?: from| for)?) (.+)/#)
             else { return nil }
             let scope = String(question.1)
-            let date = #/\b(?i:(?:on )?(?:today|yesterday|(?:the )?day before yesterday|(?:last )?(?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)|[0-9]{4}-[0-9]{2}-[0-9]{2}))\b/#
+            let date = #/\b(?i:(?:on )?(?:today|yesterday|last night|(?:the )?day before yesterday|(?:last )?(?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)|[0-9]{4}-[0-9]{2}-[0-9]{2}))\b/#
             guard let found = scope.firstMatch(of: date),
                   found.range.lowerBound == scope.startIndex || found.range.upperBound == scope.endIndex
             else { return nil }
@@ -72,7 +72,7 @@ struct HistoricalTaskQuery {
             let offset: Int
             switch dateWords {
             case "today": offset = 0
-            case "yesterday": offset = 1
+            case "yesterday", "last night": offset = 1
             case "day before yesterday", "the day before yesterday": offset = 2
             default:
                 let names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
@@ -83,6 +83,11 @@ struct HistoricalTaskQuery {
             date = calendar.date(byAdding: .day, value: -offset, to: now)
         }
         guard let date, let interval = calendar.dateInterval(of: .day, for: date) else { return nil }
+        if dateWords == "last night" {
+            guard let evening = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: date),
+                  evening < interval.end else { return nil }
+            return Day(interval: DateInterval(start: evening, end: interval.end), calendar: calendar)
+        }
         return Day(interval: interval, calendar: calendar)
     }
 
@@ -116,7 +121,12 @@ struct HistoricalTaskQuery {
         formatter.calendar = day.calendar
         formatter.timeZone = day.calendar.timeZone
         formatter.dateStyle = .medium
-        let date = formatter.string(from: day.interval.start)
+        var date = formatter.string(from: day.interval.start)
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        if day.interval.start != day.calendar.startOfDay(for: day.interval.start) {
+            date += " from \(formatter.string(from: day.interval.start)) to midnight"
+        }
         let scope = requested.flatMap(Self.safeLine).map { " in \($0)" } ?? ""
         guard !matches.isEmpty else {
             return Answer(message: "No matching saved tasks\(scope) on \(date).", matches: [])
@@ -124,8 +134,6 @@ struct HistoricalTaskQuery {
         let count = candidates.count
         let heading = count > matches.count ? "Latest \(matches.count) of \(count) saved tasks"
             : "\(count) saved \(count == 1 ? "task" : "tasks")"
-        formatter.dateStyle = .none
-        formatter.timeStyle = .short
         let lines = matches.map { match in
             let time = formatter.string(from: match.createdAt)
             let place = requested == nil ? match.appName.map { " · \($0)" } ?? "" : ""
