@@ -244,9 +244,9 @@ extension LiveSessionController {
         statusLine = "Looking at your request…"
         companion.transition(to: .thinking, text: statusLine)
 
+        let requestedGrant = grant
         let requestedGeneration = generation
         let requestedTurn = currentTurn
-        let requestedGrant = grant
         Task { @MainActor [self, notesRevision = appNotes.revision] in
             guard requestedGeneration == generation, isRunning, currentTurn === requestedTurn else { return }
             var predicate = "entry.authenticated_route"
