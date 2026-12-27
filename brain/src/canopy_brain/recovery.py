@@ -1673,8 +1673,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     operation = cmd.args["operation"]
                     literals = [m[0][1:-1] for m in _QUOTED.finditer(goal)]
                     if operation in {"read", "search", "prepare", "archive"}:
-                        if "\ufffc" in goal or not mail.matches_scope(mail_clauses, literals, cmd.args):
-                            return finish("blocked", "Specify a positive Mail filter, mailbox and account together.")
+                        clauses = [part for part in mail_clauses if not requested_app(part)]
+                        if "\ufffc" in goal or not mail.matches_scope(clauses, literals, cmd.args):
+                            return finish("blocked", "Specify a positive Mail filter, mailbox and account together. "
+                                          "Archive only supports exceptions for the newest matches.")
                     elif "\ufffc" in goal or not mail.matches_organization(mail_clauses, literals, cmd.args):
                         return finish("blocked", "Name one Mail category or Smart Mailbox for this change.")
                 if cmd.kind == K.MAIL and cmd.args["operation"] in {"prepare", "archive"}:

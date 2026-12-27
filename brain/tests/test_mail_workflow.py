@@ -98,6 +98,8 @@ class MailTests(GeneralActFixture):
         for goal, line, proof in [
             ("Switch to the Primary category in Mail", "mail category Work Inbox Primary", "Mail category verified"),
             ("Open the Builds Smart Mailbox", "mail smart Work Inbox Builds", "Mail Smart Mailbox verified"),
+            ("Open Builds Smart Mailbox", "mail smart Work Inbox Builds", "Mail Smart Mailbox verified"),
+            ('Open the "CI Builds" Smart Mailbox', 'mail smart Work Inbox "CI Builds"', "Mail Smart Mailbox verified"),
             ('Show the "CI Builds" Smart Mailbox', 'mail smart Work Inbox "CI Builds"', "Mail Smart Mailbox verified"),
             ("Add the Builds Smart Mailbox to Favorites", 'mail favorite "Smart Mailboxes" Builds Builds',
              "Mail favorite verified"),
@@ -128,13 +130,42 @@ class MailTests(GeneralActFixture):
         scope = '"failed PR" in "Inbox" of account "Work"'
         for request in [f"Archive messages not matching {scope}", f"Archive all messages except {scope}",
                         f"Archive messages matching {scope} except unread messages",
-                        f"Archive messages matching {scope}, except unread messages"]:
+                        f"Archive messages matching {scope}, except unread messages",
+                        f"Archive messages matching {scope}, do not archive flagged messages",
+                        f"Archive messages matching {scope}. Leave flagged messages alone.",
+                        f"Archive messages matching {scope} and skip unread messages",
+                        f"Only unflagged messages; archive messages matching {scope}",
+                        f"Archive messages matching {scope}, keep the newest 5, skip flagged messages"]:
             for operation in ["search", "prepare", "archive"]:
                 self.setUp()
-                count = "" if operation == "search" else " 0"
+                count = "" if operation == "search" else (" 5" if "newest 5" in request else " 0")
                 task = await self.run_goal([f"mail {operation} {SCOPE}{count}"], [], request)
                 self.assertEqual(task["status"], "blocked", task)
                 self.assertEqual(self.commands, [])
+
+    async def test_archive_all_binds_zero_unless_preservation_is_explicit(self):
+        goal = 'In Mail, archive all messages matching "failed PR" in "Inbox" of account "Work"'
+        for request, keep, wrong in [(goal, 0, 5), (goal + ", except the newest five", 5, 0)]:
+            for operation in ["prepare", "archive"]:
+                self.setUp()
+                task = await self.run_goal([f"mail {operation} {SCOPE} {wrong}"], [], request)
+                self.assertEqual(task["status"], "blocked", task)
+                self.assertEqual(self.commands, [])
+            self.setUp()
+            task = await self.run_goal(
+                [f"mail prepare {SCOPE} {keep}", f"mail archive {SCOPE} {keep}", "done finished", "complete"],
+                [(reviewed(f"Mail selection verified {8 - keep}, kept {keep}"), [button(2)]),
+                 (reviewed(f"Mail archive verified {8 - keep}, kept {keep}"), [button(3)])], request)
+            self.assertEqual(task["status"], "completed", task)
+
+    def test_archive_all_requires_zero_kept_in_progress_and_final_evidence(self):
+        goal = 'Archive all emails matching "failed PR" in "Inbox" of account "Work"'
+        for request, keep in [(goal, 0), (goal + " while keeping the newest 5", 5)]:
+            for actual in [0, 5]:
+                row = dict(action="mail", before=MAIL, after=MAIL,
+                           evidence=f"Mail archive verified {8 - actual}, kept {actual}")
+                self.assertEqual(advance_step(task_steps(request), row, 0), keep == actual)
+                self.assertEqual(_evidence_covers_goal(request, [row], MAIL), keep == actual)
 
     async def test_generic_questions_and_missing_scope_cannot_dispatch_mail(self):
         scope = '"failed PR" in "Inbox" of account "Work"'

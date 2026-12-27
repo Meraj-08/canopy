@@ -51,7 +51,7 @@ def requested_keep(goal: str) -> int | None:
     text = " ".join(goal.casefold().split()).rstrip(".!?।")
     orders = re.findall(rf"\b{_ORDER}\b", text)
     if not orders:
-        return None
+        return 0 if re.search(r"\barchive all (?:messages|emails)\b", text) else None
     match = _KEEP.search(text)
     if len(orders) != 1 or not match:
         return -1
@@ -74,6 +74,11 @@ def matches_scope(clauses: list[str], literals: list[str], args: dict) -> bool:
         "archive": {"archive"},
     }
     if operation not in allowed.get(args["operation"], set()):
+        return False
+    # The caller has removed exact app activations. Every other clause
+    # could restrict the archive, including one split off by punctuation.
+    # Only a preservation phrase attached to the scoped clause is supported.
+    if operation == "archive" and len(clauses) != 1:
         return False
     # Require an affirmative filter. A substring anywhere in a sentence
     # cannot distinguish "matching" from "not matching" or an exclusion.
