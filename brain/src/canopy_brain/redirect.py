@@ -31,7 +31,8 @@ def mail_negation_refusal(goal: str, correction: str = "") -> str | None:
     # Remove cues only for classification. Never dispatch the resulting text.
     for clause in _clauses(_NEGATIVE.sub(" ", masked)):
         part = _CORRECTION_PREFIX.sub("", clause)
-        if mail.requested_operation(part) or mail.requested_keep(part) is not None:
+        if (mail.requested_operation(part) or mail.requested_keep(part) is not None
+                or mail.live_count(part) is not None):
             return mail.scope_refusal(masked)
     return None
 

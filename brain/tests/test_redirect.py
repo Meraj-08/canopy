@@ -99,6 +99,23 @@ class RedirectTests(GeneralActFixture):
                         self.s.router.stream_plan.assert_not_awaited()
                         self.assertEqual(saved[0].text, GOAL)
 
+    async def test_negative_unquoted_mail_and_last_count_edits_never_open_mail(self):
+        app = "com.apple.TextEdit"
+        for cue, operation, count in [
+            ("no", "archive messages matching PR", "keep the last five"),
+            ("नहीं", "PR से मेल खाते संदेश आर्काइव करो", "आखिरी पाँच रखो"),
+            ("nahi", "PR se matching messages archive karo", "last paanch rakho"),
+        ]:
+            for change in (operation, count):
+                with self.subTest(cue=cue, change=change):
+                    self.setUp()
+                    saved = self.saved("press Tab", app)
+                    self.verified_open(app)
+                    outcome = await self.s.resume_task(saved, f"{cue}, open Mail then {change}")
+                    self.assertEqual(outcome["task"]["status"], "blocked")
+                    self.assertFalse(self.commands)
+                    self.s.router.stream_plan.assert_not_awaited()
+
     async def test_negative_cue_survives_saved_goal_and_fresh_submission(self):
         app = "com.apple.TextEdit"
         for goal in ("nahi, open Mail then " + GOAL, "open Mail then no, keep the latest five",
