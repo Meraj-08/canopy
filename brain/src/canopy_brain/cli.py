@@ -753,6 +753,8 @@ def main(argv: list[str] | None = None) -> int:
                 **({"decider_backend": decider} if decider.allow_text else {}),
                 owner_token=owner_token,
                 **({"checkpoint_db": args.checkpoint_db} if args.checkpoint_db else {}),
+                **({"journal_db": Path.home() / "Library/Application Support/Canopy/journal.sqlite"}
+                   if owner_token and not args.checkpoint_db else {}),
                 max_cost_usd=args.max_cost,
                 local_only=args.local_only,
                 subscription_allow_cloud=args.subscription_allow_cloud,

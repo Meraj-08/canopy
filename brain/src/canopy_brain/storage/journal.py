@@ -35,7 +35,7 @@ _ACTIONS = {kind.value for kind in CommandKind} | {
     "calendar.check_availability", "calendar.preview_event", "calendar.save", "mail.preview_reply", "mail.send",
 }
 _REASONS = {
-    "recorded", "verified", "not_sent", "timeout", "cancelled", "unsupported",
+    "recorded", "navigation_reply", "accepted", "verified", "not_sent", "timeout", "cancelled", "unsupported",
     "partial_effect", "unknown_effect", "state_changed", "reconciled", "permission_revoked",
 }
 _ROUTES = {
@@ -73,6 +73,10 @@ class JournalRecord:
     window_ref: str | None
 
 
+class UnresolvedWrite(ValueError):
+    """A live desktop write may overlap an earlier attempt."""
+
+
 class ActionJournal:
     """Owner-only SQLite journal. Callers supply raw comparison inputs transiently."""
 
@@ -81,6 +85,15 @@ class ActionJournal:
         self._lock = RLock()
         self._conn = _open_database(db_path)
         try:
+            self._conn.execute("PRAGMA busy_timeout = 50")
+            # _Comparisons normally creates a missing key. A new key cannot
+            # match already-redacted targets. Legacy plaintext rows can still
+            # be migrated because their identities have not yet been keyed.
+            if (comparison_key is None and str(db_path) != ":memory:"
+                    and not Path(f"{db_path}.key").exists()
+                    and any(row[1] == "visible" for row in self._conn.execute("PRAGMA table_info(action_journal)"))
+                    and self.unresolved_count()):
+                raise PermissionError("Missing comparison key for pending actions")
             self._refs = _Comparisons(db_path, comparison_key)
             self._init_schema()
         except BaseException:
@@ -115,6 +128,10 @@ class ActionJournal:
             legacy = "visible" not in columns
             if legacy:
                 self._migrate_receipts()
+            for name in ("task_ref", "surface_ref", "input_ref"):
+                if name not in columns:
+                    self._conn.execute(f"ALTER TABLE action_journal ADD COLUMN {name} TEXT")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS journal_target ON action_journal(target_app, status)")
         if legacy:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
@@ -161,9 +178,15 @@ class ActionJournal:
         route: str = "local",
         generation: int | None = None,
         automatic: bool = False,
+        live_task: str | None = None,
+        surface: int | None = None,
+        live_input: str | None = None,
     ) -> str:
         identity = self._identity(action_id or uuid.uuid4().hex, session_id, permit_id, command_kind, target_app)
         effect_ref = self._refs.ref("effect", effect) if effect is not None else None
+        task_ref = self._refs.ref("task", live_task) if live_task is not None else None
+        surface_ref = self._refs.ref("surface", str(surface)) if surface is not None else None
+        input_ref = self._refs.ref("input", live_input) if live_input is not None else None
         now = time.time()
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -171,16 +194,31 @@ class ActionJournal:
                 current, permitted = self._control()
                 if generation != current or (automatic and not permitted):
                     raise PermissionError("History grants have been revoked")
+            # Check and reserve under one writer lock, including hidden warnings.
+            # A changed scope alone cannot distinguish two views of one document.
+            # Unknown/legacy targets and Mail selections span the whole app.
+            if task_ref is not None and self._conn.execute(
+                f"""SELECT 1 FROM action_journal WHERE target_app=? AND {_WARNING_FILTER}
+                    AND (reason!='navigation_reply' OR session_id!=?)
+                    AND (reason!='accepted' OR (session_id!=? AND (task_ref=? OR input_ref=?)))
+                    AND (task_ref IS NULL OR task_ref=? OR surface_ref IS NULL OR ? IS NULL
+                         OR surface_ref=? OR input_ref=? OR command_kind='mail' OR ?='mail')
+                    LIMIT 1""",
+                (identity[4], *_UNRESOLVED, identity[1], identity[1], task_ref, input_ref,
+                 task_ref, surface_ref, surface_ref, input_ref, identity[3]),
+            ).fetchone():
+                raise UnresolvedWrite()
             if effect_ref is not None and self._conn.execute(
                 f"SELECT 1 FROM action_journal WHERE effect_ref=? AND ({_WARNING_FILTER} OR status='verified')",
                 (effect_ref, *_UNRESOLVED),
             ).fetchone():
                 raise ValueError("This effect already has a receipt or needs reconciliation")
             self._conn.execute(
-                f"INSERT INTO action_journal ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO action_journal ({_COLUMNS}, task_ref, surface_ref, input_ref) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (*identity, JournalStatus.INTENT.value, now, now, "recorded",
                  route if route in _ROUTES else "unknown", None, None, effect_ref,
-                 self._window_ref(window) if window is not None else None),
+                 self._window_ref(window) if window is not None else None, task_ref, surface_ref, input_ref),
             )
         return identity[0]
 
@@ -221,6 +259,18 @@ class ActionJournal:
                 WHERE action_id=? AND {_WARNING_FILTER}
                 """,
                 (outcome.value, time.time(), action_id, *_UNRESOLVED),
+            )
+            return changed.rowcount == 1
+
+    def reconcile_edit(self, command: str, app: str, window: tuple[str, str]) -> bool:
+        """Consume a native exact-replacement readback for the original editor only."""
+        with self._lock, self._conn:
+            changed = self._conn.execute(
+                f"""UPDATE action_journal SET status='verified', reason='reconciled', updated_at=?
+                    WHERE action_id=? AND target_app=? AND window_ref=?
+                    AND command_kind IN ('type', 'ax_set') AND {_WARNING_FILTER}""",
+                (time.time(), self._refs.ref("action", command), self._refs.ref("app", app),
+                 self._window_ref(window), *_UNRESOLVED),
             )
             return changed.rowcount == 1
 

@@ -1,0 +1,225 @@
+"""Offline native dispatches against a disposable, reopened database."""
+import asyncio
+import secrets
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+if __package__:
+    from .test_voice_session import Socket
+else:
+    from test_voice_session import Socket
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from canopy_brain.commands import parse_command
+from canopy_brain.dispatch import DesktopDispatch
+from canopy_brain.protocol import AXElement, Envelope, MediaRequirement, make_owner_proof
+from canopy_brain.providers import ProviderSpec
+from canopy_brain.server import CanopyBrainServer
+from canopy_brain.storage import JournalStatus
+
+TEXT = "com.apple.TextEdit"
+TYPE = 'type "disposable paragraph"'
+CANVAS = "canvas draw 10 20 100 120"
+ARCHIVE = 'mail archive Work Inbox "disposable message" 5'
+
+
+def connect(brain, app, writes, reply=None):
+    nonce = secrets.token_hex()
+    s, _ = brain._create(dict(mode="drive", drive_consent=True, owner_nonce=nonce,
+                              owner_proof=make_owner_proof(brain.owner_token, nonce)), SimpleNamespace(send=None))
+    s.active_app = app
+    s.update_elements([AXElement(1, "AXTextArea", "Editor", (0, 0, 30, 30), focused=True)], window_id=700)
+    s.scope_id = "private scope"
+    s.media_requirement = MediaRequirement.IMAGE_REQUIRED
+    s.screen_authorized = True
+    s.bound_window_id = 700
+    s.bound_display_id = 102
+    s.bound_display_scale = 2.0
+    s.capture_generation = 4
+    s.latest_frame_seq = 12
+    s.latest_frame_jpeg = b"\xff\xd8\xff\xd9"
+    s.frame_observation = s.observation_id
+
+    async def send(raw):
+        data = Envelope.from_json(raw).data
+        writes.append(data["cmd_id"])
+        if reply is None:
+            raise ConnectionResetError()
+        s.desktop.receive(Envelope("action.result", dict(cmd_id=data["cmd_id"], **reply), session=s.session_id))
+
+    s.desktop = DesktopDispatch(s.session_id, send, 1)
+    s.enable_general_act()
+    return s
+
+
+VERIFIED = dict(ok=True, verified=True, dispatch_certainty="observed_effect",
+                evidence="AX selection replacement matched")
+
+
+class LostReceipts(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "brain.db"
+        self.writes = []
+        self.restart()
+
+    def restart(self):
+        if hasattr(self, "brain"):
+            self.brain.journal.close()
+        self.brain = CanopyBrainServer(owner_token=secrets.token_hex(), journal_db=self.path,
+                                       providers=[ProviderSpec("ollama", "fixture")])
+        self.addCleanup(self.brain.journal.close)
+
+    async def attempt(self, line=TYPE, app=TEXT, reply=None):
+        return await connect(self.brain, app, self.writes, reply).process_command(parse_command(line))
+
+    async def test_disconnect_and_restart(self):
+        for app, line in [(TEXT, TYPE), ("com.figma.Desktop", CANVAS), ("com.apple.mail", ARCHIVE)]:
+            with self.subTest(line=line):
+                self.writes.clear()
+                first = await self.attempt(line, app)
+                self.assertEqual(first["dispatch_certainty"], "possibly_sent")
+                self.assertEqual(self.brain.journal.recent(1)[0].status, JournalStatus.UNCERTAIN)
+                self.assertEqual((await self.attempt(line, app))["status"], "handoff")
+                self.restart()
+                self.assertEqual((await self.attempt(line, app))["status"], "handoff")
+                self.assertEqual(len(self.writes), 1)
+        for path in self.root.iterdir():
+            for secret in (b"disposable paragraph", b"disposable message", b"private scope", TEXT.encode()):
+                self.assertNotIn(secret, path.read_bytes())
+
+    async def test_clear_history_keeps_overlap_but_allows_unrelated_target(self):
+        await self.attempt()
+        self.brain.journal.clear_history()
+        self.restart()
+        self.assertEqual(self.brain.journal.recent(), [])
+        self.assertEqual((await self.attempt('type "paragraph"'))["status"], "handoff")
+        self.assertEqual((await self.attempt(app="com.apple.Notes", reply=VERIFIED))["status"], "verified")
+        self.assertEqual(len(self.writes), 2)
+
+    async def test_crash_before_dispatch(self):
+        self.brain.journal.record_intent(session_id="old", permit_id="permit", command_kind="type",
+                                         target_app=TEXT, live_task=TYPE)
+        self.restart()
+        self.assertEqual((await self.attempt())["status"], "handoff")
+        self.assertFalse(self.writes)
+
+    async def test_journal_failure_refuses_dispatch(self):
+        with patch.object(self.brain.journal, "record_intent", side_effect=sqlite3.OperationalError()):
+            self.assertEqual((await self.attempt())["status"], "blocked")
+        with patch.object(self.brain.journal, "mark", return_value=False):
+            self.assertEqual((await self.attempt())["status"], "blocked")
+        self.assertFalse(self.writes)
+
+    async def test_changed_target_does_not_settle_original_edit(self):
+        session = connect(self.brain, TEXT, self.writes, VERIFIED)
+        send = session.desktop.send
+
+        async def switch(raw):
+            session.update_elements(list(session.elements.values()), window_id=701)
+            await send(raw)
+
+        session.desktop.send = switch
+        result = await session.process_command(parse_command(TYPE))
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.brain.journal.unresolved_count(), 1)
+        self.assertEqual((await self.attempt())["status"], "handoff")
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_result_write_failure_keeps_fence(self):
+        with patch.object(self.brain.journal, "mark", side_effect=[True, OSError()]):
+            self.assertEqual((await self.attempt(reply=VERIFIED))["status"], "handoff")
+        self.restart()
+        self.assertEqual((await self.attempt())["status"], "handoff")
+        self.assertEqual(len(self.writes), 1)
+
+    async def test_unique_ids_and_definitive_outcomes(self):
+        await self.attempt(reply=dict(ok=False, verified=False, dispatch_certainty="not_sent"))
+        self.restart()
+        self.assertTrue((await self.attempt(reply=VERIFIED))["ok"])
+        self.assertEqual(len(set(self.writes)), 2)
+        self.assertEqual([r.status for r in self.brain.journal.recent()],
+                         [JournalStatus.VERIFIED, JournalStatus.NOT_SENT])
+        self.assertFalse(self.brain.journal.unresolved())
+
+    async def test_late_native_readback_is_bound_and_one_shot(self):
+        await self.attempt()
+        self.restart()
+        socket = Socket()
+        handler = asyncio.create_task(self.brain.handle_connection(socket))
+        nonce = secrets.token_hex()
+        hello = dict(mode="drive", drive_consent=True, owner_nonce=nonce,
+                     owner_proof=make_owner_proof(self.brain.owner_token, nonce))
+        socket.inbox.put_nowait(Envelope("session.create", hello).to_json())
+        try:
+            sid = (await asyncio.wait_for(socket.sent.get(), 1)).session
+            data = dict(cmd_id=self.writes[0], target_app=TEXT, scope_id="private scope",
+                        window_id=700, editor_ref=1, verified=True)
+
+            async def readback(**changes):
+                socket.inbox.put_nowait(Envelope("action.readback", {**data, **changes}, session=sid).to_json())
+                return (await asyncio.wait_for(socket.sent.get(), 1)).type
+
+            for change in (dict(scope_id="new"), dict(window_id=701), dict(editor_ref=True),
+                           dict(target_app="com.apple.Notes"), dict(value="disposable paragraph")):
+                self.assertEqual(await readback(**change), "error")
+            self.assertEqual(self.brain.journal.unresolved_count(), 1)
+            self.assertEqual(await readback(), "action.readback.ack")
+            self.assertEqual(await readback(), "error")
+            self.assertTrue(self.brain.sessions[sid].stopped)
+            self.assertEqual(self.brain.journal.recent()[0].status, JournalStatus.VERIFIED)
+            self.assertTrue(socket.sent.empty())
+            self.assertEqual(len(self.writes), 1)
+        finally:
+            socket.inbox.put_nowait(None)
+            await asyncio.wait_for(handler, 1)
+
+    async def test_missing_comparison_key_cannot_hide_unresolved_writes(self):
+        await self.attempt()
+        self.brain.journal.close()
+        Path(f"{self.path}.key").unlink()
+        with self.assertRaises(PermissionError):
+            self.restart()
+
+    async def test_other_connection_sees_fence_before_delivery(self):
+        peer = CanopyBrainServer(owner_token=secrets.token_hex(), journal_db=self.path,
+                                 providers=[ProviderSpec("ollama", "fixture")])
+        self.addCleanup(peer.journal.close)
+        session = connect(self.brain, TEXT, self.writes)
+
+        async def send(raw):
+            self.assertEqual(peer.journal.unresolved()[0].status, JournalStatus.DISPATCHED)
+            other = connect(peer, TEXT, self.writes)
+            self.assertEqual((await other.process_command(parse_command(TYPE)))["status"], "handoff")
+            raise ConnectionResetError()
+
+        session.desktop.send = send
+        await session.process_command(parse_command(TYPE))
+        self.assertFalse(self.writes)
+
+
+class AppLaunch(unittest.TestCase):
+    def test_authenticated_serve_reopens_journal_without_checkpoint_option(self):
+        import os
+        from canopy_brain.cli import main
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+
+        def launch():
+            with (patch.dict(os.environ, HOME=root, CANOPY_OWNER_TOKEN=secrets.token_hex()),
+                  patch.object(CanopyBrainServer, "serve_forever", autospec=True) as serve):
+                self.assertEqual(main(["serve"]), 0)
+                return serve.call_args.args[0].journal
+
+        journal = launch()
+        journal.record_intent(session_id="s", permit_id="p", command_kind="type", target_app=TEXT)
+        journal.close()
+        reopened = launch()
+        self.addCleanup(reopened.close)
+        self.assertTrue(reopened.db_path.is_relative_to(root))
+        self.assertEqual(reopened.unresolved_count(), 1)

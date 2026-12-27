@@ -75,9 +75,10 @@ from .protocol import (
 from .providers import (BudgetExceededError, BudgetGuard, ImageRouteError, ProviderSpec, compute_route_digest,
                         validate_subscription_chain)
 from .recovery import requested_by_user, observed_directives, screen_directives, SHARING_NEEDED, PRIVATE_WINDOW, private_window, prompt_chars, _LiveTurn, run_live_plan, challenge_visible, describe, sent_summary, user_handoff
-from .recovery import local_question, planner_answer
+from .recovery import local_question, planner_answer, reconcile_readback
 from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
+from .storage.journal import ActionJournal, JournalStatus, UnresolvedWrite
 from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
 from .task_progress import fingerprint, target_context
 from .streaming_risk import escalate
@@ -182,6 +183,7 @@ class PendingEffect:
     interrupted: bool = False
     snapshot_matched: bool = False
     confirmed: bool = False
+    journal_id: str | None = None
 
     def matches_readback(self, data: dict) -> bool:
         """One native read-only check after revocation, independent of action.result."""
@@ -316,6 +318,7 @@ class BrainSession:
         self.tracked_observations = False
         self.voice_v1 = False
         self.pending_effect: PendingEffect | None = None
+        self.journal: ActionJournal | None = None
 
         specs = providers or []
         self.egress = egress if egress is not None else EgressPolicy(local_only_mode=local_only)
@@ -371,6 +374,7 @@ class BrainSession:
         self.undo_stack: list[UndoEntry] = []
         self.review: PendingReview | None = None
         self.review_timeout = 30.0
+        self._cmd_prefix = uuid.uuid4().hex
         self._cmd_counter = 0
 
     @property
@@ -543,7 +547,7 @@ class BrainSession:
 
     def next_cmd_id(self) -> str:
         self._cmd_counter += 1
-        return f"{self._cmd_counter:04d}"
+        return f"{self._cmd_prefix}-{self._cmd_counter:04d}"
 
     def route_digest(self, *, stt_backend: str = "local", legacy_placeholder: bool = False) -> str:
         base = compute_route_digest(
@@ -1111,7 +1115,7 @@ class BrainSession:
         scroll_target, scroll_scope = self._scroll_target(), self.scope_id
         if not cmd.is_read_only:
             self.scroll_memory = ScrollFollowupMemory()
-        pending_id = f"{self._cmd_counter + 1:04d}"
+        pending_id = f"{self._cmd_prefix}-{self._cmd_counter + 1:04d}"
         trace = self._make_trace(
             cmd_id=pending_id,
             provider_name=provider_name,
@@ -1455,10 +1459,34 @@ class BrainSession:
         )
         mutation = not cmd.is_read_only
         if mutation:
-            editor = editor_for(self, cmd) if self.voice_v1 else None
+            editor = editor_for(self, cmd)
+            journal_id = None
+            if self.journal:
+                # Persist both boundaries before handing anything to the transport.
+                # An intent alone is also a fence after a hard crash.
+                window = self.observed_window_id
+                binding_ref = None
+                if editor and not editor.ambiguous and self.scope_id:
+                    binding_ref = (self.scope_id, f"{window}:{editor.ref}")
+                try:
+                    journal_id = self.journal.record_intent(
+                        session_id=self.session_id, permit_id=permit.permit_id, action_id=cmd_id,
+                        command_kind=cmd.kind.value, target_app=target, window=binding_ref,
+                        live_task=task.text if task else cmd.fingerprint, live_input=cmd.fingerprint,
+                        surface=window,
+                    )
+                    if not self.journal.mark(journal_id, JournalStatus.DISPATCHED):
+                        raise ValueError("Dispatch reservation revoked")
+                except UnresolvedWrite:
+                    record_outcome(cmd_id, False, failed_reason="handoff")
+                    return dict(ok=False, status="handoff",
+                                reason="An earlier action may have happened. Please check the original app.")
+                except (OSError, sqlite3.Error, ValueError):
+                    record_outcome(cmd_id, False, failed_reason="blocked")
+                    return dict(ok=False, status="blocked", reason="I couldn’t save the action. Nothing was sent.")
             self.pending_effect = PendingEffect(
                 cmd_id, revision, target, self.observed_window_id, self.scope_id,
-                replace(editor, value_preview=None) if editor else None, cmd.kind,
+                replace(editor, value_preview=None) if editor else None, cmd.kind, journal_id=journal_id,
             )
         watch = None
         if (mutation and task and self.action_vision_enabled and self.vision and self.latest_frame_jpeg
@@ -1469,7 +1497,9 @@ class BrainSession:
             watch = self.action_vision = ActionVision(self, cmd_id, cmd.kind.value, task)
         try:
             result = await self.desktop.execute(command, permit.to_dict())
-        except asyncio.CancelledError:
+        except BaseException:
+            if mutation:
+                self._record_effect(JournalStatus.UNCERTAIN)
             # Background target loss revokes the scroll's old surface. A
             # separate app can take a fresh scroll request.
             if (first_party_navigation and not self.voice_v1 and cmd.kind == CommandKind.SCROLL
@@ -1516,15 +1546,43 @@ class BrainSession:
             or self.active_app != (destination or target)
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
+        effect = self.pending_effect
+        target_bound = (cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET, CommandKind.CANVAS)
+                        or (cmd.kind == CommandKind.MAIL and cmd.args.get("operation") == "archive"))
+        if (target_bound and effect and result["ok"] and certainty == "observed_effect"
+                and (self.observation_invalidated.is_set() or self.capture_held or self.scope_revoked
+                     or (effect.window is not None and effect.window != self.observed_window_id)
+                     or (effect.scope and effect.scope != self.scope_id))):
+            result = dict(ok=False, status="stale", reason="The target changed. Please check the original window.")
+            certainty = "possibly_sent"
         acknowledged_navigation = first_party_navigation and not self.voice_v1 and not delivery_unknown
         # The Mac settles an accepted general step itself. It proves nothing about
         # the goal, and planning continues only from a fresh observation.
-        if mutation and (partial or certainty in ("not_sent", "dispatched") or acknowledged_navigation or
-                         (independently_verified_drop and result["ok"]) or (
-                not defer_document_receipt and result["ok"]
-                and result["status"] == "verified" and certainty == "observed_effect"
-                and (not (self.voice_v1 or self.tracked_observations) or self.observation_id == revision + 1))):
-            self.pending_effect = None
+        verified = (result["ok"] and result["status"] == "verified" and certainty == "observed_effect"
+                    and (independently_verified_drop or not (self.voice_v1 or self.tracked_observations)
+                         or self.observation_id == revision + 1))
+        if mutation:
+            outcome = JournalStatus.UNCERTAIN
+            if certainty == "not_sent" and not partial:
+                outcome = JournalStatus.NOT_SENT
+            elif verified and not defer_document_receipt and not partial:
+                outcome = JournalStatus.VERIFIED
+            accepted = (certainty == "dispatched" and result["ok"] and not partial
+                        and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET, CommandKind.CANVAS, CommandKind.MAIL))
+            # A correlated response to first-party navigation or a partial
+            # placement preserves the existing checked in-session Undo path.
+            # A timeout or transport loss never qualifies.
+            reason = "unknown_effect"
+            if partial or acknowledged_navigation:
+                reason = "navigation_reply"
+            elif accepted:
+                reason = "accepted"
+            if not self._record_effect(outcome, reason=reason):
+                result = dict(ok=False, status="handoff", reason="I couldn’t save the result. Please check the app.")
+                certainty = "possibly_sent"
+            elif (partial or certainty in ("not_sent", "dispatched") or acknowledged_navigation
+                  or outcome == JournalStatus.VERIFIED):
+                self.pending_effect = None
         record_outcome(cmd_id, result["ok"], failed_reason=(None if result["ok"] else result.get("status")))
         if partial or result["status"] == "verified":
             if undoing:
@@ -1556,12 +1614,26 @@ class BrainSession:
             self.last_app = APP_NAMES[destination]
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
 
+    def _record_effect(self, outcome: JournalStatus, *, reconcile: bool = False, reason: str = "unknown_effect") -> bool:
+        effect = self.pending_effect
+        if not self.journal or not effect or not effect.journal_id:
+            return True
+        try:
+            if reconcile:
+                return self.journal.reconcile(effect.journal_id, outcome)
+            return self.journal.mark(effect.journal_id, outcome,
+                                     reason=reason if outcome == JournalStatus.UNCERTAIN else outcome.value)
+        except (OSError, sqlite3.Error, ValueError):
+            return False
+
     def settle_document_effect(self, cmd_id: str | None) -> bool:
         """Release the write fence after the live planner verifies the document receipt."""
         effect = self.pending_effect
         if (not effect or effect.command_id != cmd_id or effect.interrupted or self.stopped
                 or effect.kind not in (CommandKind.NEW_DOCUMENT, CommandKind.TYPE, CommandKind.AX_SET)
                 or self.observation_id != effect.revision + 1 or self.observation_invalidated.is_set()):
+            return False
+        if not self._record_effect(JournalStatus.VERIFIED, reconcile=True):
             return False
         self.pending_effect = None
         return True
@@ -2172,6 +2244,7 @@ class CanopyBrainServer:
         decider_backend: str | DecisionConfig = "local",
         owner_token: str | None = None,
         checkpoint_db: Path | None = None,
+        journal_db: Path | None = None,
         action_timeout: float = 12.0,
         max_cost_usd: float = 2.00,
         max_tokens: int = 500_000,
@@ -2218,6 +2291,7 @@ class CanopyBrainServer:
                     or any(c.isspace() for c in owner_token)):
                 raise ValueError("Durable checkpoints require an authenticated loopback server")
             self.checkpoints = CheckpointStore(checkpoint_db, owner_token)
+        self.journal = ActionJournal(journal_db or checkpoint_db or Path(":memory:"))
         # The default remains memory-only. Never maintain a second copy of a durable grant.
         self.paused: dict[str, tuple[asyncio.TimerHandle, tuple]] = {}
         self.subscription_allow_cloud = subscription_allow_cloud
@@ -2368,6 +2442,7 @@ class CanopyBrainServer:
             subscription_allow_fallback=self.subscription_allow_fallback,
             subscription_provider_billing=self.subscription_provider_billing,
         )
+        session.journal = self.journal
         session.mic_authorized = data.get("mic_authorized") is True
         session.screen_authorized = data.get("screen_authorized") is True
         session.live_provider = self.live_provider
@@ -2936,7 +3011,8 @@ class CanopyBrainServer:
                 await voice_error("Complete human verification, then repeat your request.")
                 return
             if valid and session.pending_effect:
-                if session.pending_effect.observed(session):
+                if (session.pending_effect.observed(session)
+                        and session._record_effect(JournalStatus.VERIFIED, reconcile=True)):
                     session.pending_effect = None
                     await voice_error("The Mac confirmed the previous edit. No new action was sent.")
                 else:
@@ -3051,7 +3127,8 @@ class CanopyBrainServer:
                         pass
                     if session.stopped:
                         return
-                    if unsent.is_set() and session.pending_effect is effect:
+                    if (unsent.is_set() and session.pending_effect is effect
+                            and session._record_effect(JournalStatus.NOT_SENT, reconcile=True)):
                         session.pending_effect = None
                 token = None
                 if (pending and task and task.status == "stopped" and task.resumable
@@ -3703,8 +3780,13 @@ class CanopyBrainServer:
                     await interrupt()
                 elif env.type == "action.readback":
                     effect = session.pending_effect
-                    if (session.voice_v1 and env.session == session.session_id
-                            and effect and effect.matches_readback(env.data)):
+                    if (self.owner_token and env.session == session.session_id and not effect
+                            and (not worker or worker.done()) and reconcile_readback(session, env.data)):
+                        await shutdown("readback")
+                        await emit("action.readback.ack", env.data)
+                    elif (session.voice_v1 and env.session == session.session_id
+                            and effect and effect.matches_readback(env.data)
+                            and session._record_effect(JournalStatus.VERIFIED, reconcile=True)):
                         # Speech onset can interrupt an edit before the replacement
                         # utterance ends. Retire capture and any queued replacement
                         # before echoing the strictly validated, value-free binding.
