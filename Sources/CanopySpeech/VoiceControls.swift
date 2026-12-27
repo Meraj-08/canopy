@@ -85,7 +85,10 @@ package enum VoiceMeter {
 }
 
 private final class StreamingMicrophone: Sendable {
-    private let meter = OSAllocatedUnfairLock(initialState: (elapsed: TimeInterval.zero, rms: Float.zero))
+    private let meter = OSAllocatedUnfairLock(initialState: (elapsed: TimeInterval.zero, rms: Float.zero, origin: TimeInterval?.none))
+
+    var origin: TimeInterval? { meter.withLock { $0.origin } }
+    func invalidateOrigin() { meter.withLock { $0.origin = nil } }
 
     var elapsed: TimeInterval { meter.withLock { $0.elapsed } }
     func takeLevel() -> Float {
@@ -97,18 +100,20 @@ private final class StreamingMicrophone: Sendable {
     }
 
     func tap(for request: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNodeTapBlock {
-        { [self] buffer, _ in
+        { [self] buffer, time in
             request.append(buffer)
-            self.recordMetrics(buffer)
+            self.recordMetrics(buffer, time)
         }
     }
 
     func fileTap(converter: AVAudioConverter, outputFormat: AVAudioFormat, file: AVAudioFile) -> AVAudioNodeTapBlock {
-        { [self] buffer, _ in
-            self.recordMetrics(buffer)
+        { [self] buffer, time in
+            self.recordMetrics(buffer, time)
             let ratio = outputFormat.sampleRate / max(1, buffer.format.sampleRate)
             let frameCapacity = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up)) + 16))
-            guard let converted = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frameCapacity) else { return }
+            guard let converted = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frameCapacity) else {
+                return self.invalidateOrigin()
+            }
             var supplied = false
             var conversionError: NSError?
             let status = converter.convert(to: converted, error: &conversionError) { _, outStatus in
@@ -120,18 +125,29 @@ private final class StreamingMicrophone: Sendable {
                 outStatus.pointee = .haveData
                 return buffer
             }
-            guard status != .error, conversionError == nil, converted.frameLength > 0 else { return }
-            try? file.write(from: converted)
+            guard status != .error, conversionError == nil, converted.frameLength > 0 else { return self.invalidateOrigin() }
+            // Preserve the 30-second WAV cap even if the main actor is delayed.
+            let remaining = AVAudioFramePosition(outputFormat.sampleRate * 30) - file.framePosition
+            guard remaining > 0 else { return }
+            converted.frameLength = min(converted.frameLength, AVAudioFrameCount(remaining))
+            do { try file.write(from: converted) } catch { self.invalidateOrigin() }
         }
     }
 
-    private func recordMetrics(_ buffer: AVAudioPCMBuffer) {
+    private func recordMetrics(_ buffer: AVAudioPCMBuffer, _ time: AVAudioTime) {
         let duration = Double(buffer.frameLength) / max(1, buffer.format.sampleRate)
         var rms: Float = 0
         if let data = buffer.floatChannelData, buffer.frameLength > 0 {
             vDSP_rmsqv(data[0], vDSP_Stride(buffer.stride), &rms, vDSP_Length(buffer.frameLength))
         }
         meter.withLock { [rms] in
+            let host = time.isHostTimeValid ? AVAudioTime.seconds(forHostTime: time.hostTime) : nil
+            let meterElapsed = $0.elapsed
+            if meterElapsed == 0 {
+                $0.origin = host
+            } else if let origin = $0.origin, host.map({ abs($0 - origin - meterElapsed) > 0.03 }) ?? true {
+                $0.origin = nil
+            }
             $0.elapsed += duration
             $0.rms = max($0.rms, rms)
         }
@@ -272,7 +288,7 @@ package enum WhisperPartialPreview {
         audioPath: String,
         outputPrefix: String
     ) -> [String] {
-        ["-m", modelPath, "-l", languageCode, "-f", audioPath, "-otxt", "-of", outputPrefix, "-nt", "-np"]
+        ["-m", modelPath, "-l", languageCode, "-f", audioPath, "-otxt", "-of", outputPrefix, "-oj", "-np"]
     }
 
     /// Copies an in-progress 16 kHz PCM16 WAV file and patches RIFF/data sizes so whisper-cli can read it.
@@ -358,7 +374,24 @@ package final class VoiceSession: ObservableObject {
     package var isActive: Bool { state.phase != .idle }
     var holdingToTalk: Bool { pressToken != nil }
     private let inputDevice = VoiceInputDeviceMonitor()
-    private var recorder: AVAudioRecorder?
+    private var take: VoiceTake?
+    private var sampling: Task<Void, Never>?
+    /// Non-nil only inside the synchronous, reviewed draft callback.
+    package private(set) var deliveringTake: VoiceTake?
+
+    private func beginSampling(_ token: UUID) {
+        take = VoiceTake(id: token)
+        sampling = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.state.id == token, self.state.phase == .recording else { return }
+                guard self.validContext?() == true else { return }
+                let pointer = VoicePointer.current()
+                self.take?.sample(pointer, at: AVAudioTime.seconds(forHostTime: mach_absolute_time()))
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+        }
+    }
+
     private var engine: AVAudioEngine?
     private var streamingMicrophone: StreamingMicrophone?
     private var recordingFile: AVAudioFile?
@@ -400,8 +433,9 @@ package final class VoiceSession: ObservableObject {
         inputDevice.stop()
         continuity = nil
         requiresWake = false
-        recorder?.stop()
-        recorder = nil
+        take = nil
+        sampling?.cancel()
+        sampling = nil
         stopStreamingCapture()
         recognition?.cancel()
         recognition = nil
@@ -418,7 +452,7 @@ package final class VoiceSession: ObservableObject {
 
     /// Updates the read-only live preview while speaking. Never delivers or runs an action.
     /// Clears immediately when final text arrives or on Stop.
-    package func applyPartialTranscript(_ text: String, token: UUID, isFinal: Bool) {
+    package func applyPartialTranscript(_ text: String, token: UUID, isFinal: Bool, segments: [VoiceSegment] = []) {
         guard state.id == token else { return }
         if isFinal {
             liveTranscript = ""
@@ -430,6 +464,10 @@ package final class VoiceSession: ObservableObject {
             return
         }
         if let stabilized = WhisperPartialPreview.stabilize(previous: liveTranscript, candidate: text) {
+            if state.phase == .recording {
+                let aligned = stabilized == WhisperPartialPreview.normalize(text)
+                take?.revise(stabilized, origin: streamingMicrophone?.origin, segments: aligned ? segments : [])
+            }
             liveTranscript = stabilized
         }
     }
@@ -563,20 +601,10 @@ package final class VoiceSession: ObservableObject {
                                                         attributes: [.posixPermissions: 0o700])
                 directory = dir
                 let fileURL = dir.appendingPathComponent("command.wav")
-                if let selectedDeviceID {
-                    try beginWhisperEngineRecording(to: fileURL, deviceID: selectedDeviceID)
-                } else {
-                    let recorder = try AVAudioRecorder(url: fileURL, settings: [
-                        AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000,
-                        AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
-                        AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
-                    ])
-                    self.recorder = recorder
-                    recorder.isMeteringEnabled = true
-                    guard recorder.record(forDuration: 30) else { return fail("Could not start the microphone.") }
-                }
+                try beginWhisperEngineRecording(to: fileURL, deviceID: selectedDeviceID)
             }
             guard state.advance(token) else { return fail("Could not start the microphone.") }
+            beginSampling(token)
             continuity = MicrophoneContinuity(startedAt: ProcessInfo.processInfo.systemUptime)
             if recognizer == nil, let whisper = route.helper, let model = route.model,
                let directory, let audio {
@@ -599,13 +627,7 @@ package final class VoiceSession: ObservableObject {
                     guard self.microphoneIsContinuous() else {
                         return self.fail("Microphone interrupted. Record again or type your request.")
                     }
-                    let rms: Float
-                    if let recorder = self.recorder {
-                        recorder.updateMeters()
-                        rms = pow(10, recorder.averagePower(forChannel: 0) / 20)
-                    } else {
-                        rms = self.streamingMicrophone?.takeLevel() ?? 0
-                    }
+                    let rms = self.streamingMicrophone?.takeLevel() ?? 0
                     let active = VoiceMeter.detectsSound(rms: rms, previouslyActive: self.hasSound)
                     if active != self.hasSound { self.hasSound = active }
                 }
@@ -623,9 +645,9 @@ package final class VoiceSession: ObservableObject {
         let message: String
     }
 
-    private func beginWhisperEngineRecording(to url: URL, deviceID: AudioDeviceID) throws {
+    private func beginWhisperEngineRecording(to url: URL, deviceID: AudioDeviceID?) throws {
         let engine = AVAudioEngine()
-        guard VoiceInputDeviceMonitor.bindInputDevice(deviceID, to: engine) else {
+        if let deviceID, !VoiceInputDeviceMonitor.bindInputDevice(deviceID, to: engine) {
             throw MicrophoneBindingError(message: VoiceInputDeviceMonitor.bindingFailedMessage)
         }
         let input = engine.inputNode
@@ -692,6 +714,9 @@ package final class VoiceSession: ObservableObject {
         recognition = recognizer.recognitionTask(with: request) { @Sendable [weak self] result, error in
             let failed = error != nil
             let text = failed ? nil : result?.bestTranscription.formattedString
+            let segments = result?.bestTranscription.segments.map {
+                VoiceSegment(text: $0.substring, start: $0.timestamp, end: $0.timestamp + $0.duration)
+            } ?? []
             if let text, SpokenInterrupt.matches(text, isFinal: result?.isFinal == true) {
                 Task { @MainActor in
                     if self?.state.id == token { self?.stop() }
@@ -702,14 +727,14 @@ package final class VoiceSession: ObservableObject {
                     if failed {
                         self.fail("Speech recognition failed. Try again or type your request.")
                     } else if self.state.phase == .transcribing {
-                        self.complete(token, text)
+                        self.complete(token, text, segments)
                     } else {
                         self.fail("Speech recognition ended early. Record again or type your request.")
                     }
                 }
             } else if let text {
                 Task { @MainActor in
-                    self?.applyPartialTranscript(text, token: token, isFinal: false)
+                    self?.applyPartialTranscript(text, token: token, isFinal: false, segments: segments)
                 }
             }
         }
@@ -721,6 +746,7 @@ package final class VoiceSession: ObservableObject {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
         }
+        take?.revise("", origin: streamingMicrophone?.origin, segments: [])
         engine = nil
         streamingMicrophone = nil
         recordingFile = nil
@@ -749,11 +775,13 @@ package final class VoiceSession: ObservableObject {
                 let snapshotURL = directory.appendingPathComponent("partial.wav")
                 let outputPrefix = directory.appendingPathComponent("partial")
                 let outputTxt = outputPrefix.appendingPathExtension("txt")
+                let outputJSON = outputPrefix.appendingPathExtension("json")
                 guard let pcmBytes = WhisperPartialPreview.snapshotWav(from: audio, to: snapshotURL),
                       WhisperPartialPreview.shouldRunWindow(byteCount: pcmBytes, lastByteCount: lastBytes)
                 else { continue }
                 lastBytes = pcmBytes
                 try? FileManager.default.removeItem(at: outputTxt)
+                try? FileManager.default.removeItem(at: outputJSON)
                 let process = Process()
                 process.executableURL = whisper
                 process.arguments = WhisperPartialPreview.runArguments(
@@ -772,13 +800,15 @@ package final class VoiceSession: ObservableObject {
                     let text = proc.terminationStatus == 0
                         ? try? String(contentsOf: outputTxt, encoding: .utf8)
                         : nil
+                    let segments = (try? Data(contentsOf: outputJSON)).map(VoiceSegment.whisper) ?? []
+                    try? FileManager.default.removeItem(at: outputJSON)
                     try? FileManager.default.removeItem(at: snapshotURL)
                     try? FileManager.default.removeItem(at: outputTxt)
                     Task { @MainActor in
                         guard let self, self.state.id == token else { return }
                         if self.partialWorker === proc { self.partialWorker = nil }
                         if let text {
-                            self.applyPartialTranscript(text, token: token, isFinal: false)
+                            self.applyPartialTranscript(text, token: token, isFinal: false, segments: segments)
                         }
                     }
                 }
@@ -795,8 +825,8 @@ package final class VoiceSession: ObservableObject {
     }
 
     private func microphoneIsContinuous() -> Bool {
-        let recording = recorder?.isRecording ?? engine?.isRunning ?? false
-        let position = recorder?.currentTime ?? streamingMicrophone?.elapsed ?? 0
+        let recording = engine?.isRunning ?? false
+        let position = streamingMicrophone?.elapsed ?? 0
         return continuity?.isContinuous(recording: recording, position: position,
                                         now: ProcessInfo.processInfo.systemUptime) == true
     }
@@ -816,8 +846,8 @@ package final class VoiceSession: ObservableObject {
         microphoneCheck?.cancel()
         microphoneCheck = nil
         continuity = nil
-        recorder?.stop()
-        recorder = nil
+        sampling?.cancel()
+        sampling = nil
         timeout?.cancel()
         partialLoop?.cancel()
         partialLoop = nil
@@ -850,14 +880,16 @@ package final class VoiceSession: ObservableObject {
             process.terminationHandler = { [weak self] process in
                 let text = process.terminationStatus == 0
                     ? try? String(contentsOf: output.appendingPathExtension("txt"), encoding: .utf8) : nil
-                Task { @MainActor in self?.complete(token, text) }
+                let json = output.appendingPathExtension("json")
+                let segments = (try? Data(contentsOf: json)).map(VoiceSegment.whisper) ?? []
+                Task { @MainActor in self?.complete(token, text, segments) }
             }
             worker = process
             do { try process.run() } catch { fail("Could not launch whisper-cli.") }
         } else { fail("Local transcription is unavailable.") }
     }
 
-    private func complete(_ token: UUID, _ text: String?) {
+    private func complete(_ token: UUID, _ text: String?, _ segments: [VoiceSegment]) {
         guard state.id == token, state.phase == .transcribing else { return }
         guard current, inputDevice.isCurrent else { return stop() }
         guard let text else { return fail("Speech recognition failed. Try again or type your request.") }
@@ -871,7 +903,11 @@ package final class VoiceSession: ObservableObject {
         case .draft(let request):
             guard let command = state.finish(token, final: request) else { return }
             let callback = deliver
+            var final = take
+            final?.revise(command, origin: take?.origin, segments: segments)
             cancel("Review the written transcript before submitting.", activity: .readyForReview)
+            deliveringTake = final
+            defer { deliveringTake = nil }
             callback?(command)
         }
     }

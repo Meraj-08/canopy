@@ -390,7 +390,7 @@ struct CanopyHUD: View {
                     fieldFocused = false
                     liveSession.workspaceRecording = false
                 }, canRecord: { liveSession.canRecord }, keepTyping: {}, onCommand: { text in
-                    liveSession.draft.reviewShortcut(text)
+                    liveSession.draft.reviewShortcut(text, take: voice.deliveringTake)
                 })
             }
             if liveSession.voiceDraftReview.stage == .available {
