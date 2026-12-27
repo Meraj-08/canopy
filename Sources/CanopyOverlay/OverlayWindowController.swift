@@ -259,10 +259,6 @@ public final class OverlayWindowController {
 
     @Published package private(set) var conversationTargetFrame: CGRect?
 
-    package func conversationTargetFrame(fallbackAXFrame: CGRect?, primaryTop: CGFloat?) -> CGRect? {
-        conversationTargetFrame ?? OverlayPlacement.cocoaFrame(fallbackAXFrame, primaryTop: primaryTop)
-    }
-
     private var monitor: Task<Void, Never>?
     private let schedule: (@escaping @MainActor () -> Void, @escaping @MainActor () -> Void) -> Task<Void, Never>
     private let target: () -> (identity: UUID, frame: CGRect)?

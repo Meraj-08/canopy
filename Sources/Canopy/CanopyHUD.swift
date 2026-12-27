@@ -35,6 +35,7 @@ struct CanopyHUD: View {
     let maximumExpandedSize: CGSize
     let maximumCompactBubbleSize: CGSize?
     let openHistory: (() -> Void)?
+    let compactReplyGeometryChanged: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -57,7 +58,8 @@ struct CanopyHUD: View {
          openSetup: @escaping () -> Void = {},
          maximumExpandedSize: CGSize = CGSize(width: 446, height: 600),
          maximumCompactBubbleSize: CGSize? = CGSize(width: 328, height: 146),
-         openHistory: (() -> Void)? = nil) {
+         openHistory: (() -> Void)? = nil,
+         compactReplyGeometryChanged: @escaping () -> Void = {}) {
         self.liveSession = liveSession
         _expanded = expanded
         self.openWorkspace = openWorkspace
@@ -72,6 +74,7 @@ struct CanopyHUD: View {
         self.pipWatch = liveSession.pipWatch
         self.voice = liveSession.reviewedVoice
         self.openHistory = openHistory
+        self.compactReplyGeometryChanged = compactReplyGeometryChanged
     }
 
     /// The command panel's width, and no wider, so a voice caption or status wraps inside it.
@@ -178,9 +181,9 @@ struct CanopyHUD: View {
     }
 
     private var hudLayout: some View {
-        let bubble = expanded || maximumCompactBubbleSize == nil ? nil
-            : liveSession.compactConversationBubble(dismissed: editor.dismissedReply)
-        let bubbleSize = bubble == nil ? nil : maximumCompactBubbleSize
+        let reply = expanded ? nil : liveSession.compactConversationBubble(dismissed: editor.dismissedReply)
+        let replyID = reply?.id
+        let bubbleSize = reply == nil ? nil : maximumCompactBubbleSize
         return VStack(spacing: expanded ? 5 : 2) {
             cloudButton
                 .contextMenu { Button("Open Setup…", action: openSetup) }
@@ -231,10 +234,12 @@ struct CanopyHUD: View {
                 }
             }
             if !expanded {
-                if let bubble, let bubbleSize {
-                    ConversationBubble(text: bubble.text, maximumSize: bubbleSize, isStreaming: bubble.isStreaming,
-                                       open: { expanded = true }, dismiss: { editor.dismissedReply = bubble.id })
-                        .id(bubble.id)
+                if let reply, let bubbleSize {
+                    ConversationBubble(text: reply.text, maximumSize: bubbleSize, isStreaming: reply.isStreaming,
+                                       open: { expanded = true }, dismiss: { editor.dismissedReply = reply.id })
+                        .id(reply.id)
+                } else if let reply, !reply.isStreaming {
+                    detailPill("Reply ready", icon: "text.bubble")
                 }
                 watchPanel
                     .frame(maxWidth: 340)
@@ -242,6 +247,16 @@ struct CanopyHUD: View {
             }
         }
         .fixedSize()
+        .task(id: replyID) {
+            if replyID != nil, liveSession.activeMode != .guide, liveSession.boundTarget != nil {
+                await ConversationBubbleTargetTracking.watch(
+                    read: { liveSession.conversationBubbleTargetAXFrame },
+                    changed: compactReplyGeometryChanged
+                )
+            } else {
+                compactReplyGeometryChanged()
+            }
+        }
     }
 
     private var showsComposerExit: Bool {

@@ -293,7 +293,8 @@ final class AssistantPanelController: NSObject, ObservableObject {
         }, openHistory: { [weak self] in
             self?.setExpanded(false)
             self?.openHistory()
-        }, openSetup: openSetup, openSettings: openSettings, hideAssistant: { [weak self] in self?.hide() })
+        }, openSetup: openSetup, openSettings: openSettings, hideAssistant: { [weak self] in self?.hide() },
+           compactReplyGeometryChanged: { [weak self] in self?.scheduleLayout() })
     }
 
     @objc private func displaysChanged(_ notification: Notification) {
@@ -336,15 +337,14 @@ final class AssistantPanelController: NSObject, ObservableObject {
             display: screen.frame, visible: screen.visibleFrame, safeTopInset: screen.safeAreaInsets.top
         )
         if state.maximumExpandedSize != available { state.maximumExpandedSize = available }
-        let bubblePlacement = compactBubblePlacement(on: screen)
+        let reply = expanded ? nil : liveSession.compactConversationBubble(dismissed: state.editor.dismissedReply)
+        let bubblePlacement = reply == nil ? nil : compactBubblePlacement(on: screen)
         let bubbleSize = bubblePlacement?.bubbleSize
         if state.maximumCompactBubbleSize != bubbleSize { state.maximumCompactBubbleSize = bubbleSize }
         host.layoutSubtreeIfNeeded()
         let size = host.fittingSize
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
-        let showsBubble = bubblePlacement != nil &&
-            liveSession.compactConversationBubble(dismissed: state.editor.dismissedReply) != nil
-        let bubbleFrame = showsBubble ? bubblePlacement?.panelFrame(size: size) : nil
+        let bubbleFrame = bubblePlacement?.panelFrame(size: size)
         let frame = bubbleFrame ?? AssistantPlacement.frame(
             size: size, display: screen.frame, visible: screen.visibleFrame,
             safeTopInset: screen.safeAreaInsets.top
@@ -374,10 +374,14 @@ final class AssistantPanelController: NSObject, ObservableObject {
     }
 
     private func compactBubblePlacement(on screen: NSScreen) -> ConversationBubblePlacement? {
-        guard !expanded else { return nil }
-        let target = liveSession.overlayController.conversationTargetFrame(
-            fallbackAXFrame: liveSession.conversationBubbleBoundFrame, primaryTop: NSScreen.screens.first?.frame.maxY
-        )
+        let target: CGRect?
+        if liveSession.activeMode == .guide || liveSession.boundTarget == nil {
+            target = liveSession.overlayController.conversationTargetFrame
+        } else {
+            target = ConversationBubblePlacement.appKitTargetFrame(
+                liveSession.conversationBubbleTargetAXFrame, primaryTop: NSScreen.screens.first?.frame.maxY
+            )
+        }
         return ConversationBubblePlacement.resolve(display: screen.frame, visible: screen.visibleFrame,
                                                    safeTopInset: screen.safeAreaInsets.top, target: target)
     }
@@ -416,6 +420,7 @@ private struct AssistantHUDHost: View {
     var openSetup: () -> Void
     var openSettings: () -> Void
     var hideAssistant: () -> Void
+    var compactReplyGeometryChanged: () -> Void
 
     var body: some View {
         // Swift 6.1 crashes in IRGen when the isolated setter is passed directly.
@@ -424,7 +429,8 @@ private struct AssistantHUDHost: View {
         ), openWorkspace: openWorkspace, openSettings: openSettings, editor: state.editor,
            hideAssistant: hideAssistant, openSetup: openSetup,
            maximumExpandedSize: state.maximumExpandedSize,
-           maximumCompactBubbleSize: state.maximumCompactBubbleSize, openHistory: openHistory)
+           maximumCompactBubbleSize: state.maximumCompactBubbleSize, openHistory: openHistory,
+           compactReplyGeometryChanged: compactReplyGeometryChanged)
     }
 }
 

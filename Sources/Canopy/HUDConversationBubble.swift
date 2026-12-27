@@ -32,14 +32,15 @@ extension LiveSessionController {
     var conversationBubbleText: String? {
         if let streamingReply { return streamingReply }
         if let reply = companion.conversationReply { return reply }
-        if case .ended(.reply(let reply)) = taskState { return reply }
+        if case .ended(.reply(let reply)) = taskState, statusLine == reply { return reply }
         return nil
     }
 
     func compactConversationBubble(dismissed: UUID?) -> HUDConversationBubble? {
         guard hudVisible != false, !conversations.isPrivate, pipWatch.screen == nil,
               executor?.hasSensitiveContent != true,
-              let id = activeEntryID, id != dismissed, companion.state != .stopped,
+              let id = activeEntryID, id != dismissed, id != hiddenConversationReplyID,
+              companion.state != .stopped,
               let text = conversationBubbleText,
               currentTurn?.entryID == id || conversations.selectedConversation?.entries.contains(where: {
                   $0.id == id && ($0.status == .completed || $0.status == .preview)
@@ -47,11 +48,11 @@ extension LiveSessionController {
         return HUDConversationBubble(id: id, text: text, isStreaming: streamingReply != nil)
     }
 
-    /// Already observed geometry for modes that do not show the guide layer.
-    var conversationBubbleBoundFrame: CGRect? {
+    /// Recheck the already bound window without refreshing its observation or granting authority.
+    var conversationBubbleTargetAXFrame: CGRect? {
         guard let executor, let boundTarget, guidanceProbeIsCurrent,
               executor.diagnosticObservation(background: activeMode == .background) == boundTarget,
               executor.currentCaptureBinding.isActionable else { return nil }
-        return executor.boundScope?.bounds
+        return executor.overlayTarget(background: activeMode == .background)?.frame
     }
 }

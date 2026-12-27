@@ -87,6 +87,31 @@ struct ConversationBubbleTests {
         controller.refreshTarget()
         #expect(controller.conversationTargetFrame == nil)
     }
+
+    @MainActor
+    @Test func passiveTrackingRelayoutsWhenTheSameWindowMovesResizesOrLeaves() async throws {
+        let display = CGRect(x: 0, y: 0, width: 800, height: 700)
+        let small = CGRect(x: 400, y: 200, width: 300, height: 400)
+        let moved = small.offsetBy(dx: -180, dy: -100)
+        let frames: [CGRect?] = [small, small, moved, display, nil]
+        var reads = 0
+        var placements: [ConversationBubblePlacement?] = []
+        await ConversationBubbleTargetTracking.watch(read: {
+            defer { reads += 1 }
+            return frames[reads]
+        }, changed: {
+            let target = ConversationBubblePlacement.appKitTargetFrame(frames[reads - 1], primaryTop: display.maxY)
+            placements.append(.resolve(display: display, visible: display, safeTopInset: 0, target: target))
+        }, wait: {
+            if reads == frames.count { throw CancellationError() }
+        })
+
+        #expect(reads == frames.count)
+        try #require(placements.count == 4)
+        #expect(placements[0] != nil && placements[1] != nil)
+        #expect(placements[0] != placements[1])
+        #expect(placements[2] == nil && placements[3] != nil)
+    }
 }
 
 @MainActor

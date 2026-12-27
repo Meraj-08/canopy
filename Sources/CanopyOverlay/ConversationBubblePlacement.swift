@@ -15,6 +15,10 @@ package struct ConversationBubblePlacement: Equatable {
         CGSize(width: region.width, height: min(Self.preferredBubbleHeight, region.height - Self.chromeHeight).rounded(.down))
     }
 
+    package static func appKitTargetFrame(_ axFrame: CGRect?, primaryTop: CGFloat?) -> CGRect? {
+        OverlayPlacement.cocoaFrame(axFrame, primaryTop: primaryTop)
+    }
+
     package static func resolve(display: CGRect, visible: CGRect, safeTopInset: CGFloat,
                                 target: CGRect?) -> Self? {
         guard usable(display), usable(visible), safeTopInset.isFinite else { return nil }
