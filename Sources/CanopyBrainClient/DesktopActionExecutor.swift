@@ -678,8 +678,9 @@ public final class DesktopActionExecutor {
         mode: BrainExecutionMode, window: AXUIElement
     ) -> DesktopResult? {
         let stale = applyPinnedStale()
-        let frame = AXTreeCrawler.frameAttribute(element) ?? .zero
-        let boundsChanged = observed != [frame.minX, frame.minY, frame.width, frame.height]
+        let raw = AXTreeCrawler.frameAttribute(element)
+        let frame = raw ?? .zero
+        let boundsChanged = ReferenceCovering.boundsChanged(observed: observed, current: raw, role: role)
         let covered = !hit(element, point: CGPoint(x: frame.midX, y: frame.midY))
         return ReferenceCovering.hold(
             stale: stale, drive: mode == .drive, kind: kind, role: role, frame: frame,
@@ -2028,12 +2029,14 @@ public final class DesktopActionExecutor {
             guard let encoded = AXValueCreate(.cfRange, &range), ready(),
                   points.allSatisfy({ hit(field, point: $0) }), field.selectedRange == old, field.editable,
                   field.character(at: points[0]) == first, field.character(at: points[1]) == last,
-                  field.string(kAXValueAttribute).utf16.elementsEqual(text.utf16), canCommitReviewedInput()
+                  field.string(kAXValueAttribute).utf16.elementsEqual(text.utf16)
             else { return .refused("Selection target changed") }
+            // Geometry reads finish before the image check. The image check is the last look.
             if let refusal = coverHold(field, role: selectionRole, observed: selectionObserved,
                                       kind: action.kind, mode: .drive, window: window) {
                 return refusal
             }
+            guard canCommitReviewedInput() else { return .refused("Selection target changed") }
             guard field.set(kAXSelectedTextRangeAttribute, encoded, authority: authority) else {
                 return .failure("Selection effect unknown")
             }
@@ -2057,13 +2060,14 @@ public final class DesktopActionExecutor {
                   control.rawLabel == preview.target, control.element(kAXWindowAttribute) == window,
                   control.bool(kAXEnabledAttribute) == true, !control.sensitive,
                   AXPresentationControls.state(control, role: snapshot.role) == state,
-                  let destination = slider.destination(label: preview.target, percent: preview.effect),
-                  canCommitReviewedInput()
+                  let destination = slider.destination(label: preview.target, percent: preview.effect)
             else { return .refused("Slider endpoints or current value changed") }
+            // Geometry reads finish before the image check. The image check is the last look.
             if let refusal = coverHold(control, role: snapshot.role, observed: snapshot.frame,
                                       kind: action.kind, mode: .drive, window: window) {
                 return refusal
             }
+            guard canCommitReviewedInput() else { return .refused("Slider endpoints or current value changed") }
             guard control.set(kAXValueAttribute, NSNumber(value: destination), authority: authority)
             else { return .failure("Slider effect unknown") }
             return await verify("Reviewed slider reached \(preview.effect)%") {
@@ -2734,6 +2738,11 @@ public final class DesktopActionExecutor {
             let freshFacts = RiskControl(control, chain: pathBefore, window: window, bundle: bundle)
             let freshRisk = gated(generalActions ? ActionRisk.drivePress(freshFacts) : .press(freshFacts),
                                   .press, on: freshFacts, chain: pathBefore)
+            // The frame read and hit test happen before the image is compared again.
+            if let refusal = coverHold(control, role: kAXButtonRole as String, observed: button.frame,
+                                      kind: action.kind, mode: mode, window: window) {
+                return refusal
+            }
             let imageStillMatches: Bool
             if let (frame, generation) = initialVisual {
                 if let (nowFrame, nowGeneration) = visualFrame, nowGeneration == generation,
@@ -2757,10 +2766,6 @@ public final class DesktopActionExecutor {
                 return .refused(imageStillMatches
                     ? "This button needs an explicit native decision."
                     : "Window image changed or expired")
-            }
-            if let refusal = coverHold(control, role: kAXButtonRole as String, observed: button.frame,
-                                      kind: action.kind, mode: mode, window: window) {
-                return refusal
             }
             guard permit.expiresAt > Date().timeIntervalSince1970, authority.commitWrite()
             else { return .refused("Window authorization expired") }

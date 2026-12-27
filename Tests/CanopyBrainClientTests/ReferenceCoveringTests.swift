@@ -139,6 +139,25 @@ struct ReferenceCoveringTests {
         ) == nil)
     }
 
+    @Test func aMenuCommandWithNoGeometryIsNotAMove() {
+        let menu = kAXMenuItemRole as String
+        let bar = kAXMenuBarItemRole as String
+        #expect(ReferenceCovering.boundsChanged(observed: [], current: nil, role: menu) == false)
+        #expect(ReferenceCovering.boundsChanged(observed: [], current: nil, role: bar) == false)
+        let placed = CGRect(x: 12, y: 40, width: 96, height: 22)
+        #expect(ReferenceCovering.boundsChanged(observed: [], current: placed, role: menu))
+        #expect(ReferenceCovering.boundsChanged(observed: [12, 40, 96, 22], current: nil, role: menu))
+        #expect(ReferenceCovering.boundsChanged(observed: [12, 40, 96, 22], current: placed, role: menu) == false)
+        let zero = CGRect.zero
+        #expect(ReferenceCovering.boundsChanged(observed: [], current: zero, role: menu))
+        let result = ReferenceCovering.hold(
+            stale: false, drive: true, kind: "press", role: menu, frame: .zero,
+            windowFrame: window, boundsChanged: false, midpointCovered: true
+        )
+        #expect(result == nil)
+        #expect(ReferenceCovering.boundsChanged(observed: [], current: nil, role: kAXButtonRole as String))
+    }
+
     @Test func aWindowThatKeepsChangingStopsAfterTwoRefreshes() {
         // recovery.refresh_controls stops at rejected >= 2 with this sentence.
         // A clock or a video can mark the window stale on every look. Each look refuses
