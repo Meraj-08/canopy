@@ -253,7 +253,6 @@ final class LiveSessionController: ObservableObject {
     }
 
     private func resetConversationContext() {
-        appNotes.preferenceLearning.setEnabled(false, in: conversations)
         backgroundSchedule = BackgroundSchedule()
         appExperience = AppExperience()
         progressID = nil
@@ -279,6 +278,7 @@ final class LiveSessionController: ObservableObject {
         taskView = TaskView()
         statusLine = "Ready"
         companion.transition(to: .idle, text: statusLine)
+        appNotes.preferenceLearning.setEnabled(false, in: conversations)
     }
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
