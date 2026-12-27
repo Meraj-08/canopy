@@ -5,9 +5,12 @@ import SwiftUI
 struct CanopyHUDCloud: View {
     let activity: HUDActivity
     var animatesPoses = false
+    /// Nil uses the discrete sound indication for reviewed voice.
+    var liveMicrophoneLevel: Double? = nil
 
     var body: some View {
-        Pip(activity.look, width: 56 * 1.2, isMoving: animatesPoses, hearsSound: activity == .microphone)
+        let sound = activity == .microphone ? liveMicrophoneLevel ?? 1 : 0
+        Pip(activity.look, width: 56 * 1.2, isMoving: animatesPoses, soundLevel: CGFloat(sound))
     }
 }
 

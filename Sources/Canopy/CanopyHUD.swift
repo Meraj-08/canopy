@@ -278,7 +278,8 @@ struct CanopyHUD: View {
 
     private var cloudButton: some View {
         Button { expanded.toggle() } label: {
-            CanopyHUDCloud(activity: phase, animatesPoses: true)
+            CanopyHUDCloud(activity: phase, animatesPoses: true,
+                           liveMicrophoneLevel: liveMic ? liveSession.companion.audioLevel : nil)
                 .scaleEffect(editor.hovering && !reduceMotion ? 1.035 : 1)
                 // Keep the overlapping lip decorative so Stop receives the entire press.
                 .contentShape(CloudOutline().intersection(Rectangle().offset(x: 0, y: compactActivity ? -8 : 0)))
@@ -287,7 +288,7 @@ struct CanopyHUD: View {
         .buttonStyle(.plain)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: editor.hovering)
         .accessibilityLabel(expanded ? "Collapse Canopy" : "Open Canopy")
-        .accessibilityValue(phase == .microphone ? "Listening, sound detected" : activity?.title ?? "Ready")
+        .accessibilityValue(activity?.title ?? "Ready")
         .help(expanded ? "Collapse Canopy" : "Open Canopy")
         .accessibilityAction(named: "Open Setup") { openSetup() }
         .accessibilityAction(named: "Hide Assistant", hide)
