@@ -27,9 +27,9 @@ struct ConversationEntry: Codable, Equatable, Identifiable {
     let target: String?
     let mode: String
     var receiptID: String?
-    var steps: [ConversationStep]
     /// An unresolved terminal result can arrive without a corresponding step.
     var unresolvedResultAt: Date?
+    var steps: [ConversationStep]
 }
 
 struct ConversationStep: Codable, Equatable, Identifiable {
