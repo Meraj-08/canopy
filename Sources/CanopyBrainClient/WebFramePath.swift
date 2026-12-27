@@ -20,6 +20,13 @@ struct WebFrameSite: Equatable, Sendable {
         }
     }
 
+    static func approvalDetail(kind: String, target: Self?, referenced: Self?, focused: Self?) -> String? {
+        // A known top-level target has no frame detail. It must still win
+        // over a field that happens to have keyboard focus.
+        let site = target ?? ((kind == "type" || kind == "press") ? focused : referenced)
+        return site?.detail
+    }
+
     var embedded: Bool { origins.count > 1 }
     var detail: String? {
         guard embedded else { return nil }
@@ -63,8 +70,8 @@ struct WebFramePath<Node: Hashable>: Equatable {
         return Self(layers: layers, tabs: tabs)
     }
 
-    func permits(_ current: Self?, point: CGPoint, hit: Bool) -> Bool {
-        hit && current == self && layers.allSatisfy { $0.bounds.contains(point) }
+    func contains(_ point: CGPoint) -> Bool {
+        layers.allSatisfy { $0.bounds.contains(point) }
     }
 }
 
@@ -108,8 +115,11 @@ struct WebFrameReferences {
         (value as? URL)?.absoluteString ?? (value as? String) ?? ""
     }
 
-    func permits(_ control: AXUIElement, chain: @autoclosure () -> [AXUIElement]?,
-                 point: CGPoint, hit: () -> Bool,
+    func clips(_ control: AXUIElement, point: CGPoint) -> Bool {
+        paths[control]?.contains(point) == false
+    }
+
+    func matches(_ control: AXUIElement, chain: @autoclosure () -> [AXUIElement]?,
                  tabs: [AXUIElement: Bool], selected: (AXUIElement) -> Bool?,
                  page: AXUIElement?, browser: @autoclosure () -> Bool,
                  children: (AXUIElement, Int) -> (nodes: [AXUIElement], status: AXScanStatus)) -> Bool {
@@ -121,6 +131,6 @@ struct WebFrameReferences {
         var current = Self()
         current.record(control, chain: chain, cache: .window(), tabs: liveTabs,
                        page: page, browser: browser(), children: children)
-        return original.permits(current.paths[control], point: point, hit: hit())
+        return original == current.paths[control]
     }
 }

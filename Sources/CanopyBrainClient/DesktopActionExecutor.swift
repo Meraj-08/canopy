@@ -694,18 +694,18 @@ public final class DesktopActionExecutor {
         let frame = raw ?? .zero
         let boundsChanged = ReferenceCovering.boundsChanged(observed: observed, current: raw)
         let point = CGPoint(x: frame.midX, y: frame.midY)
-        let frameChanged = !webFrames.permits(
-            element, chain: path(element, through: window), point: point,
-            hit: { self.hit(element, point: point) },
+        let webControl = webFrames.contains(element)
+        let frameChanged = !webFrames.matches(
+            element, chain: path(element, through: window),
             tabs: selectedTabs, selected: { self.tabSelection($0, role: $0.string(kAXRoleAttribute)) },
             page: surface?.webArea, browser: ActionRisk.isBrowser(app?.bundleIdentifier ?? ""), children: children)
         if frameChanged { invalidated = true }
-        let covered = !hit(element, point: point)
-        let staleDuringRead = webFrames.contains(element) && applyPinnedStale()
+        let covered = !hit(element, point: point) || webFrames.clips(element, point: point)
+        let staleDuringRead = webControl && applyPinnedStale()
         return ReferenceCovering.hold(
             stale: stale || frameChanged || staleDuringRead, drive: mode == .drive, kind: kind, role: role, frame: frame,
             windowFrame: AXTreeCrawler.frameAttribute(window), boundsChanged: boundsChanged,
-            midpointCovered: covered
+            midpointCovered: covered, webControl: webControl
         )
     }
 
@@ -3061,7 +3061,8 @@ public final class DesktopActionExecutor {
         guard let confirmAction else { return nil }
         let identity = binding, revision = context.authority.activeRevision
         let name = context.target.localizedName ?? context.bundle
-        let site = link?.frameSite.detail ?? webFrames.site(action.element.flatMap { handles[$0] } ?? focused)?.detail
+        let site = WebFrameSite.approvalDetail(kind: action.kind, target: link?.frameSite,
+            referenced: webFrames.site(action.element.flatMap { handles[$0] }), focused: webFrames.site(focused))
         let detail = site.map { $0 + "\n" + detail } ?? detail
         let question = context.repeated && !title.hasSuffix(" again?")
             ? String(title.dropLast(title.hasSuffix("?") ? 1 : 0)) + " again?" : title

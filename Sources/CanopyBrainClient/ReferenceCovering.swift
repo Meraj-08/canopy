@@ -21,7 +21,7 @@ enum ReferenceCovering {
         guard frame.width > 0, frame.height > 0, frame.minX.isFinite, frame.minY.isFinite else { return false }
         if role == (kAXMenuItemRole as String) || role == (kAXMenuBarItemRole as String) { return false }
         if role == (kAXRowRole as String) { return false }
-        if kind == "scroll", let windowFrame, midpointOutside(frame, window: windowFrame) { return false }
+        if offscreenScroll(kind, frame: frame, window: windowFrame) { return false }
         return true
     }
 
@@ -60,9 +60,16 @@ enum ReferenceCovering {
         frame: CGRect,
         windowFrame: CGRect?,
         boundsChanged: Bool,
-        midpointCovered: Bool
+        midpointCovered: Bool,
+        webControl: Bool = false
     ) -> DesktopResult? {
         if stale || boundsChanged { return .refused("Observed layout changed", refresh: true) }
+        // Frame clipping and a missed hit both count as covering. An offscreen
+        // AX scrollbar is operated by value, so its midpoint need not be visible.
+        if webControl && midpointCovered &&
+            !(role == kAXScrollBarRole && offscreenScroll(kind, frame: frame, window: windowFrame)) {
+            return .refused(TargetRefusal.covered.message, refresh: true)
+        }
         guard let message = refusal(drive: drive, kind: kind, role: role, frame: frame,
                                     windowFrame: windowFrame, boundsChanged: false,
                                     midpointCovered: midpointCovered) else { return nil }
@@ -75,8 +82,9 @@ enum ReferenceCovering {
         "reviewed_click", "reviewed_drag", "visual_click", "lesson_press"
     ]
 
-    private static func midpointOutside(_ frame: CGRect, window: CGRect) -> Bool {
-        !window.contains(CGPoint(x: frame.midX, y: frame.midY))
+    private static func offscreenScroll(_ kind: String, frame: CGRect, window: CGRect?) -> Bool {
+        guard kind == "scroll", let window else { return false }
+        return !window.contains(CGPoint(x: frame.midX, y: frame.midY))
     }
 }
 
