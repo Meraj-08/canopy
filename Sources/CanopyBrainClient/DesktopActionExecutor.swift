@@ -2694,7 +2694,7 @@ public final class DesktopActionExecutor {
         if route != .text, route != .shortcut { madeFolder = nil }
         switch route {
         case .everyday:
-            guard let intent = EverydayIntent.checked(signed: action.args.text, local: localRequest),
+            guard let intent = EverydayIntent.checked(signed: action.args, local: localRequest),
                   mode == .drive, !fromBehind, target.isActive, isAppleSigned(target, bundle: bundle),
                   windowIsClear(window), !hasSensitiveContent, readsText, !repeated,
                   let readGate, readGate.isConnected(to: self) else {

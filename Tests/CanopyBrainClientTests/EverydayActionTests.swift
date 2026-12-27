@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import CanopyBrainClient
@@ -214,14 +215,51 @@ extension EverydayActionTests {
 }
 
 extension EverydayActionTests {
-    @Test func localRequestCanOnlyRestrictSignedIntent() {
-        for (signed, local) in [("trash Trip", "select Trip"), ("trash Trip", "trash Plan"),
-                                ("move Trip to Work", "move Trip to Home"), ("append Tea", "append Coffee"),
-                                ("open note Trip", "open note Plan"), ("trash Café", "trash Cafe\u{301}")] {
-            #expect(EverydayIntent.checked(signed: signed, local: local) == nil)
-            #expect(EverydayIntent.checked(signed: nil, local: local) == nil)
-            #expect(EverydayIntent.checked(signed: signed, local: nil) == nil)
-            #expect(EverydayIntent.checked(signed: signed, local: signed) == CommandIntentParser.everyday(signed))
+    private func signed(_ fields: [String: String]) throws -> DesktopAction {
+        let command: [String: Any] = ["cmd_id": "c", "kind": "everyday", "args": fields]
+        return try JSONDecoder().decode(DesktopAction.self, from: JSONSerialization.data(withJSONObject: command))
+    }
+
+    @Test func localRequestCanOnlyRestrictSignedIntent() throws {
+        let cases: [([String: String], String)] = [
+            (["operation": "trash", "item": "Trip"], "select Trip"),
+            (["operation": "trash", "item": "Trip"], "trash Plan"),
+            (["operation": "move", "item": "Trip", "destination": "Work"], "move Trip to Home"),
+            (["operation": "rename", "item": "Trip", "new_name": "Work"], "rename Trip to Home"),
+            (["operation": "append", "payload": "Tea"], "append Coffee"),
+            (["operation": "open", "item": "Trip"], "open note Plan"),
+            (["operation": "trash", "item": "Café"], "trash Cafe\u{301}")
+        ]
+        var writes = 0
+        for (fields, local) in cases {
+            let args = try signed(fields).args
+            #expect(EverydayIntent(signed: args) != nil)
+            for request in [local, nil, "unknown"] {
+                if EverydayIntent.checked(signed: args, local: request) != nil { writes += 1 }
+            }
+        }
+        #expect(writes == 0)
+        let args = try signed(["operation": "rename", "item": "Trip", "new_name": "Plan"]).args
+        for request in ["rename Trip to Plan", "Trip का नाम Plan रखो", "Trip ka naam Plan rakho"] {
+            #expect(EverydayIntent.checked(signed: args, local: request) == .rename("Trip", "Plan"))
+        }
+    }
+
+    @Test func proofMatchesPythonSigner() throws {
+        let vectors: [([String: String], String)] = [
+            (["operation": "rename", "item": "Trip", "new_name": "Plan"],
+             "54bec9b26e5502b687fe8651b8f7372b3525ac225d4bc6f5056d2ac124a261df"),
+            (["operation": "append", "payload": "चाय"],
+             "2ba5c0686397e48d36db29eb7aa3cff227bf5a5c66ec721a9364582490425557"),
+            (["operation": "move", "item": "Trip", "destination": "Work"],
+             "695087f4e941220e8f2e7d41e4390361df4bb8cb9637b853c8f3a2babda47c45"),
+            (["operation": "new_note"], "13d6bb77731900eef897e44b6c730461ec9f4f97677b1d96e39cddeb74c68f81")
+        ]
+        for (var fields, expected) in vectors {
+            fields["review"] = "required"
+            let bytes = try signed(fields).signedContent(signature: "test")
+            let proof = HMAC<SHA256>.authenticationCode(for: bytes, using: SymmetricKey(data: Data(repeating: 107, count: 32)))
+            #expect(proof.map { String(format: "%02x", $0) }.joined() == expected)
         }
     }
 
@@ -231,14 +269,14 @@ extension EverydayActionTests {
             let action = try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8))
             return ActionRisk.route(action, bundle: bundle, general: general)
         }
-        let finder = #"{"text":"trash Report"}"#
+        let finder = #"{"operation":"trash","item":"Report"}"#
         #expect(try route("{}") == nil)
         #expect(try route(finder) == .everyday)
-        #expect(try route(#"{"text":"open note Trip"}"#, bundle: "com.apple.Notes") == .everyday)
+        #expect(try route(#"{"operation":"open","item":"Trip"}"#, bundle: "com.apple.Notes") == .everyday)
         #expect(try route(finder, bundle: "com.apple.Notes") == nil)
         #expect(try route(finder, general: false) == nil)
         #expect(try route(finder, bundle: "com.apple.mail") == nil)
-        #expect(try route(#"{"text":"trash Report","target":"Trip"}"#) == nil)
+        #expect(try route(#"{"operation":"trash","item":"Report","target":"Trip"}"#) == nil)
         #expect(try route(#"{"target":"Report"}"#) == nil)
         #expect(try route(#"{"operation":"trash"}"#) == nil)
     }
@@ -262,7 +300,7 @@ extension EverydayActionTests {
 }
 
 extension EverydayActionTests {
-    @MainActor @Test func rewordingDoesNotAllowAnotherWrite() throws {
+    @MainActor @Test func sameSignedActionCannotWriteTwice() throws {
         let path = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
         let broker = try ExecutionBroker(directory: path)
@@ -270,15 +308,15 @@ extension EverydayActionTests {
             Issue.record("Expected a local grant")
             return
         }
-        func action(_ id: String, _ text: String) throws -> DesktopAction {
-            let json = #"{"cmd_id":"\#(id)","kind":"everyday","args":{"text":"\#(text)"}}"#
+        func action(_ id: String) throws -> DesktopAction {
+            let json = #"{"cmd_id":"\#(id)","kind":"everyday","args":{"operation":"trash","item":"Trip"}}"#
             return try JSONDecoder().decode(DesktopAction.self, from: Data(json.utf8))
         }
-        try broker.consumeDesktopAction(grant, action: action("1", "trash Trip"), sessionID: "s",
+        try broker.consumeDesktopAction(grant, action: action("1"), sessionID: "s",
                                         sourceBundle: "com.apple.finder")
         broker.returned(grant, result: .success("Verified"))
         #expect(throws: ExecutionBroker.Failure.revoked) {
-            try broker.consumeDesktopAction(grant, action: action("2", "Trip ko trash mein dalo"),
+            try broker.consumeDesktopAction(grant, action: action("2"),
                                             sessionID: "s", sourceBundle: "com.apple.finder")
         }
     }

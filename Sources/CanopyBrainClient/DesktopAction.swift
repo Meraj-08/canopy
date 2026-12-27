@@ -7,6 +7,9 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
         public let text, value, keys, target, app, position, button, expect: String?
         public let x, y, dx, dy, count, ms: Int?
         public let modifiers, dest_app, display, dest_display, canvas_op, points, operation: String?
+        let item, new_name, destination, payload: String?
+        var everydayFields: [String?] { [item, new_name, destination, payload] }
+
         /// The Brain can only raise the risk. "required" is the one known value.
         public let review: String?
         let repeat_index, repeat_total: RepeatField?
@@ -69,6 +72,7 @@ public struct DesktopAction: Decodable, Sendable, Equatable {
                 args.canvas_op, args.points, args.operation
             ])
         }
+        if kind == "everyday" { values.append(contentsOf: args.everydayFields) }
         for value in values {
             if let value {
                 data.append(contentsOf: "\(value.utf8.count):".utf8)

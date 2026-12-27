@@ -4,9 +4,51 @@ enum EverydayIntent: Equatable {
     case newNote, open(String), append(String), insert(String), heading, bold, checklist, tick(String)
     case select(String), rename(String, String), folder(String), move(String, String), copy(String, String), trash(String)
 
-    static func checked(signed: String?, local: String?) -> EverydayIntent? {
-        guard let signed, let local, signed.utf8.elementsEqual(local.utf8) else { return nil }
-        return CommandIntentParser.everyday(signed)
+    init?(signed a: DesktopAction.Arguments) {
+        guard !a.hasRepeat,
+              [a.text, a.value, a.keys, a.target, a.app, a.position, a.button, a.expect, a.modifiers,
+               a.dest_app, a.display, a.dest_display, a.canvas_op, a.points].allSatisfy({ $0 == nil }),
+              [a.x, a.y, a.dx, a.dy, a.count, a.ms].allSatisfy({ $0 == nil }) else { return nil }
+        for field in a.everydayFields.compactMap({ $0 }) {
+            guard !field.isEmpty, field.utf8.count <= 1024,
+                  field.trimmingCharacters(in: .whitespacesAndNewlines) == field,
+                  !field.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        }
+        guard [a.item, a.new_name, a.destination].allSatisfy({ ($0?.utf8.count ?? 0) <= 255 }) else { return nil }
+        switch (a.operation, a.item, a.new_name, a.destination, a.payload) {
+        case ("new_note", nil, nil, nil, nil): self = .newNote
+        case ("open", let title?, nil, nil, nil): self = .open(title)
+        case ("append", nil, nil, nil, let text?): self = .append(text)
+        case ("insert", nil, nil, nil, let text?): self = .insert(text)
+        case ("heading", nil, nil, nil, nil): self = .heading
+        case ("bold", nil, nil, nil, nil): self = .bold
+        case ("checklist", nil, nil, nil, nil): self = .checklist
+        case ("tick", let item?, nil, nil, nil): self = .tick(item)
+        case ("select", let item?, nil, nil, nil): self = .select(item)
+        case ("rename", let item?, let name?, nil, nil): self = .rename(item, name)
+        case ("new_folder", nil, let name?, nil, nil): self = .folder(name)
+        case ("move", let item?, nil, let folder?, nil): self = .move(item, folder)
+        case ("copy", let item?, nil, let folder?, nil): self = .copy(item, folder)
+        case ("trash", let item?, nil, nil, nil): self = .trash(item)
+        default: return nil
+        }
+    }
+
+    // Swift string equality normalizes Unicode. Also compare exact user-supplied bytes.
+    private var literals: [Data] {
+        switch self {
+        case .newNote, .heading, .bold, .checklist: []
+        case .open(let s), .append(let s), .insert(let s), .tick(let s), .select(let s),
+             .folder(let s), .trash(let s): [Data(s.utf8)]
+        case .rename(let a, let b), .move(let a, let b), .copy(let a, let b): [Data(a.utf8), Data(b.utf8)]
+        }
+    }
+
+    static func checked(signed: DesktopAction.Arguments, local: String?) -> EverydayIntent? {
+        guard let intent = EverydayIntent(signed: signed), let local,
+              let requested = CommandIntentParser.everyday(local),
+              intent == requested, intent.literals == requested.literals else { return nil }
+        return intent
     }
 
     var finder: Bool {
@@ -18,7 +60,7 @@ enum EverydayIntent: Equatable {
 }
 
 extension CommandIntentParser {
-    // Parse the user instruction. No names, content or paths come from the planner.
+    // The local instruction can only veto a signed operation.
     static func everyday(_ request: String) -> EverydayIntent? {
         guard request.utf8.count <= 1024, !request.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
         else { return nil }

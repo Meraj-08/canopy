@@ -1435,12 +1435,6 @@ class BrainSession:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Insufficient time for visual review"}
         command = cmd.to_wire(cmd_id)
-        if cmd.kind == CommandKind.EVERYDAY:
-            # Sign the complete user instruction without adding it to planner or retry fingerprints.
-            if not general or not task or not task.text or len(task.text.encode("utf-8")) > 1024:
-                record_outcome(cmd_id, False, failed_reason="blocked")
-                return {"ok": False, "status": "blocked", "reason": "Ask for one short Notes or Finder action."}
-            command["args"] = {**command["args"], "text": task.text}
         # Display only. Keep position out of repeat detection and safety decisions.
         if general and self.repeat_display and cmd.kind == CommandKind.AX_PRESS and repeat_position is not None:
             index, total = repeat_position

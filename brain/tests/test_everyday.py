@@ -1,19 +1,71 @@
 import pytest
 
 from canopy_brain.commands import CommandParseError, GENERAL_STEPS, parse_command
-from canopy_brain.safety import ExecutionMode, SafetyDecision, SafetyGate
+from canopy_brain.safety import ExecutionMode, PermitIssuer, SafetyDecision, SafetyGate
+from canopy_brain.storage.journal import ActionJournal, JournalStatus, UnresolvedWrite
 
 
-def test_planner_cannot_supply_arguments():
-    cmd = parse_command("everyday")
-    assert cmd.kind in GENERAL_STEPS and not cmd.args
+@pytest.mark.parametrize("line", ["everyday", "everyday delete Trip", "everyday rename Trip",
+                                  "everyday trash Trip extra", 'everyday append ""', "everyday new_note extra",
+                                  "everyday append " + "a" * 1025, "everyday select " + "a" * 256])
+def test_invalid(line):
     with pytest.raises(CommandParseError):
-        parse_command('everyday trash "Report"')
+        parse_command(line)
+
+
+@pytest.mark.parametrize("op", ["new_note", "open Trip", "append Tea", "insert Tea", "heading",
+                               "bold", "checklist", "tick Tea", "select Trip", "rename Trip Plan",
+                               "new_folder Trip", "move Trip Work", "copy Trip Work", "trash Trip"])
+def test_fields(op):
+    cmd = parse_command("everyday " + op)
+    assert cmd.kind in GENERAL_STEPS and cmd.args["operation"] == op.split()[0]
+    finder = op.split()[0] in {"select", "rename", "new_folder", "move", "copy", "trash"}
+    app, other = "com.apple.finder", "com.apple.Notes"
+    if not finder:
+        app, other = other, app
     gate = SafetyGate(general=True, drive_consent=True)
-    for app in ("com.apple.finder", "com.apple.Notes"):
-        assert gate.evaluate(cmd, mode=ExecutionMode.DRIVE, active_app=app).decision == SafetyDecision.CONFIRM
-        assert gate.evaluate(cmd, mode=ExecutionMode.BACKGROUND, active_app=app).decision == SafetyDecision.DENY
-    assert gate.evaluate(cmd, mode=ExecutionMode.DRIVE, active_app="com.apple.mail").decision == SafetyDecision.DENY
+
+    def decision(bundle, mode=ExecutionMode.DRIVE):
+        return gate.evaluate(cmd, mode=mode, active_app=bundle).decision
+
+    assert decision(app) == SafetyDecision.CONFIRM
+    assert decision(other) == decision(app, ExecutionMode.BACKGROUND) == SafetyDecision.DENY
+    issuer = PermitIssuer(secret=b"k" * 32)
+    permit = issuer.issue(session_id="s", cmd_id="c", target_app=app, frame_seq=0)
+    wire = cmd.to_wire("c")
+    proof = issuer.action_proof(wire, permit)
+    for key in list(cmd.args):
+        changed = dict(wire, args={**cmd.args, key: "different"})
+        assert issuer.action_proof(changed, permit) != proof
+        value = cmd.args.pop(key)
+        assert decision(app) == SafetyDecision.DENY
+        cmd.args[key] = value
+    cmd.args["target"] = "unexpected"
+    assert decision(app) == SafetyDecision.DENY
+
+
+def test_separator_in_name_cannot_change_field_boundaries():
+    first = parse_command('everyday rename "a|new_name=b" "c"')
+    second = parse_command('everyday rename "a" "b|new_name=c"')
+    assert first.fingerprint != second.fingerprint
+
+
+@pytest.mark.parametrize("app,op", [("com.apple.finder", "trash"), ("com.apple.Notes", "append")])
+def test_overlap(tmp_path, app, op):
+    first = parse_command(f'everyday {op} "Trip"').fingerprint
+    assert first == parse_command(f"everyday {op} Trip").fingerprint
+    different = parse_command(f"everyday {op} Plan").fingerprint
+    assert first != different
+    journal = ActionJournal(tmp_path / "journal.sqlite")
+    try:
+        key = journal.record_intent(session_id="one", permit_id="p", command_kind="everyday",
+                                    target_app=app, surface=1, live_task="first", live_input=first)
+        assert journal.mark(key, JournalStatus.DISPATCHED, reason="accepted")
+        journal.check_overlap("two", app, "everyday", 1, "second", different)
+        with pytest.raises(UnresolvedWrite):
+            journal.check_overlap("two", app, "everyday", 2, "reworded", first)
+    finally:
+        journal.close()
 
 
 if __package__:
@@ -29,48 +81,47 @@ class EverydayTests(GeneralActFixture):
 
     async def test_partial_scan(self):
         self.s.scan_status = "partial"
-        task = await self.run_goal(["everyday"], [], "trash Trip")
+        task = await self.run_goal(["everyday trash Trip"], [], "trash Trip")
         self.assertNotEqual(task["status"], "completed")
         self.assertFalse(self.commands)
 
     async def test_verified(self):
         receipt = dict(verified("Finder result verified."), approved=True)
-        task = await self.run_goal(["everyday"], [(receipt, [button()])], "rename Trip to Plan")
+        task = await self.run_goal(["everyday rename Trip Plan"], [(receipt, [button()])], "rename Trip to Plan")
         self.assertEqual(task["status"], "completed", task)
         self.assertEqual(len(self.commands), 1)
-
-        self.assertEqual(self.commands[0]["args"]["text"], "rename Trip to Plan")
+        self.assertEqual(self.commands[0]["args"], dict(operation="rename", item="Trip", new_name="Plan", review="required"))
 
     async def test_no_substitute(self):
-        task = await self.run_goal(["everyday", "ax_press #1"], [(sent(), [button()])], "trash Trip")
+        task = await self.run_goal(["everyday trash Trip", "ax_press #1"], [(sent(), [button()])], "trash Trip")
         self.assertNotEqual(task["status"], "completed")
         self.assertEqual(len(self.commands), 1)
 
     async def test_missing_review(self):
-        task = await self.run_goal(["everyday"], [(verified("Finder result verified."), [button()])], "trash Trip")
+        task = await self.run_goal(["everyday trash Trip"], [(verified("Finder result verified."), [button()])], "trash Trip")
         self.assertNotEqual(task["status"], "completed")
 
     async def test_wrong_app_receipt(self):
         receipt = dict(verified("Notes result verified."), approved=True)
-        task = await self.run_goal(["everyday"], [(receipt, [button()])], "trash Trip")
+        task = await self.run_goal(["everyday trash Trip"], [(receipt, [button()])], "trash Trip")
         self.assertNotEqual(task["status"], "completed")
 
     async def test_one_request_only(self):
-        task = await self.run_goal(["everyday"], [], "rename Trip to Plan then open Mail")
+        task = await self.run_goal(["everyday rename Trip Plan"], [], "rename Trip to Plan then open Mail")
         self.assertNotEqual(task["status"], "completed")
         self.assertFalse(self.commands)
 
     async def test_window_changed(self):
         self.s.update_elements([button()], window_id=21)
         receipt = dict(verified("Finder result verified."), approved=True)
-        task = await self.run_goal(["everyday"], [(receipt, [button()], "com.apple.finder", 22)], "trash Trip")
+        task = await self.run_goal(["everyday trash Trip"], [(receipt, [button()], "com.apple.finder", 22)], "trash Trip")
         self.assertNotEqual(task["status"], "completed")
 
     async def test_notes_receipt(self):
         self.s.active_app = "com.apple.Notes"
         receipt = dict(verified("Notes result verified."), approved=True)
-        task = await self.run_goal(["everyday"], [(receipt, [button()])], "Trip नोट खोलो")
+        task = await self.run_goal(["everyday open Trip"], [(receipt, [button()])], "Trip नोट खोलो")
         self.assertEqual(task["status"], "completed", task)
-        self.assertEqual(self.commands[0]["args"]["text"], "Trip नोट खोलो")
+        self.assertEqual(self.commands[0]["args"], dict(operation="open", item="Trip", review="required"))
         self.assertTrue(task["steps"][0]["done"])
         self.assertEqual([c["kind"] for c in self.commands], ["everyday"])

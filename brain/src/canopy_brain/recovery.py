@@ -146,9 +146,11 @@ to 12 per verified step, also for a change the user is waiting for), move_window
 or frame X Y W H, maximize "App", minimize "App". No global shortcuts.
 With current Drive image only: visual_click X Y "Show Sidebar" "Hide Sidebar"
 for unique reversible AXButton or pixel_click X Y "target" with user review if no ref fits.
-For a single local request in foreground Finder (select, rename, new folder, move, copy, Trash)
-or Notes (new note, open by title, append, insert at cursor, heading, bold, checklist, tick),
-use everyday with no arguments. The Mac checks the user's exact request and asks before acting.
+For one foreground Finder request use everyday select "item", everyday rename "item" "new name",
+everyday new_folder "name", everyday move "item" "folder", everyday copy "item" "folder" or everyday trash "item".
+For Notes use everyday new_note, everyday open "title", everyday append "text", everyday insert "text",
+everyday heading, everyday bold, everyday checklist or everyday tick "item".
+Insert writes at the cursor. Use only exact user-supplied names and text. The Mac checks the request and asks before acting.
 Never substitute keys, clicks or other steps for these actions.
 In foreground Apple Mail only: mail search "account" "mailbox" "literal header substring"
 counts matches in the current list. mail read uses the same arguments for selected matches.
