@@ -254,13 +254,16 @@ class TestExactBridgeAbsenceAndRefusedCapabilities(unittest.TestCase):
                         f"Unexpected import of {forbidden!r} in {mod.__name__}",
                     )
 
-        # Runtime files on main also do not import procedure_proposal.
-        for filename in ("recovery.py", "server.py"):
-            runtime_imports = _imported_modules(_SRC_DIR / "canopy_brain" / filename)
-            with self.subTest(runtime_file=filename):
+    def test_no_production_module_imports_procedure_proposal(self):
+        # A bridge could live outside the planning modules, including in workflows.py.
+        sources = set(_SRC_DIR.rglob("*.py"))
+        self.assertIn(_SRC_DIR / "canopy_brain" / "workflows.py", sources)
+        for source in sorted(sources):
+            with self.subTest(source=source.relative_to(_SRC_DIR)):
+                imports = _imported_modules(source)
                 self.assertFalse(
-                    any("procedure_proposal" in item for item in runtime_imports),
-                    f"Unexpected procedure_proposal reference in {filename}",
+                    {name for name in imports if "procedure_proposal" in name},
+                    f"Unexpected procedure_proposal import in {source}",
                 )
 
     def test_registry_has_required_capabilities_and_refuses_forbidden_and_wave5_actions(self):
@@ -816,6 +819,25 @@ class TestRevocationsStalePermissionsAndBlockingBetweenSteps(unittest.TestCase):
         with self.assertRaises(InvalidProposal):
             p3.validate(tok, ev, week_start=TARGET_WEEK, chart=Chart.LINE)
 
+    def test_only_current_token_accepts_current_evidence_for_identical_inputs(self):
+        self.proposal.approve(self.proposal.review)
+        inputs = dict(week_start=TARGET_WEEK, chart=Chart.LINE)
+        # Each validation consumes the pending request, including a rejected attempt.
+        for use_old_token in (True, False):
+            with self.subTest(use_old_token=use_old_token):
+                old = self.proposal.begin_validation(**inputs)
+                current = self.proposal.begin_validation(**inputs)
+                self.assertIsNot(old, current)
+                evidence = self.permissions.check(current)
+                if use_old_token:
+                    with self.assertRaises(InvalidProposal):
+                        self.proposal.validate(old, evidence, **inputs)
+                else:
+                    self.assertIs(
+                        self.proposal.validate(current, evidence, **inputs),
+                        self.proposal.review,
+                    )
+
     def test_stale_permissions_changed_proposal_replay_drift_and_expiry_block(self):
         # 1. Unapproved proposal blocks begin_validation and validate.
         with self.assertRaises(InvalidProposal):
@@ -1140,7 +1162,11 @@ assert not loaded, f"Forbidden runtime modules imported: {{loaded}}"
         from canopy_brain.recovery import _LiveTurn
         from canopy_brain.server import BrainSession
 
+        sender_calls = 0
+
         async def fail_sender(raw: str) -> None:
+            nonlocal sender_calls
+            sender_calls += 1
             raise AssertionError(f"Fake sender must NEVER be called; got dispatch: {raw}")
 
         with tempfile.TemporaryDirectory(prefix="canopy-no-dispatch-") as tmp:
@@ -1194,6 +1220,7 @@ assert not loaded, f"Forbidden runtime modules imported: {{loaded}}"
                 session.router.stream_plan = fake_plan
                 task = (await session.run_task(f"Weekly report for {TARGET_WEEK.isoformat()}"))["task"]
                 self.assertEqual(task["status"], "unverified", task)
+                self.assertEqual(sender_calls, 0)
                 self.assertEqual(task["commands_dispatched"], 0)
                 self.assertEqual(task["commands_verified"], 0)
 
