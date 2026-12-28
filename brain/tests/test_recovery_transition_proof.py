@@ -214,6 +214,25 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                 self.assertEqual([s["state"] for s in task["steps"]],
                                  ["verified" if preserved else "skipped", "verified", "verified"])
 
+    async def test_distinct_editor_requires_preserved_first_write(self):
+        for value in ("Log: Ready", "", None):
+            with self.subTest(value=value):
+                self.setUp()
+                self.s.active_app = TEXTEDIT
+                first = replace(editor(1, "Body"), value_preview="Log: ")
+                second = replace(editor(2, "Title"), focused=False, frame=(10, 10, 300, 20))
+                self.s.update_elements([first, second])
+                task = await self.run_goal(
+                    ['type "Ready"', 'ax_set #2 "Done"', "open Preview", 'done "Finished"', "complete"],
+                    [(verified("AX selection replacement matched"), [replace(first, value_preview="Log: Ready"), second]),
+                     (verified("AX field value matched"), [replace(first, ref=3, value_preview=value),
+                                                           replace(second, value_preview="Done")]),
+                     (verified("Foreground app verified"), [], PREVIEW)],
+                    'Append "Ready" in TextEdit, then enter "Done" in TextEdit, then open Preview.')
+                self.assertEqual(task["status"], "completed" if value else "unverified", task)
+                self.assertEqual([s["state"] for s in task["steps"]],
+                                 ["verified" if value else "skipped", "verified", "verified"])
+
     async def test_drag_after_creation_cannot_certify_original_location(self):
         drop = verified("The expected new label appeared in the destination window.")
         for source in ("Finder", "Notes"):

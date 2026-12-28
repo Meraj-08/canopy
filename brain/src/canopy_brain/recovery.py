@@ -1622,8 +1622,23 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     # their own outcome is verified (e.g. a label appeared after a drop).
     disruptive_actions = {K.CROSS_DRAG, K.CANVAS, K.DRAG, K.REVIEWED_DRAG, K.PIXEL_CLICK, K.SELECT}
 
-    def invalidate_prior_writes(bundle: str, command: Command, prior_cursor: int) -> None:
-        """An off-plan edit may erase earlier work, even without a verified receipt."""
+    def editor_snapshot(field: AXElement) -> str:
+        # Local equality only. AX references can change on each refresh.
+        if (field.secure or field.ambiguous or field.same_label or not field.enabled
+                or not field.value_preview or len(field.value_preview) >= 96):
+            return ""
+        return fingerprint((session.active_app, session.observed_window_id, session.scope_id,
+                            field.role, field.label, field.frame, field.value_preview))
+
+    def other_editors(target: AXElement | None) -> set[str]:
+        if target is None:
+            return set()
+        return {editor_snapshot(field) for field in session.elements.values()
+                if field.role in ("AXTextField", "AXTextArea") and field.frame != target.frame}
+
+    def invalidate_prior_writes(bundle: str, command: Command, prior_cursor: int,
+                                preserved: set[str] | None = None) -> None:
+        """Retire possibly erased writes unless a distinct editor still proves them."""
         if command.kind not in disruptive_actions and command.kind not in (
                 K.TYPE, K.AX_SET, K.PRESS, K.UNDO, K.MENU, K.AX_PRESS, K.CLICK,
                 K.VISUAL_CLICK, K.REVIEWED_CLICK, K.VISUAL_ACT, K.DOUBLE):
@@ -1635,7 +1650,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             # A localized destination may not resolve here. In that case no
             # watched write can be excluded from the possible destination.
             affected.add(_resolve_step_app(command.args.get("dest_app")))
-        for idx, (effect, target, _) in list(watched_steps.items()):
+        for idx, (effect, target, snapshot) in list(watched_steps.items()):
+            if snapshot and preserved and snapshot in preserved:
+                continue
             if idx < prior_cursor and effect == "write" and (None in affected or target in affected):
                 task.steps[idx].update(done=False, state="skipped")
                 task.resumable = False
@@ -2366,6 +2383,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if cmd.kind == K.TYPE:
                     focused = [e for e in session.elements.values() if e.focused]
                     edit_target = focused[0] if len(focused) == 1 else None
+                untouched = (other_editors(edit_target)
+                             if watched_steps and cmd.kind in (K.TYPE, K.AX_SET) else set())
                 label = edit_target.label if edit_target and not edit_target.secure and not edit_target.ambiguous else None
                 unique_control = bool(
                     label and control and control.same_label is None
@@ -2873,13 +2892,24 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             # A completed archive cannot become a resumable write.
                             archived = cmd.kind == K.MAIL and cmd.args["operation"] == "archive"
                             task.resumable = previously_safe and not document_action and not archived
+                    if (verified and text_step and edit_target and cursor == prior_cursor + 1
+                            and prior_cursor in watched_steps):
+                        matches = [field for field in session.elements.values()
+                                   if (field.role, field.label, field.frame)
+                                   == (edit_target.role, edit_target.label, edit_target.frame)]
+                        written = cmd.args["text" if cmd.kind == K.TYPE else "value"]
+                        if len(matches) == 1 and written and (matches[0].value_preview or "").endswith(written):
+                            watched_steps[prior_cursor] = ("write", app, editor_snapshot(matches[0]))
                     # AX_SET replaces a field. Typing over visible text also
                     # needs a preserved prefix, even when the next clause advances.
                     if (verified and cmd.kind not in disruptive_actions
                             and (cursor != prior_cursor + 1 or cmd.kind == K.AX_SET
                                  or (cmd.kind == K.TYPE and edit_target and edit_target.value_preview
                                      and not rec.appended))):
-                        invalidate_prior_writes(app, cmd, prior_cursor)
+                        preserved = None
+                        if untouched and cursor == prior_cursor + 1:
+                            preserved = untouched & other_editors(edit_target)
+                        invalidate_prior_writes(app, cmd, prior_cursor, preserved)
                     if verified and turn.plan and turn.node is not None:
                         clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1
                                   and task.steps[prior_cursor]["state"] == "verified" else None)
