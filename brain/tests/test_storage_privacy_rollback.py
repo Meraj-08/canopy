@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
+from unittest.mock import patch
 
 from canopy_brain.memory_graph import Capability, MemoryGraph
 from canopy_brain.routines import Routine, RoutineStep
@@ -83,6 +84,47 @@ class StoragePrivacyTests(unittest.TestCase):
         self.assertEqual(before[0]["payload"], {"verified": True})
         self.assertIsNotNone(before[0]["window_id"])
         self.assert_database_redacted()
+
+    def test_expiring_memory_does_not_reappear_before_update_after_restart(self):
+        with patch("canopy_brain.memory_graph.time") as clock:
+            clock.time.return_value = 100
+            self.graph.remember("Demo", "preference", SECRET, {})
+            self.graph.record_capability("Other", Capability.INSPECT, verified=True, ttl_seconds=50)
+            clock.time.return_value = 120
+            self.graph.remember("Demo", "preference", SECRET, {}, ttl_seconds=0)
+            self.graph.record_capability("Demo", Capability.MOVE_WINDOW, verified=True, ttl_seconds=10)
+            self.assertEqual([n.key for n in self.graph.recall("Demo")], ["move_window"])
+            self.assertEqual(self.graph.recall("Demo", now=130), [])
+
+            # The wall clock moves backwards across the overwrite. Neither
+            # the immediately expired row nor the later observation is current.
+            clock.time.return_value = 110
+            for session in ("first", "second"):
+                self.graph.close()
+                self.graph = MemoryGraph(self.directory / "graph.sqlite")
+                console = CanopyWebConsole(ConsoleSnapshot(session_id=session, provider_chain="local",
+                                                           mode="observe"), memory_graph=self.graph)
+                host, port = console.start()
+                try:
+                    for path in ("/api/memory", "/api/export"):
+                        with self.subTest(session=session, path=path):
+                            client = HTTPConnection(host, port, timeout=3)
+                            try:
+                                client.request("GET", path)
+                                response = client.getresponse()
+                                body = response.read()
+                            finally:
+                                client.close()
+                            self.assertEqual(response.status, 200)
+                            self.assert_redacted(body)
+                            self.assertEqual([row["key"] for row in json.loads(body)["memory_graph"]], ["inspect"])
+                finally:
+                    console.stop()
+            self.assertEqual(self.graph.recall("Demo"), [])
+            self.assertEqual(self.graph.prune_expired(now=120), 1)
+            self.assertEqual(self.graph.forget_app("Demo"), 1)
+            self.assertEqual(self.graph.recall("Demo", now=125), [])
+            self.assertEqual(len(self.graph.recall("Other", now=125)), 1)
 
     def test_uncertain_partial_and_stopped_survive_restart_until_reconciled(self):
         pending = [self.intent()]
