@@ -1,13 +1,17 @@
 """Offline end-to-end proposal tests. Only the Mac and provider transports are scripted."""
 import asyncio
+import base64
 import json
 import sys
 import unittest
 from importlib.util import find_spec
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 from test_continuous_vision import APP, CAPABILITIES, TOKEN, jpeg
 from test_live_view import LIVE, PLANNER, LiveFixture, asked, shown
+from canopy_brain.capture.vision import MAX_REPLANS
 from canopy_brain.protocol import AXElement, Envelope, make_owner_proof
 from canopy_brain.providers import parse_provider_spec
 from canopy_brain.realtime import live
@@ -50,6 +54,152 @@ class PlanningFixture(LiveFixture):
         self.assertEqual(permit.cmd_id, action["cmd_id"])
         self.assertEqual(permit.target_app, APP)
         self.assertEqual((permit.window_id, permit.display_id, permit.capture_generation), (7, 1, self.generation))
+
+
+class OnlinePictureRetry(PlanningFixture):
+    async def _start_retry(self, *, live_fallback=False, sent=False):
+        await self.connect(LIVE if live_fallback else CAPABILITIES, live_consent=live_fallback)
+        if live_fallback:
+            self.decide = lambda body: "wait 1500"
+            self.observe(1, "loading")
+            self.submit("input.text.append", text="Press Next")
+            await self.settle(lambda: self.session.live_bridge.live
+                              and self.session.vision._frames[-1].decision == "wait")
+            self.arrived.clear()
+        self.attempts = []
+        self.resume = asyncio.Event()
+        self.decide = lambda body: 'say "Cannot continue"'
+
+        async def handle(request):
+            parts = json.loads(request.content)["messages"][-1]["content"]
+            urls = [part["image_url"]["url"] for part in parts if part["type"] == "image_url"]
+            self.attempts.append(base64.b64decode(urls[-1].partition(",")[2]))
+            if len(self.attempts) == 1:
+                if sent:
+                    await request.extensions["trace"]("http11.send_request_body.complete", {})
+                self.arrived.set()
+                await self.resume.wait()
+                if sent:
+                    raise httpx.ReadError("lost reply", request=request)
+                raise httpx.ConnectError("offline", request=request)
+            return await self.model(request)
+
+        self.session.router.adapters[0].transport = httpx.MockTransport(handle)
+        if live_fallback:
+            self.decline = self.enterContext(patch.object(
+                self.session.live_bridge, "prepare_plan_lines", AsyncMock(return_value=None)))
+            self.assertIsNone(await self.later(2, "start", 1))
+        else:
+            self.observe(1, "start")
+            self.submit("input.text.append", text="Press Next")
+        await asyncio.wait_for(self.arrived.wait(), 2)
+
+    async def _replace_frame(self):
+        snapshot = self.session._subscription_snapshot()
+        seq = self.session.latest_frame_seq
+        self.assertIsNone(await self.later(seq + 1, "newer", seq))
+        self.assertEqual(self.session._subscription_snapshot(), snapshot)
+        self.resume.set()
+        await self.result()
+        self.assertEqual(self.attempts, [jpeg("start"), jpeg("newer")])
+        self.assertEqual([r.status for r in self.session.budget.reservations[-2:]], ["released", "settled"])
+        self.assertFalse(self.actions())
+
+    async def test_continuously_changing_picture_exhausts_replans_without_acting(self):
+        await self.connect(CAPABILITIES)
+        attempts = []
+
+        async def handle(request):
+            seq = len(attempts) + 1
+            attempts.append(seq)
+            if seq <= MAX_REPLANS + 1:
+                self.later_frame(seq + 1, f"changed-{seq}", seq)
+                await self.settle(lambda: self.session.latest_frame_seq == seq + 1)
+            raise httpx.ConnectError("offline", request=request)
+
+        self.session.router.adapters[0].transport = httpx.MockTransport(handle)
+        self.observe(1, "start")
+        self.submit("input.text.append", text="Press Next")
+        result = await self.result()
+        self.assertEqual(result["status"], "stale")
+        self.assertEqual(len(attempts), MAX_REPLANS + 1)
+        self.assertEqual([r.status for r in self.session.budget.reservations], ["released"] * (MAX_REPLANS + 1))
+        self.assertFalse(self.actions())
+        self.assertIn("kept changing", result["summary"])
+
+    async def test_online_retry_replans_with_current_picture(self):
+        await self._start_retry()
+        await self._replace_frame()
+
+    async def test_live_fallback_replans_with_current_picture(self):
+        await self._start_retry(live_fallback=True)
+        self.decline.assert_awaited_once()
+        await self._replace_frame()
+
+    async def test_current_picture_retries_with_one_reservation(self):
+        await self._start_retry()
+        self.resume.set()
+        await self.result()
+        self.assertEqual(self.attempts, [jpeg("start")] * 2)
+        self.assertEqual([r.status for r in self.session.budget.reservations], ["settled"])
+
+    async def test_lost_reply_preserves_pending_spend(self):
+        await self._start_retry(sent=True)
+        self.assertIsNone(await self.later(2, "newer", 1))
+        self.resume.set()
+        await self.result()
+        self.assertEqual(self.attempts, [jpeg("start")])
+        self.assertEqual(self.session.budget.reservations[0].status, "failed_pending")
+        self.assertFalse(self.actions())
+
+    async def test_stop_during_connection_attempt_does_not_retry(self):
+        await self._start_retry()
+        self.submit("task.dismiss")
+        self.assertEqual((await self.result())["status"], "stopped")
+        self.resume.set()
+        await self.settle(lambda: not self.session.planner_producers)
+        self.assertEqual(self.attempts, [jpeg("start")])
+        self.assertEqual(self.session.budget.reservations[0].status, "failed_pending")
+        self.assertFalse(self.actions())
+
+    async def test_live_fallback_retries_current_picture_once(self):
+        await self._start_retry(live_fallback=True)
+        self.decline.assert_awaited_once()
+        count = len(self.session.budget.reservations)
+        self.resume.set()
+        await self.result()
+        self.assertEqual(self.attempts, [jpeg("start")] * 2)
+        self.assertEqual(len(self.session.budget.reservations), count)
+        self.assertEqual(self.session.budget.reservations[-1].status, "settled")
+
+    async def test_live_fallback_requires_current_authorization(self):
+        await self._start_retry(live_fallback=True)
+        self.decline.assert_awaited_once()
+        self.session.screen_authorized = False
+        await self._assert_stale()
+
+    async def test_changed_scope_stops_retry(self):
+        await self._start_retry()
+        self.session.scope_id = "another-window"
+        await self._assert_stale()
+
+    async def test_revoked_screen_authorization_stops_retry(self):
+        await self._start_retry()
+        self.session.screen_authorized = False
+        await self._assert_stale()
+
+    async def test_picture_retry_stops_when_window_sharing_ends(self):
+        await self._start_retry()
+        self.session.window_shared = False
+        await self._assert_stale()
+
+    async def _assert_stale(self):
+        self.resume.set()
+        task = await self.result()
+        self.assertEqual(self.attempts, [jpeg("start")])
+        self.assertEqual(task["status"], "stale")
+        self.assertEqual(self.session.budget.reservations[-1].status, "released")
+        self.assertFalse(self.actions())
 
 
 class HostedPlanning(PlanningFixture):
