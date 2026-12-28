@@ -19,20 +19,55 @@ struct DocumentBlanknessLoopbackTests {
         defer { try? FileManager.default.removeItem(at: scratch) }
         let token = BrainProcessManager.generateOwnerToken()
         let server = Process()
-        let output = Pipe()
+        // A regular file keeps both startup and diagnostics independent of pipe EOF.
+        let log = scratch.appending(path: "server.log")
+        try Data().write(to: log)
+        let output = try FileHandle(forWritingTo: log)
+        defer { try? output.close() }
         server.standardOutput = output
         server.currentDirectoryURL = scratch
         server.environment = ["HOME": scratch.path, "CANOPY_OWNER_TOKEN": token,
                               "PYTHONPATH": root.appending(path: "brain/src").path]
         server.executableURL = URL(fileURLWithPath: try #require(Self.python))
         server.arguments = ["-B", "-s", root.appending(path: "brain/tests/document_blankness_loopback.py").path, scenario]
-        try server.run()
-        defer {
-            if server.isRunning { server.terminate() }
-            server.waitUntilExit()
+        // Capture even an exit that happens before the client resumes on another thread.
+        let (exits, signal) = AsyncStream<Int32>.makeStream()
+        server.terminationHandler = { process in
+            signal.yield(process.terminationStatus)
+            signal.finish()
         }
-        let line = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
-        let port = try #require(UInt16(line.trimmingCharacters(in: .whitespacesAndNewlines)))
+        func exitStatus() async -> Int32? {
+            let timeout = Task {
+                try await Task.sleep(for: .seconds(10))
+                signal.finish()
+            }
+            defer { timeout.cancel() }
+            var iterator = exits.makeAsyncIterator()
+            return await iterator.next()
+        }
+
+        try server.run()
+        defer { if server.isRunning { server.terminate() } }
+        do {
+            let deadline = ContinuousClock.now + .seconds(15)
+            var line = try String(contentsOf: log, encoding: .utf8)
+            while !line.contains("\n"), server.isRunning, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+                line = try String(contentsOf: log, encoding: .utf8)
+            }
+            let port = try #require(UInt16(line.trimmingCharacters(in: .whitespacesAndNewlines)))
+            try await connect(port: port, token: token, scenario: scenario)
+        } catch {
+            if server.isRunning { server.terminate() }
+            _ = await exitStatus()
+            throw error
+        }
+        let status = await exitStatus()
+        let trace = try String(contentsOf: log, encoding: .utf8)
+        #expect(status == 0, "Missing or unsuccessful server exit: \(trace)")
+    }
+
+    private func connect(port: UInt16, token: String, scenario: String) async throws {
         let url = try #require(URL(string: "ws://127.0.0.1:\(port)/v1/session"))
         let gate = LiveExecutionAuthority(mode: .drive)
         let admitted = gate.admit(startMonitor: { { true } })
@@ -43,9 +78,6 @@ struct DocumentBlanknessLoopbackTests {
         try await exercise(client, gate, token, scenario)
         #expect(gate.lastWriteTimestamp == nil)
         await client.stopAndDisconnect(preservingTask: true)
-        server.waitUntilExit()
-        let trace = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        #expect(server.terminationStatus == 0, "\(trace)")
     }
 
     private func exercise(_ client: BrainConnection, _ gate: LiveExecutionAuthority,
