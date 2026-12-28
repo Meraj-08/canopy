@@ -4999,6 +4999,41 @@ public final class DesktopActionExecutor {
                 frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier,
                 window: context.window, focused: focused)
         }
+        let thumbnails = context.bundle == "com.apple.Preview" && section == "View" &&
+            (label == "Thumbnails" || item == "Thumbnails")
+        if thumbnails && (label != "Thumbnails" || item != label || !parents.isEmpty) {
+            return .refused("Check the exact Preview Thumbnails menu item.")
+        }
+        let thumbnailRevision = context.authority.activeRevision
+        var thumbnailBindingLost = false
+        func thumbnailSelection(afterPress: Bool) -> PreviewThumbnails.Selection? {
+            guard !thumbnailBindingLost else { return nil }
+            let selection = PreviewThumbnails.read(current: {
+                guard let permit = action.permit, permit.cmdID == action.id,
+                      let windowID = permit.windowID, windowID != 0, boundScope?.windowID == windowID,
+                      let thumbnailRevision, !context.behind,
+                      let now = find(), now.parents.isEmpty,
+                      now.heading == heading, now.menu == menu, now.command == command,
+                      command.string(kAXTitleAttribute) == "Thumbnails",
+                      (afterPress ? context.sameWindow() : context.sameFocus()), viewInFront(),
+                      observationCurrent(identity), !Task.isCancelled,
+                      context.authority.activeRevision == thumbnailRevision,
+                      permit.expiresAt > Date().timeIntervalSince1970 else { return false }
+                return true
+            }, sample: {
+                var owner: pid_t = 0
+                guard AXUIElementGetPid(command, &owner) == .success, owner == context.target.processIdentifier,
+                      let entries = menu.read(kAXChildrenAttribute) as? [AXUIElement], entries.count <= 256,
+                      let index = entries.firstIndex(of: command),
+                      PreviewThumbnails.uniqueItem(entries.map(\.rawLabel), index: index) else { return nil }
+                var value: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(command, kAXMenuItemMarkCharAttribute as CFString, &value)
+                return PreviewThumbnails.selection(status: status, mark: value as? String)
+            })
+            // Do not retry a lost binding or an ambiguous mark during settling.
+            if selection == nil { thumbnailBindingLost = true }
+            return selection
+        }
         func currentView() -> QuietMenu.RequestedView? {
             guard let view, !hasSensitiveContent,
                   view.current(observation: binding, revision: context.authority.activeRevision),
@@ -5079,7 +5114,7 @@ public final class DesktopActionExecutor {
                 return now.command == command && now.parents == parents && command.rawLabel == label
             },
             recheck: reviewed, prepare: { before = AXChangeProbe(root: context.root, target: nil) },
-            requireVerification: makingBold || !generalActions || quietView != nil,
+            requireVerification: thumbnails || makingBold || !generalActions || quietView != nil,
             requestDeadline: quietView?.deadline,
             grounded: { opening.grounded(context.groundedWindows()) && (quietView == nil || viewInFront()) },
             openedWindow: { context.openedWindow(opening) },
@@ -5089,13 +5124,16 @@ public final class DesktopActionExecutor {
                                    kind: action.kind, mode: context.mode, window: context.window)
                 }
                 if let bold { return bold.precommit(root: context.root, hold: hold) }
-                return hold()
+                if let refusal = hold() { return refusal }
+                if thumbnails { return PreviewThumbnails.precommit(thumbnailSelection(afterPress: false)) }
+                return nil
             },
             write: {
                 opening.freezeBeforeWrite()
                 pressed = Date()
                 return command.pressOnce()
             }, effect: {
+                if thumbnails { return PreviewThumbnails.effect(thumbnailSelection(afterPress: true)) }
                 if let bold {
                     guard let boldProof, find()?.command == command else { return .none }
                     return bold.readback(boldProof, root: context.root,
