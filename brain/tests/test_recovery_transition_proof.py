@@ -729,8 +729,9 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
         field = editor(1, "Body")
         typed = verified("AX selection replacement matched")
         append = dict(typed, appended_to="a" * 64, edit_stamp="b" * 64)
-        for visible in (True, False):
-            with self.subTest(visible=visible):
+        # With matching stamps only the visible AX contradiction rules out an append.
+        for visible, prior in ((True, append["appended_to"]), (True, "c" * 64), (False, "c" * 64)):
+            with self.subTest(visible=visible, prior=prior):
                 self.setUp()
                 self.s.active_app = TEXTEDIT
                 self.s.update_elements([field], window_id=41)
@@ -738,12 +739,28 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                 after = replace(field, value_preview="Ready" if visible else None)
                 task = await self.run_goal(
                     ['type "Log:"', 'type "Ready"', 'done "Finished"', "complete"],
-                    [(dict(typed, edit_stamp="c" * 64), [log], TEXTEDIT, 41),
+                    [(dict(typed, edit_stamp=prior), [log], TEXTEDIT, 41),
                      (append.copy(), [after], TEXTEDIT, 41)],
                     'First type "Log:", then append "Ready".')
                 self.assertNotEqual(task["status"], "completed", task)
                 self.assertFalse(task["steps"][-1]["done"], task)
                 self.assertEqual([c["kind"] for c in self.commands], ["type", "type"])
+
+    async def test_native_append_requires_same_editor_despite_valid_stamps(self):
+        field = editor(1, "Body")
+        for after in (replace(field, label="Other"), replace(field, frame=(20, 40, 300, 200))):
+            with self.subTest(after=after):
+                self.setUp()
+                task = await self.run_goal(
+                    ["open Notes", "open TextEdit", 'type "Ready"', 'done "Finished"', "complete"],
+                    [(verified("Foreground app verified"), [], NOTES, 21),
+                     (verified("Foreground app verified"), [field], TEXTEDIT, 41),
+                     (dict(verified("AX selection replacement matched"), appended_to="a" * 64,
+                           edit_stamp="b" * 64), [after], TEXTEDIT, 41)],
+                    'Open Notes, then open TextEdit and append "Ready".')
+                self.assertEqual(task["status"], "unverified", task)
+                self.assertFalse(task["steps"][-1]["done"], task)
+                self.assertEqual([c["kind"] for c in self.commands].count("type"), 1)
 
     async def test_final_append_cannot_pass_with_replaced_document(self):
         before = replace(editor(1, ""), value_preview="Log: ")
