@@ -203,8 +203,9 @@ public final class DesktopActionExecutor {
     }
     private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
     private var documentOrigin: DocumentBlankness.Origin?
-    private var documentRefusal: DocumentBlankness.Refusal?
-    private var createdDocument: (window: AXUIElement, field: AXUIElement)? {
+    private typealias DocumentEditor = (window: AXUIElement, field: AXUIElement)
+    private var documentRefusal: DocumentBlankness.Pending<AXUIElement>?
+    private var createdDocument: DocumentEditor? {
         didSet {
             documentOrigin = nil
             documentRefusal = nil
@@ -1111,8 +1112,7 @@ public final class DesktopActionExecutor {
                         adaptiveLesson: Bool = false, sessionID: String? = nil,
                         after commandID: String? = nil) -> DesktopObservation? {
         // Even a failed or incomplete first scan consumes the opportunity.
-        let refusal = documentRefusal
-        documentRefusal = nil
+        let pendingDocument = DocumentBlankness.Pending.take(&documentRefusal)
         let previousMailWindow = window
         defer { refreshMailReview(previousWindow: previousMailWindow) }
         // Losing a visual binding normally retires every point. Only a complete
@@ -1418,13 +1418,12 @@ public final class DesktopActionExecutor {
             lastObservation = DesktopObservation(bundleID: bundle, elements: controlsOnly, scopeID: scopeID,
                                                  scanStatus: status.rawValue, layer: layerRole)
             lastObservationScope = boundScope
-            if let refusal, refusal.matches(sessionID: sessionID, commandID: commandID),
-               let origin = documentOrigin, let createdDocument,
-               let scan = documentScan(origin) {
-                observation.documentBlankness = refusal.checked(in: scan) {
-                    NewDocumentAction.blankDocument(win, field: createdDocument.field, root: root,
+            if let pendingDocument, pendingDocument.refusal.matches(sessionID: sessionID, commandID: commandID),
+               let scan = documentScan(pendingDocument.refusal.before.origin, editor: pendingDocument.editor) {
+                observation.documentBlankness = pendingDocument.refusal.checked(in: scan) {
+                    NewDocumentAction.blankDocument(win, field: pendingDocument.editor.field, root: root,
                                                     pid: target.processIdentifier)
-                        && observationCurrent(scan.binding) && authority?.activeRevision == origin.revision
+                        && observationCurrent(scan.binding) && authority?.activeRevision == scan.origin.revision
                         && authority?.hasUnresolvedWrite == false && !Task.isCancelled
                 }
             }
@@ -1966,8 +1965,8 @@ public final class DesktopActionExecutor {
             snapshots[ref]?.focused == true && snapshots[ref]?.ambiguous != true
     }
 
-    private func documentScan(_ origin: DocumentBlankness.Origin) -> DocumentBlankness.Scan? {
-        guard let createdDocument, let app, app.isActive, !app.isTerminated,
+    private func documentScan(_ origin: DocumentBlankness.Origin, editor createdDocument: DocumentEditor) -> DocumentBlankness.Scan? {
+        guard let app, app.isActive, !app.isTerminated,
               app.bundleIdentifier == "com.apple.TextEdit", !Task.isCancelled,
               authority?.mode == .drive, authority?.activeRevision == origin.revision,
               authority?.hasUnresolvedWrite == false, activeListTaskID == origin.localTaskID,
@@ -2052,12 +2051,14 @@ public final class DesktopActionExecutor {
         // Only a fresh, unique resolution may restore it for this review.
         var resolved: WindowCaptureScope?
         if request.command.args.expect == "new_document", let prior, prior.windowID != 0 {
-            guard let origin = documentOrigin, let current = boundScope,
-                  let match = VerifiedTarget.resolve(current),
-                  origin.matchesReview(prior: prior, resolved: match, scope: fresh.scopeID,
-                                       task: activeListTaskID, revision: authority?.activeRevision)
+            guard let current = boundScope,
+                  let match = DocumentBlankness.restoredScope(prior: prior, resolved: VerifiedTarget.resolve(current))
             else { clearReview(); return nil }
             resolved = match
+            if documentOrigin?.matchesReview(prior: prior, resolved: match, scope: fresh.scopeID,
+                                             task: activeListTaskID, revision: authority?.activeRevision) != true {
+                documentOrigin = nil
+            }
         }
         guard lease.approve(request, current: editorIdentity(request)) else { clearReview(); return nil }
         _ = releaseCaptureHold(freshScope: resolved)
@@ -2444,13 +2445,13 @@ public final class DesktopActionExecutor {
         approvedActionID = nil
         manipulationDestination = nil
         let task = activeListTaskID
-        var before: (scan: DocumentBlankness.Scan, taskID: String, expires: ContinuousClock.Instant)?
+        var before: (editor: DocumentEditor, scan: DocumentBlankness.Scan, taskID: String, expires: ContinuousClock.Instant)?
         if let origin = documentOrigin, origin.sessionID == sessionID,
            action.args.expect == "new_document", let lease = editLease,
            lease.approved, .now < lease.expires,
            lease.review.matches(action, mode: mode, bundle: "com.apple.TextEdit"),
-           let scan = documentScan(origin), lease.review.editorRef == scan.fieldRef {
-            before = (scan, lease.review.taskID, lease.expires)
+           let createdDocument, let scan = documentScan(origin, editor: createdDocument), lease.review.editorRef == scan.fieldRef {
+            before = (createdDocument, scan, lease.review.taskID, lease.expires)
         }
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated,
                                         askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest)
@@ -2469,10 +2470,11 @@ public final class DesktopActionExecutor {
            let scope = boundScope, let resolved = VerifiedTarget.resolve(scope) {
             documentOrigin = .init(sessionID: sessionID, localTaskID: task, revision: revision,
                                    creationID: action.id, scopeID: scopeID, windowID: resolved.windowID)
-        } else if let before, before.scan.origin == documentOrigin, before.scan.binding == binding,
+        } else if let before, activeListTaskID == task, authority.activeRevision == revision,
+                  before.scan.binding == binding,
                   before.scan.generation == captureGeneration, !authority.hasUnresolvedWrite {
-            documentRefusal = .init(before: before.scan, taskID: before.taskID, commandID: action.id,
-                                    expires: before.expires, result: result)
+            documentRefusal = .init(editor: before.editor, before: before.scan, taskID: before.taskID,
+                                    commandID: action.id, expires: before.expires, result: result)
         }
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&

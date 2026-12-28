@@ -27,6 +27,11 @@ struct DocumentBlanknessTests {
             origin.matchesReview(prior: window(), resolved: resolved, scope: scopeID ?? scope,
                                  task: taskID ?? task, revision: revision)
         }
+        // CG identity may first become available after creation.
+        #expect(DocumentBlankness.restoredScope(prior: window(), resolved: window()) == window())
+        #expect(DocumentBlankness.restoredScope(prior: window(), resolved: nil) == nil)
+        #expect(DocumentBlankness.restoredScope(prior: window(), resolved: window(73)) == nil)
+        #expect(DocumentBlankness.restoredScope(prior: window(), resolved: window(x: 1)) == nil)
         #expect(matches(window()))
         #expect(!matches(window(0)))
         #expect(!matches(window(73)))
@@ -35,6 +40,24 @@ struct DocumentBlanknessTests {
         #expect(!matches(window(), scopeID: UUID()))
         #expect(!matches(window(), taskID: UUID()))
         #expect(!matches(window(), revision: nil))
+    }
+
+    @Test func cleanRefusalRetainsOnlyThePreDispatchEditor() throws {
+        var edit: (window: Int, field: Int)? = (11, 22)
+        let original = try #require(edit)
+        let before = scan(generation: 4)
+        edit = nil // .text retires the edit binding before settlement
+        var slot = DocumentBlankness.Pending(editor: original, before: before,
+            taskID: "task", commandID: "edit", expires: deadline,
+            result: .refused("A readable, ordinary text field is required", refresh: true))
+        let pending = try #require(DocumentBlankness.Pending.take(&slot))
+        #expect(DocumentBlankness.Pending.take(&slot) == nil)
+        #expect(edit == nil)
+        let evidence = pending.refusal.checked(in: scan()) {
+            pending.editor.window == 11 && pending.editor.field == 22
+        }
+        #expect(evidence?.refusal.before == before)
+        #expect(pending.refusal.checked(in: scan()) { pending.editor.field == 23 } == nil)
     }
 
     @Test func refusalStopsMatchingAtExactExpiry() throws {

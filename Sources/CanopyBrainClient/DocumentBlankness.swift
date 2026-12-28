@@ -17,6 +17,31 @@ struct DocumentBlankness: Equatable, Sendable {
         }
     }
 
+    // Restoring a validated capture scope does not require creation evidence.
+    static func restoredScope(prior: WindowCaptureScope, resolved: WindowCaptureScope?) -> WindowCaptureScope? {
+        guard prior.windowID > 0, prior == resolved else { return nil }
+        return resolved
+    }
+
+    /// Only the next observation can compare these objects. Never an edit target.
+    struct Pending<Handle> {
+        let editor: (window: Handle, field: Handle)
+        let refusal: Refusal
+
+        static func take(_ pending: inout Self?) -> Self? {
+            defer { pending = nil }
+            return pending
+        }
+
+        init?(editor: (window: Handle, field: Handle), before: Scan, taskID: String,
+              commandID: String, expires: ContinuousClock.Instant, result: DesktopResult) {
+            guard let refusal = Refusal(before: before, taskID: taskID, commandID: commandID,
+                                        expires: expires, result: result) else { return nil }
+            self.editor = editor
+            self.refusal = refusal
+        }
+    }
+
     struct Scan: Equatable, Sendable {
         let origin: Origin
         let binding: UUID
