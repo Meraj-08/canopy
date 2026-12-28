@@ -1221,7 +1221,8 @@ struct LiveSessionRuntimeTests {
         #expect(session.isRunning)
         #expect(stream.isStreaming)
         #expect(session.selectedLocalFrameCount == 0)
-        #expect(executor.visualScopeID != nil)
+        #expect(executor.visualScopeID == nil)
+        #expect(session.frameProbe == nil)
     }
 
     @Test func delayedAckRejectsBindAfterPermissionLossOrNotice() async throws {

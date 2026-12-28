@@ -276,6 +276,7 @@ extension LiveSessionController {
         guard captureIsCurrent() else { throw CancellationError() }
 
         let scope = executor.captureScope()
+        var advisory: ObservationFreshnessState?
         if let frame = selected, let stream, stream.target == observed, let scope,
            !WindowCaptureScope.containsSecureControl(in: rawObservation.elements),
            scope.invalidationReason(comparedTo: frame.scope) == nil, stream.isCurrent(frame) {
@@ -302,6 +303,7 @@ extension LiveSessionController {
                         rawObservation.scanStatus != "complete" ||
                         freshness.status == .crossModalSkewExceeded
                     if advisoryUnknown {
+                        advisory = freshness
                         lastLocalObservationRejection = freshness.invalidationReason ?? .staleGeneration
                     } else {
                         // Ordinary pending/settled visual change or settling-window notice:
@@ -316,10 +318,18 @@ extension LiveSessionController {
                     handleSelectedLocalFrame(selectedID)
                 }
             }
-            executor.bindVisualFrame(frame, stream: stream)
+            let layout = stream.currentLayoutRevision
+            if advisory != nil {
+                // The scoped picture can inform a reply, but this scan cannot authorize input.
+                // Keep the inspection hold until a new observation resets it.
+                latestSelectedLocalFrame = nil
+                executor.bindAdvisoryScope(frame.scope, stream: stream)
+            } else {
+                executor.bindVisualFrame(frame, stream: stream)
+                frameProbe = WindowPlanProbe(frame, layoutRevision: layout)
+            }
             let binding = executor.currentCaptureBinding
             let sent = releasingSelections()
-            frameProbe = WindowPlanProbe(frame, layoutRevision: stream.currentLayoutRevision)
             if let voiceQuery {
                 try await conn.replyToVoiceQuery(
                     voiceQuery,
@@ -342,9 +352,17 @@ extension LiveSessionController {
                     observation: sent, lesson: try evidence()
                 )
             }
-            guard captureIsCurrent(), windowStream === stream, executor.captureScope() == scope,
+            guard captureIsCurrent(), windowStream === stream,
+                  advisory == nil ? executor.captureScope() == scope
+                      : executor.advisoryScopeIsCurrent(scope, stream: stream),
                   executor.currentCaptureBinding == binding, stream.isCurrent(frame),
-                  !stream.hasPendingLocalNotice, stream.hasFreshLocalPair else {
+                  !stream.hasPendingLocalNotice, stream.currentLayoutRevision == layout,
+                  !executor.hasSensitiveContent,
+                  advisory.map({ prior in
+                      let current = stream.localObservationFreshness
+                      return current.status == prior.status && current.invalidationReason == prior.invalidationReason
+                          && current.frameIdentity == prior.frameIdentity && current.axIdentity == prior.axIdentity
+                  }) ?? stream.hasFreshLocalPair else {
                 if connection === conn, observationID == observationGeneration {
                     emergencyStop(reason: "Window changed while sharing the observation", interrupted: true)
                 }
@@ -407,12 +425,14 @@ extension LiveSessionController {
                 turn != nil && conn.authority?.activeRevision == turn && !executor.captureHeld && stream.owns(probe)
         }
         @MainActor final class PendingLocalDelivery {
-            var identity: (generation: UInt64, revision: UInt64, seq: UInt32, scope: WindowCaptureScope)?
+            var identity: (generation: UInt64, revision: UInt64, base: UInt32, seq: UInt32, scope: WindowCaptureScope)?
+            var retryable = false
             var selection: NativeObservationIdentity?
             var unsettled = false
 
             func clear() {
                 identity = nil
+                retryable = false
                 selection = nil
                 unsettled = false
             }
@@ -457,40 +477,39 @@ extension LiveSessionController {
                 pendingLocal.clear()
                 return .needsObservation
             }
-            // Retry of an unACKed frame (e.g., rate_limited/action_pending at 750ms within 1.5s cache age):
-            // keep transport retry independent of policy consumption, storing identity only (no JPEG/sample).
+            // A retryable refusal leaves the selection undelivered. Keep only its identity
+            // while the old pair ages out. A fresh successor can carry the same change
+            // even when the policy has already consumed it and the pixels are identical.
             let currentRevision = stream.currentLayoutRevision
-            if let pending = pendingLocal.identity,
-               pending.generation == frame.captureGeneration,
-               pending.revision == currentRevision,
-               pending.seq == frame.seq,
-               pending.scope == frame.scope,
-               probe.sequence < frame.seq {
-                if stream.isAuthorizedForDelivery(frame, privacyAllowed: true) {
-                    return .frame(frame)
-                }
-                pendingLocal.clear()
-                return .unchanged
+            let retry = pendingLocal.retryable && pendingLocal.identity.map {
+                $0.generation == frame.captureGeneration && $0.revision == currentRevision
+                    && $0.base == probe.sequence && $0.scope == frame.scope && $0.seq <= frame.seq
+            } == true
+            if retry, pendingLocal.identity?.seq == frame.seq {
+                guard stream.isAuthorizedForDelivery(frame) else { return .unchanged }
+                return .frame(frame)
             }
-            if let selectedID = stream.selectLocalFrame(frame, backpressured: false, privacyAllowed: true) {
-                pendingLocal.identity = (frame.captureGeneration, currentRevision, frame.seq, frame.scope)
-                pendingLocal.selection = selectedID
+            let selected = stream.selectLocalFrame(frame)
+            if selected != nil || (retry && stream.hasFreshLocalPair && stream.isAuthorizedForDelivery(frame)) {
+                pendingLocal.identity = (frame.captureGeneration, currentRevision, probe.sequence, frame.seq, frame.scope)
+                pendingLocal.selection = selected ?? freshness.frameIdentity
                 pendingLocal.unsettled = false
                 return .frame(frame)
             }
             if stream.allowsFreshUnsettledSingleFrame(frame, privacyAllowed: true) {
-                pendingLocal.identity = (frame.captureGeneration, currentRevision, frame.seq, frame.scope)
+                pendingLocal.identity = (frame.captureGeneration, currentRevision, probe.sequence, frame.seq, frame.scope)
                 pendingLocal.selection = nil
                 pendingLocal.unsettled = true
                 return .frame(frame)
             }
-            pendingLocal.clear()
+            if !retry { pendingLocal.clear() }
             return .unchanged
         }, send: { [weak self] frame in
             guard let self, let probe = self.frameProbe else {
                 pendingLocal.clear()
                 throw CancellationError()
             }
+            pendingLocal.retryable = false
             self.readGate.pictureSent()
             try await conn.sendLaterFrame(frame, replacing: probe.sequence, scopeID: scopeID,
                                           binding: executor.currentCaptureBinding) {
@@ -521,6 +540,8 @@ extension LiveSessionController {
             self.annotationStore.clearAll()
             self.overlayController.update(annotations: [], companion: self.companion)
             return true
+        }, retryRefused: {
+            pendingLocal.retryable = true
         }, observeAgain: { [weak self] in
             pendingLocal.clear()
             guard let self, isCurrent() else { return }

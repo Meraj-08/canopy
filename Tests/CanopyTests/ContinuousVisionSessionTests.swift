@@ -217,6 +217,87 @@ struct ContinuousVisionSessionTests {
         }
     }
 
+    @Test(.enabled(if: python != nil), arguments: ["truncated", "ambiguous", "skew"])
+    func advisoryPictureSurvivesConnectedSendAndRequiresFreshRead(_ mode: String) async throws {
+        try await withFixture { f in
+            let connection = try #require(f.session.connection)
+            let complete = try #require(f.executor.syntheticWindow?.observation)
+            try await f.show(20)
+            if mode == "skew" {
+                try await Task.sleep(for: .milliseconds(1050))
+            } else {
+                f.executor.syntheticWindow?.observation = DesktopObservation(
+                    bundleID: complete.bundleID, elements: complete.elements, scopeID: complete.scopeID, scanStatus: mode)
+            }
+            f.session.isRunning = true
+            try await f.session.observeTarget(on: connection, target: f.target)
+            try await f.until("the advisory picture arrives") { try f.pictures().count == 1 }
+            #expect(f.session.isRunning && f.stream.isStreaming)
+            #expect(f.session.windowStream === f.stream)
+            #expect(f.session.authority?.isActive == true)
+            #expect(f.session.frameProbe == nil)
+            #expect(f.executor.visualScopeID == nil)
+            #expect(f.executor.captureScope() == nil)
+            #expect(f.session.selectedLocalFrameCount == 0)
+            f.executor.syntheticWindow?.observation = complete
+            let fresh = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
+            try await f.session.observeTarget(on: connection, target: f.target)
+            #expect(f.executor.visualScopeID == complete.scopeID)
+            #expect(f.session.frameProbe?.sequence == fresh.seq)
+            #expect(f.stream.hasFreshLocalPair)
+            #expect(f.pressed.isEmpty)
+        }
+    }
+
+    @Test(.enabled(if: python != nil), arguments: ["rate_limited", "action_pending"], [false, true])
+    func freshSuccessorAfterSkewedRetry(_ reason: String, changed: Bool) async throws {
+        try await withFixture(refuseOnce: reason) { f in
+            let connection = try #require(f.session.connection)
+            let events = await connection.eventStream()
+            let receiver = Task { @MainActor in
+                for await event in events {
+                    if case .visionFrame = event { await f.session.handleServerEvent(event) }
+                }
+            }
+            defer { receiver.cancel() }
+            try await f.show(20)
+            f.session.isRunning = true
+            try await f.session.observeTarget(on: connection, target: f.target)
+            let base = try #require(f.session.frameProbe?.sequence)
+            f.session.taskStarted = true
+            f.session.startContinuousVision(on: connection)
+            let pump = try #require(f.session.visionPump)
+            defer { pump.stop() }
+
+            // Confirm the change, then pair a fresh still just before the first offer.
+            try await f.show(140)
+            let changedFrame = try #require(f.stream.latest())
+            try await Task.sleep(for: .milliseconds(475))
+            try #require(f.executor.canReplaceVisualFrame(with: changedFrame, stream: f.stream))
+            try await Task.sleep(for: .milliseconds(385))
+            let refused = try #require(try await f.stream.frame(since: changedFrame.timestamp.nextUp))
+            pump.noteActionCompleted()
+            try await f.until("the retry exceeds AX skew") {
+                pump.backpressureCount == 1 && pump.unchangedCount > 0
+                    && f.stream.localObservationFreshness.status == .crossModalSkewExceeded
+            }
+            #expect(pump.isActive && pump.sentCount == 1 && pump.acceptedCount == 0)
+            #expect(f.session.frameProbe?.sequence == base)
+            if changed { try await f.show(230, streamCallback: false) }
+            let fresh = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
+            #expect((fresh.sample != refused.sample) == changed)
+            try await f.until("the successor binds") { pump.acceptedCount == 1 }
+            #expect(f.session.frameProbe?.sequence == fresh.seq)
+            if !changed { #expect(f.session.latestSelectedLocalFrame?.frameSeq == fresh.seq) }
+            try await Task.sleep(for: .milliseconds(850))
+            let wire = try f.log()
+            #expect(wire.filter { $0.picture != nil }.compactMap(\.seq) == [base, refused.seq, fresh.seq])
+            #expect(wire.filter { $0.type == "media.frame.meta" }.compactMap(\.seq) == [refused.seq, fresh.seq])
+            #expect(pump.isActive && pump.sentCount == 2 && pump.acceptedCount == 1)
+            #expect(f.pressed.isEmpty)
+        }
+    }
+
     @Test(.enabled(if: python != nil, "Set CANOPY_TEST_BRAIN_PYTHON to a Python with the brain dependencies"),
           .timeLimit(.minutes(2)))
     func theSessionFollowsTheWindowAndForwardsLaterPictures() async throws {
@@ -615,6 +696,7 @@ struct ContinuousVisionSessionTests {
     }
 
     private func withFixture(replies: [String] = [], reservations: Bool = false, live: Bool = false,
+                             refuseOnce: String? = nil,
                              _ body: (Fixture) async throws -> Void) async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -631,6 +713,7 @@ struct ContinuousVisionSessionTests {
                               "REPLIES": replies.joined(separator: "|"),
                               "PYTHONPATH": [root.appending(path: "brain/src"), root.appending(path: "brain/tests")]
                                   .map(\.path).joined(separator: ":")]
+        if let refuseOnce { server.environment?["REFUSE_ONCE"] = refuseOnce }
         if live { server.environment?.merge(["LIVE": "1", "OPENAI_API_KEY": "fixture"]) { $1 } }
         server.arguments = ["-B", "-s", "-c", """
         import asyncio, base64, hashlib, json, os, signal, httpx, websockets
@@ -638,6 +721,14 @@ struct ContinuousVisionSessionTests {
         from canopy_brain.protocol import decode_media_frame
         from canopy_brain.providers import parse_provider_spec
         from canopy_brain.server import CanopyBrainServer
+
+        if "REFUSE_ONCE" in os.environ:
+            from canopy_brain.server import BrainSession
+            ingest = BrainSession.ingest_later_frame
+            def refuse_once(session, frame, meta):
+                BrainSession.ingest_later_frame = ingest
+                return session.vision.drop(os.environ["REFUSE_ONCE"])
+            BrainSession.ingest_later_frame = refuse_once
 
         pictures = 0
         replies = [r for r in os.environ["REPLIES"].split("|") if r]

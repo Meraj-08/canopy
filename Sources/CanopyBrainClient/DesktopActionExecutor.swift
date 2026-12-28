@@ -399,6 +399,20 @@ public final class DesktopActionExecutor {
         return VerifiedTarget.lessonIdentity(document: observedDocument, scope: boundScope)
     }
 
+    /// Attach the notice source for a read-only picture without binding an input target.
+    package func bindAdvisoryScope(_ scope: WindowCaptureScope, stream: WindowFrameStream) {
+        visualFrame = nil
+        visualHold = true
+        clearReview()
+        visualStream = stream
+        stream.localPinnedWatch = pinnedWatch
+        bindObservationScope(scope, mediaRequirement: .imageRequired, hasSecureControl: hasSecureControl)
+    }
+
+    package func advisoryScopeIsCurrent(_ scope: WindowCaptureScope, stream: WindowFrameStream) -> Bool {
+        visualHold && visualFrame == nil && visualStream === stream && verifiedWindowScope() == scope
+    }
+
     package func bindVisualFrame(_ frame: CapturedObservationFrame, stream: WindowFrameStream) {
         referenceSession = UUID()
         pointing.bind(frame, layout: stream.currentLayoutRevision, sameStream: visualStream === stream)
@@ -999,10 +1013,14 @@ public final class DesktopActionExecutor {
     }
 
     public func captureScope() -> WindowCaptureScope? {
+        visualHold ? nil : verifiedWindowScope()
+    }
+
+    private func verifiedWindowScope() -> WindowCaptureScope? {
         #if DEBUG
         if let syntheticWindow { return captureHeld || scopeRevoked || invalidated ? nil : syntheticWindow.scope }
         #endif
-        guard !requiresHuman, !captureHeld, !scopeRevoked, !hasSensitiveContent, !invalidated, !visualHold, let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
+        guard !requiresHuman, !captureHeld, !scopeRevoked, !hasSensitiveContent, !invalidated, let app, let window, let bundle = app.bundleIdentifier, !app.isTerminated,
               documentMatches(window), bindingMatches(root: AXUIElementCreateApplication(app.processIdentifier), window: window)
         else { return nil }
         return WindowCaptureScope.focused(pid: app.processIdentifier, bundle: bundle, observedWindow: window)
