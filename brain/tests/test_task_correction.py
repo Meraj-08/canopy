@@ -195,7 +195,8 @@ class CorrectionTests(unittest.TestCase):
             self.assertEqual(result.outstanding, pending)
             self.assertIsNone(result.proposal)
             self.assertTrue(result.invalidate_approvals)
-            self.assertEqual(result.purge_references, intent != Intent.PAUSE)
+            self.assertEqual(result.purge_references, intent == Intent.STOP)
+            self.assertEqual(result.suspend_references, intent != Intent.STOP)
 
     def test_joiner_cannot_split_hindi_word(self):
         for joiner in ("\u200c", "\u200d"):
@@ -214,7 +215,9 @@ class CorrectionTests(unittest.TestCase):
                 advice = self.advise(request, plan, receipt_count=count)
                 self.assertEqual(advice.decision, Decision.INSPECT)
                 self.assertIsNone(advice.proposal)
-                self.assertTrue(advice.purge_references and advice.invalidate_approvals)
+                self.assertTrue(advice.invalidate_approvals)
+                self.assertEqual(advice.purge_references, request.intent == Intent.EDIT)
+                self.assertEqual(advice.suspend_references, request.intent == Intent.CONTINUE)
         with self.assertRaises(TypeError):
             reconcile("task", self.plan, self.change, outstanding=())
 

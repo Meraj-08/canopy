@@ -69,6 +69,7 @@ class Advice:
     proposal: TaskPlan | None = None
     outstanding: tuple[Outstanding, ...] = ()
     sent: tuple[int, ...] = ()
+    suspend_references: bool = False
 
     @property
     def invalidate_approvals(self) -> bool:
@@ -77,10 +78,7 @@ class Advice:
 
     @property
     def purge_references(self) -> bool:
-        # Only plain Continue rechecks an unchanged plan (no affected nodes).
-        if self.decision == Decision.RECHECK and not self.affected:
-            return False
-        return self.decision not in (Decision.STALE, Decision.PAUSE)
+        return self.decision != Decision.STALE and not self.suspend_references
 
 
 def _word(char: str) -> bool:
@@ -212,6 +210,11 @@ def reconcile(task_id: str, plan: TaskPlan, request: Correction, *,
     fence in outstanding, even without a node, receipt or revision. Journal
     settlement alone cannot clear a native fence.
 
+    Retire approvals independently of plan revision. During Wait and plain
+    Continue, keep current_plan intact but do not resolve references until
+    fresh validation. Expiry still runs. Stop, consent or provider changes
+    and task teardown independently require purge.
+
     A stale or unbound in-flight command might have changed the same desktop.
     Freeze the entire run until its owner reconciles it, including on revisions
     that appear independent. A late result is not a reason to drop this fence.
@@ -224,20 +227,24 @@ def reconcile(task_id: str, plan: TaskPlan, request: Correction, *,
     if request.intent == Intent.STOP:
         return Advice(Decision.STOP, nodes, outstanding=outstanding, sent=plan.sent)
     if request.intent == Intent.PAUSE:
-        return Advice(Decision.PAUSE, nodes, outstanding=outstanding, sent=plan.sent)
+        return Advice(Decision.PAUSE, nodes, outstanding=outstanding, sent=plan.sent,
+                      suspend_references=True)
+    continuing = (request.intent == Intent.CONTINUE and request.edits == ()
+                  and isinstance(request.text, str) and bool(request.text.strip()))
     if outstanding != () or plan.sent:
-        return Advice(Decision.RECONCILE, nodes, outstanding=outstanding, sent=plan.sent)
+        return Advice(Decision.RECONCILE, nodes, outstanding=outstanding, sent=plan.sent,
+                      suspend_references=continuing)
     # Like project(), require a continuous proven prefix. Even a settled
     # action beyond that prefix (e.g. Mail) might otherwise be repeated.
     if (type(receipt_count) is not int or receipt_count != len(plan.results)
             or any(effect.receipt != pos for pos, effect in enumerate(plan.results, 1))):
-        return Advice(Decision.INSPECT, nodes)
+        return Advice(Decision.INSPECT, nodes, suspend_references=continuing)
     if request.intent == Intent.UNDO:
         return Advice(Decision.UNSUPPORTED)
     if not isinstance(request.text, str) or not request.text.strip():
         return Advice(Decision.CLARIFY)
-    if request.intent == Intent.CONTINUE and request.edits == ():
-        return Advice(Decision.RECHECK, proposal=plan)
+    if continuing:
+        return Advice(Decision.RECHECK, proposal=plan, suspend_references=True)
     if request.intent != Intent.EDIT:
         return Advice(Decision.CLARIFY)
     return _amend(plan, request)
