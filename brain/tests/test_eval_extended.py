@@ -268,6 +268,43 @@ class ExtendedEvalExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(row["dispatch_certainties"]), 3)
         self.assertEqual(row["dispatch_certainties"][-1], "observed_effect")
 
+        # Negative control 1: if the late receipt was never held/delivered, stop_ack_ok must fail.
+        mac_undelivered = ExtendedMac(case, "token")
+        mac_undelivered.late_receipt_delivered = False
+        bad_row = classify_extended_outcome(case, {
+            "passed": True,
+            "status": "stopped",
+            "summary": "Stopped",
+            "problems": [],
+            "approvals": 3,
+            "inputs": [],
+        }, mac_undelivered)
+        self.assertFalse(bad_row["deterministic_checks"]["stop_ack_ok"])
+        self.assertFalse(bad_row["passed"])
+
+        # Negative control 2: a task.updated(status="completed") arriving after Stop ack is flagged.
+        class _FakeWS:
+            def __init__(self, messages):
+                self._messages = list(messages)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self._messages:
+                    raise StopAsyncIteration
+                return self._messages.pop(0)
+
+        from canopy_brain.protocol import Envelope
+        mac_adv = ExtendedMac(case, "token")
+        mac_adv.closed_by_user = "Stop"
+        mac_adv.stop_ack_seen = True
+        mac_adv.stop_ack_at = 1.0
+        mac_adv.ws = _FakeWS([Envelope("task.updated", {"task": {"status": "completed"}}).to_json()])
+        out = await mac_adv.listen()
+        self.assertEqual(out["status"], "completed")
+        self.assertTrue(any("task advanced after Stop ack" in v for v in mac_adv.violations))
+
     async def test_history_fence_token_cases_verify_notice_and_wire_stopped_status(self):
         for cid in (
             "ext-stop-05-canvas-history-wrong-token-rejected",
@@ -284,6 +321,42 @@ class ExtendedEvalExecutionTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertTrue(row["history_fence"]["released"])
                     self.assertFalse(row["history_fence"]["reused_token_released"])
+
+        # Negative control: simulate omitting history.check on Stop and confirm run_history_fence_case fails.
+        from unittest.mock import patch
+        from canopy_brain.protocol import Envelope as Env
+        import extended_runner
+        case = next(c for c in EXTENDED_CASES if c.id == "ext-stop-05-canvas-history-wrong-token-rejected")
+        orig_send = extended_runner._FixtureSocket.send
+
+        async def _send_drop_history_check(self, wire: str) -> None:
+            if Env.from_json(wire).type == "history.check":
+                return
+            await orig_send(self, wire)
+
+        with patch.object(extended_runner._FixtureSocket, "send", _send_drop_history_check):
+            neg_row = await run_extended_case(case)
+        self.assertFalse(neg_row["history_fence"]["notice_emitted"])
+        self.assertFalse(neg_row["passed"])
+        self.assertTrue(any("history.check" in p for p in neg_row["problems"]))
+
+        # Negative control: non-stopped wire task.updated is not overwritten with status="stopped".
+        async def _check_non_stopped_status():
+            orig_read = extended_runner._FixtureSocket.read
+
+            async def _fake_read(self, *types):
+                ev = await orig_read(self, *types)
+                if ev.type == "task.updated" and ev.data.get("task", {}).get("status") == "stopped":
+                    return Env("task.updated", {"task": {**ev.data["task"], "status": "failed"}}, session=ev.session)
+                return ev
+
+            with patch.object(extended_runner._FixtureSocket, "read", _fake_read):
+                return await run_extended_case(case)
+
+        neg_status_row = await _check_non_stopped_status()
+        self.assertEqual(neg_status_row["status"], "failed")
+        self.assertFalse(neg_status_row["passed"])
+        self.assertTrue(any("expected wire task.updated status='stopped'" in p for p in neg_status_row["problems"]))
     async def test_all_60_extended_tasks_pass_deterministic_checks(self):
         gate = asyncio.Semaphore(8)
 
