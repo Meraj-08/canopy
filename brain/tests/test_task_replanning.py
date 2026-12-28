@@ -7,7 +7,7 @@ from canopy_brain.capability_registry import CompositionContext, Fact
 from canopy_brain.commands import CommandKind as K, parse_command
 from canopy_brain.dispatch import DispatchCertainty
 from canopy_brain.protocol import AXElement
-from canopy_brain.task_correction import Correction, Decision, Edit, Intent, Outstanding
+from canopy_brain.task_correction import Correction, Decision, Edit, Intent, Outstanding, reconcile
 from canopy_brain.task_plan import ConstraintKind, Obstacle, TaskPlan
 from canopy_brain.task_replanning import Rejection, replan
 
@@ -90,6 +90,20 @@ class ReplanningTests(unittest.TestCase):
         for obstacle in (None, Obstacle.LOGIN, Obstacle.REVIEW):
             self.refuse(Decision.INSPECT, plan=replace(self.plan, obstacle=obstacle))
 
+    def test_rejection_must_match_proven_prefix_and_destination(self):
+        for changes, decision in [
+            (dict(depends_on=("cmd2",)), Decision.INSPECT),
+            (dict(cmd_id="cmd1"), Decision.INSPECT),
+            (dict(receipt=4), Decision.RECONCILE),
+            (dict(parameters=(("text", "17"),)), Decision.CLARIFY),
+            (dict(capability="unknown"), Decision.UNSUPPORTED),
+        ]:
+            self.refuse(decision, failure=replace(self.failure, step=replace(self.failure.step, **changes)))
+        plan = replace(self.plan, goal=self.plan.goal + " in Body",
+                       constraints=(*self.plan.constraints, (ConstraintKind.DESTINATION, "Body")))
+        self.assertEqual(replan(**(self.args | dict(plan=plan))).route, (K.AX_SET,))
+        self.refuse(Decision.CLARIFY, plan=plan, target=replace(self.args["target"], label="Title"))
+
     def test_context_and_unsupported_commands(self):
         self.refuse(Decision.UNSUPPORTED, available=frozenset())
         self.refuse(Decision.UNSUPPORTED, context=replace(self.args["context"], general_actions=False))
@@ -112,3 +126,51 @@ class ReplanningTests(unittest.TestCase):
         for intent, decision in [(Intent.PAUSE, Decision.PAUSE), (Intent.STOP, Decision.STOP),
                                  (Intent.EDIT, Decision.CLARIFY)]:
             self.refuse(decision, correction=Correction("t", 1, "wait", intent=intent))
+
+
+class HeldOutTests(unittest.TestCase):
+    def test_equivalent_goals_and_corrections(self):
+        cases = [
+            ("Inspect TextEdit, create a blank page, enter 23 amber tiles, then open Finder",
+             "Inspect", "blank page", "23 amber tiles", "23", "Use 31 instead", "31"),
+            ("TextEdit जाँचो, नया पन्ना बनाओ, २३ अंबर टाइलें लिखो, फिर Finder खोलो",
+             "जाँचो", "नया पन्ना", "२३ अंबर टाइलें", "२३", "नहीं, ३१ रखो", "३१"),
+            ("TextEdit check karo, fresh page banao, 23 amber tiles likho, phir Finder kholo",
+             "check karo", "fresh page", "23 amber tiles", "23", "Nahi, 31 kar do", "31"),
+        ]
+        # Counts are [correct alternatives admitted, wrong alternatives admitted,
+        #             false advances]. Projection alone is a structural baseline.
+        before, after = [0, 0, 0], [0, 0, 0]
+        for goal, inspect, document, literal, old, change, new in cases:
+            args, bindings = fixture(goal, inspect, document, literal, old)
+            plan = args["plan"]
+            edit = Correction("t", 1, change, (Edit(ConstraintKind.QUANTITY, old, new),))
+            for request in (None, edit):
+                base = plan if not request else reconcile(
+                    "t", plan, request, outstanding=(), receipt_count=3).proposal
+                expected = literal if not request else literal.replace(old, new)
+                wrong = literal if request else literal.replace(old, new)
+                for i, value in enumerate((expected, wrong, expected + "!", expected.split()[0])):
+                    with self.subTest(goal=goal, request=request, value=value):
+                        candidate = route(f'ax_set #42 "{value}"')
+                        projection = base.project(bindings[:-1] + [(4, "candidate", candidate[0])])
+                        result = replan(**(args | dict(candidates=(candidate,), correction=request)))
+                        before[int(i != 0)] += int(projection is not None)
+                        after[int(i != 0)] += int(bool(result.route))
+                        before[2] += int(base.results != plan.results or 5 in base.ready
+                                         or bool(projection and projection[-1].receipt))
+                        after[2] += int(result.proposal is not None and (
+                            result.proposal.results != plan.results or 5 in result.proposal.ready))
+                        if i == 0:
+                            self.assertEqual(result.route, (K.AX_SET,))
+                            self.assertEqual(result.proposal, base)
+                            self.assertEqual(result.proposal.steps[3].objective, expected)
+                            self.assertEqual(result.proposal.ready, (4,))
+                        else:
+                            self.assertEqual(result.decision, Decision.UNSUPPORTED)
+                            self.assertIsNone(result.proposal)
+            ambiguous = replace(edit, text=change + " " + new)
+            self.assertEqual(replan(**args, correction=ambiguous).decision, Decision.CLARIFY)
+            self.assertEqual(replan(**args, correction=replace(edit, plan_revision=2)).decision, Decision.STALE)
+        self.assertEqual(before, [6, 18, 0])
+        self.assertEqual(after, [6, 0, 0])
