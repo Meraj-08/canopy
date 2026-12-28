@@ -644,6 +644,7 @@ public final class DesktopActionExecutor {
         let scope: WindowCaptureScope
         var observation: DesktopObservation
         var sensitive = false
+        var readScope: (@MainActor () -> WindowCaptureScope)?
         var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
         /// Takes the place of the final input, once the permit, grant and authority have allowed it.
         var press: (@MainActor (DesktopAction) async -> DesktopResult)?
@@ -1161,7 +1162,8 @@ public final class DesktopActionExecutor {
         if let syntheticWindow {
             guard expected == nil || expected == syntheticWindow.target else { return nil }
             lastObservation = syntheticWindow.observation
-            lastObservationScope = syntheticWindow.scope
+            boundScope = syntheticWindow.readScope?()
+            lastObservationScope = boundScope ?? syntheticWindow.scope
             return syntheticWindow.observation
         }
         #endif
