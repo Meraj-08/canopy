@@ -793,6 +793,31 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                     self.assertTrue(all(step["done"] for step in task["steps"]), task)
                 self.assertEqual(len(self.commands), 6)
 
+    async def test_committed_item_survives_requested_checkbox_in_same_window(self):
+        for command, label, window in (("ax_press #3", "Milk", 41), ("click #3", "Milk", 41),
+                                       ("ax_press #3", "Other", 41), ("ax_press #3", "Milk", 42)):
+            with self.subTest(command=command, label=label, window=window):
+                self.setUp()
+                self.s.active_app = REMINDERS
+                field = editor(2, "Title")
+                controls = [checkbox(3, label)]
+                self.s.update_elements([button(1, "New Reminder")], window_id=41)
+                task = await self.run_goal(
+                    ["ax_press #1", 'type "Soap"', "press return", command, 'done "Finished"', "complete"],
+                    [(verified("AX new item editor focused"), [field], REMINDERS, 41),
+                     (verified("AX selection replacement matched"), [field], REMINDERS, 41),
+                     (verified("AX reminder item matched"), controls, REMINDERS, 41),
+                     (verified("AX control changed from 0 to 1"), controls, REMINDERS, window)],
+                    'Press "New Reminder", then type "Soap", then check "Milk".')
+                if window == 41 and label == "Milk":
+                    self.assertEqual(task["status"], "completed", task)
+                    self.assertEqual([step["state"] for step in task["steps"]], ["verified"] * 3)
+                else:
+                    self.assertNotEqual(task["status"], "completed", task)
+                    if label == "Other":
+                        self.assertEqual(task["steps"][1]["state"], "skipped", task)
+                self.assertEqual(len(self.commands), 4)
+
     async def test_committed_item_does_not_follow_new_window(self):
         self.s.active_app = REMINDERS
         controls = [button(1, "New Reminder")]

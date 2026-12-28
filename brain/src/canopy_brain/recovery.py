@@ -1902,7 +1902,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     def invalidate_prior_writes(bundle: str, command: Command, prior_cursor: int,
                                 preserved: set[str] | None = None, *, committed: str = "",
                                 item_window: tuple[int, str | None] | None = None, creating: bool = False,
-                                advanced: bool = False) -> None:
+                                advanced: bool = False, evidence: str = "") -> None:
         """Retire possibly erased writes unless a distinct editor still proves them."""
         if command.kind not in disruptive_actions and command.kind not in (
                 K.TYPE, K.AX_SET, K.PRESS, K.UNDO, K.MENU, K.AX_PRESS, K.CLICK,
@@ -1927,7 +1927,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 task.resumable = False
                 continue
             if watch.item_window and watch.bundle == bundle:
-                if creating and watch.item_window == item_window:
+                # Advancing alone cannot rule out an edit, delete or undo.
+                toggled = ((command.kind in (K.AX_PRESS, K.CLICK) and evidence in _TOGGLE_EVIDENCES)
+                           or (command.kind == K.MENU and evidence == "AX menu checkmark changed"))
+                if watch.item_window == item_window and (creating or (advanced and toggled)):
                     continue
             elif advanced:
                 continue
@@ -3325,7 +3328,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         if untouched and cursor == prior_cursor + 1:
                             preserved = untouched & other_editors(edit_target)
                         invalidate_prior_writes(app, cmd, prior_cursor, preserved, committed=committed,
-                                                item_window=item_window, creating=creating, advanced=advanced)
+                                                item_window=item_window, creating=creating, advanced=advanced,
+                                                evidence=safe)
                     if verified and turn.plan and turn.node is not None:
                         clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1
                                   and task.steps[prior_cursor]["state"] == "verified" else None)
