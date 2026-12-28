@@ -7,6 +7,7 @@ only gets names of controls.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import re
 import time
@@ -648,6 +649,13 @@ class World:
         except KeyError:
             raise AssertionError(f"Add this case to {DECISIONS.name}: {json.dumps(case, ensure_ascii=False)}") from None
 
+    def editor_stamp(self):
+        app = self.app
+        if isinstance(app, Editor) and app.front in app.saved:
+            state = [app.front, app.window, app.documents[app.front].value]
+            return hmac.digest(b"simulated editor", json.dumps(state).encode(), "sha256").hex()
+        return None
+
     def apply(self, command: dict) -> Effect:
         """Run one accepted command. Raises Refused when the Mac would refuse before input."""
         kind, args = command["kind"], command["args"]
@@ -683,6 +691,8 @@ class World:
         if kind == "menu":
             return app.menu(args["target"], args["value"])
         if kind == "press":
+            if "save_stamp" in args and args["save_stamp"] != self.editor_stamp():
+                raise Refused("The edited document changed", retryable=False)
             return app.key(args["keys"])
         if kind == "type":
             field_, text = self.focused_text(), args["text"]

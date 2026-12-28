@@ -61,11 +61,26 @@ public struct CanopyDiagnosticsView: View {
 @MainActor
 private struct CanopyDiagnosticsContent: View {
     @ObservedObject var liveSession: LiveSessionController
+    @ObservedObject var timing: ResponseTiming
     let shortcutReadiness: CanopyShortcutReadiness?
     @ObservedObject var local: DiagnosticsPresentation
     let dismiss: DismissAction
 
+    init(
+        liveSession: LiveSessionController,
+        shortcutReadiness: CanopyShortcutReadiness?,
+        local: DiagnosticsPresentation,
+        dismiss: DismissAction
+    ) {
+        self.liveSession = liveSession
+        self.timing = liveSession.responseTiming
+        self.shortcutReadiness = shortcutReadiness
+        self.local = local
+        self.dismiss = dismiss
+    }
+
     var body: some View {
+        let _ = timing.revision
         let snapshot = CanopyDiagnosticsModel.snapshot(
             liveSession: liveSession,
             permissions: local.permissions,
@@ -106,6 +121,42 @@ private struct CanopyDiagnosticsContent: View {
                             )
                             .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    section("Response & Stop timing") {
+                        Text("Bounded to the last \(snapshot.timingCapacity) samples per metric on one monotonic clock (\(snapshot.timingClockOrigin)). Acknowledgement and display-sync presentation estimates (Core Animation commit + next display link on a registered feedback window; not proof of pixels on screen) are reported separately; missing data stays unmeasured, never zero. No task text, app names, or content.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if snapshot.timingMetrics.isEmpty {
+                            Text("No measurements · n=0")
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(snapshot.timingMetrics) { metric in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                        Text(metric.label)
+                                            .font(.callout.weight(.semibold))
+                                        Spacer(minLength: 4)
+                                        Text(metric.stage.title)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(metric.summary)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(timingTint(metric))
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                if metric.id != snapshot.timingMetrics.last?.id { Divider() }
+                            }
+                        }
+                        if snapshot.timingClockMismatches > 0 || snapshot.timingOutOfOrder > 0 {
+                            Text("Rejected as missing: \(snapshot.timingClockMismatches) clock-mismatch, \(snapshot.timingOutOfOrder) out-of-order.")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                     }
 
@@ -262,6 +313,13 @@ private struct CanopyDiagnosticsContent: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private func timingTint(_ metric: CanopyDiagnosticTimingMetric) -> Color {
+        guard metric.hasMeasurements, let withinBudget = metric.withinBudget else {
+            return .secondary
+        }
+        return withinBudget ? .green : .orange
     }
 
     private func permissionRow(_ permission: CanopyPermission, granted: Bool) -> some View {

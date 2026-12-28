@@ -19,6 +19,7 @@ from statistics import median
 from typing import TYPE_CHECKING, Any
 
 from ..commands import CommandParseError, parse_command
+from ..egress.policy import EgressViolation
 from ..guardrails import PromptInjectionGuard
 from ..providers import InterruptedPlannerReply
 from ..recovery import challenge_visible, private_window
@@ -423,6 +424,13 @@ class LiveBridge:
         router = s.router.for_conversation(lambda: (self.epoch, self._readable(), id(s.router.adapters)))
         message = self._message(text, earlier)
         frame = picture.jpeg if picture and s.allowed_to_receive(s._recipient(None))[1] else None
+        scope = self.scope()
+
+        def check_picture() -> None:
+            # A newer action picture can replace the question context within one epoch.
+            if (self.epoch != epoch or not self._readable() or self._latest is not picture
+                    or scope is None or self.scope() != scope):
+                raise EgressViolation("Question picture changed before submission")
 
         def audit(name: str) -> None:
             s.privacy.record_egress(provider=name, redactions={}, frame_included=frame is not None,
@@ -431,7 +439,8 @@ class LiveBridge:
         lines: list[str] = []
         try:
             source = await router.prepare_plan_lines(prompt=message, system=INSTRUCTIONS, frame_jpeg=frame,
-                                                     role="conversation", timeout_s=ANSWER_TIMEOUT_S, on_submit=audit)
+                                                     role="conversation", timeout_s=ANSWER_TIMEOUT_S, on_submit=audit,
+                                                     check_current=check_picture if frame else None)
             async with aclosing(source):
                 async for _, line, _ in source:
                     lines.append(line)

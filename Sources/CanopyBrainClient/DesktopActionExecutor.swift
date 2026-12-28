@@ -180,8 +180,34 @@ public final class DesktopActionExecutor {
     private let requiredPID: pid_t?
     private let requiredDocument: URL?
     private let filter = PromptInjectionFilter()
+    #if DEBUG
+    var windowHistory = WindowHistory()
+    #else
     private let windowHistory = WindowHistory()
-    package var hasRecordedWindowPlacement: Bool { windowHistory.hasRecordedPlacement }
+    #endif
+    // Native readback settles before Brain journals the receipt. Keep older
+    // placements unavailable until the same turn confirms the restore.
+    private var pendingRestore: (grant: ExecutionBroker.Grant, button: Bool, command: String)?
+    package var awaitingWindowRestore: Bool { pendingRestore != nil }
+    package var hasRecordedWindowPlacement: Bool {
+        pendingRestore == nil && windowHistory.hasRecordedPlacement
+    }
+
+    @discardableResult
+    package func finishWindowRestore(grant: ExecutionBroker.Grant?, status: String?, command: String? = nil) -> Bool {
+        guard let pending = pendingRestore else { return false }
+        pendingRestore = nil
+        // Only a normal typed or spoken task wraps verification in "completed".
+        let accepted = pending.button
+            ? status == "verified" && command == pending.command
+            : command == nil && (status == "verified" || status == "completed")
+        guard pending.grant == grant, accepted else {
+            windowHistory.invalidate()
+            return false
+        }
+        return true
+    }
+
     private var permits = LocalPermitGuard()
     private var nextReference = 1
     private var requiresHuman = false
@@ -212,6 +238,8 @@ public final class DesktopActionExecutor {
         }
     }
     /// The document this task made, for as long as every step in it could be read back.
+    // An untitled editor has no durable file identity. Never restore its AX handles.
+    private var untitledEdit: (window: AXUIElement, field: AXUIElement, id: UUID)?
     private var madeDocument: (pid: pid_t, window: AXUIElement, field: AXUIElement)?
     private var madeFolder: (pid: pid_t, window: AXUIElement, field: AXUIElement, folder: MadeFolder)?
     /// The compose window this task made with File > New Message in Mail.
@@ -659,9 +687,11 @@ public final class DesktopActionExecutor {
         let scope: WindowCaptureScope
         var observation: DesktopObservation
         var sensitive = false
+        var readScope: (@MainActor () -> WindowCaptureScope)?
         var hitTest: (@MainActor (Int, CGPoint) -> Bool)?
         /// Takes the place of the final input, once the permit, grant and authority have allowed it.
         var press: (@MainActor (DesktopAction) async -> DesktopResult)?
+        var place: (@MainActor (DesktopAction, WindowHistory) -> DesktopResult)?
     }
     var syntheticWindow: SyntheticWindow?
     #endif
@@ -1179,7 +1209,8 @@ public final class DesktopActionExecutor {
         if let syntheticWindow {
             guard expected == nil || expected == syntheticWindow.target else { return nil }
             lastObservation = syntheticWindow.observation
-            lastObservationScope = syntheticWindow.scope
+            boundScope = syntheticWindow.readScope?()
+            lastObservationScope = boundScope ?? syntheticWindow.scope
             return syntheticWindow.observation
         }
         #endif
@@ -1893,6 +1924,7 @@ public final class DesktopActionExecutor {
 
     package func clearNewDocumentBinding() {
         requestedView.clear()
+        untitledEdit = nil
         createdDocument = nil
         madeDocument = nil
         madeFolder = nil
@@ -2457,7 +2489,12 @@ public final class DesktopActionExecutor {
                                         askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest)
         var result = authority.endCommand(dispatched)
         // endCommand distinguishes pre-write failures from committed, uncertain input.
-        // WindowPlacement owns recording an inverse or popping a verified restoration.
+        if action.kind == "move_window", action.args.position == "undo" {
+            result = windowHistory.settleRestore(action, sessionID: sessionID, result: result)
+            if result.verified {
+                pendingRestore = (grant, broker.isButtonUndo(grant), action.id)
+            }
+        }
         let placement = action.kind == "move_window" || action.kind == "maximize"
         let retainedPlacement = placement && (result.settledPartial ||
             (result.verified && result.dispatchCertainty == .observedEffect))
@@ -2495,6 +2532,56 @@ public final class DesktopActionExecutor {
         if let known = inputTargets.controls.firstIndex(of: control) { return known }
         inputTargets.controls.append(control)
         return inputTargets.controls.count - 1
+    }
+
+    package func bindUndo(_ grant: ExecutionBroker.Grant, broker: ExecutionBroker, target: DesktopTarget,
+                          authority gate: LiveExecutionAuthority) -> Bool {
+        guard pendingRestore == nil, authority === gate, let revision = gate.activeRevision, !gate.hasUnresolvedWrite,
+              observedTarget == target, let entry = windowHistory.undoEntry(for: target) else { return false }
+        return broker.bindUndo(grant, request: .init(entry: entry.identity, origin: entry.originID,
+            session: entry.sessionID, bundle: target.bundle, authority: gate, revision: revision,
+            deadline: .now.advanced(by: .seconds(30))))
+    }
+
+    package func readyUndo(_ grant: ExecutionBroker.Grant, broker: ExecutionBroker, session: String,
+                           target: DesktopTarget) -> Bool {
+        guard observedTarget == target, let entry = windowHistory.undoEntry(for: target) else { return false }
+        return broker.readyUndo(grant, session: session, entry: entry.identity)
+    }
+
+    private func restoreWindow(_ action: DesktopAction, sessionID: String, authority: LiveExecutionAuthority,
+                               current: @escaping @MainActor () -> Bool,
+                               apply: (@escaping @MainActor () -> Bool) async -> DesktopResult) async -> DesktopResult {
+        guard pendingRestore == nil, let target = observedTarget, let entry = windowHistory.undoEntry(for: target),
+              entry.originID == action.args.value, entry.sessionID == sessionID,
+              WindowPlacement.matchesTarget(action, bundle: target.bundle),
+              let revision = authority.activeRevision, let permit = action.permit,
+              let grant = inputTargets.grant, let broker = isolatedBroker ?? ExecutionBroker.shared,
+              let consent = broker.undoConsent(grant, command: action.id, entry: entry.identity, authority: authority)
+        else { return .refused("No matching window move to undo.") }
+
+        let authorized = { @MainActor [self] in
+            !Task.isCancelled && authority.activeRevision == revision && observedTarget == target &&
+                !captureHeld && !scopeRevoked && !invalidated && !hasSecureControl &&
+                permit.expiresAt > Date().timeIntervalSince1970 &&
+                broker.undoConsent(grant, command: action.id, entry: entry.identity, authority: authority) == consent
+        }
+        let valid = { @MainActor [self] in
+            current() && authorized() && !authority.hasUnresolvedWrite &&
+                windowHistory.undoEntry(for: target)?.identity == entry.identity
+        }
+        guard valid() else { return .refused("Window approval expired.") }
+        if consent == .review || action.args.review != nil {
+            let request = ActionConfirmation(app: target.bundle, title: "Undo the last window move?",
+                detail: "Restore the previous position and size of this window.",
+                reason: "This changes only the highlighted window.", mark: entry.applied)
+            guard let confirmAction, await confirmAction(request, valid) else {
+                return .refused("Window restore was not approved.")
+            }
+        }
+        guard valid() else { return .refused("Window changed before Undo.") }
+        approvedActionID = action.id
+        return await apply(authorized)
     }
 
     private func dispatch(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode, repeated: Bool,
@@ -2565,6 +2652,18 @@ public final class DesktopActionExecutor {
         }
         #if DEBUG
         if let synthetic {
+            if route == .window, action.kind == "move_window", action.args.position == "undo",
+               let press = synthetic.press {
+                return await restoreWindow(action, sessionID: sessionID, authority: authority,
+                    current: { self.syntheticWindow?.target == synthetic.target }) { authorized in
+                    guard authorized() else { return .refused("Window approval expired.") }
+                    return await press(action)
+                }
+            }
+            if route == .window, action.kind == "move_window", action.args.position != "undo",
+               isolatedBroker != nil, let place = synthetic.place, authority.commitWrite() {
+                return place(action, windowHistory)
+            }
             guard route == .button, let press = synthetic.press, authority.commitWrite() else {
                 return .refused("No synthetic input")
             }
@@ -3167,6 +3266,13 @@ public final class DesktopActionExecutor {
             guard window.string(kAXRoleAttribute) == kAXWindowRole,
                   stillCurrent() else {
                 return .refused("Cannot change this window")
+            }
+            if action.kind == "move_window", action.args.position == "undo" {
+                return await restoreWindow(action, sessionID: sessionID, authority: authority,
+                    current: { stillCurrent() }) { authorized in
+                    await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory,
+                                                authority: authority, restoreAuthorized: authorized)
+                }
             }
             return await WindowPlacement.apply(action, to: window, bundle: bundle, history: windowHistory, authority: authority)
         case .activate, .newDocument:
@@ -3793,6 +3899,33 @@ public final class DesktopActionExecutor {
         return result
     }
 
+    private func textEditStamp(_ action: DesktopAction, in context: GeneralContext,
+                               field: AXUIElement, text: String) -> String? {
+        guard context.bundle == "com.apple.TextEdit", context.mode == .drive, !context.behind,
+              !ownerToken.isEmpty, let permit = action.permit, let scope = boundScope,
+              scope.pid == context.target.processIdentifier, scope.bundle == context.bundle,
+              AXTreeCrawler.frameAttribute(context.window) == scope.bounds,
+              let windowID = TextEditSaveProof.resolvedWindow(scope: scope, permit: permit.windowID,
+                                                               resolve: VerifiedTarget.resolve),
+              field.string(kAXRoleAttribute) == kAXTextAreaRole, context.owns(field),
+              context.root.element(kAXFocusedUIElementAttribute) == field,
+              context.sameWindow() else { return nil }
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(context.window, kAXDocumentAttribute as CFString, &value)
+        if NewDocumentPolicy.unsaved(result: status, path: value as? String) {
+            if untitledEdit?.window != context.window || untitledEdit?.field != field {
+                guard action.kind == "type" || action.kind == "ax_set" else { return nil }
+                untitledEdit = (context.window, field, UUID())
+            }
+            guard let edit = untitledEdit else { return nil }
+            return TextEditSaveProof.untitled(owner: ownerToken, window: windowID, identity: edit.id, text: text)
+        }
+        guard status == .success else { return nil }
+        untitledEdit = nil
+        let reference = (value as? URL)?.absoluteString ?? (value as? String) ?? ""
+        return TextEditSaveProof.stamp(owner: ownerToken, window: windowID, document: reference, text: text)
+    }
+
     private func textGeneral(_ action: DesktopAction, field: AXUIElement, lease: EditLease?, line: String? = nil,
                              in context: GeneralContext) async -> DesktopResult {
         let window = context.window, identity = binding, inserting = line != nil || action.kind == "type"
@@ -3917,7 +4050,9 @@ public final class DesktopActionExecutor {
             didAsk = true
             return await ask(reason)
         } }
-        let result = await GeneralAction.perform(action, authority: context.authority,
+        let editStamp = line == nil && paragraph == nil
+            ? textEditStamp(action, in: context, field: field, text: expected) : nil
+        var result = await GeneralAction.perform(action, authority: context.authority,
             risk: listCovered ? .run : stepRisk, repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
             confirm: confirm, identity: approvalIdentity(ref, name: label, in: context),
@@ -3957,6 +4092,13 @@ public final class DesktopActionExecutor {
                 }
                 return now.utf8.elementsEqual(prior.utf8) ? .none : .changed
             }, evidence: "Typed in the field once.")
+        if result.verified, let editStamp,
+           textEditStamp(action, in: context, field: field, text: expected) == editStamp {
+            result.editStamp = editStamp
+            if inserting, selection == NSRange(location: prior.utf16.count, length: 0) {
+                result.appendedTo = textEditStamp(action, in: context, field: field, text: prior)
+            }
+        }
         if listCovered {
             approvedActionID = action.id
             settleListGrant(result)
@@ -4458,6 +4600,18 @@ public final class DesktopActionExecutor {
         let docURL: URL? = keys == "cmd+s" ? ((window.read(kAXDocumentAttribute) as? URL)
             ?? (window.read(kAXDocumentAttribute) as? String).flatMap(URL.init(string:))) : nil
         let textBeforeSave = keys == "cmd+s" ? field?.editorText : nil
+        let untitledSave = action.args.save_stamp?.hasPrefix("untitled:") == true
+        func matchesEdit() -> Bool {
+            guard let stamp = action.args.save_stamp else { return true }
+            guard keys == "cmd+s", let field, let textBeforeSave,
+                  untitledSave ? action.args.review == "required" :
+                      docURL?.absoluteString.utf8.elementsEqual(window.documentReference.utf8) == true,
+                  field.editorText?.utf8.elementsEqual(textBeforeSave.utf8) == true,
+                  textEditStamp(action, in: context, field: field, text: textBeforeSave) == stamp,
+                  context.sameFocus(), observationCurrent(identity) else { return false }
+            return true
+        }
+        guard matchesEdit() else { return .refused("Check the edited document before saving.") }
         let committedLabel = (keys == "return" && editsText) ? textAtStart : nil
         let fieldLabelAtStart = field?.rawLabel ?? ""
         let previewPageBefore = (keys == "return" && context.bundle.lowercased() == "com.apple.preview" &&
@@ -4473,7 +4627,7 @@ public final class DesktopActionExecutor {
             return movement == nil ? sited : sited.raised(to: .ask("Select the previous paragraph in TextEdit?"))
         }
         let stepRisk = reviewed()
-        let listCovered = movement == nil && !context.repeated && consumeListGrant(action: action, target: context.target,
+        let listCovered = !untitledSave && movement == nil && !context.repeated && consumeListGrant(action: action, target: context.target,
                                                                 bundle: context.bundle, window: window,
                                                                 control: field, currentText: field?.editorText, risk: stepRisk)
         var opening = GeneralAction.WindowOpening<AXUIElement>(menuItem)
@@ -4481,7 +4635,7 @@ public final class DesktopActionExecutor {
         let commandFrame = command.map(Self.recordedFrame) ?? []
         let fieldFrame = field.map(Self.recordedFrame) ?? []
         let fieldRole = field?.string(kAXRoleAttribute) ?? ""
-        let result = await GeneralAction.perform(action, authority: context.authority,
+        var result = await GeneralAction.perform(action, authority: context.authority,
             risk: listCovered ? .run : stepRisk, repeated: context.repeated,
             pace: actionPace, sleep: paceSleep,
             confirm: confirmation(action, title: "Press " + ActionConfirmation.quoted(keys, limit: .max) + "?",
@@ -4503,10 +4657,11 @@ public final class DesktopActionExecutor {
                 let fresh = reviewed()
                 return listCovered && fresh == stepRisk ? .run : fresh
             }, prepare: { before = AXChangeProbe(root: context.root, target: field) },
-            requireVerification: movement != nil,
+            requireVerification: movement != nil || (action.args.save_stamp != nil && !untitledSave),
             grounded: { opening.grounded(context.groundedWindows()) },
             openedWindow: { context.openedWindow(opening) },
             precommit: {
+                guard matchesEdit() else { return .refused("Check the edited document before saving.") }
                 if let command {
                     if let field, self.webFrames.contains(field),
                        let refusal = self.coverHold(field, role: fieldRole, observed: fieldFrame, kind: action.kind,
@@ -4522,6 +4677,7 @@ public final class DesktopActionExecutor {
                 return self.applyPinnedStale() ? .refused("Observed layout changed", refresh: true) : nil
             },
             write: {
+                guard matchesEdit() else { return .unknown }
                 opening.freezeBeforeWrite()
                 if let movement { return movement.write(to: field) }
                 if let command { return command.pressOnce() }
@@ -4540,12 +4696,17 @@ public final class DesktopActionExecutor {
                     return .verified("AX newline insertion matched")
                 }
                 if keys == "cmd+s" {
+                    // The person must choose the name and location. Never credit a disk write here.
+                    if untitledSave {
+                        let sheets = window.read("AXSheets") as? [AXUIElement]
+                        return sheets?.isEmpty == false ? .changed : .none
+                    }
                     // Read-back without touching or closing any other open document.
-                    if let docURL, docURL.isFileURL, let textBeforeSave,
-                       let disk = try? String(contentsOf: docURL, encoding: .utf8),
-                       disk.utf8.elementsEqual(textBeforeSave.utf8) {
+                    if let docURL, let textBeforeSave,
+                       TextEditSaveProof.diskMatches(docURL, text: textBeforeSave), matchesEdit() {
                         return .verified("Saved document matched exact text")
                     }
+                    if action.args.save_stamp != nil { return .none }
                     if wasEdited == true, window.bool("AXEdited") == false {
                         return .verified("AX document saved state verified")
                     }
@@ -4580,6 +4741,9 @@ public final class DesktopActionExecutor {
                 }
                 return before.map { AXChangeProbe(root: context.root, target: field).differs(from: $0) } == true ? .changed : .none
             }, evidence: command == nil ? "Pressed the shortcut once." : "Chose the matching menu item once.")
+        if result.verified, result.evidence == "Saved document matched exact text" {
+            result.editStamp = action.args.save_stamp
+        }
         if listCovered {
             approvedActionID = action.id
             settleListGrant(result)

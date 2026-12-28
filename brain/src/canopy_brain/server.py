@@ -20,7 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import websockets
 
@@ -381,6 +381,69 @@ class _PlanObservation:
     plan: TaskPlan
     observation: tuple
     result: Result | None = None
+
+
+# Bound the entire interruption, including missing finals and a missing Mac pause.
+_STROKE_HOLD_SECONDS = 35.0
+_BARE_STROKE_WAIT = re.compile(r"wait(?:[\s,.!?…।]+wait)*[,.!?…।]*", re.I)
+_STROKE_PAUSE = re.compile(
+    r"^(?:please[, ]+)?(?:wait(?: a (?:moment|second))?|pause(?: here| the task| karo| kar do)?|"
+    r"hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
+    r"पॉज़?(?: करो)?|एक मिनट|एक सेकंड|थोड़ा रुको|ज़?रा रुको|जरा रुको|ठहरो)(?=$|[\s,.:!?…।—–-])", re.I,
+)
+_STROKE_PAUSE_ALIAS = r"(?:hang on|just wait|thodi der ruko)"
+# Handle only complete requests outside the native pause vocabulary here.
+# Swift can otherwise interpret the final "ruko" in a duration as Stop.
+_STROKE_LOCAL_PAUSE = re.compile(
+    rf"(?:please[, ]+)?(?:{_STROKE_PAUSE_ALIAS}|(?:wait|hold on|pause)(?: (?:a|one|just a) (?:moment|minute|second|sec))?|"
+    r"pause (?:it|that|drawing|the drawing)|"
+    r"(?:ek (?:minute|second)|एक (?:मिनट|सेकंड)) (?:ruko|rukiye|रुको|रुकिए))(?:[, ]+please)?", re.I,
+)
+# Match CommandIntentParser.parseWaitOrRuko: Stop may follow whitespace alone.
+_STROKE_CONTROL_TAIL = re.compile(
+    rf"^(?:please[, ]+)?(?:{_STROKE_PAUSE_ALIAS}|wait|pause|hold on|ruko|roko|ruk jao|ek minute|thoda ruko|"
+    r"रुको|रोको|रुक जाओ|एक मिनट|थोड़ा रुको)[ ,.:!—–।-]+(?P<tail>.+)", re.I,
+)
+# Release only complete ordinary phrases. A pause with an explanation or
+# correction must still hold the next command if the drawing just finished.
+_STROKE_ORDINARY = re.compile(
+    r"(?:please[, ]+)?(?:(?:just )?wait (?:for (?:me|the (?:next )?bus)|until tomorrow|here(?: for me)?|"
+    r"a little longer|a minute for me)|hold on tight|"
+    r"pause (?:(?:the|that|this|my) )?(?:music|song|video|podcast)|"
+    r"hang on (?:tight|to (?:it|this|that|(?:the|my|your) [a-z]+))|"
+    r"wait[,.:!—–।-]+ *(?:stop by tomorrow|hold on tight|say stop))(?:[, ]+please)?", re.I,
+)
+
+
+def _stroke_pause_intent(phrase: str) -> Literal["stop", "pause", "local_pause", "ordinary"] | None:
+    """Classify pause leads only. Direct drawing edits remain native decisions."""
+    clean = phrase.rstrip(",.:!?…।—–- ")
+    if _STROKE_PAUSE.fullmatch(clean) or _BARE_STROKE_WAIT.fullmatch(phrase):
+        return "pause"
+    if _STROKE_LOCAL_PAUSE.fullmatch(clean):
+        return "local_pause"
+    controls = _STROKE_CONTROL_TAIL.fullmatch(clean)
+    if controls:
+        tail = controls["tail"]
+        if not split_wake_prefix(tail)[1] and is_urgent_stop(tail):
+            return "stop"
+    if not controls and not _STROKE_PAUSE.match(clean):
+        return None
+    return "ordinary" if _STROKE_ORDINARY.fullmatch(clean) else "pause"
+
+
+class _SessionDispatch(DesktopDispatch):
+    """Settle the existing receipt normally. Gate only the next send."""
+
+    stroke_hold: asyncio.Event | None = None
+
+    async def wait_for_stroke(self) -> None:
+        while self.stroke_hold is not None:
+            await self.stroke_hold.wait()
+
+    async def execute(self, command: dict[str, Any], permit: dict[str, Any]) -> dict[str, Any]:
+        await self.wait_for_stroke()
+        return await super().execute(command, permit)
 
 
 class BrainSession:
@@ -1390,6 +1453,7 @@ class BrainSession:
                               trace_context: dict[str, Any] | None = None,
                               live_turn: _LiveTurn | None = None,
                               defer_document_receipt: bool = False,
+                              edit_receipt: dict[str, str] | None = None, save_stamp: str | None = None,
                               repeated: bool = False, repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         # Never carry a creation or approval through another command attempt.
@@ -1665,8 +1729,9 @@ class BrainSession:
             # A redirect changes the user's intent, including for controls that
             # would ordinarily run without a question. A later pause keeps this restriction.
             needs_review = task and (task.redirected or (native_paragraph and cmd.kind == CommandKind.PRESS) or (
-                task.resumed and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)))
-            if provider_name == "local:pointing" or repeated or needs_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
+                task.resumed and (save_stamp is not None or cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET))))
+            panel_review = save_stamp is not None and save_stamp.startswith("untitled:")
+            if provider_name == "local:pointing" or repeated or needs_review or panel_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
                             and not defer_return_to_mac):
                 cmd = replace(cmd, args={**cmd.args, "review": "required"})
@@ -1702,6 +1767,14 @@ class BrainSession:
         if cmd.kind == CommandKind.OPEN and destination is None:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
+        # Review intentionally holds and releases capture, advancing generation.
+        # The actual window, display, target and observation must still match.
+        if review and not lesson_press and not gesture:
+            binding = replace(binding, capture_generation=self.capture_generation)
+        # Wait before the final scope checks, signing and journal reservation.
+        # No await separates those checks from entering the transport.
+        if isinstance(self.desktop, _SessionDispatch):
+            await self.desktop.wait_for_stroke()
         # A provider may catch CancelledError and still return a proposal.
         if self.stopped or asyncio.current_task().cancelling():
             record_outcome(cmd_id, False, failed_reason="stopped")
@@ -1712,10 +1785,6 @@ class BrainSession:
                 record_outcome(cmd_id, False, failed_reason="stale")
                 return {"ok": False, "status": "stale", "reason": "Planner scope changed",
                         "superseded": self.vision.revision != proposed_picture}
-        # Review intentionally holds and releases capture, advancing generation.
-        # The actual window, display, target and observation must still match.
-        if review and not lesson_press and not gesture:
-            binding = replace(binding, capture_generation=self.capture_generation)
         if (not cmd.is_read_only or live_turn is not None) and (
                 self.observation_invalidated.is_set() or binding != self.current_capture_binding()
                 or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
@@ -1737,6 +1806,8 @@ class BrainSession:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Insufficient time for visual review"}
         command = cmd.to_wire(cmd_id)
+        if save_stamp:
+            command["args"] = {**command["args"], "save_stamp": save_stamp}
         # Display only. Keep position out of repeat detection and safety decisions.
         if general and self.repeat_display and cmd.kind == CommandKind.AX_PRESS and repeat_position is not None:
             index, total = repeat_position
@@ -1753,7 +1824,7 @@ class BrainSession:
             target_app=target,
             frame_seq=self.latest_frame_seq,
             reviewed_gesture=gesture,
-            native_question=general,
+            native_question=general or undoing,
             capture_generation=self.capture_generation if bind_capture else None,
             window_id=self.bound_window_id,
             display_id=self.bound_display_id,
@@ -1833,6 +1904,11 @@ class BrainSession:
             watch = self.action_vision = ActionVision(self, cmd_id, cmd.kind.value, task)
         try:
             result = await self.desktop.execute(command, permit.to_dict())
+            # Keep native equality proofs out of public results and planner receipts.
+            for key in ("edit_stamp", "appended_to"):
+                value = result.pop(key, None)
+                if value and edit_receipt is not None:
+                    edit_receipt[key] = value
         except BaseException:
             if mutation:
                 self._record_effect(JournalStatus.UNCERTAIN)
@@ -1858,6 +1934,22 @@ class BrainSession:
         delivery_unknown = result.pop("_delivery_unknown", False)
         trace.app_response_ms = result.pop("app_response_ms", None)
         certainty = result.get("dispatch_certainty")
+        # The signed command binds the original placement ID. Swift checks
+        # that ID against WindowHistory and reports exact frame restoration.
+        effect = self.pending_effect
+        if undoing and result.get("ok") and (
+                result.get("status") != "verified" or certainty != "observed_effect"
+                or result.get("evidence") != "AX original window position and size restored"
+                or not self.undo_stack or self.undo_stack[-1].cmd_id != cmd.args["value"]
+                or self.undo_stack[-1].bundle != target or self.observation_invalidated.is_set()
+                or self.capture_held or self.scope_revoked
+                or not effect or effect.command_id != cmd_id or effect.interrupted
+                or effect.scope != self.scope_id
+                or (effect.window is not None and effect.window != self.observed_window_id)
+                or (self.tracked_observations or self.voice_v1) and self.observation_id != revision + 1):
+            certainty = "possibly_sent"
+            result = dict(ok=False, status="unverified", dispatch_certainty=certainty,
+                          reason="Could not verify the original window placement. Check the window.")
         if certainty != "not_sent":
             trace.mark("native_commit", monotonic_ns=dispatch_ns)
         if result.get("ok") and certainty not in ("not_sent", "possibly_sent", "dispatched"):
@@ -1888,7 +1980,6 @@ class BrainSession:
             or self.active_app != (destination or target)
         ):
             result = dict(ok=False, status="stale", reason="Expected application was not observed")
-        effect = self.pending_effect
         if (effect and effect.mail_operation == "archive" and result["ok"] and selection
                 and (not effect.expected_archive_proof or result.get("evidence") != effect.expected_archive_proof)):
             certainty = "possibly_sent"
@@ -1902,7 +1993,7 @@ class BrainSession:
                      or (effect.scope and effect.scope != self.scope_id))):
             result = dict(ok=False, status="stale", reason="The target changed. Please check the original window.")
             certainty = "possibly_sent"
-        acknowledged_navigation = first_party_navigation and not self.voice_v1 and not delivery_unknown
+        acknowledged_navigation = first_party_navigation and not undoing and not self.voice_v1 and not delivery_unknown
         # The Mac settles an accepted general step itself. It proves nothing about
         # the goal, and planning continues only from a fresh observation.
         verified = (result["ok"] and result["status"] == "verified" and certainty == "observed_effect"
@@ -2862,6 +2953,12 @@ class CanopyBrainServer:
                               "matched_steps", "position", "matching_literal_ids", "literal_in_goal",
                               "control_literal_ids", "focus_literal_ids", "dictation_clauses", "control_in_goal")
             prefix = [{k: row[k] for k in receipt_fields if k in row} for row in task.verified_prefix]
+            # Local toggle replay needs uniqueness, never the AX ref or peer list.
+            for saved, row in zip(prefix, task.verified_prefix):
+                if row.get("edit_stamp") and row.get("edit_document"):
+                    saved.update(edit_stamp=row["edit_stamp"], edit_document=row["edit_document"])
+                if row.get("unique_control") is True:
+                    saved["unique_control"] = True
             usage = ("max_usd", "max_tokens", "max_calls", "calls", "spent_usd", "reserved_usd",
                      "price_unknown", "provider_managed_attempts", "input_tokens", "reserved_tokens",
                      "output_tokens", "cache_read_tokens", "cache_creation_tokens", "carried_usd")
@@ -3063,7 +3160,7 @@ class CanopyBrainServer:
                     if "pointing.v1" in requested:
                         reply["capabilities"].append("pointing.v1")
                 session.permits = PermitIssuer(secret=key)
-                session.desktop = DesktopDispatch(session.session_id, websocket.send, self.action_timeout)
+                session.desktop = _SessionDispatch(session.session_id, websocket.send, self.action_timeout)
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
                         and all(c in requested for c in ("task.started", "capture.invalidation", GENERAL_CAPABILITY))
                         and (mode == ExecutionMode.BACKGROUND
@@ -3307,6 +3404,8 @@ class CanopyBrainServer:
                     summary = ("Original window placement restored" if result["status"] == "verified"
                                else result.get("reason") or "Window undo unavailable")
                     outcome = {"task": {"status": result["status"], "summary": summary}}
+                    if "cmd_id" in result:
+                        outcome["task"]["undo_cmd_id"] = result["cmd_id"]
                 else:
                     observation, revision = session.observation_id, session.guidance_revision
                     session.guidance_revision = None
@@ -3604,6 +3703,8 @@ class CanopyBrainServer:
             session.permits.revoke_session(session.session_id)
             session.mail_selection = None
             session._forget_task_plan(pause=True)
+            if stroke_timeout:
+                stroke_timeout.cancel()
             early_step = None
             accept_screen = False
             screen_binding = None
@@ -3671,6 +3772,23 @@ class CanopyBrainServer:
         stroke_changes = False
         stroke_command: str | None = None
         stroke_sequence = 0
+        stroke_packet: int | None = None
+        stroke_timeout: asyncio.TimerHandle | None = None
+        stroke_pausing = False
+
+        def expire_stroke() -> None:
+            nonlocal stroke_packet
+            stroke_packet = None
+            pause_for_correction()
+
+        def release_stroke() -> None:
+            desktop = session.desktop
+            if (not stroke_pausing and not correction_paused and isinstance(desktop, _SessionDispatch)
+                    and desktop.stroke_hold is not None):
+                if stroke_timeout:
+                    stroke_timeout.cancel()
+                desktop.stroke_hold.set()
+                desktop.stroke_hold = None
 
         def drawing_command() -> str | None:
             desktop = session.desktop
@@ -3682,22 +3800,48 @@ class CanopyBrainServer:
             return None
 
         async def settled_correction(text: str, context: VoiceContext, packets: tuple[int, int] | None) -> bool:
+            nonlocal stroke_packet, stroke_pausing
             bounds = {"first_seq": packets[0], "last_seq": packets[1]} if correction_sequences and packets else {}
-            # While awaiting the first write, the Mac can pause after speech onset.
-            # Route that final through the ordinary paused correction checks below.
-            if stroke_command is not None and not correction_paused:
-                # Consume a late final even if the original action has finished. It must
-                # never become another desktop request or change a subsequent drawing.
-                if stroke_command != drawing_command():
+            if stroke_command is not None:
+                if (not packets or packets[0] != stroke_packet or not session.mic_authorized
+                        or session.stopped):
                     return True
+                stroke_packet = None  # Consume once, before yielding to the transport.
                 command, addressed = split_wake_prefix(text)
-                if (addressed and command.strip() and not context.evidence.rejection_reason()
-                        and len(text.encode()) <= 200 and not session.privacy.scrub_request(text)[1]):
-                    await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
-                                               "text": text.strip(), **bounds})
-                else:
+                literal = (any(c in command for c in '"“”‘«»') or command.count("'") >= 2
+                           or re.match(r"^(?:please[, ]+)?(?:say|write|quote|repeat)\b", command, re.I)
+                           or classify_utterance(text, context).reason == "no_dictation_target")
+                valid = (command.strip() and not context.dictating and not literal
+                         and not context.evidence.rejection_reason() and not session.privacy.scrub_request(text)[1])
+                intent = _stroke_pause_intent(" ".join(command.split())) if valid and addressed else None
+                if intent == "stop":
+                    await spoken_stop("Stopped.")
+                    return True
+                if not correction_paused:
+                    if intent == "local_pause" or (
+                            valid and not addressed and _BARE_STROKE_WAIT.fullmatch(text.strip())):
+                        pause_for_correction()
+                    elif stroke_command != drawing_command() or (intent == "pause" and len(text.encode()) > 200):
+                        # A settled stroke or oversized final cannot reach the native parser.
+                        if intent == "pause":
+                            pause_for_correction()
+                        else:
+                            release_stroke()
+                    elif (not valid or not addressed or len(text.encode()) > 200
+                          or intent == "ordinary"):
+                        release_stroke()
+                        await voice_feedback("Start with Canopy and repeat, or type the change.")
+                    else:
+                        stroke_pausing |= intent == "pause"
+                        release_stroke()
+                        await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
+                                                   "text": text.strip(), **bounds})
+                    return True
+                # A Mac pause before the first write expects a correction with
+                # the original packet range after it drains. Never relay literals.
+                if literal or context.dictating:
                     await voice_feedback("Start with Canopy and repeat, or type the change.")
-                return True
+                    return True
             if not correction_paused:
                 return False
             # A stroke onset can prompt the Mac to pause after the interrupt returned.
@@ -3747,9 +3891,27 @@ class CanopyBrainServer:
 
         def on_speech_start(started_ns: int) -> None:
             nonlocal speech_start_ns, early_step, stroke_command, stroke_sequence
+            nonlocal stroke_packet, stroke_timeout
             stroke_command = drawing_command()
             if stroke_command is not None:
                 stroke_sequence += 1
+                stroke_packet = voice.speech_packets[0] if voice and voice.speech_packets else None
+                desktop = session.desktop
+                if isinstance(desktop, _SessionDispatch) and desktop.stroke_hold is None and worker:
+                    hold = desktop.stroke_hold = asyncio.Event()
+                    deadline = asyncio.get_running_loop().call_later(_STROKE_HOLD_SECONDS, expire_stroke)
+                    stroke_timeout = deadline
+
+                    def retire_hold(_: asyncio.Task) -> None:
+                        nonlocal stroke_pausing, stroke_packet
+                        if desktop.stroke_hold is hold:
+                            if not correction_paused:
+                                stroke_packet = None
+                            deadline.cancel()
+                            desktop.stroke_hold = None
+                            stroke_pausing = False
+
+                    worker.add_done_callback(retire_hold)
             speech_start_ns = started_ns
             early_step = None
 
@@ -4012,6 +4174,8 @@ class CanopyBrainServer:
                     task.resumable = False
             current_lesson = None
             # No yield until input, review, planning and transcription are revoked.
+            if stroke_timeout:
+                stroke_timeout.cancel()
             session.mic_authorized = False
             session.scroll_memory = ScrollFollowupMemory()
             if session.pending_effect:

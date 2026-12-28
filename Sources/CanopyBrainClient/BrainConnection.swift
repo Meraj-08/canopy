@@ -70,6 +70,7 @@ public enum BrainServerEvent: Sendable, Equatable {
     case taskBlocked(Blocker, summary: String)
     case plannerResult(status: String, summary: String)
     case taskUpdated(status: String, summary: String)
+    case windowRestoreVerified(command: String, summary: String)
     case budgetReservation(UUID, committedUSD: Double?)
     case budgetUpdate(BudgetReport)
     indirect case terminalBudget(BudgetReport, result: BrainServerEvent)
@@ -126,6 +127,9 @@ public enum BrainServerEvent: Sendable, Equatable {
     /// Instant replies carry presentation metadata but still finish a task.
     /// All lifecycle consumers must run the same verification and cleanup path.
     public var lifecycleEvent: Self {
+        if case .windowRestoreVerified(_, let summary) = self {
+            return .taskUpdated(status: "verified", summary: summary)
+        }
         if case .taskBlocked(_, let summary) = self {
             return .taskUpdated(status: "blocked", summary: summary)
         }
@@ -155,6 +159,9 @@ public enum BrainServerEvent: Sendable, Equatable {
         let isReply = data["route"] as? String == "instant" && status == "completed"
             && summary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         if isReply, let summary { return .instantReply(summary) }
+        if status == "verified", let command = task["undo_cmd_id"] as? String, !command.isEmpty {
+            return .windowRestoreVerified(command: command, summary: summary ?? status)
+        }
         return .taskUpdated(status: status, summary: summary ?? status)
     }
 

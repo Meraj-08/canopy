@@ -356,7 +356,8 @@ final class LiveSessionController: ObservableObject {
     }
 
     func beginTurn(goal: String, target: DesktopTarget?, mode: BrainExecutionMode,
-                           liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil) -> Bool {
+                           liveVoice: Bool = false, transientReply: Bool = false, arrivedMs: Double? = nil,
+                           deferFeedbackAck: Bool = false) -> Bool {
         if heldParagraph != nil {
             // A parked selection owns a revoked connection and a disarmed detector.
             emergencyStop(reason: "Starting a new request.", interrupted: true)
@@ -386,7 +387,7 @@ final class LiveSessionController: ObservableObject {
         clearStreamingReply()
         if liveVoice { beginSharingForTask() }
         else if !transientReply { replyTurn = ReplyTurn() }
-        responseTiming.begin(at: arrivedMs)
+        responseTiming.begin(at: arrivedMs, acknowledged: !deferFeedbackAck)
         return true
     }
 
