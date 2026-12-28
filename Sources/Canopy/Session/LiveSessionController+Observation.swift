@@ -77,7 +77,8 @@ extension LiveSessionController {
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
               let rawObservation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
                                                  allowWindowChange: allowWindowChange,
-                                                 adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false),
+                                                 adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false,
+                                                 sessionID: conn.sessionID, after: actionID),
               let observed = executor.observedTarget, pinnedBackground || foreground() == observed
         else {
             if mediaRequirement == .imageRequired || sharesText {
