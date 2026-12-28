@@ -2,9 +2,13 @@
 from dataclasses import replace
 import json
 import unittest
+from unittest.mock import patch
+
+import httpx
 
 from canopy_brain.commands import CommandParseError, parse_command
-from canopy_brain.providers import InterruptedPlannerReply, _MAX_OUTPUT_CHARS, _MAX_OUTPUT_TOKENS
+from canopy_brain.providers import (InterruptedPlannerReply, ModelRouter, ProviderSpec,
+                                    _MAX_OUTPUT_CHARS, _MAX_OUTPUT_TOKENS)
 from canopy_brain.recovery import _LiveTurn, describe
 from canopy_brain.task_plan import (MAX_CONSTRAINTS, MAX_PLAN_BYTES, MAX_STEPS, Obstacle, Result,
                                    ResultKind, TaskPlan, proposal)
@@ -12,8 +16,10 @@ from canopy_brain.task_plan import (MAX_CONSTRAINTS, MAX_PLAN_BYTES, MAX_STEPS, 
 
 if __package__:
     from .test_general_act import GeneralActFixture, button, refused, sent, verified
+    from .test_provider_streaming import Body, DONE, delta, event
 else:
     from test_general_act import GeneralActFixture, button, refused, sent, verified
+    from test_provider_streaming import Body, DONE, delta, event
 
 
 GOAL = 'कल ३ opciones de Kyoto を比較して、最安だけを「旅」に保存。sin enviar'
@@ -114,15 +120,19 @@ class PlanLoopTests(GeneralActFixture):
     steps = [["control", "Saffron", []], ["control", "Jade", [1]]]
     bounds = [["restriction", "sin enviar"]]
 
-    def test_maximum_multilingual_plan_leaves_room_for_command(self):
+    def maximum_plan(self):
         steps = [*STEPS, ["control", "旅", [4]], ["observation", "保存", [5]]]
         self.assertEqual((len(steps), len(BOUNDS)), (MAX_STEPS, MAX_CONSTRAINTS))
-        payload = encode(steps)
-        padding = "x" * (MAX_PLAN_BYTES - len(payload.encode()))
-        steps[0][1] += padding
-        goal = GOAL.replace("Kyoto", steps[0][1])
+        steps[0] = ["app", "TextEdit", []]
+        padding = "x" * (MAX_PLAN_BYTES - len(encode(steps).encode()))
+        steps[-1][1] += padding
+        goal = "Open TextEdit then " + GOAL.replace("保存", steps[-1][1])
         payload = encode(steps)
         self.assertEqual(len(payload.encode()), MAX_PLAN_BYTES)
+        return goal, payload
+
+    def test_maximum_multilingual_plan_leaves_room_for_command(self):
+        goal, payload = self.maximum_plan()
         command = 'open "TextEdit"'
         line = f"plan 1 {payload} :: {command}"
         self.assertLess(len(line), _MAX_OUTPUT_CHARS)
@@ -134,6 +144,45 @@ class PlanLoopTests(GeneralActFixture):
                           encode([STEPS[0]], BOUNDS + [["condition", "比較"]])):
             with self.assertRaises(ValueError):
                 TaskPlan.parse(goal, too_large)
+
+    async def stream_plan(self, *packets):
+        goal, payload = self.maximum_plan()
+        prefix = f"plan 1 {payload} :: "
+        replies = iter([Body(delta(prefix[:90]), delta(prefix[90:]), *packets),
+                        Body(delta('say "Check"'), DONE)])
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, stream=next(replies), headers={"Content-Type": "text/event-stream"})
+
+        spec = ProviderSpec("openai", "fixture", "https://api.openai.com/v1")
+        with patch.dict("canopy_brain.providers.MODEL_PRICING_PER_1M", {spec.full_name: (2.5, 10)}):
+            self.s.router = ModelRouter([spec], budget=self.s.budget, transport=httpx.MockTransport(respond))
+            task = (await self.s.run_task(goal))["task"]
+        self.assertEqual(requests[0]["max_tokens"], _MAX_OUTPUT_TOKENS)
+        return task, requests
+
+    async def test_maximum_plan_through_streaming_router(self):
+        self.outcomes = [(verified("Foreground app verified"), [], "com.apple.TextEdit")]
+        task, requests = await self.stream_plan(delta('open "Text'), delta('Edit"'), DONE)
+        self.assertEqual(task["status"], "handoff", task)
+        self.assertEqual([c["kind"] for c in self.commands], ["open"])
+        prompt = json.loads(requests[1]["messages"][-1]["content"])
+        self.assertEqual(len(prompt["task_plan"]["steps"]), MAX_STEPS)
+
+    async def test_token_cutoff_does_not_dispatch_valid_looking_tail(self):
+        task, requests = await self.stream_plan(
+            delta("open TextEdit"), event({"choices": [{"finish_reason": "length"}]}))
+        self.assertEqual(task["status"], "failed", task)
+        self.assertEqual(len(requests), 1)
+        self.assertFalse(self.commands or self.permits)
+
+    async def test_character_overflow_does_not_dispatch_partial_line(self):
+        task, requests = await self.stream_plan(delta("open TextEdit"), delta(" " * _MAX_OUTPUT_CHARS))
+        self.assertEqual(task["status"], "failed", task)
+        self.assertEqual(len(requests), 1)
+        self.assertFalse(self.commands or self.permits)
 
     async def test_retry_clears_refusal_with_or_without_node(self):
         for prefix in ("node 2 :: ", ""):
