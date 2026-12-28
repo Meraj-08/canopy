@@ -203,6 +203,50 @@ class PlanLoopTests(GeneralActFixture):
                     if prefix and not outcome["verified"]:
                         self.assertEqual(self.prompts[3]["task_plan"]["sent"], [2])
 
+    async def test_plan_notifications_bracket_dispatch_and_clear_plain_actions(self):
+        calls = []
+
+        def observe(task, plan, count):
+            calls.append((task, plan, count, len(self.commands), len(task.verified_prefix)))
+
+        self.s.observe_task_plan = observe
+        payload = encode([["app", "Notes", []], ["text", "Thursday", [1]]], [])
+        task = await self.run_goal(
+            [f"plan 1 {payload} :: open Notes", "ax_press #3", 'say "Check the result"'],
+            [(verified("Foreground app verified"), [button(3, "Jade", "AXTab")], "com.apple.Notes"),
+             (verified(), [])], 'open Notes then type "Thursday"')
+        self.assertEqual(task["status"], "handoff", task)
+        self.assertEqual([(count, dispatched) for _, _, count, dispatched, _ in calls],
+                         [(0, 0), (1, 1), (1, 1), (2, 2)])
+        self.assertTrue(all(row[0] is calls[0][0] for row in calls))
+        self.assertEqual(calls[1][-1], 1)
+        before, after, plain, cleared = [row[1] for row in calls]
+        self.assertIs(before.steps, after.steps)
+        self.assertEqual(after.results[0].cmd_id, self.commands[0]["cmd_id"])
+        self.assertIsNone(plain)
+        self.assertIsNone(cleared)
+
+    async def test_plan_after_plain_command_uses_full_receipt_count(self):
+        calls = []
+        self.s.observe_task_plan = lambda task, plan, count: calls.append((plan, count))
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        payload = encode([["control", "Jade", []]], self.bounds)
+        await self.run_goal(
+            ["ax_press #1", f"plan 1 {payload} :: ax_press #2", 'say "Check the result"'],
+            [(verified(), [button(2, "Jade", "AXTab")]), (verified(), [])], self.goal)
+        self.assertEqual([(len(plan.results), count) for plan, count in calls], [(0, 1), (1, 2)])
+        self.assertEqual(calls[-1][0].results[0].receipt, 2)
+
+    async def test_optional_receiver_does_not_change_dispatch(self):
+        self.s.observe_task_plan = None
+        self.s.update_elements([button(1, "Saffron", "AXTab")])
+        task = await self.run_goal(
+            [f"plan 1 {encode(self.steps, self.bounds)} :: ax_press #1", 'say "Check the result"'],
+            [(verified(), [])], self.goal)
+        self.assertEqual(task["status"], "handoff", task)
+        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(self.prompts[1]["task_plan"]["effects"], [[1, "control", 1]])
+
     async def test_registry_uses_actual_id_and_drops_projection_after_plain_action(self):
         goal = "Check TextEdit and look for Jade"
         payload = encode([["app", "TextEdit", []], ["control", "Jade", [1]]], [])
@@ -231,6 +275,8 @@ class PlanLoopTests(GeneralActFixture):
         self.assertNotIn("registry_actions", self.prompts[2]["task_plan"])
 
     async def test_fresh_refs_after_obstacle_and_independent_review(self):
+        calls = []
+        self.s.observe_task_plan = lambda task, plan, count: calls.append((plan, count))
         payload = encode(self.steps, self.bounds)
         self.s.update_elements([button(1, "Saffron", "AXTab")])
         task = await self.run_goal(
@@ -241,6 +287,10 @@ class PlanLoopTests(GeneralActFixture):
              (verified(), [])], self.goal)
         self.assertEqual(task["status"], "completed", task)
         self.assertEqual([c["element"] for c in self.commands], [1, 8, 9])
+        self.assertEqual([(p.plan_revision, count) for p, count in calls],
+                         [(1, 0), (1, 1), (1, 1), (1, 1), (2, 1), (2, 2)])
+        self.assertIs(calls[1][0], calls[2][0])
+        self.assertEqual(calls[3][0].obstacle, Obstacle.REJECTED)
         self.assertEqual(self.prompts[1]["task_plan"]["ready"], [2])
         self.assertIn("task_plan", self.prompts[1]["untrusted_fields"])
         self.assertEqual(self.prompts[2]["task_plan"]["replan"], "not_sent")
@@ -283,6 +333,8 @@ class PlanLoopTests(GeneralActFixture):
                 turn.parse(prefixed)
 
     async def test_sent_node_cannot_be_rewritten_to_replay_input(self):
+        calls = []
+        self.s.observe_task_plan = lambda task, plan, count: calls.append((plan, count))
         steps = [["control", "Next", []], ["control", "Archive", [1]]]
         initial = f"plan 1 {encode(steps, [])} :: ax_press #1"
         replay = f"plan 1 {encode([['control', 'Archive', []]], [])} :: ax_press #1"
@@ -290,6 +342,7 @@ class PlanLoopTests(GeneralActFixture):
                                    "Go to Next then inspect Archive")
         self.assertEqual(task["status"], "dispatched", task)
         self.assertEqual(len(self.commands), 1)
+        self.assertEqual([(bool(plan.sent), count) for plan, count in calls], [(False, 0), (True, 0)])
         self.assertEqual(self.prompts[-1]["task_plan"]["sent"], [1])
         self.assertEqual(self.prompts[-1]["task_plan"]["steps"], steps)
 
@@ -377,6 +430,8 @@ class PlanLoopTests(GeneralActFixture):
         self.assertEqual(task["status"], "completed", task)
 
     async def test_stale_and_refused_revisions_never_replace_active_plan(self):
+        calls = []
+        self.s.observe_task_plan = lambda task, plan, count: calls.append((plan, count))
         initial = encode(self.steps, self.bounds)
         revised = encode([self.steps[0], ["control", "leave", [1]]], self.bounds)
         self.s.update_elements([button(1, "Saffron", "AXTab")])
@@ -395,6 +450,9 @@ class PlanLoopTests(GeneralActFixture):
         task = (await self.s.run_task(self.goal))["task"]
         self.assertEqual(task["status"], "handoff", task)
         self.assertEqual([c["element"] for c in self.commands], [1, 3])
+        self.assertEqual([(p.plan_revision, count) for p, count in calls],
+                         [(1, 0), (1, 1), (2, 1), (1, 1)])
+        self.assertEqual(calls[-1][0].obstacle, Obstacle.REJECTED)
         for prompt in self.prompts[1:]:
             self.assertEqual(prompt["task_plan"]["steps"], self.steps)
             self.assertEqual(prompt["task_plan"]["plan_revision"], 1)
