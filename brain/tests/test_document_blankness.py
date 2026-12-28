@@ -48,6 +48,7 @@ class BlanknessTests(protocol.ReviewFixture):
 
     async def test_correlated_refusal_validates_once_without_retry(self):
         effect = await self.reviewed()
+        self.assertIsNone(self.session._document_origin)
         check = effect.blankness
         actual = check.consume
         results = []
@@ -92,10 +93,10 @@ class BlanknessTests(protocol.ReviewFixture):
         bad = [dict(cmd_id="late"), dict(window_id=44), dict(scope_id=str(uuid4())),
                dict(capture_generation=effect.capture_generation), dict(scan_status="truncated"),
                dict(active_app="other"), dict(capture_held=True), dict(scope_revoked=True),
-               dict(transient_layer="AXSheet"), dict(elements=[field, dict(field, ref=4)])]
+               dict(omission_reason="hidden"), dict(transient_layer="AXSheet"), dict(elements=[field, dict(field, ref=4)])]
         bad.extend(dict(elements=[dict(field, **change)]) for change in (
             dict(ref=4), dict(focused=False), dict(ambiguous=True), dict(enabled=False),
-            dict(secure=True), dict(role="AXTextField"), dict(value="existing")))
+            dict(secure=True), dict(role="AXTextField"), dict(value="existing"), dict(value_preview="existing")))
         for i, change in enumerate(bad):
             with self.subTest(case=i):
                 data = dict(self.scan, document_blankness=dict(self.scan["document_blankness"],
@@ -178,7 +179,8 @@ class BlanknessTests(protocol.ReviewFixture):
         with patch.object(self.session.safety, "drive_consent", False):
             self.assertFalse(effect.blankness.current(self.session, effect))
         for change in (dict(document_task="other"), dict(command_id="other"), dict(document_edit=False),
-                       dict(interrupted=True), dict(timed_out=True), dict(editor=None), dict(revision=0)):
+                       dict(interrupted=True), dict(timed_out=True), dict(editor=None), dict(revision=0),
+                       dict(scope=str(uuid4())), dict(window=44), dict(editor=replace(effect.editor, ref=99))):
             self.assertFalse(effect.blankness.current(self.session, replace(effect, **change)))
 
     async def test_duplicate_field_ref_cannot_be_hidden_by_installing_snapshot(self):
@@ -211,3 +213,93 @@ class BlanknessTests(protocol.ReviewFixture):
             self.post("action.result", **self.refusal)
             await self.status("failed")
         self.assertEqual(results, [False])
+
+    async def check_owner_loss(self, name, value):
+        await self.reviewed()
+        with patch.object(self.server, name, value), patch.object(BlanknessCheck, "consume") as consume:
+            self.post("ax.elements", **self.scan)
+            self.post("action.result", **self.refusal)
+            await self.status("blocked")
+            consume.assert_not_called()
+
+    async def test_missing_owner_token_drops_proof(self):
+        await self.check_owner_loss("owner_token", None)
+
+    async def test_non_loopback_drops_proof(self):
+        await self.check_owner_loss("host", "example.invalid")
+
+    async def test_stop_clears_unspent_creation(self):
+        effect = await self.reviewed()
+        self.session._document_origin = effect.blankness.origin
+        self.session.stop_all()
+        self.assertIsNone(self.session._document_origin)
+
+    async def test_creation_requires_exactly_one_focused_editor(self):
+        effect = await self.reviewed()
+        origin = effect.blankness.origin
+        field = self.session.elements[origin.editor]
+        self.assertIsNotNone(origin.verified(self.session, effect))
+        with patch.dict(self.session.elements, {99: replace(field, ref=99)}):
+            self.assertIsNone(origin.verified(self.session, effect))
+
+    async def test_consumption_rechecks_installed_scan_and_authority(self):
+        effect = await self.reviewed()
+        original = BlanknessCheck.consume
+        outcomes = []
+
+        def consume(check, session, pending, result):
+            field = session.elements[check.field_ref]
+            for name, value in (
+                ("scope_revoked", True),
+                ("observation_id", pending.revision + 2),
+                ("capture_generation", check.generation + 1),
+                ("elements", {field.ref: replace(field, focused=False)}),
+            ):
+                with self.subTest(name=name), patch.object(session, name, value):
+                    copy = replace(check)
+                    self.assertFalse(original(copy, session, pending, result))
+                    self.assertFalse(copy.refused)
+            outcomes.append(original(check, session, pending, result))
+
+        with patch.object(BlanknessCheck, "consume", consume):
+            self.post("ax.elements", **self.scan)
+            self.post("action.result", **self.refusal)
+            await self.status("blocked")
+        self.assertEqual(outcomes, [True])
+
+    async def check_review_binding(self, mismatch):
+        from canopy_brain import server
+
+        process = self.session.process_command
+        review = server.review_edit
+
+        async def command(cmd, **kwargs):
+            origin = self.session._document_origin
+            if origin and cmd.args.get("expect") == "new_document":
+                if mismatch == "task":
+                    self.session._document_origin = replace(origin, task_id="other")
+                if mismatch == "expect":
+                    cmd = replace(cmd, args={k: v for k, v in cmd.args.items() if k != "expect"})
+            return await process(cmd, **kwargs)
+
+        async def decision(*args):
+            status, detail = await review(*args)
+            return status, detail.removeprefix("review-") if mismatch == "identifier" else detail
+
+        with patch.object(self.session, "process_command", command), patch.object(server, "review_edit", decision):
+            await self.create(protocol.TYPE)
+            request = (await self.read("confirm.request")).data
+            self.approve(request["review_id"], elements=[self.draft], window_id=43,
+                         capture_generation=self.session.capture_generation + 1)
+            await self.action("type")
+            self.assertIsNone(self.session.pending_effect.blankness)
+            self.assertIsNone(self.session._document_origin)
+
+    async def test_creation_cannot_cross_tasks(self):
+        await self.check_review_binding("task")
+
+    async def test_regular_edit_cannot_inherit_creation(self):
+        await self.check_review_binding("expect")
+
+    async def test_unprefixed_decision_cannot_bind(self):
+        await self.check_review_binding("identifier")
