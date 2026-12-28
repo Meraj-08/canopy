@@ -243,7 +243,7 @@ _SYSTEM_OBJECT = (
 _PERMISSION_SENTENCE = re.compile(
     r"(?:"
     r"\b(?:"
-    rf"would like to (?:control\b|(?:access|record|use|send|read|write|find)\b.{{0,30}}?\b{_SYSTEM_OBJECT}\b)|"
+    rf"would like to (?:control|access|record|use|send|read|write|find)\b.{{0,30}}?\b{_SYSTEM_OBJECT}\b|"
     r"ask app not to track\b|"
     r"installer is trying to install (?:new )?software\b|"
     r"wants? to make changes\b.{0,40}\b(?:password|touch id|allow)\b|"
@@ -314,6 +314,8 @@ def permission_prompt_visible(elements: dict[int, AXElement], *, transient_layer
     transient layer, or a tight AXButton pair) plus either an explicit permission
     sentence or distinct Allow/OK and Deny AXButton controls.
     """
+    if transient_layer == "AXSystemDialog":
+        return True
     has_dialog_layer = bool(transient_layer and transient_layer in _PERMISSION_DIALOG_ROLES)
     has_dialog_role = has_dialog_layer
     has_sentence = False
@@ -419,7 +421,8 @@ def user_handoff(session: BrainSession, goal: str) -> str | None:
     """Why only the user can continue, whether or not a model is connected."""
     if challenge_visible(session.elements):
         return "Complete human verification before continuing"
-    if permission_prompt_visible(session.elements, transient_layer=session.transient_layer):
+    if (not session.observation_invalidated.is_set()
+            and permission_prompt_visible(session.elements, transient_layer=session.transient_layer)):
         return "Please review the permission prompt in the app before continuing."
     # A foreground type command cannot address an earlier document by identity.
     # Only a bound BrowserWorkflow carries the original destination document.

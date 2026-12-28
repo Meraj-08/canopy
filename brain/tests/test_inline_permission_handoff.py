@@ -330,6 +330,40 @@ class InlinePermissionHandoffTests(GeneralActFixture):
         self.assertEqual(task["status"], "handoff")
         self.assertEqual(task["summary"], "done")
 
+    async def test_system_dialog_metadata_alone_stops_before_planning(self):
+        for label in ("OK", "Cancel"):
+            with self.subTest(label=label):
+                self.setUp()
+                self._setup_window([button(1, label)], transient_layer="AXSystemDialog")
+                task = await self.run_goal(["ax_press #1"], [], "Press " + label)
+                self.assertIn("permission", task["summary"].lower())
+                self.assertEqual(task["status"], "handoff")
+                self.assertEqual(self.prompts, [])
+                self.assertEqual(self.commands, [])
+
+    async def test_invalidated_permission_refreshes_before_handoff(self):
+        pair = [button(1, "Allow"), button(2, "Deny")]
+        for remains in (False, True):
+            with self.subTest(remains=remains):
+                self.setUp()
+                self._setup_window(pair, transient_layer="AXSystemDialog")
+                self.s.invalidate_observation()
+                async def refreshed(raw):
+                    self.s.transient_layer = None
+                    await self.native(raw)
+
+                self.s.desktop.send = refreshed
+                fresh = pair if remains else [button(3, "Reply")]
+                task = await self.run_goal(
+                    ['say "ordinary"'], [(verified(), fresh)], "what can i do here")
+                self.assertEqual([c["kind"] for c in self.commands], ["inspect"])
+                self.assertEqual("permission" in task["summary"].lower(), remains)
+                self.assertEqual(len(self.prompts), 0 if remains else 1)
+
+    async def test_ordinary_control_message(self):
+        self._setup_window([button(1, "Reply"), button(2, "Riya would like to control the meeting")])
+        self.assertIsNone(user_handoff(self.s, "Press Reply"))
+
     async def test_interactive_only_mac_ax_shapes_no_static_text(self):
         # Real Mac AXTreeCrawler.interactiveRoles omits AXStaticText.
         handoff_cases = [
