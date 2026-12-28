@@ -52,6 +52,16 @@ class DispatchCertainty(StrEnum):
     DISPATCHED = "dispatched"
 
 
+PREVIEW = "com.apple.Preview"
+THUMBNAILS_CHECKED = "AX Preview Thumbnails checked"
+THUMBNAILS_ALREADY_CHECKED = "AX Preview Thumbnails already checked"
+
+
+def preview_thumbnails(app: str, kind: str, args: dict) -> bool:
+    return (app == PREVIEW and kind == "menu" and args.get("target") == "View"
+            and args.get("value") == "Thumbnails")
+
+
 class DesktopDispatch:
     def __init__(self, session_id: str, send: Callable[[str], Awaitable[None]], timeout: float):
         self.session_id = session_id
@@ -190,6 +200,14 @@ class DesktopDispatch:
                     or not mail.proof_matches(op, evidence, keep)):
                 return {"ok": False, "status": "unverified", "reason": "Missing Mail review or readback",
                         "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+        # Only the exact Preview selection can return these fixed observations.
+        already_checked = evidence == THUMBNAILS_ALREADY_CHECKED
+        if already_checked or evidence == THUMBNAILS_CHECKED:
+            expected = DispatchCertainty.NOT_SENT if already_checked else DispatchCertainty.OBSERVED_EFFECT
+            if (not preview_thumbnails(permit.get("target_app"), command["kind"], command.get("args", {}))
+                    or not permit.get("window_id") or certainty != expected):
+                return {"ok": False, "status": "unverified", "reason": "Unbound Preview menu readback",
+                        "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         if certainty == DispatchCertainty.DISPATCHED:
             changed = data.get("change_observed")
             if (not general or data.get("ok") is not True or data.get("verified") is not False
@@ -210,7 +228,7 @@ class DesktopDispatch:
             and evidence == "AX placement already matched"
         )
         verified_without_write = certainty == DispatchCertainty.NOT_SENT and (
-            command["kind"] in ("inspect", "verify", "mail") or satisfied_placement
+            command["kind"] in ("inspect", "verify", "mail") or satisfied_placement or already_checked
         )
         if (data.get("ok") is not True or data.get("verified") is not True
                 or not isinstance(evidence, str) or not evidence.strip()

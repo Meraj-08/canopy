@@ -312,6 +312,7 @@ class CheckNeedsText(Exception):
 # Anything else counts as text on screen. A test compares this with the Swift sources.
 _FIXED_EVIDENCE = re.compile(
     r"AX (?:focus matched|(?:tab|row) selected|section (?:collapsed|expanded)|control changed from [01] to [01]|"
+    r"Preview Thumbnails (?:already )?checked|"
     r"(?:button title|menu) changed to its inverse|menu checkmark changed|dropdown selection matched|"
     r"(?:selection|bold) range matched without changing text|selection replacement matched|selection opened matching note|"
     r"field value matched|newline insertion matched|renamed item matched|rename editor focused|"

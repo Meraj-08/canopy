@@ -473,7 +473,9 @@ class Preview(App):
             return Effect("AX page dialog focused", verified=True)
         elif (section, item) == ("View", "Thumbnails"):
             self.thumbnails = not self.thumbnails
-            return Effect("AX menu checkmark changed", verified=True)
+            # Only a positive post-action selection proves the Thumbnails view.
+            return Effect("AX Preview Thumbnails checked" if self.thumbnails else "AX menu checkmark changed",
+                          verified=True)
         else:
             return super().menu(section, item)
 
