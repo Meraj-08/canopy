@@ -1,0 +1,231 @@
+"""Synthetic local owner snapshots and exact user excerpts. No runtime wiring."""
+from dataclasses import replace
+import json
+import unittest
+
+from canopy_brain.commands import parse_command
+from canopy_brain.task_correction import Correction, Decision, Edit, Intent, Outstanding, reconcile
+from canopy_brain.task_plan import ConstraintKind as Kind, Obstacle, TaskPlan
+
+
+def graph(goal, bounds, steps):
+    return TaskPlan.parse(goal, json.dumps([bounds, steps], ensure_ascii=False))
+
+
+class CorrectionTests(unittest.TestCase):
+    def setUp(self):
+        self.plan = graph(
+            "Open Preview, keep the image, use dark background, title at top, export without sharing",
+            [["preference", "dark"], ["preference", "top"], ["restriction", "without sharing"]],
+            [["app", "Preview", []], ["control", "keep the image", [1]],
+             ["control", "dark background", [1]], ["text", "title at top", [2]],
+             ["control", "export", [3, 4]]])
+        self.receipts = [dict(action="open", activated="Preview", evidence="Foreground app verified")]
+        self.plan = self.plan.observe(1, self.receipts, cmd_id="first")
+        self.change = Correction("task", 1, "Actually, keep the original background and title at bottom",
+                                 (Edit(Kind.PREFERENCE, "dark", "original"),
+                                  Edit(Kind.PREFERENCE, "top", "bottom")))
+
+    def advise(self, request, plan=None, outstanding=(), receipt_count=None):
+        if receipt_count is None:
+            receipt_count = 1 if plan is None else len(plan.results)
+        return reconcile("task", plan or self.plan, request,
+                         outstanding=outstanding, receipt_count=receipt_count)
+
+    def test_atomic_edits_preserve_unrelated_goal_proof_and_dependencies(self):
+        advice = self.advise(self.change)
+        self.assertEqual(advice.decision, Decision.RECHECK)
+        self.assertEqual(advice.affected, (3, 4, 5))
+        new = advice.proposal
+        self.assertEqual(new.goal, "Open Preview, keep the image, use original background, title at bottom, export without sharing")
+        self.assertEqual(new.constraints, (("preference", "original"), ("preference", "bottom"),
+                                           ("restriction", "without sharing")))
+        self.assertEqual(new.steps[1], self.plan.steps[1])
+        self.assertEqual(new.steps[4].needs, (3, 4))
+        self.assertEqual(new.results, self.plan.results)
+        self.assertEqual((new.results[0].cmd_id, new.results[0].plan_revision), ("first", 1))
+        self.assertEqual(new.plan_revision, 2)
+        self.assertTrue(advice.invalidate_approvals and advice.purge_references)
+        self.assertEqual(self.advise(self.change, new).decision, Decision.STALE)
+        self.assertIn("dark", self.plan.goal)
+
+    def test_multilingual_revisions_do_not_require_application_templates(self):
+        for goal, text, old, new, kind in [
+            ("कल ऊपर शीर्षक रखो", "नहीं, इसे थोड़ा नीचे करो।", "ऊपर", "थोड़ा नीचे", Kind.PREFERENCE),
+            ("Report Jaipur ko bhejo", "Nahi, Pune ko bhejo", "Jaipur", "Pune", Kind.DESTINATION),
+            ("Keep ३ examples", "Actually keep ५", "३", "५", Kind.QUANTITY),
+            ("Compare on Friday", "Instead use Monday", "Friday", "Monday", Kind.DATE),
+        ]:
+            with self.subTest(goal=goal):
+                plan = graph(goal, [[kind, old]], [["control", goal, []]])
+                result = self.advise(Correction("task", 1, text, (Edit(kind, old, new),)), plan)
+                self.assertEqual(result.proposal.goal, goal.replace(old, new))
+                self.assertEqual(result.proposal.steps[0].objective, result.proposal.goal)
+                self.assertEqual(result.proposal.constraints, ((kind, new),))
+
+    def test_stale_task_or_revision_cannot_edit_newer_plan(self):
+        for change in [replace(self.change, task_id="other"), replace(self.change, plan_revision=True),
+                       replace(self.change, plan_revision=2)]:
+            stale = self.advise(change)
+            self.assertEqual(stale.decision, Decision.STALE)
+            self.assertFalse(stale.invalidate_approvals or stale.purge_references)
+
+    def test_ambiguity_and_missing_grounding_reject_entire_patch(self):
+        first, second = self.change.edits
+        for change in [replace(self.change, text="That's the wrong person", edits=()),
+                       replace(self.change, edits=(first, first)), replace(self.change, text="original only"),
+                       replace(self.change, edits=(first, replace(second, kind=Kind.DATE))),
+                       replace(self.change, edits=(first, replace(second, new="original"))),
+                       replace(self.change, text="original bottom bottom")]:
+            advice = self.advise(change)
+            self.assertEqual(advice.decision, Decision.CLARIFY)
+            self.assertIsNone(advice.proposal)
+        for goal, objective in [("dark then dark", "dark"), ("dark background", "background"),
+                                ("darker", "darker")]:
+            plan = graph(goal, [["preference", "dark"]], [["control", objective, []]])
+            request = replace(self.change, edits=(first,))
+            self.assertEqual(self.advise(request, plan).decision, Decision.CLARIFY)
+
+    def test_completed_work_requires_inspection_without_automatic_undo(self):
+        row = dict(action="click", evidence="AX button pressed")
+        done = self.plan.observe(3, self.receipts + [row], "dark background", cmd_id="paint")
+        decision = self.advise(self.change, done)
+        self.assertEqual(decision.decision, Decision.INSPECT)
+        self.assertIsNone(decision.proposal)
+        undo = Correction("task", 1, "Undo the last two changes", intent=Intent.UNDO)
+        self.assertEqual(self.advise(undo, done).decision, Decision.UNSUPPORTED)
+
+    def test_pending_or_delayed_effect_never_authorizes_replay(self):
+        for pending in [Outstanding("paint", 3, 1), Outstanding("old", 3, 0), Outstanding("first", 1, 1)]:
+            advice = self.advise(self.change, outstanding=(pending,))
+            self.assertEqual(advice.decision, Decision.RECONCILE)
+            self.assertEqual(advice.outstanding, (pending,))
+            self.assertIsNone(advice.proposal)
+        sent = self.plan.mark_sent(3)
+        for intent in (Intent.EDIT, Intent.CONTINUE, Intent.UNDO):
+            advice = self.advise(replace(self.change, intent=intent), sent)
+            self.assertEqual(advice.decision, Decision.RECONCILE)
+            self.assertIsNone(advice.proposal)
+        self.assertNotIn(3, sent.ready)
+        self.assertNotIn(5, sent.ready)
+
+    def test_stop_pause_and_continue_cannot_reuse_approvals(self):
+        for intent, expected in [(Intent.STOP, Decision.STOP), (Intent.PAUSE, Decision.PAUSE)]:
+            result = self.advise(Correction("task", 1, intent.value, intent=intent),
+                                 outstanding=(Outstanding("live", 3, 1),))
+            self.assertEqual(result.decision, expected)
+            self.assertIsNone(result.proposal)
+            self.assertTrue(result.invalidate_approvals)
+        result = self.advise(Correction("task", 1, "Continue from there", intent=Intent.CONTINUE))
+        self.assertEqual(result.decision, Decision.RECHECK)
+        self.assertEqual(result.proposal.goal, self.plan.goal)
+        self.assertEqual(result.proposal.plan_revision, 2)
+        self.assertTrue(result.invalidate_approvals and result.purge_references)
+
+    def test_late_verified_effect_requires_owner_reconciliation_then_inspection(self):
+        pending = (Outstanding("paint", 3, 1),)
+        row = dict(action="click", evidence="AX button pressed")
+        observed = self.plan.observe(3, self.receipts + [row], "dark background", cmd_id="paint")
+        self.assertEqual(self.advise(self.change, observed, pending).decision, Decision.RECONCILE)
+        self.assertEqual(self.advise(self.change, observed, ()).decision, Decision.INSPECT)
+        self.assertEqual(self.advise(self.change, self.plan, ()).decision, Decision.RECHECK)
+
+    def test_overlap_or_partial_hindi_word_needs_clarification(self):
+        plan = graph("dark background", [["preference", "dark"], ["condition", "dark background"]],
+                     [["control", "dark background", []]])
+        request = Correction("task", 1, "blue foreground", (Edit(Kind.PREFERENCE, "dark", "blue"),
+                                                          Edit(Kind.CONDITION, "dark background", "foreground")))
+        self.assertEqual(self.advise(request, plan).decision, Decision.CLARIFY)
+        plan = graph("नीला रंग", [["preference", "नील"]], [["control", "नीला रंग", []]])
+        request = Correction("task", 1, "लाल रंग", (Edit(Kind.PREFERENCE, "नील", "लाल"),))
+        self.assertEqual(self.advise(request, plan).decision, Decision.CLARIFY)
+
+    def test_only_receipt_prefix_survives_revised_projection(self):
+        plan = graph("Open TextEdit then Finder then inspect and maximize",
+                     [["destination", "Finder"]],
+                     [["app", "TextEdit", []], ["app", "Finder", [1]],
+                      ["observation", "inspect", [2]], ["window", "maximize", [3]]])
+        first = (1, "first", parse_command("open TextEdit"))
+        speculative = plan.project([first, (2, "old", parse_command("open Finder"))])
+        row = dict(action="open", activated="TextEdit", evidence="Foreground app verified")
+        plan = plan.observe(1, [row], cmd_id="first")
+        prefix = plan.project([first])
+        request = Correction("task", 1, "Preview instead", (Edit(Kind.DESTINATION, "Finder", "Preview"),))
+        result = self.advise(request, plan)
+        self.assertEqual(result.affected, (2, 3, 4))
+        revised = result.proposal
+        self.assertEqual(revised.ready, (2,))
+        self.assertIsNone(revised.project([], prefix=speculative))
+        projection = revised.project([(2, "fresh", parse_command("open Preview"))], prefix=prefix)
+        self.assertEqual([(s.cmd_id, s.plan_revision, s.receipt) for s in projection],
+                         [("first", 1, 1), ("fresh", 2, None)])
+        self.assertEqual(projection[1].depends_on, ("first",))
+
+    def test_ambiguous_ownership_and_replacement_collisions(self):
+        for goal, bounds, objectives in [
+            ("dark background", [], ["dark", "dark background"]),
+            ("dark background", [["restriction", "dark background"]], ["dark background"]),
+            ("dark and original", [], ["dark", "original"]),
+            ("dark background", [], ["dark background", "dark background"]),
+            ("dark background", [], ["dark back", "ark background"]),
+        ]:
+            with self.subTest(goal=goal, objectives=objectives):
+                plan = graph(goal, [["preference", "dark"], *bounds],
+                             [["control", obj, []] for obj in objectives])
+                request = replace(self.change, edits=self.change.edits[:1])
+                self.assertEqual(self.advise(request, plan).decision, Decision.CLARIFY)
+
+    def test_correction_does_not_clear_recovery_obstacles(self):
+        for obstacle in Obstacle:
+            plan = replace(self.plan, obstacle=obstacle)
+            self.assertEqual(self.advise(self.change, plan).proposal.obstacle, obstacle)
+
+    def test_unbound_and_sent_effects_survive_interruptions(self):
+        pending = (Outstanding("unbound", None, None),)
+        plan = self.plan.mark_sent(2)
+        for text, intent, expected in [
+            ("Stop", Intent.STOP, Decision.STOP), ("रुको", Intent.STOP, Decision.STOP),
+            ("ruk jao", Intent.STOP, Decision.STOP), ("pause", Intent.PAUSE, Decision.PAUSE),
+            ("continue", Intent.CONTINUE, Decision.RECONCILE),
+        ]:
+            result = self.advise(Correction("task", 1, text, intent=intent), plan, pending)
+            self.assertEqual(result.decision, expected)
+            self.assertEqual(result.sent, (2,))
+            self.assertEqual(result.outstanding, pending)
+            self.assertIsNone(result.proposal)
+            self.assertTrue(result.invalidate_approvals and result.purge_references)
+
+    def test_joiner_cannot_split_hindi_word(self):
+        for joiner in ("\u200c", "\u200d"):
+            goal = f"क्{joiner}ष"
+            plan = graph(goal, [["preference", "ष"]], [["text", goal, []]])
+            request = Correction("task", 1, "लाल", (Edit(Kind.PREFERENCE, "ष", "लाल"),))
+            self.assertEqual(self.advise(request, plan).decision, Decision.CLARIFY)
+
+    def test_off_plan_work_requires_inspection_even_after_settlement(self):
+        pending = (Outstanding("mail", None, None),)
+        gap = replace(self.plan, results=(replace(self.plan.results[0], receipt=2),))
+        for request in (self.change, Correction("task", 1, "continue", intent=Intent.CONTINUE)):
+            self.assertEqual(self.advise(request, outstanding=pending, receipt_count=2).decision,
+                             Decision.RECONCILE)
+            for plan, count in [(self.plan, 2), (gap, 1), (gap, 2), (self.plan, True)]:
+                advice = self.advise(request, plan, receipt_count=count)
+                self.assertEqual(advice.decision, Decision.INSPECT)
+                self.assertIsNone(advice.proposal)
+                self.assertTrue(advice.purge_references and advice.invalidate_approvals)
+        with self.assertRaises(TypeError):
+            reconcile("task", self.plan, self.change, outstanding=())
+
+    def test_compact_plan_at_byte_limit_can_be_corrected(self):
+        def payload(a, b):
+            return json.dumps([[["preference", "dark"]], [["control", "dark", []],
+                               ["text", a, [1]], ["text", b, [2]]]], separators=(",", ":"))
+
+        a = "a" * 130
+        b = "b" * (320 - len(payload(a, "")))
+        goal = f"dark {a} {b}"
+        plan = TaskPlan.parse(goal, payload(a, b))
+        request = Correction("task", 1, "make it blue", (Edit(Kind.PREFERENCE, "dark", "blue"),))
+        self.assertEqual(self.advise(request, plan).proposal.goal, f"blue {a} {b}")
+        oversized = replace(request, text="green", edits=(Edit(Kind.PREFERENCE, "dark", "green"),))
+        self.assertEqual(self.advise(oversized, plan).decision, Decision.CLARIFY)
