@@ -652,11 +652,11 @@ struct LocalObservationTrackerTests {
     }
 
     @Test func badDeliveryCannotReplayWindowEvidenceAndFreshPairRecovers() {
-        func frame(_ seq: UInt32, _ timestamp: Double) -> LocalFrameSample {
-            makeFrame(seq: seq, generation: 5, layoutRevision: 2, timestamp: timestamp, luma: flatGrid(30))
+        func frame(_ seq: UInt32, _ timestamp: Double, generation: UInt64 = 5) -> LocalFrameSample {
+            makeFrame(seq: seq, generation: generation, layoutRevision: 2, timestamp: timestamp, luma: flatGrid(30))
         }
-        func ax(_ timestamp: Double) -> LocalAXObservationSnapshot {
-            .init(scopeID: scopeID, captureGeneration: 5, layoutRevision: 2, timestamp: timestamp,
+        func ax(_ timestamp: Double, generation: UInt64 = 5) -> LocalAXObservationSnapshot {
+            .init(scopeID: scopeID, captureGeneration: generation, layoutRevision: 2, timestamp: timestamp,
                   scope: editorScope, elements: [])
         }
         let move = ObservationWindowEvent.Kind.windowMoved(bounds: editorScope.bounds.offsetBy(dx: 40, dy: 0), display: nil)
@@ -675,11 +675,82 @@ struct LocalObservationTrackerTests {
                     #expect(tracker.lastAXIdentity == nil)
                     #expect(!tracker.freshness(now: 10.08).freshForRereadOnly)
                 }
-                tracker.ingestFrame(frame(3, 10.09), now: 10.09)
+                let generation: UInt64
+                if case .eventsCoalescedOrMissed = kind {
+                    // With no reliable delivery or geometry, only a new native tuple can recover.
+                    generation = 6
+                    tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: generation,
+                                 layoutRevision: 2, now: 10.08)
+                } else {
+                    generation = 5
+                }
+                tracker.ingestFrame(frame(3, 10.09, generation: generation), now: 10.09)
                 #expect(!tracker.freshness(now: 10.09).freshForRereadOnly)
-                tracker.ingestAXSnapshot(ax(10.10), now: 10.10)
+                tracker.ingestAXSnapshot(ax(10.10, generation: generation), now: 10.10)
                 let recovered = tracker.freshness(now: 10.11)
                 #expect(recovered.pairing == .paired && recovered.freshForRereadOnly)
+            }
+        }
+    }
+
+    @Test func malformedNoticeClocksRequireNewNativeEvidenceWithoutPoisoningRebind() {
+        let kinds: [ObservationWindowEvent.Kind] = [
+            .axLayoutChanged, .axValueChanged(elementRef: nil), .axFocusChanged(elementRef: nil),
+            .sheetOrDialogAppeared(role: "AXSheet", title: "Save", bounds: nil), .sheetOrDialogDismissed,
+            .ownActionFinished, .eventsCoalescedOrMissed
+        ]
+        func event(_ kind: ObservationWindowEvent.Kind, _ timestamp: Double) -> ObservationWindowEvent {
+            .init(kind: kind, timestamp: timestamp, sourcePID: 501, sourceWindowID: 7701)
+        }
+        for kind in kinds {
+            for (stamp, delivery) in [(10.2, Double.nan), (10.2, .infinity), (10.2, -.infinity),
+                                      (10.2, 9.0), (9.9, 10.01), (.nan, 10.2), (.infinity, 10.2),
+                                      (70.2, 10.2), (1e12, 10.2)] {
+                var tracker = LocalObservationTracker()
+                func bind(_ gen: UInt64, _ time: Double) {
+                    tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: gen, layoutRevision: 2, now: time)
+                }
+                func pair(_ gen: UInt64, _ stamp: Double, _ now: Double) {
+                    tracker.ingestFrame(makeFrame(seq: 1, generation: gen, layoutRevision: 2,
+                                                  timestamp: stamp, luma: flatGrid(30)), now: now)
+                    tracker.ingestAXSnapshot(.init(scopeID: scopeID, captureGeneration: gen, layoutRevision: 2,
+                                                   timestamp: stamp, scope: editorScope, elements: []), now: now)
+                }
+                bind(5, 10)
+                pair(5, 10.02, 10.02)
+                if case .ownActionFinished = kind {
+                    tracker.ingestWindowEvent(event(.ownActionStarted, 10.04), now: 10.04)
+                }
+                let result = tracker.ingestWindowEvent(event(kind, stamp), now: delivery)
+                #expect(result.route == .invalidateAndBlock(.staleGeneration))
+                #expect(!tracker.isOwnActionInFlight)
+                pair(5, 10.1, 10.25)
+                #expect(!tracker.freshness(now: 10.26).freshForRereadOnly)
+                bind(5, 10.27)
+                pair(5, 10.28, 10.28)
+                #expect(!tracker.freshness(now: 10.29).freshForRereadOnly)
+                bind(6, 10.3)
+                pair(6, 10.3, 10.31)
+                #expect(!tracker.freshness(now: 10.32).freshForRereadOnly)
+                pair(6, 10.4, 10.4)
+                let recovered = tracker.freshness(now: 10.41)
+                #expect(recovered.freshForRereadOnly && recovered.pairing == .paired)
+            }
+        }
+    }
+
+    @Test func malformedClocksCannotSuppressSafetyEvents() {
+        for kind: ObservationWindowEvent.Kind in [.stopRequested, .consentRevoked, .captureHeld(reason: .captureHeld)] {
+            for bad in [Double.nan, .infinity, -.infinity, 9.0] {
+                var tracker = LocalObservationTracker()
+                tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+                tracker.ingestWindowEvent(.init(kind: kind, timestamp: 1e12, sourcePID: 501,
+                                                sourceWindowID: 7701, isOverlaySource: true), now: bad)
+                if case .captureHeld = kind {
+                    #expect(tracker.isHeld)
+                } else {
+                    #expect(tracker.isRevoked)
+                }
             }
         }
     }

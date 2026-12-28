@@ -1175,7 +1175,7 @@ public struct LocalObservationTracker: Sendable {
         trackedTarget = nil
         lastTargetMovement = .untracked
         activeDialogBounds = nil
-        requiresRereadAfterMissedEvents = false
+        // A native bind establishes identity. Only complete AX can satisfy a pending reread.
         if let existingMin = minimumEvidenceTimestamp {
             minimumEvidenceTimestamp = max(existingMin, now)
         }
@@ -1818,8 +1818,6 @@ public struct LocalObservationTracker: Sendable {
     /// Never increments `captureGeneration` or `layoutRevision`; invalidates and awaits native rebind.
     @discardableResult
     public mutating func ingestWindowEvent(_ event: ObservationWindowEvent, now: Double) -> LocalObservationDecision {
-        expireOwnActionIfTimedOut(now: now)
-
         if event.isOverlaySource {
             switch event.kind {
             case .stopRequested, .consentRevoked, .captureHeld, .secureContentDetected, .appActivated:
@@ -1830,6 +1828,32 @@ public struct LocalObservationTracker: Sendable {
                 return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Ignored Canopy overlay event")
             }
         }
+
+        // Like WindowFrameStream samples, event stamps share the host time domain.
+        // Delayed events are valid, but delivery cannot precede the event or a
+        // previously accepted read. Never persist an untrusted event time as a cutoff.
+        let lastRead = max(latestEvidenceReceivedAt ?? -.infinity, minimumEvidenceTimestamp ?? -.infinity)
+        let floor = max(lastRead, ownActionStartedAt ?? -.infinity)
+        let clockValid = now.isFinite && now >= floor && event.timestamp.isFinite && event.timestamp <= now
+        if !clockValid, !isHeld, !isRevoked, invalidationReason == nil, boundScope != nil {
+            let needsRebind: Bool
+            switch event.kind {
+            case .axFocusChanged, .axLayoutChanged, .axValueChanged,
+                 .sheetOrDialogAppeared, .sheetOrDialogDismissed:
+                needsRebind = matchesBoundWindow(event)
+            case .eventsCoalescedOrMissed, .ownActionStarted, .ownActionFinished:
+                needsRebind = true
+            default:
+                // Stop, hold, consent and other lifecycle events retain their own semantics.
+                needsRebind = false
+            }
+            if needsRebind {
+                requiresRereadAfterMissedEvents = true
+                return invalidate(reason: .staleGeneration, now: floor,
+                                  summary: "Unreliable window notice clock, native rebind required")
+            }
+        }
+        expireOwnActionIfTimedOut(now: now)
 
         switch event.kind {
         case .ownActionStarted:
@@ -1871,7 +1895,7 @@ public struct LocalObservationTracker: Sendable {
             return invalidate(reason: .scopeRevoked, now: now, revoke: true, summary: "Stop requested; cleared own-action suppression and revoked scope")
 
         case .eventsCoalescedOrMissed:
-            requireFreshWindowEvidence(event: event, now: now)
+            requireFreshWindowEvidence(now: now)
             lastTargetMovement = .unknownReread
             axRechecksRequestedCount += 1
             return decision(
@@ -1916,7 +1940,7 @@ public struct LocalObservationTracker: Sendable {
                     summary: "Refused captureResumed: window invalidated during hold (\(holdInvalidation.rawValue)); native rebind required"
                 )
             }
-            guard isHeld, !isRevoked, invalidationReason == .captureHeld, boundScope != nil, now.isFinite else {
+            guard isHeld, !isRevoked, invalidationReason == .captureHeld, boundScope != nil, clockValid else {
                 let activeReason = invalidationReason ?? (isRevoked ? .scopeRevoked : .windowAmbiguousOrMissing)
                 return decision(
                     .invalidateAndBlock(activeReason),
@@ -2011,7 +2035,7 @@ public struct LocalObservationTracker: Sendable {
                 }
                 if let boundAt = self.boundAt, event.timestamp < boundAt {
                     // The scope and samples may predate this move. Keep the stream's tuple.
-                    requireFreshWindowEvidence(event: event, now: now)
+                    requireFreshWindowEvidence(now: now)
                     axRechecksRequestedCount += 1
                     return decision(
                         .recheckAXLocal,
@@ -2109,13 +2133,12 @@ public struct LocalObservationTracker: Sendable {
         }
     }
 
-    private mutating func requireFreshWindowEvidence(event: ObservationWindowEvent, now: Double) {
+    private mutating func requireFreshWindowEvidence(now: Double) {
         // A malformed or regressing delivery clock cannot erase the bind or the
-        // latest accepted read. The event itself may be newer than either.
+        // latest accepted read.
         if let receivedAt = latestEvidenceReceivedAt {
             advanceMinimumEvidenceTimestamp(receivedAt)
         }
-        advanceMinimumEvidenceTimestamp(event.timestamp)
         clearEvidenceAndLuma()
         requireFreshAXReread(now: now)
     }
