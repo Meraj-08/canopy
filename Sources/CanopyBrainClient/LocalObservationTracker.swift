@@ -1051,6 +1051,8 @@ public struct LocalObservationTracker: Sendable {
     private var ownActionStartedAt: Double?
     private var deferredOwnActionNotice: Bool = false
     private var requiresRereadAfterMissedEvents: Bool = false
+    private var requiresFrameAfterDelayedMove = false
+    private var gridResetAXCutoff: Double?
     private var minimumEvidenceTimestamp: Double?
     private var boundAt: Double?
     private var latestEvidenceReceivedAt: Double?
@@ -1271,7 +1273,7 @@ public struct LocalObservationTracker: Sendable {
         if isHeld {
             return makeState(.invalidated, pairingOverride: .unknown, reason: .captureHeld)
         }
-        if requiresRereadAfterMissedEvents {
+        if requiresRereadAfterMissedEvents || requiresFrameAfterDelayedMove {
             return makeState(.invalidated, pairingOverride: .unknown, reason: .staleGeneration)
         }
         if let startedAt = ownActionStartedAt {
@@ -1428,15 +1430,27 @@ public struct LocalObservationTracker: Sendable {
         }
 
         lastFrameIdentity = sample.identity
+        requiresFrameAfterDelayedMove = false
         latestEvidenceReceivedAt = max(latestEvidenceReceivedAt ?? now, now)
 
         if baselineLuma.isEmpty || gridWidth != sample.gridWidth || gridHeight != sample.gridHeight {
+            let discardedChange = pendingVisualChange != nil
             pendingVisualChange = nil
             baselineLuma = sample.luma
             previousLuma = sample.luma
             gridWidth = sample.gridWidth
             gridHeight = sample.gridHeight
             observationUpdatesCount += 1
+            if discardedChange {
+                // The reset frame is usable, but cannot confirm or refute the old grid's pixels.
+                // Fence AX alone so a static screen need not produce another frame.
+                gridResetAXCutoff = max(gridResetAXCutoff ?? now, now)
+                lastAXIdentity = nil
+                requiresRereadAfterMissedEvents = true
+                axRechecksRequestedCount += 1
+                return decision(.recheckAXLocal, notice: makeNotice(.unknownReread, timestamp: now),
+                                now: now, visual: nil, summary: "Grid reset discarded a pending change, reread AX")
+            }
             return decision(.observeUpdated, notice: nil, now: now, visual: nil, summary: "Established local visual baseline seq=\(sample.sequence)")
         }
 
@@ -1667,14 +1681,14 @@ public struct LocalObservationTracker: Sendable {
             staleAXDroppedCount += 1
             return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Rejected non-finite AX timestamp")
         }
-        if let minTS = minimumEvidenceTimestamp, snapshot.timestamp <= minTS {
+        if snapshot.timestamp <= max(minimumEvidenceTimestamp ?? -.infinity, gridResetAXCutoff ?? -.infinity) {
             staleAXDroppedCount += 1
             return decision(
                 .invalidateAndBlock(.staleGeneration),
                 notice: makeNotice(.unknownReread, timestamp: now, reason: .staleGeneration),
                 now: now,
                 visual: nil,
-                summary: "Rejected pre-resume AX snapshot before target mutation"
+                summary: "Rejected pre-cutoff AX snapshot before target mutation"
             )
         }
         if let prevAX = lastAXIdentity, snapshot.timestamp < prevAX.timestamp {
@@ -1722,6 +1736,7 @@ public struct LocalObservationTracker: Sendable {
         }
 
         lastAXIdentity = snapshot.identity
+        gridResetAXCutoff = nil
         latestEvidenceReceivedAt = max(latestEvidenceReceivedAt ?? now, now)
         requiresRereadAfterMissedEvents = false
 
@@ -2037,6 +2052,7 @@ public struct LocalObservationTracker: Sendable {
                 }
                 if let boundAt = self.boundAt, event.timestamp < boundAt {
                     // The scope and samples may predate this move. Keep the stream's tuple.
+                    requiresFrameAfterDelayedMove = true
                     requireFreshWindowEvidence(now: now)
                     axRechecksRequestedCount += 1
                     return decision(

@@ -642,7 +642,22 @@ struct LocalObservationTrackerTests {
                 luma: Array(repeating: v, count: 1024)
             )
         }
-        _ = tGrid.ingestFrame(big(3, 10.2, 30), now: 10.2)
+        var unchanged = bound()
+        unchanged.ingestFrame(big(2, 10.1, 30), now: 10.1)
+        #expect(unchanged.freshness(now: 10.11).freshForRereadOnly)
+
+        #expect(!tGrid.freshness(now: 10.11).freshForRereadOnly)
+        let reset = tGrid.ingestFrame(big(3, 10.2, 30), now: 10.21)
+        #expect(reset.route == .recheckAXLocal)
+        #expect(!reset.freshness.freshForRereadOnly)
+        for stamp in [10.09, 10.2, 10.21] {
+            tGrid.ingestAXSnapshot(ax(5, stamp), now: 10.22)
+            #expect(tGrid.lastAXIdentity == nil)
+            #expect(!tGrid.freshness(now: 10.23).freshForRereadOnly)
+        }
+        tGrid.ingestAXSnapshot(ax(5, 10.24), now: 10.24)
+        #expect(tGrid.freshness(now: 10.25).freshForRereadOnly)
+        #expect(tGrid.freshness(now: 10.25).pairing == .paired)
         #expect(tGrid.checkPendingVisualChange(now: 10.6) == nil)
         _ = tGrid.ingestFrame(big(4, 10.7, 220), now: 10.7)
         let afterGrid = tGrid.ingestFrame(big(5, 10.8, 220), now: 10.8)
@@ -828,6 +843,15 @@ struct LocalObservationTrackerTests {
         tracker.ingestAXSnapshot(ax(5, 10.05), now: 10.07)
         #expect(tracker.lastFrameIdentity == nil)
         #expect(tracker.lastAXIdentity == nil)
+        var axFirst = tracker
+        axFirst.ingestAXSnapshot(ax(5, 10.08), now: 10.08)
+        #expect(!axFirst.freshness(now: 10.09).freshForRereadOnly)
+        axFirst.ingestFrame(frame(3, 10.05), now: 10.09)
+        #expect(!axFirst.freshness(now: 10.09).freshForRereadOnly)
+        axFirst.ingestFrame(frame(4, 10.10), now: 10.10)
+        #expect(axFirst.freshness(now: 10.11).pairing == .paired)
+        #expect(axFirst.freshness(now: 10.11).freshForRereadOnly)
+
         tracker.ingestFrame(frame(3, 10.08), now: 10.08)
         #expect(!tracker.freshness(now: 10.09).freshForRereadOnly)
         tracker.ingestAXSnapshot(ax(5, 10.1), now: 10.1)
