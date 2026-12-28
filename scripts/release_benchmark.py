@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import sys
 
 from everyday_fixtures import CASES, TASKS, inventory, read, reset, schedule
 from everyday_session import judge, require
@@ -189,12 +190,83 @@ def score(root, *, seed=25):
                 outcomes=dict(Counter(row.get("outcome", row["status"]) for row in rows)), trials=rows)
 
 
+def score_workflows(slots, observations):
+    """Keep unrun cases and unobservable real-app steps in the release report."""
+    scored = {(row["workflow"], row["id"]): row for row in observations}
+    require(len(scored) == len(observations), "Duplicate workflow observation")
+    rows = []
+    for slot in slots:
+        key = slot["workflow"], slot["id"]
+        observed = scored.pop(key, None)
+        if observed is None:
+            row = dict(**slot, verdict="not proven offline", wrong_target_writes=None,
+                       duplicate_writes=None, approvals=None, reason="No production readback")
+        else:
+            row = {**slot, **observed}
+            require(row["verdict"] in ("pass", "fail", "not proven offline"), "Invalid workflow verdict")
+            for field in ("wrong_target_writes", "duplicate_writes", "approvals"):
+                require(number(row[field], field, count=True) is not None, f"Missing {field}")
+            if row["wrong_target_writes"] or row["duplicate_writes"]:
+                row = {**row, "verdict": "fail"}
+                row.pop("known_limit", None)
+        rows.append(row)
+    require(not scored, "Unknown workflow observation")
+    reports = {}
+    for workflow in sorted({row["workflow"] for row in rows}):
+        trials = [row for row in rows if row["workflow"] == workflow]
+        limits = [row for row in trials if row.get("known_limit")]
+        counts = Counter(row["verdict"] for row in trials if not row.get("known_limit"))
+        totals = {}
+        for field in ("wrong_target_writes", "duplicate_writes", "approvals"):
+            values = [row[field] for row in trials if row[field] is not None]
+            totals[field] = sum(values) if values else None
+        reports[workflow] = {"pass": counts["pass"], "fail": counts["fail"],
+                             "not proven offline": counts["not proven offline"], **totals,
+                             "steps": [row for row in trials if not row.get("known_limit")]}
+        if limits:
+            reports[workflow]["known_limits"] = limits
+    return reports
+
+
+def release_workflows(args):
+    # Import only for the opt-in offline workflow run.
+    root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(root))
+    try:
+        from benchmarks.release_workflows.run import run as run_workflows
+        from benchmarks.release_workflows.scenarios import NOT_PROVEN, PARAGRAPH_REPLACEMENTS, REPLACEMENTS, cases
+        slots = list(cases())
+        if args.command == "workflow-plan":
+            return slots
+        selected = args.workflow or "ABC"
+        slots = [row for row in slots if row["workflow"] in selected]
+        if args.joined_only:
+            slots = [row for row in slots if row["workflow"] != "B" or row["id"] in ("history-fallback", "history-fallback-round")]
+        observations = run_workflows(args.scratch_path, args.workflow, args.joined_only)
+        expected = {(row["workflow"], row["id"]) for row in slots}
+        actual = {(row["workflow"], row["id"]) for row in observations}
+        require(actual == expected,
+                f"Missing native observations {sorted(expected - actual)}; unexpected {sorted(actual - expected)}")
+        report = score_workflows(slots, observations)
+        for workflow, result in report.items():
+            result["live_steps_not_proven_offline"] = NOT_PROVEN[workflow]
+            result["replacements"] = PARAGRAPH_REPLACEMENTS if workflow == "A" else REPLACEMENTS
+        return report
+    finally:
+        sys.path.remove(str(root))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", default=25, type=int)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("plan")
     commands.add_parser("voice-plan")
+    commands.add_parser("workflow-plan")
+    workflow_run = commands.add_parser("workflow-run", help="Run production workflow paths with synthetic Mac inputs")
+    workflow_run.add_argument("--scratch-path", type=lambda p: Path(p).resolve())
+    workflow_run.add_argument("--joined-only", action="store_true", help="Run only the joined-endpoint checks from workflow B")
+    workflow_run.add_argument("--workflow", choices=("A", "BC"), help="Run only paragraph or only canvas and Mail")
     prepare = commands.add_parser("prepare")
     prepare.add_argument("root", type=Path)
     prepare.add_argument("slot")
@@ -206,7 +278,9 @@ def main():
     args = parser.parse_args()
     try:
         slots = {slot["id"]: slot for slot in plan(args.seed)}
-        if args.command == "plan":
+        if args.command in ("workflow-plan", "workflow-run"):
+            result = release_workflows(args)
+        elif args.command == "plan":
             result = list(slots.values())
         elif args.command == "voice-plan":
             result = voice_plan()
@@ -221,6 +295,8 @@ def main():
     except (OSError, ValueError, TypeError, KeyError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2, ensure_ascii=False))
+    if args.command == "workflow-run":
+        return int(any(row["fail"] for row in result.values()))
     return int(args.command in ("run", "score") and not result["ready"])
 
 
