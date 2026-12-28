@@ -28,7 +28,8 @@ extension LiveSessionController {
             guard mode == .background, notes == nil, requiredReviewTarget == nil, resuming == nil,
                   backgroundDestinations.contains(where: { $0.target == routedTarget }) else { return false }
         }
-        let arrived = ResponseTiming.uptimeMs()
+        let arrived = typed ? (ResponseTiming.currentUserInputEventMs() ?? ResponseTiming.uptimeMs()) : ResponseTiming.uptimeMs()
+        let typedStopInputMs = typed ? ResponseTiming.currentUserInputEventMs() : nil
         guard admitRequest(text) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if notes == nil, resuming == nil, requiredReviewTarget == nil {
@@ -43,7 +44,7 @@ extension LiveSessionController {
                 if !correctionControlAvailable(trimmed) { emergencyStop(reason: "Starting a new request.") }
             }
             if paragraph != nil || paragraphReceipt != nil || paragraphEdit != nil, CommandIntentParser.isBareStop(trimmed) {
-                emergencyStop(reason: "Stopped")
+                emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: typedStopInputMs))
                 return true
             }
             if routedTarget == nil, spokenPoints == nil, mode == .drive, let intent = ParagraphIntent(trimmed),
@@ -63,7 +64,7 @@ extension LiveSessionController {
                 emergencyStop(reason: "Stopped. Select the paragraph again.")
                 return true
             }
-            switch handleLiveCorrection(trimmed, mode: mode) {
+            switch handleLiveCorrection(trimmed, mode: mode, stopInputMs: typedStopInputMs) {
             case .handled: return true
             case .reviewDraft: return false
             case .unrecognized: break
@@ -80,7 +81,7 @@ extension LiveSessionController {
            let watch = WatchSubmission.classify(trimmed, mode: mode) {
             switch watch {
             case .stopAll:
-                emergencyStop(reason: "Stopped")
+                emergencyStop(reason: "Stopped", stopTiming: .init(inputMs: typedStopInputMs))
             case .stopWatch:
                 pipWatch.dismiss()
             case .explain(let message):
@@ -190,8 +191,13 @@ extension LiveSessionController {
             if let failure {
                 noteTextEditFailure(failure.code, force: true)
                 statusLine = failure.message
-                if beginTurn(goal: trimmed, target: target, mode: mode, arrivedMs: arrived) { finishTurn(.blocked, summary: statusLine) }
-                companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
+                if beginTurn(goal: trimmed, target: target, mode: mode, arrivedMs: arrived, deferFeedbackAck: true) {
+                    companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
+                    responseTiming.acknowledgeFeedback()
+                    finishTurn(.blocked, summary: statusLine)
+                } else {
+                    companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
+                }
                 return false
             }
         }
@@ -199,11 +205,12 @@ extension LiveSessionController {
         // a writer, even if the destination planner proposes an action.
         let requestMode: BrainExecutionMode = bridge != nil && mode == .drive ? .dryRun : mode
         guard canStart(requestMode, target: target) else {
-            if beginTurn(goal: request, target: target, mode: requestMode, arrivedMs: arrived) {
-                finishTurn(.blocked, summary: statusLine)
+            if beginTurn(goal: request, target: target, mode: requestMode, arrivedMs: arrived, deferFeedbackAck: true) {
                 if target == nil && (requestMode != .drive || preferences.effective.driveConsent) {
                     taskView.blocker = .noWindow
                 }
+                responseTiming.acknowledgeFeedback()
+                finishTurn(.blocked, summary: statusLine)
             }
             return false
         }
@@ -221,12 +228,13 @@ extension LiveSessionController {
         prepareForTeaching(goal: request)
         prepareForLiveView()
         guard beginTurn(goal: request, target: target, mode: requestMode, transientReply: notes != nil,
-                        arrivedMs: arrived) else { return false }
+                        arrivedMs: arrived, deferFeedbackAck: true) else { return false }
         if continuation { taskView.steps = Self.visibleSteps(taskSteps, running: false) }
         tracingTextEdit = textEditEntry
         guard reserve(request, mode: requestMode) else {
             noteTextEditFailure("entry.writer")
             companion.finishTask(status: "blocked", text: statusLine, listening: isLiveStreaming)
+            responseTiming.acknowledgeFeedback()
             finishTurn(.refused, summary: statusLine)
             return false
         }
@@ -295,6 +303,7 @@ extension LiveSessionController {
         taskView.state = .looking
         statusLine = "Looking at your request…"
         companion.transition(to: .thinking, text: statusLine)
+        responseTiming.acknowledgeFeedback()
 
         let requestedGrant = grant
         let requestedGeneration = generation

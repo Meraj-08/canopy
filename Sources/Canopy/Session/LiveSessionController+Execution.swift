@@ -271,6 +271,38 @@ extension LiveSessionController {
                 if approved && !manipulationPointer { self.showAgentCursor(for: action) }
                 return approved
             }
+        } else if !executor.generalActions, action.kind == "move_window", action.args.position == "undo",
+                  !external, lesson == nil, lessonResume == nil, let gate, let revision, let grant,
+                  let conversation, let target = boundTarget {
+            // Limited Drive and Background can review this one inverse without
+            // enabling general input. A bound Undo button needs no second prompt.
+            let mode = activeMode
+            let detector = takeoverDetector
+            executor.confirmAction = { [weak self, weak executor] request, valid in
+                guard let self, let executor else { return false }
+                @MainActor func current() -> Bool {
+                    self.connection === conn && self.executor === executor && self.authority === gate &&
+                        gate.activeRevision == revision && self.generation == actionGeneration &&
+                        self.grant == grant && self.currentTurn === conversation && self.taskStarted &&
+                        !self.external && self.activeMode == mode && self.takeoverDetector === detector &&
+                        (mode == .background || (mode == .drive && detector != nil && self.preferences.effective.driveConsent)) &&
+                        !self.preferences.unreadable && self.preferences.effective.confirmations &&
+                        self.windowStream?.consentIsCurrent != false && self.boundTarget == target &&
+                        self.targetIsCurrent && valid()
+                }
+                guard current() else { return false }
+                self.agentCursor.dismiss(.hidden)
+                let line = "Review the window move before restoring it."
+                self.pendingApproval = line
+                self.statusLine = line
+                self.companion.transition(to: .confirming, text: line)
+                defer { if self.connection === conn { self.pendingApproval = nil } }
+                let approved = await self.reviewPanel.confirmAction(request, requiresRest: mode == .drive,
+                    pointer: { window in detector.map { self.approvalPointer($0, window: window) } },
+                    current: { current() }) && current()
+                conversation.recordReview(id: action.id, decision: approved ? .approved : .notApproved)
+                return approved
+            }
         }
         let actionTarget = executor.observedTarget
         let sensitiveBeforeAction = executor.hasSensitiveContent
@@ -391,6 +423,13 @@ extension LiveSessionController {
             }
             if action.kind == "new_document", result.verified, let entry = conversation?.entryID {
                 editReviews.document.created(entry: entry, verified: executor.editDestination)
+            }
+            if action.kind == "move_window", action.args.position == "undo",
+               executor.awaitingWindowRestore, let expected = self.grant {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(30))
+                    self?.expireWindowRestore(expected)
+                }
             }
             try await conn.sendActionResult(id: action.id, result: result)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,

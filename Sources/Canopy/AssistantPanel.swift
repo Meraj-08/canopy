@@ -90,6 +90,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         }
         let start = flightPose ?? panel.flatMap { $0.isVisible ? pipPose(in: $0.frame) : nil }
         liveSession.setHUDVisible(false)
+        liveSession.responseTiming.registerPresentationWindow(nil, for: .assistantPanel)
         isVisible = false
         focusPending = false
         revealPending = false
@@ -265,6 +266,7 @@ final class AssistantPanelController: NSObject, ObservableObject {
         panel.contentView = host
         self.host = host
         self.panel = panel
+        liveSession.responseTiming.registerPresentationWindow(panel, for: .assistantPanel)
     }
 
     fileprivate func setExpanded(_ value: Bool) {

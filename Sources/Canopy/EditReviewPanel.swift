@@ -171,16 +171,27 @@ final class EditReviewPanel {
         }
     }
 
+    #if DEBUG
+    var syntheticDecision: (@MainActor (ActionConfirmation) async -> Bool)?
+    #endif
+
     func confirmAction(_ request: ActionConfirmation, notice: String? = nil,
-                       pointer: @MainActor (Int?) -> any ApprovalWait,
+                       requiresRest: Bool = true,
+                       pointer: @MainActor (Int?) -> (any ApprovalWait)?,
                        current: @MainActor () -> Bool) async -> Bool {
+        #if DEBUG
+        if let syntheticDecision {
+            guard current(), await syntheticDecision(request) else { return false }
+            return current()
+        }
+        #endif
         guard canPresentAction, current(), let card = ApprovalCard.native(request, notice: notice) else { return false }
         let outline = request.mark.flatMap(outlineControl)
         guard request.mark == nil || outline != nil else { return false }
         defer { outline?.orderOut(nil); outlineID = nil }
         var answer: Bool?
         let deadline = ContinuousClock.now + .seconds(30)
-        show(card, near: request.mark, deadline: deadline, pointer: pointer, requiresRest: true) { answer = $0 }
+        show(card, near: request.mark, deadline: deadline, pointer: pointer, requiresRest: requiresRest) { answer = $0 }
         let original = cardPanel
         defer { if let original, cardPanel === original { dismiss() } }
         while let original, cardPanel === original, answer == nil, !Task.isCancelled, current(), .now < deadline {

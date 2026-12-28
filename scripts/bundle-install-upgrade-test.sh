@@ -198,12 +198,25 @@ PYWRAP
 install_from_dmg() {
     local dmg_path="$1"
     local dest_apps="$2"
+    if [[ ! -s "$dmg_path" ]]; then
+        echo "[FAIL] cannot install from missing or empty DMG: $dmg_path" >&2
+        return 1
+    fi
     local mnt="$TMP_ROOT/mnt-install"
     mkdir -p "$mnt" "$dest_apps"
-    /usr/bin/hdiutil attach "$dmg_path" -mountpoint "$mnt" -nobrowse -readonly -noverify -quiet >/dev/null
+    local attach_out=""
+    if ! attach_out="$(/usr/bin/hdiutil attach "$dmg_path" -mountpoint "$mnt" -nobrowse -readonly -noverify 2>&1)"; then
+        printf '[FAIL] hdiutil attach failed for %s: %s\n' "$dmg_path" "$attach_out" >&2
+        rmdir "$mnt" 2>/dev/null || true
+        return 1
+    fi
     rm -rf "$dest_apps/Canopy.app"
     ditto "$mnt/Canopy.app" "$dest_apps/Canopy.app"
-    /usr/bin/hdiutil detach "$mnt" -quiet >/dev/null
+    local detach_out=""
+    if ! detach_out="$(/usr/bin/hdiutil detach "$mnt" 2>&1)"; then
+        printf '[FAIL] hdiutil detach failed for %s: %s\n' "$mnt" "$detach_out" >&2
+        return 1
+    fi
     rmdir "$mnt"
 }
 
@@ -217,6 +230,10 @@ build_staged_bundle "$BUILD_1" "0.1.0" "1"
 DMG_1="$TMP_ROOT/Canopy-0.1.0-adhoc.dmg"
 assert_ok "package v0.1.0 into ad-hoc DMG" \
     "$DMG_SCRIPT" --bundle-dir "$BUILD_1" --output "$DMG_1" --mode ad-hoc --allow-dev-paths --json
+if [[ ! -s "$DMG_1" ]]; then
+    echo "Install & upgrade offline tests: $PASS passed, $FAIL failed"
+    exit 1
+fi
 
 install_from_dmg "$DMG_1" "$TMP_APPS"
 assert_ok "clean install exists in temporary Applications folder" test -d "$TMP_APPS/Canopy.app"
@@ -366,6 +383,10 @@ build_staged_bundle "$BUILD_2" "0.2.0" "2"
 DMG_2="$TMP_ROOT/Canopy-0.2.0-adhoc.dmg"
 assert_ok "package v0.2.0 into ad-hoc DMG" \
     "$DMG_SCRIPT" --bundle-dir "$BUILD_2" --output "$DMG_2" --mode ad-hoc --allow-dev-paths --json
+if [[ ! -s "$DMG_2" ]]; then
+    echo "Install & upgrade offline tests: $PASS passed, $FAIL failed"
+    exit 1
+fi
 install_from_dmg "$DMG_2" "$TMP_APPS"
 
 UPG_BUNDLE_JSON="$("$BUNDLE_SCRIPT" --repo-root "$REPO_ROOT" --bundle-dir "$TMP_APPS" \

@@ -30,7 +30,12 @@ struct WorkspaceTranscript: View {
 
     private var stopAction: (() -> Void)? {
         guard session.isRunning || session.liveEnabled else { return nil }
-        return { session.emergencyStop(reason: "Stopped") }
+        return {
+            session.emergencyStop(
+                reason: "Stopped",
+                stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .workspace)
+            )
+        }
     }
 
     private var reviewAction: (() -> Void)? {

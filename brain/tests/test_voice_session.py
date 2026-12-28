@@ -242,7 +242,8 @@ class TestTaskLifecycle(VoiceSessionFixture):
         self.assertEqual(undo["args"]["position"], "undo")
         self.assertEqual(undo["args"]["value"], move)
         self.submit("ax.elements", cmd_id=undo["cmd_id"], active_app=self.editor, elements=[])
-        self.submit("action.result", cmd_id=undo["cmd_id"], ok=True, verified=True, evidence="Restored")
+        self.submit("action.result", cmd_id=undo["cmd_id"], ok=True, verified=True, dispatch_certainty="observed_effect",
+                    evidence="AX original window position and size restored")
         self.assertEqual((await self.read("task.updated")).data["task"]["status"], "verified")
         await self.read("budget.update")
 

@@ -309,7 +309,12 @@ struct PanelTaskRunner: FirstTaskRunning {
         !Task.isCancelled && !session.isRunning && !LiveSessionController.isLocalMemoryQuery(request.text)
     }
 
-    func stop() { session.emergencyStop(reason: "Stopped") }
+    func stop() {
+        session.emergencyStop(
+            reason: "Stopped",
+            stopTiming: .init(inputMs: ResponseTiming.currentUserInputEventMs(), surface: .onboarding)
+        )
+    }
 }
 
 struct OnboardingHostView: View {
