@@ -84,6 +84,7 @@ from .instant_shortcuts import browser_request
 from .sharing import BASIC_ROLES, COMPANIES, THIS_MAC, SharingChoices, is_local, text_needed, vendor_of
 from .storage.journal import ActionJournal, JournalStatus, UnresolvedWrite
 from .storage.checkpoints import CheckpointStore, PAUSE_SECONDS, REVIEW_AFTER_SECONDS
+from .task_plan import Result, TaskPlan
 from .task_progress import fingerprint, target_context
 from .streaming_risk import escalate
 from .routines import PLACEHOLDER, RoutineEngine
@@ -366,6 +367,15 @@ class PendingEffect:
         return current is not None and replace(current, value_preview=None) == self.editor
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _PlanObservation:
+    """One local recovery callback binding. Never checkpoint or send this."""
+    task: TaskRecord
+    plan: TaskPlan
+    observation: tuple
+    result: Result | None = None
+
+
 class BrainSession:
     """Stateful session backing both WebSocket clients and MCP/CLI runs."""
 
@@ -505,6 +515,8 @@ class BrainSession:
         self.live = LiveSession(LiveConfig(), decider=self.decider)
 
         self.tasks: dict[str, TaskRecord] = {}
+        self._plan_observation: _PlanObservation | None = None
+        self._verified_command: tuple[str, str, tuple] | None = None
         self.on_progress = None
         self.undo_stack: list[UndoEntry] = []
         self.review: PendingReview | None = None
@@ -699,8 +711,63 @@ class BrainSession:
         )
         return self.decider.config.route_digest(base)
 
+    def _forget_task_plan(self) -> None:
+        self._plan_observation = None
+        self._verified_command = None
+
+    def _plan_target(self) -> tuple:
+        return self._subscription_snapshot(), self.observed_window_id, self.observed_display_id
+
+    def observe_task_plan(self, task: TaskRecord, plan: TaskPlan | None, receipt_count: int) -> None:
+        """Synchronous recovery notification before dispatch and after observe.
+
+        Accept only a contiguous verified checklist prefix. No native object
+        identity or stopped-write proof is available here: never issue a handle,
+        authorize a command or interpret a plan as goal completion.
+        """
+        prior, command = self._plan_observation, self._verified_command
+        self._forget_task_plan()
+        if (self.stopped or self.scope_revoked or self.capture_held or self.pending_effect
+                or self.observation_invalidated.is_set() or not self.tracked_observations
+                or self.mode != ExecutionMode.DRIVE or not self.safety.drive_consent
+                or not self.active_app or not self.scope_id or not self.observed_window_id
+                or self.scan_status != "complete" or self.has_secure_control()
+                or self.tasks.get(task.task_id) is not task or task.status != "running"
+                or type(plan) is not TaskPlan or plan.goal != task.text or plan.sent or plan.obstacle
+                or type(receipt_count) is not int or receipt_count != len(task.verified_prefix)
+                or receipt_count != len(plan.results)):
+            return
+        target = self._plan_target()
+        if not receipt_count:
+            self._plan_observation = _PlanObservation(task, plan, target)
+            return
+        if prior is None or prior.task is not task:
+            return
+        if prior.plan is plan and prior.observation == target and command is None:
+            self._plan_observation = prior
+            return
+        result = plan.results[-1]
+        if (command is None or type(result) is not Result or not result.cmd_id
+                or command != (result.cmd_id, result.action, target)
+                or type(result.plan_revision) is not int or type(result.receipt) is not int
+                or type(result.node) is not int or type(plan.plan_revision) is not int
+                or result.plan_revision != prior.plan.plan_revision
+                or plan.steps is not prior.plan.steps or result.node not in prior.plan.ready
+                or len(prior.plan.results) + 1 != receipt_count
+                or any(old is not new for old, new in zip(prior.plan.results, plan.results))):
+            return
+        row = task.verified_prefix[-1]
+        if (row.get("after") != self.active_app or row.get("action") != result.action
+                or receipt_count > len(task.steps) or task.steps[receipt_count - 1]["state"] != "verified"):
+            return
+        expected = prior.plan.observe(result.node, task.verified_prefix,
+                                      task.steps[receipt_count - 1]["request"], cmd_id=result.cmd_id)
+        if expected == plan:
+            self._plan_observation = _PlanObservation(task, plan, target, result)
+
     def stop_all(self) -> None:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
+        self._forget_task_plan()
         self.stopped = True
         self.mail_selection = None
         if self.live_bridge:
@@ -733,6 +800,7 @@ class BrainSession:
         self.app_hints = None
         self.scroll_memory = ScrollFollowupMemory()
         if mode != self.mode or drive_consent is False:
+            self._forget_task_plan()
             self.close_local_planner()
             if self.live_bridge:
                 self.live_bridge.revoke("mode_changed")
@@ -749,6 +817,7 @@ class BrainSession:
         self.scroll_memory = ScrollFollowupMemory()
         if self.action_vision:
             self.action_vision.cancel()
+        self._forget_task_plan()
         self.observation_invalidated.set()
         self.guidance_revision = None
         self.latest_frame_jpeg = None
@@ -827,6 +896,7 @@ class BrainSession:
         if self.action_vision:
             self.action_vision.cancel()
         self.selections = ()
+        self._forget_task_plan()
         self.capture_held = True
         self.capture_hold_reason = reason
         self.capture_generation = max(self.capture_generation + 1, int(new_generation or 0))
@@ -858,6 +928,7 @@ class BrainSession:
         if self.action_vision:
             self.action_vision.cancel()
         self.selections = ()
+        self._forget_task_plan()
         self.scope_revoked = True
         self.omission_reason = reason
         self.capture_generation += 1
@@ -1238,6 +1309,11 @@ class BrainSession:
             if self.background_change_requested or self.active_app != self.target_app:
                 return dict(ok=False, status="blocked", reason="Queue only one change per app.")
             self.background_change_requested = True
+        observed_plan = self._plan_observation
+        if observed_plan and (observed_plan.task is not task or observed_plan.observation != self._plan_target()):
+            self._forget_task_plan()
+            observed_plan = None
+        self._verified_command = None
         admission_ns = now_monotonic_ns()
         entry_revision = self.observation_id
         if (task and not literal_input and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET,
@@ -1801,6 +1877,10 @@ class BrainSession:
                                     scope_id=scroll_scope)
         if destination and result["ok"] and result["status"] == "verified":
             self.last_app = APP_NAMES[destination]
+        if (observed_plan is not None and observed_plan is self._plan_observation
+                and verified and result["ok"] and not partial and not defer_document_receipt
+                and self.observation_id == entry_revision + 1 and not self.pending_effect):
+            self._verified_command = cmd_id, cmd.kind.value, self._plan_target()
         return {**result, "dispatch_certainty": certainty, "cmd_id": cmd_id, "dispatched": True}
 
     async def _settle_mail(self, outcome: JournalStatus) -> bool:
@@ -2080,6 +2160,7 @@ class BrainSession:
                 return await run_live_plan(self, task, task.text, redactions, max_turns=128 - task.attempts,
                                            deadline=1200 - task.active_seconds, resuming=True)
         finally:
+            self._forget_task_plan()
             self.vision.forget_earlier()
 
     @staticmethod
@@ -2121,6 +2202,7 @@ class BrainSession:
                     early=early,
                 )
         finally:
+            self._forget_task_plan()
             self.app_hints = None
             self.vision.forget_earlier()
 
@@ -3412,6 +3494,7 @@ class CanopyBrainServer:
             if correction_paused or session.stopped:
                 return pause_job
             correction_paused = True
+            session._forget_task_plan()
             # Resume always uses a new connection. Retire this connection's
             # permits immediately, even when draining an already posted result.
             session.permits.revoke_session(session.session_id)

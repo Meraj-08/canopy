@@ -1,5 +1,6 @@
 """Real connection loop, synthetic observations and in-memory journals only."""
 import asyncio
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 if __package__:
@@ -9,6 +10,7 @@ else:
     from test_edit_review import ReviewFixture
     from test_general_act import verified
 
+from canopy_brain.task_plan import TaskPlan
 from canopy_brain.protocol import make_owner_proof
 from canopy_brain.storage.journal import JournalStatus
 
@@ -17,7 +19,7 @@ class RuntimeOwnerTests(ReviewFixture):
     options = dict(mode="drive", drive_consent=True, confirmations=True, revoked_tasks=[],
                    capabilities=["task.started", "capture.invalidation", "act.general.v1", "task.progress"])
 
-    async def park(self):
+    async def park(self, *, probe=None):
         target = dict(active_app="com.apple.Notes", window_id=42, elements=[], scan_status="complete",
                       scope_id="11111111-1111-1111-1111-111111111111")
         self.post("ax.elements", **dict(target, active_app="com.apple.TextEdit", window_id=41))
@@ -26,6 +28,10 @@ class RuntimeOwnerTests(ReviewFixture):
         async def plan(**kwargs):
             if waiting.is_set():
                 await asyncio.Future()
+            if probe:
+                task = next(iter(self.session.tasks.values()))
+                self.plan = TaskPlan.parse(task.text, '[[],[["app","Notes",[]],["text","Thursday",[1]]]]')
+                self.session.observe_task_plan(task, self.plan, 0)
             waiting.set()
             return "local:fixture", ["open Notes"], 1
 
@@ -39,6 +45,11 @@ class RuntimeOwnerTests(ReviewFixture):
         self.post("action.result", cmd_id=action["cmd_id"], **verified("Foreground app verified"))
         progress = (await self.read("task.progress")).data
         self.assertEqual([step["done"] for step in progress["steps"]], [True, False])
+        if probe:
+            task = next(iter(self.session.tasks.values()))
+            observed = self.plan.observe(1, task.verified_prefix, cmd_id=action["cmd_id"])
+            self.assertEqual(len(observed.results), 1)
+            probe(task, observed)
         self.session.mail_selection = (self.session.observation_id, "synthetic")
         unused = self.session.permits.issue(session_id=self.sid, cmd_id="unused",
                                             target_app=target["active_app"], frame_seq=1)
@@ -46,6 +57,7 @@ class RuntimeOwnerTests(ReviewFixture):
         await self.read("task.pausing")
         paused = (await self.read("task.paused")).data
         self.assertEqual(paused, dict(resume_id=token, uncertain=False))
+        self.assertIsNone(self.session._plan_observation)
         self.assertIsNone(self.session.mail_selection)
         self.assertEqual(self.session.permits.consume(unused), (False, "permit_session_revoked"))
         self.post("action.result", cmd_id=action["cmd_id"], **verified("Foreground app verified"))
@@ -122,3 +134,52 @@ class RuntimeOwnerTests(ReviewFixture):
         await self.read("task.started")
         await self.status("blocked")
         self.session.router.stream_plan.assert_not_awaited()
+
+    async def test_receipt_matches_exact_command_and_wait_retires_observation(self):
+        def probe(task, observed):
+            self.session.observe_task_plan(task, observed, 1)
+            binding = self.session._plan_observation
+            self.assertIsNotNone(binding)
+            self.assertIs(binding.plan, observed)
+            self.assertIs(binding.result, observed.results[0])
+            self.assertNotIn(binding.result.cmd_id, str(task.to_dict()))
+
+        await self.park(probe=probe)
+
+    async def test_changed_command_cannot_claim_verified_receipt(self):
+        def probe(task, observed):
+            wrong = replace(observed.results[0], cmd_id="other")
+            self.session.observe_task_plan(task, replace(observed, results=(wrong,)), 1)
+            self.assertIsNone(self.session._plan_observation)
+            self.session.observe_task_plan(task, observed, 1)
+            self.assertIsNone(self.session._plan_observation)
+
+        await self.park(probe=probe)
+
+    async def test_revocation_drops_observation_and_rejects_late_result(self):
+        def probe(task, observed):
+            self.session.observe_task_plan(task, observed, 1)
+            self.assertIsNotNone(self.session._plan_observation)
+            self.session.revoke_capture_scope()
+            self.assertIsNone(self.session._plan_observation)
+            self.session.observe_task_plan(task, observed, 1)
+            self.assertIsNone(self.session._plan_observation)
+
+        await self.park(probe=probe)
+
+    async def test_target_changed_between_dispatch_and_result_binding(self):
+        def probe(task, observed):
+            self.assertIsNotNone(self.session._verified_command)
+            self.session.update_elements([], window_id=43)
+            self.session.observe_task_plan(task, observed, 1)
+            self.assertIsNone(self.session._plan_observation)
+
+        await self.park(probe=probe)
+
+    async def test_full_count_includes_unbound_receipt(self):
+        def probe(task, observed):
+            self.assertIsNotNone(self.session._verified_command)
+            self.session.observe_task_plan(task, observed, 2)
+            self.assertIsNone(self.session._plan_observation)
+
+        await self.park(probe=probe)
