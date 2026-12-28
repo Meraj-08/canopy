@@ -1,7 +1,9 @@
 """Disposable SQLite journals and synthetic observations. No execution path."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -205,3 +207,47 @@ class RecoveryTests(unittest.TestCase):
         for rows in ((), (row, row), (replace(row, revision=True),), (replace(row, revision=2),),
                      (replace(row, cmd_id="B"),), (replace(row, target_app="other"),)):
             self.assertEqual(self.adapter.recheck(*self.attempt(receipts=rows)), Outcome.GAP)
+
+    def test_preempted_restart_cannot_replace_newer_pause(self):
+        lock = self.adapter._lock
+        reserved, resume = Event(), Event()
+
+        class PreemptOnce:
+            def __enter__(self):
+                lock.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+                if not reserved.is_set():
+                    reserved.set()
+                    if not resume.wait(5):
+                        raise AssertionError("newer restart did not complete")
+
+        with patch.object(self.adapter, "_lock", PreemptOnce()), ThreadPoolExecutor(1) as pool:
+            older = pool.submit(self.adapter.restart, self.run)
+            try:
+                self.assertTrue(reserved.wait(5))
+                latest = self.adapter.restart(self.run)
+            finally:
+                resume.set()
+            self.assertIsNone(older.result(timeout=5))
+        self.assertIsNotNone(latest)
+        args = self.attempt(latest)
+        self.assertEqual(self.adapter.recheck(*args), Outcome.RECHECK)
+        self.assertEqual(self.adapter.recheck(*args), Outcome.STALE)
+
+    def test_stop_can_finish_during_restart_journal_scan(self):
+        read = self.db.unresolved
+        with ThreadPoolExecutor(1) as pool:
+            def interrupted():
+                stopped = pool.submit(self.adapter.stop)
+                try:
+                    self.assertEqual(stopped.result(timeout=5), Outcome.STOP)
+                except TimeoutError:
+                    self.fail("Stop blocked on the journal scan")
+                return read()
+
+            with patch.object(self.db, "unresolved", side_effect=interrupted) as scan:
+                self.assertIsNone(self.adapter.restart(self.run))
+                scan.assert_called_once_with()
+        self.assertIsNone(self.adapter.pause())

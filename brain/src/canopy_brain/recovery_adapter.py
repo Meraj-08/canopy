@@ -75,6 +75,7 @@ class RecoveryAdapter:
         self._target = target
         self._owner = PauseOwner(run)
         self._lock = Lock()
+        self._wait_lock = Lock()
         self._current: Request | None = None
         self._stopped = False
         self._epoch = 0
@@ -96,7 +97,13 @@ class RecoveryAdapter:
             self._current = None
             self._epoch += 1
             epoch = self._epoch
-        pause = self._owner.wait()
+        # Only the latest reservation may enter wait(). Serialize installation
+        # without holding the adapter lock through the owner's journal scan.
+        with self._wait_lock:
+            with self._lock:
+                if self._stopped or epoch != self._epoch:
+                    return None
+            pause = self._owner.wait()
         with self._lock:
             if self._stopped or epoch != self._epoch or pause is None:
                 return None
