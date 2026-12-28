@@ -117,6 +117,10 @@ struct WindowHistoryInvalidationTests {
         try #require(gate.lastWriteTimestamp != nil && !gate.hasUnresolvedWrite)
         try #require(placement == .partial ? result.settledPartial :
             result.verified && result.dispatchCertainty == .observedEffect)
+        if placement == .undo {
+            #expect(!executor.hasRecordedWindowPlacement)
+            executor.finishWindowRestore(grant: grant, status: "verified")
+        }
         #expect(executor.hasRecordedWindowPlacement)
         try #require(history.begin())
         defer { history.finish() }

@@ -272,6 +272,10 @@ public final class ExecutionBroker {
         return true
     }
 
+    func isButtonUndo(_ grant: Grant) -> Bool {
+        active == grant && undoRequest != nil
+    }
+
     enum UndoConsent { case button, review }
     func undoConsent(_ grant: Grant, command: String, entry: UUID,
                      authority: LiveExecutionAuthority) -> UndoConsent? {

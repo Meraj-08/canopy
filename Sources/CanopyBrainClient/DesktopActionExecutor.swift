@@ -174,7 +174,21 @@ public final class DesktopActionExecutor {
     #else
     private let windowHistory = WindowHistory()
     #endif
-    package var hasRecordedWindowPlacement: Bool { windowHistory.hasRecordedPlacement }
+    // Native readback settles before Brain journals the receipt. Keep older
+    // placements unavailable until the same turn confirms the restore.
+    private var pendingRestore: (grant: ExecutionBroker.Grant, button: Bool)?
+    package var hasRecordedWindowPlacement: Bool {
+        pendingRestore == nil && windowHistory.hasRecordedPlacement
+    }
+
+    package func finishWindowRestore(grant: ExecutionBroker.Grant?, status: String?) {
+        guard let pending = pendingRestore else { return }
+        pendingRestore = nil
+        // Only a normal typed or spoken task wraps verification in "completed".
+        let accepted = status == "verified" || (!pending.button && status == "completed")
+        if pending.grant != grant || !accepted { windowHistory.invalidate() }
+    }
+
     private var permits = LocalPermitGuard()
     private var nextReference = 1
     private var requiresHuman = false
@@ -2396,6 +2410,9 @@ public final class DesktopActionExecutor {
         // endCommand distinguishes pre-write failures from committed, uncertain input.
         if action.kind == "move_window", action.args.position == "undo" {
             result = windowHistory.settleRestore(action, sessionID: sessionID, result: result)
+            if result.verified && windowHistory.hasRecordedPlacement {
+                pendingRestore = (grant, broker.isButtonUndo(grant))
+            }
         }
         let placement = action.kind == "move_window" || action.kind == "maximize"
         let retainedPlacement = placement && (result.settledPartial ||
@@ -2427,7 +2444,7 @@ public final class DesktopActionExecutor {
 
     package func bindUndo(_ grant: ExecutionBroker.Grant, broker: ExecutionBroker, target: DesktopTarget,
                           authority gate: LiveExecutionAuthority) -> Bool {
-        guard authority === gate, let revision = gate.activeRevision, !gate.hasUnresolvedWrite,
+        guard pendingRestore == nil, authority === gate, let revision = gate.activeRevision, !gate.hasUnresolvedWrite,
               observedTarget == target, let entry = windowHistory.undoEntry(for: target) else { return false }
         return broker.bindUndo(grant, request: .init(entry: entry.identity, origin: entry.originID,
             session: entry.sessionID, bundle: target.bundle, authority: gate, revision: revision,
@@ -2443,7 +2460,7 @@ public final class DesktopActionExecutor {
     private func restoreWindow(_ action: DesktopAction, sessionID: String, authority: LiveExecutionAuthority,
                                current: @escaping @MainActor () -> Bool,
                                apply: (@escaping @MainActor () -> Bool) async -> DesktopResult) async -> DesktopResult {
-        guard let target = observedTarget, let entry = windowHistory.undoEntry(for: target),
+        guard pendingRestore == nil, let target = observedTarget, let entry = windowHistory.undoEntry(for: target),
               entry.originID == action.args.value, entry.sessionID == sessionID,
               WindowPlacement.matchesTarget(action, bundle: target.bundle),
               let revision = authority.activeRevision, let permit = action.permit,
