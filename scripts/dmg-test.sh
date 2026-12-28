@@ -358,5 +358,165 @@ assert by_id["source_bundle_verify"]["status"] == "fail", by_id
 assert "python" in by_id["source_bundle_verify"]["message"], by_id
 ' "$DMG_BAD_META_JSON"
 
+# 15. Non-transient hdiutil verify failure preserves exit code + sanitized stderr in JSON without retrying.
+VERIFY_FAIL_LOG="$TMP_ROOT/verify-fail.log"
+cat > "$TMP_ROOT/verify-fail-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == verify ]]; then
+    echo attempt >> "$VERIFY_FAIL_LOG"
+    printf 'Checksumming disk image (Apple_APFS : 4)...\n......\nhdiutil: verify failed -\timage not recognised\n"corrupt\tfooter"\n' >&2
+    exit 42
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/verify-fail-hdiutil"
+VERIFY_FAIL_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/verify-fail-hdiutil" \
+    CANOPY_DMG_HDIUTIL_RETRY_SLEEP=0 VERIFY_FAIL_LOG="$VERIFY_FAIL_LOG" \
+    STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json || true)"
+assert_ok "non-transient hdiutil verify failure surfaces exit code and sanitized stderr in valid JSON without retrying" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+msg = by_id["dmg_hdiutil_verify"]["message"]
+assert by_id["dmg_hdiutil_verify"]["status"] == "fail", by_id
+assert "exit=42" in msg and "attempts=1" in msg, msg
+assert "image not recognised" in msg, msg
+assert "\t" not in msg and "\n" not in msg, msg
+' "$VERIFY_FAIL_JSON"
+assert_ok "non-transient hdiutil verify failure made exactly 1 attempt" test "$(wc -l < "$VERIFY_FAIL_LOG")" -eq 1
+
+# 16. Real tampered DMG with recomputed sidecar fails closed on attempt 1 with real hdiutil diagnostic.
+DMG_CORRUPT="$TMP_ROOT/Canopy-0.2.0-corrupt-adhoc.dmg"
+cp "$DMG_NOLINK" "$DMG_CORRUPT"
+printf 'corrupt-tail' >> "$DMG_CORRUPT"
+printf '%s  %s\n' "$(shasum -a 256 "$DMG_CORRUPT" | awk '{print tolower($1)}')" "$(basename "$DMG_CORRUPT")" > "${DMG_CORRUPT}.sha256"
+CORRUPT_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" STUB_SIGN_CLASS=adhoc \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_CORRUPT" --mode ad-hoc --json || true)"
+assert_ok "real tampered DMG with matching sidecar fails hdiutil verify with real diagnostic on attempt 1" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["dmg_sha256_sidecar"]["status"] == "pass", by_id
+msg = by_id["dmg_hdiutil_verify"]["message"]
+assert by_id["dmg_hdiutil_verify"]["status"] == "fail", by_id
+assert "exit=1" in msg and "attempts=1" in msg, msg
+assert "verify failed" in msg.lower() or "recogni" in msg.lower() or "checksum" in msg.lower(), msg
+' "$CORRUPT_JSON"
+
+# 17. Transient hdiutil verify Resource busy retries with -nocache and passes only when real verify succeeds.
+VERIFY_RETRY_LOG="$TMP_ROOT/verify-retry.log"
+cat > "$TMP_ROOT/verify-retry-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == verify ]]; then
+    printf '%s\n' "$*" >> "$VERIFY_RETRY_LOG"
+    if [[ "$(wc -l < "$VERIFY_RETRY_LOG")" -eq 1 ]]; then
+        echo "hdiutil: verify failed - Resource busy" >&2
+        exit 1
+    fi
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/verify-retry-hdiutil"
+VERIFY_RETRY_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/verify-retry-hdiutil" \
+    CANOPY_DMG_HDIUTIL_RETRY_SLEEP=0 VERIFY_RETRY_LOG="$VERIFY_RETRY_LOG" \
+    STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json)"
+assert_ok "transient Resource busy recovers on retry with -nocache and full mounted verification" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "pass", d
+by_id = {c["id"]: c for c in d["checks"]}
+assert by_id["dmg_hdiutil_verify"]["status"] == "pass", by_id
+assert "attempt 2" in by_id["dmg_hdiutil_verify"]["message"], by_id
+assert "Resource busy" in by_id["dmg_hdiutil_verify"]["message"], by_id
+assert by_id["dmg_attach"]["status"] == "pass", by_id
+' "$VERIFY_RETRY_JSON"
+assert_ok "transient retry passed -nocache and executed 2 verify attempts" \
+    bash -c 'test "$(wc -l < "$1")" -eq 2 && grep -q -- "-nocache" "$1"' _ "$VERIFY_RETRY_LOG"
+
+# 18. Persistent transient hdiutil verify error exhausts bounded retries (3 attempts) and fails closed.
+VERIFY_BUSY_LOG="$TMP_ROOT/verify-busy.log"
+cat > "$TMP_ROOT/verify-busy-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == verify ]]; then
+    echo busy >> "$VERIFY_BUSY_LOG"
+    echo "hdiutil: verify failed - Resource temporarily unavailable" >&2
+    exit 16
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/verify-busy-hdiutil"
+VERIFY_BUSY_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/verify-busy-hdiutil" \
+    CANOPY_DMG_HDIUTIL_RETRY_SLEEP=0 VERIFY_BUSY_LOG="$VERIFY_BUSY_LOG" \
+    STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json || true)"
+assert_ok "persistent transient verify failure exhausts 3 attempts and fails closed with diagnostic" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+msg = by_id["dmg_hdiutil_verify"]["message"]
+assert by_id["dmg_hdiutil_verify"]["status"] == "fail", by_id
+assert "exit=16" in msg and "attempts=3" in msg, msg
+assert "Resource temporarily unavailable" in msg, msg
+' "$VERIFY_BUSY_JSON"
+assert_ok "persistent transient verify failure ran exactly 3 attempts" test "$(wc -l < "$VERIFY_BUSY_LOG")" -eq 3
+
+# 19. hdiutil create and attach failures preserve exit code and stderr diagnostics in JSON.
+cat > "$TMP_ROOT/create-fail-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == create ]]; then
+    echo "hdiutil: WARNING: deprecated" >&2
+    echo "hdiutil: create failed - No space left on device" >&2
+    exit 28
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/create-fail-hdiutil"
+CREATE_FAIL_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/create-fail-hdiutil" \
+    STUB_SIGN_CLASS=adhoc STUB_WHISPER_MODE=helper-only \
+    "$DMG_SCRIPT" --bundle-dir "$B_OK" --output "$TMP_ROOT/Canopy-createfail-adhoc.dmg" --mode ad-hoc --json || true)"
+assert_ok "hdiutil create failure surfaces exit code and stderr (filtering deprecation warning)" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+msg = by_id["dmg_create"]["message"]
+assert by_id["dmg_create"]["status"] == "fail", by_id
+assert "exit=28" in msg and "No space left on device" in msg, msg
+assert "deprecated" not in msg, msg
+' "$CREATE_FAIL_JSON"
+
+cat > "$TMP_ROOT/attach-fail-hdiutil" <<'STUB'
+#!/bin/bash
+if [[ "$1" == attach ]]; then
+    echo "hdiutil: attach failed - no mountable file systems" >&2
+    exit 1
+fi
+exec /usr/bin/hdiutil "$@"
+STUB
+chmod +x "$TMP_ROOT/attach-fail-hdiutil"
+ATTACH_FAIL_JSON="$(env CANOPY_DMG_BUNDLE_SCRIPT="$STUB_BUNDLE" CANOPY_DMG_HDIUTIL="$TMP_ROOT/attach-fail-hdiutil" \
+    STUB_SIGN_CLASS=developer-id STUB_NOTARY_PASS=1 \
+    "$DMG_SCRIPT" --verify-only --output "$DMG_REL" --mode release --json || true)"
+assert_ok "hdiutil attach failure surfaces exit code and stderr in JSON" \
+    /usr/bin/python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["status"] == "fail", d
+by_id = {c["id"]: c for c in d["checks"]}
+msg = by_id["dmg_attach"]["message"]
+assert by_id["dmg_attach"]["status"] == "fail", by_id
+assert "exit=1" in msg and "no mountable file systems" in msg, msg
+' "$ATTACH_FAIL_JSON"
+
 echo "Offline DMG tests: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
