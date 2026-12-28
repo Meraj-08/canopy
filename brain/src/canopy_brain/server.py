@@ -1807,7 +1807,7 @@ class BrainSession:
             target_app=target,
             frame_seq=self.latest_frame_seq,
             reviewed_gesture=gesture,
-            native_question=general,
+            native_question=general or undoing,
             capture_generation=self.capture_generation if bind_capture else None,
             window_id=self.bound_window_id,
             display_id=self.bound_display_id,

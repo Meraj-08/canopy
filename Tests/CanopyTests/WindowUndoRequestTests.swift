@@ -18,11 +18,26 @@ struct WindowUndoRequestTests {
     @Test(.enabled(if: python != nil, "Requires CANOPY_TEST_BRAIN_PYTHON with Brain dependencies"),
           arguments: Outcome.allCases)
     func twoClicks(_ outcome: Outcome) async throws {
+        try await run(outcome)
+    }
+
+    enum Typed: String, CaseIterable {
+        case background, drive, denyBackground, denyDrive, delayed, expired, stopped, disconnected, consentLost
+        var drive: Bool { [.drive, .denyDrive, .delayed, .consentLost].contains(self) }
+    }
+
+    @Test(.enabled(if: python != nil, "Requires CANOPY_TEST_BRAIN_PYTHON with Brain dependencies"),
+          arguments: Typed.allCases)
+    func typedUndo(_ typed: Typed) async throws {
+        try await run(.complete, typed: typed)
+    }
+
+    private func run(_ outcome: Outcome, typed: Typed? = nil) async throws {
         let peer = Process()
         peer.executableURL = URL(fileURLWithPath: try #require(Self.python))
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-        peer.arguments = ["-I", root.appending(path: "brain/tests/window_undo_peer.py").path, outcome.rawValue]
+        peer.arguments = ["-I", root.appending(path: "brain/tests/window_undo_peer.py").path, typed.map { "typed-" + $0.rawValue } ?? outcome.rawValue]
         let pipe = Pipe()
         peer.standardOutput = pipe
         try peer.run()
@@ -51,10 +66,20 @@ struct WindowUndoRequestTests {
         let session = LiveSessionController(defaults: defaults, foreground: { target },
                                             voiceChoice: voice, isolatedWriter: broker)
         defer { session.emergencyStop() }
-        let gate = LiveExecutionAuthority(mode: .background)
-        try #require(gate.admit(detector: nil))
+        let mode: BrainExecutionMode = typed?.drive == true ? .drive : .background
+        let gate = LiveExecutionAuthority(mode: mode)
+        if mode == .drive {
+            let admitted = gate.admit(startMonitor: { { true } })
+            try #require(admitted)
+            session.takeoverDetector = HumanTakeoverDetector(revoking: gate) { _ in }
+        } else {
+            try #require(gate.admit(detector: nil))
+        }
+        if typed != nil {
+            try #require(session.preferences.update { $0.driveConsent = mode == .drive; $0.confirmations = true })
+        }
         let conn = BrainConnection(url: url, authority: gate)
-        try await conn.connect(mode: .background)
+        try await conn.connect(mode: mode, driveConsent: mode == .drive)
         let executor = DesktopActionExecutor(ownerToken: "test-owner", authority: gate)
         executor.isolatedBroker = broker
         let frame = CGRect(x: 0, y: 0, width: 400, height: 300)
@@ -101,7 +126,7 @@ struct WindowUndoRequestTests {
             if outcome == .stopFirst || (outcome == .stop && writes.count == 2) { gate.revoke() }
             return receipt
         }
-        session.activeMode = .background
+        session.activeMode = mode
         session.connection = conn
         session.connectionState = .connected
         session.authority = gate
@@ -113,6 +138,51 @@ struct WindowUndoRequestTests {
         try #require(session.canRequestUndo && session.taskView.canUndo)
         var events = await conn.eventStream().makeAsyncIterator()
         guard case .sessionCreated = await events.next() else { Issue.record("No session"); return }
+        if let typed {
+            var prompts = 0
+            session.reviewPanel.syntheticDecision = { [unowned session] request in
+                prompts += 1
+                #expect(request.mark == actual && session.pendingApproval != nil)
+                switch typed {
+                case .denyDrive, .denyBackground: return false
+                case .delayed: try? await Task.sleep(for: .seconds(13))
+                case .expired: try? await Task.sleep(for: .seconds(36))
+                case .stopped: gate.revoke()
+                case .disconnected: await conn.stopAndDisconnect()
+                case .consentLost: _ = session.preferences.update { $0.driveConsent = false }
+                default: break
+                }
+                return true
+            }
+            defer { session.reviewPanel.syntheticDecision = nil }
+            try #require(session.reserve("undo", mode: mode))
+            try #require(session.beginTurn(goal: "undo", target: target, mode: mode))
+            session.isRunning = true
+            session.taskStarted = true
+            try await conn.sendTextRequest("undo")
+            guard case .execute(let restore) = await events.next() else {
+                Issue.record("No typed restore")
+                return
+            }
+            try #require(restore.args.value == newer)
+            let permit = try #require(restore.permit)
+            #expect(permit.expiresAt - permit.issuedAt == 35)
+            await session.executeServerAction(restore)
+            #expect(prompts == 1)
+            #expect(!executor.generalActions && executor.confirmAction == nil)
+            let approved = [.background, .drive, .delayed].contains(typed)
+            #expect(writes == (approved ? [newer] : []))
+            if [.stopped, .disconnected, .consentLost].contains(typed) { return }
+            let terminal = try #require(await events.next())
+            guard case .taskUpdated(let status, _) = terminal.lifecycleEvent else {
+                Issue.record("Missing typed settlement")
+                return
+            }
+            #expect((status == "completed") == approved)
+            await session.handleServerEvent(terminal)
+            if approved { #expect(session.canRequestUndo && history.hasRecordedPlacement) }
+            return
+        }
         var previous: ExecutionBroker.Grant?
         for origin in [newer, older] {
             session.requestUndo()
