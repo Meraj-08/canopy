@@ -276,6 +276,42 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
         self.assertEqual(task["status"], "completed", task)
         self.assertNotIn("unique_control", self.prompts[-1]["receipts"][0])
 
+    async def test_withheld_text_requires_matching_native_edit_and_save(self):
+        field = editor(1, "Body")
+        self.assertIsNone(field.value_preview)
+        for keys, stamp, echo in (("cmd+s", None, None), ("command+s", "bad", None),
+                                  ("cmd+s", "a" * 64, None), ("cmd+s", "a" * 64, "b" * 64)):
+            with self.subTest(keys=keys, stamp=stamp, echo=echo):
+                self.setUp()
+                self.s.active_app = TEXTEDIT
+                self.s.update_elements([field], window_id=41)
+                typed = dict(verified("AX selection replacement matched"), edit_stamp=stamp)
+                saved = dict(verified("Saved document matched exact text"), edit_stamp=echo)
+                task = await self.run_goal(
+                    ['type "Ready"', 'press ' + keys, 'done "Finished"', 'complete'],
+                    [(typed, [field], TEXTEDIT, 41), (saved, [field], TEXTEDIT, 41)],
+                    'First type "Ready", then save.')
+                self.assertNotEqual(task["status"], "completed", task)
+                if stamp == "a" * 64:
+                    self.assertEqual(self.commands[-1]["args"]["save_stamp"], stamp)
+                    self.assertEqual(task["steps"][0]["state"], "skipped")
+                    self.assertNotIn(stamp, repr(self.prompts))
+                else:
+                    self.assertEqual([c["kind"] for c in self.commands], ["type"])
+
+    async def test_withheld_replacement_cannot_refresh_earlier_edit(self):
+        field = editor(1, "Body")
+        self.s.active_app = TEXTEDIT
+        self.s.update_elements([field], window_id=41)
+        typed = verified("AX selection replacement matched")
+        task = await self.run_goal(
+            ['type "Ready"', 'type "Set"', 'press cmd+s'],
+            [(dict(typed, edit_stamp="a" * 64), [field], TEXTEDIT, 41),
+             (dict(typed, edit_stamp="b" * 64, appended_to="c" * 64), [field], TEXTEDIT, 41)],
+            'First type "Ready", then type "Set", then save.')
+        self.assertEqual(task["status"], "stale", task)
+        self.assertEqual([c["kind"] for c in self.commands], ["type", "type"])
+
     async def test_exact_save_preserves_typing(self):
         for keys, proof, status in (
             ("cmd+s", "Saved document matched exact text", "completed"),
@@ -289,8 +325,8 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                 self.s.update_elements([field], window_id=41)
                 task = await self.run_goal(
                     ['type "Ready"', "press " + keys, 'done "Finished"', "complete", 'say "Check the document"'],
-                    [(verified("AX selection replacement matched"), [field], TEXTEDIT, 41),
-                     (verified(proof), [field], TEXTEDIT, 41)],
+                    [(dict(verified("AX selection replacement matched"), edit_stamp="a" * 64), [field], TEXTEDIT, 41),
+                     (dict(verified(proof), edit_stamp="a" * 64), [field], TEXTEDIT, 41)],
                     'First type "Ready", then save.')
                 self.assertEqual(task["status"], status, task)
                 self.assertEqual(task["steps"][0]["state"], "verified" if status == "completed" else "skipped")
@@ -312,11 +348,11 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                 self.setUp()
                 self.s.active_app = TEXTEDIT
                 self.s.update_elements([body], window_id=41)
-                typed = verified("AX selection replacement matched")
+                typed = dict(verified("AX selection replacement matched"), edit_stamp="a" * 64)
                 task = await self.run_goal(
                     ['type "Ready"', 'type "Set"', "press cmd+s", 'done "Finished"', "complete"],
-                    [(typed, [first], TEXTEDIT, 41), (typed, [second], TEXTEDIT, 41),
-                     (verified("Saved document matched exact text"), [second], TEXTEDIT, 41)],
+                    [(typed, [first], TEXTEDIT, 41), (dict(typed, appended_to="a" * 64, edit_stamp="b" * 64), [second], TEXTEDIT, 41),
+                     (dict(verified("Saved document matched exact text"), edit_stamp="b" * 64), [second], TEXTEDIT, 41)],
                     'First type "Ready", then type "Set", then save.')
                 self.assertEqual(task["status"], expected, task)
                 self.assertEqual([c["kind"] for c in self.commands],
@@ -332,7 +368,7 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
         taller = replace(body, ref=2, frame=(10, 40, 300, 250))
         self.s.active_app = TEXTEDIT
         self.s.update_elements([body], window_id=41)
-        typed = verified("AX selection replacement matched")
+        typed = dict(verified("AX selection replacement matched"), edit_stamp="a" * 64)
         task = await self.run_goal(
             ['type "Ready"', 'type "Set"', "press cmd+s"],
             [(typed, [body], TEXTEDIT, 41), (typed, [replace(body, focused=False), taller], TEXTEDIT, 41)],
@@ -344,15 +380,23 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
         for window in (41, 42):
             with self.subTest(window=window):
                 self.setUp()
+
+                async def rotate_scope(raw):
+                    old = self.s.active_app
+                    await self.native(raw)
+                    if old != self.s.active_app:
+                        self.s.scope_id = self.s.active_app + "-fresh"
+
+                self.s.desktop.send = rotate_scope
                 self.s.active_app = TEXTEDIT
                 field = editor(1, "Body")
                 self.s.update_elements([field], window_id=41)
                 task = await self.run_goal(
                     ['type "Ready"', "open Notes", "open TextEdit", "press cmd+s", 'done "Finished"', "complete"],
-                    [(verified("AX selection replacement matched"), [field], TEXTEDIT, 41),
+                    [(dict(verified("AX selection replacement matched"), edit_stamp="a" * 64), [field], TEXTEDIT, 41),
                      (verified("Foreground app verified"), [], NOTES, 52),
                      (verified("Foreground app verified"), [replace(field, ref=2)], TEXTEDIT, window),
-                     (verified("Saved document matched exact text"), [replace(field, ref=3)], TEXTEDIT, window)],
+                     (dict(verified("Saved document matched exact text"), edit_stamp="a" * 64), [replace(field, ref=3)], TEXTEDIT, window)],
                     'First type "Ready", then open Notes, then open TextEdit, then save.')
                 self.assertEqual(task["status"], "completed" if window == 41 else "stale", task)
                 self.assertEqual(sum(c["kind"] == "press" for c in self.commands), int(window == 41))
@@ -360,8 +404,8 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
     async def test_contradictory_or_unverified_save_cannot_prove_typing(self):
         field = editor(1, "Body")
         exact = "Saved document matched exact text"
-        for result, after in ((verified(exact), replace(field, value_preview="Gone")),
-                              (verified(exact), replace(field, label="Other")),
+        for result, after in ((dict(verified(exact), edit_stamp="a" * 64), replace(field, value_preview="Gone")),
+                              (dict(verified(exact), edit_stamp="a" * 64), replace(field, label="Other")),
                               (sent(text=exact), field)):
             with self.subTest(result=result, after=after):
                 self.setUp()
@@ -369,7 +413,7 @@ class TransitionStepProofExecutionTests(GeneralActFixture):
                 self.s.update_elements([field], window_id=41)
                 task = await self.run_goal(
                     ['type "Ready"', "press cmd+s", 'done "Finished"', "complete", 'say "Check the document"'],
-                    [(verified("AX selection replacement matched"), [field], TEXTEDIT, 41),
+                    [(dict(verified("AX selection replacement matched"), edit_stamp="a" * 64), [field], TEXTEDIT, 41),
                      (result, [after], TEXTEDIT, 41)], 'First type "Ready", then save.')
                 self.assertNotEqual(task["status"], "completed", task)
                 self.assertEqual(task["steps"][0]["state"], "skipped")

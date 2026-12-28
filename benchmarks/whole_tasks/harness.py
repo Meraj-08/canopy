@@ -33,7 +33,7 @@ from canopy_brain.providers import ProviderSpec, parse_provider_spec  # noqa: E4
 from canopy_brain.safety import DispatchPermit, PermitIssuer  # noqa: E402
 from canopy_brain.server import CanopyBrainServer  # noqa: E402
 from canopy_brain.sharing import COMPANY_NAMES  # noqa: E402
-from world import Refused, World  # noqa: E402
+from world import Editor, Refused, World  # noqa: E402
 
 CAPABILITIES = ["task.started", "capture.invalidation", "act.general.v1", "act.repeat.v1", "task.progress"]
 READ_ONLY = {"inspect", "verify"}
@@ -270,6 +270,13 @@ class SimulatedMac:
             raise Refused("Permit rejected", retryable=False)
         self.permits.add(permit.permit_id)
 
+    def editor_stamp(self):
+        app = self.world.app
+        if isinstance(app, Editor) and app.front in app.saved:
+            state = [app.front, app.window, app.documents[app.front].value]
+            return hmac.digest(b"simulated editor", json.dumps(state).encode(), "sha256").hex()
+        return None
+
     async def act(self, data: dict):
         kind, cmd_id = data["kind"], data["cmd_id"]
         if kind in READ_ONLY:
@@ -298,6 +305,8 @@ class SimulatedMac:
                               message="Sent, but nothing visibly changed. Check the app before continuing.")
             elif effect.verified:
                 result = dict(ok=True, verified=True, evidence=effect.evidence, dispatch_certainty="observed_effect")
+                if kind in ("type", "ax_set") or data["args"].get("save_stamp"):
+                    result["edit_stamp"] = self.editor_stamp()
             else:
                 result = dict(ok=True, verified=False, evidence=effect.evidence, change_observed=effect.changed,
                               dispatch_certainty="dispatched")
@@ -349,6 +358,8 @@ class SimulatedMac:
                 self.closed_by_user = "a declined approval" if answer == "decline" else "an expired approval"
                 raise Refused("You did not approve this step.", retryable=False)
         identity = self.identity(data)
+        if "save_stamp" in data["args"] and data["args"]["save_stamp"] != self.editor_stamp():
+            raise Refused("The edited document changed", retryable=False)
         effect = self.world.apply(data)
         if data["kind"] in ("type", "ax_set") and record["approved"] is True and effect.verified:
             self.world.approved_destinations.add((self.world.front, self.world.app.window))

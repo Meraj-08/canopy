@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any
@@ -12,6 +13,14 @@ from .commands import GENERAL_STEPS, REVIEWED_GESTURES, drags_file
 from . import mail_workflow as mail
 from .protocol import Envelope
 from .safety import PrivacyShield
+
+
+# The Command modifier spellings accepted by MacKeyMapper.parseChord.
+SAVE_KEYS = ("cmd+s", "command+s", "meta+s", "super+s")
+
+
+def valid_stamp(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
 def _gesture_evidence(command: dict[str, Any], app: str) -> str:
@@ -141,6 +150,21 @@ class DesktopDispatch:
         timing = {"app_response_ms": float(seen)} if type(seen) in (int, float) and 0 <= seen <= 60_000 else {}
         approval = {"approved": True} if general and (
             data.get("approved") is True or command.get("args", {}).get("review") == "required") else {}
+        private = {}
+        stamp = data.get("edit_stamp")
+        bound = (permit.get("target_app") == "com.apple.TextEdit" and permit.get("window_id")
+                 and certainty == DispatchCertainty.OBSERVED_EFFECT and valid_stamp(stamp))
+        if "save_stamp" in command["args"]:
+            if not (bound and stamp == command["args"]["save_stamp"]
+                    and command["kind"] == "press" and command["args"].get("keys") in SAVE_KEYS
+                    and evidence == "Saved document matched exact text"):
+                return {"ok": False, "status": "unverified", "reason": "Check the edited document on disk.",
+                        "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+            private["edit_stamp"] = stamp
+        elif bound and command["kind"] in ("type", "ax_set"):
+            private["edit_stamp"] = stamp
+            if command["kind"] == "type" and valid_stamp(data.get("appended_to")):
+                private["appended_to"] = data["appended_to"]
         if command["kind"] == "everyday":
             proof = {"com.apple.finder": "Finder result verified.", "com.apple.Notes": "Notes result verified.",
                      "com.apple.TextEdit": "TextEdit result verified."}
@@ -187,7 +211,7 @@ class DesktopDispatch:
             return {"ok": False, "status": "unverified", "reason": "Missing desktop evidence",
                     "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         return self._screen_feedback({
-            **approval, **timing, "ok": True, "status": "verified", "evidence": evidence,
+            **private, **approval, **timing, "ok": True, "status": "verified", "evidence": evidence,
             "dispatch_certainty": (DispatchCertainty.NOT_SENT if certainty == DispatchCertainty.NOT_SENT
                                    else DispatchCertainty.OBSERVED_EFFECT),
         })

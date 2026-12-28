@@ -19,7 +19,7 @@ from .decider import direct_only
 from .redirect import ArchiveRevision
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
-from .dispatch import DispatchCertainty
+from .dispatch import DispatchCertainty, SAVE_KEYS, valid_stamp
 from .task_replanning import Rejection
 from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, APP_NAMES, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
                          document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, has_independent_readback_evidence, label_literal_ids,
@@ -1371,6 +1371,7 @@ class _WriteWatch:
     bundle: str
     snapshot: str = ""
     document: str = ""
+    stamp: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1676,16 +1677,16 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             field.role, field.label, field.frame, field.value_preview))
 
     def save_document() -> str:
-        # The native save receipt compares disk with the focused document at
-        # save time. Bind that document to the earlier edit within this run.
+        # Scope rotates on app switches. This local consistency check supplements
+        # the native file/content stamp and never grants dispatch authority.
         editor = _document_editor(session)
-        if not editor or not (editor[1] or editor[2]):
+        if not editor or not editor[1]:
             return ""
         field = session.elements[editor[0]]
         if (not usable_editor(field) or sum(e.role == field.role and e.label == field.label
                                             for e in session.elements.values()) != 1):
             return ""
-        return fingerprint((editor[1:], field.label, field.frame, field.value_preview))
+        return fingerprint((editor[1], field.label, field.frame, field.value_preview))
 
     def continued_editor(before: AXElement, written: str) -> AXElement | None:
         # Only the height can grow as TextEdit wraps the new text. A visible
@@ -1754,14 +1755,15 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         watched_steps[cursor] = proof[3]
                     matched_prefix = True
             if matched_prefix and row.get("action") in ("type", "ax_set"):
-                watched_steps[cursor] = _WriteWatch(row["before"])
+                watched_steps[cursor] = _WriteWatch(row["before"], document=row.get("edit_document", ""),
+                                                    stamp=row.get("edit_stamp", ""))
             if not matched_prefix:
                 task.resumable = False
                 task.status = "blocked"
                 task.summary = "The verified steps no longer match. Check the target before starting a new request."
                 return {"task": task.to_dict(), "results": []}
             cursor += 1
-            receipts.append({k: v for k, v in row.items() if k != "unique_control"})
+            receipts.append({k: v for k, v in row.items() if k not in ("unique_control", "edit_stamp", "edit_document")})
             history.append(dict(action=row["action"], status="verified", after=row["after"]))
 
     def remaining_archive() -> ArchiveRevision | None:
@@ -2601,13 +2603,18 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if not superseded(cmd):
                         return finish("stale", MOVING_WINDOW)
                     continue
-                saving = app == "com.apple.TextEdit" and cmd.kind == K.PRESS and cmd.args.get("keys") == "cmd+s"
+                saving = app == "com.apple.TextEdit" and cmd.kind == K.PRESS and cmd.args.get("keys") in SAVE_KEYS
                 save_target = save_document() if saving else ""
                 typing_target = save_document() if cmd.kind == K.TYPE and watched_steps else ""
-                if saving and any(isinstance(watch, _WriteWatch) and watch.bundle == app
-                                  and (not save_target or watch.document != save_target)
-                                  for watch in watched_steps.values()):
-                    return finish("stale", "Check the edited TextEdit document before saving.")
+                edit_receipt: dict[str, str] = {}
+                save_stamp = None
+                if saving:
+                    for watch in watched_steps.values():
+                        if isinstance(watch, _WriteWatch) and watch.bundle == app:
+                            if (not save_target or watch.document != save_target or not valid_stamp(watch.stamp)
+                                    or (save_stamp and save_stamp != watch.stamp)):
+                                return finish("stale", "Check the edited TextEdit document before saving.")
+                            save_stamp = watch.stamp
                 previous_refs = set(session.elements)
                 # Adjacent literal dictation shares a destination. The edit itself may
                 # change its value but cannot authorize another field.
@@ -2641,6 +2648,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     cmd, provider_name=used, task=task, trace_context=active_turn_ctx,
                     live_turn=turn if turn.risk else None,
                     defer_document_receipt=document_action,
+                    edit_receipt=edit_receipt, save_stamp=save_stamp,
                     gesture_deadline=task_timeout.when(),
                     gesture_frame=(frame_seq, frame) if cmd.kind in REVIEWED_GESTURES | MANIPULATION_IMAGE_STEPS else None,
                     repeated=repeated and not benign_next_round,
@@ -2652,7 +2660,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     task.resumable = False
                     # Invalidate before early handoff, stale and Stop exits. A
                     # possibly delivered mutation has no later receipt accounting.
-                    if cmd.kind in disruptive_actions:
+                    if cmd.kind in disruptive_actions or (save_stamp and not result["ok"]):
                         invalidate_prior_writes(app, cmd, cursor)
                 if general and result["ok"] and ((repeated and not benign_next_round) or result.get("approved") is True):
                     asked_inputs.add(key)
@@ -3015,14 +3023,22 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                             for index, watch in watched_steps.items():
                                 if (index < prior_cursor and isinstance(watch, _WriteWatch)
                                         and watch.bundle == app and watch.document == typing_target):
-                                    watched_steps[index] = replace(watch, document=after_document)
-                                    continued_typing = True
+                                    if watch.stamp and watch.stamp == edit_receipt.get("appended_to"):
+                                        watched_steps[index] = replace(watch, document=after_document,
+                                                                       stamp=edit_receipt["edit_stamp"])
+                                        continued_typing = True
                         if field and written and (field.value_preview is None or field.value_preview.endswith(written)):
                             watched_steps[prior_cursor] = _WriteWatch(
-                                app, editor_snapshot(field), save_document() if field.focused else "")
+                                app, editor_snapshot(field), save_document() if field.focused else "",
+                                edit_receipt.get("edit_stamp", ""))
+                        for index, watch in watched_steps.items():
+                            if (isinstance(watch, _WriteWatch) and watch.stamp and watch.document
+                                    and index < len(task.verified_prefix)):
+                                task.verified_prefix[index] = dict(task.verified_prefix[index],
+                                                                   edit_document=watch.document, edit_stamp=watch.stamp)
                     # A saved-state flag alone says nothing about the text on disk.
                     exact_save = (saving and save_target and safe == "Saved document matched exact text"
-                                  and save_target == save_document())
+                                  and save_stamp == edit_receipt.get("edit_stamp") and save_target == save_document())
                     # AX_SET replaces a field. Typing over visible text also
                     # needs a preserved prefix, even when the next clause advances.
                     if (verified and not exact_save and cmd.kind not in disruptive_actions

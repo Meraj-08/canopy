@@ -1230,6 +1230,7 @@ class BrainSession:
                               trace_context: dict[str, Any] | None = None,
                               live_turn: _LiveTurn | None = None,
                               defer_document_receipt: bool = False,
+                              edit_receipt: dict[str, str] | None = None, save_stamp: str | None = None,
                               repeated: bool = False, repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
         if self.scoped_background and not cmd.is_read_only:
@@ -1496,7 +1497,7 @@ class BrainSession:
             # A redirect changes the user's intent, including for controls that
             # would ordinarily run without a question. A later pause keeps this restriction.
             needs_review = task and (task.redirected or (native_paragraph and cmd.kind == CommandKind.PRESS) or (
-                task.resumed and cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)))
+                task.resumed and (save_stamp is not None or cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET))))
             if provider_name == "local:pointing" or repeated or needs_review or unrequested or (assessment.decision == SafetyDecision.CONFIRM
                             and cmd.kind not in (CommandKind.TYPE, CommandKind.AX_SET)
                             and not defer_return_to_mac):
@@ -1561,6 +1562,8 @@ class BrainSession:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Insufficient time for visual review"}
         command = cmd.to_wire(cmd_id)
+        if save_stamp:
+            command["args"] = {**command["args"], "save_stamp": save_stamp}
         # Display only. Keep position out of repeat detection and safety decisions.
         if general and self.repeat_display and cmd.kind == CommandKind.AX_PRESS and repeat_position is not None:
             index, total = repeat_position
@@ -1655,6 +1658,11 @@ class BrainSession:
             watch = self.action_vision = ActionVision(self, cmd_id, cmd.kind.value, task)
         try:
             result = await self.desktop.execute(command, permit.to_dict())
+            # Keep native equality proofs out of public results and planner receipts.
+            for key in ("edit_stamp", "appended_to"):
+                value = result.pop(key, None)
+                if value and edit_receipt is not None:
+                    edit_receipt[key] = value
         except BaseException:
             if mutation:
                 self._record_effect(JournalStatus.UNCERTAIN)
@@ -2674,6 +2682,8 @@ class CanopyBrainServer:
             prefix = [{k: row[k] for k in receipt_fields if k in row} for row in task.verified_prefix]
             # Local toggle replay needs uniqueness, never the AX ref or peer list.
             for saved, row in zip(prefix, task.verified_prefix):
+                if row.get("edit_stamp") and row.get("edit_document"):
+                    saved.update(edit_stamp=row["edit_stamp"], edit_document=row["edit_document"])
                 if row.get("unique_control") is True:
                     saved["unique_control"] = True
             usage = ("max_usd", "max_tokens", "max_calls", "calls", "spent_usd", "reserved_usd",
