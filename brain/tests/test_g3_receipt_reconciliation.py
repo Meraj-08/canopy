@@ -828,6 +828,49 @@ class TestOverdueMailReceipts(_OfflineHarness):
         self.assertIsNone(c.session.history_offer)
         self.assertIsNone(c.session.pending_effect)
 
+    async def test_mail_timeout_between_installed_ax_and_result(self):
+        for case in ("ax", "picture", "refresh", "invalidate", "wrong_scope"):
+            with self.subTest(case=case):
+                picture = case == "picture"
+                self.start_server(journal_db=self.root / f"between-{case}.db")
+                c = await self.open_client(app=MAIL, with_frame=picture)
+                archive = await self._run_mail_until_archive_in_flight(c, native_refresh=True, picture=picture)
+                cmd = archive["cmd_id"]
+                revision = c.session.observation_id
+                c.generation += 2 if picture else 1
+                c.send_observation(MAIL, cmd_id=cmd, with_frame=picture,
+                                   scope_id=str(uuid.uuid4()) if case == "wrong_scope" else c.scope_id)
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                self.assertEqual(c.session.observation_id, revision + 1)
+                self.assertEqual(c.session.capture_generation, c.generation)
+                self.assertFalse(c.session.pending_effect.timed_out)
+                await self.clock.advance(c.session.desktop.gesture_timeout)
+                await c.drain_until("task.updated")
+                offer = c.session.history_offer
+                self.assertIsNotNone(offer)
+                while not c.socket.sent.empty():
+                    self.assertNotEqual(c.socket.sent.get_nowait().type, "action.execute")
+                if case == "refresh":
+                    c.send_observation(MAIL)
+                elif case == "invalidate":
+                    c.send("ax.invalidated")
+                receipt = dict(cmd_id=cmd, ok=True, verified=True, approved=True,
+                               dispatch_certainty="observed_effect", evidence="Mail archive verified 3, kept 5")
+                c.send("action.result", receipt)
+                c.send("action.result", receipt)
+                self.assertEqual((await c.next_event()).data["code"], "unexpected_result")
+                if case in ("ax", "picture"):
+                    self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.VERIFIED)
+                    self.assertIsNone(c.session.pending_effect)
+                    self.assertIsNone(c.session.history_offer)
+                else:
+                    self.assertEqual((await c.next_event()).data["code"], "unexpected_result")
+                    self.assertEqual(self.server.journal.recent(1)[0].status, JournalStatus.UNCERTAIN)
+                    self.assertIs(c.session.history_offer, offer)
+                    self.assertIsNotNone(c.session.pending_effect)
+                await c.close()
+
     async def test_late_mail_native_post_action_generation(self):
         for picture in (False, True):
             with self.subTest(picture=picture):

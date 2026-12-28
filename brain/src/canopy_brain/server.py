@@ -198,6 +198,7 @@ class PendingEffect:
     confirmed: bool = False
     journal_id: str | None = None
     timed_out: bool = False
+    installed_mail_snapshot: tuple[int, int] | None = None
     mail_operation: str | None = None
     mail_keep: int | None = None
     expected_archive_proof: str | None = None
@@ -244,23 +245,22 @@ class PendingEffect:
                     and data.get("evidence") == evidence)
 
     def mail_observation_current(self, session: BrainSession) -> bool:
-        # Late Mail AX is corroboration only and never advances observation_id.
-        # Any accepted refresh, even on the same window, supersedes that proof
-        # and may also have cleared an earlier invalidation or capture hold.
-        return (session.observation_id == self.revision
-                and session.capture_generation == self.capture_generation
+        # AX received in flight is installed. AX received after timeout only
+        # corroborates the dispatch. A later refresh supersedes either proof.
+        expected = self.installed_mail_snapshot or (self.revision, self.capture_generation)
+        return ((session.observation_id, session.capture_generation) == expected
                 and not session.scope_revoked and not session.capture_held
                 and not session.observation_invalidated.is_set())
 
     def matches_mail_snapshot(self, data: dict, *, session: BrainSession) -> bool:
-        # Late Mail AX snapshots may corroborate only a timed-out Mail action on the
+        # Mail AX snapshots may corroborate only a Mail action on the
         # same authenticated, non-invalidated window and scope; never after Stop,
         # never when session scope/capture is held or invalidated, and never with
         # secure controls or human verification challenges.
         # observeTarget(after:) calls observe once and, for a picture, also
         # bindVisualFrame. Both advance the native generation. Only accept that
         # exact transition on the original binding. The connection checks the
-        # session and command ID and never installs this snapshot as authority.
+        # session and command ID before accepting the snapshot.
         generation = data.get("capture_generation")
         media = session.media_requirement
         successor = self.capture_generation + (2 if media == MediaRequirement.IMAGE_REQUIRED else 1)
@@ -273,7 +273,7 @@ class PendingEffect:
                 or type(data.get("display_scale")) not in (float, int)
                 or data["display_scale"] != session.bound_display_scale):
             return False
-        if (not self.timed_out or self.interrupted or self.confirmed or self.snapshot_matched
+        if (self.interrupted or self.confirmed or self.snapshot_matched
                 or session.stopped or not self.mail_observation_current(session)
                 or self.kind != CommandKind.MAIL or not self.mail_operation
                 or not self.scope or data.get("active_app") != self.app
@@ -4133,6 +4133,7 @@ class CanopyBrainServer:
                     accept_screen = False
                     accept_screen_gen = None
                     busy = worker is not None and not worker.done()
+                    mail_snapshot = None
                     cmd_id = env.data.get("cmd_id")
                     observed = env.data.get("active_app")
                     if session.scoped_background:
@@ -4215,6 +4216,9 @@ class CanopyBrainServer:
                             await emit("error", {"code": "unexpected_observation",
                                                  "message": "No matching desktop action"})
                             continue
+                        if (effect and effect.kind == CommandKind.MAIL and cmd_id == effect.command_id
+                                and effect.matches_mail_snapshot(env.data, session=session)):
+                            mail_snapshot = effect
                         last_observed_command = cmd_id
                     session.lesson_document = None
                     session.lesson_status_verified = False
@@ -4291,6 +4295,11 @@ class CanopyBrainServer:
                         clear_hold=not held_flag,
                         clear_revoked=not revoked_flag,
                     )
+                    if mail_snapshot is not None and session.pending_effect is mail_snapshot:
+                        session.pending_effect = replace(
+                            mail_snapshot, snapshot_matched=True,
+                            installed_mail_snapshot=(session.observation_id, session.capture_generation),
+                        )
                     if (self.owner_token and env.session == session.session_id and bind_observation
                             and not speech and cmd_id is None and not held_flag and not revoked_flag):
                         session.app_hints = AppHints.receive(session, env.data.get("app_hints"))
