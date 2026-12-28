@@ -301,6 +301,14 @@ class RuntimeOwnerTests(ReviewFixture):
         await self.park(probe=probe)
 
     async def test_observer_error_drops_binding_without_losing_verified_step(self):
+        journal = self.server.journal
+        fences = []
+        for history, kind in ((journal, "mail.send"), (self.server.private_journal, "draw.box")):
+            row = history.record_intent(session_id="peer", permit_id="fixture", command_kind=kind,
+                                        target_app="example.other")
+            self.assertTrue(history.mark(row, JournalStatus.UNCERTAIN, reason="timeout"))
+            fences.append((history, history.unresolved()))
+
         def probe(task, observed):
             if not self.paired:
                 self.session.observe_task_plan(task, observed, 1)
@@ -309,9 +317,32 @@ class RuntimeOwnerTests(ReviewFixture):
             self.assertEqual(len(task.verified_prefix), 1)
             self.assertEqual(task.commands_dispatched, 1)
             self.assertEqual(task.steps[0]["state"], "verified")
+            self.assertEqual(task.commands_verified, 1)
+            self.assertEqual(len(task.verified_inputs), 1)
+            self.assertEqual(observed.results[0].cmd_id, intent.call_args.kwargs["action_id"])
 
-        with patch("canopy_brain.server.has_independent_readback_evidence",
-                   side_effect=RuntimeError("unavailable")) as check:
+        with (
+            patch.object(journal, "record_intent", wraps=journal.record_intent) as intent,
+            patch.object(journal, "mark", wraps=journal.mark) as mark,
+            patch("canopy_brain.server.has_independent_readback_evidence",
+                  side_effect=RuntimeError("unavailable")) as check,
+        ):
             token, _ = await self.park(probe=probe, binding_error=True)
         check.assert_called_once()
+        intent.assert_called_once()
+        receipt, = [r for r in journal.recent() if r.status == JournalStatus.VERIFIED]
+        self.assertEqual([(call.args[0], call.args[1]) for call in mark.call_args_list],
+                         [(receipt.action_id, JournalStatus.DISPATCHED),
+                          (receipt.action_id, JournalStatus.VERIFIED)])
         self.assertIn(token, self.server.paused)
+
+        # Both the first resume and a replay must stop before any new command.
+        for _ in range(2):
+            self.post("task.resume", resume_id=token, text="resume")
+            await self.read("task.started")
+            await self.status("blocked")
+            await self.read("budget.update")
+            self.assertNotIn(token, self.server.paused)
+            self.session.router.stream_plan.assert_not_awaited()
+            for history, original in fences:
+                self.assertEqual(history.unresolved(), original)
