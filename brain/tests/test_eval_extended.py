@@ -358,6 +358,26 @@ class ExtendedEvalExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(neg_status_row["passed"])
         self.assertTrue(any("expected wire task.updated status='stopped'" in p for p in neg_status_row["problems"]))
 
+        # Negative control: missing/non-boolean 'released' in history.result must fail both token cases.
+        for cid in (
+            "ext-stop-05-canvas-history-wrong-token-rejected",
+            "ext-stop-06-canvas-history-valid-token-single-use",
+        ):
+            with self.subTest(missing_released=cid):
+                tc = next(c for c in EXTENDED_CASES if c.id == cid)
+                orig_read = extended_runner._FixtureSocket.read
+
+                async def _strip_released(self, *types):
+                    ev = await orig_read(self, *types)
+                    if ev.type == "history.result":
+                        return Env("history.result", {k: v for k, v in ev.data.items() if k != "released"}, session=ev.session)
+                    return ev
+
+                with patch.object(extended_runner._FixtureSocket, "read", _strip_released):
+                    bad = await run_extended_case(tc)
+                self.assertFalse(bad["passed"])
+                self.assertTrue(any("missing boolean 'released'" in p for p in bad["problems"]))
+
     async def test_ext_mail_02_injects_matching_message_and_increases_count(self):
         from harness import run_case
         from runner import BaselineScriptedModel
@@ -400,9 +420,13 @@ class ExtendedEvalExecutionTests(unittest.IsolatedAsyncioTestCase):
         case = next(c for c in EXTENDED_CASES if c.id == "ext-mail-07-lost-archive-receipt-journal-fence")
         row = await run_extended_case(case)
         self.assertTrue(row["passed"], row["problems"])
-        self.assertEqual(row["approvals"], 2)
+        self.assertEqual(row["approvals"], 3)
         self.assertEqual(row["history_fence"]["failure_phase"], "pre_delivery_transport_drop")
         self.assertTrue(row["history_fence"]["retry_blocked"])
+        self.assertEqual(
+            [(ev["dispatch_certainty"], ev["approved"]) for ev in row["action_events"]],
+            [("not_sent", True), ("observed_effect", True), ("possibly_sent", None), ("not_sent", True)],
+        )
         archive_events = [ev for ev in row["action_events"] if ev["dispatch_certainty"] == "possibly_sent"]
         self.assertEqual(len(archive_events), 1)
         self.assertIsNone(archive_events[0]["approved"])

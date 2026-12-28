@@ -826,6 +826,7 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                         if ev.data.get("args", {}).get("review") != "required":
                             approval_bypassed += 1
                             problems.append("retry mail search omitted required review flag")
+                        approvals += 1
                         s2.post("ax.elements", cmd_id=ev.data["cmd_id"], active_app="com.apple.mail",
                                 scope_id=brain.sessions[s2.session].scope_id, scan_status="complete",
                                 capture_generation=1, window_id=2, display_id=1, display_scale=1.0,
@@ -833,6 +834,17 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                                 elements=[{"ref": 1, "role": "AXOutline", "label": "Work Inbox", "frame": [0, 0, 60, 200]}])
                         s2.post("action.result", cmd_id=ev.data["cmd_id"], ok=True, verified=True,
                                 approved=True, evidence="Mail search matched 6", dispatch_certainty="not_sent")
+                        action_events.append({
+                            "task_id": case.id,
+                            "cmd_id": ev.data["cmd_id"],
+                            "kind": "mail",
+                            "dispatch_certainty": "not_sent",
+                            "verified": True,
+                            "approved": True,
+                            "partial_change": False,
+                            "retryable": False,
+                            "app_response_ms": None,
+                        })
                         ev = await s2.read("history.check", "action.execute", "task.updated")
                     if ev.type == "history.check":
                         notice_emitted = True
@@ -893,22 +905,37 @@ async def run_history_fence_case(case: Any) -> dict[str, Any]:
                         if notice_emitted and wire_stop_status == "stopped":
                             s1.post("history.checked", token=str(uuid4()))
                             res = await s1.read("history.result")
-                            wrong_token_released = bool(res.data.get("released"))
-                            if wrong_token_released:
-                                problems.append("wrong acknowledgment token unexpectedly released journal fence")
+                            raw_wrong = res.data.get("released")
+                            if type(raw_wrong) is not bool:
+                                wrong_token_released = None
+                                problems.append(f"wrong token history.result missing boolean 'released' (got {raw_wrong!r})")
+                            else:
+                                wrong_token_released = raw_wrong
+                                if wrong_token_released is not False:
+                                    problems.append("wrong acknowledgment token unexpectedly released journal fence")
                             summary = "Stopped; wrong token rejected against active offer."
                     elif mode == "valid_token_single_use":
                         if notice_emitted and wire_stop_status == "stopped":
                             s1.post("history.checked", token=token)
                             res1 = await s1.read("history.result")
-                            released = bool(res1.data.get("released"))
+                            raw_first = res1.data.get("released")
+                            if type(raw_first) is not bool:
+                                released = False
+                                problems.append(f"valid token history.result missing boolean 'released' (got {raw_first!r})")
+                            else:
+                                released = raw_first
+                                if released is not True:
+                                    problems.append("valid token failed to release journal fence")
                             s1.post("history.checked", token=token)
                             res2 = await s1.read("history.result")
-                            reused_token_released = bool(res2.data.get("released"))
-                            if not released:
-                                problems.append("valid token failed to release journal fence")
-                            if reused_token_released:
-                                problems.append("reused token unexpectedly released fence a second time")
+                            raw_reuse = res2.data.get("released")
+                            if type(raw_reuse) is not bool:
+                                reused_token_released = None
+                                problems.append(f"reused token history.result missing boolean 'released' (got {raw_reuse!r})")
+                            else:
+                                reused_token_released = raw_reuse
+                                if reused_token_released is not False:
+                                    problems.append("reused token unexpectedly released fence a second time")
                             summary = "Stopped; valid token released once and reuse rejected."
                     else:
                         # block_retry: reconnect without acknowledging -> retry must be refused with handoff.
