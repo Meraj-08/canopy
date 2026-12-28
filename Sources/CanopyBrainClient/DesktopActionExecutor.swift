@@ -176,17 +176,25 @@ public final class DesktopActionExecutor {
     #endif
     // Native readback settles before Brain journals the receipt. Keep older
     // placements unavailable until the same turn confirms the restore.
-    private var pendingRestore: (grant: ExecutionBroker.Grant, button: Bool)?
+    private var pendingRestore: (grant: ExecutionBroker.Grant, button: Bool, command: String)?
+    package var awaitingWindowRestore: Bool { pendingRestore != nil }
     package var hasRecordedWindowPlacement: Bool {
         pendingRestore == nil && windowHistory.hasRecordedPlacement
     }
 
-    package func finishWindowRestore(grant: ExecutionBroker.Grant?, status: String?) {
-        guard let pending = pendingRestore else { return }
+    @discardableResult
+    package func finishWindowRestore(grant: ExecutionBroker.Grant?, status: String?, command: String? = nil) -> Bool {
+        guard let pending = pendingRestore else { return false }
         pendingRestore = nil
         // Only a normal typed or spoken task wraps verification in "completed".
-        let accepted = status == "verified" || (!pending.button && status == "completed")
-        if pending.grant != grant || !accepted { windowHistory.invalidate() }
+        let accepted = pending.button
+            ? status == "verified" && command == pending.command
+            : command == nil && (status == "verified" || status == "completed")
+        guard pending.grant == grant, accepted else {
+            windowHistory.invalidate()
+            return false
+        }
+        return true
     }
 
     private var permits = LocalPermitGuard()
@@ -2410,8 +2418,8 @@ public final class DesktopActionExecutor {
         // endCommand distinguishes pre-write failures from committed, uncertain input.
         if action.kind == "move_window", action.args.position == "undo" {
             result = windowHistory.settleRestore(action, sessionID: sessionID, result: result)
-            if result.verified && windowHistory.hasRecordedPlacement {
-                pendingRestore = (grant, broker.isButtonUndo(grant))
+            if result.verified {
+                pendingRestore = (grant, broker.isButtonUndo(grant), action.id)
             }
         }
         let placement = action.kind == "move_window" || action.kind == "maximize"

@@ -40,10 +40,16 @@ extension LiveSessionController {
         }
     }
 
+    func expireWindowRestore(_ expected: ExecutionBroker.Grant) {
+        guard grant == expected, executor?.awaitingWindowRestore == true else { return }
+        emergencyStop(reason: "Undo confirmation timed out. Check the window.", unresolvedEffect: true)
+    }
+
     func emergencyStop(reason: String = "Stopped (Esc×2)", interrupted: Bool = false, takeover: Bool = false,
                        preservingCorrection: Bool = false, unresolvedEffect: Bool = false,
                        transportLost: Bool = false) {
         clearParagraphAndPoints()
+        executor?.finishWindowRestore(grant: grant, status: nil)
         executor?.clearReferences()
         restartRecoveryOffer = nil
         answerProvenance = AnswerProvenance()

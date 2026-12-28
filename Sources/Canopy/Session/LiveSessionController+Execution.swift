@@ -392,6 +392,13 @@ extension LiveSessionController {
             if action.kind == "new_document", result.verified, let entry = conversation?.entryID {
                 editReviews.document.created(entry: entry, verified: executor.editDestination)
             }
+            if action.kind == "move_window", action.args.position == "undo",
+               executor.awaitingWindowRestore, let expected = self.grant {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(30))
+                    self?.expireWindowRestore(expected)
+                }
+            }
             try await conn.sendActionResult(id: action.id, result: result)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,

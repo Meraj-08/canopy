@@ -39,6 +39,8 @@ async def main(outcome):
                           retryable=False, dispatch_certainty="observed_effect",
                           evidence="AX position and size matched")
     older, newer = case.session.undo_stack
+    if outcome == "timeout":
+        case.session.desktop.timeout = 0.5
 
     async def bridge(ws):
         await ws.recv()
@@ -60,6 +62,11 @@ async def main(outcome):
                 if change_proof:
                     data["evidence"] = "AX position and size matched"
                     raw = json.dumps(event)
+                if outcome in ("timeout", "disconnect"):
+                    return raw
+                if outcome == "uncertain":
+                    data.update(ok=False, verified=False, dispatch_certainty="possibly_sent")
+                    raw = json.dumps(event)
             case.socket.inbox.put_nowait(raw)
 
         for entry in (newer, older):
@@ -69,31 +76,60 @@ async def main(outcome):
             action = await case.read("action.execute")
             assert action.data["args"]["value"] == entry.cmd_id
             await ws.send(action.to_json())
-            if last and outcome == "stop":
+            cmd = action.data["cmd_id"]
+            if outcome == "stopFirst" or (last and outcome == "stop"):
                 await forward("task.pause")
                 await case.read("task.pausing")
                 assert (await case.read("task.paused")).data["uncertain"]
-                case.assert_unresolved(action.data["cmd_id"])
-                status = "uncertain"
-            else:
-                wrong = outcome == "firstRejected" or (last and outcome == "wrongProof")
-                await forward("ax.elements")
-                await forward("action.result", change_proof=wrong)
-                status = (await case.read("task.updated")).data["task"]["status"]
+                case.assert_unresolved(cmd)
+                await ws.send(json.dumps(dict(type="status", session=case.sid, data=dict(text="uncertain"))))
+                break
+
+            wrong = outcome == "firstRejected" or (last and outcome == "wrongProof")
+            await forward("ax.elements")
+            withheld = await forward("action.result", change_proof=wrong)
+            if outcome == "disconnect":
+                await case.disconnect()
+                assert case.journal.unresolved_count() == 1 and not case.server.sessions
+                await ws.send(json.dumps(dict(type="status", session=case.sid, data=dict(text="detached"))))
+                await ws.close()
+                return
+
+            terminal = await case.read("task.updated")
+            task = terminal.data["task"]
+            assert task["undo_cmd_id"] == cmd
+            await case.read("budget.update")
+            rejected = wrong or (last and outcome == "missingWindow") or outcome in ("timeout", "uncertain")
+            expected = {"timeout": "timeout", "uncertain": "failed"}.get(outcome, "unverified" if rejected else "verified")
+            assert task["status"] == expected, task
+            assert case.session.undo_stack == ([] if last or rejected else [older])
+            rows = ["verified"] * (4 if last else 3)
+            if rejected:
+                rows[0] = "uncertain"
+                case.assert_unresolved(cmd)
+                if outcome == "timeout":
+                    case.socket.inbox.put_nowait(withheld)
+                    assert (await case.read("error")).data["code"] == "unexpected_result"
+                # Independent negative control, even if the UI correctly suppresses a click.
+                case.submit("undo.request")
+                await case.read("task.started")
+                assert (await case.read("task.updated")).data["task"]["status"] == "handoff"
                 await case.read("budget.update")
-                rejected = wrong or (last and outcome == "missingWindow")
-                assert status == ("unverified" if rejected else "verified"), status
-                assert case.session.undo_stack == ([] if last or rejected else [older])
-                if rejected:
-                    case.assert_unresolved(action.data["cmd_id"])
-            expected = ["verified"] * 3
-            if outcome == "firstRejected":
-                expected[0] = "uncertain"
-            elif last:
-                expected.insert(0, "verified" if outcome == "complete" else "uncertain")
-            assert [row.status.value for row in case.journal.recent()] == expected
-            await ws.send(json.dumps(dict(type="status", session=case.sid, data=dict(text=status))))
-            if outcome in ("firstRejected", "genericCompletion"):
+                case.assert_unresolved(cmd)
+            assert [row.status.value for row in case.journal.recent()] == rows
+            if outcome == "missingAck":
+                await ws.send(json.dumps(dict(type="status", session=case.sid, data=dict(text="withheld"))))
+                break
+            if outcome == "genericCompletion":
+                task["status"] = "completed"
+            elif outcome == "missingID":
+                del task["undo_cmd_id"]
+            elif outcome == "wrongID":
+                task["undo_cmd_id"] = older.cmd_id
+            await ws.send(terminal.to_json())
+            if not last and outcome == "complete":
+                await ws.send(terminal.to_json())
+            if outcome not in ("complete", "stop", "wrongProof", "missingWindow"):
                 break
         await ws.wait_closed()
 

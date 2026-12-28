@@ -119,7 +119,7 @@ struct WindowHistoryInvalidationTests {
             result.verified && result.dispatchCertainty == .observedEffect)
         if placement == .undo {
             #expect(!executor.hasRecordedWindowPlacement)
-            executor.finishWindowRestore(grant: grant, status: "verified")
+            executor.finishWindowRestore(grant: grant, status: "verified", command: action.id)
         }
         #expect(executor.hasRecordedWindowPlacement)
         try #require(history.begin())

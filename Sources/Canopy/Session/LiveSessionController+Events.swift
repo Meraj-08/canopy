@@ -188,7 +188,7 @@ extension LiveSessionController {
 
         case .actionPause, .strokeTranscript: return // Consumed by the socket reader during execution.
         case .visionFrame: return // Handled first, above.
-        case .instantReply, .plannerResult, .taskBlocked: return // Normalized by lifecycleEvent above.
+        case .instantReply, .plannerResult, .taskBlocked, .windowRestoreVerified: return // Normalized by lifecycleEvent above.
         case .appNotesBypassed:
             guard isRunning, taskStarted else { return }
             markAppNotesBypassed()
@@ -342,6 +342,14 @@ extension LiveSessionController {
             taskSteps = steps
             taskView.steps = Self.visibleSteps(steps, running: true)
         case .taskUpdated(let reportedStatus, let reportedSummary):
+            let restoreCommand: String?
+            if case .windowRestoreVerified(let command, _) = event {
+                // A late duplicate must not finish an unrelated turn.
+                guard executor?.awaitingWindowRestore == true else { return }
+                restoreCommand = command
+            } else {
+                restoreCommand = nil
+            }
             let stalePreview = reportedStatus == "preview" && currentTurn?.previewObservationRetired == true
             var status = stalePreview ? "stale" : reportedStatus
             var summary = stalePreview ? "The window changed. Ask again in the current window." : reportedSummary
@@ -399,7 +407,11 @@ extension LiveSessionController {
                 handoffTarget = observedBundle ?? handoffTarget
             }
             let unresolved = currentTurn?.uncertain == true || authority?.hasUnresolvedWrite == true
-            executor?.finishWindowRestore(grant: grant, status: unresolved ? nil : status)
+            if let executor, executor.awaitingWindowRestore,
+               !executor.finishWindowRestore(grant: grant, status: unresolved ? nil : status, command: restoreCommand),
+               ["completed", "verified"].contains(status) {
+                return emergencyStop(reason: "Could not confirm Undo. Check the window.", unresolvedEffect: true)
+            }
             let outcome: ConversationEntry.Status = status == "stopped" && summary == "Interrupted"
                 ? .interrupted : status == "no_model" ? .blocked : ConversationTurn.status(status)
             if !["completed", "preview", "response"].contains(status) {
