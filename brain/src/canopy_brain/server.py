@@ -380,6 +380,29 @@ class _PlanObservation:
     result: Result | None = None
 
 
+# Bound the entire interruption, including missing finals and a missing Mac pause.
+_STROKE_HOLD_SECONDS = 35.0
+_BARE_STROKE_WAIT = re.compile(r"wait(?:[\s,.!।]+wait)?[,.!।]*", re.I)
+_STROKE_PAUSE = re.compile(
+    r"^(?:please[, ]+)?(?:wait|pause|hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
+    r"पॉज़?|एक मिनट|एक सेकंड|थोड़ा रुको|ज़?रा रुको|जरा रुको|ठहरो)(?=$|[\s,.:!?।—–-])", re.I,
+)
+
+
+class _SessionDispatch(DesktopDispatch):
+    """Settle the existing receipt normally. Gate only the next send."""
+
+    stroke_hold: asyncio.Event | None = None
+
+    async def wait_for_stroke(self) -> None:
+        while self.stroke_hold is not None:
+            await self.stroke_hold.wait()
+
+    async def execute(self, command: dict[str, Any], permit: dict[str, Any]) -> dict[str, Any]:
+        await self.wait_for_stroke()
+        return await super().execute(command, permit)
+
+
 class BrainSession:
     """Stateful session backing both WebSocket clients and MCP/CLI runs."""
 
@@ -1689,6 +1712,14 @@ class BrainSession:
         if cmd.kind == CommandKind.OPEN and destination is None:
             record_outcome(cmd_id, False, failed_reason="blocked")
             return {"ok": False, "status": "blocked", "reason": "Unsupported application"}
+        # Review intentionally holds and releases capture, advancing generation.
+        # The actual window, display, target and observation must still match.
+        if review and not lesson_press and not gesture:
+            binding = replace(binding, capture_generation=self.capture_generation)
+        # Wait before the final scope checks, signing and journal reservation.
+        # No await separates those checks from entering the transport.
+        if isinstance(self.desktop, _SessionDispatch):
+            await self.desktop.wait_for_stroke()
         # A provider may catch CancelledError and still return a proposal.
         if self.stopped or asyncio.current_task().cancelling():
             record_outcome(cmd_id, False, failed_reason="stopped")
@@ -1699,10 +1730,6 @@ class BrainSession:
                 record_outcome(cmd_id, False, failed_reason="stale")
                 return {"ok": False, "status": "stale", "reason": "Planner scope changed",
                         "superseded": self.vision.revision != proposed_picture}
-        # Review intentionally holds and releases capture, advancing generation.
-        # The actual window, display, target and observation must still match.
-        if review and not lesson_press and not gesture:
-            binding = replace(binding, capture_generation=self.capture_generation)
         if (not cmd.is_read_only or live_turn is not None) and (
                 self.observation_invalidated.is_set() or binding != self.current_capture_binding()
                 or proposed_revision != (self.observation_id, self.active_app, self.mode, self.scope_id, self.target_app)):
@@ -3042,7 +3069,7 @@ class CanopyBrainServer:
                     if "pointing.v1" in requested:
                         reply["capabilities"].append("pointing.v1")
                 session.permits = PermitIssuer(secret=key)
-                session.desktop = DesktopDispatch(session.session_id, websocket.send, self.action_timeout)
+                session.desktop = _SessionDispatch(session.session_id, websocket.send, self.action_timeout)
                 if (self.host in LOOPBACK_HOSTS and isinstance(requested, list)
                         and all(c in requested for c in ("task.started", "capture.invalidation", GENERAL_CAPABILITY))
                         and (mode == ExecutionMode.BACKGROUND
@@ -3583,6 +3610,8 @@ class CanopyBrainServer:
             session.permits.revoke_session(session.session_id)
             session.mail_selection = None
             session._forget_task_plan(pause=True)
+            if stroke_timeout:
+                stroke_timeout.cancel()
             early_step = None
             accept_screen = False
             screen_binding = None
@@ -3650,6 +3679,23 @@ class CanopyBrainServer:
         stroke_changes = False
         stroke_command: str | None = None
         stroke_sequence = 0
+        stroke_packet: int | None = None
+        stroke_timeout: asyncio.TimerHandle | None = None
+        stroke_pausing = False
+
+        def expire_stroke() -> None:
+            nonlocal stroke_packet
+            stroke_packet = None
+            pause_for_correction()
+
+        def release_stroke() -> None:
+            desktop = session.desktop
+            if (not stroke_pausing and not correction_paused and isinstance(desktop, _SessionDispatch)
+                    and desktop.stroke_hold is not None):
+                if stroke_timeout:
+                    stroke_timeout.cancel()
+                desktop.stroke_hold.set()
+                desktop.stroke_hold = None
 
         def drawing_command() -> str | None:
             desktop = session.desktop
@@ -3661,22 +3707,43 @@ class CanopyBrainServer:
             return None
 
         async def settled_correction(text: str, context: VoiceContext, packets: tuple[int, int] | None) -> bool:
+            nonlocal stroke_packet, stroke_pausing
             bounds = {"first_seq": packets[0], "last_seq": packets[1]} if correction_sequences and packets else {}
-            # While awaiting the first write, the Mac can pause after speech onset.
-            # Route that final through the ordinary paused correction checks below.
-            if stroke_command is not None and not correction_paused:
-                # Consume a late final even if the original action has finished. It must
-                # never become another desktop request or change a subsequent drawing.
-                if stroke_command != drawing_command():
+            if stroke_command is not None:
+                if (not packets or packets[0] != stroke_packet or not session.mic_authorized
+                        or session.stopped):
                     return True
+                stroke_packet = None  # Consume once, before yielding to the transport.
                 command, addressed = split_wake_prefix(text)
-                if (addressed and command.strip() and not context.evidence.rejection_reason()
-                        and len(text.encode()) <= 200 and not session.privacy.scrub_request(text)[1]):
-                    await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
-                                               "text": text.strip(), **bounds})
-                else:
+                literal = (any(c in command for c in '"“”‘«»') or command.count("'") >= 2
+                           or re.match(r"^(?:please[, ]+)?(?:say|write|quote|repeat)\b", command, re.I)
+                           or classify_utterance(text, context).reason == "no_dictation_target")
+                valid = (command.strip() and not context.dictating and not literal
+                         and not context.evidence.rejection_reason() and not session.privacy.scrub_request(text)[1])
+                if not correction_paused:
+                    pause = addressed and bool(_STROKE_PAUSE.match(" ".join(command.split())))
+                    if valid and not addressed and _BARE_STROKE_WAIT.fullmatch(text.strip()):
+                        pause_for_correction()
+                    elif stroke_command != drawing_command():
+                        # Never forward a late final to a finished drawing.
+                        if valid and pause:
+                            pause_for_correction()
+                        else:
+                            release_stroke()
+                    elif not valid or not addressed or len(text.encode()) > 200:
+                        release_stroke()
+                        await voice_feedback("Start with Canopy and repeat, or type the change.")
+                    else:
+                        stroke_pausing |= pause
+                        release_stroke()
+                        await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
+                                                   "text": text.strip(), **bounds})
+                    return True
+                # A Mac pause before the first write expects a correction with
+                # the original packet range after it drains. Never relay literals.
+                if literal or context.dictating:
                     await voice_feedback("Start with Canopy and repeat, or type the change.")
-                return True
+                    return True
             if not correction_paused:
                 return False
             # A stroke onset can prompt the Mac to pause after the interrupt returned.
@@ -3726,9 +3793,27 @@ class CanopyBrainServer:
 
         def on_speech_start(started_ns: int) -> None:
             nonlocal speech_start_ns, early_step, stroke_command, stroke_sequence
+            nonlocal stroke_packet, stroke_timeout
             stroke_command = drawing_command()
             if stroke_command is not None:
                 stroke_sequence += 1
+                stroke_packet = voice.speech_packets[0] if voice and voice.speech_packets else None
+                desktop = session.desktop
+                if isinstance(desktop, _SessionDispatch) and desktop.stroke_hold is None and worker:
+                    hold = desktop.stroke_hold = asyncio.Event()
+                    deadline = asyncio.get_running_loop().call_later(_STROKE_HOLD_SECONDS, expire_stroke)
+                    stroke_timeout = deadline
+
+                    def retire_hold(_: asyncio.Task) -> None:
+                        nonlocal stroke_pausing, stroke_packet
+                        if desktop.stroke_hold is hold:
+                            if not correction_paused:
+                                stroke_packet = None
+                            deadline.cancel()
+                            desktop.stroke_hold = None
+                            stroke_pausing = False
+
+                    worker.add_done_callback(retire_hold)
             speech_start_ns = started_ns
             early_step = None
 
@@ -3991,6 +4076,8 @@ class CanopyBrainServer:
                     task.resumable = False
             current_lesson = None
             # No yield until input, review, planning and transcription are revoked.
+            if stroke_timeout:
+                stroke_timeout.cancel()
             session.mic_authorized = False
             session.scroll_memory = ScrollFollowupMemory()
             if session.pending_effect:
