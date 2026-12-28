@@ -168,6 +168,8 @@ def _amend(plan: TaskPlan, request: Correction) -> Advice:
     for start, end, edit, _ in spans:
         goal = goal[:start] + edit.new + goal[end:]
     steps = []
+    # Adjacent edits can shift a constraint boundary without changing text.
+    owners = {owner for _, _, _, owner in spans}
     affected = []
     for index, node in enumerate(plan.steps, 1):
         objective = node.objective
@@ -176,7 +178,7 @@ def _amend(plan: TaskPlan, request: Correction) -> Advice:
             if index != owner:
                 continue
             objective = objective[:start - offset] + edit.new + objective[end - offset:]
-        if objective != node.objective or any(dep in affected for dep in node.needs):
+        if index in owners or any(dep in affected for dep in node.needs):
             affected.append(index)
         steps.append([node.output, objective, node.needs])
     if any(effect.node in affected for effect in plan.results):

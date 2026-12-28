@@ -283,3 +283,21 @@ class CorrectionTests(unittest.TestCase):
             revised = self.advise(change, plan).proposal
             self.assertEqual(revised.steps[0], plan.steps[0])
             self.assertEqual(revised.goal, f"{objective} original")
+
+    def test_adjacent_edits_affect_owner_even_when_objective_is_identical(self):
+        plan = graph("Use dark-blue then export", [["preference", "dark"], ["preference", "-blue"]],
+                     [["control", "Use dark-blue", []], ["control", "export", [1]]])
+        change = Correction("task", 1, "Use dark-blue",
+                            (Edit(Kind.PREFERENCE, "dark", "dark-"),
+                             Edit(Kind.PREFERENCE, "-blue", "blue")))
+        pending = self.advise(change, plan)
+        self.assertEqual(pending.affected, (1, 2))
+        self.assertEqual(pending.proposal.steps, plan.steps)
+        self.assertNotEqual(pending.proposal.constraints, plan.constraints)
+        self.assertTrue(pending.purge_references)
+        done = plan.observe(1, [dict(action="click", evidence="AX button pressed")],
+                            "Use dark-blue", cmd_id="paint")
+        completed = self.advise(change, done)
+        self.assertEqual(completed.affected, (1, 2))
+        self.assertEqual(completed.decision, Decision.INSPECT)
+        self.assertIsNone(completed.proposal)
