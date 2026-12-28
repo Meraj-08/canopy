@@ -24,7 +24,8 @@ from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, Check
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
-from .task_plan import Obstacle, TaskPlan, proposal, split_prefix
+from .task_plan import (MAX_CONSTRAINTS, MAX_PLAN_BYTES, MAX_STEPS, Obstacle, TaskPlan, proposal,
+                        split_prefix)
 from .task_progress import (account, fingerprint, input_identity, matching_inputs, navigation_step,
                             repeats, target_changed, target_context, unconditional_sequence)
 from .guardrails import PrivacyShieldScrubber, PromptInjectionGuard, normalize_obfuscated_text
@@ -114,12 +115,14 @@ perform up to that many following requested app opens or named tab selections
 after verified results. Example: advance 2 type "Hello". Never predict refs.
 """
 
-PLAN_INSTRUCTIONS = """Only for multi-step goals, decompose in the user's language. Never plan
+PLAN_INSTRUCTIONS = f"""Only for multi-step goals, decompose in the user's language. Never plan
 single steps. Optionally prefix the first action once and again only on replan:
 plan N [constraints,steps] :: command (compact JSON, one line).
 Each constraint is [kind,exact goal excerpt], kind date/quantity/preference/
 restriction/source/destination/condition. Each step is [output,exact goal excerpt,
-earlier step numbers required]. Number from 1, at most 16 steps. Output app
+earlier step numbers required]. Number from 1. Use at most {MAX_STEPS} steps and
+{MAX_CONSTRAINTS} constraints in {MAX_PLAN_BYTES} UTF-8 bytes of JSON. Use short excerpts. If the plan
+might exceed these limits or the command is long, send only the command. Output app
 (open), control (click/ax_press/select/focus/menu), text (type/ax_set), document
 (new_document), observation (verify/inspect/ax_read), window (move_window/
 maximize/minimize). N selects a ready step. Later use node N :: command.
@@ -2269,6 +2272,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     return finish("blocked", safe or "Check the result in the app.")
                 matched = matching_inputs(task.steps, cmd, control)
                 prior_cursor = cursor
+                if (accepted or verified) and plan:
+                    plan = plan.after_progress()
                 if accepted:
                     cursor = account(task.steps, cursor, dict(after=app, matched_steps=matched), sent=True)
                     if last_changed:
@@ -2333,7 +2338,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if verified and turn.plan and turn.node is not None:
                         clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1
                                   and task.steps[prior_cursor]["state"] == "verified" else None)
-                        plan = turn.plan.observe(turn.node, receipts, clause)
+                        plan = turn.plan.after_progress().observe(turn.node, receipts, clause)
                 # Creating and filling a note is one clause. Pin its newly verified
                 # editor before typing, without advancing the checklist or granting a pause.
                 if (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and app == "com.apple.Notes"

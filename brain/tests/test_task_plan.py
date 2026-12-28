@@ -4,9 +4,10 @@ import json
 import unittest
 
 from canopy_brain.commands import CommandParseError, parse_command
-from canopy_brain.providers import InterruptedPlannerReply
+from canopy_brain.providers import InterruptedPlannerReply, _MAX_OUTPUT_CHARS, _MAX_OUTPUT_TOKENS
 from canopy_brain.recovery import _LiveTurn, describe
-from canopy_brain.task_plan import Obstacle, Result, ResultKind, TaskPlan, proposal
+from canopy_brain.task_plan import (MAX_CONSTRAINTS, MAX_PLAN_BYTES, MAX_STEPS, Obstacle, Result,
+                                   ResultKind, TaskPlan, proposal)
 
 
 if __package__:
@@ -98,7 +99,9 @@ class TaskPlanTests(unittest.TestCase):
         steps = [["control", "Save", []], ["app", "Notes", [1]]]
         plan = TaskPlan.parse(goal, encode(steps, []))
         row = dict(action="click", evidence="AX button pressed", control_in_goal="Save")
+        plan = replace(plan, obstacle=Obstacle.REJECTED)
         attempted = plan.observe(1, [row], verified_clause="Click Save")
+        self.assertIsNone(attempted.obstacle)
         self.assertEqual(attempted.sent, (1,))
         self.assertEqual(attempted.results, ())
         self.assertEqual(attempted.revise(encode(steps, [])).ready, ())
@@ -110,6 +113,45 @@ class PlanLoopTests(GeneralActFixture):
     goal = 'Visit "Saffron" then leave "Jade" in view sin enviar'
     steps = [["control", "Saffron", []], ["control", "Jade", [1]]]
     bounds = [["restriction", "sin enviar"]]
+
+    def test_maximum_multilingual_plan_leaves_room_for_command(self):
+        steps = [*STEPS, ["control", "旅", [4]], ["observation", "保存", [5]]]
+        self.assertEqual((len(steps), len(BOUNDS)), (MAX_STEPS, MAX_CONSTRAINTS))
+        payload = encode(steps)
+        padding = "x" * (MAX_PLAN_BYTES - len(payload.encode()))
+        steps[0][1] += padding
+        goal = GOAL.replace("Kyoto", steps[0][1])
+        payload = encode(steps)
+        self.assertEqual(len(payload.encode()), MAX_PLAN_BYTES)
+        command = 'open "TextEdit"'
+        line = f"plan 1 {payload} :: {command}"
+        self.assertLess(len(line), _MAX_OUTPUT_CHARS)
+        self.assertLess(len(line.encode()), _MAX_OUTPUT_TOKENS)
+        turn = _LiveTurn(self.s, 0, goal)
+        self.assertEqual(turn.parse(line), parse_command(command))
+        self.assertEqual(len(turn.plan.steps), MAX_STEPS)
+        for too_large in (payload + " ", encode([STEPS[0]] * (MAX_STEPS + 1), []),
+                          encode([STEPS[0]], BOUNDS + [["condition", "比較"]])):
+            with self.assertRaises(ValueError):
+                TaskPlan.parse(goal, too_large)
+
+    async def test_retry_clears_refusal_with_or_without_node(self):
+        for prefix in ("node 2 :: ", ""):
+            for outcome in (sent(), verified()):
+                with self.subTest(prefix=prefix, verified=outcome["verified"]):
+                    self.setUp()
+                    self.s.update_elements([button(1, "Saffron", "AXTab")])
+                    task = await self.run_goal(
+                        [f"plan 1 {encode(self.steps, self.bounds)} :: ax_press #1",
+                         "node 2 :: ax_press #8", prefix + "ax_press #9", 'say "Check"'],
+                        [(verified(), [button(8, "Jade", "AXTab")]),
+                         (refused("Moved", retryable=True), [button(9, "Jade", "AXTab")]),
+                         (outcome, [])], self.goal)
+                    self.assertEqual(self.prompts[2]["task_plan"]["replan"], "not_sent")
+                    self.assertIsNone(self.prompts[3]["task_plan"]["replan"])
+                    self.assertEqual(len(self.commands), 3, task)
+                    if prefix and not outcome["verified"]:
+                        self.assertEqual(self.prompts[3]["task_plan"]["sent"], [2])
 
     async def test_fresh_refs_after_obstacle_and_independent_review(self):
         payload = encode(self.steps, self.bounds)

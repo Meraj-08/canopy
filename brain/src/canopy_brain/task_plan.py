@@ -10,6 +10,13 @@ import re
 from .goal_check import has_independent_readback_evidence
 
 
+# Reserve room for the command in the 512-token reply, including for
+# non-ASCII excerpts. Character counts alone understate their cost.
+MAX_PLAN_BYTES = 320
+MAX_STEPS = 6
+MAX_CONSTRAINTS = 6
+
+
 class ConstraintKind(StrEnum):
     DATE = "date"
     QUANTITY = "quantity"
@@ -81,7 +88,7 @@ class TaskPlan:
     @classmethod
     def parse(cls, goal: str, payload: str) -> TaskPlan:
         """Decode [constraints, steps]. Earlier-only edges guarantee a DAG."""
-        if len(payload) > 4096 or len(payload.splitlines()) != 1:
+        if len(payload.encode("utf-8")) > MAX_PLAN_BYTES or len(payload.splitlines()) != 1:
             raise ValueError("Invalid plan size")
         try:
             data = json.loads(payload)
@@ -90,8 +97,8 @@ class TaskPlan:
         if not isinstance(data, list) or len(data) != 2:
             raise ValueError("Expected constraints and steps")
         constraints, steps = data
-        if (not isinstance(constraints, list) or len(constraints) > 24
-                or not isinstance(steps, list) or not 1 <= len(steps) <= 16):
+        if (not isinstance(constraints, list) or len(constraints) > MAX_CONSTRAINTS
+                or not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS):
             raise ValueError("Invalid plan dimensions")
         bounds = []
         for pair in constraints:
@@ -132,7 +139,11 @@ class TaskPlan:
     def mark_sent(self, node: int) -> TaskPlan:
         if type(node) is not int or node not in self.ready:
             raise ValueError("Expected a ready node")
-        return replace(self, sent=(*self.sent, node))
+        return replace(self.after_progress(), sent=(*self.sent, node))
+
+    def after_progress(self) -> TaskPlan:
+        """A later accepted action supersedes an earlier pre-dispatch refusal."""
+        return replace(self, obstacle=None) if self.obstacle == Obstacle.REJECTED else self
 
     def observe(self, node: int, receipts: list[dict], verified_clause: str | None = None) -> TaskPlan:
         """Called only for a newly verified action, never dispatched-only input."""
