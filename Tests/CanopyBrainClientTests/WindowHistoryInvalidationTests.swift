@@ -54,4 +54,76 @@ struct WindowHistoryInvalidationTests {
         #expect(!declined.ok && declined.dispatchCertainty == .notSent)
         #expect(app.writes.isEmpty && app.executor.hasRecordedWindowPlacement)
     }
+
+    #if DEBUG
+    enum Placement: CaseIterable { case verified, partial, undo }
+
+    @Test(arguments: Placement.allCases)
+    func retainsExactInverseAfterSettlement(_ placement: Placement) async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let broker = try ExecutionBroker(directory: folder)
+        let grant = try broker.local("placement")
+        defer { broker.finish(grant) }
+        let gate = LiveExecutionAuthority(mode: .background)
+        try #require(gate.admit(detector: nil))
+        let executor = DesktopActionExecutor(ownerToken: "token", authority: gate)
+        executor.isolatedBroker = broker
+        let window = AXUIElementCreateApplication(100)
+        let target = try #require(DesktopTarget(pid: 100, bundle: "com.apple.TextEdit", window: window))
+        let start = CGRect(x: 300, y: 0, width: 600, height: 800)
+        let middle = start.offsetBy(dx: -300, dy: 0)
+        let end = middle.offsetBy(dx: placement == .partial ? 580 : 600, dy: 0)
+        let scope = WindowCaptureScope(pid: 100, bundle: target.bundle, windowID: 7,
+            bounds: placement == .undo ? end : middle,
+            display: DisplayGeometry(id: 1, widthPt: 1200, heightPt: 800, scale: 2))
+        let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let display = WindowDisplay(cocoaBounds: bounds, visible: bounds, primaryTop: 800, id: 1)
+        let history = WindowHistory { .init(displays: [display], focusedWindow: window) }
+        executor.windowHistory = history
+        let launch = Date(timeIntervalSince1970: 42)
+        func record(_ id: String, _ from: CGRect, _ to: CGRect) -> Bool {
+            guard history.begin() else { return false }
+            defer { history.finish() }
+            return history.record(.init(originID: id, sessionID: "ss", window: window, pid: 100,
+                bundle: target.bundle, original: from, applied: to, launchedAt: launch, windowID: 7))
+        }
+        try #require(record("A", start, middle))
+        executor.syntheticWindow = .init(target: target, scope: scope,
+            observation: .init(bundleID: target.bundle, elements: []))
+        if placement == .undo {
+            try #require(record("B", middle, end))
+            try #require(executor.bindUndo(grant, broker: broker, target: target, authority: gate))
+            try #require(executor.readyUndo(grant, broker: broker, session: "ss", target: target))
+            executor.syntheticWindow?.press = { action in
+                guard history.begin() else { return .refused("Busy") }
+                defer { history.finish() }
+                guard history.pending(originID: action.args.value, sessionID: "ss", window: window,
+                    pid: 100, bundle: target.bundle, frame: end, launchedAt: launch, windowID: 7)?.original == middle,
+                    gate.commitWrite() else { return .refused("Wrong inverse") }
+                return history.verifyRestore(action, sessionID: "ss", actual: middle, windowID: 7, authority: gate)
+            }
+        } else {
+            executor.syntheticWindow?.place = { action, stack in
+                guard stack === history, record(action.id, middle, end) else { return .failure("No inverse") }
+                return placement == .partial ? .partialPlacement("Constrained") : .success("AX position and size matched")
+            }
+        }
+        var args = ["app": "TextEdit", "position": "right"]
+        if placement == .undo { args["position"] = "undo"; args["value"] = "B" }
+        let action = try NativeGateTests().signed("move_window", args: args, bundle: target.bundle,
+                                                  id: placement == .undo ? "restore-B" : "B")
+        let result = await executor.execute(action, sessionID: "ss", mode: .background, grant: grant)
+        try #require(gate.lastWriteTimestamp != nil && !gate.hasUnresolvedWrite)
+        try #require(placement == .partial ? result.settledPartial :
+            result.verified && result.dispatchCertainty == .observedEffect)
+        #expect(executor.hasRecordedWindowPlacement)
+        try #require(history.begin())
+        defer { history.finish() }
+        let remaining = history.pending(originID: placement == .undo ? "A" : "B", sessionID: "ss",
+            window: window, pid: 100, bundle: target.bundle, frame: placement == .undo ? middle : end,
+            launchedAt: launch, windowID: 7)
+        #expect(remaining?.original == (placement == .undo ? start : middle))
+    }
+    #endif
 }
