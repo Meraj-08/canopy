@@ -401,6 +401,22 @@ class IncompatibleAppControlsTests(unittest.TestCase):
 
 
 class InvalidParameterControlsTests(unittest.TestCase):
+    def test_undo_requires_unpadded_keyword_but_placements_allow_spaces(self):
+        prefix = [
+            step("a", "open", target="TextEdit"),
+            step("b", "inspect", "a", app="TextEdit"),
+            step("c", "move_window", "b", app="TextEdit", position=" Left  Half "),
+            step("d", "inspect", "c", app="TextEdit"),
+        ]
+        undo = step("e", "move_window", "d", app="TextEdit", position="UnDo", value="c")
+        self.assertEqual(len(validate_plan([*prefix, undo])), 5)
+        for position in (" undo ", " Undo", "UNDO "):
+            params = {"app": "TextEdit", "position": position, "value": "c"}
+            with self.subTest(position=position), self.assertRaises(InvalidPlan):
+                validate_parameters("move_window", params)
+            with self.subTest(position=position), self.assertRaises(InvalidPlan):
+                validate_plan([*prefix, step("e", "move_window", "d", **params)])
+
     def test_move_window_parameter_and_undo_origin_controls(self):
         for bad_params in (
             {"app": "TextEdit", "position": "top third"},

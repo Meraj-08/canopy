@@ -353,7 +353,10 @@ def validate_parameters(capability: str, parameters: dict) -> Descriptor:
     ):
         raise InvalidPlan("expected a bounded vertical scroll")
     if descriptor.capability == Kind.MOVE_WINDOW:
+        # Swift checks the raw lowercased keyword when binding the undo origin.
         pos = _normalize_window_position(parameters["position"])
+        if pos == "undo" and parameters["position"].lower() != pos:
+            raise InvalidPlan("move_window undo must not contain surrounding whitespace")
         if pos == "undo" and "value" not in parameters:
             raise InvalidPlan("move_window undo requires value")
         if pos != "undo" and "value" in parameters:
