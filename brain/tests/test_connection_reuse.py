@@ -334,7 +334,7 @@ class StaleConnectionRetry(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(close)
         return router
 
-    async def test_dead_kept_connection_retries_once_on_a_new_connection(self):
+    async def test_dropped_kept_connection_requires_explicit_retry_after_send(self):
         connections = 0
         requests = 0
 
@@ -372,8 +372,17 @@ class StaleConnectionRetry(unittest.IsolatedAsyncioTestCase):
         _, first, _ = await router.stream_plan(prompt="{}", system="s")
         self.assertEqual(first, ["focus #1"])
         first_client = router.adapters[0]._client
-        _, second, _ = await router.stream_plan(prompt="{}", system="s")
-        self.assertEqual(second, ["focus #3"])
+        # The peer read the entire request. A missing reply cannot rule out a charge.
+        with self.assertRaisesRegex(RuntimeError, "Planner failed"):
+            await router.stream_plan(prompt="{}", system="s")
+        self.assertEqual((connections, requests), (1, 2))
+        pending = router.budget.reservations[-1]
+        self.assertEqual(pending.status, "failed_pending")
+
+        # A new caller request can reconnect without settling the lost reply.
+        _, retry, _ = await router.stream_plan(prompt="{}", system="s")
+        self.assertEqual(retry, ["focus #3"])
+        self.assertEqual(pending.status, "failed_pending")
         self.assertEqual((connections, requests), (2, 3))
         self.assertIsNot(router.adapters[0]._client, first_client)
 

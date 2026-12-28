@@ -288,23 +288,37 @@ class TestLiveCorrections(VoiceSessionFixture):
         await self.start_drawing("handwriting")
         self.feed(1, SPEECH)
         self.assertEqual((await self.read("live.stroke")).data["cmd_id"], "a")
-        self.submit("action.result", cmd_id="a", ok=False, verified=False, message="fixture")
-        self.assertEqual((await self.read("action.execute")).data["cmd_id"], "b")
+        entered, release, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
         self.stt.canned_text = "Canopy, smaller"
-        settled = asyncio.Event()
         transcribe = self.stt.transcribe
 
         async def complete(*args, **kwargs):
-            # Wait for the recognizer to return and the final to be consumed before
-            # the next clip can cancel it.
             asyncio.current_task().add_done_callback(lambda _: settled.set())
+            entered.set()
+            await release.wait()
             return await transcribe(*args, **kwargs)
 
         self.stt.transcribe = complete
         self.feed(2, bytes(26 * 960))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            receipt = self.session.desktop.pending[1]
+            self.submit("action.result", cmd_id="a", ok=False, verified=False, message="fixture")
+            done, _ = await asyncio.wait({receipt}, timeout=1)
+            self.assertIn(receipt, done)
+            self.assertEqual(receipt.result()["cmd_id"], "a")
+            # An unrelated result provides an ordered socket barrier while STT is blocked.
+            self.submit("action.result", cmd_id="never-issued", ok=False)
+            self.assertEqual((await self.read("error")).data["code"], "unexpected_result")
+            self.assertTrue(self.socket.sent.empty())
+        finally:
+            release.set()
         await asyncio.wait_for(settled.wait(), 1)
+        transcribe.assert_awaited_once()
+        self.assertEqual((await self.read("action.execute")).data["cmd_id"], "b")
         self.feed(3, SPEECH)
         self.assertEqual((await self.read("live.stroke")).data, {"cmd_id": "b", "seq": 2})
+        self.assertTrue(self.socket.sent.empty())
 
     async def test_unrelated_canvas_gesture_still_pauses_on_speech(self):
         await self.start_drawing("pan")

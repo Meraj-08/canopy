@@ -5,6 +5,7 @@ import signal
 import sys
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import websockets
 
@@ -29,7 +30,9 @@ class Moves(PartialUndoTests):
 
 async def main(outcome):
     case = Moves()
-    case.options = dict(case.options, local_only=True, mode="background")
+    typed = outcome.removeprefix("typed-") if outcome.startswith("typed-") else None
+    drive = typed in ("drive", "denyDrive", "delayed", "consentLost")
+    case.options = dict(case.options, local_only=True, mode="drive" if drive else "background")
     await case.asyncSetUp()
     case.session.voice_v1 = True
     case.journal = case.session.journal = ActionJournal(Path(":memory:"))
@@ -40,11 +43,45 @@ async def main(outcome):
                           evidence="AX position and size matched")
     older, newer = case.session.undo_stack
     if outcome == "timeout":
-        case.session.desktop.timeout = 0.5
+        # Force a lost receipt without waiting the full native review budget.
+        case.enterContext(patch.object(type(case.session.desktop), "gesture_timeout", 0.5))
+    if typed:
+        case.session.desktop.timeout = 12
 
     async def bridge(ws):
         await ws.recv()
         await ws.send(case.created.to_json())
+
+        if typed:
+            request = await ws.recv()
+            assert json.loads(request)["data"]["text"] == "undo"
+            case.socket.inbox.put_nowait(request)
+            await case.read("task.started")
+            action = await case.read("action.execute")
+            await ws.send(action.to_json())
+            if typed in ("stopped", "disconnected", "consentLost"):
+                await ws.wait_closed()
+                return
+            approved = typed in ("background", "drive", "delayed")
+            while True:
+                raw = await ws.recv()
+                event = json.loads(raw)
+                assert event["type"] in ("ax.elements", "action.result"), event
+                assert event["data"]["cmd_id"] == action.data["cmd_id"]
+                case.socket.inbox.put_nowait(raw)
+                if event["type"] == "action.result":
+                    break
+            terminal = await case.read("task.updated")
+            await case.read("budget.update")
+            assert case.session.undo_stack == ([older] if event["data"]["ok"] else [older, newer])
+            if event["data"]["ok"]:
+                assert approved and event["data"]["approved"] and event["data"]["evidence"] == RESTORED
+            else:
+                assert event["data"]["dispatch_certainty"] == "not_sent"
+            assert case.journal.unresolved_count() == 0
+            await ws.send(terminal.to_json())
+            await ws.wait_closed()
+            return
 
         async def forward(expected, *, change_proof=False):
             raw = await ws.recv()
@@ -127,7 +164,7 @@ async def main(outcome):
             elif outcome == "wrongID":
                 task["undo_cmd_id"] = older.cmd_id
             await ws.send(terminal.to_json())
-            if not last and outcome == "complete":
+            if outcome == "complete":
                 await ws.send(terminal.to_json())
             if outcome not in ("complete", "stop", "wrongProof", "missingWindow"):
                 break
@@ -139,5 +176,5 @@ async def main(outcome):
 
 
 if __name__ == "__main__":
-    signal.alarm(30)
+    signal.alarm(55 if sys.argv[1] in ("missingAck", "typed-expired") else 30)
     asyncio.run(main(sys.argv[1]))

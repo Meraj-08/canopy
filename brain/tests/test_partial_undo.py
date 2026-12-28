@@ -1,5 +1,7 @@
 """Authenticated in-memory action framing and synthetic AX updates, no Mac input."""
+import asyncio
 from pathlib import Path
+from unittest.mock import patch
 
 if __package__:
     from .test_voice_session import VoiceSessionFixture
@@ -77,6 +79,26 @@ class PartialUndoTests(VoiceSessionFixture):
         row, = self.journal.unresolved()
         self.assertEqual((row.action_id, row.status), (self.session.pending_effect.journal_id, JournalStatus.UNCERTAIN))
         self.assertEqual(self.session.pending_effect.command_id, cmd)
+
+    async def test_typed_restore_waits_for_review_and_readback_only_on_undo(self):
+        desktop = self.session.desktop
+        desktop.timeout = 12
+        with patch("canopy_brain.dispatch.asyncio.timeout", wraps=asyncio.timeout) as timers:
+            for text, expected_permit, expected_wait in (
+                ("move TextEdit left", 15, 12), ("undo", 35, 42)
+            ):
+                timers.reset_mock()
+                self.submit("ax.elements", active_app=self.app, elements=[])
+                self.submit("input.text.append", text=text)
+                await self.read("task.started")
+                action = (await self.read("action.execute")).data
+                permit = action["permit"]
+                self.assertAlmostEqual(permit["expires_at"] - permit["issued_at"], expected_permit, places=2)
+                timers.assert_any_call(expected_wait)
+                evidence = RESTORED if text == "undo" else "AX position and size matched"
+                await self.finish(action["cmd_id"], "completed", ok=True, approved=True, verified=True,
+                                  partial_change=False, retryable=False, dispatch_certainty="observed_effect",
+                                  evidence=evidence)
 
     async def test_unrelated_receipt_cannot_verify_restore(self):
         cmd = await self.two_moves()

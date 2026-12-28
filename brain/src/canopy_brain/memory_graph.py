@@ -116,15 +116,17 @@ class MemoryGraph:
         self, app_ref: str | None = None, kind: str | None = None, now: float | None = None,
     ) -> list[MemoryNode]:
         with self._lock:
+            # A clock rollback must not make a zero-lifetime update visible.
+            at = time.time() if now is None else now
             rows = self._conn.execute(
                 """
                 SELECT id, app_id, kind, key, payload_json, confidence, updated_at, expires_at, window_id
                 FROM capability_memory
                 WHERE (? IS NULL OR app_id=?) AND (? IS NULL OR kind=?)
-                    AND (expires_at IS NULL OR expires_at>?)
+                    AND (expires_at IS NULL OR (updated_at<=? AND expires_at>?))
                 ORDER BY confidence DESC, updated_at DESC, id
                 """,
-                (app_ref, app_ref, kind, kind, time.time() if now is None else now),
+                (app_ref, app_ref, kind, kind, at, at),
             ).fetchall()
         return [MemoryNode(*row[:4], json.loads(row[4]), *row[5:8], row[8] or None) for row in rows]
 

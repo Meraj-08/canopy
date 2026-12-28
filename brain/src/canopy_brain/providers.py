@@ -832,6 +832,8 @@ class _SSEAdapter(BaseAdapter):
         on_usage: Callable[[int, int, int, int], None] | None = None,
         capture: PlanUsage | None = None,
         before_send: Callable[[], None] | None = None,
+        on_retry: Callable[[], None] | None = None,
+        on_unsent: Callable[[], None] | None = None,
         on_sent: Callable[[float, bool], None] | None = None,
         on_complete: Callable[[], None] | None = None,
     ) -> AsyncGenerator[str, None]:
@@ -857,7 +859,12 @@ class _SSEAdapter(BaseAdapter):
                 else:
                     client = await stack.enter_async_context(self._new_client())
                 self._validate_destination(url)
-                if before_send:
+                if attempt == 0:
+                    if before_send:
+                        before_send()
+                elif on_retry:
+                    on_retry()
+                elif before_send:
                     before_send()
                 call = None
                 unsent = False
@@ -868,10 +875,13 @@ class _SSEAdapter(BaseAdapter):
                         call = capture.sent(self.spec.full_name)
 
                 opened = False
+                sending = False
                 sending_ns = time.monotonic_ns()
 
                 async def trace(event: str, _info: dict) -> None:
-                    nonlocal opened
+                    nonlocal opened, sending
+                    if ".send_request_headers." in event or ".send_request_body." in event:
+                        sending = True
                     opened = opened or event == "connection.connect_tcp.started"
                     if event.endswith(".send_request_body.complete"):
                         mark_sent()
@@ -883,12 +893,17 @@ class _SSEAdapter(BaseAdapter):
                         "POST", url, headers=headers, json=payload, extensions={"trace": trace}))
                     mark_sent()  # A response proves submission even without transport tracing.
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-                    unsent = True
-                    raise
-                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
-                    if not (keep and self.spec.vendor not in LOCAL_VENDORS and not opened and attempt == 0):
+                    # A reused connection or missing trace cannot prove a read/write
+                    # failure was unsent. Retry only pre-send connection acquisition.
+                    if sending:
                         raise
-                    retrying = True
+                    unsent = True
+                    if on_unsent:
+                        on_unsent()
+                    if attempt == 0:
+                        retrying = True
+                    else:
+                        raise
                 finally:
                     if capture is not None and call is None and not unsent:
                         # No proof that bytes left. Never report a guessed inventory.
@@ -1510,8 +1525,9 @@ class ModelRouter:
     async def prepare_plan_lines(
         self, *, prompt: str, system: str, frame_jpeg: bytes | None,
         role: str = "planner", timeout_s: float = 45.0, on_submit: Callable[[str], None] | None = None,
+        check_current: Callable[[], None] | None = None,
     ) -> AsyncGenerator[tuple[str, str, float], None]:
-        """Resolve switches in the calling task before choosing a streaming or batch consumer."""
+        """Resolve switches before planning. check_current runs before every send, including retries."""
         self.last_timing = None
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("Planner timeout must be finite and positive")
@@ -1535,11 +1551,13 @@ class ModelRouter:
                 entry = _RATES.get(primary.full_name)
                 if not entry or not entry.vision:
                     raise ImageRouteError()
-        return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters)
+        return self._prepared_lines(prompt, system, frame_jpeg, role, on_submit, deadline, snapshot, self.adapters,
+                                    check_current)
 
     async def _prepared_lines(
         self, prompt: str, system: str, frame_jpeg: bytes | None, role: str,
         on_submit: Callable[[str], None] | None, deadline: float, snapshot: object, adapters: list[BaseAdapter],
+        check_current: Callable[[], None] | None,
     ) -> AsyncGenerator[tuple[str, str, float], None]:
         loop = asyncio.get_running_loop()
         self.budget.check_before_call()
@@ -1645,9 +1663,10 @@ class ModelRouter:
             usage: tuple[int, int, int, int] | None = None
             managed_billing = index == 0 and self.subscription_provider_billing == adapter.spec.vendor
 
-            def before_prompt() -> None:
-                nonlocal submitted
+            def check_prompt_guards() -> None:
                 check_turn()
+                if check_current is not None:
+                    check_current()
                 self._validate_adapter(adapter)
                 if self.subscription_snapshot and self.subscription_snapshot() != snapshot:
                     raise EgressViolation("The authorized observation changed during provider discovery.")
@@ -1656,6 +1675,10 @@ class ModelRouter:
                     raise SharingOffError("Sharing changed before Pip sent this step. Nothing was sent.")
                 if not is_subscription and adapter.spec.vendor not in LOCAL_VENDORS:
                     self.budget.check_api_price()
+
+            def before_prompt() -> None:
+                nonlocal submitted
+                check_prompt_guards()
                 if is_subscription and self.subscription_audit:
                     self.subscription_audit(name, text, frame_jpeg is not None)
                 if not is_subscription and on_submit is not None:
@@ -1668,6 +1691,15 @@ class ModelRouter:
                     capture.complete = False
                 if managed_billing:
                     self.budget.provider_managed_attempts += 1
+
+            def retry_prompt() -> None:
+                nonlocal submitted
+                check_prompt_guards()
+                submitted = True
+
+            def mark_unsent() -> None:
+                nonlocal submitted
+                submitted = False
 
             def fail(exc: BaseException, reason: str) -> None:
                 timing["error"] = type(exc).__name__
@@ -1735,7 +1767,8 @@ class ModelRouter:
                 elif is_sse:
                     source = adapter.stream_lines(
                         prompt=text, system=system, frame_jpeg=frame_jpeg,
-                        before_send=before_prompt, on_fragment=fragment, on_usage=record_usage, on_sent=sent,
+                        before_send=before_prompt, on_retry=retry_prompt, on_unsent=mark_unsent,
+                        on_fragment=fragment, on_usage=record_usage, on_sent=sent,
                         on_complete=complete, **({"capture": capture} if capture is not None else {}),
                     )
                 else:
@@ -1824,7 +1857,7 @@ class ModelRouter:
                 self._record_failure(name)
                 # A rejected request can fail over. Never replay a text prefix
                 # or an ambiguous failure while reading a successful response.
-                rejected = isinstance(exc, (httpx.HTTPStatusError, httpx.ConnectError))
+                rejected = isinstance(exc, httpx.HTTPStatusError)
                 if count or output_chars:
                     raise InterruptedPlannerReply("Planner failed after partial output") from None
                 if local_chain and isinstance(exc, (httpx.TransportError, _EmptyReply)):
