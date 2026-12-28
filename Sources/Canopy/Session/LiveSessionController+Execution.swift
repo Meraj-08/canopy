@@ -381,7 +381,7 @@ extension LiveSessionController {
             let lookAgain = refreshPicture || (hadPicture && result.canLookAgain && !executor.captureHeld)
             try await observeTarget(on: conn, target: target,
                                     allowWindowChange: result.verified && (action.kind == "minimize" || displayFocus),
-                                    after: action.id, capture: canCapture || lookAgain, frameSince: cutoff)
+                                    after: action.id, actionSession: sid, capture: canCapture || lookAgain, frameSince: cutoff)
             guard connection === conn, generation == actionGeneration, currentTurn === conversation,
                   authority === gate, gate?.activeRevision == revision,
                   !Task.isCancelled else { return await reconcile() }
