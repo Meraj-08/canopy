@@ -102,8 +102,11 @@ class DesktopDispatch:
         try:
             gesture = command["kind"] in REVIEWED_GESTURES
             general = self.general and command["kind"] in GENERAL_STEPS
+            # The Mac decides whether a restore has button consent or needs a
+            # 30-second inline review. Both use the same signed command shape.
+            undo = command["kind"] == "move_window" and command.get("args", {}).get("position") == "undo"
             # The native executor prompts inline before it may send any input.
-            async with asyncio.timeout(self.gesture_timeout if gesture or general else self.timeout):
+            async with asyncio.timeout(self.gesture_timeout if gesture or general or undo else self.timeout):
                 await self.send(event.to_json())
                 data = await result
         except TimeoutError:
@@ -190,6 +193,11 @@ class DesktopDispatch:
                     or not mail.proof_matches(op, evidence, keep)):
                 return {"ok": False, "status": "unverified", "reason": "Missing Mail review or readback",
                         "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
+        # A restore cannot use the legacy fallback that infers observation
+        # from success flags. WindowPlacement supplies explicit AX proof.
+        if undo and (certainty != DispatchCertainty.OBSERVED_EFFECT or data.get("retryable", False) is not False):
+            return {"ok": False, "status": "unverified", "reason": "Missing window restore confirmation",
+                    "dispatch_certainty": DispatchCertainty.POSSIBLY_SENT}
         if certainty == DispatchCertainty.DISPATCHED:
             changed = data.get("change_observed")
             if (not general or data.get("ok") is not True or data.get("verified") is not False

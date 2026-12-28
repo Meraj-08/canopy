@@ -191,13 +191,13 @@ public enum WindowPlacement {
 
     @MainActor static func apply(
         _ action: DesktopAction, to window: AXUIElement, bundle: String, history: WindowHistory,
-        authority: LiveExecutionAuthority
+        authority: LiveExecutionAuthority, restoreAuthorized: @MainActor () -> Bool = { false }
     ) async -> DesktopResult {
         guard let sessionID = action.permit?.sessionID, !sessionID.isEmpty else {
             return .refused("Window placement requires an active session.")
         }
         return await apply(action, to: window, bundle: bundle, history: history, authority: authority,
-                           sessionID: sessionID)
+                           sessionID: sessionID, restoreAuthorized: restoreAuthorized)
     }
 
     #if !SWIFT_PACKAGE
@@ -207,13 +207,13 @@ public enum WindowPlacement {
         authority: LiveExecutionAuthority, draftID: UUID
     ) async -> DesktopResult {
         await apply(action, to: window, bundle: "com.apple.TextEdit", history: history,
-                    authority: authority, sessionID: draftID.uuidString)
+                    authority: authority, sessionID: draftID.uuidString, restoreAuthorized: { true })
     }
     #endif
 
     @MainActor private static func apply(
         _ action: DesktopAction, to window: AXUIElement, bundle: String, history: WindowHistory,
-        authority: LiveExecutionAuthority, sessionID: String
+        authority: LiveExecutionAuthority, sessionID: String, restoreAuthorized: @MainActor () -> Bool
     ) async -> DesktopResult {
         guard matchesTarget(action, bundle: bundle), !Task.isCancelled, authority.isActive, history.begin() else {
             return .refused("Invalid or busy window target")
@@ -303,7 +303,9 @@ public enum WindowPlacement {
 
         // Shrink before moving, grow on the destination display. A single large
         // resize on a smaller source monitor may be silently clamped by AppKit.
-        guard setFrame(window, from: frame, to: destination, history: history, authority: authority) else {
+        guard setFrame(from: frame, to: destination, history: history,
+                       allowed: { !undo || restoreAuthorized() },
+                       write: { window.set($0, $1, authority: authority) }) else {
             let actual = !Task.isCancelled && authority.isActive ? AXTreeCrawler.frameAttribute(window) : nil
             return unverified("Window placement was interrupted or rejected.", actual: actual)
         }
@@ -329,8 +331,14 @@ public enum WindowPlacement {
                             return unverified("Restored window identity could not be verified.", actual: nil)
                         }
                         guard history.displaysUnchanged() else { return displayFailure }
-                        history.restored()
-                        return .success("AX original window position and size restored")
+                        #if !SWIFT_PACKAGE
+                        if action.permit == nil {
+                            history.restored()
+                            return .success("AX original window position and size restored")
+                        }
+                        #endif
+                        return history.verifyRestore(action, sessionID: sessionID, actual: actual,
+                                                     windowID: windowID, authority: authority)
                     }
                     if recordInverse(actual) {
                         return recordedPlacement(.success("AX position and size matched"), history: history)
@@ -365,16 +373,17 @@ public enum WindowPlacement {
         return history.displaysUnchanged()
     }
 
-    @MainActor private static func setFrame(_ window: AXUIElement, from old: CGRect, to target: CGRect,
-                                            history: WindowHistory, authority: LiveExecutionAuthority) -> Bool {
+    @MainActor static func setFrame(from old: CGRect, to target: CGRect, history: WindowHistory,
+                                    allowed: () -> Bool, write: (String, AXValue) -> Bool) -> Bool {
         applySteps(from: old, to: target, history: history) { step in
+            guard allowed() else { return false }
             switch step {
             case .resize(var size):
                 guard let sizeValue = AXValueCreate(.cgSize, &size),
-                      window.set(kAXSizeAttribute, sizeValue, authority: authority) else { return false }
+                      write(kAXSizeAttribute, sizeValue) else { return false }
             case .move(var origin):
                 guard let point = AXValueCreate(.cgPoint, &origin),
-                      window.set(kAXPositionAttribute, point, authority: authority) else { return false }
+                      write(kAXPositionAttribute, point) else { return false }
             }
             return true
         }

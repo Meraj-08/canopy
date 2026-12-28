@@ -19,7 +19,8 @@ class DesktopStateTests(unittest.IsolatedAsyncioTestCase):
         self.session.update_elements([])
 
     async def run_command(self, raw, evidence):
-        self.session.desktop.execute.return_value = dict(ok=True, status="verified", evidence=evidence)
+        self.session.desktop.execute.return_value = dict(
+            ok=True, status="verified", evidence=evidence, dispatch_certainty="observed_effect")
         return await self.session.process_command(parse_command(raw))
 
     async def test_only_verified_placement_can_be_undone(self):
