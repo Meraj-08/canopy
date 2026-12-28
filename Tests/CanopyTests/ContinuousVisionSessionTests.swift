@@ -428,16 +428,54 @@ struct ContinuousVisionSessionTests {
         }
     }
 
-    @Test(.enabled(if: python != nil), arguments: ["stable", "full", "quarter"])
+    @Test(.enabled(if: python != nil), arguments: ["stable", "full", "quarter", "confirmed"])
     func postActionChangeDeliversVerificationWithoutReusingStaleInput(_ mode: String) async throws {
-        try await withFixture(replies: ["ax_press #1"]) { f in
+        let followUp = mode == "full" || mode == "confirmed"
+        let replies = followUp ? ["ax_press #1", "ax_press #2", "ax_press #2"] : ["ax_press #1"]
+        try await withFixture(replies: replies) { f in
+            var commands = [DesktopAction]()
+            if followUp {
+                let scan = try #require(f.executor.syntheticWindow?.observation)
+                f.executor.syntheticWindow?.observation = DesktopObservation(bundleID: scan.bundleID,
+                    elements: scan.elements + [AXElementSnapshot(ref: 2, role: "AXButton", label: "Continue",
+                        frame: [51, 2, 30, 40])], scopeID: scan.scopeID)
+                f.beforeAction = { [unowned f] action in
+                    commands.append(action)
+                    if commands.count == 2 {
+                        #expect(f.session.inspectionOnly != nil && f.session.frameProbe == nil)
+                        #expect(f.executor.visualScopeID == nil && f.pressed.count == 1)
+                    }
+                    if commands.count == 3 {
+                        #expect(f.stream.hasFreshLocalPair && f.pressed.count == 1)
+                        #expect(f.session.frameProbe.map { Int($0.sequence) } == action.permit?.frameSeq)
+                    }
+                }
+            }
             f.duringPress = { [unowned f] in
-                do { try await f.show(mode == "stable" ? 20 : 200, streamCallback: false, quarterOnly: mode == "quarter") }
-                catch { Issue.record(error) }
+                guard f.pressed.count == 1 else { return }
+                do {
+                    try await f.show(mode == "stable" ? 20 : 200, streamCallback: false, quarterOnly: mode == "quarter")
+                    if mode == "confirmed" {
+                        for _ in 0..<2 {
+                            _ = try #require(try await f.stream.frame(since: Date().timeIntervalSince1970))
+                        }
+                    }
+                } catch { Issue.record(error) }
             }
             try await f.start()
             try await f.until("the changed window and action result arrive") {
-                try f.log().contains { $0.type == "action.result" } || !f.session.isRunning
+                try f.log().filter { $0.type == "action.result" }.count == (followUp ? 3 : 1) || !f.session.isRunning
+            }
+            if followUp {
+                let results = try f.log().filter { $0.type == "action.result" }
+                #expect(f.session.isRunning && f.stream.isStreaming, "\(f.session.statusLine)")
+                #expect(results.map(\.ok) == [true, false, true])
+                try #require(commands.count == 3)
+                #expect(f.pressed.map(\.id) == [commands[0].id, commands[2].id])
+                #expect(commands[1].id != commands[2].id)
+                #expect(try #require(commands[2].permit?.frameSeq) > #require(commands[1].permit?.frameSeq))
+                #expect(try f.pictures().count == 4)
+                return
             }
             let command = try #require(f.pressed.first?.id)
             let wire = try f.log()

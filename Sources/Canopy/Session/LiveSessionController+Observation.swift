@@ -393,6 +393,8 @@ extension LiveSessionController {
                     guard rawObservation.scanStatus != "complete" ||
                             freshness.status == .crossModalSkewExceeded ||
                             priorActionNotice ||
+                            (actionID != nil && freshness.status == .staleFrame &&
+                             freshness.invalidationReason == nil && stream.confirmedLocalChange(frame)) ||
                             (actionID != nil && freshness.invalidationReason == .staleGeneration) else {
                         retireTurnObservation()
                         frameProbe = nil

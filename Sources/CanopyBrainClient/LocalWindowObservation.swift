@@ -280,6 +280,29 @@ final class LocalWindowObservation {
         }
     }
 
+    /// Only the exact publication that confirmed a visual change can be
+    /// shown for post-action verification while below the reread floor.
+    func confirmedChange(sequence: UInt32) -> Bool {
+        guard paired, published?.sequence == sequence, lastResetReason == nil,
+              let decision = lastDecision, decision.freshness.frameIdentity?.frameSeq == sequence,
+              let change = decision.visualChange?.kind else { return false }
+        switch change {
+        case .localControlChange, .targetVisualShift, .unexpectedOverlayOrRegion, .largeSceneChange:
+            return true
+        case .unchanged, .transientAnimation:
+            return false
+        }
+    }
+
+    func retirePendingComparison(sequence: UInt32) -> Bool {
+        guard published?.sequence == sequence, pendingRead == nil, lastResetReason == nil,
+              lastDecision?.freshness.frameIdentity?.frameSeq == sequence,
+              lastDecision?.visualChange?.kind == .transientAnimation,
+              tracker.freshness(now: Self.now).invalidationReason == .staleGeneration else { return false }
+        discardEvidence(through: Self.now)
+        return true
+    }
+
     func isFresh(sequence: UInt32) -> Bool {
         guard paired, published?.sequence == sequence else { return false }
         let state = tracker.freshness(now: Self.now)

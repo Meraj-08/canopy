@@ -304,7 +304,11 @@ extension LiveSessionController {
         if superseded {
             // No input ran. The replacement observation below must start after
             // this rejected plan, with both a new picture and a new AX read.
-            if let actionProbe { windowStream?.retireSupersededPlan(actionProbe) }
+            if let actionProbe {
+                windowStream?.retireSupersededPlan(actionProbe)
+            } else if let recovery, let stream = windowStream, recovery.matches(stream) {
+                stream.retirePendingComparison(sequence: recovery.sequence)
+            }
             latestSelectedLocalFrame = nil
             result = .pictureChanged
         } else {

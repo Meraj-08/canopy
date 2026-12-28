@@ -1251,6 +1251,17 @@ package final class WindowFrameStream {
         latestRead = nil
     }
 
+    package func confirmedLocalChange(_ frame: CapturedObservationFrame) -> Bool {
+        isCurrent(frame) && !hasPendingLocalNotice && localObservation.confirmedChange(sequence: frame.seq)
+    }
+
+    /// The replacement must be captured after retirement and paired with its own AX read.
+    package func retirePendingComparison(sequence: UInt32) {
+        guard !hasPendingLocalNotice, consentIsCurrent,
+              localObservation.retirePendingComparison(sequence: sequence) else { return }
+        latestRead = nil
+    }
+
     package func retireSupersededPlan(_ probe: WindowPlanProbe) {
         guard owns(probe), hasPixelConflict(with: probe) else { return }
         latestRead = nil
