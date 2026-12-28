@@ -43,7 +43,7 @@ extension LiveSessionController {
     }
 
     func observeTarget(on conn: BrainConnection, target: DesktopTarget?, allowWindowChange: Bool = false,
-                               after actionID: String? = nil, voiceQuery: String? = nil,
+                               after actionID: String? = nil, actionSession: String? = nil, voiceQuery: String? = nil,
                                capture: Bool = true, frameSince: Double = 0, routed: Bool = false,
                                continuity: ContinuityScope.Observation = .ordinary,
                                recovering: InspectionIdentity? = nil, replacingExpired: Bool = false) async throws {
@@ -111,7 +111,8 @@ extension LiveSessionController {
         guard let target, pinnedBackground || allowWindowChange || foreground() == target,
               let rawObservation = executor.observe(mediaRequirement: mediaRequirement, matching: target,
                                                  allowWindowChange: allowWindowChange,
-                                                 adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false),
+                                                 adaptiveLesson: lesson.map { $0.workflow != .photoshop } ?? false,
+                                                 sessionID: actionSession, after: actionID),
               let observed = executor.observedTarget, pinnedBackground || foreground() == observed
         else {
             if let localRead { stream?.discardLocalAXRead(localRead) }

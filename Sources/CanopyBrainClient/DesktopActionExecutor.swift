@@ -129,7 +129,17 @@ public struct DesktopObservation: Sendable {
     /// Visible text and how complete it is. Off unless the user shares text.
     public let reading: ScreenReading
     /// Set only in general sessions. Untrusted text, never an input target.
-    public let selections: [AXSelection]
+    public private(set) var selections: [AXSelection]
+    // Kept separate from AX elements and approval state.
+    fileprivate(set) var documentBlankness: DocumentBlankness?
+
+    #if DEBUG
+    func withSyntheticBlankness(_ evidence: DocumentBlankness) -> Self {
+        var copy = self
+        copy.documentBlankness = evidence
+        return copy
+    }
+    #endif
 
     init(bundleID: String, elements: [AXElementSnapshot], scopeID: UUID = UUID(),
          scanStatus: String = AXScanStatus.complete.rawValue, layer: String? = nil,
@@ -144,8 +154,9 @@ public struct DesktopObservation: Sendable {
     }
 
     package func selecting(_ selections: [AXSelection]) -> Self {
-        Self(bundleID: bundleID, elements: elements, scopeID: scopeID, scanStatus: scanStatus,
-             layer: layer, reading: reading, selections: selections)
+        var copy = self
+        copy.selections = selections
+        return copy
     }
 
     package var selectionText: String {
@@ -217,7 +228,15 @@ public final class DesktopActionExecutor {
         isolatedBroker != nil && isolatedMail != nil ? "com.apple.mail" : nil
     }
     private var inputTargets: (grant: ExecutionBroker.Grant?, controls: [AXUIElement]) = (nil, [])
-    private var createdDocument: (window: AXUIElement, field: AXUIElement)?
+    private var documentOrigin: DocumentBlankness.Origin?
+    private typealias DocumentEditor = (window: AXUIElement, field: AXUIElement)
+    private var documentRefusal: DocumentBlankness.Pending<AXUIElement>?
+    private var createdDocument: DocumentEditor? {
+        didSet {
+            documentOrigin = nil
+            documentRefusal = nil
+        }
+    }
     /// The document this task made, for as long as every step in it could be read back.
     // An untitled editor has no durable file identity. Never restore its AX handles.
     private var untitledEdit: (window: AXUIElement, field: AXUIElement, id: UUID)?
@@ -1207,7 +1226,10 @@ public final class DesktopActionExecutor {
 
     public func observe(bundleID: String? = nil, mediaRequirement: MediaRequirement = .axSufficient,
                         matching expected: DesktopTarget? = nil, allowWindowChange: Bool = false,
-                        adaptiveLesson: Bool = false) -> DesktopObservation? {
+                        adaptiveLesson: Bool = false, sessionID: String? = nil,
+                        after commandID: String? = nil) -> DesktopObservation? {
+        // Even a failed or incomplete first scan consumes the opportunity.
+        let pendingDocument = DocumentBlankness.Pending.take(&documentRefusal)
         let previousMailWindow = window
         defer { refreshMailReview(previousWindow: previousMailWindow) }
         // Losing a visual binding normally retires every point. Only a complete
@@ -1507,13 +1529,22 @@ public final class DesktopActionExecutor {
         } else {
             selections = []
         }
-        let observation = DesktopObservation(bundleID: bundle, elements: visualHold ? [] : elements, scopeID: scopeID,
+        var observation = DesktopObservation(bundleID: bundle, elements: visualHold ? [] : elements, scopeID: scopeID,
                                              scanStatus: (visualHold ? AXScanStatus.unavailable : status).rawValue, layer: layerRole,
                                              reading: visualHold ? .off : reading, selections: selections)
         if !visualHold {
             lastObservation = DesktopObservation(bundleID: bundle, elements: controlsOnly, scopeID: scopeID,
                                                  scanStatus: status.rawValue, layer: layerRole)
             lastObservationScope = boundScope
+            if let pendingDocument, pendingDocument.refusal.matches(sessionID: sessionID, commandID: commandID),
+               let scan = documentScan(pendingDocument.refusal.before.origin, editor: pendingDocument.editor) {
+                observation.documentBlankness = pendingDocument.refusal.checked(in: scan) {
+                    NewDocumentAction.blankDocument(win, field: pendingDocument.editor.field, root: root,
+                                                    pid: target.processIdentifier)
+                        && observationCurrent(scan.binding) && authority?.activeRevision == scan.origin.revision
+                        && authority?.hasUnresolvedWrite == false && !Task.isCancelled
+                }
+            }
         }
         return observation
     }
@@ -2053,6 +2084,20 @@ public final class DesktopActionExecutor {
             snapshots[ref]?.focused == true && snapshots[ref]?.ambiguous != true
     }
 
+    private func documentScan(_ origin: DocumentBlankness.Origin, editor createdDocument: DocumentEditor) -> DocumentBlankness.Scan? {
+        guard let app, app.isActive, !app.isTerminated,
+              app.bundleIdentifier == "com.apple.TextEdit", !Task.isCancelled,
+              authority?.mode == .drive, authority?.activeRevision == origin.revision,
+              authority?.hasUnresolvedWrite == false, activeListTaskID == origin.localTaskID,
+              observationCurrent(binding), !hasSensitiveContent, activeLayer == nil,
+              scanStatus == .complete, scopeID == origin.scopeID,
+              let editor = lastObservation?.focusedEditor, editor.role == kAXTextAreaRole,
+              ownsFocusedEditor(createdDocument.field, in: createdDocument.window, ref: editor.ref),
+              let scope = boundScope, scope.pid == app.processIdentifier,
+              VerifiedTarget.resolve(scope)?.windowID == origin.windowID else { return nil }
+        return .init(origin: origin, binding: binding, generation: captureGeneration, fieldRef: editor.ref)
+    }
+
     private typealias EditLease = AXEditLease<AXUIElement>
     private var editLease: EditLease?
 
@@ -2115,12 +2160,27 @@ public final class DesktopActionExecutor {
     }
 
     public func approveReview(_ request: EditReview, mode: BrainExecutionMode) -> DesktopObservation? {
+        let prior = boundScope
         guard var lease = editLease, !lease.approved, request.mode == mode,
               request == lease.review, lease.identity == editorIdentity(request),
               let target = observedTarget, let fresh = observe(matching: target),
-              request.command.kind != "type" || fresh.focusedEditor?.ref == request.editorRef,
-              lease.approve(request, current: editorIdentity(request)) else { clearReview(); return nil }
-        _ = releaseCaptureHold()
+              request.command.kind != "type" || fresh.focusedEditor?.ref == request.editorRef
+        else { clearReview(); return nil }
+        // A held AX rescan intentionally drops the previous window number.
+        // Only a fresh, unique resolution may restore it for this review.
+        var resolved: WindowCaptureScope?
+        if request.command.args.expect == "new_document", let prior, prior.windowID != 0 {
+            guard let current = boundScope,
+                  let match = DocumentBlankness.restoredScope(prior: prior, resolved: VerifiedTarget.resolve(current))
+            else { clearReview(); return nil }
+            resolved = match
+            if documentOrigin?.matchesReview(prior: prior, resolved: match, scope: fresh.scopeID,
+                                             task: activeListTaskID, revision: authority?.activeRevision) != true {
+                documentOrigin = nil
+            }
+        }
+        guard lease.approve(request, current: editorIdentity(request)) else { clearReview(); return nil }
+        _ = releaseCaptureHold(freshScope: resolved)
         editLease = lease
         return fresh
     }
@@ -2454,6 +2514,7 @@ public final class DesktopActionExecutor {
 
     public func execute(_ action: DesktopAction, sessionID: String, mode: BrainExecutionMode,
                         grant: ExecutionBroker.Grant? = nil, localRequest: String? = nil) async -> DesktopResult {
+        documentRefusal = nil
         let isArchive = action.kind == "mail" && action.args.operation == "archive"
         if !isArchive { clearMailReview() }
         defer { if isArchive { clearMailReview() } }
@@ -2502,6 +2563,15 @@ public final class DesktopActionExecutor {
         } catch { return authority.endCommand(.refused("Missing or spent native grant")) }
         approvedActionID = nil
         manipulationDestination = nil
+        let task = activeListTaskID
+        var before: (editor: DocumentEditor, scan: DocumentBlankness.Scan, taskID: String, expires: ContinuousClock.Instant)?
+        if let origin = documentOrigin, origin.sessionID == sessionID,
+           action.args.expect == "new_document", let lease = editLease,
+           lease.approved, .now < lease.expires,
+           lease.review.matches(action, mode: mode, bundle: "com.apple.TextEdit"),
+           let createdDocument, let scan = documentScan(origin, editor: createdDocument), lease.review.editorRef == scan.fieldRef {
+            before = (createdDocument, scan, lease.review.taskID, lease.expires)
+        }
         let dispatched = await dispatch(action, sessionID: sessionID, mode: mode, repeated: repeated,
                                         askAboutTwin: askAboutTwin, authority: authority, requestedView: view, localRequest: localRequest)
         var result = authority.endCommand(dispatched)
@@ -2519,6 +2589,17 @@ public final class DesktopActionExecutor {
             windowHistory.invalidate()
         }
         result.approved = approvedActionID == action.id
+        if action.kind == "new_document", result.ok, result.verified, createdDocument != nil,
+           activeListTaskID == task, authority.activeRevision == revision,
+           let scope = boundScope, let resolved = VerifiedTarget.resolve(scope) {
+            documentOrigin = .init(sessionID: sessionID, localTaskID: task, revision: revision,
+                                   creationID: action.id, scopeID: scopeID, windowID: resolved.windowID)
+        } else if let before, activeListTaskID == task, authority.activeRevision == revision,
+                  before.scan.binding == binding,
+                  before.scan.generation == captureGeneration, !authority.hasUnresolvedWrite {
+            documentRefusal = .init(editor: before.editor, before: before.scan, taskID: before.taskID,
+                                    commandID: action.id, expires: before.expires, result: result)
+        }
         let destination = action.args.target.flatMap { DesktopAppLauncher.applications[$0.lowercased()] }
         broker.returned(grant, result: result, verifiedAppTransition: action.kind == "open" &&
             sourceBundle != nil && destination != nil && sourceBundle != destination,
