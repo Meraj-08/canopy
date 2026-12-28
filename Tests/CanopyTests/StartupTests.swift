@@ -528,8 +528,16 @@ struct StartupTests {
             check(\.steady, true)
             check(\.limit, 4.5)
             check(\.language, .us)
-            check(\.externalTools, true)
-            #expect(mac.defaults.bool(forKey: ClaudeExternalAgentController.optInDefaultsKey))
+            if ClaudeExternalAgentController.available {
+                check(\.externalTools, true)
+                #expect(mac.defaults.bool(forKey: ClaudeExternalAgentController.optInDefaultsKey))
+            } else {
+                var attempted = run.settings.content
+                attempted.externalTools = true
+                run.settings.apply(attempted)
+                #expect(!run.settings.content.externalTools)
+                #expect(!mac.defaults.bool(forKey: ClaudeExternalAgentController.optInDefaultsKey))
+            }
             let other = TestMac()
             defer { other.erase() }
             #expect(!other.launch().settings.content.externalTools)

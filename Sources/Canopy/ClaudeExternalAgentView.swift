@@ -26,7 +26,15 @@ struct ClaudeExternalAgentView: View {
 
     var body: some View {
         ScrollView {
-            content
+            if ClaudeExternalAgentController.available {
+                content
+            } else {
+                VStack(spacing: 12) {
+                    Text("Claude Code handoff is disabled in this build.")
+                    Button("Done") { dismiss() }
+                }
+                .padding()
+            }
         }
         .frame(width: 680, height: 660)
         .task {
@@ -39,7 +47,7 @@ struct ClaudeExternalAgentView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Claude Code External Agent").font(.title2.bold())
-                    Text("Claude Code uses its own billing and permissions. Canopy’s spend cap applies only to Canopy.")
+                    Text("When signed in with your Claude plan, this session shares plan limits with your other Claude Code use. Canopy can’t check or limit extra usage if it’s turned on. Claude Code can use its own tools and permissions.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -67,16 +75,8 @@ struct ClaudeExternalAgentView: View {
                         statusRow("Claude CLI", value: controller.status?.claudeBinary.installed == true ? "Installed" : "Not found")
                         statusRow("claude-agent-acp", value: controller.status?.acpAdapter.installed == true ? "Installed" : "Not found")
                         statusRow("Native Sign-In", value: authSummary)
-                        Picker("Auth method", selection: $controller.selectedAuthMethod) {
-                            ForEach(ClaudeExternalAuthMethod.allCases) { method in
-                                Text(method.title).tag(method)
-                            }
-                        }
-                        .controlSize(.small)
-                        Button(controller.isLoggingIn ? "Waiting for official CLI sign-in…" : "Sign in via official Claude CLI") {
-                            Task { await controller.signIn(liveSession: liveSession) }
-                        }
-                        .disabled(!controller.canStartSession)
+                        Text("Sign in directly in Claude Code, then click Refresh here.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -124,7 +124,7 @@ struct ClaudeExternalAgentView: View {
                     Button("Hand off to Claude Code…") {
                         presentation.pendingHandoffPreview = handoffCandidate
                     }
-                    .disabled(!controller.optInEnabled || handoffCandidate == nil || controller.isStarting || controller.isLoggingIn || controller.isTurnRunning)
+                    .disabled(!controller.optInEnabled || handoffCandidate == nil || controller.isStarting || controller.isTurnRunning)
                 }
             }
 

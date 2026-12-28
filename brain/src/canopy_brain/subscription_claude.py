@@ -1,11 +1,8 @@
-"""Claude Code subscription adapter — fail-closed under Anthropic compliance policy.
+"""The built-in planner never uses Claude Code as a model proxy.
 
-Official Anthropic documentation explicitly prohibits third-party applications
-from offering ``claude.ai`` login or routing requests through consumer plan
-credentials (Free/Pro/Max OAuth). Personal sign-in is permitted only directly
-inside unmodified Claude Code; third-party apps must use the Anthropic API
-(``anthropic-api`` route with an API key) or an approved cloud provider unless
-Anthropic documents an authorized external subscription path.
+A user can sign in inside unmodified Claude Code. The separate agent path
+requires verified tool isolation and native authentication together. Offline
+qualification with a fake provider does not establish that combination.
 
 Official references verified:
 - https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use
@@ -65,9 +62,9 @@ OFFICIAL_DOCS: tuple[str, ...] = (
 
 UNSUPPORTED_CODE = "unsupported"
 UNSUPPORTED_DETAIL = (
-    "Claude Code consumer subscription sign-in and inference are prohibited for "
-    "third-party apps under Anthropic policy; use the anthropic-api route with "
-    "an API key instead."
+    "Canopy cannot verify Claude Code plan sign-in with only Canopy tools enabled. "
+    "Sign in directly in Claude Code for external handoff. The built-in planner "
+    "requires an explicit anthropic-api key."
 )
 
 _KNOWN_BIN_DIRS: tuple[str, ...] = (
@@ -235,7 +232,7 @@ def classify_error(
     ):
         return SubscriptionError(
             "auth_required",
-            "Sign in with a supported provider credential.",
+            "Sign in directly in Claude Code.",
         )
 
     if any(

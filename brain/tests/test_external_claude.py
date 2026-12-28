@@ -272,6 +272,51 @@ def _make_fake_acp_script(tmp: Path, *, behavior: str = "normal") -> tuple[Path,
 
 
 class ExternalClaudeTests(unittest.IsolatedAsyncioTestCase):
+    def test_handoff_does_not_inherit_plan_tokens_or_api_keys(self):
+        class Environment(dict):
+            def __getitem__(self, name):
+                if name != "PATH":
+                    raise AssertionError("Read credential " + name)
+                return super().__getitem__(name)
+
+        env = Environment(PATH="/bin", ANTHROPIC_API_KEY="fixture", ANTHROPIC_AUTH_TOKEN="fixture",
+                          ANTHROPIC_FUTURE_SECRET="fixture", AWS_SECRET_ACCESS_KEY="fixture",
+                          AWS_SESSION_TOKEN="fixture", AZURE_CLIENT_SECRET="fixture",
+                          ANTHROPIC_FOUNDRY_API_KEY="fixture", ANTHROPIC_CUSTOM_HEADERS="fixture",
+                          CLAUDE_CODE_API_KEY_HELPER="fixture", CLAUDE_CODE_OAUTH_TOKEN="fixture",
+                          CANOPY_MCP_TOKEN="fixture")
+        self.assertEqual(set(mod.build_external_agent_env(base_env=env)), {"PATH"})
+
+    def test_handoff_preserves_provider_selection_and_endpoints(self):
+        for settings in (
+            {"CLAUDE_CODE_USE_FOUNDRY": "1", "ANTHROPIC_FOUNDRY_RESOURCE": "fixture",
+             "ANTHROPIC_FOUNDRY_BASE_URL": "https://foundry.invalid"},
+            {"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "fixture"},
+            {"CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "us-east-1", "AWS_PROFILE": "fixture"},
+            {"ANTHROPIC_BASE_URL": "https://gateway.invalid"},
+            {"HTTP_PROXY": "http://proxy.invalid", "HTTPS_PROXY": "http://proxy.invalid:8080",
+             "NO_PROXY": "localhost,127.0.0.1"},
+            {"http_proxy": "http://proxy.invalid", "https_proxy": "http://proxy.invalid:8080",
+             "no_proxy": "localhost,127.0.0.1"},
+            {"NODE_EXTRA_CA_CERTS": "/tmp/extra.pem", "SSL_CERT_FILE": "/tmp/ca.pem",
+             "SSL_CERT_DIR": "/tmp/certs"},
+        ):
+            with self.subTest(settings=settings):
+                child = mod.build_external_agent_env(base_env=settings)
+                self.assertEqual({key: child[key] for key in settings}, settings)
+
+    async def test_proxy_credentials_block_launch_without_echoing_secrets(self):
+        runner = AsyncMock()
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            env = {name: "http://user:fixture-secret@proxy.invalid"}
+            with self.assertRaises(mod.ExternalClaudeError) as error:
+                mod.build_external_agent_env(base_env=env)
+            self.assertNotIn("fixture-secret", str(error.exception))
+            status = await mod.inspect_auth_status(claude_binary=sys.executable, env=env, command_runner=runner)
+            self.assertEqual(status.code, "proxy_credentials")
+            self.assertNotIn("fixture-secret", status.detail)
+        runner.assert_not_called()
+
     async def test_opt_in_disabled_by_default_blocks_login_and_acp_without_spawning(self):
         with (
             patch("asyncio.create_subprocess_exec") as mock_exec,

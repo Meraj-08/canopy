@@ -14,7 +14,14 @@ struct ClaudeExternalAgentControllerTests {
         #expect(!controller.optInEnabled)
         #expect(!controller.attachCanopyMCP)
         #expect(!controller.canStartSession)
-        #expect(controller.selectedAuthMethod == .claudeai)
+        #if !DEBUG && !CANOPY_ENABLE_CLAUDE_CODE
+        defaults.set(true, forKey: ClaudeExternalAgentController.optInDefaultsKey)
+        let restored = ClaudeExternalAgentController(defaults: defaults)
+        restored.setOptIn(true)
+        #expect(!restored.optInEnabled)
+        #expect(!restored.canStartSession)
+        return
+        #endif
 
         controller.setOptIn(true)
         #expect(controller.optInEnabled)
@@ -27,6 +34,7 @@ struct ClaudeExternalAgentControllerTests {
     }
 
     @Test func failedStartupLeavesHandoffAvailableForExplicitRetry() async throws {
+        guard ClaudeExternalAgentController.available else { return }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let launcher = root.appendingPathComponent(".venv/bin/python3")

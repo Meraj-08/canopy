@@ -34,6 +34,10 @@ class SubscriptionError(RuntimeError):
 
 
 def tools_unverified(route_id: str) -> SubscriptionError:
+    if route_id == "claude-code":
+        return SubscriptionError(
+            "tools_unverified", "Canopy cannot verify Claude Code plan sign-in with only Canopy tools enabled.",
+        )
     if route_id in {"codex-app-server", "codex-acp"}:
         return SubscriptionError("tools_unverified", "Canopy could not verify Codex on this Mac.")
     if route_id == "antigravity-acp":
