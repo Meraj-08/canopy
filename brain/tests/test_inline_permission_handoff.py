@@ -385,6 +385,11 @@ class InlinePermissionHandoffTests(GeneralActFixture):
                 ],
                 "ax_press #1",
             ),
+            (
+                "photo_access_with_buttons",
+                [button(1, "App would like to access your photos"), button(2, "Cancel")],
+                "ax_press #1",
+            ),
         ]
         for name, els, proposed in handoff_cases:
             with self.subTest(name=name):
@@ -395,29 +400,31 @@ class InlinePermissionHandoffTests(GeneralActFixture):
                 self.assertEqual(len(self.commands), 0, f"{name} dispatched {self.commands}")
                 self.assertIn("permission", task["summary"].lower())
 
-        # Ordinary Reply with "Riya would like to send you the draft" executes without false handoff.
-        self.setUp()
-        riya = [
-            button(1, "Reply", "AXButton"),
-            button(2, "Riya would like to send you the draft", "AXButton"),
-        ]
-        self._setup_window(riya)
-        self.s.active_app = "com.apple.mail"
-        task = await self.run_goal(
-            ["ax_press #1", 'say "done"'],
-            [(verified("Pressed"), riya, "com.apple.mail", 51)],
-            "Press Reply",
-        )
-        self.assertEqual([c["kind"] for c in self.commands], ["ax_press"])
-        self.assertEqual(task["status"], "handoff")
-        self.assertEqual(task["summary"], "done")
-
         # Open System Settings alone (without Deny/Don't Allow) does not false-trigger.
         self.setUp()
         settings_ok = [button(1, "Open System Settings", "AXButton"), button(2, "OK", "AXButton")]
         self._setup_window(settings_ok)
         self.assertFalse(permission_prompt_visible(self.s.elements))
         self.assertIsNone(user_handoff(self.s, "Open System Settings"))
+
+    async def test_mail_reply_with_ordinary_send_preview(self):
+        for item in ("draft", "photos.", "files."):
+            with self.subTest(item=item):
+                self.setUp()
+                riya = [
+                    button(1, "Reply", "AXButton"),
+                    button(2, f"Riya would like to send you the {item}", "AXButton"),
+                ]
+                self._setup_window(riya)
+                self.s.active_app = "com.apple.mail"
+                task = await self.run_goal(
+                    ["ax_press #1", 'say "done"'],
+                    [(verified("Pressed"), riya, "com.apple.mail", 51)],
+                    "Press Reply",
+                )
+                self.assertEqual([c["kind"] for c in self.commands], ["ax_press"])
+                self.assertEqual(task["status"], "handoff")
+                self.assertEqual(task["summary"], "done")
 
 
 if __name__ == "__main__":

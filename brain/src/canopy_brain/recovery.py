@@ -243,7 +243,8 @@ _SYSTEM_OBJECT = (
 _PERMISSION_SENTENCE = re.compile(
     r"(?:"
     r"\b(?:"
-    rf"would like to (?:control|access|record|use|send|read|write|find)\b.{{0,30}}?\b{_SYSTEM_OBJECT}\b|"
+    r"would like to send (?:you )?(?:push )?notifications?\b|"
+    rf"would like to (?:control|access|record|use|read|write|find)\b.{{0,30}}?\b{_SYSTEM_OBJECT}\b|"
     r"ask app not to track\b|"
     r"installer is trying to install (?:new )?software\b|"
     r"wants? to make changes\b.{0,40}\b(?:password|touch id|allow)\b|"
