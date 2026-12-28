@@ -351,3 +351,40 @@ extension ParagraphHandoffTests {
         #expect(draft.spokenRequest?.points == nil)
     }
 }
+
+extension ParagraphHandoffTests {
+    @MainActor @Test(arguments: ["com.apple.Notes", "com.apple.TextEdit"])
+    func formattingNoticeOnParagraphCopiesInOriginalLanguage(_ bundle: String) throws {
+        let target = try #require(DesktopTarget(pid: 120001, bundle: bundle,
+                                               window: AXUIElementCreateApplication(120001)))
+        let request = ActionConfirmation(app: "TextEdit", title: "Type?", detail: "Draft",
+                                         reason: "Review the selected paragraph.", text: "Synthetic text")
+        let ordinary = ParagraphHandoff.formattingNotice(for: "type", transfer: nil)
+        #expect(ordinary == nil)
+        let baseline = try #require(ApprovalCard.native(request, notice: ordinary))
+        let english = "Only the words are copied. Formatting stays in the original."
+        let source = ParagraphSource(target: target, name: "Source", text: "Synthetic text")
+        for (goal, expected) in [
+            ("Put this paragraph in a new document", english),
+            ("Put the selected text in a new document", english),
+            ("इस पैराग्राफ को नए दस्तावेज़ में डालो",
+             "सिर्फ़ सादा टेक्स्ट कॉपी होगा। फ़ॉर्मैटिंग मूल दस्तावेज़ में रहेगी।"),
+            ("Is paragraph ko naye document mein daalo",
+             "Sirf plain text copy hoga. Formatting original document mein rahegi.")
+        ] {
+            let handoff = ParagraphHandoff(source: source, request: goal)
+            let notice = ParagraphHandoff.formattingNotice(for: "type", transfer: handoff)
+            let card = try #require(ApprovalCard.native(request, notice: notice))
+            #expect(card.warnings == baseline.warnings + [expected])
+            #expect(card.details == baseline.details)
+            #expect(card.situation == baseline.situation)
+            for kind in ["open", "new_document", "menu", "press"] {
+                #expect(ParagraphHandoff.formattingNotice(for: kind, transfer: handoff) == nil)
+            }
+        }
+
+        let swap = ParagraphHandoff(source: ParagraphSource(target: target, name: "Source", text: "Two\nOne",
+            reorder: NSRange(location: 0, length: 7)), request: "Move paragraph up")
+        #expect(ParagraphHandoff.formattingNotice(for: "type", transfer: swap) == nil)
+    }
+}

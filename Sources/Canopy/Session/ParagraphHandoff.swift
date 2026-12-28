@@ -23,22 +23,36 @@ enum ParagraphIntent: Equatable {
         }
     }()
 
+    private static let newDocumentPhrases: [(PipWatchLanguage, [String])] = [
+        (.english, ["take this paragraph and put it in a new document", "put this paragraph in a new document",
+                    "copy this paragraph to a new document"]),
+        (.hindi, ["इस पैराग्राफ को नए दस्तावेज़ में डालो", "इस पैराग्राफ को नए डॉक्यूमेंट में डालो",
+                  "इस पैराग्राफ को एक नए दस्तावेज़ में डाल दो", "इसे नए दस्तावेज़ में डालो"]),
+        (.hinglish, ["is paragraph ko naye document mein daalo", "is paragraph ko new document mein daal do",
+                     "ye paragraph new document me daal do"])
+    ]
+
+    private static func words(_ request: String) -> String? {
+        CommandIntentParser.normalizeText(request, maxUTF8Length: 200, rejectEdgeNewlines: true)?
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".!।"))
+    }
+
+    static func newDocumentLanguage(_ request: String) -> PipWatchLanguage? {
+        guard let words = words(request) else { return nil }
+        return newDocumentPhrases.first { $0.1.contains(words) }?.0
+    }
+
     init?(_ request: String) {
-        guard let normalized = CommandIntentParser.normalizeText(request, maxUTF8Length: 200,
-                                                                 rejectEdgeNewlines: true) else { return nil }
-        let words = normalized.trimmingCharacters(in: CharacterSet(charactersIn: ".!।"))
+        guard let words = Self.words(request) else { return nil }
         if let phrase = Self.documentPhrases.first(where: { $0.text == words }) {
             self = phrase.intent
             return
         }
-        switch words {
-        case "take this paragraph and put it in a new document", "put this paragraph in a new document",
-             "copy this paragraph to a new document",
-             "इस पैराग्राफ को नए दस्तावेज़ में डालो", "इस पैराग्राफ को नए डॉक्यूमेंट में डालो",
-             "इस पैराग्राफ को एक नए दस्तावेज़ में डाल दो", "इसे नए दस्तावेज़ में डालो",
-             "is paragraph ko naye document mein daalo", "is paragraph ko new document mein daal do",
-             "ye paragraph new document me daal do":
+        if Self.newDocumentPhrases.contains(where: { $0.1.contains(words) }) {
             self = .new
+            return
+        }
+        switch words {
         case "put the selected text in a new document":
             self = .selected
         case "move paragraph up", "move the paragraph up", "move the paragraph", "move paragraph",
@@ -96,6 +110,14 @@ final class ParagraphHandoff {
     func plan(new: Bool) {
         reference = "canopy-selection-" + String((0..<24).map { _ in "abcdefghijklmnopqrstuvwxyz".randomElement()! })
         remaining = new ? ["open", "new_document", "type"] : ["type"]
+    }
+
+    static func formattingNotice(for kind: String, transfer: ParagraphHandoff?) -> String? {
+        guard kind == "type", let transfer, transfer.source.reorder == nil else { return nil }
+        let language = ParagraphIntent.newDocumentLanguage(transfer.transfer.original) ?? .english
+        return language.choose("Only the words are copied. Formatting stays in the original.",
+                               "सिर्फ़ सादा टेक्स्ट कॉपी होगा। फ़ॉर्मैटिंग मूल दस्तावेज़ में रहेगी।",
+                               "Sirf plain text copy hoga. Formatting original document mein rahegi.")
     }
 
     var wireRequest: String {

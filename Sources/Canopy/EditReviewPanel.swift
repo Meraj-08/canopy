@@ -144,9 +144,10 @@ final class EditReviewPanel {
         return answer == true && current() && !Task.isCancelled
     }
 
-    func confirmAction(_ request: ActionConfirmation, pointer: @MainActor (Int?) -> any ApprovalWait,
+    func confirmAction(_ request: ActionConfirmation, notice: String? = nil,
+                       pointer: @MainActor (Int?) -> any ApprovalWait,
                        current: @MainActor () -> Bool) async -> Bool {
-        guard canPresentAction, current(), let card = ApprovalCard.native(request) else { return false }
+        guard canPresentAction, current(), let card = ApprovalCard.native(request, notice: notice) else { return false }
         let outline = request.mark.flatMap(outlineControl)
         guard request.mark == nil || outline != nil else { return false }
         defer { outline?.orderOut(nil); outlineID = nil }

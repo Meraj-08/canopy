@@ -801,7 +801,8 @@ extension InterruptRedirectTests {
 }
 
 extension InterruptRedirectTests {
-    @Test func reviewedPointThroughTwoSpokenRedirects() async throws {
+    @Test(arguments: [false, true])
+    func reviewedParagraphThroughTwoSpokenRedirects(_ selectionOnly: Bool) async throws {
         let source = try #require(DesktopTarget(pid: 120001, bundle: "com.apple.Notes",
                                                 window: AXUIElementCreateApplication(120001)))
         let old = document(120002, "Old")
@@ -816,13 +817,14 @@ extension InterruptRedirectTests {
                 $0.confirmations = true
                 $0.localOnly = true
             })
-            let goal = "Put this paragraph in a new document"
+            let goal = selectionOnly ? "Put the selected text in a new document" : "Put this paragraph in a new document"
             let point = VoicePointer(point: CGPoint(x: 12, y: 18), display: 1, window: 8, pid: source.pid)
             var take = VoiceTake(id: UUID(), baseline: point, at: 0)
             take.sample(point, at: 0.08)
             take.revise(goal, origin: 0, segments: [.init(text: goal, start: 0.02, end: 0.10)])
-            session.captureParagraph = { target, cue, selectionOnly in
-                guard !selectionOnly, target == source, cue?.point == point.point else { return nil }
+            session.captureParagraph = { target, cue, requiresSelection in
+                guard requiresSelection == selectionOnly, target == source,
+                      selectionOnly ? cue == nil : cue?.point == point.point else { return nil }
                 return ParagraphSource(target: source, name: "Notes", text: "Open Mail", isCurrent: { true })
             }
             session.draft.reviewShortcut(goal, take: take)
@@ -831,6 +833,7 @@ extension InterruptRedirectTests {
             session.generation += 1
             session.paragraphCaret = { _ in NSRange(location: 0, length: 0) }
             var move = try #require(session.paragraph)
+            let notice = try #require(ParagraphHandoff.formattingNotice(for: "type", transfer: move))
             #expect(move.remaining == ["open", "new_document", "type"])
             move.destination = old
             for (index, destination) in [other, third].enumerated() {
@@ -864,6 +867,7 @@ extension InterruptRedirectTests {
                 session.generation += 1
                 let next = try #require(session.paragraph)
                 #expect(next.destination == destination && next.remaining == ["type"])
+                #expect(ParagraphHandoff.formattingNotice(for: "type", transfer: next) == notice)
                 #expect(next.reference != move.reference && !next.wireRequest.contains(next.source.text))
                 #expect(!move.transfer.ready && !gate.commitWrite())
                 #expect(session.heldParagraph == nil && session.resumeLiveMicrophone)
