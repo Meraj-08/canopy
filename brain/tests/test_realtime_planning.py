@@ -11,6 +11,7 @@ import httpx
 
 from test_continuous_vision import APP, CAPABILITIES, TOKEN, jpeg
 from test_live_view import LIVE, PLANNER, LiveFixture, asked, shown
+from canopy_brain.capture.vision import MAX_REPLANS
 from canopy_brain.protocol import AXElement, Envelope, make_owner_proof
 from canopy_brain.providers import parse_provider_spec
 from canopy_brain.realtime import live
@@ -103,6 +104,28 @@ class OnlinePictureRetry(PlanningFixture):
         self.assertEqual(self.attempts, [jpeg("start"), jpeg("newer")])
         self.assertEqual([r.status for r in self.session.budget.reservations[-2:]], ["released", "settled"])
         self.assertFalse(self.actions())
+
+    async def test_continuously_changing_picture_exhausts_replans_without_acting(self):
+        await self.connect(CAPABILITIES)
+        attempts = []
+
+        async def handle(request):
+            seq = len(attempts) + 1
+            attempts.append(seq)
+            if seq <= MAX_REPLANS + 1:
+                self.later_frame(seq + 1, f"changed-{seq}", seq)
+                await self.settle(lambda: self.session.latest_frame_seq == seq + 1)
+            raise httpx.ConnectError("offline", request=request)
+
+        self.session.router.adapters[0].transport = httpx.MockTransport(handle)
+        self.observe(1, "start")
+        self.submit("input.text.append", text="Press Next")
+        result = await self.result()
+        self.assertEqual(result["status"], "stale")
+        self.assertEqual(len(attempts), MAX_REPLANS + 1)
+        self.assertEqual([r.status for r in self.session.budget.reservations], ["released"] * (MAX_REPLANS + 1))
+        self.assertFalse(self.actions())
+        self.assertIn("kept changing", result["summary"])
 
     async def test_online_retry_replans_with_current_picture(self):
         await self._start_retry()

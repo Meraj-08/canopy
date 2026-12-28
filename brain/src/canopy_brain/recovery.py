@@ -1666,7 +1666,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     if session.stopped or task.status == "stopped":
                         return finish("stopped", "Stopped")
                     if (turn.picture_scope_current and turn.picture_scope_current()
-                            and session.vision.revision != picture and replans < MAX_REPLANS):
+                            and session.vision.revision != picture):
+                        if replans >= MAX_REPLANS:
+                            return finish("stale", MOVING_WINDOW)
                         replans += 1
                         record_plan_attempt("stale")
                         continue
