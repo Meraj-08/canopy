@@ -203,6 +203,10 @@ def _prefix(run: Run, rows: tuple[Receipt, ...]) -> bool:
     return True
 
 
+class _OpenTransaction(Exception):
+    """The journal cannot admit an inspection until the transaction ends."""
+
+
 def _journal_gap(run: Run, rows: tuple[Receipt, ...]) -> Outcome | None:
     # Conservative prototype for a dedicated synthetic journal. No recent()
     # limit, timestamp ordering, goal-text join or inference from pending alone.
@@ -210,7 +214,7 @@ def _journal_gap(run: Run, rows: tuple[Receipt, ...]) -> Outcome | None:
     try:
         with journal._lock:
             if journal._conn.in_transaction:
-                return Outcome.UNKNOWN
+                raise _OpenTransaction
             if type(run.generation) is not int or journal.generation != run.generation:
                 return Outcome.UNKNOWN
             records = journal._records("1", ())
@@ -326,9 +330,18 @@ class PauseOwner:
         # Never hold the run lock across journal reads. Stop and Wait must
         # be able to supersede an inspection, even if the next pause is used.
         result = Outcome.UNKNOWN
+        deferred = False
         if type(self._run) is Run and type(snapshot) is Snapshot and snapshot.pause is pause:
-            result = _inspect(snapshot)
+            try:
+                result = _inspect(snapshot)
+            except _OpenTransaction:
+                deferred = True
         with state.lock:
             if state.stopped:
                 return Outcome.STOP
-            return result if state.pause is pause else Outcome.STALE
+            if state.pause is not pause:
+                return Outcome.STALE
+            if deferred:
+                # No journal evidence was read. Require another explicit Continue.
+                state.consumed = False
+            return result

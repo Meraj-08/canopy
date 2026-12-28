@@ -414,7 +414,18 @@ class SnapshotTests(unittest.TestCase):
             self.assertTrue(db.in_transaction)
         finally:
             db.rollback()
+        self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.UNSETTLED)
         self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.STALE)
-        self.assertEqual(self.decide(), Outcome.UNSETTLED)
         self.assertTrue(self.db.reconcile(key, Status.NOT_SENT))
         self.assertEqual(self.decide(), Outcome.RECHECK)
+
+    def test_continue_after_committed_settlement_still_one_use(self):
+        key = self.write("late", Status.UNCERTAIN, "mail")
+        shot = self.capture()
+        db = self.db._conn
+        with db:
+            db.execute("BEGIN")
+            db.execute("UPDATE action_journal SET status='not_sent' WHERE action_id=?", (key,))
+            self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.UNKNOWN)
+        self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.RECHECK)
+        self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.STALE)
