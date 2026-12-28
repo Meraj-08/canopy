@@ -56,7 +56,8 @@ struct ContinuousVisionSessionTests {
             let target = try #require(DesktopTarget(pid: pid, bundle: "com.example.app",
                                                     window: AXUIElementCreateApplication(pid)))
             self.target = target
-            session = LiveSessionController(defaults: defaults, foreground: { target })
+            let broker = try ExecutionBroker(directory: folder.appending(path: "broker"))
+            session = LiveSessionController(defaults: defaults, foreground: { target }, isolatedWriter: broker)
             let scope = WindowCaptureScope(pid: pid, bundle: target.bundle, windowID: 15, bounds: bounds, display: display)
 
             let gate = LiveExecutionAuthority(mode: .drive)
@@ -66,7 +67,7 @@ struct ContinuousVisionSessionTests {
             // Limited Drive. General Drive needs the real input monitor.
             try await connection.connect(mode: .drive, driveConsent: true, reportTaskStarts: true,
                                          screenAuthorized: true, localOnly: false, integrationMode: .canopyUsesPlanner,
-                                         trackReservations: reservations || live, liveView: live)
+                                         trackReservations: reservations || live, liveView: live, historyControls: true)
             executor = DesktopActionExecutor(ownerToken: token, authority: gate)
             executor.syntheticWindow = .init(target: target, scope: scope, observation: DesktopObservation(
                 bundleID: target.bundle, elements: [
@@ -79,7 +80,6 @@ struct ContinuousVisionSessionTests {
             session.activeMode = .drive
             let consented = session.preferences.update { $0.driveConsent = true }
             try #require(consented)
-            let broker = try ExecutionBroker(directory: folder.appending(path: "broker"))
             guard case .accepted(let grant) = try broker.admit(caller: "test", request: "1", body: "goal") else {
                 throw ExecutionBroker.Failure.unavailable
             }
@@ -126,7 +126,9 @@ struct ContinuousVisionSessionTests {
             try await session.observeTarget(on: connection, target: target)
             #expect(session.visionPump == nil)
             try await connection.sendTextRequest("Press Show Sidebar when the export has finished")
-            let events = await connection.eventStream(immediate: { [weak session] event in
+            let events = await connection.eventStream(onHistory: { [weak session] notice in
+                if session?.connection === connection { session?.receiveHistoryCheck(notice) }
+            }, immediate: { [weak session] event in
                 await session?.receiveDuringAction(event, on: connection)
             })
             session.eventLoopTask = Task { [weak self, weak session] in
@@ -205,8 +207,6 @@ struct ContinuousVisionSessionTests {
         func end() async {
             if let problem { Issue.record(problem) }
             let connection = session.connection
-            // This grant belongs to the fixture's broker, not to the app's.
-            session.grant = nil
             session.emergencyStop()
             await connection?.stopAndDisconnect()
             defaults.removePersistentDomain(forName: domain)
@@ -426,8 +426,6 @@ struct ContinuousVisionSessionTests {
             try await fixture.until("the window is observed again") { fixture.session.visionPump != nil }
             let stale = try #require(signed)
             #expect(fixture.session.isRunning && fixture.pressed.isEmpty)
-            // Stopping with a grant would open the app's own writer lock. The reason shows which check refused.
-            fixture.session.grant = nil
             await fixture.session.handleServerEvent(.execute(stale))
             #expect(fixture.session.statusLine.contains("Action does not match the shared frame"))
             #expect(fixture.pressed.isEmpty && !fixture.session.isRunning)
@@ -469,7 +467,6 @@ struct ContinuousVisionSessionTests {
             #expect(try fixture.pictures().count == 1)
             try await fixture.show(120, streamCallback: false)
             try await fixture.until("the changed still drives the press") { release != nil }
-            fixture.session.grant = nil
             let gate = try #require(fixture.session.authority)
             try await fixture.show(230, streamCallback: false)
             try await fixture.until("action feedback pauses the writer") { gate.isRevoked }
@@ -498,8 +495,6 @@ struct ContinuousVisionSessionTests {
             try await fixture.until("the signed press is in progress") { release != nil }
             let gate = try #require(fixture.session.authority)
             let action = try #require(fixture.pressed.first)
-            // The test uses an isolated broker. Stop must not touch the app's writer lock.
-            fixture.session.grant = nil
             try await Task.sleep(for: VisionFramePump.interval)
             try await fixture.show(230)
             try await fixture.until("the socket revokes the writer") { gate.isRevoked }
@@ -551,7 +546,6 @@ struct ContinuousVisionSessionTests {
             #expect(try !fixture.log().contains { $0.type == "action.result" })
 
             // A correction is never answered. It pauses the task, as without a live view.
-            session.grant = nil
             #expect(session.submitCommand("Actually, use the second one", mode: .drive, notes: nil))
             #expect(session.correctionPhase == .draining && session.pendingCorrection == "Actually, use the second one")
             release?.resume()
@@ -575,14 +569,28 @@ struct ContinuousVisionSessionTests {
             try await fixture.until("the question arrives") { try fixture.log().contains { $0.said != nil } }
             let question = try #require(session.taskView.liveAnswer)
             #expect(!question.finished)
-            session.grant = nil
+            let connection = try #require(session.connection)
+            let gate = try #require(session.authority)
+            try #require(gate.hasUnresolvedWrite)
             if byTurningItOff { session.setLiveView(false) } else { session.emergencyStop() }
-            #expect(!session.isRunning && session.connection == nil && session.taskView.liveAnswer == nil)
+            #expect(!session.isRunning && session.taskView.liveAnswer == nil)
+            #expect(gate.isRevoked && session.authority == nil && session.visionPump == nil)
+            #expect(!session.liveViewUse.connected && session.executor == nil)
+            #expect(session.connection === connection && connection.isHistoryOnly)
+            await #expect(throws: CancellationError.self) {
+                try await connection.sendLiveQuestion("Still there?", id: UUID().uuidString)
+            }
+            await #expect(throws: CancellationError.self) {
+                try await connection.sendScreenFrame(jpeg: Data(), seq: 99)
+            }
             session.receiveLiveReply(LiveReply(id: question.id, text: "Late", status: .answered))
             #expect(session.taskView.liveAnswer == nil && fixture.pressed.count == 1)
             release?.resume()
             release = nil
             try await fixture.until("the press unwinds") { fixture.pressReturned }
+            #expect(session.taskView.liveAnswer == nil && !gate.commitWrite())
+            session.emergencyStop()
+            #expect(session.connection == nil && session.historyCheck == nil)
         }
     }
 
