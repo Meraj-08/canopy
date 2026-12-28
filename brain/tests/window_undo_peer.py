@@ -76,21 +76,25 @@ async def main(outcome):
                 case.assert_unresolved(action.data["cmd_id"])
                 status = "uncertain"
             else:
-                wrong = last and outcome == "wrongProof"
+                wrong = outcome == "firstRejected" or (last and outcome == "wrongProof")
                 await forward("ax.elements")
                 await forward("action.result", change_proof=wrong)
                 status = (await case.read("task.updated")).data["task"]["status"]
                 await case.read("budget.update")
                 rejected = wrong or (last and outcome == "missingWindow")
                 assert status == ("unverified" if rejected else "verified"), status
-                assert case.session.undo_stack == ([] if last else [older])
+                assert case.session.undo_stack == ([] if last or rejected else [older])
                 if rejected:
                     case.assert_unresolved(action.data["cmd_id"])
             expected = ["verified"] * 3
-            if last:
+            if outcome == "firstRejected":
+                expected[0] = "uncertain"
+            elif last:
                 expected.insert(0, "verified" if outcome == "complete" else "uncertain")
             assert [row.status.value for row in case.journal.recent()] == expected
             await ws.send(json.dumps(dict(type="status", session=case.sid, data=dict(text=status))))
+            if outcome in ("firstRejected", "genericCompletion"):
+                break
         await ws.wait_closed()
 
     async with websockets.serve(bridge, "127.0.0.1", 0) as server:

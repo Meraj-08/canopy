@@ -399,6 +399,7 @@ extension LiveSessionController {
                 handoffTarget = observedBundle ?? handoffTarget
             }
             let unresolved = currentTurn?.uncertain == true || authority?.hasUnresolvedWrite == true
+            executor?.finishWindowRestore(grant: grant, status: unresolved ? nil : status)
             let outcome: ConversationEntry.Status = status == "stopped" && summary == "Interrupted"
                 ? .interrupted : status == "no_model" ? .blocked : ConversationTurn.status(status)
             if !["completed", "preview", "response"].contains(status) {

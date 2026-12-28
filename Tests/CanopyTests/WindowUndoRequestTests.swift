@@ -9,7 +9,7 @@ import Testing
 @MainActor @Suite(.serialized)
 struct WindowUndoRequestTests {
     nonisolated private static let python = ProcessInfo.processInfo.environment["CANOPY_TEST_BRAIN_PYTHON"]
-    enum Outcome: String, CaseIterable { case complete, wrongProof, missingWindow, stop }
+    enum Outcome: String, CaseIterable { case complete, firstRejected, genericCompletion, wrongProof, missingWindow, stop }
 
     @Test(.enabled(if: python != nil, "Requires CANOPY_TEST_BRAIN_PYTHON with Brain dependencies"),
           arguments: Outcome.allCases)
@@ -133,6 +133,17 @@ struct WindowUndoRequestTests {
             }
             guard case .statusUpdate(let status) = await events.next() else {
                 Issue.record("Missing Brain settlement")
+                return
+            }
+            if outcome == .firstRejected || outcome == .genericCompletion {
+                try #require(status == (outcome == .firstRejected ? "unverified" : "verified"))
+                let reported = outcome == .genericCompletion ? "completed" : status
+                await session.handleServerEvent(.taskUpdated(status: reported, summary: "Check the window"))
+                #expect(!session.canRequestUndo && !session.taskView.canUndo)
+                session.requestUndo()
+                #expect(session.grant == nil)
+                #expect(writes == [newer] && !history.hasRecordedPlacement)
+                await conn.stopAndDisconnect()
                 return
             }
             if origin == older && outcome != .complete {
