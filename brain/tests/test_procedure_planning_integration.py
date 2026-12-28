@@ -21,10 +21,14 @@ Real boundary vs. missing bridge on merged main (81cdde5e2):
        retains _active=True if copied prior to Consent.revoke(), and Event.sensitive
        is a fixture-supplied boolean flag rather than a secret scanner.
   2. REAL PLANNING & CAPABILITY CHECKS WHERE SUPPORTED (merged main APIs):
-     - capability_registry exposes strictly 9 core capabilities (open, inspect,
-       focus, type, ax_set, maximize, scroll, new_document, verify) and refuses
-       mail, canvas, click, menu, select, ax_press, export, move_window,
-       procedure.*, and all 6 Wave 5 actions.
+     - capability_registry includes the core capabilities (open, inspect, focus,
+       type, ax_set, maximize, scroll, new_document, verify) while refusing
+       mail, canvas, click, menu, select, ax_press, export, procedure.*, and
+       all 6 Wave 5 actions (exact full-catalog membership tests belong to
+       capability_registry's owner).
+     - move_window refuses whenever required observation/evidence, known-app
+       scope, or authorization is missing, on both current main and the W1
+       registry expansion.
      - An unsupported step anywhere (including the middle) refuses the WHOLE plan;
        it is never skipped or swapped for open/type.
      - Descriptor.alternatives are candidate contracts for a new plan only, never
@@ -63,7 +67,7 @@ from uuid import UUID
 _TESTS_DIR = Path(__file__).resolve().parent
 _SRC_DIR = _TESTS_DIR.parent / "src"
 if str(_SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(_SRC_DIR))
+    sys.path.append(str(_SRC_DIR))
 
 from canopy_brain import (
     capability_registry,
@@ -141,7 +145,7 @@ PROCEDURE_PLANNING_GAPS: dict[str, str] = {
     "unsupported_csv_chart_pdf_native_ops": (
         "GAP: No native or registry capability covers CSV downloads, Numbers import, "
         "chart creation, PDF export, mail, canvas, click, menu, select, ax_press, "
-        "move_window, or procedure.*; new_document is restricted to TextEdit."
+        "or procedure.*; new_document is restricted to TextEdit."
     ),
     "wave5_approval_no_expiry_and_consent_copy_limit": (
         "LIMIT (#312): Proposal.approve() sets _approved=True with no expiry, so "
@@ -155,14 +159,17 @@ PROCEDURE_PLANNING_GAPS: dict[str, str] = {
     ),
 }
 
-EXPECTED_REGISTERED_CAPABILITIES = frozenset({
+# Required core capabilities exercised by these integration boundary tests.
+# Exact full-catalog membership assertions belong to capability_registry's test suite.
+REQUIRED_CORE_CAPABILITIES = frozenset({
     "open", "inspect", "focus", "type", "ax_set",
     "maximize", "scroll", "new_document", "verify",
 })
 
-REFUSED_NON_REGISTRY_CAPABILITIES = (
+# Genuinely unsupported / forbidden operations that must never appear in the registry.
+FORBIDDEN_NON_REGISTRY_CAPABILITIES = (
     "mail", "canvas", "click", "menu", "select", "ax_press",
-    "export", "move_window", "procedure.run", "procedure.execute",
+    "export", "procedure.run", "procedure.execute",
     "procedure.weekly_report", *(a.value for a in Action),
 )
 
@@ -211,7 +218,7 @@ def _imported_modules(path: Path) -> set[str]:
 
 
 class TestExactBridgeAbsenceAndRefusedCapabilities(unittest.TestCase):
-    """Pin the real boundary: zero production bridge, 9 capabilities only, no invented support."""
+    """Pin the real boundary: zero production bridge, required core capabilities, no invented support."""
 
     def test_no_production_bridge_or_server_client_import_in_offline_modules(self):
         # Wave 5 procedure_proposal (#312) has zero internal canopy_brain imports.
@@ -252,13 +259,14 @@ class TestExactBridgeAbsenceAndRefusedCapabilities(unittest.TestCase):
                     f"Unexpected procedure_proposal reference in {filename}",
                 )
 
-    def test_registry_has_9_capabilities_and_refuses_all_off_registry_and_wave5_actions(self):
-        self.assertEqual({d.capability.value for d in discover()}, EXPECTED_REGISTERED_CAPABILITIES)
-        self.assertEqual(len(discover()), 9)
+    def test_registry_has_required_capabilities_and_refuses_forbidden_and_wave5_actions(self):
+        registered = {d.capability.value for d in discover()}
+        self.assertTrue(REQUIRED_CORE_CAPABILITIES.issubset(registered))
+        self.assertTrue(registered.isdisjoint(FORBIDDEN_NON_REGISTRY_CAPABILITIES))
 
-        for cap in REFUSED_NON_REGISTRY_CAPABILITIES:
+        for cap in FORBIDDEN_NON_REGISTRY_CAPABILITIES:
             with self.subTest(capability=cap):
-                self.assertNotIn(cap, EXPECTED_REGISTERED_CAPABILITIES)
+                self.assertNotIn(cap, registered)
                 with self.assertRaises(InvalidPlan):
                     describe(cap)
                 with self.assertRaises(InvalidPlan):
@@ -279,11 +287,73 @@ class TestExactBridgeAbsenceAndRefusedCapabilities(unittest.TestCase):
                 with self.assertRaises(CommandParseError):
                     parse_command(action.value)
 
+    def test_move_window_refuses_when_evidence_scope_or_authorization_is_missing(self):
+        # Holds on both current main (unregistered) and W1 expansion (requires active_app +
+        # observed_window, valid known app, no forged authority fields, and real readback).
+        # 1. Missing active_app / observed_window evidence or missing/invalid params refuses.
+        for bad_steps in (
+            [{"cmd_id": "m1", "capability": "move_window", "parameters": {"app": "Safari", "position": "left"}, "depends_on": []}],
+            [
+                {"cmd_id": "m1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
+                {"cmd_id": "m2", "capability": "move_window", "parameters": {"app": "Safari", "position": "left"}, "depends_on": ["m1"]},
+            ],
+            [
+                {"cmd_id": "m1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
+                {"cmd_id": "m2", "capability": "inspect", "parameters": {"app": "Safari"}, "depends_on": ["m1"]},
+                {"cmd_id": "m3", "capability": "move_window", "parameters": {"app": "Numbers", "position": "left"}, "depends_on": ["m2"]},
+            ],
+            [
+                {"cmd_id": "m1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
+                {"cmd_id": "m2", "capability": "inspect", "parameters": {"app": "Safari"}, "depends_on": ["m1"]},
+                {"cmd_id": "m3", "capability": "move_window", "parameters": {"app": "Dashboard", "position": "left"}, "depends_on": ["m2"]},
+            ],
+            [
+                {"cmd_id": "m1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
+                {"cmd_id": "m2", "capability": "inspect", "parameters": {"app": "Safari"}, "depends_on": ["m1"]},
+                {
+                    "cmd_id": "m3",
+                    "capability": "move_window",
+                    "parameters": {"app": "Safari", "position": "left"},
+                    "depends_on": ["m2"],
+                    "approved": True,
+                },
+            ],
+            [{"cmd_id": "m1", "capability": "move_window", "parameters": {}, "depends_on": []}],
+        ):
+            with self.subTest(bad_steps=bad_steps), self.assertRaises(InvalidPlan):
+                validate_plan(bad_steps)
+
+        # 2. TaskPlan.project refuses move_window without observed_window or on unknown apps.
+        plan = TaskPlan.parse(
+            "Open Safari then move Safari left",
+            _encode([["app", "Safari", []], ["window", "move Safari left", [1]]]),
+        )
+        self.assertIsNone(plan.project([
+            (1, "m1", parse_command("open Safari")),
+            (2, "m2", parse_command("move_window Safari left")),
+        ]))
+        standalone = TaskPlan.parse(
+            "Move Safari left",
+            _encode([["window", "Move Safari left", []]]),
+        )
+        self.assertIsNone(standalone.project([(1, "m1", parse_command("move_window Safari left"))]))
+
+        # 3. Missing/non-proof readback evidence never advances a move_window node.
+        for bad_receipt in (
+            {"action": "move_window", "evidence": "", "evidence_source": "ax_readback"},
+            {"action": "move_window", "evidence": "window moved", "evidence_source": "model_claim"},
+            {"action": "move_window", "evidence": "window moved", "evidence_source": "screenshot"},
+            {"action": "move_window", "evidence": "window moved", "evidence_source": "none"},
+        ):
+            with self.subTest(bad_receipt=bad_receipt):
+                self.assertIs(standalone.observe(1, [bad_receipt], "Move Safari left"), standalone)
+                self.assertEqual(standalone.results, ())
+
     def test_unsupported_step_in_middle_refuses_whole_plan_without_skip_or_swap(self):
         # An unsupported step in the middle of an otherwise valid multi-step plan MUST
         # fail the entire plan in validate_plan() rather than skipping or swapping in open/type.
         week_text = TARGET_WEEK.isoformat()
-        for unsupported in REFUSED_NON_REGISTRY_CAPABILITIES:
+        for unsupported in FORBIDDEN_NON_REGISTRY_CAPABILITIES:
             with self.subTest(middle_capability=unsupported):
                 steps = [
                     {"cmd_id": "s1", "capability": "open", "parameters": {"target": "Safari"}, "depends_on": []},
@@ -296,7 +366,7 @@ class TestExactBridgeAbsenceAndRefusedCapabilities(unittest.TestCase):
                     validate_plan(steps)
 
         # In TaskPlan.project(), an unsupported step in the middle (off-registry ax_press /
-        # click / menu / select / move_window or unknown app "Numbers" / "Dashboard")
+        # click / menu / select or unknown app "Numbers" / "Dashboard")
         # refuses the WHOLE projection (returns None), even when earlier and later steps are valid.
         goal = f"Open Safari, inspect Safari, Download CSV, re-inspect Safari, verify {week_text}"
         plan = TaskPlan.parse(
