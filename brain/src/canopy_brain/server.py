@@ -34,6 +34,7 @@ from .audio import LocalWhisperSTT, WhisperCppServerSTT, route
 from .audio.stream import VoiceInput
 from .audio.utterance import VoiceContext, VoiceIntentKind, classify_utterance
 from .dispatch import DesktopDispatch, DispatchCertainty
+from .document_blankness import BlanknessCheck, CreatedDocument
 from .action_vision import ACTION_VISION, ActionVision
 from .capture.vision import VISION_CAPABILITY, VisualMemory
 from .commands import (Command, CommandKind, CommandStreamGuard, CommandParseError,
@@ -211,6 +212,8 @@ class PendingEffect:
     expected_archive_proof: str | None = None
     capture_generation: int = 0
     document_edit: bool = False
+    document_task: str | None = None
+    blankness: BlanknessCheck | None = field(default=None, repr=False, compare=False)
 
     def matches_readback(self, data: dict) -> bool:
         """One native read-only check after revocation, independent of action.result."""
@@ -460,6 +463,8 @@ class BrainSession:
         self.tracked_observations = False
         self.voice_v1 = False
         self.pending_effect: PendingEffect | None = None
+        self._document_origin: CreatedDocument | None = None
+        self._document_bindings: set[uuid.UUID] = set()
         self.mail_selection: tuple[int, str] | None = None
         self.journal: ActionJournal | None = None
         self.other_history: ActionJournal | None = None
@@ -840,6 +845,7 @@ class BrainSession:
     def stop_all(self) -> None:
         """Immediate Esc x2 kill-switch: revokes all outstanding permits and halts live session."""
         self._forget_task_plan()
+        self._document_origin = None
         self.stopped = True
         self.mail_selection = None
         if self.live_bridge:
@@ -1386,6 +1392,9 @@ class BrainSession:
                               defer_document_receipt: bool = False,
                               repeated: bool = False, repeat_position: tuple[int, int] | None = None) -> dict[str, Any]:
         """Run a single Command through StreamGuard -> SafetyGate -> PermitIssuer -> Telemetry."""
+        # Never carry a creation or approval through another command attempt.
+        origin, self._document_origin = self._document_origin, None
+        blankness = None
         if self.scoped_background and not cmd.is_read_only:
             # Live planning can propose a fresh command after each observation.
             # Consume the one change before review, even on refusal or uncertainty.
@@ -1667,6 +1676,7 @@ class BrainSession:
             if exclusion := review_exclusion():
                 return exclusion
             frozen = deepcopy(cmd.to_wire(""))
+            review_deadline = time.monotonic() + self.review_timeout
             decision, detail = await review_edit(self, task, cmd, target)
             if decision != "approved":
                 record_outcome(pending_id, False, failed_reason=decision)
@@ -1677,6 +1687,9 @@ class BrainSession:
                 record_outcome(pending_id, False, failed_reason="stale")
                 return {"ok": False, "status": "stale", "reason": "Reviewed action changed"}
             cmd_id = detail
+            if (origin and task and task.task_id == origin.task_id and defer_document_receipt
+                    and cmd.args.get("expect") == "new_document" and cmd_id.startswith("review-")):
+                blankness = BlanknessCheck(origin, cmd_id, review_deadline)
         else:
             cmd_id = self.next_cmd_id()
         if native_paragraph:
@@ -1803,6 +1816,8 @@ class BrainSession:
                 cmd_id, revision, target, self.observed_window_id, self.scope_id,
                 replace(editor, value_preview=None) if editor else None, cmd.kind, journal_id=journal_id,
                 capture_generation=self.capture_generation,
+                document_task=task.task_id if task and defer_document_receipt else None,
+                blankness=blankness,
                 document_edit=(cmd.kind in (CommandKind.TYPE, CommandKind.AX_SET)
                                and cmd.args.get("expect") == "new_document"),
                 expected_archive_proof=expected_archive,
@@ -1924,6 +1939,10 @@ class BrainSession:
                     # Swift uses the same rows.count and request.keep for both proofs.
                     expected = result["evidence"].replace("Mail selection", "Mail archive", 1)
                     self.mail_selection = (self.observation_id, expected)
+                if outcome == JournalStatus.NOT_SENT and effect and effect.blankness:
+                    # Validate and discard. Never upgrade a refusal, retry or export
+                    # the evidence to the planner.
+                    effect.blankness.consume(self, effect, result)
                 self.pending_effect = None
             elif (self.pending_effect and not self.pending_effect.interrupted
                   and delivery_unknown and result.get("status") == "timeout"):
@@ -2005,6 +2024,8 @@ class BrainSession:
             return False
         if not self._record_effect(JournalStatus.VERIFIED, reconcile=True):
             return False
+        if effect.kind == CommandKind.NEW_DOCUMENT:
+            self._document_origin = CreatedDocument.verified(self, effect)
         self.pending_effect = None
         return True
 
@@ -4053,6 +4074,16 @@ class CanopyBrainServer:
 
         try:
             async for message in websocket:
+                try:
+                    env = None if isinstance(message, bytes) else Envelope.from_json(message)
+                except ValueError:
+                    env = None
+                if session and (pending := session.pending_effect) and pending.blankness:
+                    # Any intervening message, including media or malformed input, breaks the pair.
+                    if (env is None or not self.owner_token or self.host not in LOOPBACK_HOSTS
+                            or (env.type == "ax.elements" and not self._valid_voice_controls(env.data.get("elements")))
+                            or not pending.blankness.receive(session, pending, env)):
+                        session.pending_effect = replace(pending, blankness=None)
                 if isinstance(message, bytes):
                     if text_only_hints or (session and session.scoped_background):
                         return
@@ -4101,9 +4132,7 @@ class CanopyBrainServer:
                             if ingested.get("kind") == "screen_frame":
                                 await push_hint_frame(frame.payload)
                     continue
-                try:
-                    env = Envelope.from_json(message)
-                except ValueError:
+                if env is None:
                     await emit("error", {"code": "bad_envelope", "message": "Invalid envelope"})
                     continue
                 if env.type == "session.create" and session is None:
