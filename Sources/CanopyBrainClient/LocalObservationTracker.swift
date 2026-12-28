@@ -1915,7 +1915,6 @@ public struct LocalObservationTracker: Sendable {
             )
 
         case .stopRequested:
-            clearOwnActionSuppression()
             return invalidate(reason: .scopeRevoked, now: now, revoke: true, summary: "Stop requested; cleared own-action suppression and revoked scope")
 
         case .eventsCoalescedOrMissed:
@@ -1934,7 +1933,7 @@ public struct LocalObservationTracker: Sendable {
             return invalidate(reason: .scopeRevoked, now: now, revoke: true, summary: "Consent revoked")
 
         case .captureHeld(let reason):
-            recordRetiredTupleIfBound()
+            retireBindingIfBound()
             clearEvidenceAndLuma()
             clearOwnActionSuppression()
             advanceMinimumEvidenceTimestamp(now)
@@ -2080,7 +2079,7 @@ public struct LocalObservationTracker: Sendable {
             }
             // WindowFrameStream alone owns captureGeneration and layoutRevision.
             // Never increment them here; invalidate, clear BOTH AX and frame identities, and await native rebind.
-            recordRetiredTupleIfBound()
+            retireBindingIfBound()
             clearEvidenceAndLuma()
             clearOwnActionSuppression()
             advanceMinimumEvidenceTimestamp(now)
@@ -2178,6 +2177,7 @@ public struct LocalObservationTracker: Sendable {
     private mutating func expireOwnActionIfTimedOut(now: Double) {
         guard let startedAt = ownActionStartedAt else { return }
         if !now.isFinite || now < startedAt || (now - startedAt) > config.maxOwnActionSuppressionSeconds {
+            advanceMinimumEvidenceTimestamp(startedAt)
             clearOwnActionSuppression()
             clearEvidenceAndLuma()
             advanceMinimumEvidenceTimestamp(now)
@@ -2196,7 +2196,7 @@ public struct LocalObservationTracker: Sendable {
         revoke: Bool = false,
         summary: String
     ) -> LocalObservationDecision {
-        recordRetiredTupleIfBound()
+        retireBindingIfBound()
         clearEvidenceAndLuma()
         clearOwnActionSuppression()
         advanceMinimumEvidenceTimestamp(now)
@@ -2237,8 +2237,12 @@ public struct LocalObservationTracker: Sendable {
         )
     }
 
-    private mutating func recordRetiredTupleIfBound() {
+    private mutating func retireBindingIfBound() {
         guard let sid = boundScopeID, let scope = boundScope else { return }
+        // Hold, geometry changes and invalidation can arrive on a regressed
+        // clock. Preserve trusted times before revocation clears the binding.
+        if let receivedAt = latestEvidenceReceivedAt { advanceMinimumEvidenceTimestamp(receivedAt) }
+        if let startedAt = ownActionStartedAt { advanceMinimumEvidenceTimestamp(startedAt) }
         recordHighWater(
             scopeID: sid,
             windowID: scope.windowID,

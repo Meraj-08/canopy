@@ -796,6 +796,71 @@ struct LocalObservationTrackerTests {
         #expect(tracker.trackedTarget?.currentFrame.minX == 340)
     }
 
+    @Test func invalidationPreservesLastReceiptThroughLateRebind() {
+        let moved = editorScope.bounds.offsetBy(dx: 40, dy: 0)
+        let kinds: [ObservationWindowEvent.Kind] = [
+            .stopRequested, .consentRevoked, .captureHeld(reason: .captureHeld),
+            .windowClosed, .windowMinimized, .windowHidden, .secureContentDetected(detail: "secure"),
+            .appActivated(pid: 77, bundleID: "com.example.Other"),
+            .windowMoved(bounds: moved, display: nil), .windowResized(bounds: moved, display: nil)
+        ]
+        for kind in kinds {
+            for time in [9.0, Double.nan, -.infinity] {
+                for ownAction in [false, true] {
+                    var tracker = LocalObservationTracker()
+                    tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+                    tracker.ingestFrame(makeFrame(seq: 1, generation: 5, layoutRevision: 2,
+                                                  timestamp: 10.01, luma: flatGrid(30)), now: 10.02)
+                    if ownAction {
+                        tracker.ingestWindowEvent(.init(kind: .ownActionStarted, timestamp: 10.03,
+                                                        sourcePID: 501, sourceWindowID: 7701), now: 10.03)
+                    }
+                    tracker.ingestWindowEvent(.init(kind: kind, timestamp: time, sourcePID: 501,
+                                                    sourceWindowID: 7701), now: time)
+                    tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 6, layoutRevision: 2, now: 10.01)
+                    let cutoff = ownAction ? 10.03 : 10.02
+                    for stamp in [10.015, cutoff, 10.06] {
+                        tracker.ingestFrame(makeFrame(seq: 2, generation: 6, layoutRevision: 2,
+                                                      timestamp: stamp, luma: flatGrid(30)), now: 10.06)
+                        tracker.ingestAXSnapshot(.init(scopeID: scopeID, captureGeneration: 6, layoutRevision: 2,
+                                                       timestamp: stamp, scope: editorScope, elements: []), now: 10.06)
+                        #expect((tracker.lastFrameIdentity != nil) == (stamp > cutoff))
+                        #expect((tracker.lastAXIdentity != nil) == (stamp > cutoff))
+                        #expect(tracker.freshness(now: 10.07).freshForRereadOnly == (stamp > cutoff))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func independentWindowRecoveriesSurviveInvalidationAndReturn() {
+        let other = WindowCaptureScope(pid: editorScope.pid, bundle: editorScope.bundle, windowID: 8802,
+                                       bounds: editorScope.bounds, display: editorScope.display)
+        var tracker = LocalObservationTracker()
+        for (scope, time) in [(editorScope, 10.0), (other, 10.1)] {
+            tracker.bind(scopeID: scopeID, scope: scope, captureGeneration: 5, layoutRevision: 2, now: time)
+            tracker.ingestWindowEvent(.init(kind: .eventsCoalescedOrMissed, timestamp: time + 0.01,
+                                            sourcePID: scope.pid, sourceWindowID: scope.windowID), now: time + 0.01)
+        }
+        tracker.ingestAXSnapshot(.init(scopeID: scopeID, captureGeneration: 5, layoutRevision: 2,
+                                       timestamp: 10.15, scope: other, elements: []), now: 10.2)
+        tracker.ingestWindowEvent(.init(kind: .windowHidden, timestamp: .nan,
+                                        sourcePID: other.pid, sourceWindowID: other.windowID), now: .nan)
+        for (scope, time) in [(editorScope, 10.3), (other, 10.4)] {
+            tracker.bind(scopeID: scopeID, scope: scope, captureGeneration: 6, layoutRevision: 2, now: 10.12)
+            tracker.ingestAXSnapshot(.init(scopeID: scopeID, captureGeneration: 6, layoutRevision: 2,
+                                           timestamp: 10.2, scope: scope, elements: []), now: time)
+            #expect(tracker.lastAXIdentity == nil)
+            tracker.ingestAXSnapshot(.init(scopeID: scopeID, captureGeneration: 6, layoutRevision: 2,
+                                           timestamp: time, scope: scope, elements: []), now: time)
+            #expect(!tracker.freshness(now: time).freshForRereadOnly)
+            tracker.ingestFrame(.init(scopeID: scopeID, sequence: 2, captureGeneration: 6, layoutRevision: 2,
+                                      timestamp: time, scope: scope, gridWidth: 16, gridHeight: 16,
+                                      luma: flatGrid(30)), now: time)
+            #expect(tracker.freshness(now: time).freshForRereadOnly)
+        }
+    }
+
     @Test func replacementPairStaysWithAffectedWindowAndScope() {
         let other = WindowCaptureScope(pid: editorScope.pid, bundle: editorScope.bundle, windowID: 8802,
                                        bounds: editorScope.bounds, display: editorScope.display)
