@@ -7,7 +7,7 @@ import re
 import shlex
 import sqlite3
 from contextlib import AsyncExitStack, aclosing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from . import mail_workflow as mail
@@ -19,8 +19,8 @@ from .redirect import ArchiveRevision
 from .instant import DirectRequest
 from .instant_shortcuts import browser_request
 from .dispatch import DispatchCertainty
-from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
-                         document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, label_literal_ids,
+from .goal_check import (_FIXED_EVIDENCE, _QUOTED, _clauses, _masked_goal, APP_NAMES, CheckNeedsText, ReviewGap, advance_step, task_steps, layout_complete, activation_targets, activation_verdict, allows_textedit_creation,
+                         document_insertion, document_readback_matches, explicit_presses, field_assignments, goal_activation_requirement, has_independent_readback_evidence, label_literal_ids,
                          normalize_app, NOTE_CREATION, receipt, requested_app, requested_input, requests_document, verify_goal,
                          without_screen_text)
 from .workflows import BrowserHandoff
@@ -1178,6 +1178,380 @@ def decision_name(cmd: Command) -> str:
     return cmd.kind.value + (f" #{cmd.element_ref}" if cmd.element_ref is not None else "")
 
 
+@dataclass(frozen=True, slots=True)
+class _StepProofRecord:
+    """Authoritative Mac-verified per-step evidence captured during this run."""
+    receipt_index: int
+    action: str
+    before: str
+    after: str
+    evidence: str
+    evidence_source: str | None = None
+    control_label: str | None = None
+    control_in_goal: str | None = None
+    control_literal_ids: tuple[int, ...] = ()
+    matching_literal_ids: tuple[int, ...] = ()
+    keys: str | None = None
+    unique_control: bool = False
+    appended: bool = False
+
+
+_STEP_APP_BUNDLES: dict[str, str] = {
+    **{name.casefold(): bundle for bundle, name in APP_NAMES.items()},
+    **{bundle.casefold(): bundle for bundle in APP_NAMES},
+    **{alias.casefold(): bundle for alias, name in APP_ALIASES.items()
+       for bundle, canonical in APP_NAMES.items() if canonical == name},
+    "reminders": "com.apple.reminders",
+    "com.apple.reminders": "com.apple.reminders",
+    "system settings": "com.apple.systempreferences",
+    "settings": "com.apple.systempreferences",
+    "com.apple.systempreferences": "com.apple.systempreferences",
+}
+_NEGATED_STEP = re.compile(r"^(?:do not|don't|never|without|mat|मत)\b", re.I)
+_LIT_TOKEN = r"\ufffc(?P<lit>[0-9]{1,8})\ufffc"
+_APP_PHRASE = r"[A-Za-z][A-Za-z ]{1,30}"
+_NOTE_CREATE_STEP = re.compile(
+    rf"^(?:in (?P<app1>{_APP_PHRASE}) )?(?:add|create|make|write) (?:a )?(?:new )?note"
+    rf"(?: (?:that says|saying|titled|with))? {_LIT_TOKEN}(?: in (?P<app2>{_APP_PHRASE}))?$",
+    re.I,
+)
+_FOLDER_CREATE_STEP = re.compile(
+    rf"^(?:in (?P<app1>{_APP_PHRASE}) )?(?:create|make|add) (?:a |an )?(?:new )?folder"
+    rf"(?: (?:named|called))? {_LIT_TOKEN}(?: in (?P<app2>{_APP_PHRASE}))?$",
+    re.I,
+)
+_TOGGLE_STEP = re.compile(
+    rf"^(?:in (?P<app1>{_APP_PHRASE}) )?"
+    rf"(?P<verb>tick off|tick|check off|check|untick|uncheck|enable|disable|turn on|turn off|switch on|switch off|toggle) "
+    rf"(?P<target>\ufffc[0-9]{{1,8}}\ufffc|[^,\"\ufffc]+?)"
+    rf"(?: (?:in|on) (?:the )?(?P<loc>this list|{_APP_PHRASE}))?$",
+    re.I,
+)
+_QUOTED_WRITE_STEP = re.compile(
+    rf"^(?:in (?P<app1>{_APP_PHRASE}) )?(?P<verb>type|insert|write|append|add|enter) {_LIT_TOKEN}"
+    rf"(?: (?:to|in|into) (?:(?:the |this |my )?(?:open )?(?:(?P<app2>{_APP_PHRASE}) )?"
+    rf"(?:document|doc|file|note|draft)|(?P<app3>{_APP_PHRASE})))?$",
+    re.I,
+)
+_PRONOUN_WINDOW_STEP = re.compile(r"^(?P<verb>maximize|minimize) it$", re.I)
+_TOGGLE_ON_VERBS = frozenset({"tick off", "tick", "check off", "check", "enable", "turn on", "switch on"})
+_TOGGLE_OFF_VERBS = frozenset({"untick", "uncheck", "disable", "turn off", "switch off"})
+_TOGGLE_EVIDENCES = frozenset({"AX control changed from 0 to 1", "AX control changed from 1 to 0"})
+
+
+def _resolve_step_app(name: str | None) -> str | None:
+    if not isinstance(name, str) or not name.strip():
+        return None
+    cleaned = " ".join(name.strip().split()).casefold()
+    if cleaned.startswith("apple "):
+        cleaned = cleaned[6:]
+    return _STEP_APP_BUNDLES.get(cleaned)
+
+
+def _masked_step_clauses(goal: str, steps: list[dict]) -> list[str] | None:
+    if "\ufffc" in goal:
+        return None
+    parts = [part for part in _clauses(goal) if part]
+    if len(parts) != len(steps):
+        return None
+    return parts
+
+
+def _step_scope_bundle(steps: list[dict], index: int) -> str | None:
+    scope = None
+    for step in steps[:index + 1]:
+        if name := requested_app(step["request"]):
+            scope = _resolve_step_app(name)
+    return scope
+
+
+def _resolve_expected_bundle(explicit_names: tuple[str | None, ...], scope_bundle: str | None,
+                             source_app: str | None, *, required: str | None = None) -> str | None:
+    explicit_bundle = None
+    for name in explicit_names:
+        if name is None:
+            continue
+        resolved = _resolve_step_app(name)
+        if resolved is None:
+            return None
+        if explicit_bundle is not None and explicit_bundle != resolved:
+            return None
+        explicit_bundle = resolved
+    if required is not None:
+        if explicit_bundle is not None and explicit_bundle != required:
+            return None
+        if scope_bundle is not None and scope_bundle != required:
+            return None
+        if source_app is not None and source_app != required:
+            return None
+        return required
+    if explicit_bundle is not None:
+        if scope_bundle is not None and explicit_bundle != scope_bundle:
+            return None
+        if source_app is not None and explicit_bundle != source_app:
+            return None
+        return explicit_bundle
+    if scope_bundle is not None:
+        if source_app is not None and scope_bundle != source_app:
+            return None
+        return scope_bundle
+    return source_app
+
+
+def _clean_toggle_target(raw: str) -> tuple[int | None, str]:
+    if m := re.fullmatch(r"\ufffc([0-9]{1,8})\ufffc", raw.strip()):
+        return int(m[1]), ""
+    cleaned = re.sub(r"^(?:the )+", "", raw.strip(), flags=re.I)
+    cleaned = re.sub(r" (?:checkbox|toggle|switch|reminder|item)$", "", cleaned, flags=re.I)
+    return None, cleaned.strip()
+
+
+def _toggle_target_matches(rec: _StepProofRecord, lit_id: int | None, target: str) -> bool:
+    if lit_id is not None:
+        return lit_id in rec.control_literal_ids
+    if not target:
+        return False
+    if rec.control_in_goal is None or rec.control_in_goal.casefold() != target.casefold():
+        return False
+    if rec.control_label is not None and rec.control_label.casefold() != target.casefold():
+        return False
+    return True
+
+
+def _append_matched(before: AXElement | None, elements: dict[int, AXElement], text: str) -> bool:
+    # Compare locally only. At the AX preview boundary a hidden suffix is possible.
+    if (not before or before.secure or before.ambiguous or not before.enabled
+            or not isinstance(before.value_preview, str) or not text):
+        return False
+    expected = before.value_preview + text
+    focused = [e for e in elements.values() if e.focused]
+    if len(expected) >= 96 or len(focused) != 1:
+        return False
+    after = focused[0]
+    return (after.enabled and not after.secure and not after.ambiguous
+            and (after.role, after.label, after.frame) == (before.role, before.label, before.frame)
+            and after.value_preview == expected)
+
+
+def _record_from_receipt(row: dict, index: int) -> _StepProofRecord:
+    return _StepProofRecord(
+        receipt_index=index,
+        action=str(row.get("action") or ""),
+        before=str(row.get("before") or ""),
+        after=str(row.get("after") or ""),
+        evidence=str(row.get("evidence") or ""),
+        evidence_source=row.get("evidence_source"),
+        unique_control=row.get("unique_control") is True,
+        control_in_goal=row.get("control_in_goal"),
+        control_literal_ids=tuple(row.get("control_literal_ids", ())),
+        matching_literal_ids=tuple(row.get("matching_literal_ids", ())),
+        keys=row.get("keys"),
+    )
+
+
+def _match_step_proof(
+    steps: list[dict],
+    masked_clauses: list[str] | None,
+    index: int,
+    records: list[_StepProofRecord],
+    start_idx: int,
+    *,
+    source_app: str | None = None,
+    goal: str = "",
+) -> tuple[int, int, bool, tuple[str, str, str] | None] | None:
+    """Verify steps[index] strictly from authoritative Mac AX readback records.
+
+    Returns (next_record_idx, records_used, prefix_replayable, watch_key) or None.
+    Never infers success from app opening, planner claims, or final state alone.
+    """
+    if (masked_clauses is None or not (0 <= index < len(steps)) or index >= len(masked_clauses)
+            or start_idx >= len(records)):
+        return None
+    masked = masked_clauses[index].strip()
+    if not masked or _NEGATED_STEP.match(masked) or requests_document(steps[index]["request"]):
+        return None
+    scope_bundle = _step_scope_bundle(steps, index)
+
+    # 1. Explicit new-note creation: requires verified new-note editor focus followed by exact quoted write.
+    if m := _NOTE_CREATE_STEP.fullmatch(masked):
+        bundle = _resolve_expected_bundle((m["app1"], m["app2"]), scope_bundle, source_app,
+                                          required="com.apple.Notes")
+        if bundle is None:
+            return None
+        lit_id = int(m["lit"])
+        new_note_idx = None
+        for i in range(start_idx, len(records)):
+            rec = records[i]
+            if not has_independent_readback_evidence(rec.evidence, rec.evidence_source):
+                continue
+            if rec.before != bundle or rec.after != bundle:
+                new_note_idx = None
+                continue
+            if rec.action in ("ax_press", "click") and rec.evidence == "AX new item editor focused":
+                new_note_idx = i
+            elif rec.evidence == "AX selection opened matching note":
+                new_note_idx = None
+            elif (new_note_idx is not None and rec.action == "type"
+                  and rec.evidence == "AX selection replacement matched"
+                  and lit_id in rec.matching_literal_ids):
+                return i + 1, 2, False, ("write", bundle, "")
+            elif new_note_idx is not None and rec.action in ("type", "ax_set"):
+                new_note_idx = None
+        return None
+
+    # 2. Finder folder creation: requires verified New Folder editor focus -> exact quoted write -> Return rename commit.
+    if m := _FOLDER_CREATE_STEP.fullmatch(masked):
+        bundle = _resolve_expected_bundle((m["app1"], m["app2"]), scope_bundle, source_app,
+                                          required="com.apple.finder")
+        if bundle is None:
+            return None
+        lit_id = int(m["lit"])
+        new_folder_idx = None
+        typed_idx = None
+        for i in range(start_idx, len(records)):
+            rec = records[i]
+            if not has_independent_readback_evidence(rec.evidence, rec.evidence_source):
+                continue
+            if rec.before != bundle or rec.after != bundle:
+                new_folder_idx = typed_idx = None
+                continue
+            if rec.action == "menu" and rec.evidence == "AX new folder editor focused":
+                new_folder_idx = i
+                typed_idx = None
+            elif (new_folder_idx is not None and rec.action in ("type", "ax_set")
+                  and rec.evidence == ("AX selection replacement matched" if rec.action == "type"
+                                       else "AX field value matched")
+                  and lit_id in rec.matching_literal_ids):
+                typed_idx = i
+            elif (typed_idx is not None and rec.action == "press"
+                  and rec.keys in ("return", "enter")
+                  and rec.evidence == "AX renamed item matched"):
+                return i + 1, 3, False, ("write", bundle, "")
+            elif rec.action in ("type", "ax_set"):
+                typed_idx = None
+            elif rec.evidence == "AX renamed item matched":
+                new_folder_idx = typed_idx = None
+        return None
+
+    # 3. Quoted text write/append/add bound to exact literal ID and verified AX readback.
+    if m := _QUOTED_WRITE_STEP.fullmatch(masked):
+        bundle = _resolve_expected_bundle((m["app1"], m["app2"], m["app3"]), scope_bundle, source_app)
+        if bundle is None:
+            return None
+        lit_id = int(m["lit"])
+        verb = m["verb"].lower()
+        allowed_actions = ("type",) if verb in ("append", "insert", "add", "type") else ("type", "ax_set")
+        for i in range(start_idx, len(records)):
+            rec = records[i]
+            if (rec.before == bundle and rec.after == bundle
+                    and rec.action in allowed_actions
+                    and (verb != "append" or rec.appended)
+                    and rec.evidence == ("AX selection replacement matched" if rec.action == "type"
+                                         else "AX field value matched")
+                    and lit_id in rec.matching_literal_ids
+                    and has_independent_readback_evidence(rec.evidence, rec.evidence_source)):
+                used = i - start_idx + 1
+                return i + 1, used, used == 1 and verb != "append", ("write", bundle, "")
+        return None
+
+    # 4. Checkbox / toggle control state change bound to exact control target and transition direction.
+    if m := _TOGGLE_STEP.fullmatch(masked):
+        verb = m["verb"].lower()
+        loc = m["loc"]
+        loc_app = None if loc is None or loc.casefold() == "this list" else loc
+        lit_id, clean_target = _clean_toggle_target(m["target"])
+        # Do not confuse "check Calculator" (inspection) with a checkbox control.
+        if verb == "check" and loc is None and lit_id is None and _resolve_step_app(clean_target) is not None:
+            return None
+        bundle = _resolve_expected_bundle((m["app1"], loc_app), scope_bundle, source_app)
+        if bundle is None:
+            return None
+        if verb in _TOGGLE_ON_VERBS:
+            wanted = {"AX control changed from 0 to 1"}
+        elif verb in _TOGGLE_OFF_VERBS:
+            wanted = {"AX control changed from 1 to 0"}
+        else:
+            wanted = set(_TOGGLE_EVIDENCES)
+        for i in range(start_idx, len(records)):
+            rec = records[i]
+            if (rec.action in ("ax_press", "click") and rec.before == bundle and rec.after == bundle
+                    and rec.unique_control and rec.evidence in wanted
+                    and has_independent_readback_evidence(rec.evidence, rec.evidence_source)
+                    and _toggle_target_matches(rec, lit_id, clean_target)):
+                # Reject if a later verified action in the same app reverted this control.
+                reverted = any(
+                    later.action in ("ax_press", "click") and later.after == bundle
+                    and later.evidence in _TOGGLE_EVIDENCES and later.evidence != rec.evidence
+                    and _toggle_target_matches(later, lit_id, clean_target)
+                    for later in records[i + 1:]
+                )
+                if reverted:
+                    return None
+                used = i - start_idx + 1
+                key_target = f"lit:{lit_id}" if lit_id is not None else clean_target.casefold()
+                return i + 1, used, used == 1, ("toggle", bundle, f"{key_target}|{rec.evidence}")
+        return None
+
+    # An inverse menu title or changed checkmark has no final direction.
+    # Only verify pronoun window actions against the preceding named app.
+    if m := _PRONOUN_WINDOW_STEP.fullmatch(masked):
+        if not index:
+            return None
+        prior_app = requested_app(steps[index - 1]["request"])
+        bundle = _resolve_step_app(prior_app)
+        if bundle is None or (source_app is not None and bundle != source_app):
+            return None
+        verb = m["verb"].lower()
+        want_ev = "AX minimized state matched" if verb == "minimize" else "AX position and size matched"
+        for i in range(start_idx, len(records)):
+            rec = records[i]
+            if (rec.action == verb and rec.before == bundle and rec.after == bundle
+                    and rec.evidence == want_ev
+                    and has_independent_readback_evidence(rec.evidence, rec.evidence_source)):
+                contradicted = any(
+                    later.after == bundle and later.action in ("minimize", "maximize", "move_window")
+                    and later.action != verb
+                    for later in records[i + 1:]
+                )
+                if contradicted:
+                    return None
+                used = i - start_idx + 1
+                return i + 1, used, used == 1, ("window", bundle, verb)
+        return None
+
+    return None
+
+
+def _next_open_step_index(steps: list[dict], cursor: int, after_bundle: str) -> int | None:
+    """Return the step index that account() would match for an open <App> receipt."""
+    after_name = APP_NAMES.get(after_bundle, "").casefold()
+    if not after_name:
+        return None
+    for i in range(cursor, len(steps)):
+        name = requested_app(steps[i]["request"])
+        if name and name.casefold() == after_name:
+            return i
+    return None
+
+
+def _contradicts_watched(watch_key: tuple[str, str, str], rec: _StepProofRecord) -> bool:
+    kind, bundle, detail = watch_key
+    if rec.after != bundle:
+        return False
+    if kind == "toggle":
+        if rec.action not in ("ax_press", "click") or rec.evidence not in _TOGGLE_EVIDENCES:
+            return False
+        target_spec, orig_ev = detail.split("|", 1)
+        if rec.evidence == orig_ev:
+            return False
+        if target_spec.startswith("lit:"):
+            return int(target_spec[4:]) in rec.control_literal_ids
+        return _toggle_target_matches(rec, None, target_spec)
+    if kind == "window":
+        return rec.action in ("minimize", "maximize", "move_window") and rec.action != detail
+    return False
+
+
 async def run_live_plan(session: BrainSession, task: TaskRecord, goal: str, redactions: dict,
                         *, max_turns: int = 128, deadline: float = 1200,
                         admission_ns: int | None = None, resuming: bool = False,
@@ -1229,6 +1603,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     mail_goal = _masked_goal(goal)
     mail_clauses, live_mail, mail_example = mail.route_goal(goal, session.active_app)
     task.steps = task_steps(goal)
+    step_masks = _masked_step_clauses(goal, task.steps)
+    verified_records: list[_StepProofRecord] = []
+    proven_record_idx = 0
+    watched_steps: dict[int, tuple[str, str, str]] = {}
     assignments, exhaustive = field_assignments(goal)
     edits_by_clause = {edit.clause: edit for edit in assignments}
     focus_bindings = {}
@@ -1239,6 +1617,29 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
     continuation = None
     visits = {}
 
+    # These actions cannot prove that an earlier write survived, even when
+    # their own outcome is verified (e.g. a label appeared after a drop).
+    disruptive_actions = {K.CROSS_DRAG, K.CANVAS, K.DRAG, K.REVIEWED_DRAG, K.PIXEL_CLICK, K.SELECT}
+
+    def invalidate_prior_writes(bundle: str, command: Command, prior_cursor: int) -> None:
+        """An off-plan edit may erase earlier work, even without a verified receipt."""
+        if command.kind not in disruptive_actions and command.kind not in (
+                K.TYPE, K.AX_SET, K.PRESS, K.UNDO, K.MENU, K.AX_PRESS, K.CLICK,
+                K.VISUAL_CLICK, K.REVIEWED_CLICK, K.VISUAL_ACT, K.DOUBLE):
+            return
+        affected = {bundle}
+        if command.kind == K.CROSS_DRAG:
+            # Swift binds the source to the active window. The drop only proves
+            # a destination label, never that earlier writes survived at either end.
+            # A localized destination may not resolve here. In that case no
+            # watched write can be excluded from the possible destination.
+            affected.add(_resolve_step_app(command.args.get("dest_app")))
+        for idx, (effect, target, _) in list(watched_steps.items()):
+            if idx < prior_cursor and effect == "write" and (None in affected or target in affected):
+                task.steps[idx].update(done=False, state="skipped")
+                task.resumable = False
+                del watched_steps[idx]
+
     async def publish():
         task.checkpoint_target = (session.active_app, session.observed_window_id)
         task.checkpoint_context = target_context(session.elements)
@@ -1247,7 +1648,20 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
 
     if resuming:
         for row in task.verified_prefix:
-            if not advance_step(task.steps, row, cursor, edit=edits_by_clause.get(cursor)):
+            edit = edits_by_clause.get(cursor)
+            matched_prefix = advance_step(task.steps, row, cursor, edit=edit)
+            if not matched_prefix and edit is None:
+                replay_rec = _record_from_receipt(row, len(receipts))
+                proof = _match_step_proof(task.steps, step_masks, cursor, [replay_rec], 0,
+                                          source_app=row.get("before"), goal=goal)
+                if proof is not None and proof[1] == 1 and proof[2]:
+                    task.steps[cursor].update(done=True, state="verified")
+                    if proof[3] is not None:
+                        watched_steps[cursor] = proof[3]
+                    matched_prefix = True
+            if matched_prefix and row.get("action") in ("type", "ax_set"):
+                watched_steps[cursor] = ("write", row["before"], "")
+            if not matched_prefix:
                 task.resumable = False
                 task.status = "blocked"
                 task.summary = "The verified steps no longer match. Check the target before starting a new request."
@@ -1402,6 +1816,17 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
             status, message = "dispatched", sent_summary(sent)
         if status == "completed" and any(s["state"] == "skipped" for s in task.steps):
             status, message = "unverified", "Some requested steps were skipped without proof."
+        if status == "completed" and step_masks and any(
+                step["state"] == "pending" and (write := _QUOTED_WRITE_STEP.fullmatch(mask))
+                and write["verb"].casefold() == "append"
+                for step, mask in zip(task.steps, step_masks)):
+            status, message = "unverified", "Could not verify the original text and appended suffix."
+        if status == "completed" and step_masks and any(
+                step["state"] == "pending" and re.match(r"^(?:in [a-z ]+ )?(?:show|hide) ", mask, re.I)
+                for step, mask in zip(task.steps, step_masks)) and any(
+                rec.evidence in {"AX menu checkmark changed", "AX menu changed to its inverse",
+                                 "AX button title changed to its inverse"} for rec in verified_records):
+            status, message = "unverified", "The control changed, but its final state was not verified."
         # These warnings still apply if a later observation invalidates the planner's reply.
         warning = " " + sent_summary(sent) if sent and status != "dispatched" else ""
         if status == "completed":
@@ -1941,6 +2366,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     focused = [e for e in session.elements.values() if e.focused]
                     edit_target = focused[0] if len(focused) == 1 else None
                 label = edit_target.label if edit_target and not edit_target.secure and not edit_target.ambiguous else None
+                unique_control = bool(
+                    label and control and control.same_label is None
+                    and sum(e.label.casefold() == label.casefold() for e in session.elements.values()) == 1
+                )
                 mismatch = None
                 if presses and cmd.kind in (K.AX_PRESS, K.CLICK) and control and control.ref in refs:
                     if cursor >= len(presses) or control.label != presses[cursor]:
@@ -2113,6 +2542,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # until a verified receipt advances the contiguous prefix.
                 if pending_dispatch and result.get("dispatch_certainty") != DispatchCertainty.NOT_SENT:
                     task.resumable = False
+                    # Invalidate before early handoff, stale and Stop exits. A
+                    # possibly delivered mutation has no later receipt accounting.
+                    if cmd.kind in disruptive_actions:
+                        invalidate_prior_writes(app, cmd, cursor)
                 if general and result["ok"] and ((repeated and not benign_next_round) or result.get("approved") is True):
                     asked_inputs.add(key)
                     if name is not None:
@@ -2298,6 +2731,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 if (accepted or verified) and plan:
                     plan = plan.after_progress()
                 if accepted:
+                    if cmd.kind not in disruptive_actions:
+                        invalidate_prior_writes(app, cmd, prior_cursor)
                     projection = ()
                     cursor = account(task.steps, cursor, dict(after=app, matched_steps=matched), sent=True)
                     if last_changed:
@@ -2314,6 +2749,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                                 readback_matched=True))
                     else:
                         receipts.append(receipt(cmd, app, session.active_app, safe, goal, control_label=label))
+                    if unique_control and cmd.kind in (K.AX_PRESS, K.CLICK):
+                        receipts[-1]["unique_control"] = True
                     already_placed = (cmd.kind == K.MOVE_WINDOW and result.get("dispatch_certainty")
                                       == DispatchCertainty.NOT_SENT and safe == "AX placement already matched")
                     if matched:
@@ -2342,6 +2779,31 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         # Preserve unresolved prerequisites for independent review.
                         if expected_edit.clause == cursor:
                             cursor += 1
+                    if verified:
+                        rec = _StepProofRecord(
+                            receipt_index=len(receipts) - 1,
+                            action=receipts[-1]["action"],
+                            before=receipts[-1]["before"],
+                            after=receipts[-1]["after"],
+                            evidence=receipts[-1]["evidence"],
+                            evidence_source=(result.get("evidence_source")
+                                             if isinstance(result.get("evidence_source"), str)
+                                             else receipts[-1].get("evidence_source")),
+                            control_label=label,
+                            control_in_goal=receipts[-1].get("control_in_goal"),
+                            control_literal_ids=tuple(receipts[-1].get("control_literal_ids", ())),
+                            matching_literal_ids=tuple(receipts[-1].get("matching_literal_ids", ())),
+                            keys=receipts[-1].get("keys"),
+                            unique_control=unique_control,
+                            appended=(cmd.kind == K.TYPE and _append_matched(
+                                edit_target, session.elements, cmd.args["text"])),
+                        )
+                        verified_records.append(rec)
+                        for step_idx, watch_key in list(watched_steps.items()):
+                            if _contradicts_watched(watch_key, rec):
+                                task.steps[step_idx].update(done=False, state="skipped")
+                                task.resumable = False
+                                del watched_steps[step_idx]
                     # Mail reads have reviewed, operation-specific proof but
                     # deliberately report no input. Never count them as writes.
                     mail_read = (cmd.kind == K.MAIL and cmd.args["operation"] in {"read", "search"}
@@ -2349,17 +2811,67 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                                  and result.get("dispatch_certainty") == DispatchCertainty.NOT_SENT
                                  and mail.proof_matches(cmd.args["operation"], safe))
                     if verified or already_placed or mail_read:
+                        prefix_replayable = True
                         if expected_edit is None:
-                            cursor = account(task.steps, cursor, receipts[-1])
+                            if verified and cmd.kind == K.OPEN:
+                                target_idx = _next_open_step_index(task.steps, cursor, session.active_app)
+                                if target_idx is not None and target_idx > cursor:
+                                    # Verify pending pre-transition steps strictly from authoritative
+                                    # source-app receipts collected before this open command.
+                                    prior_records = verified_records[:-1]
+                                    for step_idx in range(cursor, target_idx):
+                                        if task.steps[step_idx]["state"] != "pending":
+                                            break
+                                        proof = _match_step_proof(
+                                            task.steps, step_masks, step_idx, prior_records,
+                                            proven_record_idx, source_app=app, goal=goal,
+                                        )
+                                        if proof is None:
+                                            break
+                                        task.steps[step_idx].update(done=True, state="verified")
+                                        proven_record_idx = proof[0]
+                                        if proof[3] is not None:
+                                            watched_steps[step_idx] = proof[3]
+                                        cursor = step_idx + 1
+                                        prefix_replayable = False
+                                cursor = account(task.steps, cursor, receipts[-1])
+                                if cursor > prior_cursor:
+                                    proven_record_idx = len(verified_records)
+                            else:
+                                new_cursor = account(task.steps, cursor, receipts[-1])
+                                if new_cursor > cursor:
+                                    if verified and text_step:
+                                        watched_steps[new_cursor - 1] = ("write", app, "")
+                                    cursor = new_cursor
+                                    if verified:
+                                        proven_record_idx = len(verified_records)
+                                elif (verified and cursor < len(task.steps)
+                                      and task.steps[cursor]["state"] == "pending"):
+                                    proof = _match_step_proof(
+                                        task.steps, step_masks, cursor, verified_records,
+                                        proven_record_idx, source_app=app, goal=goal,
+                                    )
+                                    if proof is not None:
+                                        task.steps[cursor].update(done=True, state="verified")
+                                        proven_record_idx = proof[0]
+                                        prefix_replayable = proof[1] == 1 and proof[2]
+                                        if proof[3] is not None:
+                                            watched_steps[cursor] = proof[3]
+                                        cursor += 1
+                        elif verified and cursor > prior_cursor:
+                            proven_record_idx = len(verified_records)
                         if cursor > prior_cursor and not cmd.is_read_only:
                             stalled = waits = rejected = 0
-                        if cursor == prior_cursor + 1:
+                        if (cursor == prior_cursor + 1 and prefix_replayable
+                                and len(task.verified_prefix) == prior_cursor):
                             task.verified_prefix.append(receipts[-1])
                             task.verified_inputs.append(effect)
                             # An editor binding cannot survive a new Drive connection.
                             # A completed archive cannot become a resumable write.
                             archived = cmd.kind == K.MAIL and cmd.args["operation"] == "archive"
                             task.resumable = previously_safe and not document_action and not archived
+                    if verified and cmd.kind not in disruptive_actions and cursor != prior_cursor + 1:
+                        invalidate_prior_writes(app, cmd, prior_cursor)
                     if verified and turn.plan and turn.node is not None:
                         clause = (task.steps[prior_cursor]["request"] if cursor == prior_cursor + 1
                                   and task.steps[prior_cursor]["state"] == "verified" else None)
@@ -2375,7 +2887,10 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 # editor before typing, without advancing the checklist or granting a pause.
                 if (verified and cmd.kind in (K.AX_PRESS, K.CLICK) and app == "com.apple.Notes"
                         and safe == "AX new item editor focused" and cursor == prior_cursor
-                        and cursor < len(task.steps) and NOTE_CREATION.fullmatch(task.steps[cursor]["request"])):
+                        and cursor < len(task.steps)
+                        and (NOTE_CREATION.fullmatch(task.steps[cursor]["request"])
+                             or (step_masks is not None and cursor < len(step_masks)
+                                 and _NOTE_CREATE_STEP.fullmatch(step_masks[cursor].strip())))):
                     task.checkpoint_context = target_context(session.elements)
                     if resuming:
                         selection = target_context(session.elements, selection_only=True)
@@ -2444,4 +2959,7 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
         return finish("unverified", str(exc))
     except (RuntimeError, PermissionError):
         return finish("failed", "Planner unavailable or budget exhausted")
+    finally:
+        if pending_dispatch and cmd.kind in disruptive_actions:
+            invalidate_prior_writes(app, cmd, cursor)
     return finish("blocked", "Planning turn limit reached")
