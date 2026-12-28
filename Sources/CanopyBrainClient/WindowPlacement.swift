@@ -303,8 +303,9 @@ public enum WindowPlacement {
 
         // Shrink before moving, grow on the destination display. A single large
         // resize on a smaller source monitor may be silently clamped by AppKit.
-        guard setFrame(window, from: frame, to: destination, history: history, authority: authority,
-                       allowed: { !undo || restoreAuthorized() }) else {
+        guard setFrame(from: frame, to: destination, history: history,
+                       allowed: { !undo || restoreAuthorized() },
+                       write: { window.set($0, $1, authority: authority) }) else {
             let actual = !Task.isCancelled && authority.isActive ? AXTreeCrawler.frameAttribute(window) : nil
             return unverified("Window placement was interrupted or rejected.", actual: actual)
         }
@@ -372,18 +373,17 @@ public enum WindowPlacement {
         return history.displaysUnchanged()
     }
 
-    @MainActor private static func setFrame(_ window: AXUIElement, from old: CGRect, to target: CGRect,
-                                            history: WindowHistory, authority: LiveExecutionAuthority,
-                                            allowed: () -> Bool) -> Bool {
+    @MainActor static func setFrame(from old: CGRect, to target: CGRect, history: WindowHistory,
+                                    allowed: () -> Bool, write: (String, AXValue) -> Bool) -> Bool {
         applySteps(from: old, to: target, history: history) { step in
             guard allowed() else { return false }
             switch step {
             case .resize(var size):
                 guard let sizeValue = AXValueCreate(.cgSize, &size),
-                      window.set(kAXSizeAttribute, sizeValue, authority: authority) else { return false }
+                      write(kAXSizeAttribute, sizeValue) else { return false }
             case .move(var origin):
                 guard let point = AXValueCreate(.cgPoint, &origin),
-                      window.set(kAXPositionAttribute, point, authority: authority) else { return false }
+                      write(kAXPositionAttribute, point) else { return false }
             }
             return true
         }
