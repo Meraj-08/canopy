@@ -149,6 +149,7 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
     public let maxAXAgeSeconds: Double
     public let maxCrossModalSkewSeconds: Double
     public let maxOwnActionSuppressionSeconds: Double
+    public let visualSettleSeconds: Double
     public let cellDeltaThreshold: Int
     public let stabilityTolerance: Int
     public let minPersistentCells: Int
@@ -162,6 +163,7 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
         case maxAXAgeSeconds = "max_ax_age_seconds"
         case maxCrossModalSkewSeconds = "max_cross_modal_skew_seconds"
         case maxOwnActionSuppressionSeconds = "max_own_action_suppression_seconds"
+        case visualSettleSeconds = "visual_settle_seconds"
         case cellDeltaThreshold = "cell_delta_threshold"
         case stabilityTolerance = "stability_tolerance"
         case minPersistentCells = "min_persistent_cells"
@@ -176,6 +178,7 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
         maxAXAgeSeconds: Double = 1.5,
         maxCrossModalSkewSeconds: Double = 0.75,
         maxOwnActionSuppressionSeconds: Double = 2.0,
+        visualSettleSeconds: Double = 0.35,
         cellDeltaThreshold: Int = 20,
         stabilityTolerance: Int = 6,
         minPersistentCells: Int = 4,
@@ -188,6 +191,7 @@ public struct LocalObservationConfig: Codable, Sendable, Equatable {
         self.maxAXAgeSeconds = max(0.1, maxAXAgeSeconds)
         self.maxCrossModalSkewSeconds = max(0.05, maxCrossModalSkewSeconds)
         self.maxOwnActionSuppressionSeconds = max(0.05, maxOwnActionSuppressionSeconds)
+        self.visualSettleSeconds = max(0.05, visualSettleSeconds)
         self.cellDeltaThreshold = max(1, cellDeltaThreshold)
         self.stabilityTolerance = max(0, stabilityTolerance)
         self.minPersistentCells = max(1, minPersistentCells)
@@ -955,6 +959,7 @@ public struct LocalObservationTracker: Sendable {
     private var minimumEvidenceTimestamp: Double?
     private var invalidatedDuringHold: CaptureInvalidationReason?
     private var retiredHighWater: [ScopeWindowKey: HighWaterTuple] = [:]
+    private var pendingVisualChange: (sample: LocalFrameSample, report: VisualChangeReport, firstSeenAt: Double)?
 
     private var framesIngestedCount = 0
     private var framesDeduplicatedCount = 0
@@ -1176,6 +1181,9 @@ public struct LocalObservationTracker: Sendable {
             }
             return makeState(.unknownOwnActionInFlight, pairingOverride: .unknown)
         }
+        if let pending = pendingVisualChange, now.isFinite, (now - pending.firstSeenAt) >= config.visualSettleSeconds {
+            return makeState(.invalidated, pairingOverride: .unknown, reason: .staleGeneration)
+        }
         guard let boundScope, let boundScopeID, now.isFinite else {
             return makeState(.uninitialized, pairingOverride: .unknown)
         }
@@ -1337,15 +1345,26 @@ public struct LocalObservationTracker: Sendable {
 
         switch report.kind {
         case .unchanged:
+            pendingVisualChange = nil
             framesDeduplicatedCount += 1
             return decision(.ignoreLocal, notice: nil, now: now, visual: report, summary: "Deduplicated static frame locally")
 
         case .transientAnimation:
+            // When WindowFrameCache deduplicates static frames after a single-frame dialog/change,
+            // no second matching sample arrives. Keep a pending record so checkPendingVisualChange(now:)
+            // promotes it once settled, while oscillating spinners reset firstSeenAt on each new frame.
+            if report.changedCellCount >= config.minPersistentCells {
+                pendingVisualChange = (sample: sample, report: report, firstSeenAt: now)
+            } else {
+                pendingVisualChange = nil
+            }
             transientAnimationsIgnoredCount += 1
-            return decision(.ignoreLocal, notice: nil, now: now, visual: report, summary: "Ignored transient oscillation locally")
+            return decision(.ignoreLocal, notice: nil, now: now, visual: report, summary: "Buffered unconfirmed visual change pending settle or next frame")
 
         case .localControlChange:
+            pendingVisualChange = nil
             baselineLuma = sample.luma
+            requireFreshAXReread(now: now)
             axRechecksRequestedCount += 1
             return decision(
                 .recheckAXLocal,
@@ -1356,6 +1375,7 @@ public struct LocalObservationTracker: Sendable {
             )
 
         case .targetVisualShift:
+            pendingVisualChange = nil
             baselineLuma = sample.luma
             if let shiftPt = report.estimatedShiftPt, let target = trackedTarget {
                 let shiftedFrame = target.currentFrame.offsetBy(dx: shiftPt.dx, dy: shiftPt.dy)
@@ -1363,6 +1383,7 @@ public struct LocalObservationTracker: Sendable {
                     ? .movedWithinWindow(delta: shiftPt, observedFrame: shiftedFrame, source: .visualEstimate)
                     : .outsideWindow
             }
+            requireFreshAXReread(now: now)
             axRechecksRequestedCount += 1
             return decision(
                 .recheckAXLocal,
@@ -1373,7 +1394,9 @@ public struct LocalObservationTracker: Sendable {
             )
 
         case .unexpectedOverlayOrRegion:
+            pendingVisualChange = nil
             baselineLuma = sample.luma
+            requireFreshAXReread(now: now)
             semanticEscalationsCount += 1
             return decision(
                 .escalateSemantic(reason: "unexpected_visual_region"),
@@ -1384,7 +1407,9 @@ public struct LocalObservationTracker: Sendable {
             )
 
         case .largeSceneChange:
+            pendingVisualChange = nil
             baselineLuma = sample.luma
+            requireFreshAXReread(now: now)
             semanticEscalationsCount += 1
             return decision(
                 .escalateSemantic(reason: "large_scene_change"),
@@ -1393,6 +1418,81 @@ public struct LocalObservationTracker: Sendable {
                 visual: report,
                 summary: "Large persistent scene change; re-observe on demand"
             )
+        }
+    }
+
+    /// Promotes a single-frame unconfirmed visual change when upstream deduplication
+    /// (`WindowFrameCache.admit` / `.idle`) suppresses the confirming duplicate frame and
+    /// `config.visualSettleSeconds` have elapsed with no newer differing frame.
+    @discardableResult
+    public mutating func checkPendingVisualChange(now: Double) -> LocalObservationDecision? {
+        guard !isRevoked, !isHeld, invalidationReason == nil,
+              let boundScope, let pending = pendingVisualChange,
+              now.isFinite, (now - pending.firstSeenAt) >= config.visualSettleSeconds else {
+            return nil
+        }
+        pendingVisualChange = nil
+        let settled = LocalVisualChangeAnalyzer.analyze(
+            baseline: baselineLuma,
+            previous: pending.sample.luma,
+            current: pending.sample.luma,
+            gridWidth: pending.sample.gridWidth,
+            gridHeight: pending.sample.gridHeight,
+            windowBounds: boundScope.bounds,
+            trackedTargetNormalizedRect: trackedTarget?.normalizedFrameInWindow,
+            config: config
+        )
+        baselineLuma = pending.sample.luma
+        previousLuma = pending.sample.luma
+        guard settled.kind != .unchanged && settled.kind != .transientAnimation else {
+            return nil
+        }
+        requireFreshAXReread(now: now)
+        switch settled.kind {
+        case .unexpectedOverlayOrRegion:
+            semanticEscalationsCount += 1
+            return decision(
+                .escalateSemantic(reason: "unexpected_visual_region"),
+                notice: makeNotice(.dialogAppeared, frameSeq: pending.sample.sequence, timestamp: now),
+                now: now,
+                visual: settled,
+                summary: "Settled single-frame visual region detected after deduplication; re-read on demand"
+            )
+        case .largeSceneChange:
+            semanticEscalationsCount += 1
+            return decision(
+                .escalateSemantic(reason: "large_scene_change"),
+                notice: makeNotice(.changed, frameSeq: pending.sample.sequence, timestamp: now),
+                now: now,
+                visual: settled,
+                summary: "Settled single-frame large scene change detected; re-read on demand"
+            )
+        case .targetVisualShift:
+            if let shiftPt = settled.estimatedShiftPt, let target = trackedTarget {
+                let shiftedFrame = target.currentFrame.offsetBy(dx: shiftPt.dx, dy: shiftPt.dy)
+                lastTargetMovement = boundScope.bounds.contains(shiftedFrame)
+                    ? .movedWithinWindow(delta: shiftPt, observedFrame: shiftedFrame, source: .visualEstimate)
+                    : .outsideWindow
+            }
+            axRechecksRequestedCount += 1
+            return decision(
+                .recheckAXLocal,
+                notice: makeNotice(.moved, frameSeq: pending.sample.sequence, timestamp: now),
+                now: now,
+                visual: settled,
+                summary: "Settled single-frame target visual shift; re-read AX before any write"
+            )
+        case .localControlChange:
+            axRechecksRequestedCount += 1
+            return decision(
+                .recheckAXLocal,
+                notice: makeNotice(.changed, frameSeq: pending.sample.sequence, timestamp: now),
+                now: now,
+                visual: settled,
+                summary: "Settled single-frame control change; re-read AX locally"
+            )
+        case .unchanged, .transientAnimation:
+            return nil
         }
     }
 
@@ -1777,6 +1877,19 @@ public struct LocalObservationTracker: Sendable {
                 return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Ignored unrelated window geometry event")
             }
             let effectiveDisplay = newDisplay ?? boundScope.display
+            // Ignore late or duplicate move/resize events whose bounds and effective display
+            // already match the active bound scope after WindowFrameStream layout recovery.
+            if !isHeld && !isRevoked && invalidationReason == nil
+                && WindowPlacement.matches(newBounds, boundScope.bounds)
+                && effectiveDisplay == boundScope.display {
+                return decision(
+                    .ignoreLocal,
+                    notice: nil,
+                    now: now,
+                    visual: nil,
+                    summary: "Ignored late/duplicate window geometry event matching current bound scope"
+                )
+            }
             if let currentDisplay = boundScope.display, let effectiveDisplay,
                currentDisplay.hasMixedScaleOrDisplayChange(comparedTo: effectiveDisplay) {
                 return invalidate(reason: .displayScaleChanged, now: now, summary: "Window moved across mixed-scale display")
@@ -1821,6 +1934,7 @@ public struct LocalObservationTracker: Sendable {
             }
             activeDialogBounds = dialogBounds
             lastTargetMovement = .occludedByDialog(bounds: dialogBounds)
+            requireFreshAXReread(now: now)
             semanticEscalationsCount += 1
             return decision(
                 .escalateSemantic(reason: "unexpected_dialog_appeared"),
@@ -1835,6 +1949,7 @@ public struct LocalObservationTracker: Sendable {
                 return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Ignored dialog dismissal on unrelated window")
             }
             activeDialogBounds = nil
+            requireFreshAXReread(now: now)
             axRechecksRequestedCount += 1
             return decision(
                 .recheckAXLocal,
@@ -1854,6 +1969,7 @@ public struct LocalObservationTracker: Sendable {
                 ownActionEventsDeferredCount += 1
                 return decision(.ignoreLocal, notice: nil, now: now, visual: nil, summary: "Deferred AX notice during bounded own-action window")
             }
+            requireFreshAXReread(now: now)
             axRechecksRequestedCount += 1
             return decision(
                 .recheckAXLocal,
@@ -1863,6 +1979,12 @@ public struct LocalObservationTracker: Sendable {
                 summary: "AX notice received; recheck AX locally"
             )
         }
+    }
+
+    private mutating func requireFreshAXReread(now: Double) {
+        lastAXIdentity = nil
+        requiresRereadAfterMissedEvents = true
+        advanceMinimumEvidenceTimestamp(now)
     }
 
     private mutating func expireOwnActionIfTimedOut(now: Double) {
@@ -1947,6 +2069,7 @@ public struct LocalObservationTracker: Sendable {
     private mutating func clearEvidenceAndLuma() {
         lastFrameIdentity = nil
         lastAXIdentity = nil
+        pendingVisualChange = nil
         if !baselineLuma.isEmpty {
             for i in baselineLuma.indices { baselineLuma[i] = 0 }
             baselineLuma.removeAll(keepingCapacity: false)

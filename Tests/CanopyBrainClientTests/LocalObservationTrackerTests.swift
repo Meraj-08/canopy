@@ -497,6 +497,96 @@ struct LocalObservationTrackerTests {
         }
     }
 
+    @Test func pr298ReviewFindingsInvalidateOnChangeSignalsSettleSingleFrameAndIgnoreDuplicateMove() {
+        let btn = AXElementSnapshot(ref: 1, role: "AXButton", label: "Save", frame: [120, 120, 80, 30])
+        func ax(_ gen: UInt64, _ ts: Double, layout: UInt64 = 1, scope: WindowCaptureScope? = nil) -> LocalAXObservationSnapshot {
+            .init(scopeID: scopeID, captureGeneration: gen, layoutRevision: layout, timestamp: ts, scope: scope ?? editorScope, elements: [btn])
+        }
+
+        // Finding 1: layout/value/dialog/visual changes clear lastAXIdentity, require reread,
+        // and cannot be cleared by a frame alone or delayed pre-signal AX.
+        for kind: ObservationWindowEvent.Kind in [
+            .axLayoutChanged,
+            .axValueChanged(elementRef: 1),
+            .sheetOrDialogAppeared(role: "AXSheet", title: "Confirm", bounds: CGRect(x: 200, y: 200, width: 200, height: 100)),
+            .sheetOrDialogDismissed
+        ] {
+            var t = LocalObservationTracker()
+            t.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 4, layoutRevision: 1, now: 10.0)
+            _ = t.ingestFrame(makeFrame(seq: 1, generation: 4, layoutRevision: 1, timestamp: 10.0, luma: flatGrid(40)), now: 10.0)
+            _ = t.ingestAXSnapshot(ax(4, 10.05), now: 10.05)
+            #expect(t.freshness(now: 10.08).freshForRereadOnly)
+
+            let evDecision = t.ingestWindowEvent(
+                ObservationWindowEvent(kind: kind, timestamp: 10.1, sourcePID: 501, sourceWindowID: 7701),
+                now: 10.1
+            )
+            #expect(!evDecision.freshness.freshForRereadOnly)
+            #expect(t.lastAXIdentity == nil)
+
+            // Frame alone does NOT clear reread requirement.
+            _ = t.ingestFrame(makeFrame(seq: 2, generation: 4, layoutRevision: 1, timestamp: 10.15, luma: flatGrid(40)), now: 10.15)
+            #expect(!t.freshness(now: 10.16).freshForRereadOnly)
+
+            // Delayed pre-signal AX does NOT clear reread requirement.
+            _ = t.ingestAXSnapshot(ax(4, 10.09), now: 10.17)
+            #expect(t.lastAXIdentity == nil)
+            #expect(!t.freshness(now: 10.18).freshForRereadOnly)
+
+            // Strictly newer complete AX clears reread requirement and pairs cleanly.
+            _ = t.ingestAXSnapshot(ax(4, 10.2), now: 10.2)
+            #expect(t.freshness(now: 10.22).freshForRereadOnly)
+        }
+
+        // Finding 2: Single changed frame followed by upstream deduplication (no confirming repeat)
+        // settles after visualSettleSeconds and reports escalation + invalidates stale AX.
+        var tSettle = LocalObservationTracker(config: LocalObservationConfig(visualSettleSeconds: 0.35))
+        tSettle.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 2, layoutRevision: 1, now: 1.0)
+        _ = tSettle.ingestFrame(makeFrame(seq: 1, generation: 2, layoutRevision: 1, timestamp: 1.0, luma: flatGrid(30)), now: 1.0)
+        _ = tSettle.ingestAXSnapshot(ax(2, 1.02), now: 1.02)
+
+        var dialogGrid = flatGrid(30)
+        paintRect(in: &dialogGrid, cols: 10...13, rows: 10...13, luma: 240)
+        let firstDialog = tSettle.ingestFrame(makeFrame(seq: 2, generation: 2, layoutRevision: 1, timestamp: 1.1, luma: dialogGrid), now: 1.1)
+        #expect(firstDialog.route == .ignoreLocal)
+        #expect(tSettle.checkPendingVisualChange(now: 1.3) == nil)
+        #expect(!tSettle.freshness(now: 1.5).freshForRereadOnly)
+
+        let settled = tSettle.checkPendingVisualChange(now: 1.5)
+        #expect(settled?.route == .escalateSemantic(reason: "unexpected_visual_region"))
+        #expect(settled?.sceneNotice?.kind == .dialogAppeared)
+        #expect(tSettle.lastAXIdentity == nil)
+        #expect(settled?.freshness.freshForRereadOnly == false)
+
+        // Pending visual change is cleared on Stop.
+        tSettle.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 3, layoutRevision: 1, now: 2.0)
+        _ = tSettle.ingestFrame(makeFrame(seq: 3, generation: 3, layoutRevision: 1, timestamp: 2.0, luma: flatGrid(30)), now: 2.0)
+        _ = tSettle.ingestFrame(makeFrame(seq: 4, generation: 3, layoutRevision: 1, timestamp: 2.1, luma: dialogGrid), now: 2.1)
+        _ = tSettle.ingestWindowEvent(ObservationWindowEvent(kind: .stopRequested, timestamp: 2.15, sourcePID: 501, sourceWindowID: 7701), now: 2.15)
+        #expect(tSettle.checkPendingVisualChange(now: 3.0) == nil)
+
+        // Finding 3: Late/duplicate move or resize matching current bound scope after recovery is ignored.
+        var tDupMove = LocalObservationTracker()
+        tDupMove.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 6, layoutRevision: 3, now: 5.0)
+        _ = tDupMove.ingestFrame(makeFrame(seq: 1, generation: 6, layoutRevision: 3, timestamp: 5.0, luma: flatGrid(50)), now: 5.0)
+        _ = tDupMove.ingestAXSnapshot(ax(6, 5.02, layout: 3), now: 5.02)
+        let dupMove = tDupMove.ingestWindowEvent(
+            ObservationWindowEvent(kind: .windowMoved(bounds: editorScope.bounds, display: retina), timestamp: 5.05, sourcePID: 501, sourceWindowID: 7701),
+            now: 5.05
+        )
+        #expect(dupMove.route == .ignoreLocal)
+        #expect(tDupMove.invalidationReason == nil)
+        #expect(tDupMove.freshness(now: 5.06).freshForRereadOnly)
+
+        // Genuine move still invalidates as before.
+        let realMove = tDupMove.ingestWindowEvent(
+            ObservationWindowEvent(kind: .windowMoved(bounds: editorScope.bounds.offsetBy(dx: 20, dy: 0), display: retina), timestamp: 5.1, sourcePID: 501, sourceWindowID: 7701),
+            now: 5.1
+        )
+        #expect(realMove.route == .recheckAXLocal)
+        #expect(tDupMove.invalidationReason == .windowMoved)
+    }
+
     @Test func measuresSyntheticLocalLatencySeparatelyFromDeviceClaims() throws {
         var tracker = LocalObservationTracker()
         tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 1, layoutRevision: 0, now: 1.0)
