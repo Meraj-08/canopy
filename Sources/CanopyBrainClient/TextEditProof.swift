@@ -19,107 +19,6 @@ enum TextEditStyle: Equatable {
     }
 }
 
-private struct AXTextRun {
-    static let fontKey = NSAttributedString.Key("AXFont")
-    static let underlineKey = NSAttributedString.Key("AXUnderline")
-
-    let attributes: [NSAttributedString.Key: Any]
-    let range: NSRange
-
-    init?(_ text: NSAttributedString, at index: Int) {
-        var range = NSRange()
-        attributes = text.attributes(at: index, effectiveRange: &range)
-        guard NSMaxRange(range) > index else { return nil }
-        self.range = range
-    }
-
-    var fontInfo: [String: Any]? { attributes[Self.fontKey] as? [String: Any] }
-
-    var axFont: NSFont? {
-        guard let name = fontInfo?["AXFontName"] as? String,
-              let font = NSFont(name: name, size: 12), font.fontName == name else { return nil }
-        return font
-    }
-}
-
-package enum ParagraphFormatting: Equatable, Sendable {
-    case plain, loss, unreadable
-
-    @MainActor static func assess(_ text: NSAttributedString?) -> Self {
-        guard let text else { return .unreadable }
-        let structural: [NSAttributedString.Key] = [
-            .init("AXLink"), .link, .init("AXAttachment"), .attachment,
-            .init("AXListItemLevel"), .init("AXListItemPrefix"), .init("AXListItemIndex")
-        ]
-        let flags: [NSAttributedString.Key] = [
-            AXTextRun.underlineKey, .underlineStyle, .init("AXFontBold"), .init("AXFontItalic"),
-            .init("AXStrikethrough"), .strikethroughStyle, .init("AXSuperscript"), .init("AXShadow")
-        ]
-        let colourKeys: Set<NSAttributedString.Key> = [
-            .init("AXForegroundColor"), .init("AXBackgroundColor"), .foregroundColor, .backgroundColor
-        ]
-        var previousColours: NSDictionary?
-        var previousFontName: String?
-        var previousSize: Double?
-        var unreadable = false
-        var index = 0
-        while index < text.length {
-            guard let run = AXTextRun(text, at: index) else { return .unreadable }
-            index = NSMaxRange(run.range)
-            let attrs = run.attributes
-            if structural.contains(where: { attrs[$0] != nil }) { return .loss }
-            for key in flags {
-                guard let value = attrs[key] else { continue }
-                if let number = value as? NSNumber {
-                    if number.doubleValue != 0 { return .loss }
-                } else {
-                    unreadable = true
-                }
-            }
-            for key: NSAttributedString.Key in [.init("AXParagraphStyle"), .paragraphStyle] {
-                guard let value = attrs[key] else { continue }
-                if let style = value as? NSParagraphStyle {
-                    if !style.textLists.isEmpty { return .loss }
-                } else {
-                    unreadable = true
-                }
-            }
-            let colours = NSDictionary(dictionary: attrs.filter { colourKeys.contains($0.key) })
-            if let previousColours, !previousColours.isEqual(colours) { return .loss }
-            previousColours = colours
-
-            guard attrs[AXTextRun.fontKey] != nil || attrs[.font] != nil else { continue }
-            let font = run.axFont ?? attrs[.font] as? NSFont
-            let fontInfo = run.fontInfo
-            if fontInfo?["AXFontBold"] as? Bool == true || fontInfo?["AXFontItalic"] as? Bool == true { return .loss }
-            if let name = fontInfo?["AXFontName"] as? String ?? font?.fontName {
-                if let previousFontName, previousFontName != name { return .loss }
-                previousFontName = name
-            }
-            if let font {
-                let traits = font.fontDescriptor.symbolicTraits
-                if traits.contains(.bold) || traits.contains(.italic) { return .loss }
-            } else {
-                // AppKit can report a private system face that NSFont cannot open by name.
-                let italic = NSFontManager.shared.convert(.systemFont(ofSize: 12), toHaveTrait: .italicFontMask)
-                if italic.fontDescriptor.symbolicTraits.contains(.italic),
-                   fontInfo?["AXFontName"] as? String == italic.fontName { return .loss }
-                unreadable = true
-            }
-            let size = fontInfo?["AXFontSize"] as? NSNumber
-            let points = size?.doubleValue ?? (fontInfo == nil ? font.map { Double($0.pointSize) } : nil)
-            if let points, points.isFinite, points > 0 {
-                if let previousSize, previousSize != points { return .loss }
-                previousSize = points
-            } else {
-                unreadable = true
-            }
-        }
-        if text.string.unicodeScalars.contains("\u{FFFC}") { return .loss }
-        return unreadable ? .unreadable : .plain
-    }
-}
-
 /// Compare the complete runs with just the requested trait removed inside the
 /// selection. Keep only attributes, offsets and a digest of the document.
 @MainActor
@@ -148,16 +47,17 @@ struct ParagraphBoldProof {
 
     private static func runs(_ text: NSAttributedString, _ range: NSRange, _ style: TextEditStyle,
                              applied: Bool) -> (attributes: NSAttributedString, size: Double?)? {
-        let key = AXTextRun.fontKey
-        let underline = AXTextRun.underlineKey
+        let key = NSAttributedString.Key("AXFont")
+        let underline = NSAttributedString.Key("AXUnderline")
         let result = NSMutableAttributedString(string: String(repeating: " ", count: text.length))
         var size: Double?
         var index = 0
         while index < text.length {
-            guard let entry = AXTextRun(text, at: index), var info = entry.fontInfo,
-                  let font = entry.axFont else { return nil }
-            var attrs = entry.attributes
-            let run = entry.range
+            var run = NSRange()
+            var attrs = text.attributes(at: index, effectiveRange: &run)
+            guard var info = attrs[key] as? [String: Any], let name = info["AXFontName"] as? String,
+                  let font = NSFont(name: name, size: 12), font.fontName == name,
+                  NSMaxRange(run) > index else { return nil }
             if style != .bold {
                 guard let points = info["AXFontSize"] as? NSNumber, points.doubleValue.isFinite,
                       points.doubleValue > 0 else { return nil }

@@ -112,19 +112,12 @@ final class ParagraphHandoff {
         remaining = new ? ["open", "new_document", "type"] : ["type"]
     }
 
-    var formattingNotice: String? {
-        guard source.reorder == nil else { return nil }
-        let language = ParagraphIntent.newDocumentLanguage(transfer.original) ?? .english
-        switch source.formatting {
-        case .plain: return nil
-        case .loss:
-            return language.choose("Only plain text is copied. Formatting stays in the original.",
-                                   "सिर्फ़ सादा टेक्स्ट कॉपी होगा। फ़ॉर्मैटिंग मूल दस्तावेज़ में रहेगी।",
-                                   "Sirf plain text copy hoga. Formatting original document mein rahegi.")
-        case .unreadable:
-            return language.choose("Formatting may not be copied.", "फ़ॉर्मैटिंग शायद कॉपी न हो।",
-                                   "Formatting shayad copy na ho.")
-        }
+    static func formattingNotice(for kind: String, transfer: ParagraphHandoff?) -> String? {
+        guard kind == "type", let transfer, transfer.source.reorder == nil else { return nil }
+        let language = ParagraphIntent.newDocumentLanguage(transfer.transfer.original) ?? .english
+        return language.choose("Only the words are copied. Formatting stays in the original.",
+                               "सिर्फ़ सादा टेक्स्ट कॉपी होगा। फ़ॉर्मैटिंग मूल दस्तावेज़ में रहेगी।",
+                               "Sirf plain text copy hoga. Formatting original document mein rahegi.")
     }
 
     var wireRequest: String {

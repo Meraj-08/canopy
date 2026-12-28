@@ -247,7 +247,7 @@ extension LiveSessionController {
                 self.statusLine = line
                 self.companion.transition(to: .confirming, text: line)
                 defer { if self.connection === conn { self.pendingApproval = nil } }
-                let notice = action.kind == "type" ? transfer?.formattingNotice : nil
+                let notice = ParagraphHandoff.formattingNotice(for: action.kind, transfer: transfer)
                 let approved = await self.reviewPanel.confirmAction(request, notice: notice, pointer: {
                     self.approvalPointer(detector, window: $0)
                 }) {
