@@ -1,0 +1,151 @@
+"""Synthetic owner and native evidence only. No server or desktop."""
+from dataclasses import replace
+from pathlib import Path
+import unittest
+
+from canopy_brain.storage.journal import ActionJournal, JournalStatus as Status
+from canopy_brain.task_plan import TaskPlan
+from canopy_brain.task_snapshot import Native, Outcome, PauseOwner, Receipt, Run, Snapshot
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.db = ActionJournal(Path(":memory:"), comparison_key=b"x" * 32)
+        self.addCleanup(self.db.close)
+        plan = TaskPlan.parse("Open A then B then C",
+                              '[[],[["app","A",[]],["app","B",[1]],["app","C",[2]]]]')
+        rows = []
+        for node, name in enumerate("AB", 1):
+            rows.append(dict(action="open", activated=name, evidence="Foreground app verified"))
+            plan = plan.observe(node, rows, cmd_id=name)
+            self.write(name)
+        self.run = Run("task", "session", plan, self.db, self.db.generation)
+        self.owner = PauseOwner(self.run)
+        self.rows = tuple(Receipt(self.run, name, node, 1, "open") for node, name in enumerate("AB", 1))
+
+    def write(self, cmd, status=Status.VERIFIED, kind="open"):
+        key = self.db.record_intent(session_id="session", action_id=cmd, permit_id="p" + cmd,
+                                    target_app="fixture", command_kind=kind)
+        if status != Status.INTENT:
+            self.assertTrue(self.db.mark(key, Status.DISPATCHED))
+            if status != Status.DISPATCHED:
+                self.assertTrue(self.db.mark(key, status))
+        return key
+
+    def capture(self, **changes):
+        pause = self.owner.wait()
+        return replace(Snapshot(pause, self.rows, True, (), 0, 0, Native(pause, True, True)), **changes)
+
+    def decide(self, **changes):
+        shot = self.capture(**changes)
+        return self.owner.continue_once(shot.pause, shot)
+
+    def test_repeat_wait_supersedes_old_continue_and_never_replays(self):
+        first = self.capture()
+        second = self.capture()
+        self.assertIs(first.pause.run.plan, second.pause.run.plan)
+        self.assertEqual(self.owner.continue_once(first.pause, first), Outcome.STALE)
+        self.assertEqual(self.owner.continue_once(second.pause, second), Outcome.RECHECK)
+        self.assertEqual(self.owner.continue_once(second.pause, second), Outcome.STALE)
+        self.assertEqual(len(self.db.recent()), 2)
+
+    def test_stop_wins_even_without_evidence(self):
+        shot = self.capture()
+        self.assertEqual(self.owner.stop(), Outcome.STOP)
+        self.assertIsNone(self.owner.wait())
+        self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.STOP)
+
+    def test_order_identity_and_off_plan(self):
+        a, b = self.rows
+        for rows in [(b, a), (a, a), (a,), (a, b, replace(b, cmd_id="extra")),
+                     (a, replace(b, cmd_id="A")), (a, replace(b, node=1)),
+                     (a, replace(b, revision=True)), (a, replace(b, action="type")),
+                     (a, replace(b, run=replace(self.run)))]:
+            self.assertEqual(self.decide(receipts=rows), Outcome.GAP)
+
+    def test_different_session_cannot_claim_same_command_ids(self):
+        run = replace(self.run, session_id="other")
+        self.owner = PauseOwner(run)
+        self.assertEqual(self.decide(receipts=tuple(replace(r, run=run) for r in self.rows)), Outcome.GAP)
+
+    def test_sent_and_pending_without_graph_nodes(self):
+        for changes in [dict(recovery_sent=1), dict(press_sent=1), dict(pending=("unknown",))]:
+            self.assertEqual(self.decide(**changes), Outcome.UNSETTLED)
+        self.owner = PauseOwner(replace(self.run, plan=self.run.plan.mark_sent(3)))
+        self.assertEqual(self.decide(), Outcome.UNSETTLED)
+
+    def test_verified_but_wrong_target_also_marks_sent(self):
+        row = dict(action="open", activated="D", evidence="Foreground app verified")
+        plan = self.run.plan.observe(3, [{}, {}, row], cmd_id="C")
+        self.assertEqual(plan.sent, (3,))
+        self.owner = PauseOwner(replace(self.run, plan=plan))
+        self.assertEqual(self.decide(), Outcome.UNSETTLED)
+
+    def test_late_mail_verified_is_still_a_gap(self):
+        key = self.write("mail1", Status.UNCERTAIN, "mail")
+        shot = self.capture()
+        self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.UNSETTLED)
+        self.assertTrue(self.db.reconcile(key, Status.VERIFIED))
+        self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.STALE)
+        self.assertEqual(self.decide(), Outcome.GAP)
+
+    def test_mail_zero_dispatch_does_not_clear_native_fence(self):
+        key = self.write("mail2", Status.UNCERTAIN, "mail")
+        self.assertTrue(self.db.reconcile(key, Status.NOT_SENT))
+        self.assertEqual(self.decide(native=None), Outcome.UNKNOWN)
+        for drained, clear in [(False, True), (True, False), (True, 1)]:
+            shot = self.capture()
+            blocked = replace(shot, native=Native(shot.pause, drained, clear))
+            self.assertEqual(self.owner.continue_once(shot.pause, blocked), Outcome.UNKNOWN)
+        self.assertEqual(self.decide(), Outcome.RECHECK)
+
+    def test_unresolved_and_hidden_history(self):
+        self.write("stroke", Status.STOPPED, "canvas")
+        for i in range(24):
+            self.write(str(i), Status.NOT_SENT)
+        self.assertEqual(self.decide(), Outcome.UNSETTLED)
+        self.db.clear_history()
+        self.assertEqual(self.decide(), Outcome.UNKNOWN)
+        self.assertEqual(self.db.unresolved_count(), 1)
+
+    def test_restart_missing_or_stale_proof(self):
+        old = self.capture()
+        self.owner = PauseOwner(replace(self.run))
+        self.assertEqual(self.owner.continue_once(old.pause, old), Outcome.STALE)
+        for changes in [dict(complete=False), dict(pending=None), dict(press_sent=False),
+                        dict(receipts=None), dict(native=old.native)]:
+            self.assertEqual(self.decide(**changes), Outcome.UNKNOWN)
+        pause = self.owner.wait()
+        self.assertEqual(self.owner.continue_once(pause, None), Outcome.UNKNOWN)
+        self.assertEqual(self.owner.continue_once(pause, old), Outcome.STALE)
+
+    def test_changes_after_wait_are_seen_at_continue(self):
+        shot = self.capture()
+        self.write("stroke", Status.DISPATCHED, "canvas")
+        self.assertEqual(self.owner.continue_once(shot.pause, shot), Outcome.UNSETTLED)
+
+    def test_missing_journal_rows_and_invalid_plan_bindings(self):
+        empty = ActionJournal(Path(":memory:"), comparison_key=b"y" * 32)
+        self.addCleanup(empty.close)
+        run = replace(self.run, journal=empty)
+        self.owner = PauseOwner(run)
+        self.assertEqual(self.decide(receipts=tuple(replace(r, run=run) for r in self.rows)), Outcome.GAP)
+        first, second = self.run.plan.results
+        for bad in [replace(second, receipt=1), replace(second, cmd_id=None),
+                    replace(second, cmd_id="A"), replace(second, plan_revision=2)]:
+            plan = replace(self.run.plan, results=(first, bad))
+            run = replace(self.run, plan=plan)
+            self.owner = PauseOwner(run)
+            rows = tuple(replace(r, run=run) for r in self.rows)
+            self.assertEqual(self.decide(receipts=rows), Outcome.GAP)
+
+    def test_unknown_owner_inputs(self):
+        for run in [replace(self.run, journal=None), replace(self.run, plan=None),
+                    replace(self.run, generation=True), replace(self.run, task_id=" ")]:
+            self.owner = PauseOwner(run)
+            self.assertEqual(self.decide(receipts=tuple(replace(r, run=run) for r in self.rows)),
+                             Outcome.UNKNOWN)
+
+    def test_unavailable_history(self):
+        self.db.close()
+        self.assertEqual(self.decide(), Outcome.UNKNOWN)
