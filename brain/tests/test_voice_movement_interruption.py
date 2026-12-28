@@ -114,8 +114,14 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
         self.assertEqual(dispatched, [], "Dispatched while Hindi final was unresolved")
 
     async def test_addressed_wait_for_me_before_receipt_releases_next_drawing_once(self):
+        await self.check_early_release("Canopy, wait for me")
+
+    async def test_hold_on_tight_before_receipt_releases_next_drawing_once(self):
+        await self.check_early_release("Canopy, hold on tight")
+
+    async def check_early_release(self, text):
         await self.start_motion()
-        await self.check_non_controls(("Canopy, wait for me",))
+        await self.check_non_controls((text,))
         self.submit("action.result", cmd_id="first", ok=True, verified=True, evidence="Readback")
         self.assertEqual((await self.read("action.execute")).data["cmd_id"], "next")
         self.assertTrue(self.socket.sent.empty())
@@ -123,11 +129,19 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
     async def test_ordinary_wait_tails_do_not_reach_native_pause_fallback(self):
         await self.start_motion()
         await self.check_non_controls(("Canopy, please wait until tomorrow", "Canopy, wait here",
-                                       "Canopy, wait a little longer", "Canopy, wait for the next bus"))
+                                       "Canopy, wait a little longer", "Canopy, wait for the next bus",
+                                       "Canopy, pause music", "Canopy, hold on tight!",
+                                       "Canopy, wait, this is ordinary speech"))
 
     async def test_recognized_wait_blocks_dispatch_before_mac_pause(self):
+        await self.check_native_pause("Canopy, wait")
+
+    async def test_recognized_correction_blocks_dispatch_before_mac_pause(self):
+        await self.check_native_pause("Canopy, wait, actually move left")
+
+    async def check_native_pause(self, text):
         await self.start_motion()
-        self.stt.canned_text = "Canopy, wait"
+        self.stt.canned_text = text
         self.feed(1)
         await self.read("live.stroke")
         self.assertEqual((await self.read("live.stroke")).data["text"], self.stt.canned_text)
@@ -339,6 +353,9 @@ class TestVoiceMovementInterruption(VoiceSessionFixture):
 
     async def test_addressed_wait_for_me_after_receipt_releases_next_drawing_once(self):
         await self.check_late_release("Canopy, wait for me")
+
+    async def test_hold_on_tight_after_receipt_releases_next_drawing_once(self):
+        await self.check_late_release("Canopy, hold on tight")
 
     async def check_late_release(self, text):
         await self.start_motion()

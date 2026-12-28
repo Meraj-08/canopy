@@ -20,7 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import websockets
 
@@ -383,17 +383,34 @@ class _PlanObservation:
 # Bound the entire interruption, including missing finals and a missing Mac pause.
 _STROKE_HOLD_SECONDS = 35.0
 _BARE_STROKE_WAIT = re.compile(r"wait(?:[\s,.!?…।]+wait)*[,.!?…।]*", re.I)
-# CommandIntentParser.parseWaitOrRuko excludes these space-separated
-# tails. Never send them to the Mac's unrecognized-stroke pause fallback.
-_STROKE_NON_COMMAND = re.compile(
-    r"^(?:please[, ]+)?(?:wait|pause|hold on|ek minute|thoda ruko|एक मिनट|थोड़ा रुको) "
-    r"(?:for|until|till|a|an|the|here|there|mat|मत)(?=$|[\s,.:!?…।—–-])", re.I,
-)
 _STROKE_PAUSE = re.compile(
     r"^(?:please[, ]+)?(?:wait(?: a (?:moment|second))?|pause(?: here| the task| karo| kar do)?|"
     r"hold on|ek minute|ek second|thoda ruko|[zj]ara ruko|th[ae]hro|"
     r"पॉज़?(?: करो)?|एक मिनट|एक सेकंड|थोड़ा रुको|ज़?रा रुको|जरा रुको|ठहरो)(?=$|[\s,.:!?…।—–-])", re.I,
 )
+# Only positive correction cues can extend a pause lead. A prefix alone
+# must never send ordinary speech to the Mac's fallback pause handler.
+_STROKE_CORRECTION = re.compile(
+    r"(?:(?:actually|instead|darasal|nahi|nahin|balki|दरअसल|नहीं|बल्कि)[, ]+)?"
+    r"(?:use|keep|make|draw|change|move|open|select|replace|skip|try|switch|pick|choose|write|put|"
+    r"send|save|close|delete|check|find|show|bold|italic|undo|redo|copy|paste|type|click|scroll|"
+    r"go|do|take|set|add|remove|rename|format|align) .+|"
+    r"(?:a bit |a little |slightly )?(?:smaller|bigger|larger|tinier|left|right|up|down|higher|lower)|"
+    r".+ (?:instead|kar do|kardo|karo|rakho|kholo|banao|badlo|chuno|कर दो|करो|रखो|खोलो|बनाओ|बदलो|चुनो)", re.I,
+)
+
+
+def _stroke_pause_intent(phrase: str) -> Literal["pause", "correction", "ordinary"] | None:
+    """Classify pause leads only. Direct drawing edits remain native decisions."""
+    clean = phrase.rstrip(",.:!?…।—–- ")
+    if _STROKE_PAUSE.fullmatch(clean) or _BARE_STROKE_WAIT.fullmatch(phrase):
+        return "pause"
+    lead = _STROKE_PAUSE.match(clean)
+    if not lead:
+        return None
+    tail = clean[lead.end():].lstrip(",.:!?…।—–- ")
+    return "correction" if _STROKE_CORRECTION.fullmatch(tail) else "ordinary"
+
 
 
 class _SessionDispatch(DesktopDispatch):
@@ -3728,23 +3745,22 @@ class CanopyBrainServer:
                 valid = (command.strip() and not context.dictating and not literal
                          and not context.evidence.rejection_reason() and not session.privacy.scrub_request(text)[1])
                 if not correction_paused:
-                    phrase = " ".join(command.split())
-                    pause = _STROKE_PAUSE.fullmatch(phrase.rstrip(",.:!?…।—–- "))
+                    intent = _stroke_pause_intent(" ".join(command.split())) if valid and addressed else None
                     if valid and not addressed and _BARE_STROKE_WAIT.fullmatch(text.strip()):
                         pause_for_correction()
                     elif stroke_command != drawing_command():
                         # No native parser remains to distinguish a correction
                         # prefix from ordinary speech such as "wait for me".
-                        if valid and addressed and (pause or _BARE_STROKE_WAIT.fullmatch(phrase)):
+                        if intent == "pause":
                             pause_for_correction()
                         else:
                             release_stroke()
                     elif (not valid or not addressed or len(text.encode()) > 200
-                          or (not pause and _STROKE_NON_COMMAND.match(phrase))):
+                          or intent == "ordinary"):
                         release_stroke()
                         await voice_feedback("Start with Canopy and repeat, or type the change.")
                     else:
-                        stroke_pausing |= bool(_STROKE_PAUSE.match(phrase))
+                        stroke_pausing |= intent in ("pause", "correction")
                         release_stroke()
                         await emit("live.stroke", {"cmd_id": stroke_command, "seq": stroke_sequence,
                                                    "text": text.strip(), **bounds})
