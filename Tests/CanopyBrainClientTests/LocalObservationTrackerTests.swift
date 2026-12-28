@@ -1,0 +1,532 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import CanopyBrainClient
+
+@Suite("Section 2 · Local observation change tracking, freshness, movement, invalidation, and synthetic latency")
+struct LocalObservationTrackerTests {
+    private let retina = DisplayGeometry(id: 1, widthPt: 1512, heightPt: 982, scale: 2.0, originX: 0, originY: 0)
+    private let external = DisplayGeometry(id: 2, widthPt: 1920, heightPt: 1080, scale: 1.0, originX: 1512, originY: 0)
+    private let scopeID = UUID()
+
+    private var editorScope: WindowCaptureScope {
+        WindowCaptureScope(
+            pid: 501,
+            bundle: "com.example.Editor",
+            windowID: 7701,
+            bounds: CGRect(x: 100, y: 80, width: 800, height: 640),
+            display: retina
+        )
+    }
+
+    private func flatGrid(_ luma: UInt8, width: Int = 16, height: Int = 16) -> [UInt8] {
+        Array(repeating: luma, count: width * height)
+    }
+
+    private func paintRect(
+        in grid: inout [UInt8],
+        cols: ClosedRange<Int>,
+        rows: ClosedRange<Int>,
+        luma: UInt8,
+        width: Int = 16
+    ) {
+        for r in rows {
+            for c in cols {
+                grid[r * width + c] = luma
+            }
+        }
+    }
+
+    private func makeFrame(
+        scopeID: UUID? = nil,
+        seq: UInt32,
+        generation: UInt64,
+        layoutRevision: UInt64,
+        timestamp: Double,
+        scope: WindowCaptureScope? = nil,
+        luma: [UInt8]
+    ) -> LocalFrameSample {
+        LocalFrameSample(
+            scopeID: scopeID ?? self.scopeID,
+            sequence: seq,
+            captureGeneration: generation,
+            layoutRevision: layoutRevision,
+            timestamp: timestamp,
+            scope: scope ?? editorScope,
+            gridWidth: 16,
+            gridHeight: 16,
+            luma: luma
+        )
+    }
+
+    @Test func deduplicatesStaticFramesAndIgnoresTransientSpinner() {
+        var tracker = LocalObservationTracker()
+        let bound = tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 1, layoutRevision: 0, now: 10.0)
+        #expect(bound.route == .observeUpdated)
+
+        let base = flatGrid(40)
+        let first = tracker.ingestFrame(makeFrame(seq: 1, generation: 1, layoutRevision: 0, timestamp: 10.0, luma: base), now: 10.0)
+        #expect(first.route == .observeUpdated)
+        #expect(!first.route.authorizesWrite)
+
+        let dup = tracker.ingestFrame(makeFrame(seq: 2, generation: 1, layoutRevision: 0, timestamp: 10.2, luma: base), now: 10.2)
+        #expect(dup.route == .ignoreLocal)
+        #expect(dup.visualChange?.kind == .unchanged)
+        #expect(dup.sceneNotice == nil)
+
+        var spin1 = base
+        paintRect(in: &spin1, cols: 1...2, rows: 1...2, luma: 140)
+        var spin2 = base
+        paintRect(in: &spin2, cols: 1...2, rows: 1...2, luma: 210)
+
+        let s1 = tracker.ingestFrame(makeFrame(seq: 3, generation: 1, layoutRevision: 0, timestamp: 10.3, luma: spin1), now: 10.3)
+        let s2 = tracker.ingestFrame(makeFrame(seq: 4, generation: 1, layoutRevision: 0, timestamp: 10.4, luma: spin2), now: 10.4)
+        #expect(s1.route == .ignoreLocal)
+        #expect(s1.visualChange?.kind == .transientAnimation)
+        #expect(s2.route == .ignoreLocal)
+        #expect(s2.visualChange?.kind == .transientAnimation)
+        #expect(tracker.metrics.framesDeduplicated == 1)
+        #expect(tracker.metrics.transientAnimationsIgnored == 2)
+    }
+
+    @Test func visualTargetShiftAndDialogEmitIDOnlyInvalidationHintsNeverRetargetingWrites() throws {
+        var tracker = LocalObservationTracker()
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 2, layoutRevision: 1, now: 1.0)
+
+        let button = AXElementSnapshot(ref: 12, role: "AXButton", label: "Layer 1", frame: [300, 240, 100, 80])
+        #expect(tracker.trackTarget(id: "layer-1", element: button, timestamp: 1.0) == .stationary)
+
+        var base = flatGrid(30)
+        paintRect(in: &base, cols: 4...5, rows: 4...5, luma: 220)
+        _ = tracker.ingestFrame(makeFrame(seq: 1, generation: 2, layoutRevision: 1, timestamp: 1.0, luma: base), now: 1.0)
+
+        var shifted = flatGrid(30)
+        paintRect(in: &shifted, cols: 5...6, rows: 4...5, luma: 220)
+        #expect(tracker.ingestFrame(makeFrame(seq: 2, generation: 2, layoutRevision: 1, timestamp: 1.1, luma: shifted), now: 1.1).route == .ignoreLocal)
+
+        let confirmed = tracker.ingestFrame(makeFrame(seq: 3, generation: 2, layoutRevision: 1, timestamp: 1.2, luma: shifted), now: 1.2)
+        #expect(confirmed.route == .recheckAXLocal)
+        #expect(!confirmed.route.authorizesWrite)
+        #expect(confirmed.visualChange?.kind == .targetVisualShift)
+        #expect(confirmed.visualChange?.estimatedShiftGrid == CGVector(dx: 1, dy: 0))
+        #expect(confirmed.sceneNotice?.kind == .moved)
+        #expect(tracker.trackedTarget?.currentFrame == CGRect(x: 300, y: 240, width: 100, height: 80))
+
+        var withDialog = shifted
+        paintRect(in: &withDialog, cols: 10...13, rows: 10...13, luma: 240)
+        _ = tracker.ingestFrame(makeFrame(seq: 4, generation: 2, layoutRevision: 1, timestamp: 1.3, luma: withDialog), now: 1.3)
+        let escalated = tracker.ingestFrame(makeFrame(seq: 5, generation: 2, layoutRevision: 1, timestamp: 1.4, luma: withDialog), now: 1.4)
+        #expect(escalated.route == .escalateSemantic(reason: "unexpected_visual_region"))
+        #expect(escalated.sceneNotice?.kind == .dialogAppeared)
+
+        let notice = try #require(escalated.sceneNotice)
+        let encoded = try JSONEncoder().encode(notice)
+        let decoded = try JSONDecoder().decode(SceneEventNotice.self, from: encoded)
+        #expect(decoded == notice)
+    }
+
+    @Test func o1RegressionsRepeatedMovesNeverBumpGenerationAndAcceptRealReboundFrame() {
+        // O1 repro: 3 repeated window moves from 5/2 must NOT bump tracker generation/layoutRevision
+        // so that a real WindowFrameStream recovery/rebind at 6/3 succeeds cleanly.
+        var tracker = LocalObservationTracker()
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10.0)
+        let btn = AXElementSnapshot(ref: 1, role: "AXButton", label: "Save", frame: [120, 120, 80, 30])
+        _ = tracker.trackTarget(id: "save", element: btn, timestamp: 10.0)
+        _ = tracker.ingestFrame(makeFrame(seq: 1, generation: 5, layoutRevision: 2, timestamp: 10.0, luma: flatGrid(50)), now: 10.0)
+        _ = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(scopeID: scopeID, captureGeneration: 5, layoutRevision: 2, timestamp: 10.05, scope: editorScope, elements: [btn]),
+            now: 10.05
+        )
+        #expect(tracker.freshness(now: 10.1).freshForRereadOnly)
+
+        for step in 1...3 {
+            let movedBounds = editorScope.bounds.offsetBy(dx: CGFloat(step * 10), dy: 0)
+            let moved = tracker.ingestWindowEvent(
+                ObservationWindowEvent(kind: .windowMoved(bounds: movedBounds, display: retina), timestamp: 10.1 + Double(step) * 0.05, sourcePID: 501, sourceWindowID: 7701),
+                now: 10.1 + Double(step) * 0.05
+            )
+            #expect(moved.route == .recheckAXLocal)
+            #expect(tracker.captureGeneration == 5)
+            #expect(tracker.layoutRevision == 2)
+            #expect(tracker.lastFrameIdentity == nil)
+            #expect(tracker.lastAXIdentity == nil)
+            #expect(!tracker.freshness(now: 10.3).freshForRereadOnly)
+        }
+
+        // Pre-move AX snapshot at 5/2 is rejected before mutating target while invalidated!
+        let movedBtnAttempt = AXElementSnapshot(ref: 1, role: "AXButton", label: "Save", frame: [250, 250, 80, 30])
+        let preMoveAX = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(scopeID: scopeID, captureGeneration: 5, layoutRevision: 2, timestamp: 10.35, scope: editorScope, elements: [movedBtnAttempt]),
+            now: 10.35
+        )
+        #expect(preMoveAX.route == .invalidateAndBlock(.windowMoved))
+        #expect(tracker.trackedTarget?.currentFrame == CGRect(x: 120, y: 120, width: 80, height: 30))
+        #expect(tracker.lastAXIdentity == nil)
+
+        // Real WindowFrameStream recovery rebinds to 6/3 with new bounds -> frame at 6/3 succeeds!
+        let recoveredScope = WindowCaptureScope(
+            pid: 501, bundle: editorScope.bundle, windowID: 7701,
+            bounds: editorScope.bounds.offsetBy(dx: 30, dy: 0), display: retina
+        )
+        tracker.bind(scopeID: scopeID, scope: recoveredScope, captureGeneration: 6, layoutRevision: 3, now: 10.4)
+        let realFrame = tracker.ingestFrame(
+            makeFrame(seq: 2, generation: 6, layoutRevision: 3, timestamp: 10.45, scope: recoveredScope, luma: flatGrid(60)),
+            now: 10.45
+        )
+        #expect(realFrame.route == .observeUpdated)
+        #expect(tracker.captureGeneration == 6)
+        #expect(tracker.layoutRevision == 3)
+        #expect(tracker.freshness(now: 10.5).freshForRereadOnly)
+    }
+
+    @Test func o1RegressionsRejectsOld31On52OneSidedAndPreResumeAXBeforeTargetMutation() {
+        // Old 3/1 AX on 5/2 bound tracker is rejected even one-sided (no frame ingested yet) and never mutates target.
+        var tracker = LocalObservationTracker()
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 50.0)
+        let originalBtn = AXElementSnapshot(ref: 1, role: "AXButton", label: "Save", frame: [120, 120, 80, 30])
+        _ = tracker.trackTarget(id: "save", element: originalBtn, timestamp: 50.0)
+
+        let staleMovedBtn = AXElementSnapshot(ref: 1, role: "AXButton", label: "Save", frame: [300, 300, 80, 30])
+        let old31 = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(scopeID: scopeID, captureGeneration: 3, layoutRevision: 1, timestamp: 50.05, scope: editorScope, elements: [staleMovedBtn]),
+            now: 50.05
+        )
+        #expect(old31.route == .invalidateAndBlock(.staleGeneration))
+        #expect(tracker.lastAXIdentity == nil)
+        #expect(tracker.trackedTarget?.currentFrame == CGRect(x: 120, y: 120, width: 80, height: 30))
+        #expect(tracker.metrics.staleAXDropped == 1)
+
+        // Hold -> captureResumed(captureGeneration: 6) clears both identities and rejects pre-resume AX!
+        _ = tracker.ingestWindowEvent(ObservationWindowEvent(kind: .captureHeld(reason: .captureHeld), timestamp: 50.1, sourcePID: 501, sourceWindowID: 7701), now: 50.1)
+        let resumed = tracker.ingestWindowEvent(ObservationWindowEvent(kind: .captureResumed(captureGeneration: 6), timestamp: 50.2, sourcePID: 501, sourceWindowID: 7701), now: 50.2)
+        #expect(resumed.route == .recheckAXLocal)
+        #expect(tracker.captureGeneration == 6)
+
+        // Pre-resume AX (old generation 5 OR timestamp <= resume time 50.2) rejected before target mutation.
+        let preResumeOldGen = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(scopeID: scopeID, captureGeneration: 5, layoutRevision: 2, timestamp: 50.25, scope: editorScope, elements: [staleMovedBtn]),
+            now: 50.25
+        )
+        #expect(preResumeOldGen.route == .invalidateAndBlock(.staleGeneration))
+        let preResumeOldTS = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(scopeID: scopeID, captureGeneration: 6, layoutRevision: 2, timestamp: 50.15, scope: editorScope, elements: [staleMovedBtn]),
+            now: 50.25
+        )
+        #expect(preResumeOldTS.route == .invalidateAndBlock(.staleGeneration))
+        #expect(tracker.trackedTarget?.currentFrame == CGRect(x: 120, y: 120, width: 80, height: 30))
+        #expect(tracker.lastAXIdentity == nil)
+
+        // Fresh post-resume AX + frame at 6/2 succeed and pair.
+        let postResumeAX = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(scopeID: scopeID, captureGeneration: 6, layoutRevision: 2, timestamp: 50.3, scope: editorScope, elements: [originalBtn]),
+            now: 50.3
+        )
+        #expect(postResumeAX.route == .observeUpdated)
+        _ = tracker.ingestFrame(makeFrame(seq: 10, generation: 6, layoutRevision: 2, timestamp: 50.32, luma: flatGrid(70)), now: 50.32)
+        let paired = tracker.freshness(now: 50.4)
+        #expect(paired.status == .fresh)
+        #expect(paired.pairing == .paired)
+        #expect(paired.freshForRereadOnly)
+        #expect(tracker.freshness(now: 50.4, afterWriteTimestamp: 50.31).status == .preWriteEvidence)
+    }
+
+    @Test func o1RegressionsBlocksFramesAfterSecureControlAndRefusesResumeOnNonHold() {
+        var tracker = LocalObservationTracker()
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 4, layoutRevision: 1, now: 1.0)
+        _ = tracker.ingestFrame(makeFrame(seq: 1, generation: 4, layoutRevision: 1, timestamp: 1.0, luma: flatGrid(100)), now: 1.0)
+        #expect(tracker.hasRetainedLumaBytes)
+
+        // Secure control invalidates and wipes BOTH identities and luma.
+        let secureField = AXElementSnapshot(ref: 2, role: "AXSecureTextField", label: "Password", frame: [120, 120, 200, 24], secure: true)
+        let blockedSecure = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(scopeID: scopeID, captureGeneration: 4, layoutRevision: 1, timestamp: 1.1, scope: editorScope, elements: [secureField]),
+            now: 1.1
+        )
+        #expect(blockedSecure.route == .invalidateAndBlock(.secureControlDetected))
+        #expect(!tracker.hasRetainedLumaBytes)
+        #expect(tracker.lastFrameIdentity == nil)
+        #expect(tracker.lastAXIdentity == nil)
+
+        // Subsequent frame at matching 4/1 MUST remain blocked while invalidated!
+        let frameAfterSecure = tracker.ingestFrame(
+            makeFrame(seq: 2, generation: 4, layoutRevision: 1, timestamp: 1.2, luma: flatGrid(110)),
+            now: 1.2
+        )
+        #expect(frameAfterSecure.route == .invalidateAndBlock(.secureControlDetected))
+        #expect(tracker.lastFrameIdentity == nil)
+
+        // captureResumed CANNOT lift secureControlDetected (hold only!).
+        let resumeDenied = tracker.ingestWindowEvent(
+            ObservationWindowEvent(kind: .captureResumed(captureGeneration: 5), timestamp: 1.3, sourcePID: 501, sourceWindowID: 7701),
+            now: 1.3
+        )
+        #expect(resumeDenied.route == .invalidateAndBlock(.secureControlDetected))
+        #expect(tracker.captureGeneration == 4)
+
+        // Excluded password manager bundle is also rejected at bind.
+        var excludedTracker = LocalObservationTracker()
+        let onePasswordScope = WindowCaptureScope(
+            pid: 901, bundle: "com.1password.1password", windowID: 9991,
+            bounds: CGRect(x: 0, y: 0, width: 600, height: 400), display: retina
+        )
+        #expect(excludedTracker.bind(scopeID: scopeID, scope: onePasswordScope, captureGeneration: 1, layoutRevision: 0, now: 1.0).route == .invalidateAndBlock(.scopeRevoked))
+    }
+
+    @Test func o1RegressionsBoundsOwnActionSuppressionMarksUnknownMeanwhileAndClearsOnStop() {
+        var tracker = LocalObservationTracker(config: LocalObservationConfig(maxOwnActionSuppressionSeconds: 0.5))
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 3, layoutRevision: 0, now: 20.0)
+        _ = tracker.ingestFrame(makeFrame(seq: 1, generation: 3, layoutRevision: 0, timestamp: 20.0, luma: flatGrid(60)), now: 20.0)
+        #expect(tracker.freshness(now: 20.05).freshForRereadOnly)
+
+        // While ownAction is in flight, freshness is unknown (not freshForRereadOnly) and notices defer.
+        _ = tracker.ingestWindowEvent(ObservationWindowEvent(kind: .ownActionStarted, timestamp: 20.1, sourcePID: 501, sourceWindowID: 7701), now: 20.1)
+        #expect(tracker.isOwnActionInFlight)
+        let duringOwnFreshness = tracker.freshness(now: 20.2)
+        #expect(duringOwnFreshness.status == .unknownOwnActionInFlight)
+        #expect(!duringOwnFreshness.freshForRereadOnly)
+        #expect(duringOwnFreshness.pairing == .unknown)
+
+        let deferred = tracker.ingestWindowEvent(ObservationWindowEvent(kind: .axLayoutChanged, timestamp: 20.2, sourcePID: 501, sourceWindowID: 7701), now: 20.2)
+        #expect(deferred.route == .ignoreLocal)
+        #expect(tracker.metrics.ownActionEventsDeferred == 1)
+
+        // Exceeding the bound (20.1 + 0.5 = 20.6) expires suppression and invalidates freshness.
+        let expiredFreshness = tracker.freshness(now: 20.7)
+        #expect(expiredFreshness.status == .invalidated)
+        #expect(!expiredFreshness.freshForRereadOnly)
+        let noticeAfterTimeout = tracker.ingestWindowEvent(ObservationWindowEvent(kind: .axLayoutChanged, timestamp: 20.75, sourcePID: 501, sourceWindowID: 7701), now: 20.75)
+        #expect(!tracker.isOwnActionInFlight)
+        #expect(noticeAfterTimeout.route == .recheckAXLocal)
+
+        // Stop clears ownAction suppression immediately.
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 4, layoutRevision: 0, now: 30.0)
+        _ = tracker.ingestWindowEvent(ObservationWindowEvent(kind: .ownActionStarted, timestamp: 30.1, sourcePID: 501, sourceWindowID: 7701), now: 30.1)
+        #expect(tracker.isOwnActionInFlight)
+        let stopped = tracker.ingestWindowEvent(ObservationWindowEvent(kind: .stopRequested, timestamp: 30.2, sourcePID: 501, sourceWindowID: 7701), now: 30.2)
+        #expect(!tracker.isOwnActionInFlight)
+        #expect(stopped.route == .invalidateAndBlock(.scopeRevoked))
+        #expect(tracker.isRevoked)
+    }
+
+    @Test func canopy294NegativeProbesSameTupleRebindOverlayStopHoldMovePreMissedPairAndPartialAX() {
+        // 1. Same-tuple rebind cannot clear Stop/revocation or erase resume cutoff.
+        var tracker = LocalObservationTracker()
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10.0)
+        _ = tracker.ingestWindowEvent(
+            ObservationWindowEvent(kind: .stopRequested, timestamp: 10.1, sourcePID: 999, isOverlaySource: true),
+            now: 10.1
+        )
+        // 2. Overlay-sourced Stop MUST NEVER be filtered out.
+        #expect(tracker.isRevoked)
+        #expect(tracker.metrics.overlayEventsIgnored == 0)
+
+        let sameTupleAfterStop = tracker.bind(
+            scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10.2
+        )
+        #expect(sameTupleAfterStop.route == .invalidateAndBlock(.scopeRevoked))
+        #expect(tracker.isRevoked)
+
+        // Fresh native generation after Stop succeeds, but pre-cutoff evidence stays rejected.
+        let reboundAfterStop = tracker.bind(
+            scopeID: scopeID, scope: editorScope, captureGeneration: 6, layoutRevision: 2, now: 10.3
+        )
+        #expect(reboundAfterStop.route == .observeUpdated)
+        let preCutoffAX = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(
+                scopeID: scopeID, captureGeneration: 6, layoutRevision: 2,
+                timestamp: 10.25, scope: editorScope,
+                elements: [AXElementSnapshot(ref: 1, role: "AXButton", label: "Save", frame: [120, 120, 80, 30])]
+            ),
+            now: 10.35
+        )
+        #expect(preCutoffAX.route == .invalidateAndBlock(.staleGeneration))
+        #expect(tracker.lastAXIdentity == nil)
+
+        // 3. Move during hold MUST NOT be lost on captureResumed.
+        _ = tracker.ingestWindowEvent(
+            ObservationWindowEvent(kind: .captureHeld(reason: .captureHeld), timestamp: 11.0, sourcePID: 501, sourceWindowID: 7701),
+            now: 11.0
+        )
+        _ = tracker.ingestWindowEvent(
+            ObservationWindowEvent(kind: .windowMoved(bounds: editorScope.bounds.offsetBy(dx: 24, dy: 0), display: retina), timestamp: 11.1, sourcePID: 501, sourceWindowID: 7701),
+            now: 11.1
+        )
+        let resumeAfterMoveInHold = tracker.ingestWindowEvent(
+            ObservationWindowEvent(kind: .captureResumed(captureGeneration: 7), timestamp: 11.2, sourcePID: 501, sourceWindowID: 7701),
+            now: 11.2
+        )
+        #expect(resumeAfterMoveInHold.route == .invalidateAndBlock(.windowMoved))
+        #expect(tracker.invalidationReason == .windowMoved)
+
+        // 4. Pre-missed-event frame + AX pair MUST be rejected after eventsCoalescedOrMissed.
+        let recoveredScope = WindowCaptureScope(
+            pid: 501, bundle: editorScope.bundle, windowID: 7701,
+            bounds: editorScope.bounds.offsetBy(dx: 24, dy: 0), display: retina
+        )
+        tracker.bind(scopeID: scopeID, scope: recoveredScope, captureGeneration: 7, layoutRevision: 3, now: 20.0)
+        let btn = AXElementSnapshot(ref: 1, role: "AXButton", label: "Save", frame: [144, 120, 80, 30])
+        _ = tracker.ingestWindowEvent(
+            ObservationWindowEvent(kind: .eventsCoalescedOrMissed, timestamp: 20.5, sourcePID: 501, sourceWindowID: 7701),
+            now: 20.5
+        )
+        _ = tracker.ingestFrame(
+            makeFrame(seq: 1, generation: 7, layoutRevision: 3, timestamp: 20.4, scope: recoveredScope, luma: flatGrid(50)),
+            now: 20.55
+        )
+        let preMissedAX = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(scopeID: scopeID, captureGeneration: 7, layoutRevision: 3, timestamp: 20.45, scope: recoveredScope, elements: [btn]),
+            now: 20.55
+        )
+        #expect(preMissedAX.route == .invalidateAndBlock(.staleGeneration))
+        #expect(tracker.lastFrameIdentity == nil)
+        #expect(tracker.lastAXIdentity == nil)
+        #expect(!tracker.freshness(now: 20.6).freshForRereadOnly)
+
+        // 5. Partial/truncated AX scan MUST NEVER pair with a fresh frame or clear missed-event state.
+        _ = tracker.ingestFrame(
+            makeFrame(seq: 2, generation: 7, layoutRevision: 3, timestamp: 20.6, scope: recoveredScope, luma: flatGrid(50)),
+            now: 20.6
+        )
+        let partialAX = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(
+                scopeID: scopeID, captureGeneration: 7, layoutRevision: 3,
+                timestamp: 20.65, scope: recoveredScope, elements: [btn], scanStatus: "truncated"
+            ),
+            now: 20.65
+        )
+        #expect(partialAX.route == .recheckAXLocal)
+        #expect(tracker.lastAXIdentity == nil)
+        #expect(tracker.freshness(now: 20.7).pairing == .unknown)
+        #expect(!tracker.freshness(now: 20.7).freshForRereadOnly)
+
+        // Complete post-cutoff AX now clears missed-event state and pairs cleanly.
+        let completeAX = tracker.ingestAXSnapshot(
+            LocalAXObservationSnapshot(
+                scopeID: scopeID, captureGeneration: 7, layoutRevision: 3,
+                timestamp: 20.75, scope: recoveredScope, elements: [btn], scanStatus: "complete"
+            ),
+            now: 20.75
+        )
+        #expect(completeAX.route == .observeUpdated)
+        #expect(tracker.freshness(now: 20.8).pairing == .paired)
+        #expect(tracker.freshness(now: 20.8).freshForRereadOnly)
+    }
+
+    @Test func o1BlockersMonotonicRetiredHighWaterOwnActionCutoffsAndOwnOverlayActivation() {
+        func ax(_ gen: UInt64, _ ts: Double, layout: UInt64 = 2) -> LocalAXObservationSnapshot {
+            .init(scopeID: scopeID, captureGeneration: gen, layoutRevision: layout, timestamp: ts, scope: editorScope, elements: [])
+        }
+        func ev(_ kind: ObservationWindowEvent.Kind, _ ts: Double, pid: pid_t = 501, overlay: Bool = false) -> ObservationWindowEvent {
+            .init(kind: kind, timestamp: ts, sourcePID: pid, sourceWindowID: 7701, isOverlaySource: overlay)
+        }
+
+        // 1a: Stop at 5/2, then older 4/2 bind must NOT undo Stop.
+        var t1a = LocalObservationTracker()
+        t1a.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+        t1a.ingestWindowEvent(ev(.stopRequested, 10.2), now: 10.2)
+        t1a.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 4, layoutRevision: 2, now: 10.3)
+        #expect(t1a.isRevoked)
+
+        // 1b: Stop at 5/2, bind 6/2, Stop at 6/2, then bind 5/2 must stay revoked and reject AX at 5/2.
+        var t1b = LocalObservationTracker()
+        t1b.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+        t1b.ingestWindowEvent(ev(.stopRequested, 10.2), now: 10.2)
+        t1b.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 6, layoutRevision: 2, now: 10.3)
+        #expect(!t1b.isRevoked)
+        t1b.ingestWindowEvent(ev(.stopRequested, 10.4), now: 10.4)
+        t1b.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10.5)
+        t1b.ingestAXSnapshot(ax(5, 10.55), now: 10.6)
+        #expect(t1b.isRevoked && !t1b.freshness(now: 10.6).freshForRereadOnly)
+
+        // 2: AX read during timed-out own action must be rejected after expiry.
+        var t2 = LocalObservationTracker()
+        t2.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+        t2.ingestWindowEvent(ev(.ownActionStarted, 10.2), now: 10.2)
+        let expired = 10.2 + t2.config.maxOwnActionSuppressionSeconds + 0.1
+        t2.ingestAXSnapshot(ax(5, expired - 0.3), now: expired)
+        #expect(!t2.freshness(now: expired).freshForRereadOnly)
+        #expect(t2.lastAXIdentity == nil)
+
+        // 3: Pre-action AX must not be fresh after ownActionFinished, with no caller afterWriteTimestamp.
+        var t3 = LocalObservationTracker()
+        t3.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+        t3.ingestAXSnapshot(ax(5, 10.1), now: 10.1)
+        t3.ingestWindowEvent(ev(.ownActionStarted, 10.2), now: 10.2)
+        t3.ingestWindowEvent(ev(.axLayoutChanged, 10.25), now: 10.25)
+        t3.ingestWindowEvent(ev(.ownActionFinished, 10.3), now: 10.3)
+        #expect(!t3.freshness(now: 10.35).freshForRereadOnly)
+        #expect(t3.lastAXIdentity == nil)
+        // Replaying pre-action AX after finish is also rejected; fresh post-finish AX succeeds.
+        t3.ingestAXSnapshot(ax(5, 10.25), now: 10.35)
+        #expect(t3.lastAXIdentity == nil)
+        t3.ingestAXSnapshot(ax(5, 10.4), now: 10.4)
+        #expect(t3.freshness(now: 10.45).freshForRereadOnly)
+
+        // Non-blocking note: activation of verified ownOverlayPID is ignored; Stop from overlay still revokes;
+        // activation of another PID still revokes.
+        var tOverlay = LocalObservationTracker(ownOverlayPID: 9999)
+        tOverlay.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+        let hudClick = tOverlay.ingestWindowEvent(ev(.appActivated(pid: 9999, bundleID: "com.canopy.app"), 10.1, pid: 9999, overlay: true), now: 10.1)
+        #expect(hudClick.route == .ignoreLocal && !tOverlay.isRevoked)
+        let otherApp = tOverlay.ingestWindowEvent(ev(.appActivated(pid: 8888, bundleID: "com.apple.Safari"), 10.2, pid: 8888, overlay: false), now: 10.2)
+        #expect(otherApp.route == .invalidateAndBlock(.scopeRevoked) && tOverlay.isRevoked)
+
+        var tOverlayStop = LocalObservationTracker(ownOverlayPID: 9999)
+        tOverlayStop.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 5, layoutRevision: 2, now: 10)
+        let stopFromHUD = tOverlayStop.ingestWindowEvent(ev(.stopRequested, 10.1, pid: 9999, overlay: true), now: 10.1)
+        #expect(stopFromHUD.route == .invalidateAndBlock(.scopeRevoked) && tOverlayStop.isRevoked)
+
+        // 1c: Monotonic high-water across ALL binds even without Stop/invalidation (5 -> 6 -> 5 rollback rejected).
+        var t1c = LocalObservationTracker()
+        for gen: UInt64 in [5, 6, 5] {
+            t1c.bind(scopeID: scopeID, scope: editorScope, captureGeneration: gen, layoutRevision: 2, now: 10)
+        }
+        #expect(t1c.captureGeneration == 6)
+        t1c.ingestAXSnapshot(ax(5, 10.1), now: 10.2)
+        #expect(t1c.lastAXIdentity == nil)
+
+        // Preserve resume control without Stop: pre-resume AX rejected, fresh post-resume AX accepted.
+        var tResume = LocalObservationTracker()
+        tResume.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 6, layoutRevision: 2, now: 11)
+        tResume.ingestWindowEvent(ev(.captureHeld(reason: .captureHeld), 11.1), now: 11.1)
+        tResume.ingestWindowEvent(ev(.captureResumed(captureGeneration: 7), 11.2), now: 11.2)
+        tResume.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 7, layoutRevision: 2, now: 11.3)
+        for stamp in [11.15, 11.4] {
+            tResume.ingestAXSnapshot(ax(7, stamp), now: 11.4)
+            #expect((tResume.lastAXIdentity != nil) == (stamp == 11.4))
+        }
+    }
+
+    @Test func measuresSyntheticLocalLatencySeparatelyFromDeviceClaims() throws {
+        var tracker = LocalObservationTracker()
+        tracker.bind(scopeID: scopeID, scope: editorScope, captureGeneration: 1, layoutRevision: 0, now: 1.0)
+        let button = AXElementSnapshot(ref: 1, role: "AXButton", label: "Apply", frame: [300, 240, 100, 80])
+        _ = tracker.trackTarget(id: "apply", element: button, timestamp: 1.0)
+
+        var frameA = flatGrid(35)
+        paintRect(in: &frameA, cols: 4...5, rows: 4...5, luma: 215)
+        var frameB = flatGrid(35)
+        paintRect(in: &frameB, cols: 5...6, rows: 4...5, luma: 215)
+
+        var seq: UInt32 = 1
+        var ts = 1.0
+        _ = tracker.ingestFrame(makeFrame(seq: seq, generation: 1, layoutRevision: 0, timestamp: ts, luma: frameA), now: ts)
+
+        let report = SyntheticLatencyReport.measure(operation: "local_frame_diff_and_block_shift", iterations: 200) {
+            seq &+= 1
+            ts += 0.01
+            let grid = seq.isMultiple(of: 2) ? frameB : frameA
+            _ = tracker.ingestFrame(makeFrame(seq: seq, generation: 1, layoutRevision: 0, timestamp: ts, luma: grid), now: ts)
+        }
+        #expect(report.provenance == .syntheticOfflineNotDeviceClaim)
+        let p50 = try #require(report.p50Ms)
+        let p95 = try #require(report.p95Ms)
+        #expect(p95 < 10.0)
+
+        let encoded = try JSONEncoder().encode(tracker.freshness(now: ts))
+        let decoded = try JSONDecoder().decode(ObservationFreshnessState.self, from: encoded)
+        #expect(decoded == tracker.freshness(now: ts))
+
+        print("Synthetic offline only (not device claim) · \(report.operation) n=\(report.iterations): p50=\(p50)ms p95=\(p95)ms p99=\(report.p99Ms ?? -1)ms max=\(report.maxMs ?? -1)ms")
+    }
+}
