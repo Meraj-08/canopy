@@ -22,21 +22,44 @@ class RuntimeOwnerTests(ReviewFixture):
     options = dict(mode="drive", drive_consent=True, confirmations=True, revoked_tasks=[],
                    capabilities=["task.started", "capture.invalidation", "act.general.v1", "task.progress"])
 
-    async def park(self, *, probe=None):
+    payload = '[[],[["app","Notes",[]],["text","Thursday",[1]]]]'
+    paired = False
+
+    async def park(self, *, probe=None, plain_action=False):
         target = dict(active_app="com.apple.Notes", window_id=42, elements=[], scan_status="complete",
                       scope_id="11111111-1111-1111-1111-111111111111")
         self.post("ax.elements", **dict(target, active_app="com.apple.TextEdit", window_id=41))
         waiting = asyncio.Event()
+        followup = asyncio.Event() if plain_action else None
+        plain_sent = False
+
+        if self.paired:
+            self.notifications = []
+            receiver = self.session.observe_task_plan
+
+            def observe(task, plan, count):
+                receiver(task, plan, count)
+                self.notifications.append((task, plan, count, self.session._plan_observation))
+
+            self.session.observe_task_plan = observe
 
         async def plan(**kwargs):
+            nonlocal plain_sent
             if waiting.is_set():
+                if followup:
+                    if plain_sent:
+                        return "local:fixture", ['say "Check editor"'], 1
+                    await followup.wait()
+                    plain_sent = True
+                    return "local:fixture", ["open Preview"], 1
                 await asyncio.Future()
-            if probe:
+            if probe and not self.paired:
                 task = next(iter(self.session.tasks.values()))
-                self.plan = TaskPlan.parse(task.text, '[[],[["app","Notes",[]],["text","Thursday",[1]]]]')
+                self.plan = TaskPlan.parse(task.text, self.payload)
                 self.session.observe_task_plan(task, self.plan, 0)
             waiting.set()
-            return "local:fixture", ["open Notes"], 1
+            prefix = f"plan 1 {self.payload} :: " if self.paired else ""
+            return "local:fixture", [prefix + "open Notes"], 1
 
         self.session.router.stream_plan = plan
         self.post("input.text.append", text='open Notes then type "Thursday"')
@@ -44,15 +67,31 @@ class RuntimeOwnerTests(ReviewFixture):
         token = (await self.read("task.progress")).data["id"]
         action = (await self.read("action.execute")).data
         self.assertEqual(action["kind"], "open")
+        if self.paired:
+            self.assertEqual([event[2] for event in self.notifications], [0])
+            self.plan = self.notifications[0][1]
+            self.assertIs(self.session._plan_observation.plan, self.plan)
         self.post("ax.elements", cmd_id=action["cmd_id"], **target)
         self.post("action.result", cmd_id=action["cmd_id"], **verified("Foreground app verified"))
         progress = (await self.read("task.progress")).data
         self.assertEqual([step["done"] for step in progress["steps"]], [True, False])
-        if probe:
-            task = next(iter(self.session.tasks.values()))
+        task = next(iter(self.session.tasks.values()))
+        if self.paired:
+            self.assertEqual([event[2] for event in self.notifications], [0, 1])
+            owner, observed, _, binding = self.notifications[-1]
+            self.assertIs(owner, task)
+            self.assertIs(binding.plan, observed)
+            self.assertIs(binding.result, observed.results[0])
+            self.assertEqual(binding.result.cmd_id, action["cmd_id"])
+            self.assertIsNone(self.session._verified_command)
+        elif probe:
             observed = self.plan.observe(1, task.verified_prefix, cmd_id=action["cmd_id"])
+        if probe:
             self.assertEqual(len(observed.results), 1)
             probe(task, observed)
+        if followup:
+            followup.set()
+            return (await self.read("action.execute")).data, target
         self.session.mail_selection = (self.session.observation_id, "synthetic")
         unused = self.session.permits.issue(session_id=self.sid, cmd_id="unused",
                                             target_app=target["active_app"], frame_seq=1)
@@ -175,7 +214,7 @@ class RuntimeOwnerTests(ReviewFixture):
 
     async def test_target_changed_between_dispatch_and_result_binding(self):
         def probe(task, observed):
-            self.assertIsNotNone(self.session._verified_command)
+            self.assertEqual(self.session._verified_command is None, self.paired)
             self.session.update_elements([], window_id=43)
             self.session.observe_task_plan(task, observed, 1)
             self.assertIsNone(self.session._plan_observation)
@@ -184,7 +223,7 @@ class RuntimeOwnerTests(ReviewFixture):
 
     async def test_full_count_includes_unbound_receipt(self):
         def probe(task, observed):
-            self.assertIsNotNone(self.session._verified_command)
+            self.assertEqual(self.session._verified_command is None, self.paired)
             self.session.observe_task_plan(task, observed, 2)
             self.assertIsNone(self.session._plan_observation)
 
