@@ -39,6 +39,88 @@ class PreviewThumbnailTests(GeneralActFixture):
                 self.assertEqual(task["status"], "completed" if all(s == "verified" for s in states) else "unverified")
                 self.assertEqual([c["kind"] for c in self.commands], ["open", "menu", "type", "press", "open", "menu"])
 
+    async def test_verified_tab_rotates_scope_before_thumbnails(self):
+        tab = button(1, "Slides.pdf", "AXTab")
+        self.s.scope_id = "1" * 36
+
+        async def rotate(raw):
+            if len(self.commands) == 1:
+                self.s.scope_id = "2" * 36
+            await self.native(raw)
+
+        self.s.desktop.send = rotate
+        task = await self.run_goal(
+            ["open Preview", "ax_press #1", MENU, *DONE],
+            [(verified("Foreground app verified"), [tab], PREVIEW, 51),
+             (verified("AX tab selected"), [], PREVIEW, 51), (verified(CHECKED), [], PREVIEW, 51)],
+            'Open Preview, select tab "Slides.pdf", then show Thumbnails.')
+        self.assertEqual(task["status"], "completed", task)
+        self.assertEqual([c["kind"] for c in self.commands], ["open", "ax_press", "menu"])
+        self.assertEqual(self.s.scope_id, "2" * 36)
+        self.assertEqual(self.permits[-1]["window_id"], 51)
+
+    async def test_unverified_scope_rotation_cannot_rebind_thumbnails(self):
+        self.s.scope_id = "1" * 36
+
+        async def change_scope(task):
+            if self.s.active_app == PREVIEW and task.steps[0]["done"]:
+                self.s.scope_id = "2" * 36
+
+        self.s.on_progress = change_scope
+        task = await self.run_goal(["open Preview", MENU, *DONE], [OPEN], GOAL)
+        self.assertEqual(task["status"], "stale", task)
+        self.assertEqual([c["kind"] for c in self.commands], ["open"])
+
+    async def test_later_tab_undo_and_unrelated_input_retire_thumbnails(self):
+        for command, evidence in (("ax_press #1", "AX tab selected"), ("press cmd+z", "AX undo matched"),
+                                  ("press return", "AX page navigation matched")):
+            with self.subTest(command=command):
+                self.setUp()
+                tab = button(1, "Other.pdf", "AXTab")
+                task = await self.run_goal(
+                    ["open Preview", MENU, command, *DONE],
+                    [OPEN, (verified(CHECKED), [tab], PREVIEW, 51), (verified(evidence), [], PREVIEW, 51)],
+                    GOAL)
+                self.assertEqual(task["status"], "unverified", task)
+                self.assertEqual(task["steps"][1]["state"], "skipped")
+                self.assertEqual(len(self.commands), 3)
+
+    async def test_maximize_preserves_thumbnails(self):
+        task = await self.run_goal(
+            ["open Preview", MENU, "maximize Preview", *DONE],
+            [OPEN, (verified(CHECKED), [], PREVIEW, 51),
+             (verified("AX position and size matched"), [], PREVIEW, 51)],
+            "Open Preview, show Thumbnails, then maximize Preview.")
+        self.assertEqual(task["status"], "completed", task)
+        self.assertTrue(task["steps"][1]["done"])
+
+    async def test_maximize_on_changed_document_cannot_preserve_thumbnails(self):
+        async def switch_document(task):
+            if task.steps[1]["done"]:
+                self.s.scope_id = "2" * 36
+
+        self.s.scope_id = "1" * 36
+        self.s.on_progress = switch_document
+        task = await self.run_goal(
+            ["open Preview", MENU, "maximize Preview", *DONE],
+            [OPEN, (verified(CHECKED), [], PREVIEW, 51),
+             (verified("AX position and size matched"), [], PREVIEW, 51)],
+            "Open Preview, show Thumbnails, then maximize Preview.")
+        self.assertEqual(task["status"], "stale", task)
+
+    async def test_go_to_page_preserves_thumbnails(self):
+        page = button(1, "Page", "AXTextField", focused=True)
+        task = await self.run_goal(
+            ["open Preview", MENU, 'menu "Go" "Go to Page…"', 'type "4"', "press return", *DONE],
+            [OPEN, (verified(CHECKED), [], PREVIEW, 51),
+             (verified("AX page dialog focused"), [page], PREVIEW, 51),
+             (verified("AX selection replacement matched"), [page], PREVIEW, 51),
+             (verified("AX page navigation matched"), [], PREVIEW, 51)],
+            "Open Preview, show Thumbnails, then go to page 4.")
+        self.assertEqual(task["status"], "completed", task)
+        self.assertTrue(task["steps"][1]["done"])
+        self.assertEqual([c["kind"] for c in self.commands], ["open", "menu", "menu", "type", "press"])
+
     async def test_already_selected_is_read_only(self):
         inspection = dict(verified(ALREADY), dispatch_certainty="not_sent")
         task = await self.run_goal(["open Preview", MENU, *DONE], [OPEN, (inspection, [], PREVIEW, 51)], GOAL)

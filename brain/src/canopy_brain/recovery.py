@@ -1560,6 +1560,23 @@ def _same_preview_target(expected: tuple[int | None, str | None],
     return bool(expected[0]) and expected == observed
 
 
+def _preserves_preview_sidebar(cmd: Command, result: dict, page_focused: bool) -> bool:
+    if cmd.kind in (K.MAXIMIZE, K.MINIMIZE, K.MOVE_WINDOW, K.SCROLL, K.FOCUS):
+        return True
+    if (not result["ok"] or result.get("status") != "verified"
+            or result.get("dispatch_certainty") != DispatchCertainty.OBSERVED_EFFECT):
+        return False
+    evidence = result.get("evidence")
+    if cmd.kind == K.MENU:
+        return (cmd.args.get("target") == "Go" and cmd.args.get("value") in
+                ("Go to Page", "Go to Page…", "Go to Page...") and evidence == "AX page dialog focused")
+    if not page_focused:
+        return False
+    if cmd.kind == K.TYPE:
+        return cmd.args["text"].isdigit() and evidence == "AX selection replacement matched"
+    return cmd.kind == K.PRESS and cmd.args.get("keys") == "return" and evidence == "AX page navigation matched"
+
+
 def _match_step_proof(
     steps: list[dict],
     masked_clauses: list[str] | None,
@@ -2846,6 +2863,11 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                 editor_before = (target_context(session.elements, include_values=False)
                                  if next_input and next_input[0] == "edit" else None)
                 choosing_thumbnails = preview_thumbnails(app, cmd.kind.value, cmd.args)
+                page_focused = False
+                if app == PREVIEW and thumbnail_attempts and cmd.kind in (K.TYPE, K.PRESS):
+                    fields = [e for e in session.elements.values() if e.focused]
+                    page_focused = (len(fields) == 1 and usable_editor(fields[0])
+                                    and fields[0].role == "AXTextField" and fields[0].label.casefold() == "page")
                 if choosing_thumbnails:
                     if preview_window is None:
                         preview_window = (binding.window_id, scope)
@@ -2898,7 +2920,8 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                     task.resumable = False
                     # Invalidate before early handoff, stale and Stop exits. A
                     # possibly delivered mutation has no later receipt accounting.
-                    if app == PREVIEW and cmd.kind != K.OPEN:
+                    if (app == PREVIEW and cmd.kind != K.OPEN
+                            and not _preserves_preview_sidebar(cmd, result, page_focused)):
                         for index in thumbnail_steps:
                             if task.steps[index]["state"] == "verified":
                                 task.steps[index].update(done=False, state="skipped")
@@ -3068,7 +3091,9 @@ async def _run_live_plan(session: BrainSession, task: TaskRecord, goal: str, red
                         verified_edits.add(effect)
                     else:
                         completed.add(key)
-                    if cmd.kind == K.OPEN and session.active_app == PREVIEW and not thumbnail_attempts:
+                    if (session.active_app == PREVIEW and not thumbnail_attempts
+                            and (cmd.kind == K.OPEN or (selected and app == PREVIEW and preview_window
+                                 and _same_preview_target(preview_window, (binding.window_id, scope))))):
                         preview_window = (session.observed_window_id, session.scope_id)
                     if cmd.kind == K.OPEN and session.active_app != app:
                         activation_revision += 1
